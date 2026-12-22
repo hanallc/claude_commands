@@ -20,7 +20,7 @@ from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib import conf
-from scripts.production import investigation, producer_map, record_store, staff
+from scripts.production import investigation, producer_map, record_store, staff, workflow
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -778,7 +778,7 @@ OWNER_OPTIONS_PROBE = r"""
   check(!send.disabled, 'The alternate recipient enables Send.');
   const scheduledInput = dialog.querySelector('[data-kind="scheduled"] input');
   scheduledInput.click();
-  const scheduled = dialog.querySelector('[data-scheduled-help]');
+  const scheduled = dialog.querySelector('[data-schedule]');
   const hidden = element => getComputedStyle(element).display === 'none';
   check(!hidden(send) && !send.disabled && !hidden(scheduled) && hidden(dialog.querySelector('[data-sent-details]')) &&
         hidden(dialog.querySelector('[data-saved-controls]')),
@@ -797,12 +797,21 @@ OWNER_OPTIONS_PROBE = r"""
         'An explicit selection enables Send and hides the notice.');
   if (__SEND_SCHEDULED__) {
    scheduledInput.click();
-   words.value = 'Check the queue. Start Fri Jan 15 2027 13:00. Repeat Daily.';
+   check(words.placeholder === 'Type the instruction.', 'Scheduled asks only for the instruction.');
+   words.value = 'Check the queue.';
+   const repeat = scheduled.querySelector('[data-repeat]');
+   repeat.value = 'daily';
+   repeat.dispatchEvent(new Event('change'));
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const sendResponse = window.fetch;
-   let posted, release, started;
+   let posted, release, started, presentZone;
    const originalWords = words.value;
-   window.fetch = (path, options) => {
+   window.fetch = async (path, options) => {
+    if (presentZone && String(path).startsWith('/console/review/new-item') && !options?.body) {
+     const response = await sendResponse(path, options);
+     const data = await response.json();
+     return Response.json({...data, zone:presentZone}, {status:response.status});
+    }
     if (path === '/console/review/new-item' && options?.body) {
      const payload = JSON.parse(options.body);
      if (payload.kind === 'scheduled') {
@@ -823,6 +832,26 @@ OWNER_OPTIONS_PROBE = r"""
    }
    const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
    await press('Send');
+   const start = posted.start, offset = scheduled.querySelector('[data-schedule-zone]');
+   const oldOffset = offset.textContent;
+   presentZone = 'Asia/Kathmandu';
+   release(Response.json({error:'The time zone is now Asia/Kathmandu.'}, {status:400}));
+   await new Promise((resolve, reject) => {
+    const observer = new MutationObserver(done);
+    const deadline = setTimeout(() => { observer.disconnect(); reject(new Error('The new zone did not appear.')); }, 8000);
+    function done() {
+     if (offset.textContent === oldOffset || send.disabled || send.textContent !== 'Send') return;
+     clearTimeout(deadline); observer.disconnect(); resolve();
+    }
+    observer.observe(dialog, {attributes:true, childList:true, subtree:true, characterData:true});
+    done();
+   });
+   check(dialog.open && offset.textContent === 'GMT+05:45' && !words.readOnly && words.value === originalWords &&
+         scheduled.querySelector('[data-start]').value === start &&
+         dialog.querySelector('.new-item-error').textContent === 'The time zone is now Asia/Kathmandu.',
+         'A zone refusal keeps the draft and shows the new offset.');
+   await press('Send');
+   check(posted.zone === presentZone && posted.start === start, 'The next Send uses the new zone.');
    for (let failed = 0; failed < 2; failed++) {
     const again = new Promise(resolve => { started = resolve; });
     release(Response.json({error:'The Send failed.'}, {status:503}));
@@ -837,8 +866,10 @@ OWNER_OPTIONS_PROBE = r"""
    const toast = window.top.document.querySelector('[data-report-receipt]');
    check(!dialog.open && toast?.textContent === [receipt, ...readback].join('\n') && !toast.querySelector('button'),
          'The repeated Send shows the receipt without a button when Undo is off.');
-   check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
+   check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,repeat,request_id,start,token,words,zone',
          'Scheduled Send has exactly the fields for a selected recipient.');
+   check(posted?.repeat === 'FREQ=DAILY' && posted.start === scheduled.querySelector('[data-start]').value,
+         'Scheduled sends the selected start and daily rule.');
    check(posted?.recipient_id === alternate.value && posted.words === originalWords &&
          posted.page_recipient === 'selected', 'Scheduled sends the selected recipient and words.');
    check(/^s1-[0-9a-f]{32}$/.test(posted?.request_id), 'Changing the kind to Scheduled creates a Scheduled draft ID.');
@@ -954,6 +985,11 @@ RESTORED_SEND_PROBE = r"""
    }
    if (captureChoice) await ready(() => !dialog.querySelector('[data-shot]').hidden);
    if (deferred) await ready(() => !dialog.querySelector('[data-capture-slot]').hidden);
+   if (kind === 'scheduled') {
+    const repeat = dialog.querySelector('[data-repeat]');
+    repeat.value = 'daily';
+    repeat.dispatchEvent(new Event('change'));
+   }
    send.click();
    await ready(() => posted && sendsAgain());
    const namespace = kind === 'scheduled' ? /^s1-/ : /^r6-/;
@@ -992,6 +1028,15 @@ RESTORED_SEND_PROBE = r"""
    check(words.readOnly && selectedKind.matches(':disabled') && recipient('cargo-liner').matches(':disabled') &&
          include.disabled && include.checked === withCapture,
          'The restored draft locks the submitted fields.');
+   if (kind === 'scheduled') {
+    const panel = dialog.querySelector('[data-schedule]');
+    check(panel.querySelector('[data-start]').value === original.start &&
+          panel.querySelector('[data-later-time]').value === original.start.slice(11) &&
+          panel.querySelector('[data-repeat]').value === 'daily' &&
+          panel.querySelector('[data-schedule-date]').matches(':disabled') &&
+          panel.querySelector('[data-later-time]').matches(':disabled') &&
+          panel.querySelector('[data-repeat]').matches(':disabled'), 'Recovery restores and locks the schedule.');
+   }
    if (kind === 'bug') {
     const attachment = dialog.querySelector('[data-previews] button');
     check(attachment?.disabled, 'The restored Bug keeps its pasted image and locks its remove button.');
@@ -2370,10 +2415,12 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
-            if not firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", finished,
-                                          window_size=(1440, 900), timeout=75):
-                missing = [width for width, fixture in fixtures.items() if not fixture.completed]
-                raise AssertionError(f"Firefox did not report results for dialog fixtures {missing}.")
+            firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", finished,
+                                   window_size=(1440, 900), timeout=75)
+        except AssertionError as error:
+            missing = [width for width, fixture in fixtures.items() if not fixture.completed]
+            error.add_note(f"Firefox did not report results for dialog widths {missing}.")
+            raise
         finally:
             server.shutdown()
             thread.join(1)
@@ -2384,6 +2431,7 @@ class NewItemDialogTests(unittest.TestCase):
     def setUp(self) -> None:
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(configuration / "review_links.conf")
+        _ = write_config_fixture(configuration / "user_zone.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 
     def test_saved_item_and_image_limits_use_the_machine_key(self) -> None:
@@ -2721,6 +2769,9 @@ const chooseChip = id => {
    check(routeEnd() === builds.labels[0].textContent,
          'The route must show the page default.');
    if (scenario === 'other-menu') {
+    const style = getComputedStyle(menu);
+    check(style.borderTopWidth === '1px' && style.borderTopStyle === 'solid' && style.paddingTop === '4px',
+          'The assignee menu must have a border and padding.');
     const labels = [...menu.querySelectorAll('label,button')].filter(row => row.getClientRects().length);
     check(labels.map(row => row.textContent).join(',') === 'None,builds,Other studio personnel',
           'The menu must show None, builds, and Other studio personnel in that order.');
@@ -4010,6 +4061,26 @@ window.fetch = async (path, options = {}) => {
         self.assertIn('name="include_page" checked', markup)
         self.assertIn('data-sent-details aria-labelledby="sent-details-title"', markup)
         self.assertIn('data-capture-slot hidden', markup)
+
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        kinds = ("bug", "enhancement", "feature", "investigation", "proposal", "question", "scheduled", "task")
+        for kind in kinds:
+            key = f"types.{kind}.shown="
+            text = text.replace(key + kind.title(), key + f'File "{kind}" & review')
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            changed = new_item_dialog.render()
+        reads.assert_called_once()
+        for kind in kinds:
+            with self.subTest(kind=kind):
+                label = f'File &quot;{kind}&quot; &amp; review'
+                button = changed.split(f'<label class="new-item-chip" data-kind="{kind}"', 1)[1].split("</label>", 1)[0]
+                self.assertIn(f'title="{label}"', button)
+                self.assertIn(f'name="kind" value="{kind}" aria-label="{label}"', button)
+                original = markup.split(f'<label class="new-item-chip" data-kind="{kind}"', 1)[1].split("</label>", 1)[0]
+                self.assertEqual(button.split("data-button-face>", 1)[1], original.split("data-button-face>", 1)[1])
+        with self.assertRaisesRegex(new_item_dialog.ScheduledDraftRequired, 'Start a new File "scheduled" & review draft'):
+            _ = new_item_dialog.read_scheduled_draft_id(None)
 
     def test_build_step_retry_uses_a_receipt_from_before_display_text(self) -> None:
         fixture = DialogFixture(Path(self.enterContext(tempfile.TemporaryDirectory())))

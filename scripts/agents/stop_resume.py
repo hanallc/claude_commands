@@ -1063,6 +1063,7 @@ def _stop_producer_for_family_change(change: ProducerFamilyChange) -> None:
     pane = change.pane["pane_id"]
     pane_record.end(change.client.session, pane, change.session)
     terminal = pane_reader.json_text(change.pane.get("terminal_id"), "old producer terminal")
+    change.client.wait_for_shell_after_stop(pane)
     if not terminal or not change.client.close_tab_confirmed(pane, terminal=terminal):
         raise ValueError(f"{change.session}: the old producer pane {pane} did not close")
 
@@ -1904,8 +1905,10 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                     if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == operation:
                         if not moves.finish_member_move(row.id, admitted):
                             return ProfileSwitchPending("the profile move claim changed before completion")
-                return (ProfileSwitchRolledBack(current, journal.reason) if journal.step is ProfileSwitchStep.ROLLED_BACK
-                        else ProfileSwitchConfirmed(current))
+                if journal.step is ProfileSwitchStep.ROLLED_BACK:
+                    return ProfileSwitchRolledBack(current, journal.reason)
+                _close_switched_panes(current.id, journal.pane, herdr.Herdr(herdr.shared_session()))
+                return ProfileSwitchConfirmed(current)
             return ProfileSwitchPending("the confirmed destination changed")
         work_path = path.with_suffix(".work.json")
         if journal.step is ProfileSwitchStep.ROLLBACK_RESERVED:
@@ -2011,6 +2014,19 @@ def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herd
     journal = replace(journal, pane=saved_pane.pane, terminal_id=saved_pane.terminal)
     journal.save(path)
     return journal
+
+
+def _close_switched_panes(member: StaffId, destination: str, client: herdr.Herdr) -> None:
+    """Close the empty panes that held the member before the switch."""
+    path = pane_launch.record_directory() / f"{client.session}.json"
+    try:
+        for pane, entry in pane_launch.read_valid_entries(path).items():
+            if pane == destination or not entry.get("ended", False) or pane_launch.reference_id(entry) != member:
+                continue
+            if client.close_tab_confirmed(pane):
+                pane_launch.retire_launch(path, pane, entry)
+    except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+        print(f"anomaly: {member}: an old pane stays open: {error}", file=sys.stderr)
 
 
 def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow, original: models_registry.LaunchSettings,
@@ -2120,6 +2136,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                                               journal.started, client)
         if isinstance(outcome, herdr.PromptNotSubmitted):
             return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
+        _close_switched_panes(published.id, journal.pane, client)
         shutdown_record.forget_moved(published.id)
         replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED).save(path)
         if not retain_claim and not moves.finish_member_move(row.id, claim):

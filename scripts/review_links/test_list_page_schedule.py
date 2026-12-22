@@ -24,8 +24,8 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.production import (
-    list_destination, list_records, change_routing, delivery_state, investigation, list_exchange, record_store,
-    repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration,
+    list_destination, list_records, list_settings, change_routing, delivery_state, investigation, list_exchange, record_store,
+    repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration, workflow,
 )
 from scripts.review_links import (
     console_paths, list_question_delivery, question_answers, console, list_page, page_frame, staff_names,
@@ -280,7 +280,7 @@ document.body.append(result);
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
                 self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
                 band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
-                                               staff_names.StaffNames(staff.snapshot()))
+                                               staff_names.StaffNames(staff.snapshot()), definition=workflow.FIXED)
                 self.assertIn(f'<small>ETA {expected}</small>', band)
                 if paused:
                     self.assertIn('>Paused</span>', band)
@@ -385,6 +385,46 @@ await search('Paused');
 check(!paused.hidden && working.hidden,'Paused matches only the paused question.');
 chip('show','answering').click();
 check(!paused.hidden && working.hidden,'Answering shows the paused question.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_new_answer_search_finds_each_row_that_shows_it(self) -> None:
+        # List 6010: a reply pill or a reply with no saved mark kept the row out of the search.
+        question = question_record.Question("Q1", NOW.isoformat(), "Does the check pass?", recipient=MORTY.id)
+        answer = question_record.Answer("The check passed.", NOW.isoformat())
+        waiting = question_record.Question("Q2", NOW.isoformat(), "Which cable?", recipient=MORTY.id)
+        base = self.add("Check the cable")
+        mark = frozenset({list_records.ItemMark.NEW_ANSWER})
+        asked = replace(base, item_type=list_records.ItemType.QUESTION, state=list_records.ItemState.NEW)
+        answered = (replace(question, answer=answer),)
+        items = (("a reply pill and the saved mark", asked, mark, (*answered, waiting)),
+                 ("a reply with no saved mark", base, list_records.NO_ITEM_MARKS, answered),
+                 ("no reply", base, list_records.NO_ITEM_MARKS, (question,)))
+        rows: list[list_page.ListRecord] = []
+        for number, (_, item, marks, questions) in enumerate(items, 1):
+            row = replace(item, number=number, marks=marks, questions=questions)
+            if questions[0].answer is not None:
+                reply = list_records.ItemChange(NOW, list_records.QuestionAnswered("Q1"), MORTY.name)
+                row = replace(row, unread_since=NOW, log=(*row.log, reply))
+            rows.append(list_page.ListRecord(MORTY.id, row))
+        with patch.object(list_page, "records", return_value=rows):
+            markup = self.render_card_fixture(self.root / "reviews", include_counts=False,
+                                              query=urlencode({"q": "New answer"})).decode()
+            shown: dict[str, tuple[bool, bool]] = {}
+            for number, (name, *_) in enumerate(items, 1):
+                body = markup.split(f'data-number="{number}"', 1)[1]
+                shown[name] = ("data-new-answer" in body.split("</tr>", 1)[0], not body.split(">", 1)[0].endswith(" hidden"))
+            self.assertEqual(shown, {"a reply pill and the saved mark": (True, True),
+                                     "a reply with no saved mark": (True, True), "no reply": (False, False)})
+            self.browser_row_expansion(r'''
+const input=document.querySelector('#list-search');
+const changed=new Promise(resolve=>input.addEventListener('filterchange',resolve,{once:true}));
+input.value='New answer';input.dispatchEvent(new Event('input'));
+await changed;
+for(const row of rows) check(row.hidden===!row.querySelector('.list-row [data-new-answer]'),
+ 'The search shows row '+row.dataset.number+' only with New answer.');
+check(rows.filter(row=>!row.hidden).length===2,'The search finds two rows.');
+check(rows.some(row=>!row.hidden && row.dataset.replyPill),'One found row has a reply pill.');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -731,7 +771,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         members = staff.snapshot()
         form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members,
                                        parking_label="", schedule=list_records.NoSchedule.UNSET, today=NOW,
-                                       routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
+                                       routing=the_list.ListQuestionRouting(members), unread_answers=frozenset(),
+                                       definition=workflow.FIXED)
         # List 1088: the words box and every button are one box; Ask question and Tell end its bottom bar.
         words = form.split('<div class="list-composer">', 1)[1]
         actions = words.split('<div class="list-actions">', 1)[1].split('<div class="list-tell">', 1)[0]
@@ -771,7 +812,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             list_page.feedback_form(
                 list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members, parking_label="",
                 schedule=list_records.NoSchedule.UNSET, today=NOW, routing=the_list.ListQuestionRouting(members),
-                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP)
+                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP, definition=workflow.FIXED)
             for item, *_ in cases
         ]
         expected = [(item.title, actions, suggested, tell, repair) for item, actions, suggested, tell, repair in cases]
@@ -853,7 +894,35 @@ document.body.append(result);
                 self.assertTrue(markup.startswith('<p>Check the result.</p><p>Run this command:</p>'))
                 self.assertIn('<pre><code>' + html.escape(command) + '</code></pre>', markup)
                 self.assertIn(page_frame.COPY_BUTTON, markup)
-        for source in ("Check the result.\n\nOpen https://example.org/preview.", "Run this command:",
+        for before, inline, after, below in (
+            ("Start Hana on the Mac with mac_run.sh and close it.\n\nRun this command:",
+             "grep -Fc 'Image publication failed' /tmp/mac_run_hana.log",
+             " It prints 0 after the repair.", "It prints 0 after the repair."),
+            ("Run this command:", "pwd", ".", ""),
+            ("On the Mac, run this command:", "pwd", "", ""),
+            ("(On the Mac, run this command:", "pwd", ".)", ")"),
+            ("Check `x`. Run this command:", command, ". Read `x`.", "Read `x`."),
+            ("Run this command:", "pwd", ", then open https://example.org/.", ", then open https://example.org/."),
+        ):
+            source = f"{before} `{inline}`{after}"
+            with self.subTest(source=source):
+                progress = list_page.ListProgress("", NOW, source, "")
+                block = '<div class="list-command">' + page_frame.copy_code_block(inline) + '</div>'
+                expected = list_page.item_text_html(before, paragraphs=True) + block
+                if below:
+                    expected += list_page.item_text_html(below, paragraphs=True)
+                self.assertEqual(progress.next_step_html(), expected)
+        self.assertEqual(list_page.ListProgress("", NOW, "Run this command:`pwd`", "").next_step_html(),
+                         list_page.ListProgress("", NOW, "Run this command: `pwd`", "").next_step_html())
+        for source in ("Run this command: `pwd`. Then run this command: `ls`.",
+                       "Run this command: `pwd`\n\nRun this command:",
+                       "~~~text\nRun this command: `pwd`\n~~~", "```text\nRun this command: `pwd`",
+                       "Run this command: `pwd`\n\n```text\nRun this command: `ls`\n```",
+                       "If you see `Please run this command:` press `Cancel`.",
+                       "If you see `Please run this command:`, press `Cancel`.",
+                       "Run this command: ``", "Run this command: `  `",
+                       "Run this command: `pwd\nls`", "Rerun this command: `pwd`",
+                       "Check the result.\n\nOpen https://example.org/preview.", "Run this command:",
                        "Run this command:\n\n ", "Run this command:\n\nprintf x\n\nRead the result.",
                        "Run this command:\n\nprintf x\n\nRun this command:\n\nprintf y"):
             with self.subTest(source=source):
@@ -2632,6 +2701,7 @@ window.fetch=async(_path,options={})=>{
                          changes={"state": list_records.ItemState.SCHEDULED, "schedule": sequence})
         _ = the_list.add(MORTY.id, "Set the time zone to Eastern time", owner=OTHER.id, source="nate",
                          changes={"state": list_records.ItemState.SCHEDULED, "schedule": one_time})
+        _ = the_list.update(MORTY.id, "L1", {"related_to": (2,)}, source="morty")
         first = list_records.ScheduledSeries(start, repeat_rule.parse("FREQ=DAILY"), limit)
         _ = the_list.add(MORTY.id, "Check the first run", owner=OWNER.id, source="nate",
                          changes={"state": list_records.ItemState.SCHEDULED, "schedule": first})
@@ -2730,10 +2800,18 @@ window.fetch=async(_path,options={})=>{
   const picker=form.querySelector('[data-later-menu]');
   if(picker.hidden) form.querySelector('[data-later-toggle]').click();
   const words=picker.querySelector('[data-schedule-words]');
+  const time=picker.querySelector('[data-later-time]');
+  time.focus();time.click();
+  const times=picker.querySelector('[data-later-times]');
+  check(times.matches(':popover-open'),'The time list opens.');
+  time.click();
   words.value='';
+  check(time.getAttribute('aria-label')==='Start time','The compact time has the name Start time.');
   words.dispatchEvent(new Event('input',{bubbles:true}));
+  check(!time.hasAttribute('aria-label') && time.labels[0].textContent==='Time','Parking names the field Time.');
+  check(!times.style.left && !times.style.top && !times.style.maxHeight,'Parking clears the compact position.');
   picker.querySelector('[value=park]').click();
-  const dialog=document.querySelector('.list-schedule-dialog[open]');
+  const dialog=document.querySelector('.schedule-dialog[open]');
   return {dialog,closePicker:()=>form.querySelector('[data-later-toggle]').click(),cancel:async()=>{
    const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
    dialog.querySelector('[data-cancel]').click();
@@ -2759,11 +2837,45 @@ window.fetch=async(_path,options={})=>{
 (() => {
  const form=openItem(1);
  form.querySelector('[data-later-toggle]').click();
+ window.date=form.querySelector('[data-schedule-date]');
+ window.calendarOpen=()=>form.querySelector('[data-calendar]').matches(':popover-open');
+ date.scrollIntoView({block:'center',behavior:'instant'});
+})();
+""")
+                answer = browser.command("Runtime.evaluate", {"returnByValue": True, "expression": """
+(() => {const box=date.getBoundingClientRect();return [box.x+box.width/2,box.y+box.height/2];})()"""}, session)
+                point = cast(list[float], cast(dict[str, object], answer["result"])["value"])
+                for open_calendar in ("true", "false", "true", "false"):
+                    self.title_mouse(browser, "mousePressed", point)
+                    self.title_mouse(browser, "mouseReleased", point)
+                    evaluate(f"check(calendarOpen()==={open_calendar},'A click on the date switches the calendar.');")
+                evaluate(r"""
+(async () => {
+ const form=recordDetails(row(1)).querySelector('[data-feedback-form]');
+ form.querySelector('[data-later-toggle]').click();
+ recordDetails(row(1)).querySelector('[data-sequence-number="2"] [data-list-linked-card]').click();
+ const overlay=document.querySelector('[data-list-linked-overlay]');
+ const card=overlay.closest('dialog');
+ overlay.querySelector('[data-later-toggle]').click();
+ const date=overlay.querySelector('[data-schedule-date]');
+ const escape=()=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+ date.click();
+ escape();
+ check(card.open && document.activeElement===date && !overlay.querySelector(':popover-open'),
+       'Escape closes the calendar and returns focus to the date.');
+ escape();
+ check(!card.open,'The second Escape closes the card.');
+ form.querySelector('[data-later-toggle]').click();
  const select=form.querySelector('[data-repeat]');
  check(select.value==='weekly','The saved weekly rule selects the weekly preset.');
  select.value='custom';select.dispatchEvent(new Event('change'));
- const dialog=document.querySelector('.list-schedule-dialog[open]');
+ const dialog=document.querySelector('.schedule-dialog[open]');
  check(dialog?.getAttribute('aria-label')==='Custom recurrence','Custom opens the editor.');
+ check(parseFloat(getComputedStyle(dialog).width)===26*parseFloat(getComputedStyle(document.documentElement).fontSize) &&
+  dialog.querySelector('input[value=date]').closest('label').textContent.trim()==='On a date',
+  'The List window keeps its width and its end date label.');
+ check(form.querySelector('[data-repeat-field]').checkVisibility() && select.labels[0].textContent==='Repeat',
+  'The List shows the Repeat label.');
  dialog.querySelector('[data-repeat-interval]').value='2';
  dialog.querySelector('[data-weekday="TH"]').click();
 })();
@@ -2772,7 +2884,7 @@ window.fetch=async(_path,options={})=>{
                                     {"width": 1024, "height": 1024, "deviceScaleFactor": 1, "mobile": False}, session)
                 evaluate(r"""
 (async () => {
- const dialog=document.querySelector('.list-schedule-dialog[open]');
+ const dialog=document.querySelector('.schedule-dialog[open]');
  const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
  await closed;
@@ -2783,7 +2895,10 @@ window.fetch=async(_path,options={})=>{
   check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight,
    'The schedule picker stays inside the viewport.');
   const instruction=picker.querySelector('[data-schedule-words]');
-  const calendar=picker.querySelector('[data-later-grid]');
+  const calendar=picker.querySelector('[data-schedule-date]');
+  const size=getComputedStyle(calendar).fontSize;
+  check(['[data-later-time]','[data-repeat]'].every(selector=>getComputedStyle(picker.querySelector(selector)).fontSize===size),
+   'The List date, time and repeat controls use the same font size.');
   const save=picker.querySelector('[value=park]');
   check(calendar.getBoundingClientRect().bottom<instruction.getBoundingClientRect().top,
    'The picker stacks the fields at this width.');
@@ -2799,7 +2914,7 @@ window.fetch=async(_path,options={})=>{
                 scope_proof = os.environ.get("LIST_PARK_SCOPE_PROOF")
                 if scope_proof:
                     evaluate("window.parkScopeProof=showParkScope(1);")
-                    capture_proof(".list-schedule-dialog[open]", Path(scope_proof))
+                    capture_proof(".schedule-dialog[open]", Path(scope_proof))
                     evaluate("parkScopeProof.cancel();")
                 evaluate(r"""
 (() => {
@@ -2814,7 +2929,7 @@ window.fetch=async(_path,options={})=>{
                     {"name": "prefers-reduced-motion", "value": "reduce"}]}, session)
                 evaluate(r"""
 (async () => {
- let dialog=document.querySelector('.list-schedule-dialog[open]');
+ let dialog=document.querySelector('.schedule-dialog[open]');
  const box=dialog.getBoundingClientRect();
  check(box.left>=0 && box.right<=innerWidth && box.top>=0 && box.bottom<=innerHeight,
   'The Custom dialog stays inside a phone viewport.');
@@ -2830,14 +2945,14 @@ window.fetch=async(_path,options={})=>{
  checkPicker(picker);
  form.querySelector('[data-later-toggle]').click();
  form.querySelector('[value=remove]').click();
- dialog=document.querySelector('.list-schedule-dialog[open]');
+ dialog=document.querySelector('.schedule-dialog[open]');
  check([...dialog.querySelectorAll('label:not([hidden])')].map(label=>label.textContent.trim()).join(',')===
   'This run,This and following runs,All runs','A later run offers all three scopes.');
  const cancelled=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
  await cancelled;
  openItem(3).querySelector('[value=remove]').click();
- dialog=document.querySelector('.list-schedule-dialog[open]');
+ dialog=document.querySelector('.schedule-dialog[open]');
  check(dialog.querySelector('[data-scope-following]').hidden,'The first run omits the following scope.');
  const firstRunClosed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
  dialog.querySelector('[data-cancel]').click();
@@ -2940,8 +3055,15 @@ window.scheduleChecks=(async function*(){
  const words=form=>form.querySelector('[data-schedule-words]');
  const edit=control=>control.dispatchEvent(new Event('input',{bubbles:true}));
  const pickDate=(form,date)=>{
-  form.querySelector('[data-later-month-step="1"]').click();
-  form.querySelector('[data-date="'+date+'"]').click();
+  const calendar=form.querySelector('[data-calendar]');
+  if(!calendar.matches(':popover-open')) form.querySelector('[data-schedule-date]').click();
+  const click=selector=>{
+   const button=calendar.querySelector(selector);
+   check(button.checkVisibility() && !button.disabled,'The calendar must show an active button for '+selector);
+   button.click();
+  };
+  click('[data-later-month-step="1"]');
+  click('[data-date="'+date+'"]');
  };
  const waitForSave=async(form,save,scope,{lost=false,date,instruction,rule,repeatZone,refusal,
                                         advanceRun=false,reason,laterWords}={})=>{
@@ -2968,7 +3090,7 @@ window.scheduleChecks=(async function*(){
   });
   save.click();
   if(scope){
-   const dialog=document.querySelector('.list-schedule-dialog[open]');
+   const dialog=document.querySelector('.schedule-dialog[open]');
    const selected=dialog.querySelector('[value='+scope+']');
    check(!selected.disabled,'The requested scope is available.');
    selected.click();
@@ -3020,6 +3142,37 @@ window.scheduleChecks=(async function*(){
   if(form.querySelector('[data-later-custom]').hidden) form.querySelector('[data-later-choose]').click();
   form.elements.until.value='2026-11-30T09:00';edit(form.elements.until);
   words(form).value=task;edit(words(form));
+  if(number===6){
+   const time=form.querySelector('[data-later-time]');
+   const date=form.querySelector('[data-schedule-date]');
+   const move=step=>form.querySelector('[data-later-month-step="'+step+'"]').click();
+   date.click();
+   for(let month=0;month<4;month++) move(1);
+   form.querySelector('[data-date="2027-03-14"]').click();
+   time.value='02:30';edit(time);
+   check(form.querySelector('[value=park]').disabled &&
+    form.querySelector('[data-schedule-status]').textContent==='This time does not exist on this date.',
+    'The List editor must refuse the skipped hour.');
+   const zone=form.querySelector('[data-schedule-zone]'),summary=form.querySelector('[data-later-summary]');
+   date.click();
+   for(let month=0;month<8;month++) move(1);
+   form.querySelector('[data-date="2027-11-07"]').click();
+   time.value='01:30';edit(time);
+   check(!form.querySelector('[value=park]').disabled &&
+    zone.textContent==='GMT-04 (this time occurs twice; the first is used)','A repeated time names the instant that it uses.');
+   date.click();
+   for(let month=0;month<12;month++) move(-1);
+   form.querySelector('[data-date="2026-11-16"]').click();
+   time.value='09:00';edit(time);
+   check(form.querySelector('[value=park]').disabled && summary.textContent==='Select a time in the future.' &&
+    zone.textContent==='GMT-05','The List editor gives the reason for a past time.');
+   time.value='1';edit(time);
+   check(form.querySelector('[value=park]').disabled && summary.textContent==='Type a 24-hour time, for example 09:00.',
+    'The List editor gives the reason for an incomplete time.');
+   date.click();
+   form.querySelector('[data-date="2026-11-30"]').click();
+   time.value='09:00';edit(time);
+  }
   if(task){
    const select=form.querySelector('[data-repeat]');
    check([...select.options].map(option=>option.textContent).join('|')===
@@ -3027,7 +3180,7 @@ window.scheduleChecks=(async function*(){
     'The repeat options follow the picked date.');
    select.value=repeat;select.dispatchEvent(new Event('change'));
    if(repeat==='custom'){
-    const dialog=document.querySelector('.list-schedule-dialog[open]');
+    const dialog=document.querySelector('.schedule-dialog[open]');
     const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
     dialog.querySelector('[data-repeat-interval]').value='2';
     dialog.querySelector('[data-weekday="TH"]').click();
@@ -3106,8 +3259,12 @@ window.scheduleChecks=(async function*(){
   if(options.date || options.instruction || options.repeat || (action==='park' && options.advanceRun)){
    form.querySelector('[data-later-toggle]').click();
    const select=form.querySelector('[data-repeat]');
-   if(options.savedLabel)
+   if(options.savedLabel){
     check(select.selectedOptions[0].textContent===options.savedLabel,'Repeat shows the saved rule.');
+    const custom=form.querySelector('[data-edit-custom]');
+    check(custom.checkVisibility()===options.savedLabel.startsWith('Custom') &&
+     custom.textContent==='Edit custom repeat','A custom rule shows its edit button.');
+   }
    if(options.wall){form.elements.until.value=options.wall;edit(form.elements.until);}
    else if(options.date) pickDate(form,'2026-12-01');
    if(options.label)
@@ -3119,7 +3276,7 @@ window.scheduleChecks=(async function*(){
    if(options.repeat){
     select.value=options.repeat;select.dispatchEvent(new Event('change'));
     if(options.repeat==='custom'){
-     const dialog=document.querySelector('.list-schedule-dialog[open]');
+     const dialog=document.querySelector('.schedule-dialog[open]');
      const closed=new Promise(resolve=>dialog.addEventListener('close',resolve,{once:true}));
      dialog.querySelector('[data-done]').click();
      await closed;
@@ -5203,7 +5360,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
             checked.set()
             raise OSError("Producer offline")
 
-        with (patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", 0.01),
+        with (patch.object(the_list, "_list_producer_check_wait_seconds", return_value=0.01),
               patch.object(session_pane, "session_place", side_effect=slow_place) as place):
             for _ in range(2):
                 self.assertIn(b'aria-label="Ask question, dwight"', self.render_card_fixture(root, include_counts=False))
@@ -5211,7 +5368,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
             place.assert_called_once_with(DWIGHT.current_session)
             release.set()
             self.assertTrue(checked.wait(TEST_HANG_GUARD_SECS))
-            with patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", TEST_HANG_GUARD_SECS):
+            with patch.object(the_list, "_list_producer_check_wait_seconds", return_value=TEST_HANG_GUARD_SECS):
                 self.assertIn(b'aria-label="Ask question, morty"', self.render_card_fixture(root, include_counts=False))
             place.assert_called_once_with(DWIGHT.current_session)
 
@@ -5633,6 +5790,65 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
  }
 """)
 
+        approval = list_records.load(MORTY.id, item.id)
+        ask = the_list.save_message(MORTY.id, item.id, sender=list_exchange.Nate.USER,
+                                    action=list_exchange.ConversationAction.ASK, request="size",
+                                    words="Will it fit?", recipient=DWIGHT.id)
+        assert ask is not None
+        reply = the_list.save_message(MORTY.id, item.id, sender=DWIGHT.id,
+                                      action=list_exchange.ConversationAction.REPLY, request="fit",
+                                      words="Yes.", reply_to=ask.message.id)
+        assert reply is not None
+        returned = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source="nate")
+        self.assertTrue(list_records.unread_answer_ids(returned))
+        store = list_records.item_store(MORTY.id)
+        model = list_settings.Model
+        list_settings.write_model(store.folder(), model.NEW)
+        work = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, work.id, OWNER, "Which color?", waits=True, request="color")
+        work = list_records.load(MORTY.id, work.id)
+        native = replace(item, conversation=None)
+        conversation = the_list.message_conversation(item, MORTY.id)
+        assert conversation is not None
+        cases: tuple[tuple[str, list_settings.Model, list_records.ListItem, bool], ...] = (
+            ("work", model.NEW, work, True),
+            ("old work", model.OLD, work, False),
+            ("native", model.NEW, native, True),
+            ("parked native", model.NEW, replace(native, parked_until=returned.parked_until), False),
+            ("closed native", model.NEW, replace(native, state=list_records.ItemState.CLOSED, closed=NOW,
+                                                 closing_words="The team no longer needs a layout decision."), False),
+            ("parked approval", model.NEW, replace(approval, parked_until=returned.parked_until), True),
+            ("conversation", model.NEW, replace(item, conversation=conversation), True),
+            ("parked unread reply", model.NEW, returned, True),
+        )
+        for case, setting, record, expected in cases:
+            with self.subTest(case=case):
+                list_settings.write_model(store.folder(), setting)
+                with store.locked():
+                    the_list.save_item(store, record)
+                entry = list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, record.id))
+                markup = list_page.render(root, include_counts=False, query="show=question").decode()
+                row = re.search(rf'<tbody data-list-item[^>]+data-number="{record.number}"[^>]*>', without_scripts(markup))
+                visible = row is not None and " hidden" not in row[0]
+                self.assertEqual(visible, expected)
+                attributes: dict[str, str] = {
+                    match[1]: match[2] for match in re.finditer(r'data-([\w-]+)="([^"]*)"', row[0] if row else "")
+                }
+                chip = list_page.ListChip(attributes.get("reply-chip", "closed") or attributes["state"].lower())
+                self.assertEqual(list_page.has_question_to_me(
+                    entry, parked=attributes.get("parked") == "true", chip=chip,
+                    open_ask=attributes.get("open-ask") == "true"), visible)
+                self.browser_actions(markup, "", """
+<script>
+document.querySelector('#filter-show-all').click();
+document.querySelector('#filter-show-question').click();
+const target=document.querySelector('[data-list-item][data-number="NUMBER"]');
+const result=document.createElement('p');
+result.id='probe-results';
+result.textContent=JSON.stringify(Boolean(target && !target.hidden)===EXPECTED ? [] : ['Questions to me']);
+document.body.append(result);
+</script>""".replace("NUMBER", str(record.number)).replace("EXPECTED", json.dumps(visible)), reduced_motion=True)
+
     def test_the_show_row_shows_question_chips_where_a_question_can_be(self) -> None:
         # nate, List 1037: with another Type, the Show row still shows a question chip that holds an item.
         _ = self.studio_team_question()
@@ -5678,7 +5894,7 @@ window.fetch=url=>new Promise(resolve=>{if(url!=='/console/for-you.html') replie
                     reply = list_page.item_reply(item, parked=False, unread_reply=False, open_question=False,
                                                  open_ask=False, agent_question=True)
                     self.assertIs(reply.chip, list_page.ListChip.QUESTION)
-                    pills = list_page.item_state_badges(item, reply.state_pill)
+                    pills = list_page.item_state_badges(item, reply.state_pill, definition=workflow.FIXED)
                     label = "Question"
                     if state is not list_records.ItemState.DELIVERED and (mark is marks.BLOCKED or mark is marks.PAUSED):
                         label = mark.value

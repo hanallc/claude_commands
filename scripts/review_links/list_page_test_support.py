@@ -33,13 +33,13 @@ from scripts.lib.user_zone import user_zone
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import (change_review, delivery_state, investigation, list_exchange, record_store, repeat_rule,
-                                staff, the_list, update_registration)
+                                staff, the_list, update_registration, workflow)
 from scripts.review_links import list_question_delivery
 from scripts.review_links import console, list_page, serve, settings_page, staff_names, studio_cache, studio_page
 from scripts.review_links import (answer_sources, change_browser, change_page, new_item_dialog, question_answers,
                                   question_record)
 from scripts.review_links import review_actions, review_items, review_page, review_submissions, send_hold
-from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox
+from scripts.review_links.browser_test_support import Chrome, MarionetteFirefox, firefox_probe_results, shared_firefox, write_workflow_fixture
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_serve import HandlerCalls, new_item_notice_log, read_new_item_notices
 from scripts.statusline import rebuild_row
@@ -111,14 +111,14 @@ def rows_with_fixture_cards[**P](
         item = entry.item
         links = fields["links"]
         schedule = fields["schedule"]
-        parking_label = list_page.field_html("parked_until", item.parked_until, today, names) if fields["parked"] else ""
+        parking_label = list_page.field_html("parked_until", item.parked_until, today, names, definition=workflow.FIXED) if fields["parked"] else ""
         body = list_page.details(
             entry, today, secret, reviews, names, fields["visibility"], fields["replies"],
             parking_label=parking_label, schedule=schedule, mark=fields["mark"],
             progress=list_page.item_progress(item, names, schedule),
             routing=list_page.list_routing(names.members, conf.read("review_links")),
-            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret),
-            change_keys=fields.get("change_keys", frozenset()), links=links,
+            linked_items=list_page.sequence_html(entry, links.group(item, today), names.members, secret, definition=workflow.FIXED),
+            change_keys=fields.get("change_keys", frozenset()), links=links, definition=workflow.FIXED,
         )
         revision = list_page.detail_revision(item, body, secret)
         start, end, _ = row.rpartition("</td></tr></tbody>")
@@ -285,6 +285,7 @@ class ListPageFixture(unittest.TestCase):
         config.mkdir()
         _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
+        write_workflow_fixture(config)
         _ = (config / "statusline.conf").write_text(
             "role.showrunner=#a379fd\nrole.unit-director=#ffaf02\n"
             + "role.producer=#90fe42\nrole.worker=#ff0404\n")
@@ -509,14 +510,15 @@ class ListPageFixture(unittest.TestCase):
 
         class Handler(serve.ReviewLinksHandler):
             @override
-            def studio_response(self, page: studio_cache.StudioPage, delivery: bool, request_started: float,
-                                *, conditional: bool, seen: str) -> None:
+            def studio_response(self, shown: studio_cache.StudioPage | studio_cache.OldStudioPage, delivery: bool,
+                                request_started: float, *, conditional: bool, seen: str) -> None:
+                page = shown.page if isinstance(shown, studio_cache.OldStudioPage) else shown
                 previous = page.previous.etag if isinstance(page.previous, studio_cache.PreviousStudioRender) else ""
                 refresh_trace.append(
                     f"{self.path} requested {self.headers.get('If-None-Match')} "
                     + f"delta {self.headers.get(studio_page.DELTA_HEADER)}. Current {page.etag}. Previous {previous}."
                 )
-                super().studio_response(page, delivery, request_started, conditional=conditional, seen=seen)
+                super().studio_response(shown, delivery, request_started, conditional=conditional, seen=seen)
 
             @override
             def send_encoded_response(self, status: int, content: bytes, content_type: str,
@@ -587,8 +589,10 @@ class ListPageFixture(unittest.TestCase):
                     finally:
                         chrome.navigate("about:blank")
                 else:
-                    with self.firefox().single_origin_page(destination, 1440, 960, reduced_motion=True):
-                        self.assertTrue(complete.wait(20), "Firefox did not report the Studio refresh.")
+                    firefox = self.firefox()
+                    with firefox.single_origin_page(destination, 1440, 960, reduced_motion=True):
+                        if not complete.wait(20):
+                            self.fail(firefox.probe_failure("Firefox did not report the Studio refresh."))
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
@@ -611,11 +615,11 @@ class ListPageFixture(unittest.TestCase):
                 if complete is None:
                     browser.wait_for_load(destination)
                 elif not complete.wait(45):
-                    raise TimeoutError("Firefox did not report the page result")
+                    raise TimeoutError(browser.probe_failure("Firefox did not report the page result."))
                 if path is not None:
                     browser.screenshot(path)
         except (OSError, RuntimeError) as error:
-            raise RuntimeError(f"Firefox could not show {destination}") from error
+            raise RuntimeError(f"Firefox could not show {destination}. {error}") from error
         return subprocess.CompletedProcess(destination, 0, "", "")
 
     def firefox_probe(self, page: bytes, *, window_size: tuple[int, int] | None = None) -> list[list[str]]:
@@ -964,7 +968,7 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
   form().querySelector('[value="remove"]').click();
   if(testCase==='scoped' || closed){
    const scope=closed ? 'this' : 'all';
-   const dialog=document.querySelector('.list-schedule-dialog[open]');
+   const dialog=document.querySelector('.schedule-dialog[open]');
    dialog.querySelector('[value="'+scope+'"]').click();
    dialog.querySelector('[data-done]').click();
    await studioUntil(()=>post,'Remove sends the chosen scope.');
@@ -1600,6 +1604,11 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         _ = browser.command("Emulation.setEmulatedMedia",
             {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]}, browser.session)
         browser.navigate(origin + studio_page.PAGE_PATH + fragment)
+        # A page load can show a kept page first. Wait for the current version.
+        loaded = browser.command("Runtime.evaluate", {"expression": """(async()=>{
+ while(document.querySelector('[data-studio-old]')) await new Promise(resolve=>setTimeout(resolve,25));
+})()""", "awaitPromise": True, "returnByValue": True}, browser.session)
+        self.assertNotIn("exceptionDetails", loaded, loaded)
 
     def studio_review_check(self, steps: str) -> None:
         browser = self.chrome()
@@ -1682,9 +1691,9 @@ result.id='probe-results';result.textContent=JSON.stringify(failures);document.b
         loads = "const linkedChangeLoads=new WeakMap();"
         loaded = "if(slot.dataset.session===String(session)) delete slot.dataset.session;"
         change_key = "const key=card.dataset.studioChange;"
-        saving = "    card.dataset.changeSaving='true';"
+        saving = "    pendingChangeVerdicts.set(key,action);"
         unconfirmed = "unconfirmed:showNotice,undone:showNotice,"
-        finish = "    quick.forEach(control=>control.disabled=false);\n    refreshAfterListSave(refresh);"
+        finish = "     form.syncSendLabels?.();\n    }\n    refreshAfterListSave(refresh);"
         refresh_ready = "restorePictureDeletes();"
         for original in (refresh, loads, loaded, change_key, saving, unconfirmed, finish, refresh_ready):
             self.assertIn(original, list_page.SCRIPT)
@@ -1704,7 +1713,8 @@ document.addEventListener('click',()=>delete window.fixturePendingChange,true);
     if(action) fixtureUnconfirmedVerdict={key,action,view};
     showNotice(reason);
    },undone:showNotice,""", 1)
-                  .replace(finish, r"""    quick.forEach(control=>control.disabled=false);
+                  .replace(finish, r"""     form.syncSendLabels?.();
+    }
     const refreshed=refreshAfterListSave(refresh);
     const finishChange=()=>{
      if(window.fixturePendingChange===fixtureChange) delete window.fixturePendingChange;
@@ -1785,12 +1795,14 @@ window.fixtureRefreshList=async()=>{
  const thumb=(number,action)=>change(number).querySelector('[data-change-verdict="'+action+'"]');
  const heading=()=>document.querySelector('.list-changes>h3').textContent;
  const state=()=>row(1).dataset.state;
- const ready=(condition,label,pending=window.fixturePendingChange)=>{
-  if(condition()) return Promise.resolve();
-  const complete=pending ? new Promise(resolve=>{
-   pending.addEventListener('fixture-change-finished',()=>resolve('The change finished without '+label+'.'),{once:true});
-  }) : new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000));
-  return until(condition,complete);
+ const ready=async(condition,label,pending=window.fixturePendingChange)=>{
+  // A verdict shows at the press, so a wait for the saved result starts after the change finishes.
+  if(pending){
+   await new Promise(resolve=>pending.addEventListener('fixture-change-finished',resolve,{once:true}));
+   if(!condition()) throw new Error('The change finished without '+label+'.');
+  }
+  if(condition()) return;
+  await until(condition,new Promise(resolve=>setTimeout(()=>resolve('Timed out: '+label),8000)));
  };
  const press=(number,action,text)=>{
   const control=button(number,action);
@@ -2322,7 +2334,7 @@ window.fixtureRefreshList=async()=>{
                                 schedule: list_page.DisplayedSchedule = list_records.NoSchedule.UNSET) -> str:
         progress = list_page.item_progress(entry.item, names, schedule)
         return list_page.detail_panel(entry, sections, today, names, list_page.UnreadItemReplies({identity: today for identity in unread_answers}),
-                                      progress, schedule=schedule)
+                                      progress, schedule=schedule, definition=workflow.FIXED)
 
     def legacy_log(self, *lines: str) -> str:
         item = self.add("Keep the original log")
@@ -2368,7 +2380,7 @@ window.fixtureRefreshList=async()=>{
         _ = self.enterContext(patch.object(the_list, "now", return_value=NOW))
         _ = self.enterContext(patch.object(time, "time", return_value=NOW.timestamp()))
         _ = self.enterContext(patch.object(list_page, "_list_producer_availability", the_list.ListProducerAvailabilityCache()))
-        _ = self.enterContext(patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", TEST_HANG_GUARD_SECS))
+        _ = self.enterContext(patch.object(the_list, "_list_producer_check_wait_seconds", return_value=TEST_HANG_GUARD_SECS))
         _ = self.enterContext(patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False)))
         # The tests of the Closed rows run with the Settings switch on; StudioClosedSwitchTests turn it off.
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=True))
@@ -2818,7 +2830,8 @@ window.fixtureRefreshList=async()=>{
  };
  repairButton().click();
 """)
-                self.studio_wait("document.querySelector('[data-send-undo] button') && repairRow().hasAttribute('data-send-held')")
+                self.studio_wait("document.querySelector('[data-send-undo] button') && repairRow().dataset.state==='Working' && "
+                                 + "!repairRow().hasAttribute('data-send-held')")
                 _ = self.studio_evaluate("document.querySelector('[data-send-undo] button').click()")
                 self.studio_wait("document.querySelector('[data-send-undo]').textContent.includes('Checking the result')")
                 self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
@@ -3138,7 +3151,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   }
   if(query.has('words-status')){
    wordsStatusRequests.push(query);
-   return new Promise(resolve=>{finishWordsStatus=result=>resolve({ok:true,json:async()=>result});});
+   return new Promise(resolve=>{finishWordsStatus=result=>resolve({ok:true,status:200,json:async()=>result});});
   }
   if(query.has('item-state')){
    const key=query.get('keeper')+'/'+query.get('item-state');
@@ -3418,8 +3431,8 @@ function until(condition,message,handled){
    const receipt=await fetch(firstDeliveryStatus);
    const first=await receipt.json();
    if(!receipt.ok || first.priority_request!==topRequests.at(-1) || first.priority_outcome!=='saved' ||
-      first.words_receipt!==true || first.words_delivery!=='unconfirmed')
-    throw new Error('The initial delivery did not leave saved words to retry.');
+      first.words_receipt!==true || first.words_delivery!=='failed' || !first.send_failure)
+    throw new Error('The initial delivery did not leave saved words to retry. Status: '+first.words_delivery);
   }
   function pressRetry(){
    const next=finishedRetries+1;
@@ -3654,7 +3667,7 @@ async function applyActionWords(""", 1)
                 browser = self.firefox()
                 with browser.page(f"http://127.0.0.1:{server.server_port}/proof", 1440, 900):
                     if not complete.wait(45):
-                        self.fail(f"Firefox did not report the result. {browser.script('return document.title;', [])}")
+                        self.fail(browser.probe_failure("Firefox did not report the result."))
                 self.assertEqual(results, [[]])
             finally:
                 release_write.set()

@@ -24,6 +24,8 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - `verbose`: brief and gate each phase; bounded `auto` controls temporarily remove
   the per-phase stops without removing the briefings.
 - Free text amends or narrows the selected work.
+- In a sequenced plan, each phase represents one List item. Use the item number as the phase ID.
+  The List holds its state and selects the next item. See “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
 - `single` and `verbose` are mutually exclusive.
 
 
@@ -275,6 +277,8 @@ The closed list:
   If you have no showrunner and a refusal stops work, file the For you question.
   For a Go, have the item's producer open the ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+  As the owner, open a choice with
+  `the_list.py ask LN --kind choice --target "<staff id>" --what "Which view?" --why "The report has two views." --then "We update the report." --answer "Keep" --answer "Undo"`.
   The ask waits in the Studio. Send no push for it.
   An update to an earlier user push on the same subject reuses that push's `--key`,
   so silence keeps only the newest. A `--need blocked` push with a live earlier one

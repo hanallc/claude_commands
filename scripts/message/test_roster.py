@@ -249,6 +249,8 @@ class RosterTests(unittest.TestCase):
         ]
         self.addCleanup(pane_patches.clear)
         self._complete_roster()
+        self._herdr_process(991098, 1, ["codex", "resume", "eaa2b2bc-f66c-5ac8-98a1-ed9d5a1eb539"],
+                            CODEX_HOME=str(self.root.parent))
         self._herdr_process(991099, 0, ["herdr", "--session", "native", "server"])
         self._herdr_process(991100, 991099, ["claude"], HERDR_PANE_ID="w1:p1", SHOWRUNNER_UNIT="alpha", SHOWRUNNER_UNIT_ID="unit-one")
 
@@ -328,6 +330,11 @@ class RosterTests(unittest.TestCase):
                 else:
                     pane = f"w1:p{len(self.pane_world.locations) + 10}"
                     self.pane_world.add(child, pane, family="codex")
+                pid, _, argv = self.pane_world.foreground[pane]
+                fake_herdr.write_argv(self.pane_world.process_root, pid, argv)
+                account_home = codex_home or self.root / "codex-home"
+                _ = (self.pane_world.process_root / str(pid) / "environ").write_bytes(
+                    os.fsencode(f"CODEX_HOME={account_home}"))
                 self.pane_world.locations[pane]["agent_status"] = "working" if entry.get("status") == "running" else "idle"
             role = entry.get("role")
             if role in staff.WORKER_ROLES:
@@ -642,6 +649,35 @@ class RosterTests(unittest.TestCase):
             else entry.reach.address if isinstance(entry.reach, roster.Messageable)
             else f"review:{entry.assignment.slot}" if isinstance(entry.assignment, roster.WorkerAssignment) else ""
         ): entry for entry in found.entries}
+
+    def test_fresh_client_cannot_claim_a_stale_thread_by_folder(self) -> None:
+        self._herdr_process(991097, 1, ["codex"], CODEX_HOME=str(self.root.parent))
+        stale = codex_daemon.DaemonSession("stale", str(self.home), "idle", user_thread=True)
+        live = replace(self._daemon_sessions()[1], user_thread=True)
+        with mock.patch.object(codex_daemon, "loaded_sessions", return_value=[live, stale]):
+            for readable in (True, False):
+                with self.subTest(readable=readable):
+                    if not readable:
+                        link = Path(os.environ["HERDR_PROC"]) / "991097/cwd"
+                        link.unlink()
+                        link.mkdir()
+                    found = roster.roster(os.environ, roster.ThisMachine())
+                    entry = next(row for row in found.entries if row.thread == roster.CodexThread("stale"))
+                    self.assertEqual(entry.reach, roster.Messageable("codex:stale"))
+                    self.assertTrue(any(isinstance(warning, roster.CodexClientWarning) for warning in found.warnings))
+
+    def test_other_resume_claim_leaves_a_stale_thread_messageable(self) -> None:
+        self._herdr_process(991097, 1, ["codex", "resume", "00000000-0000-4000-8000-000000000012"],
+                            CODEX_HOME=str(self.root.parent))
+        stale = codex_daemon.DaemonSession("stale", str(self.home), "idle", user_thread=True)
+        live = replace(self._daemon_sessions()[1], user_thread=True)
+        with mock.patch.object(codex_daemon, "loaded_sessions", return_value=[live, stale]):
+            found = roster.roster(os.environ, roster.ThisMachine())
+        reaches = {entry.thread.thread_id: entry.reach for entry in found.entries
+                   if isinstance(entry.thread, roster.CodexThread)}
+        self.assertEqual(reaches[live.thread_id], roster.Messageable(f"codex:{live.thread_id}"))
+        self.assertEqual(reaches["stale"], roster.Messageable("codex:stale"))
+        self.assertTrue(any(isinstance(warning, roster.CodexClientWarning) for warning in found.warnings))
 
     def test_codex_session_without_a_staff_row_is_freestanding_and_lists_successfully(self) -> None:
         result, _, errors = self._run_main("--json")
@@ -2834,6 +2870,27 @@ class RosterTests(unittest.TestCase):
 
         self.assertEqual(result.entries, [first, last])
         self.assertEqual(result.problems, ["mac: roster snapshot entry 2: snapshot needs string status"])
+
+    def test_snapshot_keeps_waiting_codex_threads_for_older_peers(self) -> None:
+        attached = replace(self._entry("attached", "freestanding", "codex:attached"), kind="codex",
+                           session=roster.NoClaudeSession(), thread=roster.CodexThread("attached"))
+        waiting = replace(attached, name="waiting", thread=roster.CodexThread("waiting"),
+                          reach=roster.WaitingForCodexClient("codex:waiting"))
+        snapshot = roster.RosterSnapshot(roster.Roster([attached, waiting], []))
+        encoded = snapshot.encode()
+        document = cast(dict[str, object], json.loads(encoded))
+        rows = cast(list[roster.SnapshotEntry], document["entries"])
+        self.assertEqual(rows[1]["reach"], {"tag": "Messageable", "address": "codex:waiting"})
+        self.assertEqual(document.pop("waiting_for_codex_client"), [1])
+        older = roster.RosterSnapshot(roster.Roster([
+            attached, replace(waiting, reach=roster.Messageable("codex:waiting"))], []))
+        self.assertEqual(json.loads(older.encode()), document)
+        for decode in (roster.RosterSnapshot.decode, roster.RosterSnapshot.decode_peer):
+            self.assertEqual(decode(encoded), snapshot)
+            self.assertEqual(decode(json.dumps(document)), older)
+            for invalid in (1, [True], [-1], [2], ["1"]):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    _ = decode(json.dumps({**document, "waiting_for_codex_client": invalid}))
 
     def test_snapshot_round_trips_every_relationship_reach_thread_and_session_state(self) -> None:
         base = self._entry("base", "freestanding", "session:base")

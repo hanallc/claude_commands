@@ -562,14 +562,6 @@ ENTRIES = (
             "free": "140.0 GiB", "floor": "150.0 GiB",
             "recommendation": "Review ~/old-output first (recommended): deleting it frees 26.0 GiB, which covers the 10.0 GiB shortfall."})),
         purpose="A low-disk alert recommends one folder for natedev review."),
-    # Current disk-floor.nix: alertGib=150, build floor=300 GiB.
-    PushText("nixos.disk_low", "disk_floor", "note", "Builds need more disk space",
-        ActionTemplate("In a terminal on natedev, delete {shortfall} GiB of personal files you no longer need."),
-        "The natedev computer has {free} GiB free on its main disk. Builds need 300 GiB. "
-        + "Automated cleanup could not restore that space; builds may fail until you free more.",
-        (PushExample("typical", {"free": "149", "shortfall": "151"}),
-         PushExample("no_free_space", {"free": "0", "shortfall": "300"})),
-        purpose="Cleanup did not free enough disk on natedev. Delete your files."),
     # GPU watch examples use the Xid codes in the user's 2026-10-30 alert request.
     PushText("nixos.gpu_stopped", "gpu", "decision", "natedev GPU stopped",
         ActionTemplate("Restart natedev."),

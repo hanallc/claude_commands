@@ -72,11 +72,12 @@ HOLD_REVIEW_REFRESH = r"""
   }
   return original(path,options);
  };
- const checkSaved=async(card,button)=>{
+ const checkSaved=async(card,button,inPlace)=>{
   button.click();
   await refreshing;
   try{
-   check(card.isConnected && !card.getClientRects().length,'The old card stays hidden during the read.');
+   check(card.isConnected && Boolean(card.getClientRects().length)===inPlace,
+         'The old card '+(inPlace ? 'stays in its place' : 'stays hidden')+' during the read.');
    button.click();
    check(posts===1,'A second press cannot repeat the save.');
   }finally{release();}
@@ -157,7 +158,7 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(self.firefox_probe(markup.replace('</body>', probe+'</body>').encode()), [[]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_linked_verdict_stays_hidden_until_the_new_card_arrives(self) -> None:
+    def test_linked_verdict_stays_in_place_until_the_new_card_arrives(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
         with self.studio_linked_changes_fixture():
             self.check_studio_linked_changes(r"""
@@ -166,7 +167,7 @@ class ListPageTests(ListPageFixture):
  const replacement=url=>url.pathname===location.pathname && !url.search;
  const save=(path,options)=>original(path,options);
 """ + HOLD_REVIEW_REFRESH + r"""
- await checkSaved(change(1),thumb(1,'works'));
+ await checkSaved(change(1),thumb(1,'works'),true);
  await until(()=>thumb(1,'works')?.getAttribute('aria-pressed')==='true');
  check(change(1).getClientRects().length,'The refreshed change shows the saved verdict.');
 """)
@@ -186,7 +187,7 @@ class ListPageTests(ListPageFixture):
  const button=ask(),form=button.form;
  form.elements.feedback.value='Can the wide layout fit?';
  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
- await checkSaved(form,button);
+ await checkSaved(form,button,false);
  await until(()=>ask()?.getClientRects().length);
  check(ask().form!==form,'The new form replaces the submitted form.');
 """)
@@ -248,12 +249,49 @@ class ListPageTests(ListPageFixture):
  words.dispatchEvent(new Event('input',{bubbles:true}));
  for(const action of ['not works','works']){
   submit(action);
-  check(!row.getClientRects().length,action+' hides the delivery before the reply.');
+  if(action==='works') check(!row.getClientRects().length,'Works hides the delivery before the reply.');
+  else check(row.getClientRects().length && row.dataset.state==='Working',
+             'Not fixed shows Working in its place before the reply.');
   finishPost({reason:action+' failed.'});
   await changed(()=>row.getClientRects().length && !form.dataset.sending);
   check(row.dataset.state==='Delivered' && row.textContent.includes(action+' failed.'),action+' restores the delivery.');
   check(words.value==='Keep the menu open.',action+' keeps the draft.');
  }
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_words_for_the_producer_keep_the_item_in_its_place(self) -> None:
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ const words=form.elements.words,pill=()=>row.querySelector('[data-label="State"] .list-state').textContent;
+ const before=pill();
+ for(const [filter,action] of ['all','working'].flatMap(name=>[[name,'question'],[name,'tell']])){
+  show(filter);
+  check(row.getClientRects().length,filter+' shows the item before the press.');
+  words.value='Which check passed?';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit(action);
+  check(row.getClientRects().length && pill()==='Answering',action+' shows Answering in its place before the reply.');
+  check(!words.getClientRects().length,action+' hides the submitted words.');
+  finishPost({reason:action+' failed.'});
+  await changed(()=>row.textContent.includes(action+' failed.') && !form.dataset.sending);
+  check(row.getClientRects().length && pill()===before,action+' restores the state after a refusal.');
+  check(words.getClientRects().length && words.value==='Which check passed?',action+' keeps the draft.');
+ }
+""", reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_words_for_a_needs_me_item_leave_the_list_at_the_press(self) -> None:
+        _ = the_list.add(MORTY.id, "Choose the menu", owner=OWNER.id, source="nate",
+                         changes={"state": list_records.ItemState.WORKING,
+                                  "marks": frozenset({list_records.ItemMark.NEEDS_ME})})
+        self.browser_action_sequence(WAIT_FOR_LIST_CHANGE + r"""
+ const words=form.elements.words;
+ words.value='Use the short menu.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ submit('question');
+ check(!row.getClientRects().length,'The item leaves Needs me before the reply.');
+ finishPost({reason:'Disk full.'});
+ await changed(()=>row.getClientRects().length && row.textContent.includes('Disk full.'));
 """, add_item=False, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -315,9 +353,9 @@ class ListPageTests(ListPageFixture):
  await openChange(5);
  const card=change(5),words=button(5,'feedback').form.elements.feedback;
  press(5,'feedback','Keep this draft.');
- check(posts===1 && !card.getClientRects().length,'Feedback leaves before the reply.');
+ check(posts===1 && card.getClientRects().length,'The change stays in its place before the reply.');
  reply();
- await until(()=>card.getClientRects().length && card.querySelector('[data-change-notice]').textContent.includes('Disk full.'));
+ await until(()=>card.querySelector('[data-change-notice]').textContent.includes('Disk full.'));
  check(words.value==='Keep this draft.','The failed feedback keeps the draft.');
 """)
 
@@ -780,7 +818,7 @@ class ListPageTests(ListPageFixture):
             with self.subTest(destination=destination):
                 self.browser_action_sequence("const destination=" + json.dumps(destination) + r""";
  const search=document.getElementById('list-search');
- const next=document.querySelector('[data-number="2"] .list-toggle');
+ const next=document.querySelector('[data-number="2"] [data-wait-title]');
  const all=document.querySelector('[data-filter-row="show"] [data-filter-value="all"]');
  if(destination!=='same row') show('needs-me');
  if(destination==='empty view'){
@@ -920,7 +958,7 @@ class ListPageTests(ListPageFixture):
   },HANG_GUARD_MS);
   ready();
  });
- const before={state:row.dataset.state,unread:row.dataset.unread};
+ const before={state:row.dataset.state,unread:row.dataset.unread,chip:row.dataset.replyChip};
  const listFetch=window.fetch;let undos=0;
  window.fetch=async(path,options={})=>{
   if(String(path).endsWith('/undo')){undos++;return Response.json({outcome:'undone'});}
@@ -936,12 +974,13 @@ class ListPageTests(ListPageFixture):
  await until(()=>document.querySelector('[data-send-undo] button'),'The Undo toast did not show.');
  check(document.querySelector('[data-send-undo] span').textContent==='Sent to morty.',
   'The toast names the record keeper.');
- check(!row.getClientRects().length,'The List item leaves when the Undo toast shows.');
+ const pill=()=>row.querySelector('[data-label="State"] .list-state').textContent;
+ check(row.getClientRects().length && pill()==='Answering','The List item stays in its place and shows Answering during Undo.');
  document.querySelector('[data-send-undo] button').click();
  await until(()=>notice.textContent==='Undone. Edit and send again.','The row did not say that the send was undone.');
  check(words.value==='Tell morty after Undo.','After Undo the Tell keeps its words.');
  await until(()=>row.getClientRects().length && document.activeElement===words,'Undo did not show the row and focus the draft.');
- check(row.dataset.state===before.state && row.dataset.unread===before.unread,
+ check(row.dataset.state===before.state && row.dataset.unread===before.unread && row.dataset.replyChip===before.chip && pill()!=='Answering',
   'After Undo the row keeps its state and its unread mark, so it is not marked sent.');
  check(undos===1 && requests.length===1,'Undo posts once and nothing else is sent.');
 '''.replace('HANG_GUARD_MS', str(TEST_HANG_GUARD_SECS * 1000)))
@@ -1024,7 +1063,7 @@ class ListPageTests(ListPageFixture):
                 self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
-    def test_list_held_question_hides_the_item_and_failure_restores_it(self) -> None:
+    def test_list_held_question_keeps_the_item_and_failure_restores_it(self) -> None:
         item = self.add("Ask about the first item", number=1)
         _ = self.add("Keep the second item visible", number=2)
         steps = r'''
@@ -1055,13 +1094,12 @@ class ListPageTests(ListPageFixture):
  await changed(toast,'The Undo toast did not show.');
  const message=toast().querySelector('span').textContent;
  check(message==='Saved.','The toast shows the usual saved message.');
- check(shown().length===1 && !row.getClientRects().length && all.dataset.filterCount==='1',
-  'The held question removes its item from the List and the chip count.');
+ check(order()===before && row.dataset.replyChip==='answering' && all.dataset.filterCount==='2',
+  'The held question keeps its item in place and shows Answering.');
  toast().getAnimations()[0].finish();
  await changed(()=>notice.textContent==='Not saved: The question failed. Your words were not sent.',
   'The row did not report the failure.');
- await changed(()=>row.getClientRects().length,'The failed question did not return.');
- check(order()===before && recordIsOpen(row) && words.value===text && all.dataset.filterCount==='2',
+ check(order()===before && row.dataset.replyChip!=='answering' && recordIsOpen(row) && words.value===text && all.dataset.filterCount==='2',
   'Failure restores the open item, its draft, and the chip count.');
 '''
         for producer in (MORTY, DWIGHT):
@@ -1345,7 +1383,7 @@ class ListPageTests(ListPageFixture):
  input.value='Which check passed?';input.dispatchEvent(new Event('input'));
  ask.focus();
  submit('question');
- check(!row.getClientRects().length && ask.disabled,'Ask hides the row before the reply.');
+ check(row.getClientRects().length && ask.disabled,'The row stays in its place before the reply.');
  ask.blur();
  check(document.activeElement===document.body,'The browser has no focused control while Ask is disabled');
  losePost();await flush();
@@ -1427,7 +1465,7 @@ class ListPageTests(ListPageFixture):
  ask.focus();
  check(document.hasFocus() && document.activeElement===ask,'Ask starts with focus in the List frame');
  submit('question');
- check(!row.getClientRects().length,'Ask hides the item before the reply.');
+ check(row.getClientRects().length,'The item stays in its place before the reply.');
  nav.focus();
  check(!document.hasFocus() && parent.document.activeElement===nav,'The user focuses the console during the request');
  finishPost({unread:'false',waiting_for_answer:'true',open_question:'true'});await flush();
@@ -1595,14 +1633,18 @@ class ListPageTests(ListPageFixture):
         href = studio_page.PAGE_PATH + page_frame.list_item_fragment(alias, question.number, only_item=True)
         refusal = for_you.ForYouRow(f"question/{MORTY.id}/{question.id}.md", "action", question.title, "", "", "",
                                     DWIGHT.name, "The permission check refused the change.", "", NOW.isoformat(),
-                                    "open", "automatic", "", question_href=href)
+                                    "open", "automatic", question_href=href)
         rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
-                                    NOW.isoformat(), "open", "manual", "")
+                                    NOW.isoformat(), "open", "manual")
+        go_item = go_ask = ""
         for kind, words in ((list_records.AskKind.GO, "Publish the change."),
                             (list_records.AskKind.APPROVAL, "Approve the report.")):
             item = self.add(words)
-            _ = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what=words, why="Check the result.",
-                                 config=False, requester=MORTY.id, source="morty")
+            ask = the_list.add_ask(MORTY.id, item.id, kind=kind, target=OWNER.id, what=words, why="Check the result.",
+                                   config=False, requester=MORTY.id, source="morty")
+            if kind is list_records.AskKind.GO:
+                go_item = item.id
+                go_ask = ask.ask_id
         marks = frozenset({list_records.ItemMark.NEEDS_ME})
         marked = self.add("Check the page", marks=marks)
         parked = self.add("Check the new decision", marks=marks)
@@ -1642,6 +1684,7 @@ class ListPageTests(ListPageFixture):
  const checkStops=(kind,expected)=>{
   const cards=[...document.querySelectorAll('[data-stops-now] [data-action]:not([hidden])')];
   check(cards.length===1 && cards[0].dataset.action.startsWith(kind),'Only '+kind+' matches.');
+  check(!document.querySelector('[data-empty-result]')?.getClientRects().length,'Hide the empty result while a stop matches.');
   check(document.querySelector('[data-stops-count]').textContent==='1','One stop matches.');
   check(document.getElementById('filter-show-needs-me').dataset.filterCount===expected,'The chip counts the matching rows.');
   check(document.querySelector('[data-list-count]').textContent==='7 things need you · 3 stop work now','The total stays global.');
@@ -1649,6 +1692,10 @@ class ListPageTests(ListPageFixture):
  select('producer','staff:PRODUCER');await paint();
  check(document.querySelector('[data-filter-row=producer] [aria-pressed=true]').dataset.filterValue==='staff:PRODUCER','The producer stays selected.');
  checkStops('question/','1');
+ const stop=document.querySelector('[data-stops-now] [data-action]:not([hidden])');
+ stop.hidden=true;await paint();
+ check(document.querySelector('[data-reset-empty-filters]')?.getClientRects().length,'Restore Show all items after the last stop.');
+ stop.hidden=false;await paint();
  select('producer','all');await paint();
  select('type','question');await paint();
  checkStops('question/','2');
@@ -1669,12 +1716,28 @@ class ListPageTests(ListPageFixture):
             self.assertEqual(self.studio_evaluate("document.querySelector('[data-list-count]').textContent"),
                              "6 things need you · 3 stop work now")
 
-        path = list_records.folder(MORTY.id) / f"{quiet.id}.md"
-        _ = path.write_bytes(b"unreadable record")
-        with patch.object(for_you, "read_for_console", return_value=snapshot):
+            folder = list_records.folder(MORTY.id)
+            path = folder / f"{quiet.id}.md"
+            original = path.read_bytes()
+            _ = path.write_bytes(b"unreadable record")
+            entry, = folder.parent.glob(f".*-projection/{go_item}.json.z")
+            entry.unlink()
             partial = console.for_you_payload(delivery_status=status)
-        self.assertEqual((partial.get("count"), partial.get("partial"), partial.get("stale"), partial.get("kept_parts")),
-                         (6, True, True, (for_you.ForYouCountPart.LIST,)))
+            self.assertEqual((partial.get("count"), partial.get("partial"), partial.get("stale"), partial.get("kept_parts")),
+                             (6, True, True, (for_you.ForYouCountPart.LIST,)))
+            page = str(self.studio_evaluate("fetch('/console/for-you.html').then(r=>r.text())"))
+            self.assertIn("Publish the change.", page)
+            self.assertIn("List: At least one record could not be read.", page)
+            self.assertIn('data-keep-rows="list-go"', page)
+            the_list.withdraw_ask(MORTY.id, go_item, go_ask, "Done elsewhere.", caller=MORTY)
+            refresh = "window.dispatchEvent(new Event('focus'))"
+            _ = self.studio_evaluate(refresh)
+            self.studio_wait("document.querySelector('[data-for-you-sources]').textContent.includes('List:')")
+            _ = self.studio_evaluate("document.querySelector('[data-go-box-form=go] button').click()")
+            self.studio_wait("document.querySelector('[data-go-failure]')?.textContent.includes('Not sent: This ask is no longer open.')")
+            _ = path.write_bytes(original)
+            _ = self.studio_evaluate(refresh)
+            self.studio_wait("!document.querySelector('[data-go-box-form=go]')")
 
     def test_go_requests_show_as_needs_me_rows_and_no_closes_one(self) -> None:
         # List 3193: open Go requests show oldest first in the rows that stop work now.
@@ -1980,7 +2043,9 @@ class ListPageTests(ListPageFixture):
                 remote_calls.append("resolve")
                 return staff.settle_priority_request(key, staff.RefuseUnappliedPriority.REQUEST).value
 
+        members = staff.snapshot()
         with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "_authority_snapshot_over_ssh", return_value=members),
               patch.object(staff, "_remote", side_effect=remote_settle)):
             saved, _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
         self.assertEqual(remote_calls, ["apply", "resolve"])
@@ -2552,7 +2617,8 @@ window.fetch=async(_path,options={})=>{
             list_page.recover_pending(self.root / "reviews")
             send.assert_called_once()
         self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, item.id)),
-                         {key: replace(value, state="sent") for key, value in the_list.feedback_requests(saved).items()})
+                         {key: replace(value, state="sent", confirmed_recipients=(MORTY.id,), delivered_at=NOW)
+                          for key, value in the_list.feedback_requests(saved).items()})
         delivery = list_page.submit(root, urlencode(self.fields(item, "remove")))
         def fail_message(recipient: staff.StaffId, _sender: str, _message: str, *, key: str, **_options: str) -> None:
             self.assertTrue(key.startswith("review:"))
@@ -2592,7 +2658,9 @@ window.fetch=async(_path,options={})=>{
             self.assertEqual(send.call_count, 4)
             list_page.recover_pending(self.root / "reviews")
             self.assertEqual(send.call_count, 6)
-            self.assertEqual(list_records.load(MORTY.id, item.id), pending)
+            expected = tuple(replace(entry, what=replace(entry.what, failed_recipients=(MORTY.id,)))
+                             if isinstance(entry.what, list_records.PageFeedback) else entry for entry in pending.log)
+            self.assertEqual(list_records.load(MORTY.id, item.id), replace(pending, log=expected))
         with patch.object(change_page, "send_to_staff") as send:
             list_page.deliver(list_page.submit(root, urlencode(fields)))
             send.assert_called_once()

@@ -1415,7 +1415,10 @@ class AddUnitLaunchTests(AddUnitTestCase):
     def test_brief_commits_stub_with_verbatim_words_and_approval_prompt(self) -> None:
         self.pin_launch_clock()
         words = "Investigate the slow build.\nKeep the user's exact wording."
+        base = self.git("rev-parse", "build-followups")
         result = self.successful("alpha", words)
+        self.assertEqual(self.git("rev-parse", "build-followups^"), base)
+        self.assertEqual(self.git("rev-parse", "build-followups", cwd=self.origin), base)
         stub = self.checkout / "docs/plans/build-followups-alpha.md"
         self.assertTrue(stub.exists())
         content = stub.read_text()

@@ -937,7 +937,10 @@ document.addEventListener('DOMContentLoaded',async()=>{
                       patch.object(change_review, "lists_directory", return_value=self.root),
                       patch.object(staff, "snapshot", return_value=members),
                       patch.object(list_page, "counts_strip", return_value=""),
-                      started_review_server(("127.0.0.1", 0), browser_root, initialize_review=True) as server):
+                      started_review_server(("127.0.0.1", 0), browser_root, initialize_review=True) as server,
+                      # News must report the menu of the test shell or the console reloads during the probe.
+                      patch.object(server, "console_pages", return_value=pages),
+                      patch.object(server, "console_rebuilds", return_value=console.UnavailablePage())):
                     thread = threading.Thread(target=server.serve_forever, daemon=True)
                     thread.start()
                     try:
@@ -969,8 +972,9 @@ document.addEventListener('DOMContentLoaded',async()=>{
                             # The desktop case holds the request for links that the published snapshot lacks.
                             with (patch.object(server, "list_review_records", return_value=list_page.LinkedReviewRead.FROM_DISK)
                                   if size == "1440,1000" else nullcontext(),
-                                  self.firefox().page(url, width, height, dark=True)):
-                                self.assertTrue(complete.wait(35), "The browser must report the overlay results.")
+                                  (firefox := self.firefox()).page(url, width, height, dark=True)):
+                                if not complete.wait(35):
+                                    self.fail(firefox.probe_failure("The browser must report the overlay results."))
                     finally:
                         complete.set()
                         server.shutdown()
@@ -1336,8 +1340,9 @@ frame.addEventListener('load',async()=>{
                             result = self.firefox_view(destination, Path(proof), 1440, 1100, complete, dark=True)
                             self.assertEqual(result.returncode, 0, result.stderr)
                         else:
-                            with self.firefox().page(destination, 1440, 1100, dark=True):
-                                self.assertTrue(complete.wait(30), "The browser must report the result of the link click.")
+                            with (firefox := self.firefox()).page(destination, 1440, 1100, dark=True):
+                                if not complete.wait(30):
+                                    self.fail(firefox.probe_failure("The browser must report the result of the link click."))
                         self.assertEqual(results, [[]])
             finally:
                 complete.set()
@@ -1538,21 +1543,23 @@ const open=async(show,key='',fresh='')=>{
   frame.onload=resolve;
   frame.src='LIST_PATH?fixture='+show+fresh+'#'+new URLSearchParams({show,...(key ? {item:key} : {})});
  });
- if(key) await waitForDetail(row());
+ // A page load can show a kept page first. Wait for the current version.
+ while(frame.contentDocument.querySelector('[data-studio-old]')) await new Promise(resolve=>setTimeout(resolve,25));
+ if(key) await waitForDetail();
 };
 const row=()=>frame.contentDocument.querySelector('[data-number="1"]');
 const recordDetails=item=>frame.contentWindow.recordDetails(item);
 const recordIsOpen=item=>frame.contentWindow.recordIsOpen(item);
-async function waitForDetail(item){
+async function waitForDetail(){
  const end=performance.now()+5000;
- while(!recordIsOpen(item) || !recordDetails(item)?.querySelector('[data-feedback-form]')){
+ while(!recordIsOpen(row()) || !recordDetails(row())?.querySelector('[data-feedback-form]')){
   if(performance.now()>end) throw new Error('The item did not load its feedback form.');
   await new Promise(resolve=>setTimeout(resolve,25));
  }
 }
 async function openDetail(item){
  if(!recordIsOpen(item)) item.querySelector('.list-toggle').click();
- await waitForDetail(item);
+ await waitForDetail();
 }
 const hasDot=()=>row().dataset.unread==='true';
 const act=async (action,words='')=>{

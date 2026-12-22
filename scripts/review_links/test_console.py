@@ -1,6 +1,7 @@
 """Test the console with private configuration and pages."""
 from __future__ import annotations
 
+from html import escape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from contextlib import redirect_stderr
@@ -28,7 +29,7 @@ from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import investigation, producer_map, record_store, staff, the_list
+from scripts.production import investigation, producer_map, record_store, staff, the_list, workflow
 from scripts.production.change_routing import UnavailableProduction
 from scripts.rebuild import need
 from scripts.review_links import (
@@ -81,6 +82,7 @@ class ConsoleTests(unittest.TestCase):
         for stem in ("console", "review_links", "change_review"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{stem}.conf",
                                          self.configuration / f"{stem}.conf")
+        _ = write_config_fixture(self.configuration / "user_zone.conf")
         _ = write_config_fixture(self.configuration / "console.conf",
             "page.accounts.label=Accounts\npage.accounts.title=Accounts\npage.accounts.icon=users\n"
             + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
@@ -103,6 +105,18 @@ class ConsoleTests(unittest.TestCase):
             "CONF_DIR": str(self.configuration), "REVIEW_LINKS_ROOT": str(self.root / "snapshots"),
             "REVIEW_LINKS_HOST": "127.0.0.1", "STAFF_FILE": str(self.root / "staff.json"),
             "SHOWRUNNER_STATE_DIR": str(self.root / "state")})))
+
+    def test_phone_link_uses_the_workflow_mark(self) -> None:
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        text = text.replace("marks.needs_me.shown=Needs me", "marks.needs_me.shown=Read & decide")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            source = console.render((studio,), console.AvailablePage("/rebuilds")).decode()
+        reads.assert_called_once()
+        link = source.split('<a class="mobile-needs-me"', 1)[1].split("</a>", 1)[0]
+        self.assertIn(f'href="{escape(FOR_YOU_QUERY)}"', link)
+        self.assertIn("<span>Read &amp; decide</span>", link)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the action badge.")
     def test_failed_mac_probe_shows_one_natedev_request_without_stale_text(self) -> None:
@@ -132,7 +146,7 @@ class ConsoleTests(unittest.TestCase):
             payload = console.for_you_payload(delivery_status=change_page.DeliveryStatus(self.root / "reviews"))
         self.assertTrue(payload["available"])
         assert payload["available"] is True
-        self.assertEqual((payload["count"], [row["key"] for row in payload["entries"]]), (1, ["rebuild/natedev"]))
+        self.assertEqual(payload["count"], 1)
         self.assertEqual(payload.get("partial", False), not saved_mac_path)
         studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
         source = console.render((studio,), console.UnavailablePage())
@@ -400,6 +414,10 @@ window.fetch=(url,options)=>{
         self.assertIn("new_item.max_images", errors.getvalue())
 
     def test_publication_reuses_the_changes_link_and_inlines_only_local_icons(self) -> None:
+        registry = Path(__file__).resolve().parents[2] / "config" / "console.conf"
+        workflow = "".join(line for line in registry.read_text().splitlines(keepends=True)
+                           if line.startswith("page.workflow."))
+        _ = write_config_fixture(self.configuration / "console.conf", workflow)
         output = self.root / "snapshots/aws"
         output.mkdir(parents=True)
         _ = (output / machines_page.PAGE_NAME).write_text("<title>AWS Machines</title>", encoding="utf-8")
@@ -414,11 +432,11 @@ window.fetch=(url,options)=>{
         markup = ConsoleMarkup()
         markup.feed(source)
         self.assertEqual(markup.pages, ["accounts", "alerts", "aws", "aws_machines", "builds", "disks", "images",
-                                        "placement_disk", "review", "studio", "settings"])
+                                        "placement_disk", "review", "studio", "workflow", "settings"])
         self.assertEqual(markup.sources, [])
-        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 26)
-        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 11)
-        self.assertEqual(source.count('<span class="new-mark" hidden>'), 10)
+        self.assertEqual(source.count('aria-hidden="true" focusable="false"'), 28)
+        self.assertEqual(source.count('class="lucide lucide-sparkle"'), 12)
+        self.assertEqual(source.count('<span class="new-mark" hidden>'), 11)
         self.assertIn('<span class="new-mark" id="menu-new" hidden>', source)
         self.assertIn('data-news="/console/news"', source)
         self.assertIn("showNews();\n    loadNews();\n    if (navigate && phone.matches) collapse(true);", source)
@@ -1319,9 +1337,9 @@ class ForYouNotifierTests(unittest.TestCase):
     def action(key: str = "action/fixture", status: Literal["open", "done", "withdrawn", "unknown"] = "open") -> for_you.ForYouRow:
         return for_you.ForYouRow(key, "action", "Restore GitHub access", "github-warmup", "natedev",
                                  "/fixture", "sdlc", "Login needs your browser.", "Release check", "",
-                                 status, "manual", "")
+                                 status, "manual")
 
-    def test_notifier_counts_each_open_row_and_limits_the_panel_to_two_entries(self) -> None:
+    def test_notifier_counts_each_open_row_without_a_preview(self) -> None:
         rows = (self.action(), replace(self.action("rebuild/mac"), kind="rebuild", machine="mac"),
                 self.action("action/third"), replace(self.action("action/done"), status="done"))
         with patch.object(for_you, "read", return_value=for_you.ForYouSnapshot(rows, ())):
@@ -1329,16 +1347,14 @@ class ForYouNotifierTests(unittest.TestCase):
         self.assertTrue(result["available"])
         assert result["available"] is True
         self.assertEqual(result["count"], 3)
-        self.assertEqual(len(result["entries"]), 2)
-        self.assertEqual(result["entries"][1]["machine"], "mac")
-        self.assertEqual([entry["href"] for entry in result["entries"]], [FOR_YOU_QUERY] * 2)
+        self.assertNotIn("entries", result)
 
     def test_zero_and_unavailable_counts_have_distinct_answers(self) -> None:
         for failures, available in (((), True), ((for_you.UnavailableSource("fixture", "Read failed."),), False)):
             with self.subTest(available=available), patch.object(for_you, "read", return_value=for_you.ForYouSnapshot((), failures)):
                 answer = console.for_you_payload(delivery_status=self.delivery_status())
                 self.assertEqual(answer["available"], available)
-                expected: console.ForYouPayload = ({"available": True, "count": 0, "entries": []} if available
+                expected: console.ForYouPayload = ({"available": True, "count": 0} if available
                                                   else {"available": False, "unavailable": ["fixture"]})
                 self.assertEqual(answer, expected)
 
@@ -1374,13 +1390,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  try{
   await flush();
   check(badge(document).hidden,'The first failed read leaves the count hidden.');
-  answer=Response.json({available:true,count:0,entries:[]});
+  answer=Response.json({available:true,count:0});
   dispatchEvent(new Event('focus'));await flush();
   check(badge(document).hidden,'A confirmed zero leaves the count hidden.');
-  answer=Response.json({available:true,count:3,entries:[]});
+  answer=Response.json({available:true,count:3});
   dispatchEvent(new Event('focus'));await flush();
   check(show(document,3),'A complete read shows the count.');
-  answer=Response.json({available:true,count:0,entries:[],stale:true,partial:true});
+  answer=Response.json({available:true,count:0,stale:true,partial:true});
   dispatchEvent(new Event('focus'));await flush();
   check(badge(document).hidden,'The count hides when the current count is zero.');
   const frame=document.createElement('iframe');
@@ -1399,25 +1415,20 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
 
     @unittest.skipUnless(WINDOW_BROWSERS, "A browser is required for the action badge.")
     def test_notifier_keeps_the_newest_complete_count_when_the_server_has_no_count(self) -> None:
-        rebuild: console.ForYouEntry = {
-            "key": "rebuild/natedev", "kind": "rebuild", "title": "Apply the new settings",
-            "command": "rebuild", "machine": "natedev", "requested_by": "watcher",
-            "href": "?page=review&at.review=%2Fconsole%2Freview.html",
-        }
         self.assert_notifier_count_fallback(0, {
-            "available": True, "count": 1, "entries": [rebuild], "stale": True,
+            "available": True, "count": 1, "stale": True,
             "kept_parts": (for_you.ForYouCountPart.REBUILD_COMPARISON,),
         }, "no count", 1)
 
     @unittest.skipUnless(WINDOW_BROWSERS, "A browser is required for the action badge.")
     def test_notifier_restores_the_complete_count_after_a_partial_count_and_transport_failure(self) -> None:
         self.assert_notifier_count_fallback(3, {
-            "available": True, "count": 0, "entries": [], "stale": True, "partial": True,
+            "available": True, "count": 0, "stale": True, "partial": True,
             "kept_parts": (for_you.ForYouCountPart.REBUILD_REQUESTS,),
         }, "transport", 3)
 
     def assert_notifier_count_fallback(
-        self, confirmed: int, interim: console.StaleForYouPayload | console.PartialForYouPayload,
+        self, confirmed: int, interim: console.StudioCount,
         failure: Literal["no count", "transport"], expected: int,
     ) -> None:
         settings = Path(__file__).resolve().parents[2] / "config"
@@ -1427,7 +1438,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         fixture = json.dumps({"confirmed": confirmed, "interim": interim, "failure": failure, "expected": expected})
         setup = b"<script>const fixture=" + fixture.encode() + br""";
 const nativeFetch=window.fetch.bind(window);
-let answer={available:true,count:fixture.confirmed,entries:[]};
+let answer={available:true,count:fixture.confirmed};
 let finishRead;
 const nextRead=()=>new Promise(resolve=>{finishRead=resolve;});
 const firstRead=nextRead();
@@ -1497,7 +1508,7 @@ window.fetch=async(url,options)=>{
  if(String(url).includes('for-you.json')){reads++;if(mode==='failed') throw Error('Read failed.');
   const unavailable=mode==='unavailable' || mode==='http-unavailable';
   const payload=unavailable ? {available:false}
-   : {available:true,count:mode==='zero'?0:6,entries:[]};
+   : {available:true,count:mode==='zero'?0:6};
   payload.accounts_quota=accountsQuota;
   const status=mode==='http-unavailable' ? 503 : 200;
   const answer={status,ok:status===200,json:async()=>payload};
@@ -1653,10 +1664,9 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         thread.start()
         try:
             # Keep the shared Firefox tab open until the probe posts its results.
-            shown = firefox_until_complete(
+            firefox_until_complete(
                 f'http://127.0.0.1:{server.server_port}/?page=studio&at.studio=%2Fpage%3Ffilter%3Dmine&extra=kept',
                 complete, window_size=(width, 800), dark=True, timeout=40)
-            case.assertTrue(shown, 'Firefox did not post the probe result.')
         finally:
             server.shutdown()
             thread.join(5)

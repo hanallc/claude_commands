@@ -774,6 +774,73 @@ class StudioPageCacheTests(unittest.TestCase):
         self.assertEqual(case.renderer.queries[:3], ["show=answered", "", "show=answered"])
         self.assertNotEqual(renewed.etag, kept.etag)
 
+    def test_a_page_load_gets_the_kept_page_at_once_while_its_new_version_renders(self) -> None:
+        case = self.fixture()
+        with periods(60), patch.object(case.cache, "wake_worker") as wake:
+            first = case.cache.load("")
+            self.assertEqual(self.loaded(first), (":first:1", "current"))
+            self.assertIs(case.cache.load(""), first)
+            write(case.record, "second")
+            case.renderer.go.clear()
+            case.renderer.started.clear()
+            refresh = threading.Thread(target=case.cache.read, args=("",))
+            wake.reset_mock()
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:1", "old"))
+            wake.assert_called_once_with()
+            refresh.start()
+            self.assertTrue(case.renderer.started.wait(10))
+            self.assertEqual(self.loaded(case.cache.load("")), (":first:1", "old"))
+            case.renderer.go.set()
+            refresh.join(10)
+            self.assertEqual(self.loaded(case.cache.load("")), (":second:2", "current"))
+
+    def test_a_page_load_after_a_save_waits_for_a_page_that_has_it(self) -> None:
+        case = self.fixture()
+        with periods(60):
+            _ = case.cache.read("")
+            with case.cache.saving():
+                write(case.record, "second")
+                self.assertEqual(self.loaded(case.cache.load("")), (":second:2", "current"))
+                write(case.record, "third")
+            self.assertEqual(self.loaded(case.cache.load("")), (":third:3", "current"))
+            write(case.record, "changed by a unit")
+            self.assertEqual(self.loaded(case.cache.load("")), (":third:3", "old"))
+            # A new hold or a linked Review answer reaches the page through its inputs.
+            case.inputs.reviews = "second version"
+            self.assertEqual(self.loaded(case.cache.load("")), (":changed by a unit:4", "current"))
+
+    def test_a_save_during_a_render_does_not_leave_an_old_page_for_a_load(self) -> None:
+        case = self.fixture()
+        with periods(60):
+            _ = case.cache.read("")
+            write(case.record, "second")
+            case.renderer.go.clear()
+            case.renderer.started.clear()
+            render = threading.Thread(target=case.cache.read, args=("",))
+            render.start()
+            self.assertTrue(case.renderer.started.wait(10))
+            with case.cache.saving():
+                write(case.record, "answered")
+            case.renderer.go.set()
+            render.join(10)
+            page, state = self.loaded(case.cache.load(""))
+        self.assertEqual((page.split(":")[1], state), ("answered", "current"))
+
+    def test_a_tab_finds_the_version_that_it_shows(self) -> None:
+        case = self.fixture()
+        with periods(60):
+            first = case.cache.read("")
+            write(case.record, "second")
+            self.assertIs(case.cache.kept_version(first.etag), first)
+            _ = case.cache.read("")
+            self.assertIsNone(case.cache.kept_version(first.etag))
+
+    @staticmethod
+    def loaded(page: studio_cache.StudioPage | studio_cache.OldStudioPage) -> tuple[str, str]:
+        if isinstance(page, studio_cache.OldStudioPage):
+            return page.page.body.decode(), "old"
+        return page.body.decode(), "current"
+
     def test_a_failed_render_keeps_no_page_and_the_next_read_tries_again(self) -> None:
         case = self.fixture()
         case.renderer.failure = OSError("The List folder is unavailable.")

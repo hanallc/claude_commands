@@ -249,6 +249,15 @@ print(json.dumps(held))
                 _ = child.wait(timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(child.returncode, -signal.SIGKILL)
 
+    def test_isolated_repeat_worker_cannot_write_protected_state(self) -> None:
+        from scripts.lib.python_startup.message_guard_test_support import protect_fixture
+
+        self.root.mkdir(parents=True)
+        before = list(self.root.iterdir())
+        with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.root)):
+            _ = guard.check(self.root, self.attempt())
+        self.assertEqual(list(self.root.iterdir()), before)
+
     def test_site_hooks_apply_to_callers_and_stay_out_of_guard_workers(self) -> None:
         site = self.home / "nix-site"
         site.mkdir()

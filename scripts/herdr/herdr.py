@@ -1798,12 +1798,12 @@ def _target_check_retries() -> Generator[None]:
 
 
 @contextmanager
-def observation_snapshot() -> Generator[None]:
+def observation_snapshot(*, fresh_panes: tuple[HerdrPlace, ...] = ()) -> Generator[None]:
     """Read each pane, process, and layout once for a status pass."""
     if pane_reader.pane_observations.get() is not None:
         yield
         return
-    token = pane_reader.pane_observations.set(pane_reader.PaneObservations())
+    token = pane_reader.pane_observations.set(pane_reader.PaneObservations(fresh_panes=fresh_panes))
     try:
         with pane_evidence_run(), process_snapshot():
             yield
@@ -2373,19 +2373,34 @@ class Herdr(pane_reader.HerdrReader):
         identity = pane_reader.json_text(pane.get("pane_id"), "pane id")
         if not isinstance(self.pane_activity(identity), PaneAtShell):
             limit = conf.read("shutdown").number("own_pane_shell_seconds")
-            if not self._shell_within(identity, limit):
+            if isinstance(self._shell_within(identity, limit), PaneRunning):
                 raise OwnPaneNotAtShell(member.name, str(member.current_session), identity, limit)
         return ExistingPane(identity, pane_reader.json_text(pane.get("terminal_id"), "terminal id"))
 
-    def _shell_within(self, pane: str, seconds: float) -> bool:
-        """Read the pane until it is at the shell or the time passes."""
+    def wait_for_shell_after_stop(self, pane: str) -> None:
+        """Wait for the wrapper to release the foreground before the close checks the target."""
+        settings = conf.read("shutdown")
+        seconds = worker_lifecycle.stop_budget(float(settings.text("stop_grace_seconds")),
+                                               float(settings.text("kill_grace_seconds")), daemon_client=False)
+        try:
+            activity = self._shell_within(pane, seconds)
+        except HerdrFailure as error:
+            if error.code == "pane_not_found":
+                return
+            raise
+        if isinstance(activity, PaneRunning):
+            programs = ", ".join(activity.commands) or "unknown program"
+            raise HerdrFailure(f"pane {pane} still has foreground work after the stop: {programs}")
+
+    def _shell_within(self, pane: str, seconds: float) -> PaneAtShell | PaneRunning:
+        """Return the last observation when the shell takes the foreground or the time expires."""
         end = time.monotonic() + operation_deadline.remaining(seconds)
-        while not isinstance(self.pane_activity(pane), PaneAtShell):
+        while isinstance(activity := self.pane_activity(pane), PaneRunning):
             remaining = end - time.monotonic()
             if remaining <= 0:
-                return False
+                break
             time.sleep(min(PANE_POLL_SECONDS, remaining))
-        return True
+        return activity
 
     def producer_row_tab(self, row_id: str, title: str, workspace: str,
                          *, record: staff.StaffSnapshot | ReadStaffAtUse = _READ_STAFF_AT_USE) -> NewTab | ExistingPane:
@@ -3130,6 +3145,7 @@ class Herdr(pane_reader.HerdrReader):
                                     load.composer_ready()
                                 with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                                     if isinstance(restart_pane, ScopedRestartPane):
+                                        restart_pane.observe_start()
                                         self.check_command_target(pane, terminal, target=restart_pane.identity,
                                                                   codex=kind == "codex")
                                     _ = self.run("agent", "rename", pane, agent_name)
@@ -6159,12 +6175,14 @@ class ScopedRestartPane(ExistingPane):
 
     identity: str
     why: str
+    observe_start: Callable[[], None]
 
     @classmethod
-    def for_agent(cls, pane: str, terminal: str, identity: str, why: str) -> ScopedRestartPane:
+    def for_agent(cls, pane: str, terminal: str, identity: str, why: str,
+                  observe_start: Callable[[], None] = lambda: None) -> ScopedRestartPane:
         if pane_reader.platform() != "linux":
             raise OSError("This machine has no agent scope limits")
-        return cls(pane, terminal, identity, why)
+        return cls(pane, terminal, identity, why, observe_start)
 
     def command(self, agent: list[str]) -> list[str]:
         line = f"Restarting this session. {self.why}"

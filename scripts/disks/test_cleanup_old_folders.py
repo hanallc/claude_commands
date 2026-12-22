@@ -7,11 +7,13 @@ import io
 import json
 import os
 import pwd
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import redirect_stderr, redirect_stdout
@@ -31,6 +33,7 @@ from scripts.production import staff
 SCRIPT = Path(__file__).with_name("cleanup_old_folders.py").resolve()
 GATE_LEASE_START = "Wed Nov 25 12:00:00 2026" if sys.platform == "darwin" else "123"
 REUSED_GATE_LEASE_START = "Wed Nov 25 12:00:01 2026" if sys.platform == "darwin" else "124"
+LIST_SIZE = r"<?[0-9]+\.[0-9]{2} (?:MiB|GiB)"
 FIXTURE_GATE_DEVICE = -1
 
 
@@ -111,10 +114,70 @@ class CleanupTests(unittest.TestCase):
         return self.list_digest(output)
 
     def list_digest(self, output: str) -> str:
-        digests = [line.removeprefix("Digest: ") for line in output.splitlines() if line.startswith("Digest: ")]
-        self.assertEqual(len(digests), 1, output)
-        self.assertRegex(digests[0], r"^[0-9a-f]{64}$")
-        return digests[0]
+        command = output.splitlines()[-1]
+        self.assertEqual(output.count(" --go "), 1, output)
+        self.assertRegex(command, r" --go [0-9a-f]{64}$")
+        return command.rsplit(" --go ", 1)[-1]
+
+    def json_digest(self) -> str:
+        status, output, errors = self.command("--host-list", "--json")
+        self.assertEqual((status, errors), (0, ""))
+        record = cleanup_old_folders.message_object(cast(object, json.loads(output)))
+        value = record["digest"]
+        assert isinstance(value, str)
+        self.assertRegex(value, r"^[0-9a-f]{64}$")
+        return value
+
+    def gate_record(self, path: Path) -> cleanup_old_folders.GateRecord:
+        status, output, errors = self.command("--host-list", "--json")
+        self.assertEqual((status, errors), (0, ""))
+        record = cast(cleanup_old_folders.HostRecord, json.loads(output))
+        row = next(row for row in record["rows"] if row["path"] == str(path))
+        assert "gate" in row
+        return row["gate"]
+
+    def test_program_use_reason_names_the_action(self) -> None:
+        path = self.candidate()
+        self.write_settings("~/old")
+        proc, pid = self.proc_fixture()
+        _ = (pid / "comm").write_text("cargo\n")
+        for action, description in (
+            (tmp_sweep.ROOTS_IN, "has its root in this folder"),
+            (tmp_sweep.MAPS_FILE, "maps a file in this folder"),
+            (tmp_sweep.WRITES_FILE, "holds a file open for writing in this folder"),
+        ):
+            uses = cleanup_old_folders.CleanupProcessReview(paths=((str(path), 42, action),))
+            with (self.subTest(action=action),
+                  mock.patch.object(cleanup_old_folders, "process_uses", return_value=uses),
+                  mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc))):
+                status, output, errors = self.command("--host-list")
+                self.assertEqual((status, errors), (0, ""))
+                self.assertIn(f"stays: the program cargo (pid 42) {description}\n", output)
+
+        uses = cleanup_old_folders.CleanupProcessReview(program_names=((42, "cargo\t\x1b[31m"),))
+        self.assertEqual(uses.use_reason(42, tmp_sweep.WORKS_IN),
+                         r"the program cargo\t\x1b[31m (pid 42) works in this folder")
+
+    def test_standard_list_chooses_the_unit_at_the_gib_cutoff(self) -> None:
+        cleanup = cleanup_old_folders
+        last_mib = (1 << 30) // 100
+        for size, display, kept_size in (
+            (last_mib, "10.24 MiB", "2048.00 MiB"),
+            (last_mib + 1, "0.01 GiB", "2.00 GiB"),
+        ):
+            with self.subTest(size=size), redirect_stdout(io.StringIO()) as output:
+                rows = (
+                    cleanup.Row(self.home / "old", size, cleanup.WouldRemove("a")),
+                    cleanup.Row(self.home / "kept", 2 << 30, removal_guard.Kept("shared cache")),
+                    cleanup.Row(self.home / "link", 0, removal_guard.Kept("worktree link in use")),
+                )
+                cleanup.show(cleanup.HostList(cleanup.Machine.NATEDEV, rows), cleanup.LocalListOnly.REQUESTED)
+            lines = output.getvalue().splitlines()
+            self.assertEqual(lines[:2], [f"1 folder, {display}, would be removed", "2 folders stay"])
+            self.assertIn(f"natedev\t{str(self.home / 'old')!r}\t{display}\twould remove: no program use found", lines)
+            self.assertIn(f"natedev\t{str(self.home / 'kept')!r}\t{kept_size}\tstays: shared cache", lines)
+            unit = display.split()[-1]
+            self.assertIn(f"natedev\t{str(self.home / 'link')!r}\t<0.01 {unit}\tstays: worktree link in use", lines)
 
     def test_script_help_runs_with_a_private_home(self) -> None:
         result = subprocess.run((sys.executable, "-B", str(SCRIPT), "--help"), cwd=self.home,
@@ -160,7 +223,7 @@ with patch.object(cleanup, "local_machine", return_value=cleanup.Machine.NATEDEV
         fields = cleanup.WorkerChannel(channel, io.StringIO()).receive()
         received = cleanup.HostList(
             cleanup.Machine.NATEDEV, cleanup.decode_cleanup_rows(fields["rows"], cleanup.Machine.NATEDEV),
-            cleanup.unreadable_records(fields["unreadable"]),
+            cleanup.process_name_records(fields["unreadable"]),
         )
         self.assertEqual(received, review)
 
@@ -361,11 +424,12 @@ for folder in masks:
         with mock.patch.object(self, "unreachable", wraps=self.unreachable) as ssh:
             status, output, errors = self.command()
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"natedev\t{str(path)!r}\t[0-9]+\twould remove")
-        self.assertIn("mac\t-\tunknown\tmac unreachable: connection refused\n", output)
+        self.assertRegex(output.splitlines()[0], rf"^1 folder, {LIST_SIZE}, would be removed$")
+        self.assertRegex(output, rf"natedev\t{str(path)!r}\t{LIST_SIZE}\twould remove: no program use found")
+        self.assertIn("The Mac did not answer (connection refused). This list has no folders of the Mac.\n", output)
         self.assertNotIn("ssh debug detail", output)
-        self.assertIn("mac total: unknown", output)
-        self.assertRegex(output, r"(?m)^Digest: [0-9a-f]{64}$")
+        self.assertNotIn("Digest:", output)
+        _ = self.list_digest(output)
         self.assertEqual((path / "payload").read_text(), "old content\n")
         ssh.assert_called_once()
 
@@ -388,16 +452,21 @@ for folder in masks:
         self.assertIn("argument --go: expected one argument", errors.getvalue())
         self.assertEqual((self.home / "old/payload").read_text(), "old content\n")
         approval = self.approval("--host-list")
+        self.assertEqual(approval, self.json_digest())
         status, output, error = self.command("--host-list", "--go", approval)
         self.assertEqual((status, error), (0, ""))
         self.assertIn(f"removed {str(self.home / 'old')!r}", output)
+        self.assertFalse((self.home / "old").exists())
 
     def test_kept_rows_and_json_have_no_apply_command(self) -> None:
+        _ = self.candidate("sccache", home=self.build)
         self.write_settings("~/missing")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertTrue(output.endswith(f"Digest: {self.list_digest(output)}\n"))
+        self.assertEqual(output.splitlines()[:2], ["No folders would be removed.", "1 folder stays"])
         self.assertNotIn(" these folders, run:", output)
+        self.assertNotIn(" --go ", output)
+        self.assertNotIn("Digest:", output)
 
         self.write_settings(str(self.candidate()))
         status, output, errors = self.command("--host-list", "--json")
@@ -414,7 +483,7 @@ for folder in masks:
             with self.subTest(stderr=stderr), mock.patch.object(subprocess, "run", side_effect=error) as ssh:
                 status, output, errors = self.command(runner=cleanup_old_folders.run_remote)
                 self.assertEqual((status, errors), (0, ""))
-                self.assertIn(f"mac\t-\tunknown\tmac unreachable: {detail}\n", output)
+                self.assertIn(f"The Mac did not answer ({detail}). This list has no folders of the Mac.\n", output)
                 self.assertNotIn("ssh debug detail", output)
                 ssh.assert_called_once_with(
                     ("ssh", "-o", "BatchMode=yes", "mac", cleanup_old_folders.REMOTE_COMMAND + " --json"),
@@ -486,6 +555,7 @@ assert not loaded, sorted(loaded)
         path = self.candidate()
         self.write_settings("~/old")
         approval = self.approval("--host-list")
+        self.assertEqual(approval, self.json_digest())
         moved = path.with_name("saved")
         _ = path.rename(moved)
         replacement = self.candidate()
@@ -499,7 +569,8 @@ assert not loaded, sorted(loaded)
         path = self.candidate()
         self.write_settings("~/old")
         for uses, reason in (
-            (tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, "holds a file")]), "pid 42 holds a file"),
+            (tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, tmp_sweep.HOLDS_FILE)]),
+             "the program <command unavailable> (pid 42) holds a file open in this folder"),
             (tmp_sweep.ProcessUsesIncomplete(), "open file scan is incomplete"),
         ):
             with (self.subTest(reason=reason),
@@ -521,6 +592,7 @@ assert not loaded, sorted(loaded)
         _ = (pid / "status").write_text(f"Uid: {uid} {uid} {uid} {uid}\nState: S\nThreads: 1\n")
         (pid / "fd").mkdir()
         (pid / "environ").touch()
+        _ = (pid / "comm").write_text("fixture-process\n")
         return proc, pid
 
     def test_list_names_the_user_and_skips_other_users_processes(self) -> None:
@@ -534,7 +606,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        header = f"Use check: processes of {user} only; other users' processes are not checked."
+        header = f"Programs checked: {user} only. Programs of other users are not checked."
         self.assertEqual(output.splitlines().count(header), 1)
         self.assertIn("would remove", output)
 
@@ -567,7 +639,7 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
                 for path in (first, second):
-                    self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\topen file scan is incomplete")
+                    self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: open file scan is incomplete")
                     self.assertIn("pid 42 fixture-process", output)
                     self.assertTrue((path / "payload").is_file())
                 self.assertNotIn("would remove", output)
@@ -602,7 +674,7 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
         self.assertFalse(descriptor.is_symlink())
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup parent")
     def test_sudo_parent_checks_processes_from_other_users_and_starts_an_unprivileged_worker(self) -> None:
@@ -639,7 +711,10 @@ assert not loaded, sorted(loaded)
         checked = cleanup.message_object(cast(object, json.loads(outgoing.getvalue())))
         self.assertEqual(checked["paths"], [[str(path), 42, tmp_sweep.WORKS_IN]])
         self.assertEqual(checked["unreadable"], [])
-        self.assertIn("Use check: processes of all users.", output.getvalue())
+        self.assertEqual(checked["program_names"], [[42, "fixture-process"]])
+        self.assertEqual(output.getvalue().splitlines()[0], "No folders would move from memory to disk.")
+        self.assertIn("Programs checked: all users.", output.getvalue())
+        self.assertNotIn(" --go ", output.getvalue())
         command = cast(tuple[str, ...], spawn.call_args.args[0])
         self.assertEqual(command[:9], (
             "/fixture/setpriv", f"--reuid={uid}", f"--regid={gid}", "--clear-groups", "--no-new-privs",
@@ -674,8 +749,10 @@ assert not loaded, sorted(loaded)
         self.assertIn("would move to disk", output.getvalue())
         self.assertNotIn("Digest:", output.getvalue())
         self.assertNotIn("mac\t", output.getvalue())
-        self.assertEqual(output.getvalue().splitlines()[-2:], [
-            "1 folder, 0.00 GiB, would move from memory to disk.",
+        lines = output.getvalue().splitlines()
+        self.assertRegex(lines[0], rf"^1 folder, {LIST_SIZE}, would move from memory to disk$")
+        self.assertEqual(output.getvalue().count("would move from memory to disk"), 1)
+        self.assertEqual(lines[-1:], [
             'To move these folders, run: sudo "$(command -v python3)" -IB '
             + '"$HOME/.claude/scripts/disks/cleanup_old_folders.py" --go',
         ])
@@ -691,8 +768,10 @@ assert not loaded, sorted(loaded)
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cleanup.finish_gate_move(
                 cleanup.parse_arguments(()), local, self.unexpected_move, self.unexpected_confirmation), 0)
-        self.assertIn("3 folders, 2.00 GiB (size unknown for 1), would move from memory to disk.",
-                      output.getvalue().splitlines())
+        self.assertEqual(output.getvalue().splitlines()[0],
+                         "3 folders, 2.00 GiB, would move from memory to disk (1 with unknown size)")
+        self.assertEqual([line.split("\t")[2] for line in output.getvalue().splitlines() if line.startswith("natedev\t")],
+                         ["1.50 GiB", "0.50 GiB", "unknown", "7.00 GiB"])
         with redirect_stdout(io.StringIO()) as output:
             cleanup.show_apply_command(local, local, "f" * 64, host_list=False)
         self.assertNotIn("would move from memory to disk", output.getvalue())
@@ -752,7 +831,7 @@ assert not loaded, sorted(loaded)
 
         def type_answer() -> str:
             self.assertEqual(outgoing.getvalue(), "")
-            self.assertIn("Machine\tPlace\tBytes\tResult", stdout.getvalue())
+            self.assertIn("Machine\tPlace\tSize\tResult", stdout.getvalue())
             if before_answer is not None:
                 before_answer()
             return read()
@@ -818,7 +897,7 @@ assert not loaded, sorted(loaded)
         self.write_settings("~/missing")
         status, output, errors, request, prompt = self.sudo_move_command("yes\n", tty_present=False)
         self.assertEqual((status, errors, request, prompt), (0, "", "", ""))
-        self.assertIn("would move to disk: 0", output)
+        self.assertEqual(output.splitlines()[0], "No folders would move from memory to disk.")
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
     def test_sudo_go_counts_a_folder_that_changes_after_review(self) -> None:
@@ -1007,15 +1086,16 @@ assert not loaded, sorted(loaded)
         names = "pid 42 hidden-cwd, pid 43 hidden-fd"
         self.assertEqual(output.splitlines().count(f"Open file scan is incomplete: {names}"), 1)
         for path in (free, cwd, open_file):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\topen file scan is incomplete: {names}")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: open file scan is incomplete: {names}")
         self.assertNotIn("would remove", output)
 
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(free)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(cwd)!r}\t[0-9]+\tpid 44 works in it")
-        self.assertRegex(output, rf"{str(open_file)!r}\t[0-9]+\tpid 44 holds a file open in it")
+        self.assertRegex(output, rf"{str(free)!r}\t{LIST_SIZE}\twould remove")
+        self.assertRegex(output, rf"{str(cwd)!r}\t{LIST_SIZE}\tstays: the program reader \(pid 44\) works in this folder")
+        self.assertRegex(output, rf"{str(open_file)!r}\t{LIST_SIZE}\tstays: "
+                         + r"the program reader \(pid 44\) holds a file open in this folder")
 
     def test_pwd_denials_keep_folders_and_links_and_name_each_process_once(self) -> None:
         free = self.candidate()
@@ -1062,16 +1142,17 @@ assert not loaded, sorted(loaded)
         names = "pid 42 hidden-pwd, pid 45 hidden-environment"
         self.assertEqual(output.splitlines().count(f"Open file scan is incomplete: {names}"), 1)
         for path in (free, held, unused_link, used_link):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\topen file scan is incomplete: {names}")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: open file scan is incomplete: {names}")
         self.assertNotIn("would remove", output)
 
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         for path in (free, unused_link):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(used_link)!r}\t[0-9]+\tpid 43 .* uses the link in PWD")
-        self.assertRegex(output, rf"{str(held)!r}\t[0-9]+\tpid 44 uses it in PWD")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
+        for path, pid in ((used_link, 43), (held, 44)):
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                             + rf"the program <command unavailable> \(pid {pid}\) works in this folder")
 
     def test_linux_preview_and_apply_use_the_proc_table(self) -> None:
         path = self.candidate()
@@ -1084,7 +1165,7 @@ assert not loaded, sorted(loaded)
               mock.patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesIncomplete()) as lsof):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn("pid 42 works in", output)
+            self.assertIn("the program fixture-process (pid 42) works in this folder", output)
             cwd.unlink()
             preview = self.approval("--host-list")
             status, output, errors = self.command("--host-list", "--go", preview)
@@ -1116,7 +1197,7 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         self.assertNotIn("open file scan is incomplete", output)
-        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
 
     def test_missing_environ_keeps_the_row_until_the_process_exits(self) -> None:
         path = self.candidate()
@@ -1132,17 +1213,17 @@ assert not loaded, sorted(loaded)
             _ = pid.rename(proc / "exited")
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
 
     def test_matching_live_lease_keeps_and_dead_or_reused_pid_lists(self) -> None:
         path = self.candidate(home=self.build)
         self.write_settings(str(path))
         _ = build_folders.lease_path(path).write_text(json.dumps({"pid": 42, "process_start": "123"}))
         for current, reason in (
-            (process_start.Started("123"), "lease PID 42 is still running"),
+            (process_start.Started("123"), "a program with PID 42 is still running"),
             (process_start.Gone(), "would remove"),
             (process_start.Started("124"), "would remove"),
-            (process_start.Unreadable("denied"), "cannot verify lease PID 42"),
+            (process_start.Unreadable("denied"), "this tool cannot check the program with PID 42"),
         ):
             with (self.subTest(current=type(current).__name__),
                   mock.patch.object(process_start, "process_start", return_value=current)):
@@ -1162,6 +1243,10 @@ assert not loaded, sorted(loaded)
             _ = build_folders.lease_path(path).write_text(json.dumps(record))
             path.with_suffix(".lock").touch()
 
+        child = dead / "child"
+        child.mkdir()
+        _ = build_folders.lease_path(child).write_bytes(build_folders.lease_path(dead).read_bytes())
+
         def lease_owner(pid: int) -> process_start.Started | process_start.Gone:
             self.assertIn(pid, (42, 43))
             return process_start.Gone() if pid == 42 else process_start.Started(REUSED_GATE_LEASE_START)
@@ -1171,12 +1256,17 @@ assert not loaded, sorted(loaded)
             self.assertEqual((status, errors), (0, ""))
             rows = {line.split("\t")[1]: line.split("\t")[3] for line in output.splitlines()
                     if line.startswith("natedev\t")}
-            self.assertEqual({place for place, result in rows.items() if result.startswith("would remove if named")},
-                             {repr(str(dead)), repr(str(self.gate / "mg-unleased"))})
-            self.assertIn(f"lease=dead (PID 42 start {GATE_LEASE_START!r})", rows[repr(str(dead))])
-            self.assertIn("lease=alive (PID 43)", rows[repr(str(live))])
-            self.assertIn("lease PID 43 is still running", rows[repr(str(live))])
-            self.assertIn("gate recovery record", rows[repr(str(recovery))])
+            unnamed = {place for place, result in rows.items()
+                       if result.startswith("stays: the cleanup settings do not name it")}
+            self.assertEqual(unnamed, {repr(str(dead)), repr(str(self.gate / "mg-unleased"))})
+            self.assertIn(f"the recorded program ended (PID 42 start {GATE_LEASE_START!r})", rows[repr(str(dead))])
+            owner = f"PID 42 start {GATE_LEASE_START!r}"
+            self.assertEqual(rows[repr(str(dead))].count(f"the recorded program ended ({owner})"), 1)
+            self.assertEqual(self.gate_record(dead)["lease"], [["dead", owner], ["dead", owner]])
+            self.assertEqual(self.gate_record(live)["lease"], [["alive", "PID 43"]])
+            self.assertIn("a program with PID 43 is still running", rows[repr(str(live))])
+            self.assertIn("stays:", rows[repr(str(live))])
+            self.assertIn("it may hold data that a stopped merge check needs to continue", rows[repr(str(recovery))])
 
         self.write_settings(f"{self.gate}/t-*, {recovery}")
         with mock.patch.object(process_start, "process_start",
@@ -1188,8 +1278,8 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(process_start, "process_start", return_value=process_start.Unreadable("denied")):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("cannot verify lease PID 42", output)
-        self.assertNotRegex(output, rf"{str(dead)!r}\t[0-9]+\twould remove")
+        self.assertIn("this tool cannot check the program with PID 42", output)
+        self.assertNotRegex(output, rf"{str(dead)!r}\t{LIST_SIZE}\twould remove")
 
     def test_gate_rows_keep_git_repositories_by_name(self) -> None:
         marker_folder = self.candidate("t-directory", home=self.gate)
@@ -1207,8 +1297,9 @@ assert not loaded, sorted(loaded)
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         for path in (marker_folder, marker_file, module.parents[3], bare):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tholds a Git repository; manual review")
-        self.assertIn("kept (holds a Git repository; manual review): 4 (0.002 GiB)", output)
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                             + r"it may hold a Git repository; a person must check it first")
+        self.assertEqual(output.splitlines()[1], "4 folders stay")
 
     def gate_checkout_to_move(self, name: str = "t-checkout") -> Path:
         path = self.candidate(name, home=self.gate)
@@ -1435,8 +1526,10 @@ assert not loaded, sorted(loaded)
         mode = cleanup.CleanupMode.MOVE_GATE_GIT
         review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
         rows = {row.path: row.outcome for row in review.rows}
-        self.assertEqual(rows[folder], removal_guard.Kept(f"contains a socket or device: {endpoint}"))
-        self.assertEqual(rows[recovery], removal_guard.Kept("gate recovery record"))
+        self.assertEqual(rows[folder],
+                         removal_guard.Kept(f"it holds a socket or a device, so this tool does not move it: {endpoint}"))
+        self.assertEqual(rows[recovery],
+                         removal_guard.Kept("it may hold data that a stopped merge check needs to continue"))
         self.assertIsInstance(rows[plain], cleanup.WouldMove)
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
@@ -1600,7 +1693,7 @@ assert not loaded, sorted(loaded)
         self.assertEqual({row.path: row.outcome for row in review.rows}, {
             invalid.parent: removal_guard.Kept(f"{invalid}: .git file has no valid gitdir: line"),
             unreadable.parent: removal_guard.Kept(f"{unreadable}: cannot read the .git file: fixture refuses reads"),
-            link.parent: removal_guard.Kept("linked worktree; its registration is elsewhere"),
+            link.parent: removal_guard.Kept("the .git entry is a special file that this tool cannot check"),
         })
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
@@ -1644,7 +1737,8 @@ assert not loaded, sorted(loaded)
         mode = cleanup.CleanupMode.MOVE_GATE_GIT
         review, bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
         row = next(row for row in review.rows if row.path == path)
-        self.assertEqual(row.outcome, removal_guard.Kept("Git alternates; manual review"))
+        self.assertEqual(row.outcome,
+                         removal_guard.Kept("it may use data from another Git repository; a person must check it first"))
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
         self.assertEqual(alternates.read_text(), f"{alternate}\n")
@@ -1664,7 +1758,8 @@ assert not loaded, sorted(loaded)
                 review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
                 rows = {row.path: row.outcome for row in review.rows}
                 for folder in (path, plain):
-                    self.assertEqual(rows[folder], removal_guard.Kept("Git alternates; manual review"))
+                    self.assertEqual(rows[folder],
+                                     removal_guard.Kept("it may use data from another Git repository; a person must check it first"))
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
     def test_gate_move_requires_the_callers_ownership_at_listing_and_removal(self) -> None:
@@ -1687,7 +1782,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
             other_owner, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
         self.assertEqual(next(row.outcome for row in other_owner.rows if row.path == path),
-                         removal_guard.Kept("other user's files; live use not provable"))
+                         removal_guard.Kept("some files belong to another user, so this tool cannot check all program use"))
 
         fstat = os.fstat
         parent_info = target.parent.stat()
@@ -1976,20 +2071,24 @@ assert not loaded, sorted(loaded)
         (recovery / ".git/run.json").touch()
         mode = cleanup.CleanupMode.MOVE_GATE_GIT
         for evidence, expected in (
-            (cleanup.CleanupProcessReview(paths=((str(used), 42, tmp_sweep.WORKS_IN),)), "pid 42 works in it"),
+            (cleanup.CleanupProcessReview(paths=((str(used), 42, tmp_sweep.WORKS_IN),)),
+             "the program <command unavailable> (pid 42) works in this folder"),
             (cleanup.CleanupProcessReview(path_failure=removal_guard.Kept("open file scan is incomplete")),
              "open file scan is incomplete"),
         ):
             with (self.subTest(expected=expected), mock.patch.object(cleanup, "process_uses", return_value=evidence)):
                 review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
                 rows = {row.path: row.outcome for row in review.rows}
-                self.assertEqual(rows[recovery], removal_guard.Kept("gate recovery record"))
+                self.assertEqual(rows[recovery],
+                                 removal_guard.Kept("it may hold data that a stopped merge check needs to continue"))
                 self.assertEqual(rows[used if evidence.paths else unreadable], removal_guard.Kept(expected))
         self.assertFalse((self.build / "claude/resources/shm-moved").exists())
 
     def test_gate_move_list_names_the_target_and_writes_no_copy(self) -> None:
         cleanup = cleanup_old_folders
         path = self.gate_checkout_to_move()
+        lock = path.with_name(path.name + ".lock")
+        lock.touch()
         target = self.build / "claude/resources/shm-moved" / path.name
         mode = cleanup.CleanupMode.MOVE_GATE_GIT
         review, _bounds = cleanup.review_local(cleanup.Machine.NATEDEV, mode=mode)
@@ -1999,10 +2098,15 @@ assert not loaded, sorted(loaded)
         self.assertEqual(decoded, review.rows)
         with redirect_stdout(io.StringIO()) as output:
             cleanup.show(review, cleanup.LocalListOnly.REQUESTED, mode=mode)
-        self.assertIn(f"would move to disk at {str(target)!r}", output.getvalue())
-        self.assertRegex(output.getvalue(), r"would move to disk: 1 \([0-9.]+ GiB\)")
+        self.assertIn(f"would move to disk: new place {str(target)!r}", output.getvalue())
+        self.assertRegex(output.getvalue().splitlines()[0], rf"^1 folder, {LIST_SIZE}, would move from memory to disk$")
         self.assertTrue(path.is_dir())
         self.assertFalse(target.parent.exists())
+        for text in (lock.name, "; includes "):
+            with self.subTest(hidden=text):
+                self.assertNotIn(text, output.getvalue())
+        self.assertIn("; the records of the folder go with it", output.getvalue())
+        self.assertEqual(record["rows"][0].get("sidecars"), (lock.name,))
         self.assertEqual(record["rows"][0].get("move_to"), str(target))
 
     @unittest.skipUnless(sys.platform == "linux", "requires the Linux cleanup worker")
@@ -2149,7 +2253,7 @@ assert not loaded, sorted(loaded)
         with (mock.patch.object(process_start, "process_start", return_value=process_start.Gone()),
               mock.patch.object(removal_guard, "remove_proved_copy", side_effect=change_lease)):
             status, output, errors, _request, _prompt = self.sudo_move_command("yes\n")
-        self.assertIn("worktree sidecars changed", output)
+        self.assertIn("the folder records changed", output)
         self.assertEqual((status, errors), (0, ""), output)
         self.assertEqual(output.splitlines()[-1], "Moved 0 folders, 0.0 GiB. 1 folder changed and stayed.")
         self.assertEqual(lease.read_text(), changed)
@@ -2206,7 +2310,7 @@ assert not loaded, sorted(loaded)
             with (mock.patch.object(removal_guard, "mount_id", side_effect=open_during_walk),
                   redirect_stdout(io.StringIO()) as output):
                 self.assertEqual(cleanup.apply(review, bounds, mode=mode), 0, output.getvalue())
-        self.assertIn("pid 42 holds a file open", output.getvalue())
+        self.assertIn("the program fixture-process (pid 42) holds a file open in this folder", output.getvalue())
         self.assertEqual(payload.read_text(), "old content\n")
         self.assertFalse(target.exists())
         staged, = target.parent.glob("*/" + target.name)
@@ -2225,7 +2329,8 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         run.assert_not_called()
         for path in (fixture, gate_checkout):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tholds a Git repository; manual review")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                             + r"it may hold a Git repository; a person must check it first")
 
     def test_other_rows_keep_git_data_in_the_gate_root_without_starting_git(self) -> None:
         source, worktree = self.git_fixture()
@@ -2246,7 +2351,10 @@ assert not loaded, sorted(loaded)
         _ = (alternate_clone / ".git/objects/info/alternates").write_text(
             f"{gate_alias / gate_repo.name}/.git/objects\n")
         _ = (worktree / ".git").write_text(f"gitdir: {gate_repo}/.git/worktrees/old\n")
-        rows = (worktree, origin_clone, alternate_clone)
+        missing = self.home / "missing-origin-clone"
+        _ = self.git(self.home, "clone", "-q", str(gate_repo), str(missing))
+        _ = self.git(missing, "remote", "set-url", "origin", str(self.gate / "missing-origin"))
+        rows = (worktree, origin_clone, alternate_clone, missing)
         self.write_settings(", ".join(map(str, rows)))
 
         with mock.patch.object(subprocess, "Popen", side_effect=AssertionError("cleanup started Git")) as run:
@@ -2254,7 +2362,9 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         run.assert_not_called()
         for path in rows:
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tGit data in the gate root; manual review")
+            with self.subTest(path=path):
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                                 + r"Git names a place on the memory disk; a person must check it first")
 
     def test_git_storage_on_the_gate_device_keeps_the_row_without_starting_git(self) -> None:
         source, linked = self.git_fixture()
@@ -2281,7 +2391,8 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
                 run.assert_not_called()
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tGit data in the gate root; manual review")
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                                 + r"Git names a place on the memory disk; a person must check it first")
 
     def test_missing_gate_root_keeps_git_storage_and_cleans_an_unrelated_folder(self) -> None:
         _, worktree = self.git_fixture()
@@ -2296,7 +2407,7 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             self.assertIn(f"{str(worktree)!r}\t", output)
-            self.assertIn("cannot verify the legacy gate root; manual review", output)
+            self.assertIn("this tool cannot check the former build folder on the memory disk", output)
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""))
@@ -2326,14 +2437,15 @@ assert not loaded, sorted(loaded)
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         for path in (named, nested):
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tgate recovery record")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                             + r"it may hold data that a stopped merge check needs to continue")
         _, bounds = cleanup_old_folders.review_local(machine)
         guard = cleanup_old_folders.read_cleanup_guard(frozenset((named, nested)), bounds)
         for row in approved.rows:
             if row.path in (named, nested):
                 self.assertIsInstance(row.outcome, cleanup_old_folders.WouldRemove)
                 assert isinstance(row.outcome, cleanup_old_folders.WouldRemove)
-                with self.assertRaisesRegex(removal_guard.ChangedEntry, "gate recovery record"):
+                with self.assertRaisesRegex(removal_guard.ChangedEntry, "it may hold data that a stopped merge check needs to continue"):
                     cleanup_old_folders.remove_configured_folder(row.path, guard, machine, row.outcome)
         status, output, errors = self.command("--host-list", "--go", self.list_digest(output))
         self.assertEqual((status, errors), (0, ""))
@@ -2365,10 +2477,11 @@ assert not loaded, sorted(loaded)
 
                 status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
-                self.assertRegex(output, rf"{str(self.gate)!r}\t[0-9]+\tgate recovery record")
+                self.assertRegex(output, rf"{str(self.gate)!r}\t{LIST_SIZE}\tstays: "
+                                 + r"it may hold data that a stopped merge check needs to continue")
                 _, bounds = cleanup_old_folders.review_local(machine)
                 guard = cleanup_old_folders.read_cleanup_guard(frozenset((self.gate,)), bounds)
-                with self.assertRaisesRegex(removal_guard.ChangedEntry, "gate recovery record"):
+                with self.assertRaisesRegex(removal_guard.ChangedEntry, "it may hold data that a stopped merge check needs to continue"):
                     cleanup_old_folders.remove_configured_folder(self.gate, guard, machine, row.outcome)
                 self.assertEqual(payload.read_text(), "recovery data")
 
@@ -2407,8 +2520,8 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
                 for path in (first, second):
-                    self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\t"
-                                     + "gate root open through another path; live use not provable")
+                    self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                                     + "a program can use the folder through another path, and this tool cannot check that")
                 reference.unlink()
                 if reference == cwd:
                     cwd.symlink_to(self.gate)
@@ -2433,8 +2546,8 @@ assert not loaded, sorted(loaded)
                 root.unlink()
                 executable.unlink()
                 self.assertEqual((status, errors), (0, ""))
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\t"
-                                 + "gate root open through another path; live use not provable")
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                                 + "a program can use the folder through another path, and this tool cannot check that")
 
     def test_an_unreadable_gate_root_keeps_one_row_and_lists_other_folders(self) -> None:
         other = self.candidate()
@@ -2452,8 +2565,8 @@ assert not loaded, sorted(loaded)
         self.assertEqual((status, errors), (0, ""))
         self.assertEqual(output.count(f"\t{str(self.gate)!r}\t"), 1)
         self.assertRegex(output, rf"{str(self.gate)!r}\tunknown\t.*permission denied")
-        self.assertRegex(output, rf"{str(other)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(cache)!r}\t[0-9]+\tkept: shared tool cache, list only")
+        self.assertRegex(output, rf"{str(other)!r}\t{LIST_SIZE}\twould remove")
+        self.assertRegex(output, rf"{str(cache)!r}\t{LIST_SIZE}\tstays: shared tool cache; this tool never removes it")
 
     def test_gate_newest_time_includes_the_lock_and_lease(self) -> None:
         path = self.candidate("t-stamps", home=self.gate)
@@ -2484,7 +2597,8 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(process_start, "process_start", return_value=process_start.Started(GATE_LEASE_START)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tcannot verify the start time for lease PID 42")
+        self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: "
+                         + r"this tool cannot check when the program started, PID 42")
 
     def test_gate_row_keeps_an_entry_owned_by_another_user(self) -> None:
         path = self.candidate("mg-other-owner/nested", home=self.gate)
@@ -2501,7 +2615,8 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "entry_stamp", side_effect=foreign_owner):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(path.parent)!r}\t[0-9]+\tother user's files; live use not provable")
+        self.assertRegex(output, rf"{str(path.parent)!r}\t{LIST_SIZE}\tstays: "
+                         + r"some files belong to another user, so this tool cannot check all program use")
 
     def test_gate_rows_keep_a_path_open_in_a_nonleader_thread(self) -> None:
         gate = self.candidate("mg-thread", home=self.gate)
@@ -2520,10 +2635,13 @@ assert not loaded, sorted(loaded)
         (thread / "fd/5").symlink_to(gate / "payload")
         with mock.patch.object(cleanup_old_folders, "PROC_ROOT", str(proc)):
             status, output, errors = self.command("--host-list")
+            self.assertEqual(self.gate_record(gate)["use"],
+                             "the program fixture-process (pid 42) holds a file open in this folder")
         self.assertEqual((status, errors), (0, ""))
         row = next(line for line in output.splitlines() if line.startswith(f"natedev\t{str(gate)!r}\t"))
-        self.assertRegex(row, r"\t[0-9]+\tpid 42 holds a file open")
-        self.assertIn("use=pid 42 holds a file open", row)
+        self.assertRegex(row, rf"\t{LIST_SIZE}\tstays: "
+                         + r"the program fixture-process \(pid 42\) holds a file open in this folder")
+        self.assertEqual(row.count("the program fixture-process (pid 42) holds a file open in this folder"), 1)
 
     def test_gate_summary_counts_measured_bytes_by_kind_and_verdict(self) -> None:
         large = self.candidate("t-large", home=self.gate)
@@ -2539,18 +2657,42 @@ assert not loaded, sorted(loaded)
         self.write_settings(str(self.home / "missing"))
         os.utime(large, (1_700_000_000, 1_700_000_000))
         os.utime(large / "payload", (1_700_000_001, 1_700_000_001))
-        status, output, errors = self.command("--host-list")
+        with mock.patch.object(time, "time_ns", return_value=1_700_259_202_000_000_000):
+            status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("newest=2023-11-14T22:13:21Z", output)
-        self.assertRegex(output, rf"{str(unknown)!r}\t[0-9]+\tunknown gate entry type")
-        self.assertRegex(output, rf"{str(alias)!r}\t[0-9]+\tgate entry is a link")
-        self.assertRegex(output, rf"{str(orphan)!r}\t[0-9]+\torphan gate sidecars")
-        self.assertRegex(output, rf"{str(nested_record.parents[1])!r}\t[0-9]+\tgate recovery record")
+        self.assertEqual(self.gate_record(large)["newest_ns"], 1_700_000_001_000_000_000)
+        self.assertRegex(output, rf"{str(targeted)!r}\t{LIST_SIZE}\tstays: the cleanup settings do not name it"
+                         + r"; no program use found; last changed today")
+        self.assertEqual(output.splitlines()[:2], ["No folders would be removed.", "6 folders stay"])
+        self.assertRegex(output, rf"{str(large)!r}\t2\.[0-9]{{2}} MiB\tstays: .*last changed 3 days ago")
+        self.assertNotRegex(output, r"\b(?:kind|newest|lease|use)=")
+        for place, reason in (
+            (unknown, "this tool does not know what made this folder, so it does not remove it"),
+            (alias, "this is a link, not a folder, so this tool does not remove it"),
+            (orphan, "the folder is missing, but its records remain"),
+            (nested_record.parents[1], "it may hold data that a stopped merge check needs to continue"),
+        ):
+            with self.subTest(place=place):
+                self.assertRegex(output, rf"{str(place)!r}\t{LIST_SIZE}\tstays: {reason}")
         rows = [line.split("\t")[1] for line in output.splitlines() if line.startswith("natedev\t")]
         self.assertEqual(rows[:2], [repr(str(large)), repr(str(targeted))])
-        self.assertIn("Gate rows on natedev: t and targeted-test would remove if named: 2 (0.002 GiB); "
-                      + "t would remove if named: 1 (0.002 GiB); targeted-test would remove if named: 1 (0.000 GiB); "
-                      + "fc kept: 1 (0.000 GiB); mg kept: 2 (0.000 GiB); unknown kept: 1 (0.000 GiB)", output)
+
+        long_folder = self.candidate("t-" + "x" * 250, home=self.gate)
+        file = self.gate / "unrecognized"
+        file.touch()
+        link = targeted / "alias"
+        link.symlink_to(large)
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        for place, reason in (
+            (file, "this tool does not know what made this file, so it does not remove it"),
+            (targeted, f"it holds a link or another special file, so this tool does not remove it: {link}"),
+        ):
+            with self.subTest(place=place):
+                self.assertRegex(output, rf"{str(place)!r}\t{LIST_SIZE}\tstays: {re.escape(reason)}")
+
+        self.assertIn(f"{str(long_folder)!r}\tunknown\tstays: this tool cannot check the folder records\n", output)
+        self.assertNotIn(build_folders.lease_path(long_folder).name, output)
 
     def test_child_lease_keeps_parent_in_preview_and_apply(self) -> None:
         payload = self.candidate("old/nested/copy") / "payload"
@@ -2560,7 +2702,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(process_start, "process_start", return_value=process_start.Started("123")):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("lease PID 42 is still running", output)
+        self.assertIn("a program with PID 42 is still running", output)
         self.assertNotIn("would remove", output)
 
         with mock.patch.object(process_start, "process_start", side_effect=(
@@ -2569,7 +2711,7 @@ assert not loaded, sorted(loaded)
             approval = self.approval("--host-list")
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""))
-        self.assertIn("lease PID 42 is still running", output)
+        self.assertIn("a program with PID 42 is still running", output)
         self.assertEqual(payload.read_text(), "old content\n")
 
     def test_apply_rechecks_use_with_the_lease_held(self) -> None:
@@ -2593,8 +2735,19 @@ assert not loaded, sorted(loaded)
                 return tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, "holds a file")])
             return tmp_sweep.ProcessUsesKnown([])
 
+        active = tmp_sweep.ProcessUsesKnown([(str(path / "payload"), 42, tmp_sweep.HOLDS_FILE)], commands={42: "cargo"})
+        use = "the program cargo (pid 42) holds a file open in this folder"
+        with mock.patch.object(tmp_sweep, "lsof_paths", side_effect=(active, tmp_sweep.ProcessUsesKnown([]), active)):
+            status, output, errors = self.command("--host-list")
+            self.assertEqual((status, errors), (0, ""))
+            self.assertIn(f"stays: {use}", output)
+            status, output, errors = self.command("--host-list", "--go", approval)
+            self.assertEqual((status, errors), (1, ""))
+            self.assertIn(use, output)
+            self.assertTrue((path / "payload").is_file())
+
         for changed, reason in (
-            (False, "pid 42 holds a file"),
+            (False, "the program <command unavailable> (pid 42) holds a file"),
             (True, "identity or contents changed since the list was checked"),
         ):
             with self.subTest(changed=changed), mock.patch.object(tmp_sweep, "lsof_paths", side_effect=opened):
@@ -2605,7 +2758,15 @@ assert not loaded, sorted(loaded)
         self.assertEqual((path / "new").read_text(), "keep the new file")
         with lock.open("r+") as holder:
             fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertIn("a folder lock is held", self.command("--host-list")[1])
+            self.assertIn("a program holds the folder, or this tool cannot check that", self.command("--host-list")[1])
+
+        _ = build_folders.copy_keep_file(path).write_text("keep this work")
+        _ = build_folders.lease_path(path).write_text(json.dumps({
+            "machine": path.name, "repository": path.parent.name, "pid": 42,
+        }))
+        status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn("stays: a keep file protects the folder", output)
 
     def test_list_only_takes_priority_over_dead_config(self) -> None:
         cases = (
@@ -2620,14 +2781,17 @@ assert not loaded, sorted(loaded)
                 status, output, errors = self.command()
                 self.assertEqual((status, errors), (0, ""))
                 self.assertIn(f"{str(path)!r}", output)
-                self.assertIn(f"\tkept: {reason}, list only\n", output)
+                self.assertIn(f"\tstays: {reason}; this tool never removes it\n", output)
                 self.assertNotIn("would remove", output)
-                self.assertEqual(self.command("--go", self.list_digest(output))[0], 0)
+                approval = self.json_digest()
+                if machine is cleanup_old_folders.Machine.NATEDEV:
+                    approval = cleanup_old_folders.digest((approval, cleanup_old_folders.MAC_UNREACHABLE))
+                self.assertEqual(self.command("--go", approval)[0], 0)
                 self.assertTrue((path / "payload").is_file())
                 with mock.patch.object(cleanup_old_folders, "platform_mounts", return_value=lambda: (Path("/"), path)):
                     status, output, errors = self.command("--host-list")
                     self.assertEqual((status, errors), (0, ""))
-                    self.assertIn(f"{str(path)!r}\tunknown\tkept: {reason}, list only; ", output)
+                    self.assertIn(f"{str(path)!r}\tunknown\tstays: {reason}; this tool never removes it; ", output)
                     self.assertIn(removal_guard.RefusalReason.MOUNT.value, output)
 
     def test_a_machine_without_list_only_keys_keeps_no_folder_by_setting(self) -> None:
@@ -2648,7 +2812,14 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "inspect_cleanup_tree", side_effect=failure):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"{str(cache)!r}\tunknown\tkept: shared tool cache, list only; {failure}\n", output)
+        self.assertIn(f"{str(cache)!r}\tunknown\tstays: shared tool cache; this tool never removes it; {failure}\n", output)
+
+        reason = "cache, list only during maintenance"
+        _ = self.configuration.write_text(self.configuration.read_text().replace("shared tool cache", reason))
+        with mock.patch.object(cleanup_old_folders, "inspect_cleanup_tree", side_effect=failure):
+            status, output, errors = self.command("--host-list")
+        self.assertEqual((status, errors), (0, ""))
+        self.assertIn(f"{str(cache)!r}\tunknown\tstays: {reason}; this tool never removes it; {failure}\n", output)
 
     def test_only_known_repositories_have_protected_model_folders(self) -> None:
         fixture = self.build / "p-fixture"
@@ -2658,8 +2829,8 @@ assert not loaded, sorted(loaded)
         self.write_settings(f"{fixture}, {hana}")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(fixture)!r}\t[0-9]+\twould remove")
-        self.assertIn(f"{str(hana)!r}\tunknown\tcontains a model folder: {hana / 'main'}", output)
+        self.assertRegex(output, rf"{str(fixture)!r}\t{LIST_SIZE}\twould remove")
+        self.assertIn(f"{str(hana)!r}\tunknown\tstays: contains a model folder: {hana / 'main'}", output)
 
     def test_disk_cleanup_excludes_a_managed_numbered_copy(self) -> None:
         copy = self.candidate("hana/unit/1", home=self.build)
@@ -2667,7 +2838,7 @@ assert not loaded, sorted(loaded)
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         self.assertNotIn(f"{str(copy)!r}\t", output)
-        self.assertIn(f"{str(copy.parent)!r}\tunknown\tcontains a model folder: {copy}", output)
+        self.assertIn(f"{str(copy.parent)!r}\tunknown\tstays: contains a model folder: {copy}", output)
 
     def git(self, path: Path, *arguments: str) -> str:
         return subprocess.run(("git", "-C", str(path), *arguments), check=True,
@@ -2706,8 +2877,11 @@ assert not loaded, sorted(loaded)
         _ = (path / "untracked").write_text("new work\n")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"clone of {str(source)!r}, dirty: yes, unpushed: 1, stash: no", output)
-        self.assertIn(f"saved to {str(source)!r} refs/rescue on --go", output)
+        for text in (f"Git clone of {str(source)!r}: uncommitted changes, 1 commit not pushed, no stash",
+                     f"the removal first saves its commits in {str(source)!r}"):
+            with self.subTest(text=text):
+                self.assertIn(text, output)
+        self.assertNotIn("refs/rescue", output)
         self.assertEqual(self.git(source, "for-each-ref", "refs/rescue"), "")
         approval = self.list_digest(output)
         status, output, errors = self.command("--host-list", "--go", approval)
@@ -2741,7 +2915,7 @@ assert not loaded, sorted(loaded)
     def assert_clone_kept_for(self, path: Path, ref: str) -> None:
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"\t{cleanup_old_folders.SOURCE_LACKS_DATA}: {ref}, dirty: no", output)
+        self.assertIn(f"\tstays: {cleanup_old_folders.SOURCE_LACKS_DATA}: {ref}, Git: no uncommitted changes", output)
         self.assertNotIn("would remove", output)
         self.assertTrue(path.is_dir())
 
@@ -2778,7 +2952,7 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
                 self.assertIn(f"{str(path)!r}\t", output)
-                self.assertIn("\tgit config include\n", output)
+                self.assertIn("\tstays: git config include\n", output)
                 self.assertNotIn("would remove", output)
                 git.assert_not_called()
 
@@ -2801,7 +2975,7 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         self.assertIn(f"{str(path)!r}\t", output)
-        self.assertIn("review only: Git metadata", output)
+        self.assertIn("the Git entry", output)
         self.assertNotIn("would remove", output)
         run.assert_not_called()
 
@@ -2841,7 +3015,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.dict(os.environ, overrides):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn("saved to", output)
+            self.assertIn(f"the removal first saves its commits in {str(source)!r}", output)
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
             self.assertEqual((status, errors), (0, ""), output)
@@ -2862,9 +3036,10 @@ assert not loaded, sorted(loaded)
         with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(inherited)}):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"registration: {str(git_files.at(checkout).git_dir)!r}", output)
+        self.assertIn("Git work folder:", output)
+        self.assertNotIn(str(git_files.at(checkout).git_dir), output)
         self.assertIn(f"{str(source)!r}\t", output)
-        self.assertIn("\tthe clone has registered linked worktrees", output)
+        self.assertIn("\tstays: Git lists other work folders for this clone", output)
 
     def test_local_git_config_with_a_protected_path_is_review_only(self) -> None:
         _, checkout = self.clone_fixture()
@@ -2876,7 +3051,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "LINUX_BUILD_ROOT", self.build):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"review only: local Git config names a protected path: {protected}", output)
+        self.assertIn(f"the local Git settings name a protected path: {protected}", output)
         self.assertNotIn("would remove", output)
 
     def test_git_worktree_root_must_match_the_row_before_status(self) -> None:
@@ -2887,7 +3062,7 @@ assert not loaded, sorted(loaded)
                 with mock.patch.object(cleanup_old_folders, "cleanup_git", wraps=cleanup_old_folders.cleanup_git) as git:
                     status, output, errors = self.command("--host-list")
                 self.assertEqual((status, errors), (0, ""))
-                self.assertIn("review only: Git worktree root does not match the row path", output)
+                self.assertIn("Git names a different work folder", output)
                 self.assertFalse(any("status" in invocation.args for invocation in git.call_args_list))
                 self.assertNotIn("would remove", output)
         _ = self.git(checkout, "config", "--local", "core.worktree", "..")
@@ -2929,7 +3104,7 @@ assert not loaded, sorted(loaded)
               mock.patch.object(git_files, "at", side_effect=read_checkout)):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"clone of {str(source)!r}", output)
+        self.assertIn(f"Git clone of {str(source)!r}:", output)
         self.assertIn("would remove", output)
         self.assertIn(self.home / "rust", read_folders)
         self.assertIn(self.build, read_folders)
@@ -2963,15 +3138,16 @@ assert not loaded, sorted(loaded)
 
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(clone)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(fixture)!r}\t[0-9]+\tholds a Git repository; manual review")
+        self.assertRegex(output, rf"{str(clone)!r}\t{LIST_SIZE}\twould remove")
+        self.assertRegex(output, rf"{str(fixture)!r}\t{LIST_SIZE}\tstays: "
+                         + r"it may hold a Git repository; a person must check it first")
 
         broken_registration = self.home / "source/.git/worktrees/no-backlink"
         broken_registration.mkdir(parents=True)
         _ = pointer.write_text(f"gitdir: {broken_registration}\n")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertNotRegex(output, rf"{str(clone)!r}\t[0-9]+\twould remove")
+        self.assertNotRegex(output, rf"{str(clone)!r}\t{LIST_SIZE}\twould remove")
         self.assertIn(str(broken_registration / "gitdir"), output)
 
     def test_orphan_row_does_not_block_clone_review_or_removal(self) -> None:
@@ -2990,8 +3166,8 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders.CleanupBounds, "storage_path", check_storage):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
-            self.assertRegex(output, rf"{str(orphan)!r}\t[0-9]+\tlist only: no setting names it")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
+            self.assertRegex(output, rf"{str(orphan)!r}\t{LIST_SIZE}\tstays: the cleanup settings do not name it")
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
@@ -3005,9 +3181,11 @@ assert not loaded, sorted(loaded)
         head = self.git(source, "rev-parse", "HEAD")
         _ = self.git(source, "update-ref", "refs/stash", head)
         preview = self.command("--host-list")
-        self.assertIn("dirty: yes, unpushed: 0, stash: yes", preview[1])
-        self.assertIn(f"registration: {str(git_files.at(path).git_dir)!r}", preview[1])
-        self.assertIn("saved to refs/rescue on --go", preview[1])
+        self.assertIn("Git work folder: uncommitted changes, 0 commits not pushed, a stash", preview[1])
+        for hidden in ("registration:", str(git_files.at(path).git_dir), "refs/rescue"):
+            with self.subTest(hidden=hidden):
+                self.assertNotIn(hidden, preview[1])
+        self.assertIn("the removal first saves its commits in the main repository", preview[1])
         self.assertEqual(self.git(source, "for-each-ref", "refs/rescue"), "")
         approval = self.list_digest(preview[1])
         status, output, errors = self.command("--host-list", "--go", approval)
@@ -3040,7 +3218,7 @@ assert not loaded, sorted(loaded)
         _ = self.git(source, "worktree", "lock", str(path))
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("\tgit worktree locked\n", output)
+        self.assertIn("\tstays: git worktree locked\n", output)
         applied = self.command("--host-list", "--go", approval)
         self.assertEqual(applied[0], 1)
         self.assertTrue((path / ".git").is_file())
@@ -3150,7 +3328,7 @@ assert not loaded, sorted(loaded)
                       mock.patch.object(removal_guard, "remove_cleanup", side_effect=during_preflight)):
                     status, output, errors = self.command("--host-list", "--go", approval)
                 self.assertEqual((status, errors), (1, ""), output)
-                self.assertIn("pid 42 holds a file", output)
+                self.assertIn("the program <command unavailable> (pid 42) holds a file", output)
                 self.assertEqual(payload.read_text(), "keep this file")
 
     def test_partial_cleanup_records_deleted_entries_and_keeps_the_git_marker(self) -> None:
@@ -3184,7 +3362,7 @@ assert not loaded, sorted(loaded)
         _ = (path / "work").write_text("new commit\n")
         commit = commit_repository(path, "local work")
         preview = self.command("--host-list")
-        self.assertIn("dirty: no, unpushed: 1, stash: no", preview[1])
+        self.assertIn("no uncommitted changes, 1 commit not pushed, no stash", preview[1])
         approval = self.list_digest(preview[1])
         self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         self.assertFalse(path.exists())
@@ -3213,7 +3391,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(tmp_sweep, "lsof_paths", side_effect=(clear, clear, active)):
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""))
-        self.assertIn("pid 42 holds a file", output)
+        self.assertIn("the program <command unavailable> (pid 42) holds a file", output)
         self.assertTrue(self.git(source, "for-each-ref", "refs/rescue"))
         self.assertEqual((path / "work").read_text(), "keep active work\n")
 
@@ -3235,7 +3413,7 @@ assert not loaded, sorted(loaded)
             approval = self.approval("--host-list")
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""), output)
-        self.assertIn("pid 42 holds a file open in it", output)
+        self.assertIn("the program fixture-process (pid 42) holds a file open in this folder", output)
         self.assertTrue((registration / "index").is_file())
         self.assertTrue((path / "work").is_file())
 
@@ -3252,9 +3430,9 @@ assert not loaded, sorted(loaded)
         source, path = self.git_fixture(linked=False)
         preview = self.command("--host-list")
         self.assertIn("no local source repository", preview[1])
-        self.assertIn("dirty: no, unpushed: 0, stash: no", preview[1])
-        self.assertNotIn("saved to refs/rescue on --go", preview[1])
-        approval = self.list_digest(preview[1])
+        self.assertIn("Git: no uncommitted changes, 0 commits not pushed, no stash", preview[1])
+        self.assertNotIn("the removal first saves its commits in the main repository", preview[1])
+        approval = self.json_digest()
         self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         self.assertEqual((path / "work").read_text(), "original\n")
         self.assertEqual(self.git(source, "for-each-ref", "refs/rescue"), "")
@@ -3358,7 +3536,7 @@ assert not loaded, sorted(loaded)
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
         for path in included:
-            self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\twould remove")
+            self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\twould remove")
         for path in excluded:
             self.assertNotIn(str(path), output)
         self.assertNotIn("/alias/", output)
@@ -3387,14 +3565,15 @@ assert not loaded, sorted(loaded)
         for extra in (wrapper / "notes.txt", target / "target/notes.txt", profile / "target/debug/notes.txt", notes):
             _ = extra.write_text("keep my notes")
         self.write_settings("~/rust/.saved-target-*")
-        uses = tmp_sweep.ProcessUsesKnown([(str(busy / "target/debug/tool"), 42, "holds a file")])
+        uses = tmp_sweep.ProcessUsesKnown([(str(busy / "target/debug/tool"), 42, tmp_sweep.HOLDS_FILE)])
         with mock.patch.object(tmp_sweep, "lsof_paths", return_value=uses):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertRegex(output, rf"{str(clean)!r}\t[0-9]+\twould remove")
-            self.assertRegex(output, rf"{str(busy)!r}\t[0-9]+\tpid 42 holds a file")
+            self.assertRegex(output, rf"{str(clean)!r}\t{LIST_SIZE}\twould remove")
+            self.assertRegex(output, rf"{str(busy)!r}\t{LIST_SIZE}\tstays: "
+                             + r"the program <command unavailable> \(pid 42\) holds a file open in this folder")
             for path in (wrapper, target, profile, doc, wrong_type, wrong_doc, doc_profile, unknown_directory):
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\t.*not verified as Cargo output")
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: this tool cannot confirm that Cargo made the saved files")
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
@@ -3419,7 +3598,7 @@ assert not loaded, sorted(loaded)
         self.write_settings("~/rust/.saved-target-*")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(saved)!r}\t[0-9]+\twould remove")
+        self.assertRegex(output, rf"{str(saved)!r}\t{LIST_SIZE}\twould remove")
 
     def test_saved_target_removes_known_mend_links_without_removing_their_targets(self) -> None:
         target = self.saved_target("rust/.saved-target-mend-alias")
@@ -3443,8 +3622,8 @@ assert not loaded, sorted(loaded)
         self.write_settings("~/rust/.saved-target-*")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(target)!r}\t[0-9]+\twould remove")
-        self.assertRegex(output, rf"{str(mixed)!r}\t[0-9]+\t.*not verified as Cargo output")
+        self.assertRegex(output, rf"{str(target)!r}\t{LIST_SIZE}\twould remove")
+        self.assertRegex(output, rf"{str(mixed)!r}\t{LIST_SIZE}\tstays: this tool cannot confirm that Cargo made the saved files")
         approval = self.list_digest(output)
         status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
@@ -3462,11 +3641,11 @@ assert not loaded, sorted(loaded)
         self.write_settings("~/rust/.saved-target-*")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertRegex(output, rf"{str(saved)!r}\t[0-9]+\twould remove")
+        self.assertRegex(output, rf"{str(saved)!r}\t{LIST_SIZE}\twould remove")
         _ = (profile / "other.wasm").write_bytes(b"unknown output")
         status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn("review only: saved target contents are not verified as Cargo output", output)
+        self.assertIn("this tool cannot confirm that Cargo made the saved files", output)
 
     def staff_at(self, path: Path) -> staff.StaffSnapshot:
         row = staff.StaffRow(staff.StaffId("fixture-staff"), "worker", "fixture worker",
@@ -3491,8 +3670,9 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             for name in ("dead", "free"):
-                self.assertRegex(output, rf"{str(links[name])!r}\t[0-9]+\twould remove")
-            self.assertIn("pid 42 fixture-shell uses the link in PWD", output)
+                self.assertRegex(output, rf"{str(links[name])!r}\t{LIST_SIZE}\twould remove")
+            self.assertRegex(output, rf"{str(links['in-pwd'])!r}\t{LIST_SIZE}\t"
+                             + r"stays: the program fixture-shell \(pid 42\) works in this folder")
             self.assertIn("staff row fixture worker", output)
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
@@ -3515,7 +3695,7 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(cleanup_old_folders, "process_uses", side_effect=(clear, clear, active)):
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""), output)
-        self.assertIn("pid 42 uses it in PWD", output)
+        self.assertIn("the program <command unavailable> (pid 42) works in this folder", output)
         self.assertTrue(path.is_symlink())
 
     def test_link_does_not_probe_its_protected_target(self) -> None:
@@ -3555,9 +3735,10 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             for path in (scratch, target, folder, link):
-                self.assertRegex(output, rf"{str(path)!r}\t(?:[0-9]+|unknown)\tlist only: no setting names it")
+                self.assertRegex(output, rf"{str(path)!r}\t(?:{LIST_SIZE}|unknown)\tstays: "
+                                 + r"the cleanup settings do not name it")
             self.assertNotIn("would remove", output)
-            approval = self.list_digest(output)
+            approval = self.json_digest()
             self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         for path in (scratch, target, folder, link):
             self.assertTrue(os.path.lexists(path))
@@ -3590,9 +3771,9 @@ assert not loaded, sorted(loaded)
                 status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             for path in (link, orphan):
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\t.*open file scan is incomplete: pid 42 unreadable-shell")
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\t.*open file scan is incomplete: pid 42 unreadable-shell")
             self.assertNotIn("would remove", output)
-            approval = self.approval("--host-list")
+            approval = self.json_digest()
             with mock.patch.object(cleanup_old_folders, "apply", side_effect=apply_after_denial):
                 status, output, errors = self.command("--host-list", "--go", approval)
             self.assertEqual((status, errors), (1, ""))
@@ -3622,9 +3803,9 @@ assert not loaded, sorted(loaded)
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
             for path in (dead, lease_only, lock_only):
-                self.assertRegex(output, rf"{str(path)!r}\t[0-9]+\tlist only: no setting names it")
-            self.assertIn("lease PID 42 is still running", output)
-            approval = self.list_digest(output)
+                self.assertRegex(output, rf"{str(path)!r}\t{LIST_SIZE}\tstays: the cleanup settings do not name it")
+            self.assertIn("a program with PID 42 is still running", output)
+            approval = self.json_digest()
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
         for path in (dead, lease_only, lock_only):
@@ -3646,7 +3827,8 @@ assert not loaded, sorted(loaded)
         self.assertEqual(len(rows), 1)
         self.assertEqual(len(rows[0]), 4)
         self.assertEqual(rows[0][1], repr(str(path)))
-        self.assertTrue(rows[0][3].endswith(f"includes {lock.name!r}"), rows)
+        self.assertEqual(rows[0][3], "stays: the cleanup settings do not name it", rows)
+        self.assertNotIn(repr(lock.name), output)
 
     def test_top_real_folders_show_staff_or_git_state_without_approval(self) -> None:
         source, checkout = self.git_fixture()
@@ -3664,12 +3846,12 @@ assert not loaded, sorted(loaded)
               mock.patch.object(staff, "snapshot", return_value=self.staff_at(busy))):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn("pid 42 works in it; staff row fixture worker", output)
-            self.assertRegex(output, rf"{str(repo)!r}\tunknown\tlist only: no setting names it; review only,"
-                                     + r" dirty: 1, unpushed: 1, branch: 'fixture-branch'")
+            self.assertIn("the program fixture-process (pid 42) works in this folder; staff row fixture worker", output)
+            self.assertRegex(output, rf"{str(repo)!r}\tunknown\tstays: the cleanup settings do not name it,"
+                                     + r" Git work folder: 1 uncommitted change, 1 commit not pushed, branch: 'fixture-branch'")
             self.assertNotIn(str(model), output)
             self.assertNotIn("would remove", output)
-            approval = self.list_digest(output)
+            approval = self.json_digest()
             self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         self.assertTrue(repo.is_dir())
         self.assertTrue(busy.is_dir())
@@ -3684,7 +3866,10 @@ assert not loaded, sorted(loaded)
         with mock.patch.object(process_start, "process_start", return_value=process_start.Started("reused")):
             status, output, errors = self.command("--host-list")
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"lease PID 42 is still running; includes {lease.name!r}, {lock.name!r}", output)
+        self.assertIn("stays: a program with PID 42 is still running\n", output)
+        for record in (lease, lock):
+            with self.subTest(record=record):
+                self.assertNotIn(record.name, output)
         unlink = os.unlink
 
         def after_folder(name: str | Path, *, dir_fd: int | None = None) -> None:
@@ -3774,7 +3959,8 @@ assert not loaded, sorted(loaded)
                     status, output, errors = self.command("--host-list", "--go", approval)
                 descriptor.unlink()
                 self.assertEqual((status, errors), (1, ""), output)
-                self.assertIn("open file scan is incomplete" if incomplete else "pid 42 holds a file", output)
+                self.assertIn("open file scan is incomplete" if incomplete else
+                              "the program fixture-process (pid 42) holds a file open in this folder", output)
                 self.assertIn(f"deleted {str(path)!r}", output)
                 self.assertFalse(path.exists())
                 self.assertEqual(lease.read_text(), record)
@@ -3791,10 +3977,17 @@ assert not loaded, sorted(loaded)
               mock.patch.object(process_start, "process_start", return_value=process_start.Started("current"))):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn("lease PID 42 is still running", output)
-            self.assertIn(lease.name, output)
-            self.assertIn(lock.name, output)
-            approval = self.list_digest(output)
+            self.assertIn("a program with PID 42 is still running", output)
+            status, raw, errors = self.command("--host-list", "--json")
+            self.assertEqual((status, errors), (0, ""))
+            record = cast(cleanup_old_folders.HostRecord, json.loads(raw))
+            row = next(item for item in record["rows"] if item["path"] == str(path))
+            for name in (lease.name, lock.name):
+                with self.subTest(name=name):
+                    self.assertNotIn(name, output)
+                    self.assertIn(name, row.get("sidecars", ()))
+            self.assertNotIn("; the records of the folder go with it", output)
+            approval = self.json_digest()
             self.assertEqual(self.command("--host-list", "--go", approval)[0], 0)
         self.assertTrue(path.is_dir())
         self.assertTrue(lease.is_file())
@@ -3830,8 +4023,15 @@ assert not loaded, sorted(loaded)
               mock.patch.object(os, "unlink", side_effect=record_order)):
             status, output, errors = self.command("--host-list")
             self.assertEqual((status, errors), (0, ""))
-            self.assertIn(lease.name, output)
-            self.assertIn(lock.name, output)
+            status, raw, errors = self.command("--host-list", "--json")
+            self.assertEqual((status, errors), (0, ""))
+            record = cast(cleanup_old_folders.HostRecord, json.loads(raw))
+            row = next(item for item in record["rows"] if item["path"] == str(worktree))
+            for name in (lease.name, lock.name):
+                with self.subTest(name=name):
+                    self.assertNotIn(name, output)
+                    self.assertIn(name, row.get("sidecars", ()))
+            self.assertIn("; the records of the folder go with it", output)
             approval = self.list_digest(output)
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (0, ""), output)
@@ -3860,7 +4060,7 @@ assert not loaded, sorted(loaded)
             approval = self.approval("--host-list")
             status, output, errors = self.command("--host-list", "--go", approval)
         self.assertEqual((status, errors), (1, ""))
-        self.assertIn("worktree sidecars changed", output)
+        self.assertIn("the folder records changed", output)
         self.assertTrue((worktree / ".git").is_file())
         self.assertEqual(lease.read_text(), replacement)
         self.assertTrue(lock.exists())
@@ -3926,8 +4126,8 @@ assert not loaded, sorted(loaded)
 
         status, output, errors = self.command(runner=run)
         self.assertEqual((status, errors), (0, ""))
-        self.assertIn(f"mac\t{str(mac_path)!r}\t9\twould remove", output)
-        self.assertIn("mac total: 9 bytes", output)
+        self.assertIn(f"mac\t{str(mac_path)!r}\t<0.01 MiB\twould remove", output)
+        self.assertRegex(output.splitlines()[0], rf"^2 folders, {LIST_SIZE}, would be removed$")
         approval = self.list_digest(output)
         self.assertNotEqual(approval, mac_record["digest"])
         status, output, errors = self.command("--go", approval, runner=run)

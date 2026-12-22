@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
-from scripts.production import staff, the_list
+from scripts.production import list_records, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
@@ -39,14 +39,36 @@ PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
 MENU_VERSION = "__MENU_VERSION__"
-REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(params, legacy=''){
+ACTION_FIELDS = ("item", "jump", "row", "key", "filter-key", "body")
+REVIEW_PLACE_SCRIPT = (review_legacy.SCRIPT
+    + f"const actionCardKey=new RegExp({json.dumps('^(?:' + for_you.CARD_KEY.pattern + ')$')});"
+    + f"const actionFields={json.dumps(ACTION_FIELDS)},needsMeQuery={json.dumps(FOR_YOU_QUERY)};"
+    + r"""function actionPlace(params){
+ return actionFields.some(name=>params.getAll(name).some(key=>actionCardKey.test(key)));
+}
+reviewPlaceOptions.actionPlace=actionPlace;
+function legacyReviewPlace(params, legacy=''){
+ if(actionPlace(params)){
+  for(const name of new Set(params.keys())) params.delete(name);
+  if(parent!==window){
+   history.replaceState(null,'',location.pathname);
+   window.frameElement?.openNeedsMe?.();
+  }else location.replace('/console/'+needsMeQuery);
+  return;
+ }
+ if(params.get('type')==='for-you'){
+  params.delete('type');
+  if(!params.has('item')) params.delete('item-kind');
+  history.replaceState(null,'',location.pathname+'#'+params);
+  if(parent!==window) parent.postMessage('console-place',location.origin);
+ }
  if((params.get('legacy') || legacy)==='investigation' && params.get('type')==='investigation')
   params.set('type','investigations');
  reviewPlace(params,legacy);
 }
-"""
+""")
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug", "workflow"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -784,73 +806,27 @@ def icon_svg(name: str) -> str:
     return page_frame.icon_svg(name)
 
 
-class ForYouEntry(TypedDict):
-    """One short action entry with a console card link."""
-
-    key: str
-    kind: str
-    title: str
-    command: str
-    machine: str
-    requested_by: str
-    href: str
-
-
-class CompleteForYouPayload(TypedDict):
-    """The confirmed count and at most two open entries."""
+class StudioCount(TypedDict):
+    """Report the Studio count and any sources that failed."""
 
     available: Literal[True]
     count: int
-    entries: list[ForYouEntry]
+    stale: NotRequired[bool]
+    partial: NotRequired[bool]
+    kept_parts: NotRequired[tuple[for_you.ForYouCountPart, ...]]
     unavailable: NotRequired[list[str]]
 
 
-class StaleForYouPayload(TypedDict):
-    """The stale count and at most two open entries."""
-
-    available: Literal[True]
-    count: int
-    stale: Literal[True]
-    kept_parts: tuple[for_you.ForYouCountPart, ...]
-    entries: list[ForYouEntry]
-    unavailable: NotRequired[list[str]]
-
-
-class PartialForYouPayload(StaleForYouPayload):
-    """The count that includes an incomplete source read."""
-
-    partial: Literal[True]
-
-
-class UnavailableForYouPayload(TypedDict):
-    """The console has no count to show."""
-
+class UnavailableStudioCount(TypedDict):
     available: Literal[False]
     unavailable: NotRequired[list[str]]
 
 
-type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
-
-
-def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
-    """Send the count from current stores and the native status line fields."""
-    status = snapshot.status_line_actions()
-    count = snapshot.count_with_current_stores()
-    payload: dict[str, object] = {"available": isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable,
-                                  "rebuild_machines": status.rebuild_machines}
-    if isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable:
-        payload["count"] = count.value
-    if status.rebuild_reasons:
-        payload["rebuild_reasons"] = dict(status.rebuild_reasons)
-    if isinstance(status.other_count, int):
-        payload["other_count"] = status.other_count
-    if status.partial:
-        payload["partial"] = True
-    return payload
+type ForYouPayload = StudioCount | UnavailableStudioCount
 
 
 def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPayload:
-    """Read the cards and count for the console."""
+    """Read the count for the console."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
     snapshot = for_you.read_for_console(delivery_status=delivery_status)
     count = snapshot.open_count
@@ -859,7 +835,6 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         if unavailable:
             return {"available": False, "unavailable": unavailable}
         return {"available": False}
-    # Use every open row for the count. The preview shows only the first two.
     actions = snapshot.open_rows
     questions = {(staff.StaffId(target.keeper), target.number) for row in actions if (target := row.question_target) is not None}
     studio = the_list.studio_count(count.value, questions, snapshot.members)
@@ -873,19 +848,14 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         previous = count.affected_parts if isinstance(count, for_you.PartialOpenCount) else (
             count.kept_parts if isinstance(count, for_you.StaleOpenCount) else ())
         count = for_you.PartialOpenCount(total, (*previous, *missing))
-    entries: list[ForYouEntry] = []
-    for row in actions[:2]:
-        entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
-                        "machine": row.machine, "requested_by": row.requested_by, "href": FOR_YOU_QUERY})
-    payload: CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload
+    payload: StudioCount
     if isinstance(count, for_you.PartialOpenCount):
         payload = {"available": True, "count": total, "stale": True, "partial": True,
-                   "kept_parts": count.affected_parts, "entries": entries}
+                   "kept_parts": count.affected_parts}
     elif isinstance(count, for_you.StaleOpenCount):
-        payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts,
-                   "entries": entries}
+        payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts}
     else:
-        payload = {"available": True, "count": total, "entries": entries}
+        payload = {"available": True, "count": total}
     if unavailable:
         payload["unavailable"] = unavailable
     return payload
@@ -915,7 +885,7 @@ def page_owner_control(page: str, settings: conf.ConfigRead, members: staff.Staf
     return PageOwnerControl(shown, recipient)
 
 
-def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
+def _unavailable_owner_controls(pages: tuple[str, ...], definition: workflow.Definition) -> str:
     """Use the configured owners in the console's unavailable view."""
     if not pages:
         return ""
@@ -938,7 +908,7 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
     if not controls:
         return ""
     try:
-        dialog = new_item_dialog.render_unavailable_page() if show_dialog else ""
+        dialog = new_item_dialog.render_unavailable_page(definition) if show_dialog else ""
     except conf.Unusable as error:
         print(f"review-links New item limits: {error}", file=sys.stderr)
         return ""
@@ -947,12 +917,13 @@ def _unavailable_owner_controls(pages: tuple[str, ...]) -> str:
 
 def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> bytes:
     """Render the navigation entries and page frames, with the version of the menu."""
-    menu = _menu_document(pages, rebuilds)
+    definition = workflow.read()
+    menu = _menu_document(pages, rebuilds, definition)
     content = menu.replace(MENU_VERSION, _document_version(menu), 1)
     unavailable = tuple(page.identity for page in pages if isinstance(page.destination, UnavailablePage))
     if isinstance(rebuilds, UnavailablePage):
         unavailable += ("rebuilds",)
-    controls = _unavailable_owner_controls(unavailable)
+    controls = _unavailable_owner_controls(unavailable, definition)
     content = content.replace("<!-- UNAVAILABLE OWNERS -->", controls)
     if controls:
         content = content.replace("</head>", page_frame.OWNER_STYLE + page_frame.PAGE_SCRIPT_ERRORS + "</head>", 1)
@@ -961,14 +932,15 @@ def render(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Unavailable
 
 def menu_version(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> str:
     """Name the menu that the server shows now. An open console with another version loads again."""
-    return _document_version(_menu_document(pages, rebuilds))
+    return _document_version(_menu_document(pages, rebuilds, workflow.read()))
 
 
 def _document_version(menu: str) -> str:
     return hashlib.sha256(menu.encode("utf-8")).hexdigest()[:16]
 
 
-def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage) -> str:
+def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | UnavailablePage,
+                   definition: workflow.Definition) -> str:
     """Render the menu without the owner names, which can change while the menu stays the same."""
     entries: list[str] = []
     new_mark = icon_svg("sparkle")
@@ -1020,8 +992,8 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
     content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
-    content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
-    return content.replace("/* Phone query */", PHONE_QUERY)
+    content = content.replace("/* Phone query */", PHONE_QUERY)
+    return content.replace("<!-- NEEDS ME LABEL -->", html.escape(definition.word(list_records.ItemMark.NEEDS_ME)))
 
 
 NAV_BADGES_SCRIPT = r'''
@@ -1221,7 +1193,7 @@ border-radius:9px;background:var(--hover);color:var(--text);font-size:12px;font-
 <header class="mobile-header"><button class="toggle" id="mobile-nav-toggle" type="button"
 aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><!-- MENU --></button><h1>Hana console</h1>
 <a class="mobile-needs-me" href="<!-- NEEDS ME -->" data-mobile-page="studio" hidden>
-<span>Needs me</span><b data-studio-count></b></a></header>
+<span><!-- NEEDS ME LABEL --></span><b data-studio-count></b></a></header>
 <aside class="sidebar"><div class="brand"><h1>Hana console</h1>
 <button class="toggle" id="nav-toggle" type="button" aria-controls="console-nav" aria-expanded="true" aria-label="Collapse navigation">
 <span class="close-icon"><!-- CLOSE --></span><span class="open-icon"><!-- OPEN --></span></button></div>
@@ -1241,6 +1213,12 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <script>
 <!-- NAV BADGES SCRIPT -->
 (() => {
+  // A direct request in the Review frame can follow the server redirect here.
+  if (window.frameElement?.dataset.consolePage === 'review' && location.search === needsMeQuery) {
+    window.frameElement.openNeedsMe?.();
+    location.replace(window.frameElement.dataset.reviewPath || '/console/review.html');
+    return;
+  }
   const shell = document.getElementById('console-shell');
   const toggle = document.getElementById('nav-toggle');
   const mobileToggle = document.getElementById('mobile-nav-toggle');
@@ -1322,6 +1300,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       // Accept the page path and the Studio card path for Studio.
       const path = new URL(base, location.href).pathname;
       if (target.origin === location.origin && (target.pathname === path || target.pathname === oldPath)) {
+        // Let Review handle an action link without loading the console in its frame.
+        if (entry === reviewEntry && actionPlace(target.searchParams)) return path + '#' + target.searchParams;
         return path + target.search + target.hash;
       }
       if (target.origin === location.origin && entry.dataset.page === 'studio' &&
@@ -1376,6 +1356,10 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     frame.dataset.consolePage = entry.dataset.page;
     frame.hidden = true;
     frame.consoleLinkHandler = openFrameLink;
+    if (entry === reviewEntry && studioEntry) {
+      frame.dataset.reviewPath = entry.dataset.url;
+      frame.openNeedsMe = () => openConsolePlace(studioEntry, new URL(mobileNeedsMe.href));
+    }
     const savedPlace = () => placeOf(entry, new URL(location.href).searchParams.get(placeKey(entry.dataset.page)));
     const target = savedPlace();
     const restored = history.state?.reviewPlace;
@@ -1679,7 +1663,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const start = new URL(location.href);
   // The For you page left the console. Its old links open the Needs me list of the Studio (List 3193).
   if (start.searchParams.get('page') === 'for-you' && studioEntry) {
-    const needsMe = new URLSearchParams(__NEEDS_ME_QUERY__);
+    const needsMe = new URLSearchParams(needsMeQuery);
     for (const [name, value] of needsMe) start.searchParams.set(name, value);
     history.replaceState(history.state, '', start);
   }

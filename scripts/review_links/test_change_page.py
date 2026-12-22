@@ -2096,7 +2096,8 @@ class ChangePageTests(unittest.TestCase):
     def set_up_review(self, *, changes: int, legacy_links: bool = False, list_keeper: bool = True) -> None:
         self.temporary = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="change-page-test-")))
         self.enterContext(accepting_console_text())
-        self.enterContext(patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.temporary / "notify")}))
+        self.enterContext(patch.dict(os.environ, {
+            "HOME": str(self.temporary), "NOTIFY_STATE_DIR": str(self.temporary / "notify")}))
         if legacy_links:
             cache_home = self.temporary / "cache"
             seed_interpreter_cache(cache_home)
@@ -3500,7 +3501,7 @@ class ChangePageTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}/', complete, timeout=30))
+                firefox_until_complete(f'http://127.0.0.1:{server.server_port}/', complete, timeout=30)
             finally:
                 complete.set()
                 server.shutdown()
@@ -6144,11 +6145,15 @@ class ChangePageTests(unittest.TestCase):
             thread.start()
             try:
                 # A clean tab of the shared Firefox stays open until the last case posts its results.
-                shown = firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", probe_complete,
-                                               window_size=(390, 1200), timeout=45)
+                try:
+                    firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", probe_complete,
+                                           window_size=(390, 1200), timeout=45)
+                except AssertionError as error:
+                    missing = [case for case in cases if case not in results]
+                    error.add_note(f"Firefox did not report these Review cases: {missing}")
+                    raise
                 for kind, mode in cases:
                     with self.subTest(kind=kind, mode=mode):
-                        self.assertTrue(shown, "Firefox did not complete the browser checks.")
                         self.assertEqual(results.get((kind, mode)), [[]],
                                          "The browser must complete every check without a failure.")
             finally:

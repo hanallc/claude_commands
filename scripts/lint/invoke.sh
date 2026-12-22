@@ -486,6 +486,11 @@ without_progress_frames() {
 }
 
 buildlog_exec_with_progress() {
+    # Keep the original command for placement and logs. Only the admitted copy
+    # runs the helper, with the environment prefix from invoke_doc.
+    if [[ "${1:-}" == env && "${9:-}" == cargo && "${10:-}" == doc ]]; then
+        set -- "${@:1:8}" "$BUILD_HELPER_ROOT/lib/py" "$BUILD_HELPER_ROOT/lint/doc_index.py" "${@:9}"
+    fi
     CARGO_TERM_PROGRESS_WHEN=always \
         CARGO_TERM_PROGRESS_WIDTH=${CARGO_TERM_PROGRESS_WIDTH:-${COLUMNS:-80}} \
         buildlog_exec "$@"

@@ -69,6 +69,33 @@ class RepositoryKeyTests(unittest.TestCase):
                 self.assertEqual(eligibility.repository_identity(self.root),
                                  eligibility.KnownRepository("project", "https://fixture.invalid/Team/Project"))
 
+    def source_key(self) -> str:
+        source = repository.mac_source_repository(str(self.root), str(self.root / ".git"))
+        assert isinstance(source, repository.MacSourceRepository)
+        return source.key
+
+    def test_mac_origin_runs_git_again_only_after_a_configuration_change(self) -> None:
+        account = self.root.parent / "account-config"
+        replacement = '[url "https://fixture.invalid/Other/"]\n\tinsteadOf = https://fixture.invalid/Team/\n'
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(account), "GIT_CONFIG_NOSYSTEM": "1"}):
+            _ = self.git("config", "remote.origin.url", "https://fixture.invalid/Team/One.git")
+            self.assertEqual(self.source_key(), "https://fixture.invalid/Team/One")
+            with mock.patch.object(subprocess, "run", side_effect=AssertionError("Git ran again")):
+                self.assertEqual(self.source_key(), "https://fixture.invalid/Team/One")
+            _ = self.git("config", "remote.origin.url", "https://fixture.invalid/Team/Second.git")
+            self.assertEqual(self.source_key(), "https://fixture.invalid/Team/Second")
+            _ = account.write_text(replacement)
+            self.assertEqual(self.source_key(), "https://fixture.invalid/Other/Second")
+            account.unlink()
+            self.assertEqual(self.source_key(), "https://fixture.invalid/Team/Second")
+
+    def test_mac_origin_reads_an_included_configuration_file_each_time(self) -> None:
+        included = self.root.parent / "included-config"
+        _ = self.git("config", "include.path", str(included))
+        for name in ("One", "Second"):
+            _ = included.write_text(f'[remote "origin"]\n\turl = https://fixture.invalid/Team/{name}.git\n')
+            self.assertEqual(self.source_key(), f"https://fixture.invalid/Team/{name}")
+
     def test_real_repository_without_origin_keeps_the_root_commit_key(self) -> None:
         root_commit = commit_repository(self.root, "Fixture", allow_empty=True)
         self.assertEqual(eligibility.repository_identity(self.root),
@@ -132,7 +159,7 @@ class RepositoryClaimTests(unittest.TestCase):
         self.common = {}
         self.dead = set()
         settings = (
-            "ci_repo=\nblock_hours=4\nblock_max_hours=48\n"
+            "ci_repo=\nblock_max_hours=2\n"
             "mirror_root=~/.local/state/mac-test/test-mirror\n"
             "block_warn_minutes=15\ngh_timeout_s=1\nclaim_idle_minutes=15\n"
             "claim_poll_seconds=60\nconnect_timeout_s=1\nprobe_timeout_s=1\n"
@@ -198,6 +225,8 @@ class RepositoryClaimTests(unittest.TestCase):
 
     def git_reply(self, argv: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
         self.assertEqual(argv[0], "git", f"Unexpected external command: {argv}")
+        if "var" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "")
         directory = argv[argv.index("-C") + 1] if "-C" in argv else str(_options.get("cwd", ""))
         if "config" in argv and "--git-dir" in argv:
             origin = self.origins[str(Path(directory).parent)]

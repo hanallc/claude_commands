@@ -1,4 +1,4 @@
-"""Publish complete file content and persist its directory entry."""
+"""Publish complete files atomically. Persist them by default."""
 from __future__ import annotations
 
 import fcntl
@@ -17,6 +17,7 @@ TEMPORARY_NAME = re.compile(r"\.(?P<target>.+)\.(?P<pid>\d+)\.[^.]+\.tmp", re.DO
 class StagingFile(Enum):
     UNIQUE = auto()
     WRITER_LOCKED = auto()
+    WRITER_LOCKED_REBUILDABLE = auto()
 
 
 @contextmanager
@@ -88,7 +89,7 @@ def _flushed_temporary_file(path: Path, content: str | bytes, *, mode: int = 0o6
                             staging: StagingFile = StagingFile.UNIQUE) -> Generator[Path]:
     """Keep a complete, private sibling file until publication finishes."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    if staging is StagingFile.WRITER_LOCKED:
+    if staging in (StagingFile.WRITER_LOCKED, StagingFile.WRITER_LOCKED_REBUILDABLE):
         temporary = path.with_name(f".{path.name}.0.locked.tmp")
         temporary.unlink(missing_ok=True)
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -107,7 +108,8 @@ def _flushed_temporary_file(path: Path, content: str | bytes, *, mode: int = 0o6
             else:
                 _ = cast(BinaryIO, stream).write(content)
             stream.flush()
-            os.fsync(stream.fileno())
+            if staging is not StagingFile.WRITER_LOCKED_REBUILDABLE:
+                os.fsync(stream.fileno())
         yield temporary
     finally:
         temporary.unlink(missing_ok=True)
@@ -139,14 +141,20 @@ def write_text_atomic(path: Path, text: str, *, new_file_mode: int | None = None
     _write_atomic(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
 
 
-def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None) -> None:
+def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None,
+                       before_replace: Callable[[], None] | None = None) -> None:
     """Publish exact bytes with the same durability guarantees as text publication."""
-    _write_atomic(path, data, mode=mode)
+    _write_atomic(path, data, mode=mode, before_replace=before_replace)
 
 
 def write_locked_atomic(path: Path, content: str | bytes, *, mode: int | None = None) -> None:
     """Publish under the target's writer lock without scanning sibling files."""
     _write_atomic(path, content, mode=mode, staging=StagingFile.WRITER_LOCKED)
+
+
+def write_rebuildable_locked_atomic(path: Path, content: str | bytes, *, mode: int) -> None:
+    """Replace rebuildable data under the writer lock without a disk flush."""
+    _write_atomic(path, content, mode=mode, staging=StagingFile.WRITER_LOCKED_REBUILDABLE)
 
 
 def _default_permissions(path: Path) -> int:
@@ -185,7 +193,8 @@ def _write_atomic(path: Path, content: str | bytes, *, mode: int | None = None,
                 before_replace()
             os.replace(temporary, path)
             replaced = True
-            sync_folder(path.parent)
+            if staging is not StagingFile.WRITER_LOCKED_REBUILDABLE:
+                sync_folder(path.parent)
     except OSError as error:
         failure = AtomicDurabilityUnconfirmed if replaced else AtomicPublicationFailed
         state = "new content visible; durability unconfirmed" if replaced else "not replaced; previous content retained"

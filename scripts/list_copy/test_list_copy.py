@@ -59,15 +59,17 @@ class ProofRoleTests(StaffTestCase):
         _ = subprocess.run(["git", "init", "-q", "-b", "main", str(main)], check=True)
         _ = commit_repository(main, "Initial fixture", allow_empty=True)
         _ = subprocess.run(["git", "-C", str(main), "worktree", "add", "-q", "-b", "one", str(worktree)], check=True)
-        first, second = main / "first.md", main / "second.md"
+        first, second, pilot = main / "first.md", main / "second.md", main / "pilot.md"
         for document, merge in ((first, worktree), (second, main)):
             _ = document.write_text(f"- **Merge checkout:** `{merge}`\n", encoding="utf-8")
             _ = recorded_showrunner(f"fixture-{document.stem}", document)
+        _ = shutil.copy2(second, pilot)
+        _ = fixture_member("test_showrunner", name="fixture-pilot", doc=staff.LiveDoc(remote.local_machine(), pilot))
         _ = fixture_member("producer", name="fixture-folder", doc=staff.LiveDoc(remote.local_machine(), self.root))
         settings = manifest.CopySettings("https://library.example/three.js", 5, (Store("staff", self.staff_file),),
                                          (manifest.EmptyCheckout(main),))
         selected = manifest.with_productions(settings, self.staff_file)
-        self.assertCountEqual([store.path for store in selected.stores], [self.staff_file, first, second])
+        self.assertCountEqual([store.path for store in selected.stores], [self.staff_file, first, second, pilot])
         self.assertEqual(selected.checkouts, (manifest.EmptyCheckout(main, (("one", worktree),)),))
 
         covered = main / "covered"
@@ -77,7 +79,7 @@ class ProofRoleTests(StaffTestCase):
         _ = recorded_showrunner("fixture-shared", shared)
         configured = replace(settings, stores=(*settings.stores, Store("covered", covered)))
         selected = manifest.with_productions(configured, self.staff_file)
-        self.assertCountEqual([store.path for store in selected.stores], [self.staff_file, covered, first, second])
+        self.assertCountEqual([store.path for store in selected.stores], [self.staff_file, covered, first, second, pilot])
         self.assertEqual(selected.checkouts, (manifest.EmptyCheckout(main, (("one", worktree),)),))
 
     def test_roles_follow_the_config_and_the_lowest_suitable_id(self) -> None:

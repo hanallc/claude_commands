@@ -1,6 +1,6 @@
 {
  "L101": {
-  "version": 6,
+  "version": 9,
   "zone": "America/New_York",
   "fields": {
    "number": "101",
@@ -53,6 +53,9 @@
     "",
     ""
    ],
+   "answer_deliveries": [],
+   "choice_names": {},
+   "choice_failures": [],
    "review_version": "[\"2026-11-16 18:00:00+00:00\", 1, [], \"\"]",
    "question_review_key": "",
    "prose_numbers": [],
@@ -71,7 +74,7 @@
   }
  },
  "L102": {
-  "version": 6,
+  "version": 9,
   "zone": "America/New_York",
   "fields": {
    "number": "102",
@@ -124,6 +127,9 @@
     "",
     ""
    ],
+   "answer_deliveries": [],
+   "choice_names": {},
+   "choice_failures": [],
    "review_version": "[\"2026-11-16 18:00:00+00:00\", 1, [], \"\"]",
    "question_review_key": "",
    "prose_numbers": [],
@@ -142,7 +148,7 @@
   }
  },
  "L103": {
-  "version": 6,
+  "version": 9,
   "zone": "America/New_York",
   "fields": {
    "number": "103",
@@ -184,6 +190,8 @@
     "",
     ""
    ],
+   "choice_failures": [],
+   "choice_names": {},
    "prose_numbers": [],
    "prose_tags": [],
    "picture_urls": []
@@ -219,6 +227,9 @@
     "",
     ""
    ],
+   "answer_deliveries": [],
+   "choice_names": {},
+   "choice_failures": [],
    "review_version": "[\"2026-12-21 08:06:41.405559+00:00\", 5, [], \"\"]",
    "question_review_key": "",
    "prose_numbers": [],

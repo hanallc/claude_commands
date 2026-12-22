@@ -17,16 +17,17 @@ that path keeps its findings in the worktree. So each such path fails the
 pass and is named with its holder and its fix diff. A path that no
 reservation holds also gets the cargo-berth check command.
 
-A roll-forward record in the git folder makes the return all or nothing:
+A record in the Git folder tracks the return.
 
 1. The record lists the temporary siblings, in state staging.
 2. Every fixed file goes to its temporary sibling.
 3. The record changes to state commit.
 4. The renames and removals run, then the record is deleted.
 
-A stop leaves the record. The next verify.sh run calls `fix_return.py finish`
+If the record remains, the next verify.sh run calls `fix_return.py finish`
 before its first step. A staging record removes its siblings, so the tree is
-unchanged. A commit record finishes the renames, so the tree has every fix.
+unchanged. A commit record finishes pending renames and removals only
+when the destination still matches its original content.
 
 Usage:
   fix_return.py finish --repo-root DIR
@@ -47,6 +48,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import filecmp
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -56,7 +58,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from typing import Literal, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, cast
 
 from scripts.buildlog import repository, store
 from scripts.lib import berth_board
@@ -103,9 +105,25 @@ class FixRefused:
 
 @dataclass(frozen=True)
 class FixFailed:
-    """The changed files could not be listed, fetched or written."""
+    """The fix failed before it wrote or removed any worktree file."""
 
     reason: str
+
+
+@dataclass(frozen=True)
+class FixStopped:
+    """The commit stopped after it changed at least one worktree file."""
+
+    reason: str
+    changed: tuple[str, ...]
+    removed: tuple[str, ...]
+    total: int
+
+    def report(self) -> str:
+        names = [*self.changed, *(f"{name} (removed)" for name in self.removed)]
+        files = "file" if self.total == 1 else "files"
+        return (f"stopped after it changed {len(names)} of {self.total} {files} in the worktree: "
+                + f"{', '.join(names)}. Cause: {self.reason}.")
 
 
 @dataclass(frozen=True)
@@ -113,7 +131,7 @@ class FixNotRun:
     """The run made no fix pass, or its fix pass did not pass."""
 
 
-FixResult = FixApplied | FixNone | FixRefused | FixFailed | FixNotRun
+FixResult = FixApplied | FixNone | FixRefused | FixFailed | FixStopped | FixNotRun
 FIX_NOT_RUN = FixNotRun()
 
 
@@ -137,7 +155,7 @@ def fix_word(result: FixResult) -> str:
         return "none"
     if isinstance(result, FixRefused):
         return "refused"
-    if isinstance(result, FixFailed):
+    if isinstance(result, (FixFailed, FixStopped)):
         return "failed"
     return "not_run"
 
@@ -264,6 +282,20 @@ class FixRecord(TypedDict):
     state: Literal["staging", "commit"]
     renames: list[tuple[str, str]]
     removals: list[str]
+    digests: NotRequired[dict[str, str]]
+
+
+def destination_digest(path: Path) -> str:
+    """Distinguish an absent destination from an empty file."""
+    try:
+        with path.open("rb") as source:
+            return hashlib.file_digest(source, "sha256").hexdigest()
+    except FileNotFoundError:
+        return "absent"
+
+
+def matches_original(path: Path, relative: str, digests: dict[str, str]) -> bool:
+    return relative in digests and destination_digest(path) == digests[relative]
 
 
 def git_folder_path(repo_root: Path, name: str) -> Path:
@@ -314,6 +346,14 @@ def stage_file(source: Path, temporary: Path, destination: Path) -> None:
     os.chmod(temporary, mode & 0o7777)
 
 
+class PartialWriteError(OSError):
+    """The write stopped after at least one rename or removal succeeded."""
+
+    def __init__(self, result: FixStopped) -> None:
+        super().__init__(result.reason)
+        self.result: FixStopped = result
+
+
 def finish_record(repo_root: Path, path: Path) -> str:
     """Complete the record at path; the caller holds the lock. Return what was done."""
     if not path.exists():
@@ -326,13 +366,51 @@ def finish_record(repo_root: Path, path: Path) -> str:
             temporary.unlink(missing_ok=True)
         path.unlink()
         return f"removed {len(renames)} staged file(s) of a stopped Mac fix; the worktree is unchanged"
-    for temporary, destination in renames:
-        if temporary.exists():
+    changed: list[str] = []
+    removed: list[str] = []
+    kept: list[str] = []
+    kept_siblings: list[Path] = []
+    digests = record.get("digests", {})
+    written_count = len(renames)
+    removed_count = len(record["removals"])
+    try:
+        for temporary, destination in renames:
+            if not temporary.exists():
+                continue
+            relative = str(destination.relative_to(repo_root))
+            if not matches_original(destination, relative, digests):
+                kept_siblings.append(temporary)
+                kept.append(relative)
+                written_count -= 1
+                continue
             os.replace(temporary, destination)
-    for relative in record["removals"]:
-        worktree_path(repo_root, relative).unlink(missing_ok=True)
-    path.unlink()
-    return f"finished a stopped Mac fix: {len(renames)} file(s) written, {len(record['removals'])} removed"
+            changed.append(relative)
+        for relative in record["removals"]:
+            target = worktree_path(repo_root, relative)
+            if not target.exists():
+                continue
+            if not matches_original(target, relative, digests):
+                kept.append(relative)
+                removed_count -= 1
+                continue
+            try:
+                target.unlink()
+            except FileNotFoundError:
+                continue
+            removed.append(relative)
+        for sibling in kept_siblings:
+            sibling.unlink()
+        path.unlink()
+    except OSError as error:
+        if not changed and not removed:
+            raise
+        total = len(renames) + len(record["removals"])
+        raise PartialWriteError(FixStopped(str(error), tuple(changed), tuple(removed), total)) from error
+    summary = f"finished a stopped Mac fix: {written_count} file(s) written, {removed_count} removed"
+    if kept:
+        noun = "file" if len(kept) == 1 else "files"
+        summary += f"; kept {len(kept)} newer {noun}: {', '.join(kept)}"
+    return summary
 
 
 def finish(repo_root: Path) -> str:
@@ -417,12 +495,17 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
 
     board_reader defaults to read_board, looked up at each call.
     """
-    if not worktree_unchanged():
-        return FixRefused("the worktree changed after the copy")
     board = (board_reader or read_board)(repo_root)
     if isinstance(board, berth_board.BoardUnavailable):
         return FixFailed(f"cargo-berth board: {board.reason}")
     changes, withheld = hold_filter(repo_root, changes, board)
+    try:
+        digests = {name: destination_digest(worktree_path(repo_root, name))
+                   for name in (*changes.changed, *changes.removed)}
+    except OSError as error:
+        return FixFailed(str(error))
+    if not worktree_unchanged():
+        return FixRefused("the worktree changed after the copy")
     withheld = tuple(Withheld(item.path, item.holder, withheld_fix(repo_root, staging, item.path))
                      for item in withheld)
     if not changes.changed and not changes.removed:
@@ -433,23 +516,30 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
                    for relative in changes.changed]
         targets = [(staging / destination, worktree_path(repo_root, temporary), worktree_path(repo_root, destination))
                    for temporary, destination in renames]
-        for relative in changes.removed:
-            _ = worktree_path(repo_root, relative)
         for source, _, _ in targets:
             if not source.is_file() or source.is_symlink():
                 return FixFailed(f"the staged copy of {source.relative_to(staging)} is missing")
         with record_lock(repo_root) as path:
-            record = FixRecord(state="staging", renames=renames, removals=list(changes.removed))
+            if path.exists():
+                return FixRefused("an earlier write is not complete")
+            record = FixRecord(state="staging", renames=renames, removals=list(changes.removed), digests=digests)
             write_record(path, record)
             try:
                 for source, temporary, destination in targets:
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     stage_file(source, temporary, destination)
+                unchanged = all(matches_original(worktree_path(repo_root, name), name, digests) for name in digests)
             except OSError:
                 _ = finish_record(repo_root, path)
                 raise
-            write_record(path, FixRecord(state="commit", renames=renames, removals=list(changes.removed)))
+            if not unchanged:
+                _ = finish_record(repo_root, path)
+                return FixRefused("the worktree changed during the write")
+            record["state"] = "commit"
+            write_record(path, record)
             _ = finish_record(repo_root, path)
+    except PartialWriteError as error:
+        return error.result
     except OSError as error:
         return FixFailed(str(error))
     return FixApplied(changes.changed, changes.removed, withheld)
@@ -761,6 +851,9 @@ def report_copy(result: FixResult) -> None:
     if isinstance(result, FixApplied):
         count = len(result.changed) + len(result.removed)
         print(f"verify.sh: the lint fix pass wrote {count} file{'s' if count != 1 else ''} into the worktree.")
+    elif isinstance(result, FixStopped):
+        print(f"verify.sh: the lint fix pass {result.report()} The next verify.sh run completes the write.",
+              file=sys.stderr)
     elif isinstance(result, (FixRefused, FixFailed)):
         print(f"verify.sh: the lint fix pass wrote no file: {result.reason}.", file=sys.stderr)
     for line in withheld_lines(result, "verify.sh: ", "."):

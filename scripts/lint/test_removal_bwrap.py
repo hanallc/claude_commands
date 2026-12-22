@@ -486,12 +486,13 @@ assert result.removed > 0, result
                 f"Uid: {os.geteuid()} {os.geteuid()}\nState: S\nThreads: 1\n")
             _ = sandbox.host_path(pid / "environ").write_bytes(b"")
             sandbox.host_path(pid / "cwd").symlink_to(candidate)
+            _ = sandbox.host_path(pid / "comm").write_text("cargo\n")
             busy = run_parent()
             self.assertEqual(busy.returncode, 0, busy.stdout + busy.stderr)
             self.assertIn(f"{str(candidate)!r}", busy.stdout)
-            self.assertIn("pid 42 works in it", busy.stdout)
+            self.assertIn("stays: the program cargo (pid 42) works in this folder", busy.stdout)
             self.assertNotIn("would remove", busy.stdout)
-            self.assertIn("mac total: 0 bytes", busy.stdout)
+            self.assertEqual(busy.stdout.splitlines()[0], "No folders would be removed.")
             shutil.rmtree(sandbox.host_path(pid))
 
         def run_cleanup(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -502,12 +503,17 @@ assert result.removed > 0, result
         preview = run_cleanup()
         self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
         self.assertIn(f"{str(candidate)!r}", preview.stdout)
-        self.assertEqual(preview.stdout.count("would remove"), 1, preview.stdout)
+        self.assertEqual(preview.stdout.count("\twould remove:"), 1, preview.stdout)
         for git_work in (worktree, bare.parent):
-            self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t[0-9]+\tholds Git work: the owner saves it,")
-        self.assertIn(f"{model.parent.parent.as_posix()!r}\tunknown\tcontains a model folder", preview.stdout)
+            with self.subTest(folder=git_work):
+                self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t<?[0-9]+\.[0-9]{{2}} MiB\tstays: "
+                                 + "holds Git work; the owner saves it first")
+                self.assertNotIn("the owner saves it, then removes the folder by hand", preview.stdout)
+        self.assertIn(f"{model.parent.parent.as_posix()!r}\tunknown\tstays: contains a model folder", preview.stdout)
         self.assert_canaries(sandbox, (payload, *keep))
-        approval = next(line.removeprefix("Digest: ") for line in preview.stdout.splitlines() if line.startswith("Digest: "))
+        command = preview.stdout.splitlines()[-1]
+        self.assertRegex(command, r" --go [0-9a-f]{64}$")
+        approval = command.rsplit(" --go ", 1)[-1]
         refused = run_cleanup("--go", "0" * 64)
         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
         self.assertIn("list digest changed", refused.stderr)
