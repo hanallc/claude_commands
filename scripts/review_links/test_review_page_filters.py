@@ -100,7 +100,8 @@ class ReviewPageTests(ReviewPageFixture):
                                ('For you', for_you_page.card(row, names=snapshot.names))):
                 with self.subTest(requester=row.requester_reference, page=page):
                     if page == 'For you':
-                        self.assertIn(f'<div class="stop-owner">{expected}</div><div class="stop-producer"></div>', card)
+                        self.assertIn(f'<dt>Asked by</dt><dd><span class="stop-owner">{expected}</span>', card)
+                        self.assertNotIn("Producer ", card)
                         self.assertIn(f'<p class="stop-chain">{expected} · no List item</p>', card)
                         continue
                     self.assertEqual(card.count('<dt>Requester</dt>'), 1)
