@@ -632,6 +632,7 @@ cmd_tick() {
     run_due "$name"
   done
   if [[ -z ${NOTIFIER_STATE_DIR:-} ]]; then
+    launch_job "message-reply-timers" "$PY" "$SEND" check-reply-timers || log_error "message timer check failed"
     launch_job "unit-run-end-recovery" "$PY" "${SCRIPT:h:h}/direct/progress_history.py" recover-run-ends
   fi
   local job_staff_file=${STAFF_FILE:-$HOME/.local/state/staff/staff.json}

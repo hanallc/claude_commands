@@ -2911,8 +2911,7 @@ def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
     from scripts.message import send
 
     try:
-        if send.request_result_delivery(worker) is False:
-            print(f"detached_runs: {path.stem}: result queued but wake failed: no release owner", file=sys.stderr)
+        _ = send.request_result_delivery(worker, run_id=path.stem)
     except (Exception, SystemExit) as error:
         print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
 
@@ -2957,19 +2956,18 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
                     failure = f"cannot restore the parked worker: {error}"
         if wake_after_unlock or not retry_pane_change(failure, start):
             break
+    if timeout is not None:
+        raise timeout
     if failure:
         from scripts.message import send
 
         failure = " ".join(failure.splitlines())
-        if timeout is None:
-            print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
+        print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
         try:
             _ = send.report_resume_failure(staff.StaffId(record["staff_id"]), record["run_id"], failure,
                                            resume_details(record))
         except (Exception, SystemExit) as error:
             print(f"detached_runs: {path.stem}: director notice failed: {error}", file=sys.stderr)
-    if timeout is not None:
-        raise timeout
     if wake_after_unlock:
         return
     if retry and not failure:

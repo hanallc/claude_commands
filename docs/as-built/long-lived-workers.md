@@ -720,14 +720,14 @@ On timeout, the finisher and the orphan reaper request delivery after they relea
 The finisher removes the exit file, the signal marker and the Verify pin even on the first worker lock timeout.
 The launcher runs the next attempt from the original repository. It reads the finished record and uses the same queue entry.
 The launcher retries `finish` once after 0.05 seconds if it returns `FINISH_RETRY` (75).
-The delivery worker retries a busy worker lock for up to two seconds.
+A busy worker lock leaves the result queued. The sender retries after unlock or at the retry deadline.
 The sender also retries for up to two seconds if a pane starts or changes.
 It releases the worker lock between attempts.
 If the worker cannot resume, the sender logs the last reason and sends the result to the director immediately.
 If the finisher stops before it requests delivery, the result stays in the queue.
 The next delivery attempt tries to resume the matching parked pass.
 The notice includes the run ID, exit status, log path and reason.
-A lock timeout, a change of owner, a missing dispatch, a different pass, or a missing run record also triggers this notice.
+A change of owner, a missing dispatch, a different pass, or a missing run record also triggers this notice.
 If the director refuses the notice, the next delivery attempt retries it.
 The worker queue keeps the result. Each delivery attempt checks the same pass and pane ownership before it tries to resume the worker.
 The sender uses one director receipt for the result across retries.
@@ -755,7 +755,7 @@ The sender saves the need for a director copy before a read or a release can rem
 An unreadable staff record, a failed resume or an exhausted worker budget also requires a director copy.
 The sender keeps the full result until the director confirms receipt.
 A queue entry, a worker read or a duty notice cannot confirm director delivery.
-After worker delivery, a matching director queue entry can hold the consumed source.
+After worker delivery, the worker queue keeps the consumed source until the director confirms delivery.
 A consumed result cannot open a pane or extend an interrupted reply.
 The sender retries uncertain delivery with a new attempt key. A crash can cause a duplicate.
 The release worker shares one part of the release interval between the initial receipt and the saved attempt receipts.
@@ -765,7 +765,7 @@ The queue assigns a turn number at admission.
 The sender saves a new turn number with the claim before each delivery attempt.
 A parked result keeps its new turn number while director delivery or duty delivery remains pending.
 The release worker skips parked results and director copies until their individual retry times.
-After a failure, the release worker tries the other results that are due.
+The release worker tries each due result within the operation deadline. Transport time does not extend the retry interval.
 The lowest eligible number goes first. File order and line order decide ties.
 Old rows with no valid turn number start at zero.
 The sender saves the result role and the stop policy with each result.
@@ -773,9 +773,9 @@ A peer checks both fields before it checks a receipt or changes the key.
 The peer accepts the source role for a worker and requires the handoff role for a director.
 The peer reports a digest of the recipient, receipt and body it received.
 The sender checks this digest before it confirms delivery.
-An older worker can receive the ordinary message. A director result without proof stays pending.
+An older peer receives a separate delivery attempt. The sender keeps the stop policy and retries unless the peer reports delivery.
 The startup scan checks the worker copy count before it converts a result from the old queue format.
-The director queue can take the source only after a successful release request.
+The notifier checks the queue on each tick. It requests delivery for unfinished results even if a wake request failed.
 The duty reader receives the full message if the director cannot receive it.
 A failed duty request stays pending after director delivery. A duty error cannot stop a director retry.
 A result after a stop goes only to the director.

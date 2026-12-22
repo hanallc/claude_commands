@@ -458,9 +458,7 @@ KeyedMessage = TypedDict(
         "result_origin": NotRequired[str],
         "director_proof": NotRequired[str],
         "director_heading": NotRequired[str],
-        "result_source": NotRequired[str],
         "duty_due": NotRequired[bool],
-        "handoff_attempts": NotRequired[int],
         "handoff_attempt": NotRequired[str],
         "handoff_history": NotRequired[list[str]],
         "resume_failure": NotRequired[str],
@@ -517,9 +515,7 @@ UnkeyedMessage = TypedDict(
         "result_origin": NotRequired[str],
         "director_proof": NotRequired[str],
         "director_heading": NotRequired[str],
-        "result_source": NotRequired[str],
         "duty_due": NotRequired[bool],
-        "handoff_attempts": NotRequired[int],
         "handoff_attempt": NotRequired[str],
         "handoff_history": NotRequired[list[str]],
         "resume_failure": NotRequired[str],
@@ -1800,9 +1796,6 @@ def _queued_message(value: object) -> QueuedMessage | None:
         history = values.get("handoff_history", [])
         if not isinstance(history, list) or not all(isinstance(item, str) for item in history):
             return None
-        attempts = values.get("handoff_attempts", 0)
-        if type(attempts) is not int or attempts < 0:
-            return None
     return decode_message_fields(values, protected=protected)
 
 
@@ -1837,7 +1830,7 @@ def decode_message_fields(value: object, *, protected: bool = False) -> QueuedMe
         return None
     if any(field in values and not isinstance(values[field], str)
            for field in ("stable_recipient", "review_recipient", "resume_failure", "result_details", "result_origin",
-                         "director_proof", "director_heading", "handoff_attempt", "result_source")):
+                         "director_proof", "director_heading", "handoff_attempt")):
         return None
     if "claude_recipient" in values and not _valid_queued_mailbox(values["claude_recipient"]):
         return None
@@ -1894,7 +1887,7 @@ class QueueRowNeedsInspection:
 QueueRow = ReadableQueueRow | QueueRowNeedsInspection
 
 
-def _read_queue_rows(path: Path) -> list[QueueRow]:
+def _read_queue_rows(path: Path, *, claims_needed: bool = True) -> list[QueueRow]:
     try:
         text = path.read_text(encoding="utf-8", newline="")
     except FileNotFoundError:
@@ -1906,7 +1899,7 @@ def _read_queue_rows(path: Path) -> list[QueueRow]:
         for line in queue:
             raw = line.encode("utf-8")
             entry = _queued_message(loads(line))
-            if entry is not None and (entry.get("kept_after_busy") or result_message(entry)):
+            if claims_needed and entry is not None and (entry.get("kept_after_busy") or result_message(entry)):
                 # Old rows have no ID. Distinguish equal rows without a queue rewrite.
                 row_id = entry.get("kept_id")
                 if not row_id:
@@ -2135,7 +2128,6 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                 entry["result_origin"] = result_run
             resolve_result_owner(entry)
         if result_transport(entry) and attempted:
-            entry["handoff_attempts"] = 1
             entry["duty_due"] = True
         entry["kept_id"] = uuid.uuid4().hex
         if result_details:
@@ -8260,12 +8252,24 @@ def remote(message: Message, host: str, options: Options) -> Result:
             state["once_remote"] = destination
     budget = send_budget.remote_seconds(options.timeout)
     code, out, err = peer_reach.run(host, [remote_command], lambda command: run(command, message.text, budget))
-    if isinstance(message.result_context, dict) and code == 2 and "--result-context" in err:
-        if message.result_context["role"] == "source" and not stopped_result(message.result_context):
-            # Older workers use the ordinary kept transport. The source still owns retries.
-            return remote(replace(message, result_context=OrdinaryMessage.ORDINARY), host,
-                          options._replace(result_context=OrdinaryMessage.ORDINARY))
-        return Result("retry", "The peer cannot accept the result policy.")
+    if (isinstance(message.result_context, dict) and code == 2
+            and any(": error: unrecognized arguments: --result-context " in line for line in err.splitlines())):
+        # An old peer can deliver the body. Only this sender can keep the stop policy.
+        index = forwarded.index("--result-context")
+        del forwarded[index:index + 2]
+        attempt = uuid.uuid4().hex
+        forwarded[forwarded.index("--peer-receipt") + 1] = attempt
+        for flag in ("--key", "--delivery-id"):
+            if flag in forwarded:
+                forwarded[forwarded.index(flag) + 1] = attempt
+        if "--forwarded-kept" not in forwarded:
+            forwarded.append("--forwarded-kept")
+        code, out, err = peer_reach.run(host, [f"{REMOTE} {shlex.join(forwarded)}"],
+                                        lambda command: run(command, message.text, budget))
+        legacy = send_outcome(code, out)
+        if isinstance(legacy, UnconfirmedSendOutcome) or legacy.header.outcome != "sent" or "KEPT_COPY_SUBMITTED" in err.splitlines():
+            return Result("retry", f"The older peer on {host} did not confirm delivery.")
+        peer_receipt = attempt
     receiver, err = recipient_report(err)
     ambiguous = "SEND_RECIPIENT_AMBIGUOUS" in err.splitlines()
     missing = "SEND_RECIPIENT_MISSING" in err.splitlines() and options.failure_log is not None
@@ -11617,10 +11621,10 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
 _resume_requests: ContextVar[frozenset[str]] = ContextVar("resume_requests", default=frozenset())
 
 
-def request_result_delivery(identity: staff.StaffId, *, timer: bool = False) -> bool:
-    """Recover an unowned result after the caller releases the worker and message locks."""
-    if review_hold.defer_result_wake(identity, partial(request_result_delivery, identity, timer=timer)):
-        return False
+def request_result_delivery(identity: staff.StaffId, *, timer: bool = False, run_id: str = "") -> bool:
+    """Return true for an accepted request, including a callback that runs after unlock."""
+    if review_hold.defer_result_wake(identity, partial(request_result_delivery, identity, timer=timer, run_id=run_id)):
+        return True
     try:
         owned = review_hold.start_kept_delivery(identity, timer=True) if timer else review_hold.request_kept_delivery(identity)
     except OSError:
@@ -11628,12 +11632,23 @@ def request_result_delivery(identity: staff.StaffId, *, timer: bool = False) -> 
     if owned is not False:
         return owned
     if callbacks := _after_kept_turn.get():
-        _ = callbacks.callback(recover_result_wake, identity, timer)
-        return False
-    return recover_result_wake(identity, timer)
+        _ = callbacks.callback(recover_result_wake, identity, timer, run_id)
+        return True
+    return recover_result_wake(identity, timer, run_id)
 
 
-def recover_result_wake(identity: staff.StaffId, timer: bool) -> bool:
+def recover_result_wake(identity: staff.StaffId, timer: bool, run_id: str = "") -> bool:
+    try:
+        if retry_result_wake(identity, timer):
+            return True
+        reason = "no release worker or timer"
+    except (OSError, ValueError, staff.StaffRefused, SystemExit) as error:
+        reason = str(error)
+    report_release_error(identity, f"{run_id or identity}: result queued but wake failed; result remains queued. {reason}")
+    return False
+
+
+def retry_result_wake(identity: staff.StaffId, timer: bool) -> bool:
     if not timer:
         with suppress(OSError):
             _ = take_kept_request(identity)
@@ -11988,7 +12003,7 @@ def _try_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: st
         return FailedResume("the worker has no parent")
     with worker_panes.worker_lock(member.parent.id, staff.WorkerName.parse(member.name)) as hold:
         if isinstance(hold, worker_panes.Kept):
-            return FailedResume(worker_panes.PaneTransition("worker lock timed out"))
+            return Result("retry", "The worker lock is busy.")
         if not hold.owns(member):
             return FailedResume("the worker lock belongs to another worker")
         current = progress_history.recorded_dispatch_run(member.id)
@@ -12254,7 +12269,10 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
             paths, entries, receipt = claim_kept(member, delivery=delivery)
             retrying_resume = bool(entries and entries[0].get("resume_failure") and entries[0].get("result_director_accepted"))
             code = deliver_kept_group(member, paths, entries, receipt)
-            if code and retrying_resume and review_hold.kept_marker(identity).exists():
+            schedule = _result_retries.get()
+            if schedule and schedule.owner == kept_owner(member):
+                schedule.due.difference_update(item["kept_id"] for item in entries)
+            elif code and retrying_resume and review_hold.kept_marker(identity).exists():
                 # Give the next group a turn if an earlier resume still fails.
                 _ = report_late_kept(member, entries)
                 paths, entries, receipt = claim_kept(member, delivery=delivery)
@@ -12321,7 +12339,8 @@ class ResultRetrySchedule:
     owner: str
     next_attempt: float
     earliest_deferred: float = math.inf
-    due_siblings: int = 0
+    due: set[str] = field(default_factory=set)
+    started: bool = False
 
 
 _result_retries: ContextVar[ResultRetrySchedule | None] = ContextVar("result_retries", default=None)
@@ -12370,9 +12389,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 if schedule and retry_key in saved and (result_transport(entry) or not active_kept(entry)):
                     deadline = float(saved[retry_key])
                     if deadline > at:
-                        # The director owns a queued copy. Only separate duty work needs a source timer.
-                        if entry["kept_id"] in saved or entry.get("duty_due") or not queued_result_transport(entry):
-                            schedule.earliest_deferred = min(schedule.earliest_deferred, deadline)
+                        schedule.earliest_deferred = min(schedule.earliest_deferred, deadline)
                         other_claims[retry_key] = saved[retry_key]
                         if entry["kept_id"] in saved:
                             other_claims[entry["kept_id"]] = saved[entry["kept_id"]]
@@ -12412,6 +12429,20 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             return max(item["turn_order"], claimed_turn(saved.get("turn:" + item["kept_id"])))
 
         entries.sort(key=turn_order)
+        if schedule:
+            if not schedule.started:
+                schedule.due.update(item["kept_id"] for item in entries if result_message(item))
+                schedule.started = True
+            else:
+                # Later claims in this sweep serve only results from the first claim.
+                for item in entries:
+                    if item["kept_id"] not in schedule.due:
+                        for key in (item["kept_id"], "retry:" + item["kept_id"]):
+                            if key in saved:
+                                other_claims[key] = saved[key]
+                        if not result_message(item):
+                            review_hold.mark_kept(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
+                entries = [item for item in entries if item["kept_id"] in schedule.due]
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
@@ -12426,8 +12457,9 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             first = group(entries[0])
             selected = [entry for entry in entries if group(entry) == first]
             if len(selected) != len(entries):
-                if schedule:
-                    schedule.due_siblings = sum(1 for item in entries if result_message(item) and group(item) != first)
+                for item in entries:
+                    if group(item) != first and item["kept_id"] in saved:
+                        other_claims[item["kept_id"]] = saved[item["kept_id"]]
                 review_hold.mark_kept(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
                 entries = selected
         receipts = {entry.get("kept_receipt", "") for entry in entries}
@@ -12491,22 +12523,6 @@ def queued_result_transport(entry: QueuedMessage) -> bool:
 def matches_director_copy(item: QueuedMessage, target: str, key: str, entry: QueuedMessage) -> bool:
     return ((item["key"] == key or (item["key"] or "").startswith(key + ":"))
             and item["to"] == target and item["text"] == director_text(entry))
-
-
-def retain_source_with_director_locked(entry: QueuedMessage) -> bool:
-    """Move the consumed source to its director copy before the worker mailbox closes."""
-    if not entry.get("director_id") or entry.get("duty_due") or "kept_id" not in entry:
-        return False
-    target = staff_queue_key(entry["director_id"])
-    path = queue_path(target)
-    rows = result_rows_locked(path)
-    for index, row in enumerate(rows):
-        if isinstance(row, ReadableQueueRow) and matches_director_copy(row.message, target, RESULT_HANDOFF + entry["kept_id"], entry):
-            row.message["result_source"] = json.dumps(entry)
-            rows[index] = _new_queue_row(row.message)
-            _rewrite_queue(path, rows)
-            return True
-    return False
 
 
 class DirectorHandoff(Enum):
@@ -12728,7 +12744,6 @@ def save_result_attempt(entry: QueuedMessage, *, due: bool, attempt: str = "") -
                 if previous := saved.get("handoff_attempt"):
                     saved["handoff_history"] = [*saved.get("handoff_history", [])[-2:], previous]
                 saved["handoff_attempt"] = attempt
-                saved["handoff_attempts"] = saved.get("handoff_attempts", 0) + 1
             rows[index] = _new_queue_row(saved)
             _rewrite_queue(path, rows)
             return
@@ -12966,7 +12981,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         park = True
         event = "parked"
     elif worker_consumed and director_pending(entry):
-        # Request delivery before the director queue takes ownership of the source.
+        # Keep the consumed source until the director confirms delivery.
         if queued_result_transport(entry) and (director := entry.get("director_id")):
             director_requested = review_hold.request_kept_delivery(director)
         park = True
@@ -13164,9 +13179,6 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     continue
                 if worker_consumed and director_pending(row.message):
                     row.message["worker_delivery"] = "consumed"
-                    if director_requested and retain_source_with_director_locked(row.message):
-                        finished.append(row.message.copy())
-                        continue
                     park = True
                 if row.message["reason"] == RUN_RESULT and row.message.get("duty_due"):
                     if worker_consumed:
@@ -13218,13 +13230,14 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
 
 
 def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
-                         socket_mailboxes: set[staff.StaffId] | None = None) -> dict[staff.StaffId, float]:
+                         socket_mailboxes: set[staff.StaffId] | None = None,
+                         result_mailboxes: set[staff.StaffId] | None = None) -> dict[staff.StaffId, float]:
     """Restore the earliest saved deadline for each mailbox, even without a release request."""
     notices: dict[staff.StaffId, float] = {}
     for path in (STATE / "queue").glob("*.jsonl"):
         try:
-            rows = _read_queue_rows(path)
-            if any(isinstance(row, ReadableQueueRow) and result_message(row.message) for row in rows):
+            rows = _read_queue_rows(path, claims_needed=result_mailboxes is None)
+            if result_mailboxes is None and any(isinstance(row, ReadableQueueRow) and result_message(row.message) for row in rows):
                 with locked():
                     rows = result_rows_locked(path)
         except (OSError, ValueError) as error:
@@ -13233,12 +13246,19 @@ def restore_kept_notices(mailboxes: set[staff.StaffId] | None = None, *,
         for row in rows:
             if not isinstance(row, ReadableQueueRow):
                 continue
+            if result_mailboxes is not None:
+                if not result_message(row.message):
+                    continue
+                prepare_result(row.message)
             if not needs_release(row.message) and not parked_peer(row.message):
                 continue
             owner = _saved_mailbox_key(row.message)
             if not owner.startswith((STAFF_PREFIX, SESSION_PREFIX, CODEX_PREFIX, "peer:")):
                 continue
             identity = staff.StaffId(owner.removeprefix(STAFF_PREFIX))
+            if result_mailboxes is not None:
+                result_mailboxes.add(identity)
+                continue
             if mailboxes is not None:
                 mailboxes.add(identity)
             if socket_mailboxes is not None and row.message.get("socket_reply"):
@@ -15068,18 +15088,19 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
         else:
             # A new arrival can wake the mailbox before an older result is due.
             delay = min(previous * 2 if previous else first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
-            schedule = ResultRetrySchedule(staff_queue_key(identity), at + delay)
+            expiry = at + delay
+            schedule = ResultRetrySchedule(staff_queue_key(identity), expiry)
             token = _result_retries.set(schedule)
             try:
                 delivery = deliver_kept(identity)
-                # Limit this sweep to the results that were due at the first claim.
-                for _ in range(schedule.due_siblings):
-                    if not delivery or not schedule.due_siblings:
-                        break
-                    schedule.due_siblings = 0
+                while schedule.due:
+                    operation_deadline.check()
+                    remaining = len(schedule.due)
                     following = deliver_kept(identity)
-                    if isinstance(following, KeptBatchRetry):
+                    if isinstance(following, KeptBatchRetry) or not delivery:
                         delivery = following
+                    if len(schedule.due) == remaining:
+                        break
             finally:
                 _result_retries.reset(token)
             if isinstance(delivery, KeptBatchRetry):
@@ -15087,9 +15108,11 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
                 finished = False
             else:
                 finished = not delivery and not review_hold.kept_marker(identity).exists()
+            if schedule.due:
+                schedule.earliest_deferred = min(schedule.earliest_deferred, at + 1)
             if schedule.earliest_deferred < math.inf:
                 finished = False
-                expiry = schedule.earliest_deferred
+                expiry = min(expiry, schedule.earliest_deferred)
             if not finished and not identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")):
                 for entry in read_queue(queue_path(staff_queue_key(identity))):
                     if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
@@ -15856,7 +15879,15 @@ def run_release_worker(folder: Path, descriptor: int, owner_unit: str = "", *, i
 
 
 def check_reply_timers() -> None:
-    """Check timers outside the send process. One worker scans all replies."""
+    """Wake each unfinished result mailbox without changing its retry deadline."""
+    results: set[staff.StaffId] = set()
+    _ = restore_kept_notices(result_mailboxes=results)
+    for identity in sorted(results):
+        try:
+            if not review_hold.start_kept_delivery(identity, timer=True):
+                report_release_error(identity, f"{identity}: wake failed; result remains queued")
+        except OSError as error:
+            report_release_error(identity, f"{identity}: wake failed; result remains queued. {error}")
     at = now()
     for folder in ("unresolved-replies", "socket-reply-queues"):
         for marker in (STATE / folder).glob("*.jsonl"):
