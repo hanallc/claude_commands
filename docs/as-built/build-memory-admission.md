@@ -1140,14 +1140,14 @@ The first queued row is often a step that waits for its repository run limit.
 
 `passed` is a `PassedRows` object. It counts the earlier rows that the step went past, by cause.
 `passed_rows` reads the walk of the pass that admitted the step.
-The walk records the `run_limit` cause on each row as `HeldByRunLimit`, so `passed_rows` does not repeat rule 8.
+The walk records on each row that its own repository holds it, as `HeldByRunLimit` or `HeldByGpuSlot`, so `passed_rows` does not repeat rule 8.
 A row that the same pass admits is not a passed row.
 Each passed row has one cause. The first cause in this list that applies is the cause:
 
 1. `run_limit`: the row waits for its repository run limit, or waits behind such a row (rule 8).
 2. `cargo_token`: the row left to wait for the Cargo token.
 3. `other_machine`: the row is not routed to natedev, or a remote start is pending for it.
-4. `gpu`: the row waits for a GPU test slot.
+4. `gpu`: the row waits for a GPU test slot, or waits behind a row that waits only for that slot (List 5996).
 5. `folder`: the row waits for a busy Cargo folder.
 6. `memory`: any other held local row.
 
@@ -2223,7 +2223,8 @@ A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
 A run that waits for its repository limit holds back no step of another repository.
 This also applies when the run does not fit in memory or waits for a GPU test slot, and to each step of its repository behind it.
-A step that has its run place and waits for a GPU test slot or for memory holds back all later steps.
+A step that has its run place and waits only for a GPU test slot also holds back only the later steps of its repository.
+A step that waits for memory holds back all later steps.
 The service saves the resolved slot owner with each local grant.
 The service uses this owner after a child exits and restores the owner watches after restart.
 If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
