@@ -236,6 +236,7 @@ class MessageKeyRecords(MutableMapping[str, object]):
     def __init__(self, text: bytes, changes: dict[str, object]) -> None:
         self.text: bytes = text
         self.changes: dict[str, object] = changes
+        self.spans: dict[str, tuple[int, int]] = {}
         self.before: dict[str, object] = {}
         self.loaded: dict[str, object] = {}
 
@@ -250,6 +251,7 @@ class MessageKeyRecords(MutableMapping[str, object]):
             value = None
             if start >= 0:
                 end = self.text.index(b"\n", start + 1)
+                self.spans[key] = (start + 1, end + 1)
                 value = cast(object, json.loads(self.text[start + len(prefix):end].removesuffix(b",")))
         self.before[key] = value
         if value is not None:
@@ -285,6 +287,25 @@ class MessageKeyRecords(MutableMapping[str, object]):
     def __len__(self) -> int:
         return sum(1 for _ in self)
 
+    def _render_base(self) -> bytes:
+        # Each span includes the line separator. Remove the last separator only once.
+        parts: list[bytes | memoryview[int]] = [KEY_HEADER]
+        for key, value in self.loaded.items():
+            parts.extend((_key_line(key, value), b",\n"))
+        view = memoryview(self.text)
+        cursor = len(KEY_HEADER)
+        for start, end in sorted(self.spans.values()):
+            if start:
+                if cursor < start:
+                    parts.append(view[cursor:start])
+                cursor = end
+        if cursor < len(view) - len(KEY_FOOTER):
+            parts.append(view[cursor:-len(KEY_FOOTER)])
+        elif len(parts) > 1:
+            parts[-1] = parts[-1][:-2]
+        parts.append(KEY_FOOTER)
+        return b"".join(parts)
+
     def save(self, directory: Path) -> None:
         updates = {key: self.loaded.get(key) for key, old in self.before.items() if self.loaded.get(key) != old}
         if not updates and APPEND_KEY_CHANGES:
@@ -293,6 +314,10 @@ class MessageKeyRecords(MutableMapping[str, object]):
         path = directory / "keys.changes"
         # A stop after the rename can leave both files. They must agree on the last edit.
         pending = APPEND_KEY_CHANGES or path.exists()
+        if not pending and self.text and not self.changes:
+            write_bytes_atomic(base, self._render_base())
+            self.before.update(deepcopy(updates))
+            return
         size = _append_changes(path, updates) if pending and updates else 0
         if not APPEND_KEY_CHANGES or size >= LARGE_KEY_FILE or base.stat().st_size < LARGE_KEY_FILE:
             text = base.read_bytes()
