@@ -9275,6 +9275,21 @@ with path.with_name(path.name + ".lock").open("a") as lock:
                     self.assertIn(note.removeprefix("* "), cast(list[str], problems))
                     self.assertFalse(any(problem.startswith("* ") for problem in cast(list[str], problems)))
                     self.assertNotIn("refused", note)
+                    reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                    row = next(row for row in reading.rows if row.label == "claude2")
+                    rendered = next(item for item in reading.notes if item == note)
+                    assert isinstance(rendered, status_note.StatusNote)
+                    self.assertEqual(row.attempted_at, at)
+                    self.assertEqual(rendered.usage_failure, status_note.UsageAlertRule.HOLD_ONLY
+                                     if outcome == agent_accounts.UsageReadOutcome.STALE_TOKEN else row.attempted_at)
+                    if outcome == agent_accounts.UsageReadOutcome.RATE_LIMITED_429:
+                        claim = usage_store.claim_read("idle@example.invalid", at + timedelta(minutes=10))
+                        self.assertIsInstance(claim, agent_accounts.UsageReadClaim)
+                        reading = accounts.read_status(source=accounts.StoredUsageOnly())
+                        pending = next(item for item in reading.notes if "the usage service is busy" in item)
+                        assert isinstance(pending, status_note.StatusNote)
+                        self.assertEqual(pending.usage_failure, status_note.UsageAlertRule.READ_IN_PROGRESS)
+                        self.assertEqual(account_faults.fault_key(pending), account_faults.fault_key(rendered))
         self.live_reads.assert_not_called()
 
     @patch.object(accounts, "is_test_login", new=provider_fixture_login)

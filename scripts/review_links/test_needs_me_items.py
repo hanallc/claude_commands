@@ -175,6 +175,8 @@ class NeedsMeItemsTests(ListPageFixture):
         row, = the_list.list_projections().rows
         (list_records.folder(MORTY.id) / f"{item.id}.md").unlink()
         names = staff_names.StaffNames(staff.snapshot())
+        decision, = needs_me_items.decisions(MORTY.id, row.studio.display, names)
+        self.assertIsInstance(decision, needs_me_items.MissingQuestionText)
         _, markup = needs_me_items.render(MORTY.id, row.studio.display, names, NOW, approval=str,
             owner_name=str, text=list_page.item_text_html)
         words = " ".join(re.sub(r"<[^>]+>", " ", markup).split())
@@ -324,3 +326,98 @@ class NeedsMeItemsTests(ListPageFixture):
  const order=[...document.querySelectorAll('.list-table tbody[data-list-item]:not([hidden])')].map(r=>r.dataset.number).join();
  check(order===window.firstOrder,'Restore All after the refresh. '+order+' vs '+window.firstOrder);
 """)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks simultaneous approvals.")
+    def test_approval_forms_share_pending_and_saved_answers(self) -> None:
+        for number in range(1, 4):
+            _ = self.add(f"Report {number}", number=number)
+            with patch.object(the_list, "now", return_value=NOW-timedelta(days=number)):
+                _ = self.request(number)
+        _ = self.request(1)
+        self.mark(3)
+        self.browser_action_sequence(r"""
+ show('needs-me');
+ const wide=()=>[...row.querySelectorAll('.wait-item [data-go-form] button')];
+ const card=()=>[...recordDetails(row).querySelectorAll('[data-go-form] button')];
+ const usable=button=>button.isConnected && !button.disabled && !button.closest('[hidden]');
+ const visible=node=>Boolean(node?.getClientRects().length);
+ const words=form.elements.words;
+ words.value='Keep this draft.';words.dispatchEvent(new Event('input'));
+ const first=wide()[0],copy=card()[0];
+ first.click();
+ check(!usable(copy),'The card cannot send a pending wide approval.');
+ finishPost({reason:'Try again.'});await flush();
+ check(usable(first) && usable(copy),'Both forms return after refusal.');
+ copy.click();
+ check(!usable(first),'The wide row cannot send a pending card approval.');
+ check(requests.at(-1).get('words')==='Keep this draft.','Send the visible words from the card.');
+ finishPost({reason:'Card refused.'});await flush();
+ check(usable(first) && usable(copy),'Both forms return after the card refusal.');
+ row.querySelector('[data-wait-title]').click();await flush();
+ first.click();
+ check(!requests.at(-1).get('words'),'The wide row must not send the hidden draft.');
+ const accept=finishPost;
+ const last=wide().at(-1);
+ last.click();
+ const refuse=finishPost;
+ accept({open_ask:'true',needs_me:'true'});await flush();
+ refuse({reason:'Second refused.'});await flush();
+ check(visible(last) && last.closest('article').innerText.includes('Second refused.'),'Show the second refusal.');
+ check(!usable(first) && !usable(copy),'The saved approval stays unavailable.');
+ row.querySelector('[data-wait-title]').click();await flush();
+ check(recordDetails(row).querySelector('textarea[name=words]').value==='Keep this draft.','Keep the closed draft.');
+ row.querySelector('[data-wait-title]').click();await flush();
+ last.click();show('all');
+ finishPost({reason:'Choice expired.'});await flush();
+ check(document.body.innerText.includes('Choice expired.'),'Show the refusal after All.');
+ show('needs-me');
+ const oldest=document.querySelector('[data-number="3"] .wait-item button[type=submit]');
+ oldest.focus();oldest.click();
+ finishPost({needs_me:'false',open_ask:'false'});await flush();
+ check(document.querySelector('[data-number="3"]').hidden,'The approval that clears the mark removes the sentence.');
+ check(document.activeElement===document.querySelector('[data-number="2"] [data-wait-title]'),'Focus the next oldest wait.');
+ const second=document.querySelector('[data-number="2"]');
+ second.querySelector('.wait-item button[type=submit]').click();
+ finishPost({detail_unavailable:true});await flush();
+ check(second.hidden && !visible(second.querySelector('.list-toggle')),'A saved approval without detail leaves Needs me.');
+""", add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome checks the order and the visible controls.")
+    def test_waiting_search_order_and_focus(self) -> None:
+        for number in range(1, 25):
+            _ = self.add(f"Report {number}", number=number)
+            with patch.object(the_list, "now", return_value=NOW-timedelta(days=number)):
+                self.mark(number)
+        self.browser_action_sequence(r"""
+ show('needs-me');
+ form.elements.words.focus();
+ form.elements.words.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+ await flush();
+ check(document.activeElement===row.querySelector('[data-wait-title]'),'Escape must focus the visible title.');
+ const table=row.parentElement,search=document.getElementById('list-search');
+ const change=value=>{
+  search.value=value;search.dispatchEvent(new CustomEvent('filterchange',{detail:value}));
+ };
+ scrollTo(0,0);await flush();
+ const observer=new MutationObserver(()=>{});
+ observer.observe(table,{childList:true});
+ change('Report');
+ check(!observer.takeRecords().some(record=>[...record.removedNodes].some(node=>node.matches?.('tbody'))),
+       'Do not move rows for the same matches.');
+ observer.disconnect();
+ const first=table.querySelector('tbody:not([hidden])');
+ check(first.dataset.number==='24' && first.querySelector('[data-wait-title] mark')?.textContent==='Report',
+       'Mark the first visible title.');
+ change('#24');
+ check(first.querySelector('.stop-number mark')?.textContent.includes('24'),'Mark the visible number.');
+ change('');
+ for(const selector of ['[data-wait-title]','[data-wait-answer]']){
+  const current=()=>document.querySelector('[data-number="2"] '+selector);
+  const previous=current();
+  previous.focus();
+  refreshMarkup=listSnapshot();
+  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+  await flush();await flush();
+  check(previous!==current() && document.activeElement===current(),'Refresh must restore '+selector);
+ }
+""", add_item=False, reduced_motion=True, window_size=(1200, 640))

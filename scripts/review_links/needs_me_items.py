@@ -24,6 +24,10 @@ class YourAnswer(NamedTuple):
     opened: datetime | list_records.NoTimestamp
 
 
+class MissingQuestionText(NamedTuple):
+    opened: datetime | list_records.NoTimestamp
+
+
 class AgentQuestion(NamedTuple):
     question: list_exchange.FiledExchange
 
@@ -44,7 +48,7 @@ def mark_time(item: list_records.ListItem) -> datetime | list_records.NoTimestam
 ANSWER = StopKind("Your answer", "answer")
 
 
-type WaitingDecision = Approval | Choice | AgentQuestion | YourAnswer
+type WaitingDecision = Approval | Choice | AgentQuestion | YourAnswer | MissingQuestionText
 
 
 def decisions(keeper: staff.StaffId, item: list_records.ListItem,
@@ -54,7 +58,7 @@ def decisions(keeper: staff.StaffId, item: list_records.ListItem,
         try:
             item = list_records.load(keeper, item.id)
         except (OSError, ValueError):
-            return [YourAnswer("", mark_time(item))]
+            return [MissingQuestionText(mark_time(item))]
     waits: list[WaitingDecision] = []
     questions: set[str] = set()
     for ask in the_list.needs_me_asks(item, names.members):
@@ -72,7 +76,7 @@ def decisions(keeper: staff.StaffId, item: list_records.ListItem,
     sentence = item.needs_me_sentence.strip()
     if list_records.ItemMark.NEEDS_ME in item.marks and sentence and sentence not in questions:
         waits.append(YourAnswer(sentence, mark_time(item)))
-    return waits or [YourAnswer("", mark_time(item))]
+    return waits or [MissingQuestionText(mark_time(item))]
 
 
 def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_names.StaffNames, today: datetime, *,
@@ -101,12 +105,12 @@ def render(keeper: staff.StaffId, item: list_records.ListItem, names: staff_name
             case YourAnswer(sentence, opened):
                 requester = item.owner
                 reason = html.escape(sentence)
-                if sentence:
-                    controls = '<button type="button" class="primary" data-wait-answer aria-haspopup="dialog">Answer</button>'
-                else:
-                    reason = "This item has no question text. Open it to read it."
-                    controls = '<button type="button" class="primary" data-wait-open aria-haspopup="dialog">Open</button>'
-                    then = ""
+                controls = '<button type="button" class="primary" data-wait-answer aria-haspopup="dialog">Answer</button>'
+            case MissingQuestionText(opened):
+                requester = item.owner
+                reason = "This item has no question text. Open it to read it."
+                controls = '<button type="button" class="primary" data-wait-open aria-haspopup="dialog">Open</button>'
+                then = ""
         name = owner_name(requester)
         outcome = f"{name} {then}" if then else "Not recorded"
         if isinstance(wait, Choice) and isinstance(wait.ask.details, list_records.ChoiceDetails):
