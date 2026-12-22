@@ -18,8 +18,9 @@ from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.lib import conf
 from scripts.list_stop import admission
-from scripts.review_links import page_frame, save_log, send_hold
+from scripts.review_links import go_ledger, page_frame, review_page, save_log, send_hold, serve
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.send_hold import HeldResponse, Holds, HoldState, UndoResult
 
@@ -406,8 +407,9 @@ holds.result("f"*24, wait=10)
         recovered.join(3)
         self.assertFalse(recovered.is_alive())
         self.assertEqual(holds.result(other, wait=3), OK)
-        for delay in (1, 2, 4, 8, 16, 32, 60, 60):
-            with self.subTest(delay=delay):
+        delay = conf.read_or_repository("review_links", missing_keys_from_repository=True).whole("save.retry_seconds")
+        for retry in range(8):
+            with self.subTest(retry=retry):
                 self.assertTrue(scheduled.wait(3))
                 scheduled.clear()
                 self.assertEqual(delays[-1], delay)
@@ -475,6 +477,21 @@ holds.result("f"*24, wait=10)
                                    request_id=key, identity=browser)
                 self.assertEqual(retry["hold"], key)
         self.assertEqual([body for _, _, body in replays.sent], [browser + b"&failure_attempt=first"])
+
+    def test_linked_review_precedes_go_for_the_same_item(self) -> None:
+        replays = Replays()
+        holds = serve.StudioSendHolds(self.folder, replays)
+        self.addCleanup(holds.stop_if_idle)
+        review = b"row=owner/C1&studio_item=keeper%2FL7"
+        with holds.direct(review_page.PAGE_PATH, {}, review, send_hold.new_hold_id()) as action:
+            assert isinstance(action, send_hold.DirectSave)
+            go = holds.hold(go_ledger.GO_PATH, {}, b"keeper=keeper&id=L7", 0)["hold"]
+            other = holds.hold(go_ledger.GO_PATH, {}, b"keeper=keeper&id=L8", 0)["hold"]
+            self.assertEqual(holds.result(other, wait=3), OK)
+            self.assertIs(holds.result(go, wait=0.1), HoldState.PENDING)
+            action.result = OK
+        self.assertEqual(holds.result(go, wait=3), OK)
+        self.assertEqual([body for _, _, body in replays.sent], [b"keeper=keeper&id=L8", b"keeper=keeper&id=L7"])
 
     def test_image_actions_keep_order_and_log_a_refusal(self) -> None:
         replays = Replays()

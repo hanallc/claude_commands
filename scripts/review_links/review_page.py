@@ -4741,7 +4741,7 @@ async function saveReviewAction(data,{
   const saveAction=saveOnly || action==='validate' || (later && !data.get('feedback').trim());
   sending?.();
   const options={method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt}};
-  response=retrying ? await fetch(url,{...options,signal:reviewRequestSignal()}) :
+  response=retrying ? await heldFetch(url,{...options,allowUndo:false,requestTimeoutSeconds:seconds}) :
    await hold.post(url,{...options,undoText,requestTimeoutSeconds:seconds},saveAction ? null : shownReceiver ?? receiver);
   void flushReviewSaveReports();
   conflict=response.status===409;
@@ -5043,7 +5043,7 @@ function bindCard(row,zone,settings){
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
    saved:result=>{
     if(result.studio_url && !frame){saved=true;hold.restore();return;}
-    finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : '');
+    finishSave(result.applied!==false && result.detail_unavailable ? 'Saved; the item could not refresh.' : '');
    },
    failed:reason=>report('Not saved: '+reason),
    unconfirmed:report,
@@ -5713,6 +5713,14 @@ function bindForm(row){
     confirmReviewDraft(key,draftAtSubmit,confirmedReviewWords(data,result),currentForm);
    },
    saved:async result=>{
+    if(result.applied===false){
+     hold.restore();
+     bodies.delete(key);
+     pending.departing=false;
+     pendingSaves.delete(key);
+     view.preserveRecordRowTop(()=>showResult({kind:'success',message:''}));
+     return;
+    }
     const showOwnDetail=view.currentItemRequest(request) && showDetail && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}

@@ -46,7 +46,7 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug", "workflow"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -830,23 +830,6 @@ class UnavailableForYouPayload(TypedDict):
 
 
 type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
-
-
-def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
-    """Send the count from current stores and the native status line fields."""
-    status = snapshot.status_line_actions()
-    count = snapshot.count_with_current_stores()
-    payload: dict[str, object] = {"available": isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable,
-                                  "rebuild_machines": status.rebuild_machines}
-    if isinstance(count, for_you.KnownOpenCount) and not snapshot.unavailable:
-        payload["count"] = count.value
-    if status.rebuild_reasons:
-        payload["rebuild_reasons"] = dict(status.rebuild_reasons)
-    if isinstance(status.other_count, int):
-        payload["other_count"] = status.other_count
-    if status.partial:
-        payload["partial"] = True
-    return payload
 
 
 def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPayload:

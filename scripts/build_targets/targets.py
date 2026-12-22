@@ -150,6 +150,7 @@ class Held:
     holder_session: HolderSession | NoHolderSession = NO_HOLDER_SESSION
     kept_claims: tuple[KeptClaim, ...] = ()
     words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
+    waiting: str = ""
 
 
 @dataclass(frozen=True)
@@ -338,7 +339,8 @@ def ssh_target_snapshot(target: SshTarget) -> TargetSnapshot:
             session = (HolderSession(block.delivery.name)
                        if isinstance(block.delivery, mac_test.RecordedSession) else NO_HOLDER_SESSION)
             return snapshot(Held(mac_test.holder_name(block.holder), block.reason, block.since, block_end, session, kept,
-                                 words=block.words))
+                                 words=block.words, waiting=mac_test.kept_run_wait(block)
+                                 if isinstance(block, mac_test.PendingMacBlock) else ""))
         if isinstance(eligibility.read_failed_probe(paths.directory, now), eligibility.FailedProbe):
             return snapshot(Unreachable("failed probe"))
         jobs = tuple(running_job(claim) for claim in shown if mac_test.run_holds_work(claim.record))

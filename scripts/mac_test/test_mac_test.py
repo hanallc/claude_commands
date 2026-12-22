@@ -38,7 +38,7 @@ from zoneinfo import ZoneInfo
 from scripts.lint.memory_test_support import write_config_fixture, commit_config_fixture, config_environment
 
 from scripts.production import hold_words, staff
-from scripts.build_hold.build_hold_test_support import fixture_hold_words
+from scripts.build_hold.build_hold_test_support import TERMINAL_CHILD, fixture_hold_words
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.copies import remote_copy_records
 from scripts.mac_test import claim_state, mac_test
@@ -356,6 +356,9 @@ class MacTestCommandTests(NotificationGuardedTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        from scripts.build_hold.build_hold_test_support import terminal_fixture
+
+        terminal_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.state_directory = self.root / "state"
         self.stub_directory = self.root / "stubs"
@@ -441,8 +444,7 @@ class MacTestCommandTests(NotificationGuardedTestCase):
             # Long enough for the Python gh stand-in under load; a test about
             # the limit sets its own.
             "gh_timeout_s": str(test_hang_guard.TEST_HANG_GUARD_SECS),
-            "block_hours": "4",
-            "block_max_hours": "48",
+            "block_max_hours": "2",
             "block_warn_minutes": "15",
         }
         for name, value in changes.items():
@@ -524,8 +526,11 @@ class MacTestCommandTests(NotificationGuardedTestCase):
     def start_command(
         self, *arguments: str, environment: dict[str, str] | None = None
     ) -> subprocess.Popen[str]:
+        command = [sys.executable]
+        if arguments[0] == "unblock":
+            command.extend(["-c", TERMINAL_CHILD + "from scripts.mac_test import mac_test\nsys.exit(mac_test.main())"])
         process = subprocess.Popen(
-            [sys.executable, str(SCRIPT), *arguments],
+            [*command, str(SCRIPT), *arguments],
             cwd=self.root,
             env=self.environment if environment is None else environment,
             stdin=subprocess.DEVNULL,
@@ -724,7 +729,7 @@ class MacTestCommandTests(NotificationGuardedTestCase):
         )
 
     def active_block(self, holder: str = "alice", reason: str = "release work") -> dict[str, object]:
-        result = self.command("block", "--holder", holder, "--for", reason)
+        result = self.command("block", "--hours", "1", "--holder", holder, "--for", reason)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return self.block_state()
 
@@ -1033,7 +1038,7 @@ finally:
 
     def test_unit_block_records_director_session_and_keeps_ci_off(self) -> None:
         environment = self.unit_environment(fixture_runtime_id("session-a"))
-        result = self.command("block", "--holder", "alice", "--for", "unit tests",
+        result = self.command("block", "--hours", "1", "--holder", "alice", "--for", "unit tests",
                               environment=environment)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.block_state()["session"], fixture_runtime_id("session-a"))
@@ -1210,7 +1215,7 @@ finally:
 
     def test_pending_block_waits_for_kept_claim_and_takeover_precedes_block_refusal(self) -> None:
         record = self.kept_claim()
-        block = self.command("block", "--holder", "alice", "--for", "render work")
+        block = self.command("block", "--hours", "1", "--holder", "alice", "--for", "render work")
         self.assertEqual(block.returncode, 0, block.stdout + block.stderr)
         self.assertIn("Block pending for alice: older tests is running on the Mac.", block.stdout)
         self.assertEqual(self.block_state()["state"], "pending")
@@ -1624,7 +1629,7 @@ finally:
         with log.open("a+") as held_log:
             fcntl.flock(held_log, fcntl.LOCK_EX)
             try:
-                result = self.command("block", "--holder", "alice", "--for", "rendering")
+                result = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 block = self.block_state()
                 for name in ("state.lock", "control.lock"):
@@ -1664,7 +1669,7 @@ finally:
 
         with log.open("a+") as held_log, mock.patch.object(select, "select", side_effect=observe_wait):
             fcntl.flock(held_log, fcntl.LOCK_EX)
-            result = self.command("block", "--holder", "alice", "--for", "rendering")
+            result = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             waiter = threading.Thread(target=wait_for_writer)
             waiter.start()
@@ -1720,11 +1725,8 @@ finally:
 
     def test_blocks_within_one_second_have_distinct_since_keys_and_ordered_events(self) -> None:
         self.write_config(ci_repo="")
-        source = """
-import sys
+        source = TERMINAL_CHILD + """
 from datetime import datetime, timedelta, timezone
-from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.mac_test import mac_test
 
 class Clock(datetime):
@@ -1737,14 +1739,14 @@ class Clock(datetime):
 
 mac_test.datetime = Clock
 for arguments in (
-    ["block", "--holder", "alice", "--for", "first block"],
+    ["block", "--hours", "1", "--holder", "alice", "--for", "first block"],
     ["unblock", "--holder", "alice"],
-    ["block", "--holder", "alice", "--for", "second block"],
+    ["block", "--hours", "1", "--holder", "alice", "--for", "second block"],
 ):
     sys.argv = ["mac_test.py", *arguments]
     assert mac_test.main() == 0
 """
-        result = subprocess.run([str(SCRIPT.parents[2] / "scripts/lib/py"), "-c", source, str(SCRIPT.parent)],
+        result = subprocess.run([str(SCRIPT.parents[2] / "scripts/lib/py"), "-c", source, str(SCRIPT)],
                                 env=self.environment, capture_output=True, text=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False,
                                 pass_fds=(self.writer_write_fd,))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -1757,11 +1759,11 @@ for arguments in (
         self.assertEqual(rows[0]["at"][:19], rows[2]["at"][:19])
 
     def test_repeated_block_records_one_begin_and_unblock_records_one_end_with_since_key(self) -> None:
-        first = self.command("block", "--holder", "alice", "--for", "rendering")
+        first = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         initial = self.block_state()
         self.save_old_block_words(initial)
-        renewed = self.command("block", "--holder", "alice", "--for", "more rendering", "--hours", "5")
+        renewed = self.command("block", "--holder", "alice", "--for", "more rendering", "--hours", "2")
         self.assertEqual(renewed.returncode, 0, renewed.stdout + renewed.stderr)
         self.assertEqual(len(self.hold_events()), 1)
         self.assertEqual(self.block_state()["since"], initial["since"])
@@ -1784,7 +1786,7 @@ for arguments in (
         with isolated_staff_file(self.root / "staff.json", self.environment):
             _ = fixture_list_producer()
             member = fixture_member("producer", name="before-rename")
-            result = self.command("block", "--holder", member.id, "--for", "staff hold")
+            result = self.command("block", "--hours", "1", "--holder", member.id, "--for", "staff hold")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(self.block_state()["holder"], member.id)
             member = staff.rename(member.id, "after-rename")
@@ -1806,22 +1808,95 @@ for arguments in (
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertFalse((self.state_directory / "block.json").exists())
 
+    def test_block_rechecks_queue_state_at_publication(self) -> None:
+        from scripts.build_hold.owning_session import NoOwningSession
+        from scripts.build_queue import admission_records, admission_state, admission_wire, placement
+        from scripts.buildlog import store
+
+        self.write_config(ci_repo="")
+        path = self.root / "buildlog/admission/state.json"
+        path.parent.mkdir(parents=True)
+        owner = self.start_child()
+        start = process_identity.process_start(owner.pid)
+        assert isinstance(start, process_identity.Started)
+        assignment = placement.PlacementAssignment("episode", "attempt", placement.PlacementDestination(
+            "mac", "mac", "fixture-mac", claim_state.WholeMacScope()), execution_identity.SourceKeyKnown("source"),
+            placement.SubmittingOwner(store.host_name(), owner.pid, start.start), NoOwningSession(), time.time())
+        write = mac_test.write_block
+
+        for stage in ("first read", "second read", "launch"):
+            with self.subTest(stage=stage):
+                state = admission_state.ServiceState({}, {}, {}, admission_records.ReadyToStart())
+                state.assignments["step"] = admission_records.SavedPlacementAssignment(assignment)
+                _ = path.write_text("[]" if stage == "first read" else admission_wire.encode_record(state))
+
+                def publish(destination: Path, block: mac_test.PendingMacBlock | mac_test.ActiveMacBlock) -> None:
+                    if stage == "launch":
+                        state.assignments["step"] = admission_records.SavedPlacementAssignment(
+                            assignment, permission=placement.PermissionConsumed(time.time()))
+                        _ = path.write_text(admission_wire.encode_record(state))
+                    else:
+                        _ = path.write_text("null")
+                    write(destination, block)
+
+                with mock.patch.object(mac_test, "write_block", publish):
+                    result = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
+                if stage == "launch":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("waits for 1 run that already started", result.stdout)
+                    self.assertEqual(len(self.hold_events()), 1)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stderr.splitlines(), [f"state unreadable: cannot read the queue state at {path}"])
+                    self.assertIsInstance(mac_test.read_block(self.state_directory / "block.json"), mac_test.NoMacBlock)
+                    self.assertEqual(self.hold_events(0), [])
+
     def test_pending_block_records_begin_before_it_becomes_active(self) -> None:
-        result = self.command("claim", "--pid", str(os.getpid()), "--what", "local tests", "--worktree", str(self.root))
+        from scripts.build_queue import target_availability
+        from scripts.build_targets import target_config, targets
+        from scripts.buildlog import holds
+
+        owner = self.start_child()
+        result = self.command("claim", "--pid", str(owner.pid), "--what", "local tests", "--worktree", str(self.root))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        blocked = self.command("block", "--holder", "alice", "--for", "rendering")
+        blocked = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
         block = self.block_state()
         self.assertEqual(block["state"], "pending")
         self.assertEqual([(row["event"], row["hold_key"]) for row in self.hold_events()], [("began", block["since"])])
+        self.assert_command(self.release_claim(owner.pid), 0, "")
+        self.assertIn("waits for 1 run that already started", self.command("status").stdout)
+        waiting = "waits for 1 run that already started"
+        self.assertIn(waiting, self.command("status", "--target", "mac").stdout)
+        renewed = self.command("block", "--holder", "alice", "--for", "rendering", "--hours", "2")
+        self.assertEqual(renewed.returncode, 0, renewed.stderr)
+        self.assertEqual(self.block_state()["keep"], block["keep"])
+        block = self.block_state()
         self.save_old_block_words(block)
-        _ = self.release_claim(os.getpid())
+        with mock.patch.dict(os.environ, self.environment):
+            self.assertIn(waiting, " ".join(holds.now_lines(holds.read_current_holds())))
+            snapshot = targets.ssh_target_snapshot(target_config.configured_ssh_target("mac"))
+            rows = target_availability.availability_rows((snapshot,), {}, LOCAL_ZONE)
+            self.assertIn(waiting, rows[0]["reason"])
+        other = self.start_child()
+        self.assert_command(self.command("claim", "--pid", str(other.pid), "--what", "other tests"),
+                            10, "blocked by alice: rendering\n")
+        self.claim(owner, "next step")
+        self.assert_command(self.release_claim(owner.pid), 0, "")
+        self.assertEqual(self.logged_arguments("send-delivered"), [])
+        self.stop_child(owner)
+        watcher = self.start_command("watch")
+        _ = self.wait_for_free_message({"kind": "sent"})
         status = self.command("status")
         self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
         self.assertIn(f'nate: "{fixture_hold_words().quote}" (2026-10-01 11:30 EDT)', status.stdout)
         self.assertEqual(self.block_state()["state"], "active")
         self.assertEqual(self.block_state()["words"], block["words"])
         self.assertEqual(len(self.hold_events()), 1)
+        _ = self.command("unblock", "--holder", "alice")
+        stdout, stderr = watcher.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        self.assertEqual(watcher.returncode, 0, stdout + stderr)
+        self.assertEqual(len(self.logged_arguments("send-delivered")), 1)
 
     def test_pending_block_with_only_own_claim_activates_without_free_message(self) -> None:
         self.write_config(ci_repo="")
@@ -1868,13 +1943,25 @@ for arguments in (
                 self.assert_command(self.release_claim(other.pid), 0, "")
         self.assertEqual(self.logged_arguments("send-delivered"), [])
 
+        (self.state_directory / "block.json").unlink()
+        self.assert_command(self.command("claim", "--pid", str(other.pid), "--what", "other tests",
+                                         "--worktree", str(other_repository)), 0, "claimed\n")
+        blocked = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering", environment=environment)
+        self.assertEqual(blocked.returncode, 0, blocked.stderr)
+        self.assert_command(self.release_claim(other.pid), 0, "")
+        self.stop_child(other)
+        for _ in range(2):
+            self.assertEqual(self.command("status").returncode, 0)
+        self.assertEqual(self.block_state()["state"], "active")
+        self.assertEqual(len(self.logged_arguments("send-delivered")), 1)
+
     def test_block_placed_during_own_claim_is_active_without_free_message(self) -> None:
         owner = self.start_child()
         environment = {**self.environment, "CLAUDE_CODE_SESSION_ID": "session-a"}
         self.assert_command(self.command("claim", "--pid", str(owner.pid), "--what", "own tests",
                                          environment=environment), 0, "claimed\n")
 
-        result = self.command("block", "--holder", "alice", "--for", "own work", environment=environment)
+        result = self.command("block", "--hours", "1", "--holder", "alice", "--for", "own work", environment=environment)
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.block_state()["state"], "active")
@@ -1886,7 +1973,7 @@ for arguments in (
     def test_block_records_state_and_turns_the_switch_off(self) -> None:
         environment = {**self.environment, "CLAUDE_CODE_SESSION_ID": "session-123"}
         result = self.command(
-            "block",
+            "block", "--hours", "1",
             "--holder",
             "alice",
             "--for",
@@ -1933,37 +2020,28 @@ for arguments in (
         self.assertNotIn("nate's words", status.stdout)
         self.assertNotIn("nate:", status.stdout)
 
-    def test_invalid_block_hours_write_nothing(self) -> None:
-        for hours in ("0", "-1", "nan", "inf", "49"):
+    def test_invalid_duration_writes_nothing(self) -> None:
+        for hours in ("0", "-1", "nan", "inf", "bad", "2.1"):
             with self.subTest(hours=hours):
-                result = self.command(
-                    "block",
-                    "--holder",
-                    "alice",
-                    "--for",
-                    "rendering",
-                    "--hours",
-                    hours,
-                )
-                self.assert_command(
-                    result,
-                    2,
-                    "a block lasts more than 0 and at most 48 hours\n",
-                )
+                result = self.command("block", "--holder", "alice", "--for", "rendering", "--hours", hours)
+                expected = ("mac_test: a hold lasts at most 2 hours. "
+                            + "To hold the Mac longer, run the same command again before the hold ends.\n"
+                            if hours == "2.1" else
+                            "mac_test: a Mac block needs an end time. Give --hours N, more than 0 and at most 2.\n")
+                self.assert_command(result, 2, expected)
                 self.assertFalse((self.state_directory / "block.json").exists())
                 self.assertEqual(self.logged_arguments("gh"), [])
 
-    def test_default_block_hours_must_not_exceed_maximum(self) -> None:
-        self.write_config(block_hours="72", block_max_hours="48")
-        result = self.command(
-            "block", "--holder", "alice", "--for", "rendering"
-        )
-        self.assert_command(
-            result,
-            2,
-            "a block lasts more than 0 and at most 48 hours\n",
-        )
+    def test_missing_duration_refuses_creation_and_renewal(self) -> None:
+        arguments = ("block", "--holder", "alice", "--for", "rendering")
+        expected = "mac_test: a Mac block needs an end time. Give --hours N, more than 0 and at most 2.\n"
+        self.assert_command(self.command(*arguments), 2, expected)
         self.assertFalse((self.state_directory / "block.json").exists())
+        self.assertEqual(self.logged_arguments("gh"), [])
+        block = self.active_block()
+        self.clear_log("gh")
+        self.assert_command(self.command(*arguments), 2, expected)
+        self.assertEqual(self.block_state(), block)
         self.assertEqual(self.logged_arguments("gh"), [])
 
     def test_queued_or_in_progress_run_without_mac_job_is_busy(self) -> None:
@@ -2001,7 +2079,7 @@ for arguments in (
 
                 with mock.patch.object(mac_test, "utc_now", return_value=now):
                     result = self.command(
-                        "block", "--holder", "alice", "--for", "rendering"
+                        "block", "--hours", "1", "--holder", "alice", "--for", "rendering"
                     )
 
                 self.assertEqual(
@@ -2036,7 +2114,7 @@ for arguments in (
         }
         self.sync_gh()
 
-        result = self.command("block", "--holder", "alice", "--for", "rendering")
+        result = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.block_state()["state"], "active")
@@ -2054,7 +2132,7 @@ for arguments in (
                 self.gh["queued"] = [{"databaseId": 41, "createdAt": datetime.now(timezone.utc).isoformat()}]
                 self.gh["jobs"] = {"41": [{"name": CI_JOB, "status": status, "conclusion": ""}]}
                 self.sync_gh()
-                pending = self.command("block", "--holder", "alice", "--for", "rendering")
+                pending = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
                 block = self.block_state()
                 self.assert_command(pending, 0, f"Block pending for alice: {text}\n" + self.expiry_line(block))
                 self.assertEqual(block["state"], "pending")
@@ -2083,7 +2161,7 @@ for arguments in (
             {"match": "run list", "line": "API unavailable", "status": 1}
         ]
         self.sync_gh()
-        result = self.command("block", "--holder", "alice", "--for", "rendering")
+        result = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         block = self.block_state()
         self.assert_command(
             result,
@@ -2120,7 +2198,7 @@ for arguments in (
         )
         self.assertEqual(self.gh_calls("variable set"), 0)
 
-    def test_unblock_keeps_block_when_switch_restore_fails(self) -> None:
+    def test_unblock_opens_the_mac_and_transfers_ci_recovery_to_the_next_block(self) -> None:
         block = self.active_block()
         self.gh["variable"] = "false"
         self.gh["failures"] = [
@@ -2128,14 +2206,24 @@ for arguments in (
         ]
         self.sync_gh()
         result = self.command("unblock", "--holder", "alice")
-        self.assert_command(
-            result,
-            2,
-            "Mac still blocked: CI's Mac switch could not be turned back on "
-            + "(permission denied). Run github-warmup, then unblock again.\n",
-        )
-        self.assertEqual(self.block_state(), block)
-        self.assertEqual([(row["event"], row["hold_key"]) for row in self.hold_events()], [("began", block["since"])])
+        self.assert_command(result, 2, "The hold ended. The Mac takes queue work. Hana CI on the Mac stays off "
+                            + "(permission denied). Run github-warmup.\n")
+        self.assertFalse((self.state_directory / "block.json").exists())
+        paths = mac_test.StatePaths(self.state_directory)
+        self.assertIsInstance(mac_test.read_ci_restore(paths), mac_test.CiRestoreDue)
+        self.assertEqual([(row["event"], row["hold_key"]) for row in self.hold_events(2)],
+                         [("began", block["since"]), ("ended", block["since"])])
+        self.assertEqual(len(self.logged_arguments("send-delivered")), 1)
+        owner = self.start_child()
+        self.assert_command(self.command("claim", "--pid", str(owner.pid), "--what", "alpha tests",
+                            environment={**self.environment, "CLAUDE_CODE_SESSION_ID": "other"}), 0, "claimed\n")
+        self.assert_command(self.release_claim(owner.pid), 0, "")
+        self.gh["failures"] = []
+        self.sync_gh()
+        self.assertEqual(self.active_block("bob")["ci"], "off_by_this_block")
+        self.assertIsInstance(mac_test.read_ci_restore(paths), mac_test.NoCiRestoreDue)
+        self.assertEqual(self.command("unblock", "--holder", "bob").returncode, 0)
+        self.assertEqual(self.read_fixture_variable(), "true")
 
     def test_expired_block_restores_switch_and_messages_both_recipients(self) -> None:
         now = datetime.now(timezone.utc)
@@ -2164,7 +2252,46 @@ for arguments in (
             self.assertIn("CI may use the Mac again.", text)
             self.assertIn("No CI run skipped the macOS job under this block.", text)
 
-    def test_expiry_restore_failure_keeps_block_and_starts_watcher(self) -> None:
+    def test_interrupted_expiry_repeats_the_failure_notice_without_duplicate_delivery(self) -> None:
+        now = datetime.now(timezone.utc)
+        _ = self.write_block(since=now - timedelta(hours=2), expires=now - timedelta(minutes=1),
+                             free_message={"kind": "not_needed"})
+        self.gh["failures"] = [{"match": "variable set", "line": "permission denied", "status": 1}]
+        self.sync_gh()
+        with mock.patch.object(mac_test, "send_to_block_recipients", side_effect=InterruptedError):
+            _ = self.command("status")
+        paths = mac_test.StatePaths(self.state_directory)
+        self.assertIsInstance(mac_test.read_ci_restore(paths), mac_test.CiRestoreDue)
+        self.assertIsInstance(mac_test.read_block(paths.block), mac_test.ActiveMacBlock)
+        with mock.patch.object(mac_test, "remove_block", side_effect=InterruptedError):
+            _ = self.command("status")
+        self.assertEqual(len(self.logged_arguments("send-delivered")), 1)
+        self.assertEqual(self.command("status").returncode, 0)
+        self.assertIsInstance(mac_test.read_block(paths.block), mac_test.NoMacBlock)
+        self.assertEqual(len(self.logged_arguments("send-delivered")), 1)
+        self.assertEqual(self.gh_calls("variable set"), 1)
+
+    def test_interrupted_recovery_preserves_the_notice_until_delivery(self) -> None:
+        now = datetime.now(timezone.utc)
+        _ = self.write_block(since=now - timedelta(hours=2), expires=now - timedelta(minutes=1),
+                             free_message={"kind": "not_needed"})
+        self.gh["failures"] = [{"match": "variable set", "line": "permission denied", "status": 1}]
+        self.sync_gh()
+        self.assertEqual(self.command("status").returncode, 0)
+        self.gh["failures"] = []
+        self.sync_gh()
+        with mock.patch.object(mac_test, "utc_now", return_value=now + timedelta(minutes=61)):
+            with mock.patch.object(mac_test, "skipped_ci_runs", side_effect=InterruptedError):
+                _ = self.command("status")
+            paths = mac_test.StatePaths(self.state_directory)
+            self.assertIsInstance(mac_test.read_ci_restore(paths), mac_test.CiRestoreDue)
+            self.assertEqual(self.command("status").returncode, 0)
+            self.assertIsInstance(mac_test.read_ci_restore(paths), mac_test.NoCiRestoreDue)
+        messages = self.logged_arguments("send-delivered")
+        self.assertEqual(len(messages), 2)
+        self.assertIn("CI may use the Mac again.", messages[-1][-1])
+
+    def test_expiry_restore_failure_opens_the_mac_and_starts_watcher(self) -> None:
         now = datetime.now(timezone.utc)
         block = self.write_block(
             since=now - timedelta(hours=2),
@@ -2178,21 +2305,23 @@ for arguments in (
         self.sync_gh()
         result = self.command("status")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.block_state(), block)
-        self.assertEqual(self.hold_events(0), [])
+        self.assertFalse((self.state_directory / "block.json").exists())
+        self.assertEqual([(row["event"], row["hold_key"]) for row in self.hold_events()], [("ended", block["since"])])
+        due = mac_test.read_ci_restore(mac_test.StatePaths(self.state_directory))
+        self.assertIsInstance(due, mac_test.CiRestoreDue)
         deliveries = self.logged_arguments("send-delivered")
         self.assertEqual([call[1] for call in deliveries], ["alice", "showrunner-one"])
         for delivery in deliveries:
-            self.assertIn("past its time limit but still in place", delivery[-1])
+            self.assertIn("The hold ended. The Mac takes queue work.", delivery[-1])
             self.assertIn("--repeat-minutes", delivery)
             self.assertEqual(delivery[delivery.index("--repeat-minutes") + 1], "60")
         self.assertEqual(len(self.logged_arguments("systemd-run")), 1)
 
-    def test_active_expired_block_with_failed_switch_back_status_names_stuck_lift(
+    def test_active_expired_block_with_failed_switch_back_status_names_pending_restore(
         self,
     ) -> None:
         now = datetime.now(timezone.utc)
-        block = self.write_block(
+        _ = self.write_block(
             since=now - timedelta(hours=2),
             expires=now - timedelta(minutes=1),
             free_message={"kind": "not_needed"},
@@ -2204,23 +2333,14 @@ for arguments in (
 
         status = self.command("status")
 
-        self.assert_command(
-            status,
-            0,
-            "free\n"
-            + f"blocked by alice since {self.local_time(cast(str, block['since']), include_day=True)}, "
-            + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: release work\n"
-            + "CI's Mac switch: off (this block)\n"
-            + "The block is past its time limit but could not lift: CI's Mac switch "
-            + "could not be turned back on (gpg-agent is cold). Run github-warmup, "
-            + "then unblock.\n",
-        )
+        self.assert_command(status, 0, "free\nno block\nThe hold ended. The Mac takes queue work. "
+                            + "Hana CI on the Mac stays off (gpg-agent is cold). Run github-warmup.\n")
 
-    def test_pending_expired_block_with_failed_switch_back_status_names_stuck_lift(
+    def test_pending_expired_block_with_failed_switch_back_status_names_pending_restore(
         self,
     ) -> None:
         now = datetime.now(timezone.utc)
-        block = self.write_block(
+        _ = self.write_block(
             since=now - timedelta(hours=2),
             expires=now - timedelta(minutes=1),
             state="pending",
@@ -2233,17 +2353,8 @@ for arguments in (
 
         status = self.command("status")
 
-        self.assert_command(
-            status,
-            0,
-            "free\n"
-            + "block pending for alice (a CI run may still use the Mac), "
-            + f"lifts {self.local_time(cast(str, block['expires']), include_day=True)}: release work\n"
-            + "CI's Mac switch: off (this block)\n"
-            + "The block is past its time limit but could not lift: CI's Mac switch "
-            + "could not be turned back on (gpg-agent is cold). Run github-warmup, "
-            + "then unblock.\n",
-        )
+        self.assert_command(status, 0, "free\nno block\nThe hold ended. The Mac takes queue work. "
+                            + "Hana CI on the Mac stays off (gpg-agent is cold). Run github-warmup.\n")
 
     def test_unexpired_block_status_has_no_stuck_lift_line(self) -> None:
         now = datetime.now(timezone.utc)
@@ -2271,7 +2382,7 @@ for arguments in (
             {"match": "variable set", "line": "request lost", "status": 1}
         ]
         self.sync_gh()
-        blocked = self.command("block", "--holder", "alice", "--for", "rendering")
+        blocked = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         self.assertEqual(blocked.returncode, 2, blocked.stdout + blocked.stderr)
         block = self.block_state()
 
@@ -2310,40 +2421,43 @@ for arguments in (
 
         self.assertEqual(renewed.returncode, 2, renewed.stdout + renewed.stderr)
         self.assertIn(
-            "CI can still use the Mac: cold signing agent. "
-            + "Run github-warmup, then block again.\n",
+            "Hana CI on the Mac stays off (cold signing agent). Run github-warmup.\n",
             renewed.stdout,
         )
         self.assertNotIn("unknown error", renewed.stdout)
 
-    def test_failed_expired_lift_keeps_block_until_next_status_recovers(self) -> None:
+    def test_watcher_retries_ci_hourly_until_recovery(self) -> None:
         now = datetime.now(timezone.utc)
-        block = self.write_block(
-            since=now - timedelta(hours=2),
-            expires=now - timedelta(minutes=1),
-            free_message={"kind": "not_needed"},
-        )
-        self.gh["failures"] = [
-            {"match": "variable set", "line": "authentication required", "status": 1}
-        ]
+        _ = self.write_block(since=now - timedelta(hours=2), expires=now - timedelta(minutes=1),
+                             free_message={"kind": "not_needed"})
+        self.gh["variable"] = "false"
+        self.gh["failures"] = [{"match": "variable set", "line": "authentication required", "status": 1}]
         self.sync_gh()
-        stuck = self.command("status")
-        self.assertIn(
-            "The block is past its time limit but could not lift:", stuck.stdout
-        )
-        self.assertEqual(self.block_state(), block)
+        minutes = iter((59, 60, 120))
+        instant = now
 
-        self.gh["failures"] = []
-        self.sync_gh()
-        recovered = self.command("status")
+        def advance() -> float:
+            nonlocal instant
+            minute = next(minutes)
+            instant = now + timedelta(minutes=minute)
+            if minute == 60:
+                self.assertEqual(self.gh_calls("variable set"), 1)
+            if minute == 120:
+                self.assertEqual(self.gh_calls("variable set"), 2)
+                self.assertEqual(len(self.logged_arguments("send-delivered")), 2)
+                self.gh["failures"] = []
+                self.sync_gh()
+            return 0
 
-        self.assert_command(
-            recovered,
-            0,
-            "free\nno block\nCI's Mac switch: on\n",
-        )
-        self.assertFalse((self.state_directory / "block.json").exists())
-        self.assertNotIn("could not lift", recovered.stdout)
+        with mock.patch.object(mac_test, "utc_now", lambda: instant), mock.patch.object(mac_test, "watch_interval", advance):
+            self.assert_command(self.command("watch"), 0, "")
+        self.assertEqual(self.gh_calls("variable set"), 3)
+        self.assertEqual(self.read_fixture_variable(), "true")
+        self.assertIsInstance(mac_test.read_ci_restore(mac_test.StatePaths(self.state_directory)), mac_test.NoCiRestoreDue)
+        self.assert_command(self.command("status"), 0, "free\nno block\nCI's Mac switch: on\n")
+        messages = self.logged_arguments("send-delivered")
+        self.assertEqual(len(messages), 3)
+        self.assertIn("CI may use the Mac again.", messages[-1][-1])
 
     def test_claim_block_reader_keeps_expired_block_without_writes(self) -> None:
         now = datetime.now(timezone.utc)
@@ -2380,38 +2494,19 @@ for arguments in (
         with self.assertRaisesRegex(mac_test.StateReadError, "invalid run record"):
             _ = mac_test.read_run(paths.run)
 
-    def test_claim_refuses_expired_block_until_ci_restore_lifts_it(self) -> None:
+    def test_claim_passes_after_expiry_while_ci_restore_is_due(self) -> None:
         now = datetime.now(timezone.utc)
-        block = self.write_block(
-            since=now - timedelta(hours=2),
-            expires=now - timedelta(minutes=1),
-            free_message={"kind": "not_needed"},
-        )
-        self.gh["failures"] = [
-            {"match": "variable set", "line": "authentication required", "status": 1}
-        ]
+        _ = self.write_block(since=now - timedelta(hours=2), expires=now - timedelta(minutes=1),
+                             free_message={"kind": "not_needed"})
+        self.gh["failures"] = [{"match": "variable set", "line": "authentication required", "status": 1}]
         self.sync_gh()
-        stuck = self.command("status")
-        self.assertEqual(stuck.returncode, 0, stuck.stdout + stuck.stderr)
-        self.assertEqual(self.block_state(), block)
-        self.assert_command(
-            self.command("claim", "--pid", str(os.getpid()), "--what", "nextest hana"),
-            10,
-            "blocked by alice: release work\n",
-        )
-        self.assertEqual(self.block_state(), block)
-        self.assertFalse((self.state_directory / "run.json").exists())
-
-        self.gh["failures"] = []
-        self.sync_gh()
-        lifted = self.command("status")
-        self.assertEqual(lifted.returncode, 0, lifted.stdout + lifted.stderr)
+        status = self.command("status")
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
         self.assertFalse((self.state_directory / "block.json").exists())
-        self.assert_command(
-            self.command("claim", "--pid", str(os.getpid()), "--what", "nextest hana"),
-            0,
-            "claimed\n",
-        )
+        self.assert_command(self.command("claim", "--pid", str(os.getpid()), "--what", "nextest hana",
+                            environment={**self.environment, "CLAUDE_CODE_SESSION_ID": "other"}), 0, "claimed\n")
+        self.assertEqual(len(self.logged_arguments("send-delivered")), 1)
+        self.assertIsInstance(mac_test.read_ci_restore(mac_test.StatePaths(self.state_directory)), mac_test.CiRestoreDue)
 
     def test_unblock_lifts_owned_switch_when_repository_is_removed(self) -> None:
         self.write_config(ci_repo="")
@@ -2472,27 +2567,45 @@ for arguments in (
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         original = self.block_state()
         environment["CLAUDE_CODE_SESSION_ID"] = "second-session"
-        renewed = self.command(
-            "block",
-            "--holder",
-            "alice",
-            "--for",
-            "second reason",
-            "--hours",
-            "2",
-            "--showrunner",
-            "showrunner-two",
-            environment=environment,
-        )
+        command_time = datetime.now(timezone.utc)
+        instant = command_time
+        lock = mac_test.locked
+
+        @contextmanager
+        def delayed_lock(path: Path) -> Generator[None, None, None]:
+            nonlocal instant
+            instant = command_time + timedelta(minutes=5)
+            with lock(path):
+                yield
+
+        with mock.patch.object(mac_test, "utc_now", lambda: instant), mock.patch.object(mac_test, "locked", delayed_lock):
+            renewed = self.command(
+                "block",
+                "--holder",
+                "alice",
+                "--for",
+                "second reason",
+                "--hours",
+                "2",
+                "--showrunner",
+                "showrunner-two",
+                environment=environment,
+            )
         self.assertEqual(renewed.returncode, 0, renewed.stdout + renewed.stderr)
         replacement = self.block_state()
         self.assertEqual(replacement["since"], original["since"])
         self.assertNotEqual(replacement["expires"], original["expires"])
+        self.assertEqual(datetime.fromisoformat(cast(str, replacement["expires"])), command_time + timedelta(hours=2))
         self.assertEqual(replacement["session"], "second-session")
         self.assertEqual(replacement["showrunner"], "showrunner-two")
         self.assertEqual(replacement["for"], "second reason")
         self.assertEqual(replacement["state"], original["state"])
         self.assertEqual(replacement["ci"], original["ci"])
+        old_end = datetime.fromisoformat(cast(str, original["expires"]))
+        with mock.patch.object(mac_test, "utc_now", return_value=old_end):
+            self.assertEqual(self.command("status").returncode, 0)
+        self.assertEqual(self.block_state(), replacement)
+        self.assertEqual([row["event"] for row in self.hold_events()], ["began"])
 
     def test_skipped_runs_are_grouped_by_branch(self) -> None:
         _ = self.active_block()
@@ -2645,7 +2758,7 @@ for arguments in (
             {"match": "run list", "line": "authentication required", "status": 1},
         ]
         self.sync_gh()
-        blocked = self.command("block", "--holder", "alice", "--for", "rendering")
+        blocked = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         block = self.block_state()
         self.assertEqual(blocked.returncode, 2, blocked.stdout + blocked.stderr)
         self.assertIn(
@@ -2679,7 +2792,7 @@ subprocess.run = expire_after_set
         lifetime = self.root / "child-lifetime" / "sitecustomize.py"
         _ = lifetime.write_text(FIXTURE_CHILD_LIFETIME + timeout_stub)
         blocked = self.start_command(
-            "block", "--holder", "alice", "--for", "rendering"
+            "block", "--hours", "1", "--holder", "alice", "--for", "rendering"
         )
         stdout, stderr = blocked.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
         _ = lifetime.write_text(FIXTURE_CHILD_LIFETIME)
@@ -2708,7 +2821,7 @@ subprocess.run = expire_after_set
             {"match": "variable set", "line": "request lost", "status": 1}
         ]
         self.sync_gh()
-        blocked = self.command("block", "--holder", "alice", "--for", "rendering")
+        blocked = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         self.assertEqual(blocked.returncode, 2, blocked.stdout + blocked.stderr)
         self.assertIn("CI can still use the Mac: request lost.", blocked.stdout)
         self.assertEqual(self.block_state()["ci"], "off_unconfirmed")
@@ -2769,7 +2882,7 @@ subprocess.run = expire_gh
             FIXTURE_CHILD_LIFETIME + timeout_stub
         )
         process = self.start_command(
-            "block", "--holder", "alice", "--for", "rendering"
+            "block", "--hours", "1", "--holder", "alice", "--for", "rendering"
         )
         limits_path = self.stub_directory / "gh-timeout-limits"
         self.wait_for_path(limits_path, timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
@@ -2792,7 +2905,7 @@ subprocess.run = expire_gh
             }
         ]
         self.sync_gh()
-        blocker = self.start_command("block", "--holder", "alice", "--for", "rendering")
+        blocker = self.start_command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         self.wait_for_path(self.stub_directory / "slow-gh-started")
         claim = self.command("claim", "--pid", str(child.pid), "--what", "alpha tests")
         self.assert_command(claim, 10, "blocked by alice: rendering\n")
@@ -2806,7 +2919,7 @@ subprocess.run = expire_gh
     def test_release_starts_watcher_without_gh_or_send(self) -> None:
         child = self.start_child()
         self.claim(child)
-        pending = self.command("block", "--holder", "alice", "--for", "rendering")
+        pending = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         self.assertEqual(pending.returncode, 0, pending.stdout + pending.stderr)
         self.clear_log("gh")
         self.clear_log("send")
@@ -2847,7 +2960,7 @@ subprocess.run = expire_gh
         (self.bin_directory / "systemd-run").unlink()
         environment = {**self.environment, "PATH": str(self.bin_directory)}
         result = self.command(
-            "block",
+            "block", "--hours", "1",
             "--holder",
             "alice",
             "--for",
@@ -2889,7 +3002,7 @@ subprocess.run = expire_gh
             "--for",
             "renewed work",
             "--hours",
-            "3",
+            "2",
             environment=environment,
         )
         self.wait_for_path(self.stub_directory / "renewal-lock-attempt")
@@ -2964,7 +3077,7 @@ subprocess.run = expire_gh
     def test_failed_free_message_stays_owed_and_status_reports_it(self) -> None:
         child = self.start_child()
         self.claim(child, "delta tests")
-        blocked = self.command("block", "--holder", "dana", "--for", "release work")
+        blocked = self.command("block", "--hours", "1", "--holder", "dana", "--for", "release work")
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
         self.stop_child(child)
         _ = (self.stub_directory / "send-status").write_text("3\n", encoding="utf-8")
@@ -3007,7 +3120,7 @@ subprocess.run = expire_gh
     def test_message_timeout_leaves_the_free_message_owed(self) -> None:
         child = self.start_child()
         self.claim(child, "delta tests")
-        blocked = self.command("block", "--holder", "dana", "--for", "release work")
+        blocked = self.command("block", "--hours", "1", "--holder", "dana", "--for", "release work")
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
         self.stop_child(child)
         _ = (self.stub_directory / "send-delay").write_text(
@@ -3045,7 +3158,7 @@ subprocess.run = expire_gh
         (self.state_directory / "block.json").unlink()
         child = self.start_child()
         self.claim(child)
-        pending = self.command("block", "--holder", "bob", "--for", "local work")
+        pending = self.command("block", "--hours", "1", "--holder", "bob", "--for", "local work")
         self.assertEqual(pending.returncode, 0, pending.stdout + pending.stderr)
         status = self.command("status")
         self.assertIn("block pending for bob (a test is running), lifts ", status.stdout)
@@ -3088,7 +3201,7 @@ subprocess.run = expire_gh
 
     def test_empty_repository_never_calls_gh(self) -> None:
         self.write_config(ci_repo="")
-        blocked = self.command("block", "--holder", "alice", "--for", "rendering")
+        blocked = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
         self.assertEqual(self.block_state()["ci"], "not_configured")
         status = self.command("status")
@@ -3167,7 +3280,7 @@ subprocess.run = expire_gh
         child = self.start_child()
         other = self.start_child()
         self.claim(child, "alpha tests")
-        blocked = self.command("block", "--holder", "alice", "--for", "rendering")
+        blocked = self.command("block", "--hours", "1", "--holder", "alice", "--for", "rendering")
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
         self.stop_child(child)
         _ = (self.stub_directory / "send-hold").write_text(

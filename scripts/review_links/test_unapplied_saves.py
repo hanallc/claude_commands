@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import re
 import time
-from datetime import UTC, datetime
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from threading import Event
+from typing import cast
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode
 
@@ -13,7 +16,8 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import (
-    go_ledger, list_page, review_link, review_page, save_receipts, send_hold, studio_page, unapplied_saves,
+    go_ledger, list_page, review_actions, review_items, review_link, review_page, save_receipts, send_hold, serve,
+    studio_page, unapplied_saves,
 )
 from scripts.review_links.review_links_test_support import (
     ReviewLinksServerFixture, capture_sender, setUpModule as setUpModule,
@@ -35,9 +39,17 @@ class UnappliedTests(ReviewLinksServerFixture):
         keeper, unit, item, ask, body = self.go_fixture()
         reason = "it now includes the new alert."
         the_list.withdraw_ask(keeper.id, item.id, ask.ask_id, reason, caller=keeper)
+        other = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.GO, target=keeper.id,
+                                 what="Check the page.", why="Check the labels.", config=False,
+                                 requester=keeper.id, source="morty")
         current = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.GO, target=unit.id,
                                    what="Merge the alert.", why="The change needs your Go.",
                                    config=False, requester=keeper.id, source="morty")
+        other_token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id,
+                                             go_ledger.token_prefix(other.ask_id))
+        fields = {key: value[0] for key, value in parse_qs(body).items()}
+        other_body = urlencode({**fields, "ask": other.ask_id, "token": other_token})
+        _ = list_page.save_go_no(self.root, other_body)
         words = "Also add <free space> of the Mac."
         request = send_hold.new_hold_id()
         form = body + "&" + urlencode({"words": words})
@@ -53,40 +65,145 @@ class UnappliedTests(ReviewLinksServerFixture):
         self.assertEqual(self.go_ledger_records(), [])
         self.assertEqual(list(the_list.feedback_requests(saved)), [request])
         shown = unapplied_saves.note_html(keeper.id, item.id)
+        note = unapplied_saves.find(self.root, request)
+        assert isinstance(note, unapplied_saves.Note)
+        self.assertEqual(note.replacement, current.ask_id)
+        _ = list_page.save_go_no(self.root, other_body, replay=True)
+        self.assertEqual(shown, unapplied_saves.note_html(keeper.id, item.id))
         self.assertIn("Your Go at", shown)
         self.assertIn(reason, shown)
         self.assertIn("&lt;free space&gt;", shown)
         token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id,
                                        go_ledger.token_prefix(current.ask_id))
-        fields = {key: value[0] for key, value in parse_qs(body).items()}
         _ = list_page.save_go_no(self.root, urlencode({**fields, "ask": current.ask_id, "token": token}))
         self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
 
+    def test_closed_ask_and_moved_review_keep_separate_notes(self) -> None:
+        self.prepare_server()
+        keeper, unit, item, ask, body = self.go_fixture()
+        approval = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.APPROVAL, target=unit.id,
+                                    what="Approve the page.", why="Check the page.", config=False,
+                                    requester=keeper.id, source="morty")
+        closed = the_list.close(keeper.id, item.id, "Work complete.", source="morty")
+        assert isinstance(closed.closed, datetime)
+        folder = self.root / unapplied_saves.FOLDER
+        folder.mkdir(exist_ok=True)
+        bad = folder / ("bad." + send_hold.new_hold_id() + ".json")
+        _ = bad.write_text("{")
+        fields = parse_qs(body)
+        fields["ask"] = [approval.ask_id]
+        reason = "This ask is no longer open."
+        first = unapplied_saves.keep(self.root, fields, send_hold.new_hold_id(),
+                                      unapplied_saves.button_name(go_ledger.GO_PATH, fields), reason, closed.closed)
+        self.assertEqual((first.reason, first.changed, first.action), (reason, closed.closed.isoformat(), "Approved"))
+        self.assertNotIn("The request changed", unapplied_saves.note_html(keeper.id, item.id))
+        review = {"row": ["page-owner/C1"], "studio_item": [f"{keeper.id}/{item.id}"], "feedback": ["Original item."]}
+        next_note = unapplied_saves.keep(self.root, review, send_hold.new_hold_id(), "Works", reason,
+                                          closed.closed + timedelta(seconds=1))
+        self.assertIn("Original item.", unapplied_saves.note_html(keeper.id, item.id))
+        self.assertEqual(unapplied_saves.find(self.root, first.hold), first)
+        path = next(folder.glob(f"*.{next_note.hold}.json"))
+        _ = path.write_text("[]")
+        self.assertIn(reason, unapplied_saves.note_html(keeper.id, item.id))
+        unapplied_saves.clear(self.root, keeper.id, item.id, ask.ask_id)
+        self.assertEqual(unapplied_saves.find(self.root, first.hold), first)
+
     def test_closed_item_keeps_the_edit_after_a_stop(self) -> None:
         self.prepare_server()
+        for action, words in (("edit-title", "Second title"), ("schedule", "Check the new alert.")):
+            for stop in ("note", "delivery"):
+                with self.subTest(action=action, stop=stop):
+                    self.check_closed_save(action, words, stop)
+
+    def check_closed_save(self, action: str, words: str, stop: str) -> None:
         keeper, item = self.list_keeper_item("First title")
         _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,))))
         request, token = list_page.signed_item_request(list_page.ListRecord(keeper.id, item), list_page.form_secret(self.root))
-        words = "Second title"
-        form = urlencode(dict(keeper=keeper.id, id=item.id, request=request, token=token,
-                              action="edit-title", words=json.dumps([item.title, words]), until=""))
+        fields = dict(keeper=keeper.id, id=item.id, request=request, token=token,
+                      action=action, words=json.dumps([item.title, words]), until="")
+        if action == "schedule":
+            fields.update(words="", schedule_words=words, until=(datetime.now(UTC) + timedelta(days=2)).isoformat(timespec="seconds"))
+        form = urlencode(fields)
         closed = the_list.close(keeper.id, item.id, "Work complete.", source="morty")
-        with self.assertRaises(the_list.ActionChanged) as refusal:
+        with self.assertRaises(the_list.ActionChanged):
             _ = list_page.save_action(self.root, form)
         hold = send_hold.new_hold_id()
-        note = unapplied_saves.keep(self.root, parse_qs(form), hold, "Edit title", str(refusal.exception), datetime.now(UTC))
-        _ = the_list.save_feedback(keeper.id, item.id, note.feedback())
-        self.assertIsInstance(save_receipts.check(studio_page.PAGE_PATH, {}, form.encode(), hold), send_hold.Partly)
+        host = f"127.0.0.1:{self.port}"
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://{host}", "Host": host}
+        with self.server.send_holds.direct(studio_page.PAGE_PATH, headers, form.encode(), hold, token_checked=True) as stored:
+            self.assertIsInstance(stored, send_hold.DirectSave)
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+
+        def restart() -> serve.StudioSendHolds:
+            holds = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER,
+                                          send_hold.replay_to(self.server.bound_address, self.port))
+            self.server.send_holds = holds
+            holds.recover()
+            return holds
+
+        interrupted = Event()
+        finish = unapplied_saves.finish
+
+        def interrupt(note: unapplied_saves.Note, deliver: Callable[[review_actions.ListFeedbackDelivery], None]) -> None:
+            if stop == "delivery":
+                _ = finish(note, deliver)
+            interrupted.set()
+            raise OSError("Stop before the result write.")
+
         with capture_sender("send_message") as send:
+            with patch.object(unapplied_saves, "finish", interrupt):
+                holds = restart()
+                self.assertTrue(interrupted.wait(TEST_HANG_GUARD_SECS), holds.result(hold, wait=0))
+                self.assertTrue(holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            if stop == "note":
+                self.assertIsInstance(save_receipts.check(studio_page.PAGE_PATH, {}, form.encode(), hold), send_hold.Partly)
+            result = restart().result(hold, wait=TEST_HANG_GUARD_SECS)
+            assert isinstance(result, send_hold.HeldResponse), result
+            self.assertEqual(result.status, 200, result.body)
             list_page.recover_pending(self.root)
             list_page.recover_pending(self.root)
             send.assert_called_once()
             self.assertIn(words, str(send.call_args))
         saved = list_records.load(keeper.id, item.id)
         self.assertEqual((saved.state, saved.title), (closed.state, item.title))
+        self.assertEqual(list(the_list.feedback_requests(saved)), [request])
         self.assertIn(words, unapplied_saves.note_html(keeper.id, item.id))
+        note = unapplied_saves.find(self.root, hold)
+        assert isinstance(note, unapplied_saves.Note)
         self.assertEqual(save_receipts.check(studio_page.PAGE_PATH, {}, form.encode(), hold),
                          send_hold.Done(note.reply(), kept=True))
+
+    def test_kept_repair_completes_the_browser_request(self) -> None:
+        self.prepare_server()
+        _, fields, hold = self.held_repair()
+        _ = the_list.close(staff.StaffId(fields["keeper"]), fields["id"], "Complete.", source="morty")
+        with capture_sender("send_message") as send:
+            self.assertTrue(self.server.send_holds.send_now(hold))
+            result = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+            assert isinstance(result, send_hold.HeldResponse), result
+            self.assertEqual(result.status, 200, result.body)
+            self.assertIn("Not fixed", str(send.call_args))
+            reply = cast(dict[str, object], json.loads(result.body))
+            self.assertEqual(reply["not_fixed_receipt"], {"request": fields["request"], "state": "delivered"})
+
+    def test_review_without_a_list_item_keeps_one_comment(self) -> None:
+        case = self.review_fixture(changes=1)
+        proposal, _ = case.decisions()
+        with patch.object(review_link, "review_root", return_value=case.root):
+            for key in (proposal, "page-owner/C1"):
+                with self.subTest(key=key), capture_sender("send_message") as send:
+                    before = review_items.read_reply_target(case.root, key, staff.snapshot())
+                    fields = parse_qs(case.body(key, "feedback", "Keep the old note."))
+                    note = unapplied_saves.keep(case.root, fields, send_hold.new_hold_id(), "Send feedback",
+                                                "The item changed.", datetime.now(UTC))
+                    for _ in range(2):
+                        _ = unapplied_saves.finish(note, list_page.deliver)
+                    after = review_items.read_reply_target(case.root, key, staff.snapshot())
+                    self.assertEqual(before.state, after.state)
+                    self.assertEqual([event.words for event in after.log if "Keep the old note." in event.words],
+                                     [note.feedback().words])
+                    send.assert_called_once()
+                    self.assertIn(before.owner, str(send.call_args))
 
     def test_changed_review_question_preserves_the_conversation(self) -> None:
         self.prepare_server()
