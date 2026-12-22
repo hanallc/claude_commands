@@ -2432,17 +2432,26 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
             ("accepted", accepted, missing, 0, state.ACCEPTED),
             ("expired", expired, missing, 0, state.ACCEPTED),
         )
+        rows = self.staff_for_recovery("claude")
+        _, _, unit, original_reviewer = rows
+        instance = str(uuid4())
+        completion = f"{instance}-2"
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), original_reviewer.id, "review", instance, completion)
+        source = self.root / "source"
+        self.recorder_fixture(source, unit, original_reviewer, key, True, state.PREPARED)
+        source_state = pass_record.read_state(source, resolve_staff=False)
+        source_pass = pass_record.pass_slots(source_state)[key.slot]
+        live_parent, live_unit = self.live_director(replace(unit, id=staff.StaffId(str(uuid4())),
+                                                           current_session=staff.StaffId(str(uuid4()))))
         for number, (name, saved, current, status, expected) in enumerate(cases, 1):
             with self.subTest(evidence=name):
-                rows = self.staff_for_recovery("claude")
-                _, _, unit, reviewer = rows
-                instance = str(uuid4())
-                completion = f"{instance}-2"
-                key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, completion)
-                source, target = self.root / f"{name}-source", self.root / f"{name}-target"
+                reviewer = original_reviewer
+                target = self.root / f"{name}-target"
                 record = self.save_recovery_staff((*rows[:-1], self.reviewer_with_evidence(reviewer, completion, saved)))
                 proof = state.ACCEPTED if name == "expired" else state.PREPARED
-                self.recorder_fixture(source, unit, reviewer, key, True, proof)
+                if pass_record.assignment_delivery_state(source_pass, completion) != proof:
+                    pass_record.set_assignment_delivery_state(source_pass, completion, proof)
+                    pass_record.write_state(source, source_state)
                 self.recorder_fixture(target, unit, reviewer, key, False, proof)
                 exported = self.export_fixture(source, rows)
                 self.assertEqual(exported.returncode, 0, exported.stderr)
@@ -2470,8 +2479,6 @@ if path := os.environ.get("FIXTURE_CODEX_TRANSCRIPT"):
                     self.assertEqual(launched.returncode == 0, status == 0, launched.stderr + launched.stdout)
                 sent = sends.read_text() if sends.exists() else ""
                 self.assertEqual(sent.count(f"DONE {completion}"), int(name in ("prepared", "rejected")))
-                live_parent, live_unit = self.live_director(replace(unit, id=staff.StaffId(str(uuid4())),
-                                                                     current_session=staff.StaffId(str(uuid4()))))
                 live = replace(reviewer, kind="worker", name=f"live-{reviewer.id[:8]}-review",
                                parent=staff.ReportsTo(live_unit.id))
                 _ = self.save_recovery_staff((*rows[:-1], live_parent, live_unit, live))
