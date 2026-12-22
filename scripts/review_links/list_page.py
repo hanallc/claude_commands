@@ -11435,9 +11435,11 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  bindOpenActionWordsRetries(key);
  if(view.openItem!==active) bindActionWordsRetries(active,view);
  if(go){
-  if(message.trim()) answerNotice(item,'Not sent: '+message.trim());
-  else confirmed?.();
-  return;
+  if(message.trim()){
+   answerNotice(item,(result.send_failure ? 'Not sent: ' : '')+message.trim());
+   return;
+  }
+  confirmed?.();
  }
  if(message.trim())
   view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:message.trim()});
