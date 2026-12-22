@@ -41,7 +41,16 @@ class ProposalDetails(TypedDict):
     improvement: NotRequired[bool]
 
 
-type RecordDetails = dict[str, ProposalDetails | InvestigationDetails | dict[str, object]]
+class EfficiencyDetails(TypedDict):
+    night: str
+    scope: str
+    kind: str
+    gain: str
+    source_unit: str
+    source_report: str
+
+
+type RecordDetails = dict[str, EfficiencyDetails | ProposalDetails | InvestigationDetails | dict[str, object]]
 
 
 def investigation_details(details: RecordDetails, key: str) -> InvestigationDetails:

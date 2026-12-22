@@ -449,6 +449,9 @@ No command changes these settings in this release.
 - On `source`, a new proposal file gets a P number. An improvement uses its ledger line.
 - On `moved`, a draft, a form proposal, a style decision or an improvement gets only an L number.
   The List stores the proposal under `proposal/<owner>/L<n>`.
+- On `source`, a new efficiency candidate gets its E number from its line in the ledger.
+  On `moved`, a new candidate gets only an L number. The List stores it as a Proposal with the `efficiency` tag.
+  The nightly command prints the L number and title. Existing ledger lines keep their E numbers.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
 The queue map keeps rows in queue order.

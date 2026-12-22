@@ -2176,11 +2176,30 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
                      = EfficiencyLedgerRead.DISCOVER) -> list[ReviewItem]:
     found: list[ReviewItem] = []
     if isinstance(selection, ExactReviewRecord):
-        ledgers = ((selection.path, selection.owner),)
+        ledgers = () if new_records.list_path(selection.path) else ((selection.path, selection.owner),)
     elif isinstance(prepared_ledgers, EfficiencyLedgerRead):
-        ledgers = production_efficiency_ledgers(members, documents, sources)
+        ledgers = tuple(production_efficiency_ledgers(members, documents, sources))
     else:
         ledgers = prepared_ledgers
+    identity_filter = selection.path.stem if isinstance(selection, ReviewRecordPath) else ""
+    for saved in candidates.list_candidates(identity_filter):
+        if not selection.includes(saved.path, saved.key):
+            continue
+        if isinstance(shown_id, ReviewShownId) and (saved.path.stem.casefold() != shown_id.identity
+                or not shown_id.matches_owner(saved.owner, members)):
+            continue
+        if documents and isinstance(selection, AllReviewRecords):
+            member = members.by_id(saved.owner)
+            doc = record_store.local_document(member)
+            if doc is not None and doc not in documents:
+                continue
+        item = list_efficiency_item(saved, members, zone)
+        if sources is not None:
+            sources.append(saved.path)
+        if item.state in states:
+            if owner_options is not None:
+                owner_options[saved.owner] = owner_name(saved.owner, members)
+            found.append(item)
     for path, owner in ledgers:
         if not selection.includes(path):
             continue
@@ -2235,21 +2254,31 @@ def efficiency_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], 
 def efficiency_item(path: Path, index: int, line: str, review: efficiency_reviews.EfficiencyReview,
                     owner: staff.StaffId, members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewItem:
     head, _, result = split_efficiency_line(line)
+    return efficiency_card(path, line, f'efficiency/{path}/{index}', f'E{index+1}', head[13:], result,
+                           candidates.open_candidate(head+' — proposed'), review, owner, members, zone)
+
+
+def list_efficiency_item(saved: candidates.ListCandidate, members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewItem:
+    return efficiency_card(saved.path, saved.candidate.line, saved.key, saved.path.stem, saved.title, saved.candidate.state,
+                           saved.candidate, efficiency_reviews.EfficiencyReview(), saved.owner, members, zone)
+
+
+def efficiency_card(path: Path, line: str, key: str, identity: str, title: str, result: str,
+                    candidate: candidates.Candidate | None, review: efficiency_reviews.EfficiencyReview,
+                    owner: staff.StaffId, members: staff.StaffSnapshot, zone: ZoneInfo) -> ReviewItem:
     state = efficiency_state(result, review)
-    filed = moment(head[2:12], zone)
-    candidates_found = candidates.entries([head+' — proposed'])
-    entry = candidates_found[0] if candidates_found else urgency.Entry(head,line)
-    candidate = candidates_found[0].item if candidates_found else None
+    filed = moment(line[2:12], zone)
+    entry = (candidates.candidate_entry(candidate) if candidate is not None
+             else urgency.Entry(split_efficiency_line(line)[0], line))
     who = staff.StaffId(candidate.by if candidate is not None else '')
-    key = f'efficiency/{path}/{index}'
     logs = (ReviewLog(filed, name(owner, members), result),
             *(replace(event, time=aware(event.time, zone)) if event.time.tzinfo is None else event
               for event in review.log))
-    return ReviewItem(key,name(owner,members)+f'/E{index+1}',ReviewType.EFFICIENCY,owner,who,
-        head[13:],state,ReviewTimes(filed,logs[-1].time),logs,
-        DECISION_ACTIONS if state != ReviewState.DONE else (),
-        EfficiencySource(path,line),entry.urgency,queue=candidates.QUEUE,queue_key=entry.key,
-        value=entry.value,text=line,waiting_why=review_events.waiting_why(review.waiting_why))
+    return ReviewItem(key, f"{name(owner, members)}/{identity}", ReviewType.EFFICIENCY, owner, who,
+                      title, state, ReviewTimes(filed, logs[-1].time), logs,
+                      DECISION_ACTIONS if state != ReviewState.DONE else (),
+                      EfficiencySource(path, line), entry.urgency, queue=candidates.QUEUE, queue_key=entry.key,
+                      value=entry.value, text=line, waiting_why=review_events.waiting_why(review.waiting_why))
 
 
 class ReviewRecordChanged(ValueError):
@@ -2280,6 +2309,9 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
         shown_owner, number = shown_id.groups()
         owner_id = next((row.id for row in members.rows if row.name == shown_owner), staff.StaffId(shown_owner))
         if number.startswith('L'):
+            for efficiency in candidates.list_candidates(number):
+                if efficiency.owner == owner_id:
+                    return list_efficiency_item(efficiency, members, zone)
             for saved, _ in proposal_issue.list_proposals(owner_id, number):
                 return issue_item(saved, owner_id, members, zone=zone)
             paths_for_number = investigation.investigation_paths(owner_id, number)
@@ -2337,7 +2369,7 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
     elif kind in ('proposal', 'efficiency'):
         documents = tuple(dict.fromkeys(doc for member in members.rows if isinstance(member.doc, staff.LiveDoc)
                                        for doc in (record_store.local_document(member),) if doc is not None))
-        if kind == "proposal" and re.fullmatch(r"[^/]+/L[1-9][0-9]*", value):
+        if re.fullmatch(r"[^/]+/L[1-9][0-9]*", value):
             selected = records_by_key(root, key, members)
         path = Path(value if kind == 'proposal' else value.rpartition('/')[0])
         if path.is_absolute() and (kind == 'proposal' or value.rpartition('/')[2].isdecimal()):
@@ -2514,6 +2546,12 @@ def records_by_key(root: Path, key: str, members: staff.StaffSnapshot, *,
         if path.is_file():
             selection = ReviewRecordPaths({path: frozenset({key})})
             items = change_items(root, members, zone=zone, states=states, selection=selection)
+    elif kind == "efficiency" and ReviewType.EFFICIENCY in kinds and owner and re.fullmatch(r"L[1-9][0-9]*", filename):
+        for saved in candidates.list_candidates(filename):
+            if saved.key == key:
+                item = list_efficiency_item(saved, members, zone)
+                if item.state in states:
+                    items.append(item)
     elif kind == "proposal" and ReviewType.PROPOSAL in kinds and owner and re.fullmatch(r"L[1-9][0-9]*", filename):
         items = [issue_item(saved, staff.StaffId(owner), members, zone=zone)
                  for saved, _ in proposal_issue.list_proposals(staff.StaffId(owner), filename)
@@ -2561,7 +2599,7 @@ def completed_records_by_shown_id(root: Path, reference: str, members: staff.Sta
         if ReviewType.PROPOSAL in kinds:
             items.extend(proposal_items(members, documents, zone=zone, states=states, include_registered=True,
                                         shown_id=shown_id))
-        if ReviewType.EFFICIENCY in kinds and re.fullmatch(r'e[0-9]+', shown_id.identity):
+        if ReviewType.EFFICIENCY in kinds and re.fullmatch(r'[el][0-9]+', shown_id.identity):
             items.extend(efficiency_items(members, documents, zone=zone, states=states, shown_id=shown_id))
     return items
 

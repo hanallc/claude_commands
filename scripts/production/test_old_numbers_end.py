@@ -3,22 +3,25 @@ from __future__ import annotations
 
 import base64
 import io
+import os
 import unittest
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import cast, override
 from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lib import conf
+from scripts.lib.user_zone import user_zone
+from scripts.nightly_review import candidates
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import proposal_issue, record_store
 from scripts.production import investigation, staff_rows_test_support, test_investigation
 from scripts.production import list_records, list_settings, staff, the_list, update_registration as questions
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import decision_items
+from scripts.review_links import decision_items, efficiency_reviews
 from scripts.review_links import change_page, review_actions, review_items, review_link
 from scripts.review_links.review_links_test_support import capture_sender
 from scripts.review_links import new_item_dialog, review_submissions, test_answer_sources, test_review_submissions
@@ -344,3 +347,73 @@ class OldNumbersEndTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             assert writer.owner is not None
             return keeper, writer.owner, fixture.proposals, path.stem
+
+    def test_efficiency(self) -> None:
+        class StopAfterFirst(io.StringIO):
+            @override
+            def flush(self) -> None:
+                raise InterruptedError("The report stopped after one candidate.")
+
+        for route, stop in ((Route.MOVED, False), (Route.MOVED, True), (Route.SOURCE, False)):
+            with self.subTest(route=route, stop=stop), ExitStack() as cleanup:
+                keeper = self.page_keeper(cleanup)
+                list_settings.write_routes(list_records.folder(keeper), {Family.EFFICIENCY: route})
+                root = record_store.state_root().parent
+                note = root / "nightly.md"
+                environment = {"NIGHTLY_REVIEW_NOTE": str(note), "NEXT_STATE_DIR": str(root / "next")}
+                _ = cast(object, cleanup.enter_context(patch.dict(os.environ, environment)))
+                _ = write_config_fixture(conf.path("nightly_review"))
+                ledger = candidates.state_root() / "ledger.md"
+                ledger.parent.mkdir(parents=True, exist_ok=True)
+                original = "# Improvements\n"
+                _ = ledger.write_text(original)
+                doc = root / "checkout/production.md"
+                _ = doc.write_text(doc.read_text() + f"- **Efficiency ledger:** {ledger}\n")
+                report = root / "2026-12-01/report.md"
+                report.parent.mkdir()
+                _ = report.write_text("# Save tokens\n**Target:** menu\n**Gain per week:** 5% of tokens.\n"
+                                      + "**Also found:**\n- **Reduce waits.** [gain/week: 12 min]\n"
+                                      + "**Noted:**\n- **Share labels.**\n")
+                first = StopAfterFirst()
+                if stop:
+                    with redirect_stdout(first):
+                        self.assertEqual(candidates.record(report), 1)
+                    self.assertEqual(len(the_list.records(keeper)), 1)
+                with redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(candidates.record(report), 0)
+                members = staff.snapshot()
+                if route is Route.SOURCE:
+                    cards = review_items.efficiency_items(members, (doc,), zone=user_zone())
+                    self.assertEqual([card.id for card in cards], ["builds/E2", "builds/E3", "builds/E4"])
+                    list_settings.write_routes(list_records.folder(keeper), {Family.EFFICIENCY: Route.MOVED})
+                    with redirect_stdout(io.StringIO()):
+                        self.assertEqual(candidates.record(report), 0)
+                    self.assertEqual({item.reviews[0] for item in the_list.records(keeper)}, {card.key for card in cards})
+                    continue
+                with redirect_stdout(io.StringIO()) as repeat:
+                    self.assertEqual(candidates.record(report), 0)
+                self.assertEqual(repeat.getvalue().strip(), "nothing new to record")
+                items = sorted(the_list.records(keeper), key=lambda item: item.number)
+                self.assertEqual(len(items), 3)
+                self.assertEqual((first.getvalue() + output.getvalue()).splitlines(),
+                                 [f"{item.id} {item.title}" for item in items])
+                self.assertEqual(ledger.read_text(), original)
+                self.assertEqual(efficiency_reviews.read(ledger), {})
+                cards = review_items.efficiency_items(members, (doc,), zone=user_zone())
+                self.assertEqual({card.id for card in cards}, {f"builds/{item.id}" for item in items})
+                for item in items:
+                    self.assertRegex(item.id, r"^L[1-9][0-9]*$")
+                    self.assertEqual(list_records.item_type(item), list_records.ItemType.PROPOSAL)
+                    self.assertEqual(item.tags, (list_records.Tag("efficiency"),))
+                    assert isinstance(item.report, list_records.ListReport)
+                    key = f"efficiency/{test_review_submissions.OWNER}/{item.id}"
+                    self.assertEqual((item.report.kind, item.report.evidence_key), (list_records.ReportKind.EFFICIENCY, key))
+                    self.assertEqual(list(item.record_details), [key])
+                    target = review_items.read_reply_target(root, f"builds/{item.id}", members)
+                    card, = review_items.records_by_key(root, key, members)
+                    self.assertEqual((target.key, card.title), (key, item.title))
+                with redirect_stdout(io.StringIO()) as table:
+                    self.assertEqual(candidates.main([]), 0)
+                rows = table.getvalue().splitlines()[2:]
+                self.assertEqual([row.split("|")[4].strip() for row in rows], ["Reduce waits", "Save tokens", "Share labels"])
+                self.assertIn(table.getvalue(), note.read_text())

@@ -20,7 +20,7 @@ from typing import NamedTuple, NotRequired, TypedDict, cast
 
 from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.production import record_store
+from scripts.production import new_records, record_store
 from scripts.review_links import review_events
 from scripts.review_links.review_events import MarkChange, NoMark, ReviewLog, ReviewMark, StoredReviewLog
 
@@ -135,6 +135,8 @@ def improvement_ledger_lock(ledger: Path, *, check: Callable[[], object] | None 
 @contextmanager
 def ledger_lock(ledger: Path, *, check: Callable[[], object] | None = None) -> Generator[None]:
     """Publish the index when an Efficiency writer changes the ledger."""
+    if new_records.list_path(ledger):
+        raise ValueError(f"{ledger.stem}: this change of a List efficiency is not available.")
     with improvement_ledger_lock(ledger, check=check):
         try:
             before = record_store.file_stamp(ledger)
@@ -189,6 +191,8 @@ def record(ledger: Path, identity: str, words: str | tuple[str, ...], change: Ma
            *, check: Callable[[], object] | None = None, waiting_why: str = '',
            check_state: Callable[[], None] = lambda: None) -> bool:
     """Append one log line and change the mark. Returns False for an exact repeat."""
+    if identity.startswith("L"):
+        raise ValueError(f"{identity}: this change of a List efficiency is not available.")
     reason = review_events.require_waiting_why(waiting_why) if change == ReviewMark.WAITING or waiting_why else ''
     target = path(ledger)
     with ledger_lock(ledger, check=check):

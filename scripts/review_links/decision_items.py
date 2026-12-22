@@ -19,6 +19,7 @@ except FileNotFoundError:
 
 import sys
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -114,29 +115,46 @@ def filing_route(decision: Decision, recipient: staff.StaffId, members: staff.St
     return route, owner, source, unit, requested_by
 
 
-def file_new_proposal(filing: proposal_issue.NewProposal) -> Issue:
-    route, owner, source, unit, requester = filing_route(DECISIONS["proposal"], filing.owner, staff.snapshot(), filing.route)
-    submission = filing.submission
+@dataclass(frozen=True)
+class NewEfficiency:
+    owner: staff.StaffId
+    title: str
+    words: str
+    details: new_records.EfficiencyDetails
+
+
+def file_new_decision(filing: proposal_issue.NewProposal | NewEfficiency, members: staff.StaffSnapshot) -> Path:
+    proposal = isinstance(filing, proposal_issue.NewProposal)
+    family = "proposal" if proposal else "efficiency"
+    decision = DECISIONS[family]
+    route, owner, source, unit, requester = filing_route(decision, filing.owner, members, filing.route if proposal else None)
+    submission = filing.submission if proposal else None
     reservation = (review_submissions.list_filing_reservation(submission) if submission is not None else
                    new_records.command_reservation(filing.owner, filing.title, filing.words, str(filing.details),
-                                                   family="proposals"))
+                                                   family="proposals" if proposal else family))
     with record_store.list_destination_lock():
         destination, path = the_list.reserve_record_path(route.keeper, reservation)
         if record_store.saved_path_exists(path):
-            filing.before_write(path.stem, path)
-            return proposal_issue.read_proposal(path)
-        key = f"proposal/{filing.owner}/{path.stem}"
+            if proposal:
+                filing.before_write(path.stem, path)
+            return path
+        key_owner = filing.owner if proposal else filing.owner or route.producer
+        key = f"{family}/{key_owner}/{path.stem}"
         scope = "" if submission is None else review_submissions.submission_key(
             review_submissions.SubmissionKind.PROPOSAL, filing.owner, path.stem, submission.request_id)
-        report = list_records.ListReport(list_records.ReportKind.PROPOSAL, key, filing.words, scope)
+        report = list_records.ListReport(decision.report, key, filing.words, scope)
         reserved = new_records.ReservedRecord(destination, {key: filing.details})
-        state = list_records.ItemState.WORKING if filing.approved else list_records.ItemState.NEW
-        with filing.publication(path):
+        state = list_records.ItemState.WORKING if proposal and filing.approved else list_records.ItemState.NEW
+        with (filing.publication(path) if proposal else nullcontext()):
             _ = the_list.file_report(destination.keeper, report, filing.title, owner=owner, producer=route.producer,
                                      unit=unit, source=source, reservation=reserved, state=state, requested_by=requester)
         if submission is None:
             reservation.unlink(missing_ok=True)
-        return proposal_issue.read_proposal(path)
+        return path
+
+
+def file_new_proposal(filing: proposal_issue.NewProposal) -> Issue:
+    return proposal_issue.read_proposal(file_new_decision(filing, staff.snapshot()))
 
 
 def file_item(decision: Decision, item: review_items.ReviewItem, members: staff.StaffSnapshot, *,
@@ -183,12 +201,38 @@ def file_sent_proposal(saved: review_submissions.SavedSubmission, route: review_
                      reservation=reservation, submission_scope=saved.key)
 
 
+def efficiency_owner(ledger: Path, members: staff.StaffSnapshot) -> staff.StaffId:
+    docs = tuple(doc for member in members.rows if (doc := record_store.local_document(member)) is not None)
+    return next((identity for path, identity in review_items.production_efficiency_ledgers(members, docs, None)
+                  if path == ledger), staff.StaffId(""))
+
+
+def file_new_efficiencies(ledger: Path, report: Path, pending: list[candidates.Candidate],
+                          members: staff.StaffSnapshot) -> list[str]:
+    """Check for repeats under the List lock before each batch."""
+    owner = efficiency_owner(ledger, members)
+    filed: list[str] = []
+    with record_store.list_destination_lock():
+        known = {saved.candidate.head for saved in candidates.list_candidates()}
+        for candidate in pending:
+            if candidate.head in known:
+                continue
+            details = new_records.EfficiencyDetails(night=candidate.night, scope=candidate.scope,
+                kind=candidate.kind or "proposal", gain=candidate.gain_text, source_unit=candidate.by,
+                source_report=str(report.resolve()))
+            words = review_items.split_efficiency_line(candidate.line)[0][13:]
+            title = " ".join(words.split())
+            path = file_new_decision(NewEfficiency(owner, title, words, details), members)
+            known.add(candidate.head)
+            filed.append(path.stem)
+            print(f"{path.stem} {title}", flush=True)
+    return filed
+
+
 def file_efficiencies(ledger: Path, indexes: Iterable[int], lines: list[str],
                       members: staff.StaffSnapshot) -> None:
     """File each saved candidate with its stable ledger index."""
-    docs = tuple(doc for member in members.rows if (doc := record_store.local_document(member)) is not None)
-    owner = next((identity for path, identity in review_items.production_efficiency_ledgers(members, docs, None)
-                  if path == ledger), staff.StaffId(""))
+    owner = efficiency_owner(ledger, members)
     reviews = efficiency_reviews.read(ledger)
     zone = user_zone()
     for index in indexes:
@@ -242,6 +286,8 @@ def plan(decision: Decision, members: staff.StaffSnapshot) -> MovePlan:
     moving = MovePlan([], [], [])
     items = review_items.read(review_link.review_root(), members=members, kinds=(decision.review_type,))
     for item in items:
+        if isinstance(item.source, review_items.EfficiencySource) and new_records.list_path(item.source.path):
+            continue
         destination = item.moved_report
         if not isinstance(destination, list_destination.ListDestination):
             moving.file.append(item)
@@ -332,7 +378,7 @@ def record_decision(item: list_records.ListItem, decision: the_list.ListDecision
     if report.kind is list_records.ReportKind.PROPOSAL:
         if report.evidence_key not in item.record_details and not report.evidence_key.startswith("proposal/" + proposals_table.BACKLOG_KEY):
             record_proposal_decision(item, Path(report.evidence_key.removeprefix("proposal/")), decision)
-    else:
+    elif report.evidence_key not in item.record_details:
         record_efficiency_decision(item, report.evidence_key, decision)
 
 
