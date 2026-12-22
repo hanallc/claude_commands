@@ -682,6 +682,7 @@ class MergeGroupBatchFixture(GroupBatchFixture):
 import os
 import sys
 from pathlib import Path
+sys.pycache_prefix = {sys.pycache_prefix!r}
 sys.path.insert(0, {source!r})
 from scripts.lib import code_pin, main_push_lock
 from scripts.production import merge_checkpoint
@@ -693,6 +694,7 @@ with main_push_lock.merge_lock(Path.cwd(), 'example'):
 """
         self.write(installed, "scripts/production/merge_checkpoint.py", f"""\
 import sys
+sys.pycache_prefix = {sys.pycache_prefix!r}
 sys.path.insert(0, {source!r})
 {script}
 """)
