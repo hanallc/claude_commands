@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import os
+import re
 from collections.abc import Sequence
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -25,8 +26,8 @@ from scripts.production import family_move, list_exchange, list_records, list_se
 from scripts.production import record_store, staff, the_list, unit_names
 from scripts.production.list_records import ItemState, ListItem, ListReport, ReportKind
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import change_page, decision_items, moved_saves, new_item_dialog, reply_proofs, reply_tokens, review_events
-from scripts.review_links import review_items, review_page, review_submissions, send_hold
+from scripts.review_links import change_page, decision_items, moved_saves, new_item_dialog, question_record, reply_proofs, reply_tokens, review_events
+from scripts.review_links import review_actions, review_items, review_link, review_page, review_submissions, send_hold
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.list_page_test_support import MORTY, NOW, OTHER, OWNER, ListPageFixture
@@ -510,7 +511,8 @@ class ProposalMoveTests(ListPageFixture):
                     self.assertIn("backlog_rank:", proposal.read_text())
                     self.assertNotIn("backlog_rank:", closed.read_text())
 
-    def test_old_submission_delivery_screenshot_and_reply(self) -> None:
+    def moved_forms(self) -> list[tuple[Path, ListItem, str, reply_tokens.ReplyTokenProof, bytes]]:
+        """Move one open and one Closed proposal that each wait for a reply to an old form."""
         store = list_records.item_store(MORTY.id)
         cases: list[tuple[Path, ListItem, str, reply_tokens.ReplyTokenProof, bytes]] = []
         for number, closed in (("P814", False), ("P808", True)):
@@ -532,7 +534,57 @@ class ProposalMoveTests(ListPageFixture):
             self.assertIs(review_submissions.attach_submission_screenshot(new_item_dialog.read_submission_key(key), base64.b64decode(PNG)),
                           review_submissions.ScreenshotAttachment.UNAVAILABLE)
         _ = self.move_records()
-        for path, item, key, proof, original in cases:
+        return cases
+
+    def test_old_forms_deliver_the_item_words_until_an_answer(self) -> None:
+        for path, item, key, _, original in self.moved_forms():
+            with self.subTest(state=item.state):
+                scoped = new_item_dialog.read_submission_key(key)
+                status = change_page.DeliveryStatus(review_link.review_root())
+                marker = review_submissions.image_folder(
+                    new_item_dialog.ReviewSubmission(scoped.request_id, "", new_item_dialog.NoEvidence(), ())).parent / "first-message.json"
+
+                def edit(words: str, number: str = item.id) -> None:
+                    _ = the_list.save_proposal(MORTY.id, number, lambda current: replace(
+                        current, report=replace(cast(list_records.ListReport, current.report), words=words)))
+
+                def recover() -> list[str]:
+                    _ = marker.write_text(json.dumps({"kind": "proposal", "request_id": scoped.request_id, "evidence_origin": ""}))
+                    with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+                        review_actions.recover_submission_deliveries(status, review_page.PAGE_PATH)
+                    self.assertFalse(marker.exists())
+                    return [call.args[2] for call in send.call_args_list]
+
+                edit("The words of the item")
+                message, = recover()
+                self.assertIn("The words of the item", message)
+                self.assertNotIn(CURRENT, message)
+                edit("Later words")
+                self.assertEqual(recover(), [])
+                saved = status.metadata_page(change_page.ReviewPage(path, path.parent, (scoped.request_id,), ""))
+                assert isinstance(saved, change_page.ReviewMessagePage)
+                self.assertIn("The words of the item", saved.saved["message"])
+                self.assertFalse(change_page.answered_submission_notice(saved))
+                assert "scoped_reply" in saved.saved
+                question = change_page.OpenQuestion(change_page.scoped_reply_exchange(saved.saved["scoped_reply"]), "", change_page.NoDelivery())
+                change_page.check_review_question_source(saved, scoped.request_id, question)
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+                    self.assertEqual(change_page.resend_submission_reply(key), item.id)
+                send.assert_called_once()
+                token = re.search(r"--question (\S+)", cast(str, send.call_args.args[2]))
+                assert token is not None
+                self.assertTrue(review_submissions.answer(key, "Both names", token[1]))
+                self.assertTrue(change_page.answered_submission_notice(saved))
+                with self.assertRaises(change_page.ClosedQuestionSource):
+                    change_page.check_review_question_source(saved, scoped.request_id, question)
+                self.assertEqual(recover(), [])
+                with self.assertRaisesRegex(question_record.AnswerRefused, "not waiting"):
+                    _ = change_page.resend_submission_reply(key)
+                self.assertEqual(list_records.load(MORTY.id, item.id).state, item.state)
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_old_submission_delivery_screenshot_and_reply(self) -> None:
+        for path, item, key, proof, original in self.moved_forms():
             with self.subTest(state=item.state):
                 scoped = new_item_dialog.read_submission_key(key)
                 row = scoped.request_id
@@ -543,11 +595,10 @@ class ProposalMoveTests(ListPageFixture):
                 delivery = change_page.MessageDelivery(page, row, (OWNER.id,), message, "saved-attempt")
                 outbound = change_page.outbound_review_message(delivery)
                 self.assertEqual(outbound.text, "Choose the names\n" + change_page.reply_command(key, reply_tokens.derive(proof)))
-                if item.state is ItemState.QUEUED:
-                    with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
-                        self.assertEqual(change_page.resend_submission_reply(item.id), item.id)
-                    self.assertEqual(send.call_args.args[2], f"Reply command for {item.id}.\n\n"
-                                     + change_page.reply_command(key, outbound.token))
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+                    self.assertEqual(change_page.resend_submission_reply(item.id), item.id)
+                self.assertEqual(send.call_args.args[2], f"Reply command for {item.id}.\n\n"
+                                 + change_page.reply_command(key, outbound.token))
                 self.assertTrue(review_submissions.attach_page_screenshot(key, base64.b64decode(PNG)))
                 self.assertIs(review_submissions.attach_submission_screenshot(scoped, base64.b64decode(PNG)),
                               review_submissions.ScreenshotAttachment.ALREADY_ATTACHED)

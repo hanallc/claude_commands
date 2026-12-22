@@ -175,8 +175,19 @@ def _with_review_log(text: str, path: Path, events: tuple[ReviewLog, ...]) -> st
     return "".join(lines)
 
 
+def _moved_form(issue: Issue) -> bool:
+    """The form came from a proposal file that is now a stored record."""
+    return issue.value("record_key").startswith("proposal//") and moved()
+
+
 def pending_review_reply(issue: Issue) -> bool:
-    return not review_is_done(issue) and review_mark(issue) == ReviewMark.WAITING
+    """Return whether a sent proposal still accepts a scoped reply.
+
+    An answer or a decision completes a moved form. The state of its item does not.
+    """
+    if review_mark(issue) != ReviewMark.WAITING:
+        return False
+    return isinstance(decision_answer(issue), UnansweredDecision) if _moved_form(issue) else not review_is_done(issue)
 
 
 def _submission_reply_is_repeat(issue: Issue, key: new_item_dialog.ScopedSubmissionKey, words: str,
@@ -188,10 +199,9 @@ def _submission_reply_is_repeat(issue: Issue, key: new_item_dialog.ScopedSubmiss
     new_item_dialog.require_reply_token(origin, token)
     latest = next((entry.words for entry in reversed(events)
                    if entry.words.startswith(("Answer: ", "question: "))), "")
-    closed_move = issue.value("status") == "closed" and issue.value("record_key").startswith("proposal//") and moved()
-    accepts = closed_move or not review_is_done(issue)
-    repeated = accepts and isinstance(review_mark(issue), NoMark) and latest == words
-    if not repeated and not (accepts and review_mark(issue) == ReviewMark.WAITING):
+    repeated = ((_moved_form(issue) or not review_is_done(issue))
+                and isinstance(review_mark(issue), NoMark) and latest == words)
+    if not repeated and not pending_review_reply(issue):
         raise record_store.SubmissionError("This item no longer accepts this reply.")
     return repeated
 

@@ -3587,7 +3587,7 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
                     if decode(reviews[row]).mark == review_events.ReviewMark.WAITING:
                         return
             else:
-                issue = Issue(path, record_store.read_header(path, strict=True))
+                issue = proposal_issue.read_proposal(path)
                 if proposal_issue.pending_review_reply(issue):
                     submission = proposal_issue.review_submission(issue)
                     if (not isinstance(submission, new_item_dialog.ReviewSubmission)

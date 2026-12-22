@@ -32,7 +32,7 @@ from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production.new_records import ListFilingRoute as ListFilingRoute, NoListFiling as NoListFiling
 from scripts.production import (
-    investigation, issues, list_settings, new_records, proposal_issue, record_store, staff, unrouted_alert, update_registration,
+    investigation, issues, list_settings, proposal_issue, record_store, staff, unrouted_alert, update_registration,
 )
 from scripts.production.issues import Issue
 from scripts.production.production_doc import WRAPPED, Refusal
@@ -293,7 +293,7 @@ class SavedSubmission(NativeSubmissionDestination):
             case investigation.Investigation(question=question):
                 return question
             case Issue(path=path) as issue:
-                if new_records.list_path(path):
+                if issue.value("record_key"):
                     return issue.value("body")
                 text = path.read_text(encoding="utf-8").removeprefix("---\n")
                 return text.partition("\n---\n")[2].removeprefix("\n").removesuffix("\n")
