@@ -973,6 +973,40 @@ class MachinePermissionTests(unittest.TestCase):
         self.assertIn("producer bob pinned this run of builds to mac", written)
         self.assertEqual(server.machine_permissions[key].run, first.run, "the assignment takes the permission")
 
+    def test_a_second_run_of_the_unit_leaves_the_permission_to_the_pinned_run_that_waits(self) -> None:
+        # dwight, Dec 22: a later test of the same unit got the Mac place first and took the permission of the waiting probe.
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        second = wire.RunIdentity(first.owner.pid + 1, first.owner.start_time)
+        self.assertEqual(self.pin(second), [wire.MachinePin("")], "verify.sh shows the pin only to the pinned run")
+        _, written = self.step(second)
+        self.assertNotIn("pinned", written)
+        self.assertEqual(self.pin(first.run), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertEqual(server.machine_permissions[key].pinned, first.run)
+        # A busy Mac closes the attempt, and the pinned run sends its step again.
+        _ = server.placement_requests.pop(first.episode)
+        _ = server.placement_request_digests.pop(first.episode, None)
+        _ = server.pinned_episodes.pop(first.episode, None)
+        _, written = self.step(first.run, assign=True)
+        self.assertIn("producer bob pinned this run of builds to mac", written)
+        self.assertEqual(server.machine_permissions[key].run, first.run)
+
+    def test_the_next_run_gets_the_permission_when_the_pinned_run_ends_without_a_place(self) -> None:
+        _ = self.allow()
+        self.as_showrunner()
+        first, _ = self.step()
+        server = self.case.fixture.server
+        second = wire.RunIdentity(first.owner.pid + 1, first.owner.start_time)
+        with mock.patch.object(server, "_run_alive", return_value=False):
+            self.assertEqual(self.pin(second), [wire.MachinePin("mac", "bob", "Mac proof for List 2602")])
+            request, _ = self.step(second)
+        key = service.permission_key(str(self.showrunner.id), "mac")
+        self.assertEqual(server.pinned_episodes.get(request.episode), key, "the next run is pinned")
+        self.assertEqual(server.machine_permissions[key].pinned, second)
+
     def test_a_new_permission_keeps_the_pin_of_the_run_that_waits(self) -> None:
         # L3116 (nate, dwight Dec 19 01:28 +07): a second permission replaced the first, and the waiting run lost the pin.
         _ = self.allow()
