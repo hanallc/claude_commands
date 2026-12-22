@@ -12,6 +12,7 @@ from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, merged_
 
 import ast
 import unittest
+import uuid
 import io
 import json
 import os
@@ -83,20 +84,20 @@ decide-record-latest-held decide-record-listed decide-record-listing decide-reco
 decide-record-pins decide-record-proposal decide-record-proposal-cells decide-record-rules decide-record-site-paths
 decide-record-source decide-reservation-approved decide-reservation-at-tip decide-reservation-authorize
 decide-reservation-base decide-reservation-commits decide-reservation-finding-paths decide-reservation-findings
-decide-reservation-open decide-reservation-overlap decide-reservation-publication decide-reservation-widened-plan
-decide-revision decide-rule-changes decide-rule-checkout decide-rule-code decide-rule-inputs decide-rule-missing
-decide-rule-pin decide-rule-schema decide-rule-scope decide-rule-select decide-rule-state decide-rule-survivors
-decide-rule-tree-crate decide-rule-tree-files decide-rule-tree-ignore decide-rule-tree-ignored
-decide-rule-tree-inputs decide-rule-tree-members decide-rule-tree-owner decide-rule-tree-owners
-decide-rule-unclassified decide-search-follow decide-search-identity decide-search-maintain decide-search-paths
-decide-search-references decide-search-roots decide-shared/unit_report decide-staff-bulk decide-staff-current
-decide-staff-kind decide-staff-location decide-staff-owners decide-staff-ownership decide-staff-reference
-decide-staff-sources decide-staff-target decide-style-branch decide-texts decide-withdrawal-pins
-decide-withdrawal/checked handoff/branch_point lookup-cell lookup-cells lookup-fact lookup-footprint-dependencies
-lookup-footprint-edges lookup-footprint-follow-outcome lookup-footprint-objects lookup-footprint-paths
-lookup-footprint-valid lookup-input lookup-partition lookup-partitions lookup-sources lookup-traits lookup-tree
-lookup-versions recover release-berth save-ancestor save-cell save-domain save-fact save-history save-input
-save-membership save-removal save-traits save-tree save-versions schema
+decide-reservation-open decide-reservation-overlap decide-reservation-plan/update decide-reservation-publication
+decide-reservation-widened-plan decide-revision decide-rule-changes decide-rule-checkout decide-rule-code
+decide-rule-inputs decide-rule-missing decide-rule-pin decide-rule-schema decide-rule-scope decide-rule-select
+decide-rule-state decide-rule-survivors decide-rule-tree-crate decide-rule-tree-files decide-rule-tree-ignore
+decide-rule-tree-ignored decide-rule-tree-inputs decide-rule-tree-members decide-rule-tree-owner
+decide-rule-tree-owners decide-rule-unclassified decide-search-follow decide-search-identity decide-search-maintain
+decide-search-paths decide-search-references decide-search-roots decide-shared/unit_report decide-staff-bulk
+decide-staff-current decide-staff-kind decide-staff-location decide-staff-owners decide-staff-ownership
+decide-staff-reference decide-staff-sources decide-staff-target decide-style-branch decide-texts
+decide-withdrawal-pins decide-withdrawal/checked handoff/branch_point lookup-cell lookup-cells lookup-fact
+lookup-footprint-dependencies lookup-footprint-edges lookup-footprint-follow-outcome lookup-footprint-objects
+lookup-footprint-paths lookup-footprint-valid lookup-input lookup-partition lookup-partitions lookup-sources
+lookup-traits lookup-tree lookup-versions recover release-berth save-ancestor save-cell save-domain save-fact
+save-history save-input save-membership save-removal save-traits save-tree save-versions schema
 """.split())
 
 
@@ -122,13 +123,15 @@ def _writer_actions() -> set[str]:
     actions: set[str] = set()
     # Rust returns one of these names to the ancestor callback in style_ledger.
     actions.update(("save-ancestor", "save-removal"))
+    # The Rust proof supplies these effect tags in the batch that Python sends to the writer.
+    actions.update(("build-change/built", "build-change/unbuilt", "build-change/refile", "build-change/confirm"))
     selectors = {
         "_plan_read": ("decide-plan", 0), "_ticket_list": ("decide-shared", 0),
         "_shared_read": ("decide-shared", 0), "_history": ("decide-history", 1),
         "_write_handoff": ("handoff", 0), "_handoff_plan": ("decide-handoff/plan", 0),
         "_rust_build": ("decide-build-inputs", 0), "_rust_marks": ("decide-finding-marks", 1),
         "_anchor_read": ("decide-finding-anchor", 2), "_proof_read": ("decide-proof-rows", 0),
-        "_rust_release": ("decide-proof-rows", 1),
+        "_rust_release": ("decide-proof-rows", 1), "_write_build_change": ("build-change", 1),
     }
     for path in [*root.glob("*.py"), root.parent / "production/style_units.py", root.parent / "direct/move_to_unit_folder.py"]:
         if path.name.startswith("test_") or "test_support" in path.name:
@@ -169,8 +172,11 @@ def _writer_actions() -> set[str]:
                             actions.update("decide-proof-rows/build/" + tag for tag in _tags(key.value))
             if path.name != "style_ledger.py":
                 continue
+            if name == "_read_reservation":
+                for tag in _tags(args[1]):
+                    actions.update((f"decide-reservation-plan/{tag}", f"decide-reservation-finish/{tag}"))
             if name in ("_apply_rust_ticket", "_ensure_rust_ticket", "_write_rust_ticket", "_write_row"):
-                actions.update(first - {"handoff"})
+                actions.update(first - {"handoff", "build-change"})
             elif name == "_rust_ticket_edit":
                 actions.update(_tags(args[1]))
             elif name == "_ticket_decision":
@@ -192,6 +198,8 @@ def _writer_actions() -> set[str]:
                         actions.update("decide-finding-indices/" + tag for tag in _tags(node.value) - {"all"})
                 if isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict):
                     if any(isinstance(t, ast.Name) and t.id == "change" for t in node.targets):
+                        if "update" in _tags(node.value):
+                            actions.update(("decide-reservation-plan/update", "decide-reservation-finish/update"))
                         actions.update("decide-handoff/" + tag for tag in _tags(node.value) & {"send", "reroute"})
                     if "structure" in _tags(node.value):
                         actions.add("decide-finding-list/structure")
@@ -208,6 +216,8 @@ def _named_proofs() -> set[str]:
             continue
         for call in ast.walk(ast.parse(text)):
             if isinstance(call, ast.Call) and _call_name(call) == "compare_ticket_writers":
+                if not any(key.arg == "proves" for key in call.keywords):
+                    raise AssertionError(f"{path}:{call.lineno} needs named actions")
                 for key in call.keywords:
                     if key.arg == "proves":
                         if not isinstance(key.value, ast.Tuple):
@@ -233,10 +243,21 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         # The fixture changes numeric settings. The reader uses the repository protocol.
         _ = self.enterContext(mock.patch.object(style_config, "reader_protocol", return_value=1))
 
+    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_comparison_rejects_false_proofs(self) -> None:
+        from scripts.style import style_next_adapter
+
+        self._use_reader_protocol()
         seed = self.ledger()
+        owner = cast(Callable[..., str], getattr(style_ledger, "_inventory_owner"))
+        selection = cast(Callable[..., object], getattr(style_next_adapter, "_selection_check"))
+        # Fill both writer caches before the comparison starts.
+        _ = owner(("crates/alpha",), self.sources[0])
+        _ = selection("candidates", [])
         compare = self.compare_ticket_writers
         for fault, reason in (("python only", "Rust called no ticket action"),
+                              ("inventory leak", "Python called ticket actions.*decide-rule-tree-owner"),
+                              ("selection leak", "Python called ticket actions.*decide-follow-candidates"),
                               ("missing call", "Missing ticket actions"),
                               ("wrong value", "wrong value"),
                               ("wrong row", "wrong row"),
@@ -247,6 +268,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         return ()
                     waits = copy.sync_waits()
                     rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+                    if not rust and fault == "inventory leak":
+                        _ = owner(("crates/alpha",), f"crates/alpha/{self.root.name}.rs")
+                    if not rust and fault == "selection leak":
+                        _ = selection("candidates", [])
                     if fault == "wrong row" and rust:
                         with closing(sqlite3.connect(copy.database)) as db, db:
                             _ = db.execute("CREATE TABLE comparison(value TEXT)")
@@ -1024,6 +1049,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         first, _second = self.fixed_style_units()
         unit = str(first.id)
         ledger = self.ledger()
+        tokens = tuple(uuid.uuid4() for _ in range(3))
 
         def exercise(copy: style_ledger.Ledger) -> object:
             copy.set_tip(self.initial_tip, "main")
@@ -1034,14 +1060,16 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 copy.set_tip(self.initial_tip)
             self.assertEqual(copy.synced_at().year, 2099)
             self.assertNotEqual(copy.revision(), before)
-            copy.wait_for_sync(unit)
-            wait, = copy.sync_waits()
-            copy.wait_for_sync(unit)
+            with mock.patch("scripts.style.style_ledger.uuid.uuid4", side_effect=tokens[:2]):
+                copy.wait_for_sync(unit)
+                wait, = copy.sync_waits()
+                copy.wait_for_sync(unit)
             copy.acknowledge_sync_wait(replace(wait, token="stale"))
             self.assertEqual(copy.sync_waits(), (wait,))
             copy.acknowledge_sync_wait(wait)
             self.assertEqual(copy.sync_waits(), ())
-            copy.wait_for_sync(unit)
+            with mock.patch("scripts.style.style_ledger.uuid.uuid4", return_value=tokens[2]):
+                copy.wait_for_sync(unit)
             copy.clear_sync_wait(unit)
             self.assertEqual(copy.sync_waits(), ())
             return wait
@@ -1051,7 +1079,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                     proves=("set-tip", "wait-sync", "ack-sync", "clear-sync", "decide-shared/waits"))
 
         def wake(copy: style_ledger.Ledger) -> object:
-            copy.wait_for_sync(unit)
+            with mock.patch("scripts.style.style_ledger.uuid.uuid4", return_value=tokens[0]):
+                copy.wait_for_sync(unit)
             wait, = copy.sync_waits()
             route = style_config.StyleShowrunnerRoute("main", "main", self.root, self.repo)
             config = style_config.StyleRepositoryConfig((style_config.StyleUnitAssignment(first.name, ()),), route)
@@ -2144,7 +2173,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                   mock.patch.object(resolver, "unit_config", return_value=None),
                   self.assertRaisesRegex(style_ledger.LedgerError, "migrate references on remote")):
                 _ = copy.migrate_staff_ids()
-            reference = copy.database.with_suffix(".json")
+            reference = self.root / "migration.json"
             _ = reference.write_text('["old-unit-1", "old-unit-1-more", "éold-unit-1", "(old-unit-1)"]')
             self._check_writer_rollback(copy, "UPDATE ON ticket_counter",
                                         lambda: copy.migrate_staff_ids(references=(reference,)))
@@ -2166,7 +2195,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with self.assertRaises(OverflowError):
                 _ = copy.migrate_staff_ids()
             self.assertEqual(self.ledger_contents(copy), before)
-            return reference
+            return reference, identity, unchanged, reference.read_text()
 
         self.compare_ticket_writers(ledger, ("migrate-staff",) * 2, exercise,
                                     proves=("migrate-staff", "decide-staff-plan"))
@@ -3042,7 +3071,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return replies[-1]
 
         self.compare_ticket_writers(seed, ("build-change",) * 3, exercise,
-                                    proves=("build-change", "decide-finding-recheck"))
+                                    proves=("build-change/recheck", "decide-finding-recheck"))
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -3113,7 +3142,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return copy.named_held(ids)
 
         self.compare_ticket_writers(ledger, ("build-change",) * 7, exercise,
-                                    proves=("build-change", "decide-finding-recheck"))
+                                    proves=("build-change/block", "build-change/gate", "build-change/recheck", "decide-finding-recheck"))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_unbuilt(self) -> None:
@@ -3131,7 +3160,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return unbuilt
 
         self.compare_ticket_writers(ledger, ("build-change",), exercise,
-                                    proves=("build-change", "decide-finding-marks/mark_unbuilt"))
+                                    proves=("build-change/unbuilt", "decide-finding-marks/mark_unbuilt"))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_move(self) -> None:
@@ -3357,7 +3386,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return replies[-1]
 
         self.compare_ticket_writers(seed, ("build-change",) * 3, exercise,
-                                    proves=("build-change",))
+                                    proves=("build-change/built", "build-change/unbuilt"))
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -3377,7 +3406,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return replies[-1]
 
         self.compare_ticket_writers(ledger, ("build-change",) * 3, exercise,
-                                    proves=("build-change", "decide-finding-marks/mark_unbuilt",
+                                    proves=("build-change/unbuilt", "decide-finding-marks/mark_unbuilt",
                                             "decide-finding-marks/record_person_applied"))
         self.assertEqual(replies[0], replies[1])
         self.assertEqual(replies[0][0], 0)
@@ -3426,9 +3455,10 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return results
 
         self.compare_ticket_writers(ledger, ("build-change",), batch,
-                                    proves=("build-change", "decide-proof-rows/build/mark_built_at_merge"))
+                                    proves=("build-change/built", "decide-proof-rows/build/mark_built_at_merge"))
         self.compare_ticket_writers(ledger, ("build-change",) * 4, exercise,
-                                    proves=("build-change", "decide-proof-rows/build/mark_built",
+                                    proves=("build-change/built", "build-change/confirm", "build-change/refile",
+                                            "decide-proof-rows/build/mark_built",
                                             "decide-proof-rows/recheck_merged", "decide-finding-marks/return_to_filed"))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -4575,7 +4605,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     _ = db.execute("UPDATE tickets SET state='dropped',checkpoint=? WHERE id='1003'", (missing,))
                     _ = db.execute("INSERT INTO ticket_predecessors VALUES ('1002','1003')")
                 before = self.ledger_contents(copy)
-                with copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed):
+                with copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed) as pipeline:
                     copy.check_ticket_pipeline("1002")
                 self.assertEqual(self.ledger_contents(copy), before)
                 with db:
@@ -4585,10 +4615,10 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     _ = copy.ticket_merge("1001")
                 self.assertEqual(self.ledger_contents(copy), before)
             copy.tip_done(self.initial_tip)
-            return str(failure.exception)
+            return str(failure.exception), str(pipeline.exception)
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise,
-                                    proves=("tip-done",))
+                                    proves=("decide-pipeline-snapshots",))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_pipeline_gate(self) -> None:
@@ -4745,7 +4775,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         actions = ("berth-worktrees-table", "berth-save-worktree") * 2 + ("tip-done",)
         self.compare_ticket_writers(seed, actions, exercise,
-                                    proves=("decide-reservation-plan",))
+                                    proves=("decide-reservation-plan/assign",))
         self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -4817,7 +4847,8 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
 
         actions = ("berth-worktrees-table", "berth-save-worktree", "assign")
         self.compare_ticket_writers(seed, actions[:2] * 6 + actions * 2, exercise,
-                                    proves=("assign", "decide-reservation-plan", "decide-reservation-finish"))
+                                    proves=("assign", "decide-reservation-plan/plan", "decide-reservation-finish/plan",
+                                            "decide-reservation-plan/assign", "decide-reservation-finish/assign"))
         self.assertEqual(replies[:8], replies[8:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -4874,7 +4905,8 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
             return results[-1]
 
         self.compare_ticket_writers(seed, ("yield-path", "yield-findings", "yield-path", "reservation"), exercise,
-                                    proves=("yield-path", "reservation", "decide-proof-rows/yield_path"))
+                                    proves=("yield-path", "reservation", "decide-proof-rows/yield_path",
+                                            "decide-reservation-finish/update"))
         self.assertEqual(results[0], results[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")

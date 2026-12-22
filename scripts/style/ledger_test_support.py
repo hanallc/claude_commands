@@ -299,21 +299,30 @@ def has_ticket_extension() -> bool:
 TICKET_OPERATIONS = frozenset({
     "decide-build-inputs", "decide-finding-anchor", "decide-checkpoint", "decide-coverage", "decide-finding-indices",
     "decide-finding-list", "decide-finding-marks", "decide-handoff", "decide-history",
+    "build-change", "decide-reservation-plan", "decide-reservation-finish",
     "decide-plan", "decide-proof-rows", "decide-shared", "decide-withdrawal", "handoff",
 })
 
 
-def _ticket_action(sql: str) -> str:
+def _ticket_actions(sql: str) -> set[str]:
     match = re.search(r"style_ticket_write\(\s*'([^']+)'\s*,\s*(.*)", sql, re.DOTALL)
     if not match:
         raise AssertionError(f"Cannot read ticket SQL {sql[:120]}")
     action, value = match.groups()
     if action not in TICKET_OPERATIONS:
-        return action
+        return {action}
     if value.startswith("json_array(json_object('reservation'"):
-        return f"{action}/reservation"
+        return {f"{action}/reservation"}
     payload = cast(object, json.loads(value[1:value.rindex("'")].replace("''", "'")))
-    if action == "handoff":
+    if action == "build-change":
+        change = style_reader.json_object(payload)
+        effects = style_reader.json_list(change["effects"]) if "effects" in change else [change["effect"]]
+        return {f"{action}/{next(iter(style_reader.json_object(effect)))}" for effect in effects}
+    if action == "decide-reservation-plan":
+        payload = style_reader.json_object(style_reader.json_list(payload)[0])["change"]
+    elif action == "decide-reservation-finish":
+        payload = style_reader.json_list(payload)[2]
+    elif action == "handoff":
         payload = style_reader.json_object(payload)["change"]
     elif action != "decide-plan":
         values = style_reader.json_list(payload)
@@ -333,7 +342,7 @@ def _ticket_action(sql: str) -> str:
             operation = "plan/" + (plan if isinstance(plan, str) else next(iter(style_reader.json_object(plan))))
         else:
             operation = next(iter(row))
-    return f"{action}/{operation}"
+    return {f"{action}/{operation}"}
 
 
 @contextmanager
@@ -422,7 +431,7 @@ class LedgerTestCase(unittest.TestCase):
                     result = operation(ledger)
                 except style_ledger.LedgerError as error:
                     result = _Refusal(str(error))
-                called = {_ticket_action(sql) for sql in statements}
+                called = {action for sql in statements for action in _ticket_actions(sql)}
                 rust = source is style_config.ReaderSource.RUST
                 if rust:
                     self.assertTrue(called, "Rust called no ticket action")
@@ -453,7 +462,6 @@ class LedgerTestCase(unittest.TestCase):
                     outcome.append(run(second, database, *resume, ()))
                 outcomes.append(outcome)
                 self.assertEqual(outcomes[0], outcome, (first, second))
-
 
     root: Path = Path()
 
