@@ -21,6 +21,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import staff
 from scripts.review_links import send_hold, setting_controls
+from scripts.review_links.console_paths import console_place_url
 
 ICONS = Path(__file__).with_name("lucide")
 QUESTION_WAITING = "The {owner_role} will answer this"
@@ -1823,6 +1824,18 @@ function filedReceiptText(response,result,filedReceipt){
  return response?.ok && result && !result.send_failure && filedReceipt?.(result);
 }
 const SEND_MESSAGE_MS=3000;
+function showMovedItem(result){
+ if(!result?.studio_url) return;
+ const address=new URL(result.studio_url,location.href);
+ const key=new URLSearchParams(address.hash.slice(1)).get('item');
+ const {host,toast,text}=createSendToast();
+ const link=host.createElement('a');
+ link.href=''' + json.dumps(console_place_url("studio", "")) + r''' + encodeURIComponent(result.studio_url);
+ link.textContent='List item '+key.split('/').pop().slice(1);
+ text.append(link);
+ toast.dataset.reportReceipt='';
+ fadeSendToast(toast,SEND_MESSAGE_MS).finished.then(()=>toast.remove(),()=>toast.remove());
+}
 function showFiledReceipt(toast,text,message,remove){
  toast.dataset.reportReceipt='';
  text.textContent=message;toast.hidden=false;
@@ -2101,6 +2114,7 @@ function updateSendLabel(button){
  if(receiver) button.setAttribute('aria-label',button.textContent+', '+receiver);
  else button.removeAttribute('aria-label');
 }
+window.showMovedItem=showMovedItem;
 window.SendUndone=SendUndone;window.heldFetch=heldFetch;window.sendReceiver=sendReceiver;
 window.sendActionReceiver=sendActionReceiver;window.updateSendLabel=updateSendLabel;
 })();

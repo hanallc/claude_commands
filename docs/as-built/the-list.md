@@ -7,6 +7,10 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+Each List page calls `workflow.read()` once per build.
+It uses the words in `config/workflow.conf` for each state, mark and type that it shows.
+Records, `data-` attributes, form values, search keys and script maps keep their fixed values.
+
 The List flushes records to disk but replaces rebuildable index entries atomically without a disk flush.
 The live server serves pages while a background worker repairs the index.
 The Delivered page keeps drafts until the first complete scan.
@@ -428,6 +432,21 @@ The latest start time for the current Working count selects the step. The last e
 The stored step keys are `design`, `writing`, `reviewing`, `testing`, `merging`, `proving`, `investigating`, `reporting` and `task_working`.
 The unit board supplies the display words. No List page uses this rule yet.
 
+The new model adds one to `working_count` each time an item enters Working.
+A type change in Working also starts a new count.
+The same write records the first step.
+
+- Code starts at `writing`.
+- A study starts at `investigating`.
+- A Task or Scheduled item starts at `task_working`.
+- A Question or Plan has no first step.
+
+A tool calls `the_list.record_step` with a `StepStarted` event.
+For a retry, the tool uses the same event ID and start time.
+The List checks the ID and saves a new event under one write lock.
+The step leaves the unread mark unchanged and sends no message.
+The old model keeps the count and adds no step events.
+
 A save keeps unknown header fields, extra sections, log fields, extra keys and unknown log entries.
 The writer calculates section lengths, the scheduled check and question push fields again.
 Studio hides unknown log entries. A partial display record cannot replace the full record.
@@ -437,14 +456,31 @@ No command changes these settings in this release.
 
 - `.model.json` selects old or new. The default is old.
 - `.routes.json` selects source or moved for questions, investigations, proposals, efficiency and changes. Each family defaults to source.
-  When a family is moved, the server refuses a new Review save of its records with status 410 and the Studio address of the item.
-  It saves nothing to the old record. A send that Undo already holds, and a repeated accepted save, still finish.
-  The server reads this setting again for each save.
+  The server reads the route for each save, including a send after Undo.
+  If a receipt proves an earlier save, the server completes any pending delivery and returns the original result.
+  An open List question or refusal uses its usual action if the action still applies.
+  Otherwise, the server saves nate's words, the button name and the old link as a message on the item.
+  The owner receives the message. A closed item stays closed.
+  For a closed record without an item, the server files a New item and sends it to the usual recipient.
+  The reply links to the item. A repeat with the same request ID saves and sends nothing twice.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
 The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
+
+`reserve_numbers` reserves consecutive List numbers without creating items.
+`add` accepts a `ReservedNumber` once. Unused numbers stay empty.
+`wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
+It rejects circles. A repeat adds no log entry.
+A Queued item with only After links stays Queued when the last linked item finishes.
+For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
+
+`end_queue_row` saves the Queue done entry and the item change together.
+Opening a row starts the owner's Queued item. A start preserves the working count.
+Removing a row closes only a New or Queued item that the row created and the owner still owns.
+When only the entry changes, the item keeps its other fields and its unread mark.
+A retry repairs the queue order without a second entry.
 
 ## Design work on a New item
 
@@ -556,6 +592,15 @@ Found work adds no mark. The box highlights the recommended answer.
 - **Deny it** (`deny`) answers the question without a work change.
 - **New item, work on now** (`start`) starts a related item with No ETA yet.
 - **New item, add to queue** (`queue`) puts a related item last in the owner's queue.
+
+**Add it to this item** keeps the reason in the answer log.
+Code returns to `writing` and a study returns to `investigating`.
+A Task returns to `writing` if the new work has a code type.
+It also returns to `writing` if the current count includes `writing`, `reviewing`, `testing` or `merging`.
+The `proving` step alone does not indicate code work.
+Other Tasks return to `task_working`.
+A return from a later step starts a new count.
+If the item already shows the return step, the answer keeps the count and adds no step.
 
 The related item keeps the owner and producer. It names nate as requester and skips New.
 Its description holds the original words. Its status names the item and question that led to it.
@@ -726,37 +771,79 @@ The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an 
 
 ## Move old questions to List items
 
-Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts three commands for questions.
+Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts five commands for questions.
 
 - `plan questions` reads the old files and finds their items. It lists the items that need exchanges or a registration.
-- `move questions` starts a List stop. It makes a new plan and a backup before it writes to the List.
+- `map questions --out FILE` writes the map for approval. Each source key occurs once.
+- `move questions --map FILE` compares the approved map with a fresh map under the stop. Each difference prevents the move.
 - `check questions` compares the old files and the items with the saved plan. It reads the route and prints sample links.
+- `release questions` repeats the check, sets the route to `moved`, reads it back and releases the stop.
 
 The plan includes every `issues/question-*.md` file in hanadocs and every Markdown file in each owner's `questions` folder.
 A file without a Review number still counts. A closed question without an item stays in its old file.
 An open question without an item stops the move.
 
 The tool saves the keeper and each file's key, path, checksum, destination and open state in `family-moves/questions.json` under the showrunner state folder.
+The map includes the registration group and the items that need writes.
+The keeper must match the active List producer.
 It adds missing exchanges to existing items. A closed submission without a reply keeps its question as closed.
-For a first time without a zone, the move keeps a matching saved time or uses the first log entry's zone.
+The old record key identifies the file. A submission uses the exchange key `submission/question/<id>` on the item.
+Different questions or different replies at the same exchange stop the move before the first write.
+The move keeps an item-only reply with its time, author and evidence.
+The source supplies the asker and time. A time with a zone keeps its zone.
+For a time without a zone, the move uses the first log entry's zone, then a saved time with the same clock reading.
 If neither gives a zone, the time stays unrecorded.
 
 An open question that still needs an answer on its question item gets a conversation, a registration and a link by question number.
 The move keeps each item's state, type, owner, queue position, marks and update time. It sends no messages.
 The old files stay unchanged.
 
-The tool sets `questions` to `moved` in the List folder's `.routes.json` during the stop.
-It checks source checksums, destinations, history and routes.
-The history check compares reply authors and the open or closed state of unanswered questions.
+The tool backs up the stores and saves a private inventory beside the plan before it writes items.
+It compares item fields, bodies, queue files, queue positions, marks and staff top priorities during this stop.
+Only the declared fields on planned items can change.
+The private report shows the values before and after each item write. The tool prints its path.
+The tool checks the sources, destinations, history, links and inventory before it writes the route.
+The move leaves the stop in `switched` with the `source` route.
+Only the family release command changes `.routes.json`. A plain `list_stop.py release` leaves the original route in place.
+The history check uses the original inventory for saved times and replies.
+It compares each exchange, direction, binding, registration field and conversation message.
+A log entry that repeats a paired question or reply supplies evidence for that exchange.
+The move keeps other prompts, earlier answers and closed pending questions. An unknown reply author stays unknown.
 The number link check reads `list-question-links/<owner>/Q<n>` for each registered question in the plan.
 Each link must name the planned item as `<keeper>/L<n>.md`.
 A successful move leaves the List stopped.
-After approval, `scripts/list_stop/list_stop.py release` resumes work with the new route.
-Before release, `scripts/list_stop/list_stop.py recover` restores the backup after an interruption or a decision to restore.
+The unit that moves the family operates the stop.
+Run `scripts/lib/py scripts/list_stop/list_stop.py status` before and after each step, including each recovery attempt.
+
+1. Check that the move ends in `switched`.
+2. Run `scripts/lib/py scripts/production/family_move.py check questions`.
+3. Give the report to simone for the release or restore decision.
+4. After approval to release, run `scripts/lib/py scripts/production/family_move.py release questions`.
+5. Confirm that the state is `released`.
+
+A failed release check leaves the List stopped.
+If release stops after the route write, repeat the family release command or recover the old route.
+If the check fails or simone selects restore, run `scripts/lib/py scripts/list_stop/list_stop.py recover` instead of releasing.
+If recovery stops before it finishes, run `scripts/lib/py scripts/list_stop/list_stop.py recover` again.
+Confirm that the state is `released`. Recovery after release keeps the new data.
 
 Run `scripts/production/family_move_proof.py questions` only inside a sealed List copy.
-The proof interrupts the move after one item, restores the backup and compares the data.
-It then runs the full move and checks that each simulated fault causes the expected check to fail.
+The proof stops the move after the first item and the last item.
+It also stops before the switch, after the route write and before release.
+It checks recovery at each point and after a failed route check. Recovery after release leaves the new data intact.
+It checks that each simulated fault causes the expected check to fail.
+The server accepts a direct form and two forms that wait in Undo during a stop.
+The proof checks each save after release or recovery. It also answers a registered question in Studio.
+
+### Add a record family
+
+1. Add one `FamilyMove` row to `FAMILY_MOVES` in `family_move.py`.
+2. Give `records` a key, path and open state for each record. Make `digest` cover only that record.
+3. Use one history type for `read`, `compare`, `join`, `save` and `describe`.
+4. Return a `Comparison` with missing history or `HistoryComplete.MATCH`. Omit the link for a family without registration.
+5. Declare `moved_fields`. Supply `change_source` and `change_history` for the proof.
+6. Test the plan, combined history, recovery and fault checks in `test_family_move.py`.
+7. Run `scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/family_move_proof.py FAMILY`.
 
 ## Closed imports
 

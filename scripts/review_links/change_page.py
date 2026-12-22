@@ -339,6 +339,7 @@ QuestionOutcome = Literal["answer", "followup", "skip", "question", "feedback"]
 
 class StoredUserAnswer(TypedDict):
     saved: bool
+    saved_at: NotRequired[float]
     source: str
     production: str
     owner: str

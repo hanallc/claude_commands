@@ -95,12 +95,20 @@ def read_routes(folder: Path) -> dict[Family, Route]:
     return {family: Route(fields.get(family, Route.SOURCE)) for family in Family}
 
 
-def is_moved(family: Family, *, sources: list[Path] | None = None) -> bool:
+def active_keeper() -> staff.StaffRow | None:
+    """Find the List whose routes Studio reads."""
+    return record_store.list_keeper(conf.read("console"), staff.snapshot())
+
+
+def is_moved(family: Family, *, sources: list[Path] | None = None, writing: bool = False) -> bool:
     """Tell if the List items hold the records of this family. Read the setting again for each call."""
-    keeper = record_store.list_keeper(conf.read("console"), staff.snapshot())
-    if keeper is None:
+    try:
+        keeper = staff.list_keeper_id()
+    except staff.ListKeeperUnset as error:
+        if writing:
+            raise conf.Unusable(str(error)) from error
         return False
-    folder = list_records.folder(keeper.id)
+    folder = list_records.folder(keeper)
     if sources is not None:
         sources.append(folder / ROUTES_FILE)
     return read_routes(folder)[family] is Route.MOVED

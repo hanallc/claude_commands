@@ -97,9 +97,17 @@ class UnitQueueTests(unittest.TestCase):
                         else:
                             _ = unit_queue.rename_dependencies(identity, "old", "new")
                     self.assertEqual(waiting.exception.args, (file_lock.LockAvailability.HELD,))
+            read = unit_queue.read_items
+            locks: list[file_lock.LockAvailability] = []
+
+            def read_queue(owner: staff.StaffId) -> list[unit_queue.QueuedItem]:
+                locks.append(file_lock.probe_existing_exclusive(path.with_suffix(".lock")))
+                return read(owner)
+
             output = io.StringIO()
-            with contextlib.redirect_stdout(output):
+            with contextlib.redirect_stdout(output), patch.object(unit_queue, "read_items", read_queue):
                 self.assertEqual(unit_queue.main(["show"]), 0)
+            self.assertEqual(locks, [file_lock.LockAvailability.AVAILABLE])
             self.assertEqual(output.getvalue(), "1. Review (after old/one)\n")
         self.assertTrue(unit_queue.rename_dependencies(identity, "old", "new"))
         self.assertEqual(unit_queue.read_items(identity), [unit_queue.QueuedItem("Review", "new/one")])

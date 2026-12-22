@@ -74,8 +74,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         record = update_registration.read_question_record(case.question_path(key))
         update_registration.write_question_record(replace(record, item={**record.item, "review_id": "Q1"}))
         plan = family_move.make_plan(list_settings.Family.QUESTIONS)
-        for identity, history in family_move.missing_words(plan).items():
-            the_list.save_moved_history(plan.keeper, identity, history)
+        for record in family_move.missing_words(plan).values():
+            record.save()
         list_settings.write_routes(list_records.folder(row.keeper), {list_settings.Family.QUESTIONS: list_settings.Route.MOVED})
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
@@ -2117,7 +2117,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             status, body = self.post(kill_action.PATH, urlencode(form), origin=origin)
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body), {"result": result})
-            stop.assert_called_once_with(reference, handle, form["words"], 0)
+            stop.assert_called_once_with(reference, handle, form["words"], 0, stored=False)
             response = self.request(kill_action.PATH)
             self.assertEqual(response.status, 200)
             self.assertEqual(json.loads(response.body), finished_options)
@@ -2174,7 +2174,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             operator.return_value = False
             status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer), (200, "", {"result": result}))
-            stop.assert_called_once_with(reference, handle, "Use the next slot.", 0)
+            stop.assert_called_once_with(reference, handle, "Use the next slot.", 0, stored=True)
             # A replay without a valid proof is refused.
             replay = {"Content-Type": "application/x-www-form-urlencoded", send_hold.REPLAY_HEADER: "1",
                       send_hold.REPLAY_PROOF_HEADER: f"{fields['hold']}.wrong"}
