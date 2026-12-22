@@ -39,6 +39,9 @@ _failures: list[str] = []
 _REPORT = "DEVTOOLS_TEST_MESSAGE_REPORT"
 _LIVE_STATE = "DEVTOOLS_TEST_LIVE_STATE"
 _LIVE_PAUSE = "DEVTOOLS_TEST_LIVE_PAUSE"
+# The session root of the configuration. A test can select a private root, so sitecustomize.py sets this name first.
+_LIVE_SESSIONS = "DEVTOOLS_TEST_LIVE_SESSIONS"
+_live_sessions = ""
 _configured_pause = ""
 _configured_state = ""
 _report = os.environ.get(_REPORT, "")
@@ -177,6 +180,19 @@ def _resolved(path: str) -> str:
     return os.path.realpath(path)
 
 
+def _in_live_run(path: str) -> bool:
+    """Tell if a path is in the run folder of a session, outside the run's temporary folder.
+
+    A session has the run folder `unit` or the run folders `run/<id>` (scripts/lib/session_folder.py).
+    The tests of a unit keep their files in the `tmp` folder of its run.
+    """
+    if not _live_sessions or not path.startswith(_live_sessions + "/"):
+        return False
+    parts = path[len(_live_sessions) + 1:].split("/")
+    run_parts = {"unit": 2, "run": 3}.get(parts[1], 0) if len(parts) > 1 else 0
+    return bool(run_parts) and parts[run_parts:run_parts + 1] != ["tmp"]
+
+
 def _check(value: object, directory: object = -1, *, entry: bool = False) -> None:
     if isinstance(value, int):
         try:
@@ -195,7 +211,7 @@ def _check(value: object, directory: object = -1, *, entry: bool = False) -> Non
         resolved = os.path.normpath(os.path.join(_resolved(parent or "."), name))
     else:
         resolved = _resolved(path)
-    if not (resolved + "/").startswith(_live):
+    if not (resolved + "/").startswith(_live) and not _in_live_run(resolved):
         return
     frame = sys._getframe(2)
     while frame.f_back and frame.f_globals.get("__name__", "") in (__name__, "pathlib", "pathlib._local", "pathlib._abc", "io"):
@@ -371,9 +387,11 @@ def _start_guard(path, paths, journal, identity):
 """
 
 
-def _adopt(paths: tuple[tuple[str, ...], str, str], journal: str, identity: tuple[int, int]) -> None:
-    global _configured_state, _configured_pause, _live, _report, _identity
-    roots, _configured_state, _configured_pause = paths
+def _adopt(paths: tuple[tuple[str, ...], str, str, str], journal: str, identity: tuple[int, int]) -> None:
+    global _configured_state, _configured_pause, _live_sessions, _live, _report, _identity
+    roots, _configured_state, _configured_pause, sessions = paths
+    # A test of this guard can name a private folder as the live session root of its child.
+    _live_sessions = os.environ.get(_LIVE_SESSIONS) or sessions
     _report, _identity = journal, identity
     if os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD"):
         if extra := os.environ.get("DEVTOOLS_TEST_MESSAGE_ROOT"):
@@ -435,7 +453,7 @@ def _native_startup(environment: Mapping[str, str]) -> bool:
                         if candidate.read() != source.read():
                             return False
         state = environment.get(_LIVE_STATE)
-        if state is None or not set(_live).issubset(_roots(
+        if state is None or bool(environment.get(_LIVE_SESSIONS)) != bool(_live_sessions) or not set(_live).issubset(_roots(
                 state, environment.get(_LIVE_PAUSE, ""), environment.get("DEVTOOLS_TEST_MESSAGE_ROOT"))):
             return False
         return True
@@ -502,7 +520,7 @@ def _python_command(command: object, executable: object, environment: Mapping[st
         share_report()
     if all(flag in ("-P", "-B", "-u") for flag in flags) and _native_startup(environment):
         return command
-    context = (_guard_path, (_live, _configured_state, _configured_pause), _report, _identity)
+    context = (_guard_path, (_live, _configured_state, _configured_pause, _live_sessions), _report, _identity)
     original = words[1:index]
     if mode == "command" and original[-1] == target:
         original[-1] = ""
@@ -574,10 +592,11 @@ def _guard_test_children() -> None:
         inherited = environment.get("PYTHONPATH", "")
         test_folder = os.environ.get("DEVTOOLS_TEST_MESSAGE_GUARD") and environment.get("DEVTOOLS_TEST_RUN_FOLDER")
         if (marked or test_folder) and (
-                not marked or not inherited or _LIVE_STATE not in environment or _LIVE_PAUSE not in environment):
+                not marked or not inherited or not {_LIVE_STATE, _LIVE_PAUSE, _LIVE_SESSIONS} <= environment.keys()):
             child = dict(environment, DEVTOOLS_TEST_MESSAGE_GUARD="1")
             _ = child.setdefault(_LIVE_STATE, _configured_state)
             _ = child.setdefault(_LIVE_PAUSE, _configured_pause)
+            _ = child.setdefault(_LIVE_SESSIONS, _live_sessions)
             if _report and (not marked or not inherited):
                 child[_REPORT] = _report
             if not marked or not inherited:
@@ -604,7 +623,8 @@ _startup = Startup.Pending
 
 
 def install() -> None:
-    global _configured_state, _configured_pause, _live
+    global _configured_state, _configured_pause, _live_sessions, _live
+    _live_sessions = os.environ.get(_LIVE_SESSIONS, _live_sessions)
     if _startup is Startup.TestReady and _LIVE_STATE in os.environ and _LIVE_PAUSE in os.environ:
         return
     paths = _paths_type()(os.path.expanduser("~"), os.environ.get("XDG_STATE_HOME", ""))

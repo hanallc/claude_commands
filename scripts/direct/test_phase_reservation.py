@@ -8,6 +8,7 @@ import functools
 import io
 import json
 import os
+import pwd
 import re
 import runpy
 import shlex
@@ -30,12 +31,12 @@ from zoneinfo import ZoneInfo
 
 
 from scripts.direct import phase_reservation, plan_history  # noqa: E402
-from scripts.direct.live_runs_test_support import refuse_live_runs
 from scripts.agents import worker_lifecycle
 from scripts.berth import work_name
 from scripts.copies.copies_test_support import copy_fixture_snapshot
 from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files, session_folder
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.python_startup.message_guard_test_support import private_report
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_unit_location, isolated_staff_file
@@ -44,10 +45,6 @@ from scripts.worktree import worktree_records, worktrees
 
 ACTIVE: dict[str, object] = {"kind": "active", "active_phase_reservation": {
     "reservation_id": "r1", "coordination_run_id": "c1", "phase": "34h", "phase_start_head": "a" * 40}}
-
-
-def setUpModule() -> None:
-    unittest.enterModuleContext(refuse_live_runs())
 
 
 def checkout_board(checkout: Path) -> dict[str, object]:
@@ -3390,16 +3387,33 @@ class PhaseRepairTests(unittest.TestCase):
         self.assert_reopen_refusal(self.repair())
 
     def test_a_test_can_not_write_a_live_run_folder(self) -> None:
-        # List 6018: a probe wrote the phase record of a live run.
-        root = self.root / "sessions"
-        runs = root / "one" / "unit", root / "two" / "run" / "id"
-        for run in runs:
-            directory = phase_reservation.phase_directory(run, "34h")
-            directory.mkdir(parents=True)
-            with (self.subTest(run=run), mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)}),
-                  self.assertRaisesRegex(AssertionError, "Unsafe message write"), refuse_live_runs()):
-                _ = phase_reservation.enroll(directory, "34h", "board_ready")
-            self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+        # List 6018: a probe wrote the phase record of a live run. The child has a private session root, as in a gate.
+        root, private = self.root / "sessions", self.root / "private"
+        program = """import sys
+from pathlib import Path
+from scripts.direct import phase_reservation
+phase_reservation.enroll(Path(sys.argv[1]), "34h", "board_ready")
+"""
+        environment = {**os.environ, "DEVTOOLS_TEST_LIVE_SESSIONS": str(root), session_folder.ROOT_ENV: str(private)}
+        for run in (root / "one" / "unit", root / "two" / "run" / "id"):
+            for directory, refused in ((phase_reservation.phase_directory(run, "34h"), True),
+                                       (run / session_folder.TEMP / "phase", False)):
+                directory.mkdir(parents=True)
+                with self.subTest(directory=directory), private_report():
+                    result = subprocess.run([sys.executable, "-c", program, str(directory)], cwd=Path(__file__).resolve().parents[2],
+                                            env=environment, capture_output=True, text=True, check=False)
+                    self.assertEqual("Unsafe message write" in result.stderr, refused, result.stderr)
+                    self.assertEqual((directory / phase_reservation.STATE_FILE).exists(), not refused)
+
+    def test_the_write_guard_keeps_the_configured_session_root(self) -> None:
+        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir}):
+            for name in (session_folder.ROOT_ENV, "CONF_DIR"):
+                _ = os.environ.pop(name, None)
+            configured = session_folder.configured_root().resolve()
+        with mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(self.root / "private")}):
+            child = subprocess.run([sys.executable, "-c", "import os; print(os.environ['DEVTOOLS_TEST_LIVE_SESSIONS'])"],
+                                   capture_output=True, text=True, check=True)
+        self.assertEqual(child.stdout.strip(), str(configured))
 
     def test_repair_takes_only_a_mapped_reservation_of_its_own_folder(self) -> None:
         # List 6018: the ad hoc phase moved to a new folder, and repair wrote the reservation of the old one.
@@ -3480,6 +3494,15 @@ class PhaseRepairTests(unittest.TestCase):
         self.assertEqual(folder("r2"), first, "a new journal file is read in full")
         journal.unlink()
         self.assertEqual(folder("r2"), first, "an unreadable journal keeps the answer")
+        # The compaction of cargo-berth removes the claim of an expired reservation.
+        _ = replacement.write_text(json.dumps(claim("r1", second)) + "\n")
+        _ = replacement.replace(journal)
+        for read in ("first", "next"):
+            with self.subTest(read=read):
+                self.assertIsNone(folder("r2"), "a new journal file without the claim ends the kept answer")
+        with journal.open("a") as added:
+            _ = added.write(json.dumps(claim("r2", third)) + "\n")
+        self.assertEqual(folder("r2"), third, "a later event gives the folder again")
 
     def test_a_waiting_phase_does_not_hold_the_reservation_of_its_earlier_folder(self) -> None:
         self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
