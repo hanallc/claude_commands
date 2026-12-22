@@ -1122,6 +1122,8 @@ def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
     if isinstance(record, update_registration.QuestionRecord):
         _ensure_studio_question_filing(saved, record)
         return
+    if review_submissions.stored_investigation(record):
+        return
     reservation = review_submissions.list_filing_reservation(saved)
     route_saved = record_store.saved_path_exists(reservation.with_name("list-filing.json"))
     route = review_submissions.list_filing_route(saved)
@@ -1219,7 +1221,7 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
         saved = located.saved()
         if not saved.awaiting_reply:
             # A replay must leave the first message for recovery until the moved save succeeds.
-            if (review_submissions.stored_question(saved.record)
+            if ((review_submissions.stored_question(saved.record) or review_submissions.stored_investigation(saved.record))
                     and not change_routing.delivery_path(status.root, saved.original_path, saved.request_id).is_file()):
                 return SubmissionDeliveries()
             copy = save_submission_assignee_copy(saved, status)

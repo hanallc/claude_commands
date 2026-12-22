@@ -26,14 +26,16 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TypedDict, cast, final, override
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.showrunner_state import state_root
 from scripts.list_stop import admission, list_stop
+from scripts.production import investigation, issues
 from scripts.production import list_exchange, list_records, list_settings, obsolete_records, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import answer_sources, change_page, review_events
+from scripts.review_links import answer_sources, change_page, new_item_dialog, review_events, review_items
 
 STORED = ""
 """The destination of a closed old record that has no item. It stays stored and read only."""
@@ -441,7 +443,7 @@ def _describe_question(record: the_list.MovedQuestion) -> str:
     return f"{len(record.exchanges)} exchanges{', registration' if record.registration else ''}"
 
 
-def _change_question_source(planned: PlannedRecord) -> None:
+def _change_note_source(planned: PlannedRecord) -> None:
     path = Path(planned["path"])
     _ = path.write_bytes(path.read_bytes() + b"\n")
 
@@ -452,12 +454,142 @@ def _change_question_history(keeper: staff.StaffId, identity: str) -> None:
     store.write(identity, {**fields, "filed_exchanges": "[]"}, body)
 
 
+def investigation_destination(key: str) -> ListDestination | investigation.NoListDestination:
+    plan = read_plan(Family.INVESTIGATIONS)
+    for row in plan.records:
+        if row["key"] == key and row["item"]:
+            return ListDestination(plan.keeper, int(row["item"][1:]))
+    return investigation.NoListDestination.ABSENT
+
+
+def _old_investigations() -> Iterable[tuple[str, Path, bool]]:
+    for path in sorted(state_root().glob("*/investigations/I*.md")):
+        fields = issues.located_numbered_note(path.read_bytes().decode()).decoded_fields()
+        key = f"investigation/{fields['owner']}/{fields['id']}"
+        yield key, path, fields["state"] != investigation.InvestigationState.READ
+
+
+def _investigation_digest(key: str, path: Path) -> str:
+    return obsolete_records.OldSource("investigation", path).digest(key)
+
+
+def _check_source_words(path: Path, report: list_records.ListReport, details: dict[str, object]) -> None:
+    """Read the old body and all events independently of the investigation reader."""
+    note = issues.located_numbered_note(path.read_bytes().decode())
+    fields = note.decoded_fields()
+    mapped = {"owner", "id", "kind", "purpose", "state", "title", "filed", "answered", "read", "waiting_why",
+              "question_length", "review_log", "review_submission", "list_destination", "review_presence",
+              "list_move", "list_move_destination", "cli_output"}
+    if unknown := fields.keys() - mapped:
+        raise MoveFault(f"{path}: fields without a destination: {sorted(unknown)}")
+    length = int(fields["question_length"])
+    answer = note.body[length:].removeprefix(investigation.ANSWER_SECTION)
+    if details.get("original_question", report.words) != note.body[:length] or details.get("answer") != answer:
+        raise MoveFault(f"{path}: missing question or answer.")
+    for name in ("waiting_why", "title", "filed", "answered", "read"):
+        if details.get(name) != fields.get(name, ""):
+            raise MoveFault(f"{path}: missing {name}.")
+    events = cast(list[review_events.StoredReviewLog], json.loads(fields.get("review_log") or "[]"))
+    if (any(set(event) - {"time", "who", "words", "feedback_request_id"} for event in events)
+            or review_events.rows(review_events.from_rows(events)) != details.get("review_log")):
+        raise MoveFault(f"{path}: incomplete prompts, replies or verdicts.")
+    if raw := fields.get("review_submission"):
+        submission = new_item_dialog.read_submission(cast(object, json.loads(raw)))
+        if json.dumps(new_item_dialog.stored_submission(submission), sort_keys=True) != json.dumps(
+                details.get("review_submission"), sort_keys=True):
+            raise MoveFault(f"{path}: incomplete submission.")
+
+
+def _read_investigation(context: MoveContext) -> the_list.MovedInvestigations:
+    path = Path(context.planned["path"])
+    record = investigation.move_source(path)
+    key = investigation.investigation_record_key(record)
+    if key != context.planned["key"] or isinstance(record.list_move, investigation.PendingListMove):
+        raise MoveFault(f"{path}: the identity changed or a filing is incomplete.")
+    kind = the_list.investigation_report_kind(record)
+    if not isinstance(kind, list_records.ReportKind):
+        kind = (list_records.ReportKind.BUG if record.kind is investigation.InvestigationKind.BUG
+                else list_records.ReportKind.INVESTIGATION)
+    original = context.item
+    report = next((r for r in list_records.item_reports(original) if key in (r.evidence_key, r.original_evidence_key)), None)
+    added: tuple[list_records.ListReport, ...] = ()
+    if report is None:
+        report = the_list.report_from_investigation(record, kind, key)
+        added = (report,)
+    details = investigation.history_fields(record, report)
+    _check_source_words(path, report, details)
+    origin = record.submission
+    source = (f"submission/{record.kind}/{origin.request_id}"
+              if isinstance(origin, new_item_dialog.ReviewSubmission) else key)
+    saved = tuple(entry for entry in original.filed_exchanges if entry.source_key == source)
+    zone = ZoneInfo("UTC")
+    card = review_items.investigation_item(record, context.members, path, zone=zone)
+    accepted = answer_sources.ExchangeVerifier(card, zone, context.members, saved).resolve(source, (context.destination,))
+    if accepted.conflicting_ids:
+        raise MoveFault(f"{key}: conflicting replies on {original.id}.")
+    existing = {entry.exchange_id: entry for entry in saved}
+    exchanges: list[list_exchange.FiledExchange] = []
+    for exchange in accepted:
+        if previous := existing.get(exchange.exchange_id):
+            if previous.question != exchange.question or (
+                    isinstance(previous.answer, list_exchange.ExchangeAnswer)
+                    and isinstance(exchange.answer, list_exchange.ExchangeAnswer)
+                    and previous.answer.text != exchange.answer.text):
+                raise MoveFault(f"{key}: conflicting exchange on {original.id}.")
+        else:
+            exchanges.append(list_exchange.FiledExchange.from_exchange(exchange))
+    return the_list.MovedInvestigations(added, {key: details}, tuple(exchanges))
+
+
+def _compare_investigation(context: MoveContext, history: the_list.MovedInvestigations
+                           ) -> Comparison[the_list.MovedInvestigations]:
+    key = context.planned["key"]
+    if key in context.item.record_details:
+        if context.item.record_details[key] != history.details[key] or history.reports or history.exchanges:
+            raise MoveFault(f"{key}: the item already has different investigation history.")
+        return Comparison(HistoryComplete.MATCH)
+    return Comparison(history)
+
+
+def _join_investigations(before: the_list.MovedInvestigations, added: the_list.MovedInvestigations
+                         ) -> the_list.MovedInvestigations:
+    return the_list.MovedInvestigations(before.reports + added.reports, before.details | added.details,
+                                        before.exchanges + added.exchanges)
+
+
+def _verify_investigation(context: MoveContext, original: list_records.ListItem) -> HistoryCheck:
+    history = _read_investigation(replace(context, item=original))
+    item = context.item
+    key = context.planned["key"]
+    details = cast(dict[str, object], item.record_details.get(key, {}))
+    complete = (details.get("at_move", details) == history.details[key]
+                and all(report in list_records.item_reports(item) for report in list_records.item_reports(history.merged(original)))
+                and all(entry in item.filed_exchanges for entry in (*original.filed_exchanges, *history.exchanges))
+                and all(item.record_details.get(k) == v for k, v in original.record_details.items()))
+    return HistoryCheck(complete, NoRegistration.UNREGISTERED)
+
+
+def _describe_investigations(history: the_list.MovedInvestigations) -> str:
+    return f"{len(history.details)} investigations, {len(history.reports)} reports, {len(history.exchanges)} exchanges"
+
+
+def _change_investigation_history(keeper: staff.StaffId, identity: str) -> None:
+    store = list_records.item_store(keeper)
+    fields, body = store.read(identity)
+    store.write(identity, {**fields, "record_details": "{}"}, body)
+
+
 FAMILY_MOVES = {
+    Family.INVESTIGATIONS: FamilyMove(
+        moved_fields=the_list.INVESTIGATION_FIELDS, records=_old_investigations, digest=_investigation_digest,
+        read=_read_investigation, compare=_compare_investigation, verify=_verify_investigation,
+        join=_join_investigations, save=the_list.save_moved_investigations, describe=_describe_investigations,
+        change_source=_change_note_source, change_history=_change_investigation_history),
     Family.QUESTIONS: FamilyMove(
         moved_fields=frozenset(("filed_exchanges", "question_registration", "conversation")),
         records=_old_questions, digest=_question_digest, read=_read_question, compare=_compare_question, verify=_verify_question,
         join=_join_questions, save=the_list.save_moved_history, describe=_describe_question,
-        change_source=_change_question_source, change_history=_change_question_history),
+        change_source=_change_note_source, change_history=_change_question_history),
 }
 
 

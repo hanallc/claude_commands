@@ -289,6 +289,8 @@ def review_record_paths(owner: staff.StaffId, *, strict: bool = False) -> Iterat
 
 
 def _record_path(store: Investigations, identity: str, *, strict: bool = True) -> Path:
+    if identity.startswith("L"):
+        return review_record_path(store.owner, identity)
     _ = store.path(identity)
     paths = [path for path, number in review_record_ids(store.owner, strict=strict) if number == identity]
     if len(paths) > 1:
@@ -314,7 +316,7 @@ def list_paths_by_owner(*, sources: list[Path] | None = None) -> dict[staff.Staf
         if not isinstance(report, list_records.ListReport) or report.evidence_key not in row.item.record_details:
             continue
         family, _, value = report.evidence_key.partition("/")
-        if family == "investigation":
+        if family == "investigation" and value.endswith("/" + row.item.id):
             owner = staff.StaffId(value.partition("/")[0])
             paths.setdefault(owner, []).append(list_records.item_store(row.keeper).path(row.item.id))
     return paths
@@ -346,6 +348,8 @@ def read_investigation(path: Path, sources: list[Path] | None = None) -> Investi
     key = report.evidence_key
     owner = staff.StaffId(key.split("/")[1])
     fields = new_records.investigation_details(item.record_details, key)
+    if "review_log" in item.record_details[key]:
+        return item_record(item, ListDestination(keeper, item.number), key)
     purpose = InvestigationPurpose
     purposes = {list_records.ReportKind.INVESTIGATION: purpose.LIST_INVESTIGATION,
                 list_records.ReportKind.BUG: purpose.BUG_REPORT,
@@ -404,7 +408,7 @@ def load(owner: staff.StaffId, identity: str, *, sources: list[Path] | None = No
     if identity.startswith("L"):
         return read_investigation(review_record_path(owner, identity), sources)
     store = _store(owner)
-    return _load(store, identity, _record_path(store, identity, strict=False), sources=sources)
+    return _current(store, identity, _record_path(store, identity, strict=False), sources=sources)
 
 
 def review_owner(path: Path) -> staff.StaffId:
@@ -431,11 +435,16 @@ def read_review_record(path: Path, *, content: record_store.RecordText | Investi
     store = _store(review_owner(path))
     identity = (content.fields['id'] if isinstance(content, record_store.RecordText)
                 else store.field(path.stem, 'id', path=path))
-    return _load(store, identity, path, content=content)
+    record = _load(store, identity, path, content=content)
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
+        return replace(record, state=InvestigationState.READ)
+    return record
 
 
 def open_review_investigations(owner: staff.StaffId) -> Iterator[tuple[Path, Investigation]]:
     """Find user filings that still need an answer or review."""
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
+        return
     for path, identity in review_record_ids(owner, strict=True):
         header = record_store.read_header(path, keys=frozenset(("state", "review_submission")), strict=True)
         if header.get("state") != [InvestigationState.READ] and header.get("review_submission"):
@@ -461,7 +470,8 @@ def find_review_submission(owner: staff.StaffId, kind: InvestigationKind, reques
 
 
 def _load(store: Investigations, identity: str, path: Path, *, sources: list[Path] | None = None,
-          content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK) -> Investigation:
+          content: record_store.RecordText | InvestigationRead = InvestigationRead.FROM_DISK,
+          read_proof: bool = True) -> Investigation:
     if not store.valid_id(identity):
         raise InvestigationError(f"{identity}: invalid investigation ID")
     fields, body = (content if isinstance(content, record_store.RecordText)
@@ -473,8 +483,9 @@ def _load(store: Investigations, identity: str, path: Path, *, sources: list[Pat
         recorded_owner = record_store.record_owner(record_store.RecordKind.INVESTIGATION, header, store.owner)
         if isinstance(submission, new_item_dialog.ReviewSubmission):
             _ = new_item_dialog.request_recipient(new_item_dialog.SubmissionKind(kind.value), submission.request_id)
-            proof = reply_proofs.read(submission.proof_identity(fields["id"]))
-            submission = submission.with_reply_proof(proof.reply)
+            if read_proof:
+                proof = reply_proofs.read(submission.proof_identity(fields["id"]))
+                submission = submission.with_reply_proof(proof.reply)
         if recorded_owner != store.owner:
             raise ValueError("record identity differs from its path")
         question, answer = record_store.split_section(body, int(fields["question_length"]), "Answer")
@@ -500,6 +511,96 @@ def _load(store: Investigations, identity: str, path: Path, *, sources: list[Pat
         return item
     except (ValueError, KeyError) as error:
         raise InvestigationError(f"{identity}: invalid investigation: {error}") from None
+
+
+def move_source(path: Path) -> Investigation:
+    """Read the immutable source without the route or the reply proof lock."""
+    store = _store(review_owner(path))
+    return _load(store, store.field(path.stem, "id", path=path), path, read_proof=False)
+
+
+def history_fields(record: Investigation, report: list_records.ListReport) -> dict[str, object]:
+    """Keep the source dates and events under the fixed key. The item owns the work state."""
+    fields: dict[str, object] = {
+        "filed": record.filed, "answered": record.answered, "read": record.read,
+        "answer": record.answer, "waiting_why": record.waiting_why, "review_log": review_events.rows(record.log),
+        "kind": record.kind.value, "purpose": record.purpose.value, "review_presence": record.review_presence.value,
+        "title": record.title,
+    }
+    if record.question != report.words:
+        fields["original_question"] = record.question
+    if isinstance(record.submission, new_item_dialog.ReviewSubmission):
+        fields["review_submission"] = json.loads(json.dumps(new_item_dialog.stored_submission(record.submission)))
+    return fields
+
+
+def moved_destination(key: str) -> ListDestination | NoListDestination:
+    lookup = cast(Callable[[str], ListDestination | NoListDestination],
+                  import_module("scripts.production.family_move").investigation_destination)
+    return lookup(key)
+
+
+def item_record(item: list_records.ListItem, destination: ListDestination, key: str) -> Investigation:
+    """Read one investigation even when several reports share the same item."""
+    _, owner, identity = key.split("/")
+    report = investigation_report(item, key)
+    details = cast(dict[str, object], item.record_details[key])
+    fields = {name: value for name, value in details.items() if isinstance(value, str)}
+    origin: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
+    if "review_submission" in details:
+        submission = new_item_dialog.read_submission(details["review_submission"])
+        origin = submission.with_reply_proof(reply_proofs.read(submission.proof_identity(identity)).reply)
+    log = review_events.from_rows(cast(list[review_events.StoredReviewLog], details["review_log"]))
+    state = InvestigationState.ANSWER_READY if fields["answered"] else InvestigationState.OPEN
+    if fields["read"] or item.state is list_records.ItemState.CLOSED:
+        state = InvestigationState.READ
+    return Investigation(identity, staff.StaffId(owner), fields["title"], state, fields["filed"], fields["answered"],
+                         fields["read"], fields.get("original_question", report.words), fields["answer"], log,
+                         fields["waiting_why"], InvestigationKind(fields["kind"]), origin, destination,
+                         InvestigationPurpose(fields["purpose"]), review_presence=InvestigationReviewPresence(fields["review_presence"]))
+
+
+def investigation_report(item: list_records.ListItem, key: str) -> list_records.ListReport:
+    for report in list_records.item_reports(item):
+        if key in (report.evidence_key, report.original_evidence_key):
+            return report
+    raise InvestigationError(f"{item.id}: missing report for {key}")
+
+
+def _current(store: Investigations, identity: str, path: Path, *, sources: list[Path] | None = None) -> Investigation:
+    if new_records.list_path(path):
+        return read_investigation(path, sources)
+    if not list_settings.is_moved(list_settings.Family.INVESTIGATIONS, sources=sources):
+        return _load(store, identity, path, sources=sources)
+    key = f"investigation/{store.owner}/{identity}"
+    destination = moved_destination(key)
+    if isinstance(destination, NoListDestination):
+        return read_review_record(path)
+    item = list_records.load(destination.keeper, f"L{destination.number}", sources=sources)
+    return item_record(item, destination, key)
+
+
+def _save_on_item(record: Investigation) -> Investigation:
+    destination = record.list_destination
+    if not isinstance(destination, ListDestination):
+        raise InvestigationError(f"{record.id}: the investigation is closed.")
+    store = list_records.item_store(destination.keeper)
+    key = investigation_record_key(record)
+    with store.locked():
+        item = list_records.load(destination.keeper, f"L{destination.number}")
+        report = investigation_report(item, key)
+        fields = history_fields(record, report)
+        if record.id.startswith("I"):
+            previous = cast(dict[str, object], item.record_details[key])
+            # Keep the original values when a later action changes the investigation.
+            original = cast(dict[str, object], previous.get("at_move", previous))
+            if fields != original:
+                fields["at_move"] = original
+        changed = replace(item, record_details={**item.record_details, key: fields})
+        save = cast(Callable[[record_store.NumberedRecords, list_records.ListItem], None],
+                    import_module("scripts.production.the_list").save_item)
+        save(store, changed)
+    return record
 
 
 def records(owner: staff.StaffId, *, include_read: bool = False,
@@ -533,6 +634,8 @@ def records(owner: staff.StaffId, *, include_read: bool = False,
 def _save(store: Investigations, item: Investigation, path: Path,
           numbers: record_store.LockedRecordNumbers | None = None, *, new_record: bool = False,
           before_write: Callable[[], None] = lambda: None) -> Investigation:
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+        return _save_on_item(item)
     fields = {"id": item.id, "owner": item.owner, "title": item.title, "state": item.state,
               "filed": item.filed, "answered": item.answered, "read": item.read,
               "question_length": str(len(item.question)), "review_log": review_events.encode(item.log),
@@ -576,6 +679,10 @@ def write_review_submission(path: Path, item: Investigation, details: new_item_d
         save_submission(path, investigation_record_key(item), details)
         return
     store = _store(item.owner)
+    if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+        current = _current(store, item.id, path)
+        _ = _save_on_item(replace(current, submission=details))
+        return
     _require_moved(store, item.id, path)
     _write_submission_fields(store, item.id, path, new_item_dialog.stored_submission(details))
 
@@ -624,6 +731,11 @@ def move_reply_proof(path: Path, *, run: reply_proofs.ProofMoveRun) -> int:
             return 0
         details = new_item_dialog.read_submission(removal.submission)
         proof_id = details.proof_identity(identity)
+        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+            if not run.dry_run and reply_proofs.read(proof_id) == reply_proofs.NoteProof():
+                with reply_proofs.publishing(proof_id, removal.proof, moving=True):
+                    pass
+            return 0
 
         def write(changed: str) -> None:
             with investigation_numbers(existing_only=run.dry_run) as numbers, numbers.write(
@@ -804,6 +916,8 @@ def prepare_answer(owner: staff.StaffId, identity: str, text: str, *,
 
     def save_and_file() -> Investigation:
         record, _ = save()
+        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS):
+            return record
         file_exchange = cast(Callable[[Investigation], None],
                              import_module("scripts.review_links.answer_sources").file_saved_investigation)
         file_exchange(record)
@@ -852,7 +966,7 @@ def _answer_target(store: Investigations, identity: str, text: str, question_id:
     # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
     text = console_text.saved_form(text, _answer_key(path, reply.key.request_id if isinstance(reply, SubmissionReply)
                                                      else question_id))
-    item = _load(store, identity, path)
+    item = _current(store, identity, path)
     if not isinstance(item.list_destination, ListDestination):
         _require_review_entry(item)
     elif item.state == InvestigationState.OPEN:
@@ -875,7 +989,8 @@ def _answer_target(store: Investigations, identity: str, text: str, question_id:
     else:
         if isinstance(item.submission, new_item_dialog.ReviewSubmission):
             raise InvestigationError("Use the scoped reply from the Review item.")
-        delivery = change_routing.delivery_path(change_routing.review_root(), store.path(identity), identity)
+        original = path if new_records.list_path(path) else store.path(identity)
+        delivery = change_routing.delivery_path(change_routing.review_root(), original, identity)
         question = change_routing.delivery_slots(delivery).question
         if question_id or isinstance(question, delivery_state.OpenQuestion):
             try:
@@ -922,6 +1037,8 @@ def file_on_list(path: Path, write_list_item: Callable[[Investigation], ListDest
     store = _store(review_owner(path))
     with store.locked():
         item = read_review_record(path)
+        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+            return _current(store, item.id, path)
         if not isinstance(item.list_destination, ListDestination):
             _require_review_entry(item)
         pending = item.list_move
@@ -963,6 +1080,8 @@ def reserve_move_destination(item: Investigation, destination: ListDestination) 
     """Save the selected List destination under the caller's source lock."""
     pending = item.list_move
     if isinstance(pending, PendingListMove) and pending.destination is NoListDestination.ABSENT:
+        if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+            return
         store = _store(item.owner)
         _ = _save(store, replace(item, list_move=replace(pending, destination=destination)),
                   _record_path(store, item.id))
@@ -1010,7 +1129,7 @@ def remove(owner: staff.StaffId, identity: str, *, caller: staff.StaffRow,
     store = _store(owner)
     with store.locked():
         path = _record_path(store, identity)
-        item = _load(store, identity, path)
+        item = _current(store, identity, path)
         _require_review_entry(item)
         _require_no_list_move(item)
         if caller.id not in owner_chain(owner, members):
@@ -1028,13 +1147,16 @@ def repair_list_source_mockup(owner: staff.StaffId, identity: str, destination: 
     store = _store(owner)
     with store.locked():
         path = _record_path(store, identity)
-        item = _load(store, identity, path)
+        item = _current(store, identity, path)
         if item.list_destination != destination:
             raise InvestigationError(f"{identity}: the List destination changed")
         words = item.question.removesuffix("\n\n" + new_item_dialog.MOCKUP_FIRST)
         if words == item.question:
             return False
         if write:
+            if list_settings.is_moved(list_settings.Family.INVESTIGATIONS, writing=True):
+                _ = _save_on_item(replace(item, question=words))
+                return True
             with record_store.keep_file_on_error(path):
                 _ = _save(store, replace(item, question=words), path)
         return True
@@ -1097,7 +1219,7 @@ def _write_review_action(owner: staff.StaffId, identity: str, action: str, words
         target = path.path if exact else _record_path(store, identity)
         if exact and review_owner(target) != owner:
             raise InvestigationReviewChanged("The selected investigation changed.")
-        item = _load(store, identity, target)
+        item = _current(store, identity, target)
         if exact:
             shown = path.shown
             if (item.id != shown.id or item.owner != shown.owner or item.filed != shown.filed
@@ -1107,7 +1229,7 @@ def _write_review_action(owner: staff.StaffId, identity: str, action: str, words
         _require_no_list_move(item)
         if action == "read" and item.state == InvestigationState.READ and not exact and not check_wait:
             return item
-        if _list_owns_review_actions(item):
+        if not list_settings.is_moved(list_settings.Family.INVESTIGATIONS) and _list_owns_review_actions(item):
             raise InvestigationError("Open the report on the List.")
         if check_wait and (item.submission != path.shown.submission or not waiting):
             raise InvestigationReviewChanged("The selected investigation changed.")
@@ -1169,7 +1291,7 @@ def set_waiting_why(owner: staff.StaffId, identity: str, text: str) -> None:
     store = _store(owner)
     with store.locked():
         path = _record_path(store, identity)
-        item = _load(store, identity, path)
+        item = _current(store, identity, path)
         _require_no_list_move(item)
         if item.state != InvestigationState.OPEN:
             raise InvestigationError("The item is not Waiting.")

@@ -1189,6 +1189,8 @@ def _read_native_submission(address: SubmissionAddress, path: Path,
                     return _located(address, path, owner, issue.value("proposal_id"), issue)
             case SubmissionKind.INVESTIGATION | SubmissionKind.BUG:
                 report = investigation.read_review_record(path)
+                if stored_investigation(report):
+                    report = replace(investigation.load(report.owner, report.id), state=investigation.InvestigationState.READ)
                 if (report.owner == owner and report.kind.value == address.kind.value
                         and isinstance(report.submission, ReviewSubmission)):
                     return _located(address, path, owner, report.id, report)
@@ -3156,6 +3158,19 @@ def attach_page_screenshot(key: str, image: bytes) -> bool:
     return attach_submission_screenshot(read_submission_key(key), image) is ScreenshotAttachment.ATTACHED
 
 
+def stored_investigation(record: NativeSubmittedRecord) -> bool:
+    return (isinstance(record, investigation.Investigation) and record.id.startswith("I")
+            and list_settings.is_moved(list_settings.Family.INVESTIGATIONS))
+
+
+def _stored_key(record: NativeSubmittedRecord) -> str:
+    if isinstance(record, investigation.Investigation) and stored_investigation(record):
+        return investigation.investigation_record_key(record)
+    if isinstance(record, update_registration.QuestionRecord) and stored_question(record):
+        return update_registration.staff_question_source_key(record)
+    return ""
+
+
 def stored_question(record: NativeSubmittedRecord) -> bool:
     return (isinstance(record, update_registration.QuestionRecord)
             and not update_registration.list_question_path(record.path)
@@ -3169,42 +3184,43 @@ def _save_stored_message(root: Path, key: str, request: str, button: str, words:
 
 
 def recover_stored_question_messages(root: Path, *, stopping: Callable[[], bool]) -> None:
-    """Keep an unclaimed first send when the question now has only history."""
+    """Keep an unclaimed first message after the family moves."""
     from scripts.production import change_routing
 
-    if not list_settings.is_moved(list_settings.Family.QUESTIONS):
+    questions = list_settings.is_moved(list_settings.Family.QUESTIONS)
+    investigations = list_settings.is_moved(list_settings.Family.INVESTIGATIONS)
+    if not questions and not investigations:
         return
     for pending in pending_initial_deliveries(root, stopping=stopping):
         address = pending.address
-        if address.kind != SubmissionKind.QUESTION:
+        if not (questions and address.kind == SubmissionKind.QUESTION or investigations and _is_investigation(address)):
             continue
         try:
             with submission_for_delivery(address) as located:
-                if not isinstance(located, LocatedSubmission) or not stored_question(located.record):
+                if not isinstance(located, LocatedSubmission) or not (key := _stored_key(located.record)):
                     continue
                 saved = located.saved()
             if change_routing.delivery_path(root, saved.original_path, saved.request_id).is_file():
                 continue
-            assert isinstance(saved.record, update_registration.QuestionRecord)
-            key = update_registration.staff_question_source_key(saved.record)
             _save_stored_message(root, key, saved.request_id, "New item", saved.words)
             clear_initial_delivery(address)
         except Exception as error:
-            print(f"Review stored question {address.request_id}: {error}", file=sys.stderr)
+            print(f"Review stored message {address.request_id}: {error}", file=sys.stderr)
 
 
 def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new_item_dialog.PageScreenshot
                                  ) -> ScreenshotAttachment:
     """Update the current native record under its existing write locks."""
-    if scoped.kind == SubmissionKind.QUESTION and list_settings.is_moved(list_settings.Family.QUESTIONS):
+    if (scoped.kind == SubmissionKind.QUESTION and list_settings.is_moved(list_settings.Family.QUESTIONS)
+            or scoped.kind in (SubmissionKind.BUG, SubmissionKind.INVESTIGATION) and scoped.item_id.startswith("I")
+            and list_settings.is_moved(list_settings.Family.INVESTIGATIONS)):
         with scoped_submission(scoped) as located:
             source = located.record
             attached = PAGE_SCREENSHOT in located.details.images
-        if isinstance(source, update_registration.QuestionRecord) and stored_question(source):
+        if key := _stored_key(source):
             if attached:
                 return ScreenshotAttachment.ALREADY_ATTACHED
             # Release the submission locks before New item takes its own locks.
-            key = update_registration.staff_question_source_key(source)
             request = "screenshot/" + scoped.request_id
             root = review_link.review_root()
             sent = cast(Callable[[Path, str, str], bool],
@@ -3348,6 +3364,9 @@ def answer(key: str, words: str, reply_token: str, *, members: staff.StaffSnapsh
             changed = save()
     except (list_destination.InvestigationError, proposal_issue.Refusal, update_registration.RegistrationFailure) as error:
         raise SubmissionError(str(error)) from error
+    if scoped.kind in (SubmissionKind.BUG, SubmissionKind.INVESTIGATION) and list_settings.is_moved(
+            list_settings.Family.INVESTIGATIONS):
+        return changed
     record = members if members is not None else staff.snapshot()
     file_exchange = cast(Callable[[ScopedSubmissionKey, staff.StaffSnapshot], None],
                          import_module("scripts.review_links.answer_sources").file_saved_submission)

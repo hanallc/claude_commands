@@ -11,18 +11,77 @@ from urllib.parse import urlencode
 
 from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import family_move, list_records, list_settings, staff, the_list, update_registration
+from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
-from scripts.review_links import answer_sources, change_page, for_you, for_you_page, list_page, new_item_dialog
+from scripts.review_links import answer_sources, change_page, for_you, for_you_page, list_page, moved_saves, new_item_dialog
 from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_submissions, save_receipts, send_hold
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.test_review_submissions import PNG
 
 
 class MovedSaveTests(ReviewLinksServerFixture):
+    def test_moved_bug_keeps_held_words_picture_and_first_message(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        request = case.submission_request(new_item_dialog.SubmissionKind.BUG, row.keeper)
+        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        key = review_items.submission_review_key(saved)
+        proof, token, _ = self.put_legacy_reply_proof_in_note(saved)
+        original = saved.path.read_bytes()
+        family = Family.INVESTIGATIONS
+        held = send_hold.new_hold_id()
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: held,
+                   review_page.SAVE_ATTEMPT_HEADER: "e" * 32}
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        form = case.body(key, "feedback", "Keep the menu.")
+        status, body = self.post(review_page.PAGE_PATH, form, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+        self.assertEqual(status, 202, body)
+        _ = the_list.link(row.keeper, row.item.id, (key,), source="nate")
+        planned = family_move.PlannedRecord(key=key, path=str(saved.path), digest="", item=row.item.id,
+                                             open=True, group="history")
+        plan = family_move.Plan(family, row.keeper, (planned,))
+        family_move.write_plan(plan)
+        family_move.missing_words(plan)[row.item.id].save()
+        list_settings.write_routes(list_records.folder(row.keeper), {family: Route.MOVED})
+        run = reply_proofs.ProofMoveRun(dry_run=False, configured_vaults=lambda: ())
+        self.assertEqual(investigation.move_reply_proof(saved.path, run=run), 0)
+        self.assertEqual(reply_proofs.read(saved.details.proof_identity(saved.id)).reply, proof)
+        scoped = new_item_dialog.read_submission_key(saved.key)
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            self.assertTrue(self.server.send_holds.send_now(held))
+            status, _, result = self.held_http("GET", f"{send_hold.HOLD_PATH}/{held}")
+            self.assertEqual(status, 200, result)
+            for expected in (review_submissions.ScreenshotAttachment.ATTACHED,
+                             review_submissions.ScreenshotAttachment.ALREADY_ATTACHED):
+                self.assertIs(review_submissions.attach_submission_screenshot(scoped, base64.b64decode(PNG)), expected)
+                review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
+            self.assertEqual(sent.call_count, 3)
+            self.assertIsInstance(save_receipts.check(review_page.PAGE_PATH, headers, form.encode(), held), save_receipts.Done)
+            partial = send_hold.new_hold_id()
+            _ = moved_saves.save_message(case.status, saved.key, partial, "Feedback", "Use File.", deliver=lambda _: None)
+            self.assertIsInstance(save_receipts.moved_receipt(case.root, key, partial, "Use File."), save_receipts.Partly)
+            for _ in range(2):
+                _ = moved_saves.save_message(case.status, saved.key, partial, "Feedback", "Use File.")
+            self.assertIsInstance(save_receipts.moved_receipt(case.root, key, partial, "Use File."), save_receipts.Done)
+            self.assertEqual(sent.call_count, 4)
+        messages = the_list.feedback_requests(list_records.load(row.keeper, row.item.id))
+        self.assertTrue(any("Keep the menu." in notice.words for notice in messages.values()))
+        self.assertIn(saved.words, messages[saved.request_id].words)
+        picture = messages["screenshot/" + saved.request_id].words.splitlines()[-1]
+        self.assertEqual(Path(picture).read_bytes(), base64.b64decode(PNG))
+        with review_submissions.scoped_submission(scoped) as located:
+            record = located.record
+            assert isinstance(record, investigation.Investigation)
+            details = replace(located.details, assignment=new_item_dialog.ChosenAssignee(row.keeper))
+            investigation.write_review_submission(saved.path, record, details)
+        self.assertEqual(investigation.load(row.keeper, saved.id).submission, details)
+        for changed in (True, False):
+            self.assertIs(review_submissions.answer(saved.key, "Use the menu.", token), changed)
+        self.assertEqual(investigation.load(row.keeper, saved.id).answer, "Use the menu.")
+        self.assertEqual(saved.path.read_bytes(), original)
+
     def test_new_questions_after_move_use_list_paths(self) -> None:
         case = self.review_fixture()
         owner = case.ready_submission_recipient()

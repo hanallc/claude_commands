@@ -30,6 +30,7 @@ from scripts.list_copy.box import BOX_ADDRESS, SEALED
 from scripts.list_stop import admission, backup, list_stop
 from scripts.list_stop.admission import StopState
 from scripts.list_stop.proof import Proof
+from scripts.production import investigation, obsolete_records
 from scripts.production import family_move, list_exchange, list_records, list_settings, record_store, staff, the_list, update_registration
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, list_page, moved_saves, page_frame
@@ -340,6 +341,58 @@ def old_forms(proof: Proof) -> None:
         cache.close()
 
 
+def prepare_investigations(proof: Proof) -> None:
+    """Apply step 14 rule 1 only to a sealed copy that predates the join."""
+    if not SEALED.is_dir():
+        raise RuntimeError("The preparation needs a sealed copy.")
+    pairs = {
+        "morty": {29: 225, 30: 279, 46: 367, 50: 401, 53: 404, 57: 413, 60: 414, 61: 416},
+        "sdlc": {21: 321, 26: 319, 27: 320, 28: 321, 52: 405, 58: 414, 59: 410},
+    }
+    known = obsolete_records.old_records()
+    members = staff.snapshot()
+    missing: dict[str, str] = {}
+    for name, numbers in pairs.items():
+        owner = members.resolve_member_reference(name)
+        if not isinstance(owner, staff.StaffRow):
+            raise ValueError(f"Cannot find the owner {name}.")
+        for number, target in numbers.items():
+            key = f"investigation/{owner.id}/I{number}"
+            identity = f"L{target}"
+            if key not in known.rows[identity].item.reviews:
+                missing[key] = identity
+    if not missing:
+        print("SKIP preparation. The copy already has the investigation links.")
+        return
+    family = Family.INVESTIGATIONS
+    before = content(family)
+    try:
+        _ = family_move.make_plan(family)
+    except family_move.MoveFault as error:
+        proof.check("a bug without an item stops the move before a write",
+                    all(f"{key}: no destination" in str(error) for key in missing) and content(family) == before, 0)
+    else:
+        proof.check("a bug without an item stops the move before a write", False, 0)
+    if not proof.passed:
+        return
+    path = SEALED / "work/investigation-joins.tsv"
+    _ = path.write_text("kind\tkey\titem\taction\treason\n" + "".join(
+        f"investigation\t{key}\t{identity}\tjoin\tStep 14 rule 1\n" for key, identity in missing.items()))
+    proof.timed("prepare the investigation links in the sealed copy", lambda: obsolete_records.run_joins(path) == 0)
+
+
+def investigation_place(plan: family_move.Plan) -> tuple[str, ...]:
+    """Compare the same open item and its Studio display on both routes."""
+    for row in plan.moved():
+        if row["open"]:
+            item = list_records.load(plan.keeper, row["item"])
+            if item.state is list_records.ItemState.QUEUED and not isinstance(item.owner, list_records.UnassignedOwner):
+                page = list_page.action_state(plan.keeper, item)
+                position = family_move.inventory(plan)[item.id]["$place"]
+                return item.id, str(item.owner), item.state.value, position, page.get("reply_chip", ""), page.get("needs_me", "")
+    raise ValueError("The sealed copy has no queued investigation.")
+
+
 def main() -> int:
     if not SEALED.is_dir():
         print("family_move_proof: run this file on a sealed copy (list_copy.py run)", file=sys.stderr)
@@ -349,6 +402,10 @@ def main() -> int:
         die(family, APPROVED, sys.argv[2])
         return 1
     proof = Proof()
+    if family is Family.INVESTIGATIONS:
+        prepare_investigations(proof)
+        if not proof.passed:
+            return 1
     before = content(family)
     plan = family_move.make_plan(family)
     states: dict[str, list_records.ItemState] = {}
@@ -357,6 +414,7 @@ def main() -> int:
         states = {identity: list_records.load(plan.keeper, identity).state
                   for identity in ("L600", "L1015", "L898", "L901", "L1048", "L1071", "L1077")}
         place = question_place(plan.keeper)
+    position = investigation_place(plan) if family is Family.INVESTIGATIONS else ("",)
     family_move.write_map(plan, APPROVED)
     for point in ("first", "last", "switch", "route", "release"):
         process = subprocess.run([sys.executable, "-m", "scripts.production.family_move_proof", "die", point, family],
@@ -391,13 +449,18 @@ def main() -> int:
     proof.timed("the inventory and all checks pass during the stop", lambda: family_move.show_check(family))
     if not proof.passed:
         return 1
-    if family is Family.QUESTIONS:
+    if family in (Family.QUESTIONS, Family.INVESTIGATIONS):
         http_forms(plan, proof)
     else:
         proof.timed("release", lambda: family_move.release(family))
     if not proof.passed:
         return 1
-    if family is not Family.QUESTIONS:
+    if family is Family.INVESTIGATIONS:
+        proof.check(f"{position[0]} keeps its owner, queue place and Studio display", position == investigation_place(plan), 0)
+        proof.check("the old investigation files read as closed", all(
+            investigation.read_review_record(Path(row["path"])).state is investigation.InvestigationState.READ
+            for row in plan.records), 0)
+    elif family is not Family.QUESTIONS:
         check_released(family, proof)
     faults(family, proof)
     proof.timed("the check passes again", lambda: family_move.show_check(family))

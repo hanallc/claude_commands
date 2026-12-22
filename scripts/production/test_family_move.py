@@ -12,14 +12,101 @@ from unittest.mock import patch
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission, list_stop
 from scripts.list_stop.proof import Proof
-from scripts.production import family_move, family_move_proof, list_exchange, list_records, list_settings
+from scripts.production import family_move, family_move_proof, investigation, list_exchange, list_records, list_settings
 from scripts.production import record_store, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_settings import Family, Route
+from scripts.review_links import new_item_dialog
 from scripts.review_links.list_page_test_support import DWIGHT, MORTY, NOW, ListPageFixture
 
 
 class FamilyMoveTests(ListPageFixture):
+    def test_investigations_keep_bug_destinations_history_and_writers(self) -> None:
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
+        family = Family.INVESTIGATIONS
+        owner = MORTY.id
+        bug = investigation.InvestigationKind.BUG
+        opened = investigation.write_record(owner, "Check the menu", "Which menu?", waiting_why="Check it.", kind=bug)
+        read = investigation.write_record(owner, "Read the report", "Which report?\n\n" + new_item_dialog.MOCKUP_FIRST,
+                                          waiting_why="Read it.", kind=bug)
+        stored = investigation.write_record(owner, "Check the folder", "Which folder?", waiting_why="Check it.")
+        for record in (read, stored):
+            _ = investigation.review_action(owner, record.id, "read", "Keep the first one.",
+                path=investigation.InvestigationReviewCopy(investigation.review_record_path(owner, record.id), record))
+        keys = tuple(map(investigation.investigation_record_key, (opened, read, stored)))
+        original = {path: path.read_bytes() for path in investigation.review_record_paths(owner)}
+        active = self.add("Check the menu")
+        closed = the_list.close(owner, self.add("Previous report").id, "Finished.", source="nate")
+        store = list_records.item_store(owner)
+        with store.locked():
+            the_list.save_item(store, replace(closed, reviews=(keys[0],)))
+            the_list.save_item(store, replace(active, reviews=(keys[0],)))
+        before = store.path(active.id).read_bytes()
+        with self.assertRaisesRegex(family_move.MoveFault, f"{keys[1]}: no destination"):
+            _ = family_move.make_plan(family)
+        self.assertEqual(store.path(active.id).read_bytes(), before)
+        before_item = the_list.link(owner, active.id, (keys[1],), source="nate")
+        history = investigation.history_fields
+
+        def without_reason(record: investigation.Investigation, report: list_records.ListReport) -> dict[str, object]:
+            return {k: v for k, v in history(record, report).items() if k != "waiting_why"}
+
+        with patch.object(investigation, "history_fields", without_reason), self.assertRaisesRegex(
+                family_move.MoveFault, "missing waiting_why"):
+            _ = family_move.make_plan(family)
+        self.assertEqual(list_records.load(owner, active.id), before_item)
+        plan = family_move.make_plan(family)
+        self.assertEqual({r["key"]: r["item"] for r in plan.records},
+                         {keys[0]: active.id, keys[1]: active.id, keys[2]: family_move.STORED})
+        family_move.write_plan(plan)
+        _ = family_move.inventory_path(family).write_text(json.dumps(family_move.inventory(plan)))
+        pending = family_move.missing_words(plan)
+        self.assertEqual(list(pending), [active.id])
+        pending[active.id].save()
+        self.assertFalse(family_move.missing_words(plan))
+        after = list_records.load(owner, active.id)
+        self.assertEqual([r.words for r in list_records.item_reports(after)], [opened.question, read.question])
+        self.assertEqual(replace(after, report=before_item.report, later_reports=(), record_details={}), before_item)
+        list_settings.write_routes(store.folder(), {family: Route.MOVED})
+        for line in family_move.check(family):
+            self.assertTrue(line.passed, line.faults)
+        for path in original:
+            self.assertEqual(investigation.read_review_record(path).state, investigation.InvestigationState.READ)
+        self.assertEqual(investigation.records(owner), [])
+        self.assertIn("Keep the first one.", investigation.load(owner, read.id).log[-1].words)
+        self.assertEqual(investigation.mark_read(owner, read.id).state, investigation.InvestigationState.READ)
+        self.assertEqual(investigation.mark_read(owner, stored.id).state, investigation.InvestigationState.READ)
+        def duplicate(_: investigation.Investigation) -> ListDestination:
+            raise AssertionError("The record already has an item.")
+
+        filed = investigation.file_on_list(investigation.review_record_path(owner, opened.id), duplicate)
+        self.assertEqual(filed.list_destination, ListDestination(owner, active.number))
+        destination = ListDestination(owner, active.number)
+        self.assertTrue(investigation.repair_list_source_mockup(owner, read.id, destination, write=True))
+        self.assertEqual(investigation.list_evidence_record(keys[1]).question, "Which report?")
+        investigation.set_waiting_why(owner, opened.id, "Check the size.")
+        waiting = investigation.load(owner, opened.id)
+        self.assertEqual(waiting.waiting_why, "Check the size.")
+        investigation.change_waiting(waiting, "question", "Check the left menu.")
+        investigation.record_review_log(owner, opened.id, "Compare the labels.")
+        answered = investigation.answer(owner, opened.id, "Use the left menu.")
+        self.assertEqual(answered.answer, "Use the left menu.")
+        self.assertEqual([entry.words for entry in answered.log[:2]], ["question: Check the left menu.", "Compare the labels."])
+        _ = investigation.review_action(owner, opened.id, "question", "Which label?")
+        _ = investigation.answer(owner, opened.id, "Use File.")
+        _ = investigation.mark_read(owner, opened.id, "Keep File.")
+        _ = investigation.remove(owner, opened.id, caller=MORTY, members=staff.snapshot())
+        final = investigation.load(owner, opened.id)
+        self.assertEqual(final.review_presence, investigation.InvestigationReviewPresence.REMOVED)
+        self.assertEqual(final.state, investigation.InvestigationState.READ)
+        self.assertIn("Keep File.", final.log[-1].words)
+        self.assertEqual(list_records.load(owner, active.id).state, active.state)
+        for line in family_move.check(family):
+            self.assertTrue(line.passed, line.faults)
+        self.assertEqual({path: path.read_bytes() for path in original}, original)
+        list_settings.write_routes(store.folder(), {family: Route.SOURCE})
+        self.assertEqual(investigation.load(owner, opened.id), opened)
+
     def test_plan_keeps_unnumbered_files_and_saves_only_missing_history(self) -> None:
         self.enterContext(patch.dict(os.environ, {"HOME": str(self.root)}))
         folder = record_store.default_question_folder(MORTY.id)

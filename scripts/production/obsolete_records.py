@@ -585,7 +585,9 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
     for path in sorted(root.glob("*/investigations/I*.md")):
         fields = {name: value.text for name, value in issues.located_numbered_note(path.read_text()).fields.items()}
         key = f"investigation/{fields['owner']}/{fields['id']}"
-        sources[key] = OldSource("investigation", path)
+        stored = (fields.get("kind") != investigation.InvestigationKind.BUG
+                  and fields["state"] == investigation.InvestigationState.READ and not fields.get("list_destination"))
+        sources[key] = OldSource("investigation", path, stored)
         if fields.get("list_destination"):
             destinations.append((key, ListDestination.decode(fields["list_destination"])))
         submission = new_item_dialog.decode_submission(fields.get("review_submission", ""))
@@ -657,7 +659,7 @@ def destination_map(records: OldRecords) -> str:
             rule += ", reviews" if key in row.item.reviews else ", stored link"
             rule += ", latest opening, highest number"
         elif source and source.stored:
-            item, rule = "stored, read only", "closed question"
+            item, rule = "stored, read only", "closed " + source.kind
         else:
             item, rule = "none", "no stored link"
         lines.append("\t".join((kind, key, item, rule)))

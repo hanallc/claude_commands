@@ -4500,6 +4500,38 @@ class MovedQuestion:
         return tuple(saved.values())
 
 
+@dataclass(frozen=True)
+class MovedInvestigations:
+    reports: tuple[ListReport, ...]
+    details: new_records.RecordDetails
+    exchanges: tuple[list_exchange.FiledExchange, ...]
+
+    def merged(self, item: ListItem) -> ListItem:
+        for report in self.reports:
+            item = list_records.with_report(item, report)
+        return replace(item, record_details={**item.record_details, **self.details},
+                       filed_exchanges=(*item.filed_exchanges, *self.exchanges))
+
+
+INVESTIGATION_FIELDS = frozenset(("report", "later_reports", "record_details", "filed_exchanges"))
+
+
+def save_moved_investigations(keeper: staff.StaffId, identity: str, moved: MovedInvestigations) -> None:
+    """Publish only the new history fields. Keep the spelling of every unrelated field."""
+    store = item_store(keeper)
+    with store.locked():
+        stored = store.read(identity)
+        item = list_records.read_item(store, identity, stored.fields, stored.body)
+        changed = moved.merged(item)
+        encoded = _item_record(changed).fields
+        for name in INVESTIGATION_FIELDS:
+            if getattr(item, name) != getattr(changed, name):
+                stored.fields[name] = encoded[name]
+        before = _folder_stamp(store.folder())
+        _publish_item(store, changed, stored)
+        _record_handoffs(store.owner, changed, before)
+
+
 def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestion) -> None:
     """Add the history of an old record to its item. Each other field of the item stays as it is."""
     store = item_store(keeper)
