@@ -528,7 +528,7 @@ On main, a send can still fail and require manual recovery.
 
 ## Phase unread — no unread message is lost at a session change (List 5855)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-unread-r1 a3aa2bcde3, main 8ef48ad90c): at a session change, Send reads the old transcript and delivers each queued message that the old session did not read.
-2. Second row (phase unread2, postmaster-unread2-r1 cbfde0410f) is on main 360b933607. Third row (phase unread3) is in work: each loss path ends in a recovered message or a notice.
+2. Second row (phase unread2, postmaster-unread2-r1 cbfde0410f) is on main 360b933607. Third row (phase unread3, postmaster-unread3-r5 068fc69d6e) is in the merge line with List 5990: each loss path ends in a recovered message or a notice.
 
 ## Phase laterun — a late worker result reaches the worker or the director (List 5860)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-laterun-r1 8aab17f454, main 8ef48ad90c): a pane change during a resume is retried; restore defers worker anomalies; worker.end prints its close reason; one line for each unreadable pane.
@@ -537,11 +537,19 @@ On main, a send can still fail and require manual recovery.
 
 ## Phase retire — a message to a removed recipient reaches a person (List 5893)  · status: done (on main 2c878c230e)
 1. Cut (phase retire2, postmaster-retire2-r1 60da10732c, main 2c878c230e): when a saved group has no staff recipient, Send uses its late notice to tell the sender. A sender with no staff row gives the notice to the holder of `MESSAGE_OWNER_NOTICES`.
-2. Second row (phase retire3, postmaster-retire3-r1 31d531d02c) is in the merge line. The last repair (a notice text for each message, and a waiting notice for a removed reader) is in work.
+2. Second row (phase retire3, postmaster-retire3-r1 31d531d02c) is on main 779978aabd: late notices stay until a staff member can receive them.
+3. Third row (postmaster-retire3-r2 197568ff5d) is on main 179a90f1c9: the notice names each late message. The holder of `MESSAGE_OWNER_NOTICES` gets the notice after a reader is removed.
 
 ## Phase dirscan — one retry timer for all directors (List 5926)  · status: done (on main c7d0680938)
 1. Cut (postmaster-dirscan-r2 03e7235a31, main c7d0680938): one timer scans the waiting groups of all directors. The timer for each director is removed. A scan with no waiting group stops before the full import. A send replaces the timer when its command or environment changes.
-2. Second row (phase dirscan2, postmaster-dirscan2-r1 2830c6cfcb) is in the merge line. The later points are in List 5989.
+2. Second row (phase dirscan2, postmaster-dirscan2-r1 2830c6cfcb) is on main d03f2a2feb. The later points are in List 5989.
+
+## Phase codexwait — a Codex message waits for its client (List 5891)  · status: done (on main fdbd30f6fa)
+1. Cut (postmaster-codexwait3-r2 1d1cf62d74, main fdbd30f6fa): Send checks the Codex client before each delivery. A message waits when the thread has no client. The sender gets a warning when the arrival is uncertain. The later points are in List 5979.
+
+## Phase leakguard — no Python test writes live message state (List 5855)  · status: done (on main 02aa8d6258)
+1. Cut (postmaster-leakguard-r4 5a9c087ea7, main 02aa8d6258): a guard starts with each Python test and refuses writes to live message paths. As-built: `docs/as-built/test-message-guard.md`.
+2. Second row (postmaster-types5855-r1 ab4f0a82f3) is on main 770016d95c: exact types for transcripts, staff replies and fixtures.
 
 ## Phase waittest — release log rows of two recipients are not lost (List 5857)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-waittest-r1 0b3db76c3a, main 8ef48ad90c): log_release_wait writes under one lock; the test gives each thread its own clock.
