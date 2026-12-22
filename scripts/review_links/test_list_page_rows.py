@@ -1561,7 +1561,8 @@ class ListPageTests(ListPageFixture):
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         # List 3193: an open Go request shows as a Needs me row, not in the item row.
-        self.assertEqual((markup.count("data-ask="), markup.count("data-go-box-form=")), (0, 0))
+        # The quote leaves out the page script, which looks up an ask by the same attribute.
+        self.assertEqual((markup.count('data-ask="'), markup.count("data-go-box-form=")), (0, 0))
         go, = list_page.go_rows(self.root / "reviews")
         self.assertEqual((go.row.key, go.row.requested_by), (f"list-go/{MORTY.id}/{item.id}/{ask.ask_id}", "natemerge"))
         self.assertIn(f'name="ask" value="{ask.ask_id}"', go.fields)
@@ -1570,7 +1571,7 @@ class ListPageTests(ListPageFixture):
         _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, "0" * 32, source="nate")
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
-        self.assertNotIn("data-ask=", markup)
+        self.assertNotIn('data-ask="', markup)
         self.assertEqual(list_page.go_rows(self.root / "reviews"), ())
         self.assertIn("Go — nate: Merge needsme to main. → natemerge", text(without_role_colors(markup)))
         # List 1059: a given Go names where it went until the target starts it; then the log says it runs.
