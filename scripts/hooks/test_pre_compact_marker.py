@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
@@ -71,6 +72,32 @@ class PreCompactMarkerTests(unittest.TestCase):
         self.assertFalse(old.exists())
         self.assertTrue(recent.exists())
         self.assertTrue((self.folder / "thr_123.json").is_file())
+        for payload in ('{"hook_event_name":"Stop","session_id":"refused"}', "{"):
+            with self.subTest(payload=payload):
+                _ = old.write_text("{}")
+                expired = (datetime.now(UTC) - timedelta(hours=25)).timestamp()
+                os.utime(old, (expired, expired))
+                result = self.run_hook("codex", payload)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertFalse(old.exists())
+                self.assertFalse((self.folder / "refused.json").exists())
+
+    def test_cleanup_failure_keeps_the_new_and_old_markers(self) -> None:
+        self.folder.mkdir(parents=True)
+        old = self.folder / "old.json"
+        _ = old.write_text("{}")
+        modified = (datetime.now(UTC) - timedelta(hours=25)).timestamp()
+        os.utime(old, (modified, modified))
+        for case in ("busy_lock", "invalid_retention"):
+            with self.subTest(case=case), (self.folder / ".lock").open("a") as lock:
+                if case == "busy_lock":
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                else:
+                    _ = (self.config / "compaction_marker.conf").write_text("retention_hours=bad\n")
+                result = self.run_hook("claude", json.dumps({"hook_event_name": "PreCompact", "session_id": case}))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assertTrue((self.folder / f"{case}.json").is_file())
+                self.assertTrue(old.is_file())
 
     def test_a_write_error_exits_zero_without_a_new_marker(self) -> None:
         _ = (self.root / ".local").write_text("a file prevents the state directory")
