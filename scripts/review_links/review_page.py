@@ -35,10 +35,9 @@ from scripts.production import delivery_state, list_exchange, producer_map, reco
 from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
-from scripts.rebuild import need
 from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
-from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
+from scripts.review_links.for_you_page import REBUILD_STYLE, REFUSAL_STYLE, action_details, refusal_content
 from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
@@ -46,7 +45,6 @@ from scripts.review_links import question_path, question_record, review_actions,
 from scripts.review_links.studio_cache import SourceWatch, StampPolling
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
-from scripts.statusline import rebuild_row
 
 PAGE_PATH = REVIEW_PATH
 DELIVERY_RESULT_HEADER = send_hold.REVIEW_DELIVERY_RESULT_HEADER
@@ -2906,48 +2904,12 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
 
 def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) -> str:
     """Render the action in the shared Review card."""
-    rebuild = row.kind == 'rebuild'
-    if rebuild:
-        asker = (inputs.names.html(row.requester_reference, row.requested_by or 'Not recorded')
-                 if row.requests else 'Found by the system check')
-        request_fields = [('Asked by', asker)]
-    else:
-        request_fields = requester_fields(row, inputs.names, inputs.item_targets)
-        request_fields.append(('Waiting work', html.escape(row.waits)))
-    completion = 'Manual'
-    if row.completion == 'automatic':
-        completion = 'Automatic after rebuild' if rebuild else 'Automatic'
-    asked = for_you.requested_at(row, inputs.zone)
-    stamp = (f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
-             if asked else 'Not recorded')
-    fields = (
-        ('Asked at', stamp),
-        ('Machine', html.escape(row.machine)),
-        ('Working directory', html.escape(row.cwd or 'Not recorded')),
-        *request_fields,
-        ('Completion', completion),
-    )
-    metadata = '<dl class="page-state">'+''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)+'</dl>'
-    reason = section('Reason', row.reason) if row.reason else ''
-    link = '<p><a href="/console/?page=rebuilds" target="_top">Rebuild details</a></p>' if rebuild else ''
-    if rebuild:
-        why: list[str] = []
-        for request in row.requests:
-            shown = datetime.fromisoformat(request.created_at).astimezone(inputs.zone)
-            name = inputs.names.html(request.requester_reference, request.requested_by or 'Not recorded')
-            label = f'{shown:%b} {shown.day}, {shown:%H:%M %Z}'
-            text = ('<span>' + html.escape(request.reason) + '</span>' if request.reason
-                    else f'<span class="rebuild-secondary">{need.NO_REASON}</span>')
-            why.append(f'<li>{text}<small>{name} · <time datetime="{shown.isoformat()}">{label}</time></small></li>')
-        history = '<ul class="rebuild-why">' + ''.join(why) + '</ul>' if why else ''
-        comparison = (f'<p>{html.escape(row.reason or rebuild_row.CHANGES_NOT_READ)}</p>'
-                      if row.reason or not why else '')
-        reason = '<section><h3>Why</h3>' + history + comparison + '</section>'
-        if not row.running_revision:
-            reason += '<p class="rebuild-secondary">The running revision is unknown.</p>'
+    details = action_details(row, inputs.names, inputs.zone, inputs.item_targets, needs_me=False)
+    metadata = '<dl class="page-state">' + details.facts + '</dl>'
+    reason = details.rebuild or (section('Reason', row.reason) if row.reason else '')
     form_item = replace(item, actions=('done',)) if row.kind == 'action' and row.status == 'open' else item
     return ('<div class="list-panel review-panel for-you"><div data-review-body>'
-            +page_frame.copy_code_block(row.command)+reason+link+'</div><div>'+metadata+'</div>'
+            +page_frame.copy_code_block(row.command)+reason+'</div><div>'+metadata+'</div>'
             +form(form_item, inputs.browser, inputs.words_rows, record_revision(item, inputs.assets, inputs.members),
                   receivers={"done": page_frame.SendWithoutName.SAVE_ONLY})+'</div>')
 
@@ -4043,7 +4005,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
 
 
 QUESTION_COLOR_RULE = '.question{--type-color:#b99aff}'
-REVIEW_FORM_STYLE = REFUSAL_STYLE + '''
+REVIEW_FORM_STYLE = REFUSAL_STYLE + REBUILD_STYLE + '''
 [data-review-form] label,label.review-words-label{display:block;font-weight:600;margin-bottom:6px}
 label.review-words-label{font-size:inherit;color:var(--ink)}
 [data-review-form] textarea{display:block;box-sizing:border-box;width:100%;font:inherit;padding:9px 12px;background:var(--bg);
@@ -4081,11 +4043,6 @@ background:var(--card);border:1px solid var(--line);border-radius:999px;color:va
 .change{--type-color:#62b7ef}.investigation{--type-color:#30c1ad}
 .proposal{--type-color:#f27ab8}.efficiency{--type-color:#a3d63a}.bug{--type-color:#ed876b}.response,.for-you{--type-color:#edc46d}
 .review-panel.for-you dd{overflow-wrap:anywhere}
-.rebuild-why{padding:0;margin:0;list-style:none}
-.rebuild-why li+li{margin-top:12px}
-.rebuild-why li>span{white-space:pre-wrap;overflow-wrap:anywhere}
-.rebuild-why small{display:block;margin-top:4px;font-size:12px;overflow-wrap:anywhere}
-.rebuild-why small,.rebuild-secondary{color:var(--ink-3)}
 .review-icon{color:var(--type-color)}.review-panel{border-left-color:var(--type-color);grid-template-columns:1.25fr 1fr;padding:0 20px 18px 58px;gap:4px 28px}
 .response-answer time{display:block;margin-bottom:8px;color:var(--ink-3);font-size:12px}
 .review-log-column{display:flex;flex-direction:column;min-width:0}.review-log-column>.list-log-panel{flex:1 0 0}

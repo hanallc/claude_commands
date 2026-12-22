@@ -296,6 +296,42 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.request(card, headers={"Sec-Fetch-Dest": "iframe"}).status, 404)
             self.assertEqual(self.request(review_page.card_url(key + ".missing")).status, 404)
 
+    def test_clear_records_each_command_and_rebuild_from_needs_me_once(self) -> None:
+        from scripts.for_you.action import ActionStore
+        from scripts.rebuild import need
+        from scripts.review_links import for_you, for_you_page, save_receipts
+
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        store = ActionStore()
+        action = store.add(title="Check the release", command="./check-release", machine="natedev", cwd="/work/release",
+                           requested_by="release", reason="Check the release before publication.", waits="Release",
+                           concerns="tools", dedupe_key="release-check")
+        need.add_need("mac", "a" * 40, "Install the new tools.", "tools", "release")
+        evaluate = self.open_for_you_browser()
+        for row, count, detail in ((for_you.action_row(action, "release"), 1, "Asked at"),
+                                   (next(row for row in for_you.read().open_rows if row.kind == "rebuild"),
+                                    0, "Rebuild details")):
+            with self.subTest(kind=row.kind):
+                body = urlencode({"card": row.clear_id}).encode()
+                path = for_you_page.CLEAR_PATH
+                self.assertIsInstance(save_receipts.check(path, {}, body, ""), save_receipts.NotDone)
+                evaluate(f"""
+(async()=>{{
+ const selector='[data-clear-id="{row.clear_id}"]';
+ await until(()=>stops().querySelector(selector));
+ const card=stops().querySelector(selector);
+ check(card.innerText.includes('{detail}'),'The row shows the action details before Clear.');
+ check(!card.innerText.includes('Completion'),'Only Then explains how the card closes.');
+ card.querySelector('[data-for-you-clear]').click();
+ await until(()=>stops().querySelector('[data-for-you-cards][data-count="{count}"]'));
+ check(!stops().querySelector(selector),'The fresh read removes the cleared card.');
+}})();
+""")
+                self.assertEqual(save_receipts.check(path, {}, body, ""), save_receipts.Done({}))
+        self.assertEqual(store.get(action.key).evidence, "Cleared in For you.")
+        self.assertEqual(len(need.read_needs()), 1)
+        self.assertEqual(for_you.read().open_rows, ())
+
     def test_quota_clear_changes_the_nav_until_an_escalation_or_reset(self) -> None:
         from scripts.accounts import accounts
 

@@ -188,11 +188,18 @@ class ForYouPageTests(unittest.TestCase):
                                 (legacy, "You clear this card when it is done."),
                                 (manual, "You clear this card when it is done.")):
             self.assertIn(f"<dt>Then</dt><dd>{message}</dd>", markup)
+            self.assertNotIn("<dt>Completion</dt>", markup)
             self.assertLess(markup.index("data-for-you-clear"), markup.index(message))
             self.assertIn("data-for-you-clear>Clear</button>", markup)
         self.assertIn("Type this in the Release tab.", manual)
         self.assertIn("<p>GitHub access expired on the Mac.</p>", manual)
         self.assertIn("Type in the hana tab.", legacy)
+        self.assertIn("<dt>Machine</dt><dd>natedev</dd>", legacy)
+        self.assertIn("<dt>Working directory</dt><dd>/fixture/repo</dd>", legacy)
+        names = staff_names.StaffNames(staff.StaffSnapshot(()), read_colors=False)
+        review = for_you_page.action_details(row, names, zone, item_links.NO_ITEM_TARGETS, needs_me=False)
+        self.assertIn("<dt>Completion</dt><dd>Manual</dd>", review.facts)
+        self.assertIn("Nov 18, 2026, 20:00 EST</time>", auto)
         self.assertIn('data-stop-at="1795050000.0"', auto)
         self.assertIn('<span class="stop-pill stop-command">Command for you</span>', auto)
 
@@ -312,6 +319,8 @@ class ForYouStudioTests(ListPageFixture):
                 self.assertIn(f"Producer {names.html(MORTY.id, MORTY.name)}", chain)
                 self.assertEqual(card.count('class="stop-chain"'), 1)
                 self.assertIn(">#3184</a>", facts)
+                if kind in ("manual", "GitHub", "word"):
+                    self.assertIn("data-action-roles", card)
                 if kind == "refusal":
                     self.assertIn("<dt>Then</dt><dd>Workshop continues its work</dd>", facts)
                 self.assertIn(href.replace("&", "&amp;"), card)
@@ -348,13 +357,32 @@ class ForYouStudioTests(ListPageFixture):
             self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
             self.assertIn("no List item", chain_of(card))
         with self.subTest(kind="rebuild"):
-            request = RebuildRequest("mac", "", unit.name, "", "", "", unit.id)
-            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id)
+            request = RebuildRequest("mac", "Install <tools>.", unit.name, "", "2026-11-19T01:00:00+00:00", "", unit.id)
+            other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id,
+                            reason="", created_at="2026-11-19T02:15:00+00:00")
             rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
                                        "", "open", "automatic", "", requests=(request, request, other))
-            comparison = replace(rebuild, requests=())
+            rebuild = replace(rebuild, reason="Two changes since the last rebuild.", created_at=request.created_at)
+            comparison = replace(rebuild, requests=(), reason="", running_revision="abc")
             self.assertIn("Found by the system check", chain_of(for_you_page.card(comparison)))
-            card = for_you_page.card(rebuild, names=names, requesters=requesters)
+            system = for_you_page.card(comparison)
+            self.assertIn("Changes not read yet", system)
+            self.assertNotIn("The running revision is unknown.", system)
+            card = for_you_page.card(rebuild, names=names, requesters=requesters, zone=ZoneInfo("America/New_York"))
+            history = card.split("<h3>Why</h3>")[1].split("</section>")[0]
+            self.assertEqual(history.count("Install &lt;tools&gt;."), 2)
+            for entry, who, reason, when in zip(history.split("<li>")[1:], (unit, unit, MORTY),
+                                               ("Install &lt;tools&gt;.", "Install &lt;tools&gt;.", "No reason given"),
+                                               ("20:00", "20:00", "21:15"), strict=True):
+                self.assertIn(reason, entry)
+                self.assertIn(names.html(who.id, who.name), entry)
+                self.assertIn(f"Nov 18, {when} EST</time>", entry)
+            self.assertIn("Two changes since the last rebuild.", history)
+            self.assertIn("The running revision is unknown.", card)
+            self.assertIn('href="/console/?page=rebuilds" target="_top">Rebuild details</a>', card)
+            self.assertNotIn("<dt>Completion</dt>", card)
+            review = for_you_page.action_details(rebuild, names, user_zone(), item_links.NO_ITEM_TARGETS, needs_me=False)
+            self.assertIn("<dt>Completion</dt><dd>Automatic after rebuild</dd>", review.facts)
             chain = chain_of(card)
             self.assertEqual(chain.count("Workshop"), 1)
             self.assertIn(OWNER.name, chain)
