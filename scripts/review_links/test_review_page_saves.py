@@ -994,7 +994,7 @@ window.fetch=async(url,options)=>{
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const heldFetch=window.fetch,host=window.top.document;
  window.fetch=(url,options)=>String(url).startsWith('/send-hold/') && options?.method!=='POST'
-  ? Promise.resolve(Response.json({reason:'The Review send failed.'},{status:503})) : heldFetch(url,options);
+  ? Promise.resolve(Response.json({reason:'The Review send failed.'},{status:400})) : heldFetch(url,options);
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   const key=document.querySelector('[data-list-item][data-type="change"]').dataset.key;
@@ -1006,6 +1006,7 @@ window.fetch=async(url,options)=>{
   for(const outcome of ['question','feedback']){
    const form=await readyReviewCard(row());
    form.elements.feedback.value=words;
+   form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
    form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));
    check(!row(),outcome+' removes the row before the hold reply.');
    const toast=()=>host.querySelector('[data-send-undo]:has(button)');
@@ -1014,7 +1015,7 @@ window.fetch=async(url,options)=>{
    check(!row() && !motion?.getClientRects().length,'The row and its animation leave when the toast appears.');
    if(outcome==='question') toast().querySelector('button').click();
    else toast().getAnimations()[0].finish();
-   const message=outcome==='question' ? 'Undone. Edit and send again.' : 'Not saved: The Review send failed.';
+   const message=outcome==='question' ? 'Undone. Edit and send again.' : 'The Review send failed.';
    const restored=()=>row() && recordDetails(row()).querySelector('[data-review-form]');
    await until(()=>restored()?.querySelector('[data-send-status]').textContent===message,'The card did not report the result.');
    if(outcome==='question')
@@ -1710,11 +1711,12 @@ window.refreshRequests=[];
 window.posts=[];
 let nextPost;
 window.fetch=async(_url,options={})=>{
+ if(String(_url).endsWith('/confirm')) return Response.json({});
  if(options.method==='POST'){
   const form=new URLSearchParams(options.body);
   window.posts.push(form);
   if(nextPost){const post=nextPost;nextPost=null;return post;}
-  return {headers:new Headers(),ok:true,json:async()=>({answer:'works',words_saved:Boolean(form.get('feedback').trim())})};
+  return Response.json({answer:'works',words_saved:Boolean(form.get('feedback').trim())});
  }
  window.refreshRequests.push(_url);return {ok:true,text:async()=>window.refreshMarkup};
 };
@@ -1727,9 +1729,9 @@ window.fetch=async(_url,options={})=>{
  const shown=()=>rows().filter(row=>!row.hidden);
  const holdPost=()=>{
   let finish;nextPost=new Promise(resolve=>{finish=resolve;});
-  return {save:()=>finish({headers:new Headers(),ok:true,json:async()=>({
-     answer:'works',words_saved:Boolean(window.posts.at(-1).get('feedback').trim())})}),
-   refuse:reason=>finish({headers:new Headers(),ok:false,json:async()=>({reason})})};
+  return {save:()=>finish(Response.json({
+     answer:'works',words_saved:Boolean(window.posts.at(-1).get('feedback').trim())})),
+   refuse:reason=>finish(Response.json({reason},{status:400}))};
  };
  const visibleStatus=text=>[...document.querySelectorAll('[data-send-status],[data-hidden-action-status]')]
    .some(node=>node.textContent.includes(text) && node.getClientRects().length);
@@ -1798,10 +1800,10 @@ window.fetch=async(_url,options={})=>{
   releaseBody();heldBody=null;
   const works=()=>recordDetails(returnedOther).querySelector('[value="works"]:enabled:not([aria-disabled="true"])');
   await until(works,'the actions in the returned card');
-  check(visibleStatus('Not saved: Fixture older refusal'),'A refused row shows the reason.');
+  check(visibleStatus('Fixture older refusal'),'A refused row shows the reason.');
   rejected=holdPost();works().click();
   refreshed=nextSaveRefresh();rejected.refuse('Fixture newer refusal');await refreshed;
-  check(!visibleStatus('Not saved: Fixture older refusal'),'A later refusal replaces the previous reason.');
+  check(!visibleStatus('Fixture older refusal'),'A later refusal replaces the previous reason.');
   const targetKey=initialTarget.dataset.key;
   liveRow(targetKey).querySelector('.list-toggle').click();
   await until(()=>recordDetails(liveRow(targetKey))?.querySelector('[data-review-form]'),
@@ -1815,7 +1817,7 @@ window.fetch=async(_url,options={})=>{
   check(!form.querySelector('[data-send-status]').textContent,'The saved row shows no action status.');
   const status=document.querySelector('[data-hidden-action-status]');
   check(status.hidden && !status.textContent,'The hidden row leaves no action status.');
-  check(!visibleStatus('Not saved: Fixture newer refusal'),'saving another card clears the failure notice');
+  check(!visibleStatus('Fixture newer refusal'),'saving another card clears the failure notice');
   await refreshed;
   check(target.hidden,'the saved row leaves the view');
   check(status.hidden && !status.textContent,'The animation leaves no action status.');
@@ -1971,6 +1973,7 @@ window.fetch=async(_url,options={})=>{
   const pending=rows().find(row=>row.dataset.number==='page-owner/c3'),pendingKey=pending.dataset.key;
   pending.querySelector('.list-toggle').click();await readyReviewCard(pending);
   const pendingForm=recordDetails(pending).querySelector('form');pendingForm.elements.feedback.value='Wait for a new answer.';
+  pendingForm.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   const initialCount=Number(document.querySelector('[data-filter-row="show"] [data-filter-value="open"] b').textContent);
   const questionResponse=holdPost();
   pendingForm.requestSubmit(pendingForm.querySelector('[value="question"]'));

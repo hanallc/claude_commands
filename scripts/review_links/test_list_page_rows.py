@@ -1069,8 +1069,10 @@ class ListPageTests(ListPageFixture):
         steps = r'''
  const loaded=window.fetch;
  window.fetch=(url,options={})=>{
+  if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
   if(String(url).startsWith('/send-hold/'))
-   return Promise.resolve(Response.json({reason:'The question failed.'},{status:400}));
+   return Promise.resolve(SUCCESS ? Response.json({item_state:'Working',unread:'false',reply_chip:'answering'}) :
+    Response.json({reason:'The question failed.'},{status:400}));
   if(options.method!=='POST') return loaded(url,options);
   requests.push(new URLSearchParams(options.body));
   return Promise.resolve(Response.json({hold:'a'.repeat(24),seconds:30},
@@ -1093,20 +1095,27 @@ class ListPageTests(ListPageFixture):
  const toast=()=>document.querySelector('[data-send-undo]:has(button)');
  await changed(toast,'The Undo toast did not show.');
  const message=toast().querySelector('span').textContent;
- check(message==='Saved.','The toast shows the usual saved message.');
+ check(message==='Sending.','The toast shows Sending before confirmation.');
  check(order()===before && row.dataset.replyChip==='answering' && all.dataset.filterCount==='2',
   'The held question keeps its item in place and shows Answering.');
  toast().getAnimations()[0].finish();
- await changed(()=>notice.textContent==='Not saved: The question failed. Your words were not sent.',
+ if(SUCCESS){
+  await changed(()=>!form.dataset.sending,'The save did not finish.');
+  check(!document.querySelector('[data-send-undo]') && row.dataset.state==='Working' &&
+   row.dataset.replyChip==='answering' && !words.value,'Confirmation removes the toast and clears the sent words.');
+ }else{
+ await changed(()=>notice.textContent==='The question failed. Your words were not sent.',
   'The row did not report the failure.');
  check(order()===before && row.dataset.replyChip!=='answering' && recordIsOpen(row) && words.value===text && all.dataset.filterCount==='2',
   'Failure restores the open item, its draft, and the chip count.');
+ }
 '''
-        for producer in (MORTY, DWIGHT):
-            with self.subTest(producer=producer.name):
+        for producer, success in ((MORTY, False), (DWIGHT, False), (MORTY, True)):
+            with self.subTest(producer=producer.name, success=success):
                 _ = the_list.update(MORTY.id, item.id, {"producer": producer.id}, source="morty")
                 with patch.object(session_pane, "session_place"):
-                    self.browser_action_sequence(steps, add_item=False, window_size=(500, 900))
+                    self.browser_action_sequence(steps.replace("SUCCESS", "true" if success else "false"),
+                                                 add_item=False, window_size=(500, 900))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_refused_held_ask_shows_unsent_words_and_keeps_the_draft(self) -> None:
