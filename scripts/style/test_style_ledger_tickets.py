@@ -3208,10 +3208,29 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 _ = db.execute("UPDATE judgments SET input_fingerprint='old' WHERE ticket='4001'")
             self.assertEqual(copy.judged_again_without(finding, original_rule),
                              style_ledger.SupersedingJudgment(later, "clean", finding.rule_blob))
+            with copy.selection_write():
+                connection = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                _ = connection.execute("SAVEPOINT later_judgment")
+                try:
+                    _ = connection.execute("UPDATE held_findings SET state='unfiled',proposal='',build_ticket='' WHERE finding_id=?",
+                                           (finding.finding_id,))
+                    preview = copy.superseded_findings({rule: original_rule})
+                    item, = preview.withdrawn
+                    self.assertEqual(item.verdict, style_ledger.SupersedingJudgment(later, "clean", finding.rule_blob))
+                    self.assertEqual(copy.superseded_findings({}), style_ledger.Withdrawal((), ()))
+                finally:
+                    _ = connection.execute("ROLLBACK TO later_judgment")
+                    _ = connection.execute("RELEASE later_judgment")
             with closing(sqlite3.connect(copy.database)) as db, db:
                 _ = db.execute("UPDATE judgments SET input_fingerprint=(SELECT input_fingerprint FROM judgments WHERE id=?) "
                                + "WHERE ticket='4001'", (later,))
                 _ = db.execute("DELETE FROM judgments WHERE id=?", (later,))
+            before = self.ledger_contents(copy)
+            preview = copy.superseded_findings({rule: definitions[rule]})
+            self.assertEqual(tuple(item.finding.finding_id for item in preview.withdrawn), (finding.finding_id,))
+            with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "disagrees"):
+                _ = copy.withdraw_superseded(definitions, expected=style_ledger.Withdrawal((), ()))
+            self.assertEqual(self.ledger_contents(copy), before)
             self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: copy.withdraw_superseded(definitions))
             plan = copy.withdraw_superseded(definitions)
             self.assertEqual([item.finding.finding_id for item in plan.withdrawn], [finding.finding_id])

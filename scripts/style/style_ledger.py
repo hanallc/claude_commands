@@ -5435,7 +5435,9 @@ class Ledger:
         request = json.dumps({"operation": operation, **inputs})
         try:
             with _rule_request.session(_requirements(writer)):
-                if self._connection.in_transaction and operation != "build_proof":
+                private = self._connection.in_transaction or (not self._maintain_findings and bool(
+                    self._connection.execute("SELECT 1 FROM pragma_database_list WHERE name='main' AND file=''").fetchone()))
+                if private and operation != "build_proof":
                     # A separate connection cannot see changes inside a selection savepoint.
                     with tempfile.TemporaryDirectory(prefix="ticket-proof-") as directory:
                         snapshot = Path(directory) / "ledger.sqlite"
@@ -9812,6 +9814,58 @@ class Ledger:
             return SupersedingJudgment(*cast(tuple[int, Verdict, str], selected))
         return SupersedingJudgment(judgment_id, verdict, blob) if current else NotJudgedAgain()
 
+    def _withdrawal_proof(self, definitions: Mapping[str, Rule]) -> dict[str, object]:
+        """Read the pins and open rows in one transaction. Send all source candidates to the reader together."""
+        writer = self._ticket_writer
+        assert writer is not None
+        nested = self._connection.in_transaction
+        with nullcontext() if nested else self._connection:
+            if not nested:
+                _ = self._connection.execute("BEGIN")
+            pins = json_object(_decision(writer, "withdrawal-pins"))
+            rules = {name: {
+                "blob": rule.blob, "tier": rule.tier, "input_scope": rule.input_scope, "family": rule.family,
+                "surface": rule.candidates.surface if rule.candidates else None,
+                "identities": rule_catalog.historical_identities({rule.blob, *map(text, json_list(pins.get(name, [])))}, rule),
+            } for name, rule in definitions.items()}
+            reply = json_object(_decision(writer, "withdrawal", rules, "select"))
+        if reply.get("status") == "source_proof":
+            checkout = _decision(writer, "rule-checkout", str(self.repo), list(map(str, self._rule_checkouts)))
+            proof = self._proof_read("build", decision={"superseding": {
+                "checkout": checkout, "pins": {"rules": rules}, "candidates": reply["candidates"],
+            }})
+            if proof["revision"] != reply["revision"] or self.revision() != reply["revision"]:
+                raise ChangedBeforeLock("the ledger changed during withdrawal")
+            reply = json_object(_decision(writer, "withdrawal", rules, {"checked": proof["checked"]}))
+            if json_object(reply["observed"])["ledger_revision"] != {"revision": proof["revision"]}:
+                raise ChangedBeforeLock("the ledger changed during withdrawal")
+        return reply
+
+    def _withdrawal_rows(self, definitions: Mapping[str, Rule], reply: dict[str, object]) -> Withdrawal:
+        if reply["rule_pins"] != {key: rule.blob for key, rule in definitions.items()}:
+            raise ChangedBeforeLock("the rule pins changed during withdrawal")
+
+        def reason(row: dict[str, object]) -> RuleBodyChanged | SupersedingJudgment:
+            evidence = json_object(row["reason"])
+            blob = text(evidence["rule_blob"])
+            if evidence["kind"] == "rule_body_changed":
+                return RuleBodyChanged(blob)
+            if evidence["kind"] != "superseding_judgment":
+                raise LedgerError("unknown withdrawal reason")
+            return SupersedingJudgment(number(evidence["judgment_id"]), cast(Verdict, text(evidence["verdict"])), blob)
+
+        removed = tuple(map(json_object, json_list(reply["withdrawn"])))
+        protected = tuple(map(json_object, json_list(reply["kept"])))
+        ids = tuple(text(row["finding_id"]) for row in (*removed, *protected))
+        findings = self._requested_findings(ids) if ids else ()
+        withdrawn = tuple(WithdrawnFinding(item, reason(row))
+                          for item, row in zip(findings[:len(removed)], removed, strict=True))
+        kept = tuple(KeptForBuild(item, reason(row), text(row["ticket"]))
+                     for item, row in zip(findings[len(removed):], protected, strict=True))
+        if json_object(reply["observed"])["ledger_revision"] != {"revision": self.revision()}:
+            raise ChangedBeforeLock("the ledger changed during withdrawal")
+        return Withdrawal(withdrawn, kept)
+
     def _superseded(self, definitions: Mapping[str, Rule]) -> Withdrawal:
         previous = self._withdrawing_superseded
         self._withdrawing_superseded = True
@@ -9851,6 +9905,9 @@ class Ledger:
         definitions maps each rule id to its current catalog rule. Only same-body findings need a synced tip;
         rule-body withdrawals require no source reading.
         """
+        if self._ticket_writer is not None:
+            with _rule_request.session(_requirements(self._ticket_writer)):
+                return retry_on_change(lambda: self._withdrawal_rows(definitions, self._withdrawal_proof(definitions)))
         return self._superseded(definitions)
 
     def _obsolete_tickets(self, definitions: Mapping[str, Rule], withdrawal: Withdrawal) -> tuple[TicketRecord, ...]:
@@ -9885,7 +9942,7 @@ class Ledger:
             changes.append(RuleGenerationChange(rule, blob, generation, definition.blob if definition is not None else "", fresh))
         return tuple(changes)
 
-    def withdraw_superseded(self, definitions: Mapping[str, Rule]) -> Withdrawal:
+    def withdraw_superseded(self, definitions: Mapping[str, Rule], *, expected: Withdrawal | None = None) -> Withdrawal:
         """Withdraw unfinished old-body findings and cancel obsolete tickets in one transaction.
 
         Checkpointed tickets and their findings keep their accepted build despite later rule changes.
@@ -9898,61 +9955,30 @@ class Ledger:
             if reply is None:
                 plan = self._superseded(definitions)
                 return plan, self._obsolete_tickets(definitions, plan), self._rule_generation_changes(definitions)
-            if reply["rule_pins"] != {key: rule.blob for key, rule in definitions.items()}:
-                raise ChangedBeforeLock("the rule pins changed during withdrawal")
-
-            def reason(row: dict[str, object]) -> RuleBodyChanged | SupersedingJudgment:
-                evidence = json_object(row["reason"])
-                blob = text(evidence["rule_blob"])
-                if evidence["kind"] == "rule_body_changed":
-                    return RuleBodyChanged(blob)
-                if evidence["kind"] != "superseding_judgment":
-                    raise LedgerError("unknown withdrawal reason")
-                return SupersedingJudgment(number(evidence["judgment_id"]), cast(Verdict, text(evidence["verdict"])), blob)
-
-            removed = tuple(map(json_object, json_list(reply["withdrawn"])))
-            protected = tuple(map(json_object, json_list(reply["kept"])))
-            ids = tuple(text(row["finding_id"]) for row in (*removed, *protected))
-            findings = self._requested_findings(ids) if ids else ()
-            withdrawn = tuple(WithdrawnFinding(item, reason(row))
-                              for item, row in zip(findings[:len(removed)], removed, strict=True))
-            kept = tuple(KeptForBuild(item, reason(row), text(row["ticket"]))
-                         for item, row in zip(findings[len(removed):], protected, strict=True))
+            plan = self._withdrawal_rows(definitions, reply)
             changes: list[RuleGenerationChange] = []
             previous = json_object(reply["previous_blobs"])
             for row in map(json_object, json_list(reply["generations"])):
                 rule = text(row["rule"])
                 changes.append(RuleGenerationChange(rule, text(previous[rule]), number(row["generation"]),
                                                     text(row["current_blob"]), tuple(map(number, json_list(row["fresh_judgments"])))))
-            return Withdrawal(withdrawn, kept), (), tuple(changes)
+            return plan, (), tuple(changes)
 
         def attempt() -> Withdrawal:
-            rust = (self._ticket_snapshot_available() and not self._rule_checkouts
-                    and definitions == {rule.rule_id: rule for rule in self._load_rules()})
-            reply = None
-            if rust and self._ticket_writer is not None:
-                with self._connection:
-                    _ = self._connection.execute("BEGIN")
-                    pins = json_object(_decision(self._ticket_writer, "withdrawal-pins"))
-                    rules = {name: {"blob": rule.blob, "identities": {
-                        pin: rule_catalog.historical_judgment_identity(pin, rule)
-                        for pin in {rule.blob, *map(text, json_list(pins.get(name, [])))}
-                    }} for name, rule in definitions.items()}
-                    reply = json_object(_decision(self._ticket_writer, "withdrawal", rules))
-                if reply.get("status") == "source_proof":
-                    reply = self._ticket_read("withdrawal")
-            revision = self.revision() if reply is not None else 0
-            if reply is not None and json_object(reply["observed"])["ledger_revision"] != {"revision": revision}:
-                raise ChangedBeforeLock("the ledger changed during withdrawal")
+            canonical = writer is not None and definitions == {rule.rule_id: rule for rule in self._load_rules()}
+            reply = self._withdrawal_proof(definitions) if writer is not None else None
             plan, cancelled, generations = read(reply)
+            if expected is not None and plan != expected:
+                raise ChangedBeforeLock("the ledger writer disagrees with the withdrawal proof")
             identities = (tuple(map(text, json_list(reply["cancelled"]))) if reply is not None
                           else tuple(ticket["id"] for ticket in cancelled))
             if not plan.withdrawn and not identities and not generations:
                 return plan
-            with self._connection:
-                _ = self._connection.execute("BEGIN IMMEDIATE")
-                if rust:
-                    if self.revision() != revision or definitions != {rule.rule_id: rule for rule in self._load_rules()}:
+            with self._proof_write() if reply is not None else self._write_transaction(immediate=True):
+                if reply is not None:
+                    if (json_object(reply["observed"])["ledger_revision"] != {"revision": self.revision()}
+                            or (canonical and definitions != {rule.rule_id: rule for rule in self._load_rules()})
+                            or (not canonical and self._withdrawal_proof(definitions) != reply)):
                         raise ChangedBeforeLock("the ledger or rules changed during withdrawal")
                 elif read(None) != (plan, cancelled, generations):
                     raise ChangedBeforeLock("the findings or tickets changed while they were withdrawn; rerun")
@@ -10004,7 +10030,7 @@ class Ledger:
             return plan
 
         # Read the catalog again under the lock through the same process.
-        writer = self._ticket_writer if self._ticket_snapshot_available() and not self._rule_checkouts else None
+        writer = self._ticket_writer
         with _rule_request.session(_requirements(writer)) if writer is not None else nullcontext():
             plan = retry_on_change(attempt)
         if self._has_berth_table("pending_ticket_drops"):
