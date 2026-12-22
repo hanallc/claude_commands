@@ -22,6 +22,7 @@ import sqlite3
 import sys
 from typing import TypedDict, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.lib import atomic_file
 from scripts.production import change_review as tables
 from scripts.production import investigation, issues, list_records, proposal_issue, record_store, staff, the_list
@@ -789,6 +790,7 @@ def run_joins(path: Path, *, undo: bool = False) -> int:
         return int(bool(errors))
 
 
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("verb", choices=("plan", "import-closed", "apply", "join-plan", "join-apply",

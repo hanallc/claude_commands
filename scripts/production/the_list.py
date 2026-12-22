@@ -40,6 +40,8 @@ if __name__ == "__main__":
     # The CLI and decision recorder must use the same List classes.
     sys.modules["scripts.production.the_list"] = sys.modules[__name__]
 
+from scripts.list_stop import admission
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.production.list_records import (
@@ -1679,11 +1681,16 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
         return InvalidListRevision.REJECTED, False
     entry = _projection_path(path.parent, path.stem)
     try:
-        # Record the index read even when the decoded row is in memory.
-        with entry.open("rb") as stream:
-            index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
-            revision = (stamp, allowance_stamp, zone) if repair else None
-            data = _load_list_projection(store, path, index_stamp, stream, limit, repair_revision=revision)
+        data = None
+        if path in _decoded_projections:
+            # Tell the Studio source recorder about the index, because a row from memory opens no file.
+            sys.audit("open", str(entry), "rb", os.O_RDONLY)
+            data = _kept_projection(store, path, record_store.file_stamp(entry), limit)
+        if data is None:
+            with entry.open("rb") as stream:
+                index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
+                revision = (stamp, allowance_stamp, zone) if repair else None
+                data = _load_list_projection(store, path, index_stamp, stream, limit, repair_revision=revision)
         if data is UnindexedListRevision.MISSING:
             return data, True
         pending = (tuple(data.stamp) != stamp
@@ -1719,16 +1726,25 @@ def _trim_projections(limit: int) -> None:
         del _decoded_projections[next(iter(_decoded_projections))]
 
 
+def _kept_projection(store: record_store.NumberedRecords, path: Path, index_stamp: record_store.FileStamp,
+                     limit: int) -> ValidatedListProjection | None:
+    """Give the decoded row while its index file is unchanged."""
+    kept = _decoded_projections.get(path)
+    if kept is None or kept[0] != index_stamp or kept[1].row.summary.keeper != store.owner:
+        return None
+    if len(_decoded_projections) > limit:
+        with _list_cache_lock:
+            _trim_projections(limit)
+    return kept[1]
+
+
 def _load_list_projection(store: record_store.NumberedRecords, path: Path,
                           index_stamp: record_store.FileStamp, stream: BinaryIO, limit: int, *,
                           repair_revision: tuple[record_store.FileStamp, record_store.FileStamp, str] | None
                           ) -> ValidatedListProjection | UnindexedListRevision:
-    kept = _decoded_projections.get(path)
-    if kept is not None and kept[0] == index_stamp and kept[1].row.summary.keeper == store.owner:
-        if len(_decoded_projections) > limit:
-            with _list_cache_lock:
-                _trim_projections(limit)
-        return kept[1]
+    kept = _kept_projection(store, path, index_stamp, limit)
+    if kept is not None:
+        return kept
     data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
     if data["version"] != _LIST_PROJECTION_VERSION:
         raise ValueError("List projection version changed")
@@ -2626,6 +2642,7 @@ def _handoff_list_records[T: ScannedListRow](keys: Collection[str], read_row: Ca
     return found
 
 
+@admitted
 def rename_unit_references(identity: staff.StaffId, old: str, new: str, *, unique: bool) -> bool:
     """Change unit names and convert legacy owners to the fixed staff ID."""
     changed = False
@@ -7637,6 +7654,7 @@ def _send_unpause_notice(keeper: staff.StaffId, edit: ListEdit) -> None:
             deliver(keeper, edit.item.id, notice.request)
 
 
+@admitted
 def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.StaffId,
                        producer: staff.StaffId, *, source: str) -> ListItem:
     """Move an open item only while it belongs to the previous producer."""
@@ -10296,15 +10314,24 @@ class _UncheckedListProducer(Enum):
     UNCHECKED = "availability has not been checked"
 
 
+class _NoListProducerCheck(Enum):
+    ABSENT = "no availability check runs"
+
+
 class _ListProducerSessionAvailability:
     def __init__(self, session: staff.StaffId) -> None:
         self.session: staff.StaffId = session
         self.lock: threading.Lock = threading.Lock()
         self.observation: _ListProducerAvailabilityObservation | _UncheckedListProducer = _UncheckedListProducer.UNCHECKED
+        self.running: threading.Event | _NoListProducerCheck = _NoListProducerCheck.ABSENT
+
+
+# A page waits this long for an availability check. Then it shows the last known answer.
+_LIST_PRODUCER_CHECK_WAIT_SECONDS = 0.5
 
 
 class ListProducerAvailabilityCache:
-    """Reuse a recent check for the same producer and session."""
+    """Reuse a recent check for the same producer and session. A slow check does not hold the page."""
 
     def __init__(self) -> None:
         self._sessions: dict[staff.StaffId, _ListProducerSessionAvailability] = {}
@@ -10320,9 +10347,24 @@ class ListProducerAvailabilityCache:
             observed = entry.observation
             if isinstance(observed, _ListProducerAvailabilityObservation) and monotonic() - observed.checked_at < max_age:
                 return observed.available
-            available = _check_list_producer_available(member)
-            entry.observation = _ListProducerAvailabilityObservation(monotonic(), available)
-            return available
+            finished = entry.running
+            if isinstance(finished, _NoListProducerCheck):
+                finished = entry.running = threading.Event()
+                threading.Thread(target=self._refresh, args=(entry, member, finished),
+                                 name="List producer availability", daemon=True).start()
+        _ = finished.wait(_LIST_PRODUCER_CHECK_WAIT_SECONDS)
+        observed = entry.observation
+        # Ask checks live availability before it saves, so an unknown producer can show as available here.
+        return observed.available if isinstance(observed, _ListProducerAvailabilityObservation) else True
+
+    @staticmethod
+    def _refresh(entry: _ListProducerSessionAvailability, member: staff.StaffRow, finished: threading.Event) -> None:
+        try:
+            entry.observation = _ListProducerAvailabilityObservation(monotonic(), _check_list_producer_available(member))
+        finally:
+            with entry.lock:
+                entry.running = _NoListProducerCheck.ABSENT
+            finished.set()
 
 
 class ListQuestionRouting:
@@ -11344,6 +11386,7 @@ def _refresh_goal(producer: staff.StaffId, *, note: tuple[str, str] | None = Non
         return goal.save(producer, saved, _goal_status(item))
 
 
+@admitted
 def goal_main(argv: list[str] | None = None) -> int:
     """Run the producer's main goal command."""
     parser = argparse.ArgumentParser(description=goal.__doc__)
@@ -11770,6 +11813,15 @@ def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
     args = parser.parse_args(argv)
+    if cast(str, args.command) == "fire-scheduled":
+        with admission.operation(wait=False) as entered:
+            if entered is admission.Admission.STOPPED:
+                return 0
+            return _run_command(parser, argv, args)
+    return admitted(_run_command)(parser, argv, args)
+
+
+def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argparse.Namespace) -> int:
     name = cast(str, args.command)
     top_priority_id = cast(str | None, args.id) if name == "top-priority" else None
     top_priority_words = cast(str | None, args.user_words) if name == "top-priority" else None
