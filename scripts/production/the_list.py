@@ -723,6 +723,24 @@ class NextNumber(StrEnum):
     AVAILABLE = "next available number"
 
 
+@dataclass(frozen=True)
+class ReservedNumber:
+    """A number that reserve_numbers gave before its item was made."""
+
+    number: int
+
+
+def reserve_numbers(keeper: staff.StaffId, count: int) -> tuple[ReservedNumber, ...]:
+    """Reserve item numbers in order, with no item. A number that gets no item stays unused."""
+    if count < 0:
+        raise ListError("The number of items cannot be negative.")
+    if not count:
+        return ()
+    with _list_allocation(item_store(keeper)):
+        numbers = reserve_change_backfill_numbers(keeper, count, ())
+    return tuple(ReservedNumber(number) for number in numbers)
+
+
 @contextmanager
 def locked_item(keeper: staff.StaffId, identity: str) -> Generator[ListItem]:
     """Read the item and hold its List write lock."""
@@ -3072,7 +3090,8 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         changes: ItemChanges,
         mockup: list_design.MockupChoice | list_records.NoDesign = list_records.NoDesign.ABSENT,
         has_plan_document: bool = False,
-        number: int | NextNumber = NextNumber.AVAILABLE, requested_by: ListRequester = _CREATION_DEFAULTS["requested_by"],
+        number: int | NextNumber | ReservedNumber = NextNumber.AVAILABLE,
+        requested_by: ListRequester = _CREATION_DEFAULTS["requested_by"],
         assigned_to: staff.StaffId | AllItems = AllItems.INCLUDED,
         new_item_draft_id: list_draft.ListDraftOrigin = list_draft.NoNewItemDraft.ABSENT,
         assignee_copy: ScheduledAssigneeCopy | NoScheduledAssigneeCopy = NoScheduledAssigneeCopy.ABSENT,
@@ -3104,11 +3123,15 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
     actual_owner = changes.get("owner", owner)
     with _list_allocation(store):
         next_number = store.next_number()
-        chosen = next_number if isinstance(number, NextNumber) else number
+        chosen = (next_number if isinstance(number, NextNumber)
+                  else number.number if isinstance(number, ReservedNumber) else number)
         identity = f"L{chosen}"
         if os.path.lexists(store.path(identity)):
             raise ListError(f"{identity}: the item already exists")
-        if chosen < next_number:
+        if isinstance(number, ReservedNumber):
+            if chosen >= next_number:
+                raise ListError(f"{identity}: the number is not reserved")
+        elif chosen < next_number:
             raise ListError(f"{identity}: the next available number is L{next_number}")
         changes = {**changes, "item_type": kind}
         if task:
@@ -3139,7 +3162,8 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         _check_links(item.number, changes, require_related=require_related,
                      read_dependency=lambda number: read_reference(number, scope=assigned_to))
         _require_active_producers((item.producer,), staff.authority_snapshot())
-        _reserve_number(store, chosen)
+        if not isinstance(number, ReservedNumber):
+            _reserve_number(store, chosen)
         if model is list_settings.Model.NEW:
             item = step_events.created(item)
         if before_save is not None:
@@ -5287,10 +5311,23 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
                                   page_action.parked_until)
         if isinstance(request, PageRequest) and previous_page_request(item, request) is not NoPageRequest.ABSENT:
             return UnchangedEdit(item)
+        if isinstance(what, list_records.QueueDone) and queue_row_ended(item, what.row):
+            return UnchangedEdit(item)
         moment = now()
         changed = edit(item, moment)
         if changed.owner != item.owner:
             changed = list_design.owner_changed(changed)
+        if isinstance(what, list_records.QueueDone):
+            done = ItemChange(moment, what, source)
+            if changed == item:
+                # Only the row ends. Keep the read mark and the time of the last update.
+                changed = replace(item, log=(*item.log, done))
+                validate_item(changed)
+                _save(store, changed, previous_producer=item.producer)
+                return SavedEdit(item, changed)
+            follow = lambda _before, _after, _time: (done,)
+            what = (FieldChange("Closed", {"closing_words": changed.closing_words})
+                    if changed.state is ItemState.CLOSED else WORKING_CHANGE)
         if item.state is ItemState.CLOSED and review_keys and isinstance(what, ReviewLinksChanged):
             # List 2304. Only the link and its log entry change. Keep the time of the last work.
             _require_available_reviews(keeper, identity, review_keys, review_links)
@@ -7408,6 +7445,26 @@ def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     return replace(item, blocked_by=blocked, marks=marks)
 
 
+def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str) -> ListItem:
+    """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing."""
+    def edit(item: ListItem) -> ListItem:
+        if before_done(item):
+            return item
+        for number in befores:
+            if number in after_numbers(item):
+                continue
+            linked = _wait_after(keeper, item, number)
+            # The end of the last link starts a Blocked item. A Queued item stays in its queue until its owner starts it.
+            item = replace(linked, marks=item.marks) if item.state is ItemState.QUEUED else linked
+        if words and f"\n{words}\n" not in f"\n{item.next_step}\n":
+            next_step = f"{item.next_step}\n{words}" if item.next_step else words
+            item = replace(item, next_step=next_step, marks=item.marks | {ItemMark.BLOCKED})
+        return item
+
+    change, event = _link_edit(edit)
+    return _change(keeper, identity, change, event, source, unread=False).item
+
+
 def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     """Remove an After link. An item that waited on it starts when nothing else holds it."""
     blocked = tuple(link for link in item.blocked_by if (link.number, link.condition) != (number, AFTER_CONDITION))
@@ -7434,6 +7491,8 @@ def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem
         fields: LogFields = {"related_to": changed.related_to}
         if seen and changed.blocked_by != seen[-1].blocked_by:
             fields["blocked_by"] = changed.blocked_by
+        if seen and changed.next_step != seen[-1].next_step:
+            fields["next_step"] = changed.next_step
         if seen and changed.state is not seen[-1].state:
             fields["state"] = changed.state
         if seen and changed.schedule != seen[-1].schedule:
@@ -10009,6 +10068,49 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
     return queued
 
 
+class QueueRowEnd(Enum):
+    """How an owner ends a row of its unit queue."""
+
+    OPENED = "the owner opened the work"
+    REMOVED = "the owner removed the entry"
+
+
+QUEUE_ROW_REMOVED = "Removed with /unit:queue clear"
+
+
+def queue_row_ended(item: ListItem, row: str) -> bool:
+    done = list_records.QueueDone(row)
+    return any(entry.what == done for entry in reversed(item.log))
+
+
+def end_queue_row(keeper: staff.StaffId, identity: str, row: str, end: QueueRowEnd, *, owner: staff.StaffId,
+                  made: bool, source: str) -> ListItem:
+    """Save the Queue done entry and the item change in one write."""
+    def edit(item: ListItem, moment: datetime) -> ListItem:
+        if item.owner != owner:
+            return item
+        if end is QueueRowEnd.OPENED and item.state is ItemState.QUEUED:
+            return _start_item(keeper, item, {"state": ItemState.WORKING, "eta": working_eta(item.eta)}, moment)
+        if end is QueueRowEnd.REMOVED and made and item.state in (ItemState.NEW, ItemState.QUEUED):
+            return _closed_item(item, moment, QUEUE_ROW_REMOVED, source, NoSchedule.UNSET)
+        return item
+
+    # The write of a Task takes the queue lock itself, so do not hold that lock here.
+    ended = _change(keeper, identity, edit, list_records.QueueDone(row), source, unread=False,
+                    question_move=QuestionMove.CLOSE if end is QueueRowEnd.REMOVED else QuestionMove.OTHER).item
+    # A retry repairs the order if the first call stopped after the item write.
+    if ended.owner == owner and ended.state is not ItemState.QUEUED:
+        _leave_queue(keeper, ended)
+    return ended
+
+
+def _remove_queue_place(owner: staff.StaffId, identity: str) -> None:
+    """Remove the item while the caller holds the queue lock."""
+    order = queue_order.read(owner)
+    if identity in order:
+        queue_order.write(owner, tuple(entry for entry in order if entry != identity))
+
+
 def move_before(keeper: staff.StaffId, identity: str, target: str) -> None:
     """Move a Queued item to just before another Queued item of the same owner."""
     item, other = list_records.load(keeper, identity), list_records.load(keeper, target)
@@ -10020,12 +10122,22 @@ def move_before(keeper: staff.StaffId, identity: str, target: str) -> None:
         queue_order.write(owner, queue_order.before(queue_order.read(owner), identity, target))
 
 
+def _start_item(keeper: staff.StaffId, item: ListItem, fields: ItemChanges, moment: datetime) -> ListItem:
+    _open(item)
+    if item.state not in _QUEUE_FROM:
+        raise ListError(f"Only a New, Queued or Working item can start. {item.id} is {item.state}.")
+    changed = _settle_task(keeper, item, _with_item_changes(item, fields), moment, requested=fields)
+    _require_model_state(item.state, changed, fields)
+    validate_item(changed)
+    return changed
+
+
 def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str,
                page: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> ListItem:
     """Start a New or Queued item: it goes to Working, with its ETA and work group."""
     fields: ItemChanges = {}
 
-    def edit(item: ListItem, _: datetime) -> ListItem:
+    def edit(item: ListItem, moment: datetime) -> ListItem:
         _open(item)
         if isinstance(page, PageRequest):
             _require_work_buttons(keeper, item)
@@ -10037,12 +10149,7 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
         task = item_type(item) is ItemType.TASK and _new_model(keeper)
         reset = source == PAGE_SOURCE or (task and "eta" not in changes)
         fields.update(_start_fields(changes, reset_eta=reset and isinstance(item.eta, EtaStatus)))
-        if item.state not in _QUEUE_FROM:
-            raise ListError(f"Only a New, Queued or Working item can start. {item.id} is {item.state}.")
-        changed = _settle_task(keeper, item, _with_item_changes(item, fields), now(), requested=fields)
-        _require_model_state(item.state, changed, fields)
-        validate_item(changed)
-        return changed
+        return _start_item(keeper, item, fields, moment)
 
     def start_notice(before: ListItem, after: ListItem, moment: datetime) -> tuple[ItemChange, ...]:
         assert isinstance(page, PageRequest)
@@ -10072,9 +10179,7 @@ def _leave_queue(keeper: staff.StaffId, started: ListItem) -> None:
         current = list_records.load(keeper, started.id)
         if current.owner != owner or current.state is not started.state:
             return
-        order = queue_order.read(owner)
-        if started.id in order:
-            queue_order.write(owner, tuple(entry for entry in order if entry != started.id))
+        _remove_queue_place(owner, started.id)
 
 
 @dataclass(frozen=True)
