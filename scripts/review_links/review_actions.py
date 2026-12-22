@@ -1126,8 +1126,8 @@ def _complete_item_route(saved: review_submissions.SavedSubmission, destination:
     route = review_submissions.resolve_filing_route(
         unavailable, saved.owner, saved.id, saved.details.notice, members)
     if route["producer"] != destination.keeper:
-        _ = the_list.move_open_producer(destination.keeper, f"L{destination.number}", destination.keeper,
-                                        route["producer"], source=route["source"])
+        _ = the_list.complete_filing_producer(destination.keeper, f"L{destination.number}", route["producer"],
+                                              source=route["source"])
     review_submissions.save_filing_route(saved, route)
 
 

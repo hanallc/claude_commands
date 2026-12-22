@@ -378,9 +378,10 @@ def read_investigation(path: Path, sources: list[Path] | None = None) -> Investi
                 answered = reply.time.isoformat()
     if item.state is list_records.ItemState.CLOSED:
         state = InvestigationState.READ
+    # The close of an item is not a read. An answer that comes later stays unread until a read action.
     return Investigation(
         item.id, owner, item.title, state, list_records.time_text(item.opened), answered,
-        list_records.time_text(item.closed), report.words, answer, log, fields["waiting_why"],
+        "", report.words, answer, log, fields["waiting_why"],
         kind, submission, ListDestination(keeper, item.number), purposes[report.kind])
 
 

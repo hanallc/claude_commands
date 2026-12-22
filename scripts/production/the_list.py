@@ -8421,6 +8421,22 @@ def move_open_producer(keeper: staff.StaffId, identity: str, previous: staff.Sta
     return _change(keeper, identity, edit, FieldChange("Updated", {"producer": producer}), source).item
 
 
+@admitted
+def complete_filing_producer(keeper: staff.StaffId, identity: str, producer: staff.StaffId, *, source: str) -> ListItem:
+    """Give an item the producer that was not known at its save, also when the item is Closed.
+
+    A producer from a later change stays. The item keeps its state and its unread mark.
+    """
+    def edit(item: ListItem, _: datetime) -> ListItem:
+        assigned = any(isinstance(entry.what, FieldChange) and entry.what.action == "Updated"
+                       and "producer" in entry.what.fields for entry in item.log)
+        if assigned or item.producer != keeper:
+            return item
+        return replace(item, producer=producer)
+
+    return _change(keeper, identity, edit, FieldChange("Updated", {"producer": producer}), source, keep_unread=True).item
+
+
 def _reset_owner_design(store: record_store.NumberedRecords, identity: str, fields: dict[str, str],
                         body: str, changes: LogFields) -> None:
     if "design" not in fields:

@@ -570,6 +570,96 @@ class MovedSaveTests(ReviewLinksServerFixture):
             _ = send()
         self.assertEqual({item.id for item in the_list.records(row.keeper)}, before)
 
+    def new_moved_investigation(self) -> tuple[review_submissions.SavedSubmission, list_records.ListItem, staff.StaffId,
+                                              change_page.DeliveryStatus]:
+        """Save a new investigation on its item while nobody can read its producer."""
+        case, _, row = self.filed_studio_team_question()
+        family_move.write_plan(family_move.Plan(Family.INVESTIGATIONS, row.keeper, ()))
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.INVESTIGATIONS: Route.MOVED})
+        producer = fixture_member("producer", name="layout-owner")
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, producer.id),
+                          page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        with patch.object(review_submissions, "_list_filing_producer",
+                          return_value=review_submissions.ListFilingUnavailable("Cannot read the producer map.")):
+            saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        record = saved.record
+        assert isinstance(record, investigation.Investigation)
+        assert isinstance(record.list_destination, ListDestination)
+        return saved, list_records.load(row.keeper, f"L{record.list_destination.number}"), producer.id, case.status
+
+    def test_first_answer_after_the_close_of_a_new_investigation(self) -> None:
+        saved, item, _, _ = self.new_moved_investigation()
+        keeper = item.producer
+        _ = the_list.close(keeper, item.id, "Finished the work.", source="nate")
+        record = investigation.load(saved.owner, item.id)
+        self.assertEqual((record.state, record.answered, record.read), (investigation.InvestigationState.READ, "", ""))
+        for changed in (True, False):
+            self.assertIs(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token), changed)
+        current = list_records.load(keeper, item.id)
+        self.assertIs(current.state, list_records.ItemState.CLOSED)
+        self.assertEqual(investigation.load(saved.owner, item.id).answer, "The label was wrong.")
+        self.assertEqual(list_page.action_state(keeper, current)["reply_chip"], "answered")
+        self.assertTrue(list_records.unread_answer_ids(current))
+        _ = the_list.mark_read(keeper, item.id, source="nate")
+        self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper, item.id)))
+
+    def test_close_before_the_producer_recovery_keeps_the_first_message(self) -> None:
+        saved, item, producer, status = self.new_moved_investigation()
+        keeper = item.producer
+        closed = the_list.close(keeper, item.id, "Finished the work.", source="nate")
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            for _ in range(2):
+                review_actions.recover_submission_deliveries(status, review_page.PAGE_PATH)
+            sent.assert_called_once()
+            self.assertIn(saved.words, cast(str, sent.call_args.args[2]))
+        current = list_records.load(keeper, item.id)
+        self.assertEqual((current.state, current.closed, current.producer), (closed.state, closed.closed, producer))
+        self.assertEqual(current.unread_since, closed.unread_since)
+        self.assertIsInstance(review_submissions.list_filing_route(saved), dict)
+        self.assertTrue(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
+
+    def test_later_producer_change_stays_after_the_producer_recovery(self) -> None:
+        other = fixture_member("producer", name="page-owner")
+        for returned in (False, True):
+            with self.subTest(returned=returned):
+                saved, item, _, status = self.new_moved_investigation()
+                keeper = item.producer
+                _ = the_list.update(keeper, item.id, {"producer": other.id}, source="nate")
+                if returned:
+                    _ = the_list.update(keeper, item.id, {"producer": keeper}, source="nate")
+                _ = the_list.close(keeper, item.id, "Finished the work.", source="nate")
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                    review_actions.recover_submission_deliveries(status, review_page.PAGE_PATH)
+                self.assertEqual(list_records.load(keeper, item.id).producer, keeper if returned else other.id)
+                self.assertIsInstance(review_submissions.list_filing_route(saved), dict)
+
+    def test_new_investigation_waits_in_the_server_for_a_list_keeper(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        family_move.write_plan(family_move.Plan(Family.INVESTIGATIONS, row.keeper, ()))
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.INVESTIGATIONS: Route.MOVED})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        words = "Find why the label moved."
+        request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, row.keeper), words=words,
+                          page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        held = send_hold.new_hold_id()
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: held}
+        before = {item.id for item in the_list.records(row.keeper)}
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+            reply = self.new_item_http(self.new_item_body(request), headers=headers)
+            self.assertEqual(reply.status, 202, reply.body)
+            with patch.object(record_store, "list_keeper", return_value=None):
+                _ = self.server.send_holds.send_now(held)
+                self.assertIs(self.server.send_holds.result(held, wait=0), send_hold.HoldState.PENDING)
+            self.assertEqual({item.id for item in the_list.records(row.keeper)}, before)
+            kept = cast(dict[str, str], json.loads((self.server.root / send_hold.HOLD_FOLDER / f"{held}.json").read_text()))
+            self.assertIn(words, base64.b64decode(kept["body"]).decode())
+            _ = self.server.send_holds.send_now(held)
+            self.finish_new_item_posts()
+            self.assertIsInstance(self.server.send_holds.result(held), send_hold.HeldResponse)
+        item, = [item for item in the_list.records(row.keeper) if item.id not in before]
+        assert isinstance(item.report, list_records.ListReport)
+        self.assertEqual(item.report.words, words)
+
     def moved_submission(self, words: str) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
         """File one old question of nate, give it a List item and register it as the move does."""
         case, _, row = self.filed_studio_team_question()
