@@ -812,7 +812,7 @@ class TheListTests(unittest.TestCase):
         the_list._save(store, replace(current, parked_until=moment + timedelta(days=1)))  # pyright: ignore[reportPrivateUsage]
         self.assertEqual(the_list.due_question_reminders(store, moment), [])
 
-    def change_question(self, *, verdict: str = "", kind: str = "") -> list_records.ListItem:
+    def change_question(self, *, verdict: str = "", kind: str = "", item_cell: str | None = None) -> list_records.ListItem:
         """List 2495: write one open change of OWNER with a question of nate and no answer."""
         item = self.add("Check the change")
         the_list.save_item(list_records.item_store(MORTY.id), replace(item, producer=BOB.id))
@@ -823,7 +823,7 @@ class TheListTests(unittest.TestCase):
         path = lists / "change-review - runner.md"
         _ = path.write_text("## To review\n\n| # | Change | Verdict | Producer | Production | Item |\n"
                             + "| --- | --- | --- | --- | --- | --- |\n"
-                            + f"| C11 | A change | {verdict} | {OWNER.id} | {RUNNER.id} | {item.id} |\n")
+                            + f"| C11 | A change | {verdict} | {OWNER.id} | {RUNNER.id} | {item.id if item_cell is None else item_cell} |\n")
         question = {"question_id": "14ea165c", "text": "What no longer applies?", "delivery": None}
         _ = change_routing.delivery_path(reviews, path, "C11").write_text(json.dumps(
             {"handed_at": START.isoformat(), "question": question | ({"kind": kind} if kind else {})}))
@@ -873,6 +873,68 @@ class TheListTests(unittest.TestCase):
             with self.subTest(name=name):
                 orders = the_list.due_change_question_orders(store, replace(members, rows=rows), moment)
                 self.assertEqual([order.owner for order in orders], [owner])
+
+    def test_question_on_a_change_with_no_readable_item_gets_both_orders(self) -> None:
+        store = list_records.item_store(MORTY.id)
+        members = staff.snapshot()
+        mapped = producer_map.MappedProducer(BOB, RUNNER)
+        for cell, subject, found, producer in (("", "runner-C11", mapped, BOB.id),
+                                               ("", "runner-C11", producer_map.NO_ROW, MORTY.id),
+                                               ("L999", "L999", mapped, BOB.id)):
+            with self.subTest(cell=cell, producer=producer), tempfile.TemporaryDirectory() as folder:
+                errors = io.StringIO()
+                with patch.object(self, "root", Path(folder)):
+                    _ = self.change_question(item_cell=cell)
+                    reviews = self.root / "reviews"
+                sent: list[tuple[staff.StaffId, str, str]] = []
+
+                def record(recipient: staff.StaffRow, text: str, *, urgent: bool, once_key: str,
+                           sent: list[tuple[staff.StaffId, str, str]] = sent) -> None:
+                    self.assertTrue(urgent)
+                    self.assertTrue(text.startswith("URGENT: nate asked a question on change runner/C11 at "))
+                    sent.append((recipient.id, once_key, text))
+
+                receipts = Path(folder) / "receipts"
+                with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(reviews)}), redirect_stderr(errors),
+                      patch.object(the_list, "_question_receipts", return_value=receipts),
+                      patch.object(producer_map, "producer_for", return_value=found),
+                      patch.object(the_list, "_send_assignment_notice", side_effect=record)):
+                    for minutes in (10, 20, 60):
+                        with patch.object(the_list, "now", return_value=START + timedelta(minutes=minutes)):
+                            the_list.remind_unanswered_questions(store, members)
+                self.assertEqual([target for target, _, _ in sent], [OWNER.id, producer])
+                self.assertEqual(sorted(path.name for path in receipts.iterdir()),
+                                 [f"{subject}-14ea165c-owner", f"{subject}-14ea165c-producer"])
+                self.assertEqual("L999" in errors.getvalue(), cell == "L999")
+
+    def test_a_failed_change_read_does_not_stop_the_order_of_a_list_item(self) -> None:
+        item = self.add("Answer nate")
+        store = list_records.item_store(MORTY.id)
+        asked = question_record.Question("Q1", START.isoformat(), "Why did the run stop?")
+        lists = self.root / "change-review"
+        lists.mkdir()
+        self.enterContext(patch.dict(os.environ, {"CHANGE_REVIEW_DIR": str(lists)}))
+        moment = START + timedelta(minutes=10)
+        sent: list[staff.StaffId] = []
+
+        def record(recipient: staff.StaffRow, _text: str, *, urgent: bool, once_key: str) -> None:
+            self.assertTrue(urgent and once_key)
+            sent.append(recipient.id)
+
+        for number, name in enumerate(("damaged routes", "no time left"), 1):
+            with self.subTest(name=name):
+                sent.clear()
+                the_list.save_item(store, replace(list_records.load(MORTY.id, item.id),
+                                                  questions=(replace(asked, question_id=f"Q{number}"),)))
+                errors = io.StringIO()
+                fault = (patch.object(the_list, "due_change_question_orders", side_effect=TimeoutError("no time left"))
+                         if name == "no time left" else nullcontext())
+                _ = (store.folder() / list_settings.ROUTES_FILE).write_text("{damaged")
+                with (fault, redirect_stderr(errors), patch.object(the_list, "now", return_value=moment),
+                      patch.object(the_list, "_send_assignment_notice", side_effect=record)):
+                    the_list.remind_unanswered_questions(store, staff.snapshot())
+                self.assertEqual(sent, [RUNNER.id])
+                self.assertIn("the_list: changes: question reminder: ", errors.getvalue())
 
     def test_question_on_a_change_with_a_verdict_gets_no_order(self) -> None:
         _ = self.change_question(verdict=change_review.WITHDRAWN)
