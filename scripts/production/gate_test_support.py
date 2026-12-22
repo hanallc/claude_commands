@@ -742,7 +742,7 @@ class MergeGateFixture(unittest.TestCase):
             descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
             self.addCleanup(os.close, descriptor)
             _ = os.write(descriptor, b"+" * 31)
-            # List 2607: the fixture changes go on List items L1 and L2; the List lives under this case's root.
+            # Set the private staff paths for this case. The seed already has the List.
             with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
                 fixture_list_items(self.environment, 1, 2, 3, 4)
 
@@ -903,6 +903,8 @@ class MergeGateFixture(unittest.TestCase):
         for name in ("basedpyright", "uv", "ssh", "suite-python", "style_sync.py", "systemd-run", "send.py"):
             self.write(self.bin / name, PY_TOOL_STUB if name.endswith(".py") else TOOL_STUB)
             (self.bin / name).chmod(0o755)
+        with isolated_staff_file(Path(self.environment["STAFF_FILE"]), self.environment):
+            fixture_list_items(self.environment, 1, 2, 3, 4)
 
     def write(self, path: Path, content: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
