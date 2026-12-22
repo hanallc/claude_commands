@@ -48,7 +48,7 @@ from typing import BinaryIO, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from scripts.agents.remote import local_machine
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import FOR_YOU_QUERY, ActionStore
 from scripts.message import send_result
 from scripts.review_links.browser_test_support import MarionetteFirefox, firefox_probe_results, shared_firefox
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
@@ -1378,7 +1378,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         snapshot = review_page.build_snapshot(self.review_fixture().root)
         with patch.object(review_page.ReviewSnapshotCache, 'get', return_value=snapshot):
             for kind, show in (('', 'Closed'), ('', 'Waiting'), ('change', 'Validating'),
-                               ('investigations', 'Waiting'), ('response', 'Validating'), ('for-you', 'Validating')):
+                               ('investigations', 'Waiting'), ('response', 'Validating')):
                 with self.subTest(kind=kind, show=show):
                     query = urlencode({'state': show, 'type': kind})
                     reply = self.request(review_page.PAGE_PATH+'?'+query)
@@ -1407,14 +1407,14 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             index=self.request(review_page.PAGE_PATH+'?index=1')
             self.assertEqual(index.status,200)
             self.assertEqual(json.loads(index.body)['version'],snapshot.version)
-            legacy_rows = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
-            self.assertIn(key, {entry['key'] for entry in legacy_rows})
-            self.assertTrue(all(entry['type'] != review_items.ReviewType.FOR_YOU for entry in legacy_rows))
-            current = self.request(review_page.PAGE_PATH+'?index=1&for-you=1')
-            self.assertEqual(current.status, 200)
-            current_rows = test_review_page.unpack_index(json.dumps(json.loads(current.body)['index']))
-            self.assertIn(action.key, {entry['key'] for entry in current_rows if entry['type'] == review_items.ReviewType.FOR_YOU})
-            self.assertEqual(legacy_rows, [entry for entry in current_rows if entry['type'] != review_items.ReviewType.FOR_YOU])
+            rows = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
+            self.assertIn(key, {entry['key'] for entry in rows})
+            self.assertNotIn(action.key, {entry['key'] for entry in rows})
+            for query in ('?type=for-you&show=open', '?' + urlencode({'item': action.key}),
+                          '?' + urlencode({'body': action.key, 'view': 'card'})):
+                with self.subTest(query=query):
+                    link = self.request(review_page.PAGE_PATH + query)
+                    self.assertEqual((link.status, link.headers['location']), (303, '/console/' + FOR_YOU_QUERY))
             card=self.request(review_page.PAGE_PATH+'?'+urlencode({'body':key}))
             self.assertEqual(card.status,200)
             self.assertIn(b'data-review-form',card.body)
@@ -1988,11 +1988,10 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertNotIn(b'data-filter-value="change"', shell.body)
             embedded = shell.body.split(b'data-review-index>', 1)[1].split(b'</script>', 1)[0]
             self.assertEqual({entry['key'] for entry in test_review_page.unpack_index(embedded.decode())}, {question})
-            for query in ('?index=1', '?index=1&for-you=1'):
-                index = self.request(review_page.PAGE_PATH + query)
-                self.assertEqual(index.status, 200)
-                entries = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
-                self.assertEqual({entry['key'] for entry in entries}, {question})
+            index = self.request(review_page.PAGE_PATH + '?index=1')
+            self.assertEqual(index.status, 200)
+            entries = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
+            self.assertEqual({entry['key'] for entry in entries}, {question})
             link = self.request(review_page.PAGE_PATH + '?' + urlencode({'item': key}))
             self.assertEqual((link.status, link.headers['location']), (303, review_page.card_url(key)))
             lookup = self.request(review_page.PAGE_PATH + '?' + urlencode({'filed': key}))
@@ -2029,7 +2028,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                         response = connection.getresponse()
                         wire = response.read()
                         self.assertEqual(response.getheader('Content-Encoding') == 'gzip', compressed)
-                        self.assertEqual(gzip.decompress(wire) if compressed else wire, snapshot.legacy_index.body)
+                        self.assertEqual(gzip.decompress(wire) if compressed else wire, snapshot.full_index.body)
                     finally:
                         connection.close()
 

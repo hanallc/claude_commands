@@ -202,12 +202,12 @@ The card says `The running revision is unknown.` when it cannot identify the run
 If the action store read fails and there is no saved action count, the server returns `available: false` and omits the count.
 
 The shell reads `/console/for-you.json` through the shared reader.
-The response contains the complete count and at most two open action entries.
+The response gives the Needs me count and identifies unavailable sources.
 The Studio menu entry and the phone header show one Needs me count (List 3193).
-The count adds `count`, `go_count` and `needs_me_count` from the response.
+See the Studio count rules in `review-links.md`.
 A row that stops work now leaves the count at the press, and stays out until a new read confirms the result.
 The collapsed desktop rail keeps the icon and badge.
-The response entries and the phone header link open the Studio at `#show=needs-me`.
+The phone header link opens the Studio at `#show=needs-me`.
 An old `?page=for-you` link opens the same place and keeps the saved locations of other pages.
 The Needs me rows that stop work now show each open action.
 Copy writes the command to the clipboard and leaves the action open.

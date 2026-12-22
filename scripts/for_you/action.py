@@ -367,14 +367,6 @@ class ActionStore:
             return self._write(replace(record, status="done", updated_at=now, completed_at=now, evidence=evidence))
 
 
-def review_place(key: str = "") -> str:
-    """Link to the open actions or select one action."""
-    fields = {"type": "for-you", "show": "open"}
-    if key:
-        fields["item"] = key
-    return REVIEW_PATH + "?" + urlencode(fields)
-
-
 def card_url() -> str:
     """Return the absolute URL of the For you page."""
     from scripts.review_links import review_link

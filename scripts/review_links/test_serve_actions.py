@@ -38,7 +38,7 @@ from xml.etree import ElementTree
 from scripts.aws_target import aws_page
 from scripts.agents.remote import local_machine
 from scripts.build_queue import memory_feed
-from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, review_place
+from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
@@ -2241,7 +2241,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_needs_me_rows_and_count_follow_the_snapshot(self) -> None:
         snapshot = for_you.ForYouSnapshot((self.for_you_fixture_row(),), ())
         with (patch.object(for_you, "read_for_console", return_value=snapshot) as read,
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 1, "entries": []}) as payload):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 1}) as payload):
             evaluate = self.open_for_you_browser()
             evaluate(r"""
 (async()=>{
@@ -2251,7 +2251,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 })();
 """)
             read.return_value = for_you.ForYouSnapshot((), ())
-            payload.return_value = {"available": True, "count": 0, "entries": []}
+            payload.return_value = {"available": True, "count": 0}
             evaluate(r"""
 (async()=>{
  actionFrame.contentWindow.dispatchEvent(new Event('focus'));
@@ -2435,45 +2435,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 })();
 """)
 
-    def test_review_records_signed_for_you_completion_once(self) -> None:
-        case = self.review_fixture()
-        store = ActionStore()
-        action = store.add(title='Restore GitHub access', command='github-warmup', machine='natedev',
-                           cwd='/fixture', requested_by=case.fixture.unit.id, reason='The login needs your browser.',
-                           waits='The release check', concerns='admin-console', dedupe_key='github-access')
-        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
-        self.addCleanup(cache.close)
-        snapshot = cache.get()
-        self.assertIn(b'<code>github-warmup</code>', snapshot.body(action.key))
-        self.assertIn(b'<dt>Unit</dt>', snapshot.body(action.key))
-        self.assertNotIn(b'<dt>Requester</dt>', snapshot.body(action.key))
-        self.assertNotIn(b'<dt>Item</dt>', snapshot.body(action.key))
-        request = case.card_body(snapshot, action.key, 'done', 'These words are not a completion note.')
-        with (patch.object(self.server, 'review_cache', cache),
-              patch.object(self.server, 'delivery_status', case.status)):
-            status, reply = self.post(review_page.PAGE_PATH, request.replace('token=', 'token=wrong'))
-            self.assertEqual(status, 400, reply)
-            self.assertEqual(store.get(action.key), action)
-            with patch.object(atomic_file, 'sync_folder', side_effect=OSError('The action directory sync failed.')):
-                status, reply = self.post(review_page.PAGE_PATH, request)
-            self.assertEqual(status, 200, reply)
-            result = cast(dict[str, object], json.loads(reply))
-            self.assertEqual(result['state'], 'Done')
-            self.assertIs(result['words_saved'], False)
-            completed = store.get(action.key)
-            self.assertEqual(completed.status, 'done')
-            self.assertTrue(completed.completed_at)
-            self.assertEqual(completed.evidence, 'Marked Done in Review.')
-            with patch.object(ActionStore, 'mark_done', side_effect=AssertionError('Done must not write again.')):
-                status, reply = self.post(review_page.PAGE_PATH, request)
-            self.assertEqual(status, 200, reply)
-            result = cast(dict[str, object], json.loads(reply))
-            self.assertEqual(result['state'], 'Done')
-            self.assertIs(result['words_saved'], False)
-            self.assertEqual(store.get(action.key), completed)
-        with self.assertRaises(LookupError):
-            _ = cache.get().body(action.key)
-
     def test_for_you_uses_the_review_target_for_an_aliased_list(self) -> None:
         _ = change_page.console_folder(self.root)
         keeper = self.configure_list_keeper()
@@ -2601,140 +2562,6 @@ const until=async(test,message)=>{
 """}))
             self.assertEqual(answer["value"], "The Studio opened item 2403 and restored focus.")
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_review_for_you_shows_requester_roles_and_opens_the_item(self) -> None:
-        _ = change_page.console_folder(self.root)
-        producer = self.configure_list_keeper()
-        showrunner = fixture_member("showrunner", name="sdlc")
-        unit = fixture_member("unit", name="admin-console", parent=showrunner.id)
-        _ = write_config_fixture(conf.path("producer_map"), f"{showrunner.id}={producer.id}\n")
-        _ = the_list.add(producer.id, "For you card names the requester", owner=unit.id, source="nate",
-                         number=2403, changes={})
-        _ = the_list.add(producer.id, "An unrelated item", owner=unit.id, source="nate", changes={})
-        store = ActionStore()
-        expected = (
-            (unit, ("Unit", "Showrunner", "Producer", "Item"), (unit.name, showrunner.name, producer.name)),
-            (showrunner, ("Showrunner", "Producer"), (showrunner.name, producer.name)),
-            (producer, ("Producer",), (producer.name,)),
-        )
-        keys: list[str] = []
-        for requester, _, _ in expected:
-            record = store.add(title="Confirm the requester layout", machine="natedev",
-                               command="yes (type in the admin-console tab)", cwd="/fixture/admin-console",
-                               requested_by=requester.id, reason="Check the requester line before implementation.",
-                               waits="For you card update", concerns="Review", dedupe_key="requester-layout",
-                               item=ActionListItem(2403) if requester == unit else NoActionListItem.ABSENT)
-            keys.append(record.key)
-
-        snapshot = review_page.build_snapshot(self.root)
-        for key, (_, labels, names) in zip(keys, expected, strict=True):
-            with self.subTest(labels=labels):
-                body = snapshot.body(key)
-                metadata = re.search(rb'<dl class="page-state">.*?</dl>', body)
-                assert metadata is not None
-                rows = ElementTree.fromstring(metadata[0])
-                self.assertEqual([field.text for field in rows.findall("dt")],
-                                 ["Asked at", "Machine", "Working directory", *labels, "Waiting work",
-                                  "Completion"])
-                values = rows.findall("dd")
-                self.assertEqual(["".join(field.itertext()) for field in values[3:3+len(names)]], list(names))
-                if "Item" in labels:
-                    link = values[6].find("a")
-                    assert link is not None
-                    self.assertEqual((link.text, link.get("aria-haspopup")), ("#2403", "dialog"))
-                else:
-                    self.assertIsNone(rows.find(".//a"))
-
-        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
-        browser = MarionetteFirefox(self.root.parent)
-        self.addCleanup(browser.close)
-        url = f"http://127.0.0.1:{self.port}{review_place(keys[0])}"
-        with browser.single_origin_page(url, 1440, 900, dark=True):
-            browser.wait_for_load(url)
-            answer = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": """
-const done=arguments[0];
-const until=async(test,message)=>{
- const end=performance.now()+5000;
- while(!test()){
-  if(performance.now()>=end) throw new Error(message);
-  await new Promise(resolve=>requestAnimationFrame(resolve));
- }
-};
-(async()=>{
- const dialog=document.getElementById('review-bug-dialog'), frame=dialog.querySelector('iframe');
- const findLink=()=>document.querySelector('.review-panel.for-you [data-review-item-link]');
- await until(findLink,'The Review card did not show the item link.');
- const link=findLink(), place=location.href;
- link.focus();
- link.click();
- await until(()=>dialog.open && frame.contentDocument?.querySelector(
-  '[data-number="2403"] .list-toggle[aria-expanded="true"]'),'The List item did not open.');
- const rows=[...frame.contentDocument.querySelectorAll('[data-list-item]:not([hidden])')]
-  .map(row=>row.dataset.number);
- if(rows.length!==1 || rows[0]!=='2403' || location.href!==place)
-  throw new Error('The popup must show only item 2403 and keep the Review address.');
- dialog.querySelector('[data-close]').click();
- await until(()=>!dialog.open && document.activeElement===link,'Close did not restore focus.');
-})().then(()=>done('Opened item 2403 and restored focus.'),error=>done(String(error)));
-"""}))
-            self.assertEqual(answer["value"], "Opened item 2403 and restored focus.")
-
-            for keep_link in (True, False):
-                opened = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
-                    "args": [], "script": """
-const done=arguments[0], dialog=document.getElementById('review-bug-dialog');
-const link=document.querySelector('.review-panel.for-you [data-review-item-link]');
-link.setAttribute('data-focus-test-origin','');
-link.focus();
-link.click();
-const end=performance.now()+5000;
-function check(){
- if(dialog.open && dialog.querySelector('iframe').contentDocument?.querySelector(
-  '[data-number="2403"] .list-toggle[aria-expanded="true"]')) done(true);
- else if(performance.now()>=end) done(false);
- else requestAnimationFrame(check);
-}
-check();
-"""}))
-                self.assertIs(opened["value"], True)
-                if not keep_link:
-                    (list_records.folder(producer.id) / "L2403.md").unlink()
-                _ = store.add(title="Confirm the requester layout", machine="natedev", command="yes",
-                              cwd="/fixture/admin-console", requested_by=unit.id,
-                              reason="The action with the link changed." if keep_link else "The List item is gone.",
-                              waits="For you card update", concerns="Review", dedupe_key="requester-layout",
-                              item=ActionListItem(2403))
-                self.server.review_cache.invalidate()
-                self.server.review_cache.synchronize()
-                refreshed = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
-                    "args": [keys[0], keep_link], "script": """
-const [key,keepLink,done]=arguments;
-const until=async(test,message)=>{
- const end=performance.now()+5000;
- while(!test()){
-  if(performance.now()>=end) throw new Error(message);
-  await new Promise(resolve=>requestAnimationFrame(resolve));
- }
-};
-(async()=>{
- const findRow=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
- const findLink=()=>findRow()?.querySelector('.review-panel.for-you [data-review-item-link]');
- const origin=document.querySelector('[data-focus-test-origin]');
- const dialog=document.getElementById('review-bug-dialog'),frame=dialog.querySelector('iframe');
- if(!origin || !dialog.open) throw new Error('The item dialog must open before refresh.');
- document.dispatchEvent(new Event('visibilitychange'));
- const reason=keepLink ? 'The action with the link changed.' : 'The List item is gone.';
- await until(()=>findRow()?.querySelector('.review-panel.for-you')?.textContent.includes(reason),
-             'The Review card did not refresh.');
- if(!dialog.open || origin.isConnected || Boolean(findLink())!==keepLink)
-  throw new Error('The card must refresh behind the open dialog.');
- frame.contentDocument.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape'}));
- await until(()=>!dialog.open && document.activeElement===(keepLink ? findLink() : findRow()),
-             'Escape did not restore focus to the refreshed card.');
-})().then(()=>done('Focus restored after refresh.'),error=>done(String(error)));
-"""}))
-                self.assertEqual(refreshed["value"], "Focus restored after refresh.")
-
     def test_for_you_badge_keeps_open_actions_when_one_record_is_bad(self) -> None:
         store = ActionStore()
         action = store.add(title='Restore GitHub access', command='github-warmup', machine='natedev',
@@ -2747,14 +2574,14 @@ const until=async(test,message)=>{
                                             probes=rebuild_row.RunningSystemProbes(natedev=True, mac=True))
         with patch.object(rebuild_row, 'read', return_value=current):
             response = self.request('/console/for-you.json')
+            entry, = for_you.read_for_console().open_rows
         self.assertEqual(response.status, 200)
         payload = cast(console.ForYouPayload, json.loads(response.body))
         self.assertIs(payload['available'], True)
         assert payload['available'] is True
         self.assertEqual(payload['count'], 1)
         self.assertEqual(payload.get('unavailable'), ['action bad.json'])
-        entry, = payload['entries']
-        self.assertEqual((entry['key'], entry['title']), (action.key, action.title))
+        self.assertEqual((entry.key, entry.title), (action.key, action.title))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
     def test_needs_me_keeps_the_badge_stale_until_a_complete_read(self) -> None:
@@ -2921,22 +2748,21 @@ const until=async(test,message)=>{
         key = 'page-owner/C1'
 
         def shown() -> set[str]:
-            page = self.request(review_place())
+            page = self.request(review_page.PAGE_PATH)
             self.assertEqual(page.status, 200)
             embedded = page.body.decode().split('data-review-index>', 1)[1].split('</script>', 1)[0]
             cards = test_review_page.unpack_index(embedded)
-            self.assertEqual({(card['key'], card['title']) for card in cards
-                              if card['type'] == review_items.ReviewType.FOR_YOU}, {(action.key, action.title)})
-            reply = self.request(review_place() + '&index=1&for-you=1')
+            self.assertNotIn(action.key, {card['key'] for card in cards})
+            reply = self.request(review_page.PAGE_PATH + '?index=1')
             self.assertEqual(reply.status, 200)
             payload = test_review_page.unpack_index(json.dumps(json.loads(reply.body)['index']))
             keys = {entry['key'] for entry in payload}
-            self.assertEqual({card['key'] for card in cards}, keys, 'The For you page must use the current index.')
+            self.assertEqual({card['key'] for card in cards}, keys, 'Review must use the current index.')
             return keys
 
         with patch.object(self.server, 'review_cache', cache):
             before = shown()
-            self.assertIn(action.key, before)
+            self.assertNotIn(action.key, before)
             self.assertNotIn(key, before)
             _ = case.file_list_handoff(keeper)
             cache.start()
@@ -2945,7 +2771,7 @@ const until=async(test,message)=>{
             self.assertEqual(shown(), before)
 
     def test_for_you_json_reads_global_actions_without_caching_the_response(self) -> None:
-        payload: console.ForYouPayload = {"available": True, "count": 0, "entries": []}
+        payload: console.ForYouPayload = {"available": True, "count": 0}
         with patch.object(console, "for_you_payload", return_value=payload) as read:
             status, headers, body = self.head("/console/for-you.json")
         self.assertEqual(status, 200)
@@ -3022,7 +2848,7 @@ const until=async(test,message)=>{
         for machine in rebuild_row.MACHINES:
             with self.subTest(machine=machine):
                 with patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root.parent / f"actions-{machine}")}):
-                    action = ActionStore().add(
+                    _ = ActionStore().add(
                         title="Restore access", command="github-warmup", machine=machine, cwd="/fixture",
                         requested_by="staff-fixture", reason="Access is required.", waits="Release",
                         concerns="console", dedupe_key="restore-access")
@@ -3034,7 +2860,6 @@ const until=async(test,message)=>{
                 self.assertIs(payload["available"], True)
                 assert payload["available"] is True
                 self.assertEqual((payload["count"], payload.get("partial")), (1, True))
-                self.assertEqual([entry["key"] for entry in payload["entries"]], [action.key])
                 self.assertEqual(json.loads(count.body),
                                  {"available": True, "count": 1, "other_count": 1, "rebuild_machines": []})
                 self.assertIn("rebuild observed needs:", log.getvalue())
@@ -3080,7 +2905,6 @@ const until=async(test,message)=>{
                 self.assertIs(payload["available"], True)
                 assert payload["available"] is True
                 self.assertEqual((payload["count"], payload.get("partial")), (1, True))
-                self.assertEqual([entry["key"] for entry in payload["entries"]], [f"rebuild/{other}"])
                 count_payload = cast(dict[str, object], json.loads(count.body))
                 self.assertEqual((count_payload["available"], count_payload["count"], count_payload["rebuild_machines"]),
                                  (True, 1, [other]))
@@ -3113,10 +2937,8 @@ const until=async(test,message)=>{
         self.assertEqual(reply.status, 200)
         payload = cast(dict[str, object], json.loads(reply.body))
         self.assertEqual((payload.get("available"), payload.get("count"), payload.get("stale")), (True, 1, True))
-        entries = cast(list[dict[str, object]], payload["entries"])
-        self.assertEqual([entry["key"] for entry in entries], ["rebuild/mac"])
 
-    def test_review_has_the_rebuild_card_named_by_the_stale_for_you_route(self) -> None:
+    def test_stale_count_keeps_the_rebuild_row(self) -> None:
         case = self.review_fixture()
         config = conf.path("statusline")
         cache = case.root.parent / "rebuild-comparison"
@@ -3130,16 +2952,13 @@ const until=async(test,message)=>{
         _ = rebuild_row.changes_path(cache).write_text(json.dumps({"mac": asdict(mac)}), encoding="utf-8")
         with patch.object(subprocess, "run", side_effect=AssertionError("The reader ran a command.")):
             reply = self.request("/console/for-you.json")
-            snapshot = review_page.build_snapshot(case.root)
+            rows = for_you.read_for_console().open_rows
         self.assertEqual(reply.status, 200)
         payload = cast(dict[str, object], json.loads(reply.body))
-        entries = cast(list[dict[str, str]], payload["entries"])
-        key = entries[0]["key"]
-        self.assertEqual((key, payload["stale"]), ("rebuild/mac", True))
-        self.assertIn(key, snapshot.records)
-        self.assertIn(b"Rebuild mac", snapshot.body(key))
+        self.assertEqual(([row.key for row in rows], payload["stale"]), (["rebuild/mac"], True))
+        self.assertIn("Rebuild mac", for_you_page.card(rows[0]))
 
-    def test_review_and_notifier_keep_the_same_actions_when_staff_is_unreadable(self) -> None:
+    def test_needs_me_and_notifier_keep_the_same_actions_when_staff_is_unreadable(self) -> None:
         case = self.review_fixture()
         config = conf.path("statusline")
         cache = case.root.parent / "rebuild-comparison"
@@ -3155,17 +2974,13 @@ const until=async(test,message)=>{
         with (patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Fixture staff failure.")),
               patch.object(subprocess, "run", side_effect=AssertionError("The reader ran a command."))):
             reply = self.request("/console/for-you.json")
-            snapshot = review_page.build_snapshot(case.root)
+            snapshot = for_you.read_for_console()
         self.assertEqual(reply.status, 200)
         payload = cast(dict[str, object], json.loads(reply.body))
-        entries = cast(list[dict[str, str]], payload["entries"])
-        keys = {entry["key"] for entry in entries}
+        keys = {row.key for row in snapshot.open_rows}
         self.assertEqual((payload["count"], keys), (2, {action.key, "rebuild/mac"}))
-        self.assertEqual({key for key, item in snapshot.records.items() if item.type == review_items.ReviewType.FOR_YOU},
-                         keys)
-        self.assertIn(b"Rebuild mac", snapshot.body("rebuild/mac"))
-        self.assertIn(b"Restore access", snapshot.body(action.key))
-        self.assertIn("staff: Fixture staff failure.", snapshot.action_notices)
+        self.assertIn("staff", cast(list[str], payload["unavailable"]))
+        self.assertIn("Fixture staff failure.", [failure.reason for failure in snapshot.unavailable])
 
     def test_mac_status_line_renders_the_cached_reason_from_the_count_route(self) -> None:
         configuration = conf.path("statusline")

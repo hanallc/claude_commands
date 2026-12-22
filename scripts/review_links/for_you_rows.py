@@ -160,7 +160,6 @@ class ForYouRow:
     completion: Literal["manual", "automatic"]
     evidence: str
     requests: tuple[RebuildRequest, ...] = ()
-    updated_at: str = ""
     requester_reference: str = ""
     running_revision: str = ""
     card_kind: CardKind = MANUAL_CARD

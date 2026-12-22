@@ -784,52 +784,24 @@ def icon_svg(name: str) -> str:
     return page_frame.icon_svg(name)
 
 
-class ForYouEntry(TypedDict):
-    """One short action entry with a console card link."""
-
-    key: str
-    kind: str
-    title: str
-    command: str
-    machine: str
-    requested_by: str
-    href: str
-
-
-class CompleteForYouPayload(TypedDict):
-    """The confirmed count and at most two open entries."""
+class StudioCount(TypedDict):
+    """Report the Studio count and any sources that failed."""
 
     available: Literal[True]
     count: int
-    entries: list[ForYouEntry]
+    stale: NotRequired[bool]
+    partial: NotRequired[bool]
+    kept_parts: NotRequired[tuple[for_you.ForYouCountPart, ...]]
     unavailable: NotRequired[list[str]]
 
 
-class StaleForYouPayload(TypedDict):
-    """The stale count and at most two open entries."""
 
-    available: Literal[True]
-    count: int
-    stale: Literal[True]
-    kept_parts: tuple[for_you.ForYouCountPart, ...]
-    entries: list[ForYouEntry]
-    unavailable: NotRequired[list[str]]
-
-
-class PartialForYouPayload(StaleForYouPayload):
-    """The count that includes an incomplete source read."""
-
-    partial: Literal[True]
-
-
-class UnavailableForYouPayload(TypedDict):
-    """The console has no count to show."""
-
+class UnavailableStudioCount(TypedDict):
     available: Literal[False]
     unavailable: NotRequired[list[str]]
 
 
-type ForYouPayload = CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload | UnavailableForYouPayload
+type ForYouPayload = StudioCount | UnavailableStudioCount
 
 
 def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
@@ -850,7 +822,7 @@ def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
 
 
 def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPayload:
-    """Read the cards and count for the console."""
+    """Read the count for the console."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
     snapshot = for_you.read_for_console(delivery_status=delivery_status)
     count = snapshot.open_count
@@ -859,7 +831,6 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         if unavailable:
             return {"available": False, "unavailable": unavailable}
         return {"available": False}
-    # Use every open row for the count. The preview shows only the first two.
     actions = snapshot.open_rows
     questions = {(staff.StaffId(target.keeper), target.number) for row in actions if (target := row.question_target) is not None}
     studio = the_list.studio_count(count.value, questions, snapshot.members)
@@ -873,19 +844,14 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPay
         previous = count.affected_parts if isinstance(count, for_you.PartialOpenCount) else (
             count.kept_parts if isinstance(count, for_you.StaleOpenCount) else ())
         count = for_you.PartialOpenCount(total, (*previous, *missing))
-    entries: list[ForYouEntry] = []
-    for row in actions[:2]:
-        entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,
-                        "machine": row.machine, "requested_by": row.requested_by, "href": FOR_YOU_QUERY})
-    payload: CompleteForYouPayload | StaleForYouPayload | PartialForYouPayload
+    payload: StudioCount
     if isinstance(count, for_you.PartialOpenCount):
         payload = {"available": True, "count": total, "stale": True, "partial": True,
-                   "kept_parts": count.affected_parts, "entries": entries}
+                   "kept_parts": count.affected_parts}
     elif isinstance(count, for_you.StaleOpenCount):
-        payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts,
-                   "entries": entries}
+        payload = {"available": True, "count": total, "stale": True, "kept_parts": count.kept_parts}
     else:
-        payload = {"available": True, "count": total, "entries": entries}
+        payload = {"available": True, "count": total}
     if unavailable:
         payload["unavailable"] = unavailable
     return payload

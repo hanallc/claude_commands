@@ -11,28 +11,26 @@ import sys
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
 from typing import TYPE_CHECKING, cast
-from zoneinfo import ZoneInfo
 
 from scripts.production import list_records
 from scripts.for_you.action import (
-    PRICE_READ_REQUESTER, SERVICE_REQUESTER_KEYS, ActionClearCheck, ActionStore, ActionStoreError,
+    PRICE_READ_REQUESTER, ActionClearCheck, ActionStore, ActionStoreError,
     UserAction, action_id,
 )
 from scripts.direct import recorder_state
 from scripts.lib import atomic_file, conf, file_lock, tailscale
-from scripts.lib.user_zone import shown_time, user_zone
 from scripts.production import (
     change_routing, list_exchange, record_store, refused_actions, staff, update_registration,
 )
 from scripts.rebuild import need
-from scripts.review_links import page_frame, refusal_answer_index, review_items
+from scripts.review_links import page_frame, refusal_answer_index
 from scripts.review_links.for_you_rows import (
     AWS_PRICE_CARD, GITHUB_ACCESS_CARD as GITHUB_ACCESS_CARD, MANUAL_CARD, REBUILD_CARD,
     CardKind, ForYouRow as ForYouRow, RebuildRequest, Requesters, requester_chain as requester_chain,
@@ -246,7 +244,7 @@ def action_row(record: UserAction, requester: str, *, requesters: Requesters | N
     service = bool(kind.check)
     return ForYouRow(record.key, "action", record.title, record.command, record.machine, record.cwd,
                      requester, record.reason, record.waits, record.created_at, record.status, record.completion,
-                     record.evidence or record.withdraw_reason, updated_at=record.updated_at,
+                     record.evidence or record.withdraw_reason,
                      requester_reference=record.requested_by, card_kind=kind,
                      occurrence=f"{record.key}/{record.clear_revision()}",
                      decision=None if service else record.decision, tab="" if service else record.tab,
@@ -254,63 +252,6 @@ def action_row(record: UserAction, requester: str, *, requesters: Requesters | N
 
 
 OLD_REQUEST_AGE = timedelta(days=1)
-
-
-@dataclass(frozen=True)
-class RequestTime:
-    moment: datetime
-    label: str
-
-
-def requested_at(row: ForYouRow, zone: tzinfo) -> RequestTime | None:
-    """Use the original request time even after an update."""
-    moment = row.request_time(zone)
-    if moment is None:
-        return None
-    try:
-        return RequestTime(moment, shown_time(moment, zone, labeled=True))
-    except OverflowError:
-        return None
-
-
-def review_item(row: ForYouRow, members: staff.StaffSnapshot, *, zone: ZoneInfo | None = None) -> review_items.ReviewItem:
-    """Place one action in the shared Review table."""
-    requester = row.requester_reference or row.requested_by
-    owner = staff.StaffId(row.requested_by or 'Not recorded')
-    if requester in SERVICE_REQUESTER_KEYS:
-        owner = staff.StaffId(requester)
-    elif row.kind == 'action':
-        member = members.resolve_member_reference(requester)
-        if isinstance(member, staff.StaffRow):
-            owner = member.id
-            row = replace(row, requesters=Requesters(members))
-    elif row.requester_reference:
-        member = members.by_member_reference(row.requester_reference)
-        if member is not None:
-            owner = member.id
-    state = {'open': review_items.ReviewState.OPEN, 'done': review_items.ReviewState.DONE,
-             'withdrawn': review_items.ReviewState.DONE, 'unknown': review_items.ReviewState.WAITING}[row.status]
-    zone = zone or user_zone()
-    filed = review_items.moment(row.created_at, zone) if row.created_at else datetime.fromtimestamp(0, zone)
-    updated = review_items.moment(row.updated_at, zone) if row.updated_at else filed
-    actions = ('done',) if row.status == 'open' and row.completion == 'manual' else ()
-    identity = row.key[:15] if row.kind == 'action' else row.key
-    return review_items.ReviewItem(
-        row.key, identity, review_items.ReviewType.FOR_YOU, owner, owner, row.title, state,
-        review_items.ReviewTimes(filed, updated), (), actions, review_items.ForYouSource(row, _read_review_item),
-    )
-
-
-def _read_review_item(key: str, previous: ForYouRow, members: staff.StaffSnapshot) -> review_items.ReviewItem:
-    if previous.kind == 'action':
-        record = ActionStore().get(key)
-        requester = next((member.name for member in members.rows
-                          if record.requested_by in (member.id, member.current_session)), record.requested_by)
-        return review_item(action_row(record, requester), members)
-    for row in read(members=members).rows:
-        if row.key == key:
-            return review_item(row, members)
-    raise review_items.ReviewRecordMissing('This item is no longer on the list.')
 
 
 def action_card_kind(record: UserAction) -> CardKind:

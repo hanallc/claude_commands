@@ -316,7 +316,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts, "stored_weekly_quotas", return_value=quotas),
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0})):
             self.assertEqual(nav(), {"level": "urgent", "name": "Urgent: 4% left"})
             for body in ("quota_account=codex1&quota_level=urgent",
                          "quota_account=codex1&quota_account=claude1&quota_level=urgent&quota_reset=",
@@ -359,7 +359,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(reply.status, 200)
                     payload = cast(dict[str, object], json.loads(reply.body))
                     self.assertEqual({key: value for key, value in payload.items() if key != "alerts"}, {
-                        "available": True, "count": 0, "entries": [],
+                        "available": True, "count": 0,
                         "accounts_quota": {"level": "none", "name": ""},
                     })
                     form = urlencode({"quota_account": "codex1", "quota_level": "urgent",
