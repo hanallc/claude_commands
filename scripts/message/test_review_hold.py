@@ -22,7 +22,7 @@ from typing import Callable, TextIO, cast, final, override
 import unittest
 from unittest import mock
 
-from scripts.lib import process_stop
+from scripts.lib import conf, process_stop
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold
 from scripts.production import staff
@@ -973,6 +973,17 @@ class MessageKeyTests(unittest.TestCase):
         del fresh["two"]
         fresh["one"] = {"last": {}}
         review_hold.write_message_keys(self.root, fresh)
+        self.assertFalse(self.changes.exists())
+        self.assertEqual(json.loads(self.base.read_bytes()), fresh)
+
+    def test_install_without_a_join_limit_keeps_existing_changes(self) -> None:
+        records = self.read()
+        records["new"] = {"last": {}}
+        review_hold.write_message_keys(self.root, records)
+        with mock.patch.object(conf, "read", side_effect=conf.Unusable("install")):
+            fresh = cast(dict[str, object], review_hold.read_message_keys(self.root, require_readable=True))
+            self.assertEqual(fresh["new"], records["new"])
+            review_hold.write_message_keys(self.root, fresh)
         self.assertFalse(self.changes.exists())
         self.assertEqual(json.loads(self.base.read_bytes()), fresh)
 
