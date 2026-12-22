@@ -8,6 +8,7 @@ from collections.abc import Generator
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from typing import cast, override
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -552,6 +553,20 @@ done_when_length: "0"
         self.store.write(item.id, *format_record(self.store.read(item.id)))
         log = records.load(KEEPER, item.id).log
         self.assertEqual([row.row for row in loaded.queue_map if settings.row_open(row, log)], ["open"])
+
+    def test_route_changes_apply_to_one_family_at_a_time(self) -> None:
+        folder = records.folder(KEEPER)
+        for family in settings.Family:
+            with self.subTest(family=family):
+                sources: list[Path] = []
+                settings.write_routes(folder, {family: settings.Route.MOVED})
+                self.assertTrue(settings.is_moved(family, sources=sources))
+                self.assertEqual(sources, [folder / ".routes.json"])
+                for other in settings.Family:
+                    if other != family:
+                        self.assertFalse(settings.is_moved(other))
+                settings.write_routes(folder, {family: settings.Route.SOURCE})
+                self.assertFalse(settings.is_moved(family))
 
     def test_shown_step(self) -> None:
         item = self.fixture.add(changes={"state": records.ItemState.WORKING})

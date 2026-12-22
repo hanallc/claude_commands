@@ -1200,6 +1200,12 @@ def _claim_submission_delivery(address: review_submissions.SubmissionAddress, st
             review_submissions.clear_initial_delivery(address)
             return SubmissionDeliveries(assignee=copy)
         row, path = saved.request_id, saved.original_path
+        # Keep a claim from before the move. Start a new claim on the registered item.
+        if (isinstance(saved.record, update_registration.QuestionRecord)
+                and update_registration.list_question_path(saved.path) and path != saved.path
+                and not update_registration.list_question_path(path)
+                and not change_routing.delivery_path(status.root, path, row).is_file()):
+            path = saved.path
         if path == saved.path and saved.owner != saved.recipient_id:
             path = status.previous_submission_source(row, path)
         placeholder = change_page.ReviewPage(path, path.parent, (row,), '')
