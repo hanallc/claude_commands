@@ -10844,15 +10844,17 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
     waiting = {id(item) for item in state.messages}
     for message in messages:
         operation_deadline.check()
-        if is_delivery_notice(message.key):
+        notice = is_delivery_notice(message.key)
+        removed = (missing and id(message) in waiting and (notice or bool(message.message_id))
+                   and not message.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:")))
+        if notice and not removed:
             continue
         recipients, _ = director_notice_recipients((message,), membership)
         recipients = [identity for identity in recipients if membership.by_id(identity) is not None]
         shown_sender = ""
-        if (missing and message.message_id and id(message) in waiting
-                and not message.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:"))):
+        if removed:
             shown_sender = message.sender or "unknown sender"
-            if not recipients:
+            if notice or not recipients:
                 try:
                     recipients = [staff.require_duty_holder(membership, staff.Duty.MESSAGE_OWNER_NOTICES).id]
                 except staff.StaffRefused:
@@ -10869,11 +10871,12 @@ def delay_notice_attempted(state: KeyState) -> bool:
     return bool(state.get("delay_notice_attempted") or state.get("once_accepted") or state.get("once_confirmed"))
 
 
-def delay_notice_body(receiver: str, text: str, succeeded: bool, *, shown_sender: str = "") -> str:
+def delay_notice_body(receiver: str, text: str, succeeded: bool, *, shown_sender: str = "",
+                      message_id: str = "") -> str:
     preview = " ".join(text.split()[:10])[:120]
     if shown_sender:
-        return (f"“{preview}” A removed staff member was the intended recipient. The recipient has no staff record. "
-                f"The message from {shown_sender} was not delivered. "
+        return (f"A removed staff member ({receiver}) missed {message_id}. Contact the producer. "
+                f"“{preview}” The recipient has no staff record. The message from {shown_sender} was not delivered. "
                 "It stays saved. The worker will send it if the recipient returns.")
     status = (f"The retry succeeded for {receiver}." if succeeded else
               f"Delivery to {receiver} missed the release time. The message entered recovery.")
@@ -10890,7 +10893,8 @@ def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succe
                 return
             if not shown_sender:
                 states.setdefault(key, {"last": {}})["delay_notice_attempted"] = True
-    body = delay_notice_body(receiver, text, bool(succeeded), shown_sender=shown_sender)
+    body = delay_notice_body(receiver, text, bool(succeeded), shown_sender=shown_sender,
+                             message_id=key.removeprefix("group-delay:"))
     summary = ("Recipient has no staff record" if shown_sender else
                "Delivery retry succeeded" if succeeded else "Grouped message delivery failed")
     result = send(Options(RosterLookup(address), "send.py", summary,

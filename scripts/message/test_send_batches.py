@@ -1949,7 +1949,7 @@ class SendTests(SendFixture):
         absent = ("removed sender", "present first", "partial first", "two holders")
         for case in ("sender", "legacy", "already late", "shutdown", *absent, "refused",
                      "accepted", "incomplete", "shared receipt", "expired", "mixed",
-                     "group-delay:", "missing-recipient:", "stop"):
+                     "group-delay:", "missing-recipient:", "stop", "one address", "three addresses"):
             with self.subTest(case=case):
                 self.relayed.clear()
                 shown = "shutdown" if case == "shutdown" else "fixture · unit director"
@@ -1981,9 +1981,44 @@ class SendTests(SendFixture):
                 write_text_atomic(key.state_path, saved)
                 with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
                     if case.endswith(":"):
-                        send.report_overdue_messages(key)
+                        with mock.patch.dict(self.staff_rows, recipient=producer):
+                            send.report_overdue_messages(key)
                         self.assertEqual(self.relayed, [])
                         self.assertNotIn(f"group-delay:{case}", send.read_key_states())
+                        send.report_overdue_messages(key)
+                        send.report_overdue_messages(key)
+                        self.assertEqual(len(self.relayed), 1)
+                        escalation, = self.relayed
+                        self.assertEqual(escalation.to, f"uds:{self.root / 'owner.sock'}")
+                        self.assertEqual(escalation.key, f"group-delay:{case}")
+                        self.assertTrue(send.once_accepted(f"group-delay:{case}"))
+                        continue
+                    if case in ("one address", "three addresses"):
+                        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+                        groups: dict[str, list[dict[str, object]]] = {}
+                        for index in range(3):
+                            address = "removed" if case == "one address" else f"gone-{index}"
+                            groups.setdefault(address, []).append(dict(
+                                item, message_id=f"{address}-{index}", key=f"report:{index}",
+                                key_recipient=f"staff:{address}"))
+                        for address, group in groups.items():
+                            target = review_hold.BatchRecipientKey(address)
+                            record = cast(dict[str, object], json.loads(saved))
+                            record["messages"] = group
+                            write_text_atomic(target.state_path, json.dumps(record))
+                            send.report_overdue_messages(target)
+                        self.assertEqual(len(self.relayed), 3)
+                        with repeat_guard.sender_record(self.root / "repeats", "send.py") as path:
+                            guard = repeat_guard.decode(path.read_text())
+                        for index, delivered_notice in enumerate(self.relayed):
+                            address = "removed" if case == "one address" else f"gone-{index}"
+                            opening = " ".join(delivered_notice.text.split()[:10])
+                            self.assertIn(f"({address})", opening)
+                            self.assertIn(f"{address}-{index}", opening)
+                            self.assertIn("Contact the producer", opening)
+                            self.assertEqual(delivered_notice.to, f"uds:{self.root / 'fixture.sock'}")
+                            self.assertIn(str(item["text"]), delivered_notice.text)
+                            self.assertIn(repeat_guard.digest("literal-v2\0" + delivered_notice.text), guard.floods)
                         continue
                     if case in ("present first", "partial first", "two holders"):
                         rows = tuple(self.staff_rows.values())

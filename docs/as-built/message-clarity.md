@@ -116,14 +116,18 @@ The deadline is one interval after the release time.
 Director groups use `session_batch_minutes`. Producer groups use `producer_batch_minutes`.
 At each retry, the worker checks each message with a deadline.
 The worker delivers older messages without a deadline and sends no late notice for them.
-It sends no late notice for another delivery notice.
+The worker skips saved delivery notices unless the recipient of an open group has no staff record.
+In that case, the worker sends one notice to the current holder of `MESSAGE_OWNER_NOTICES`.
+The worker records a separate receipt for each saved notice after acceptance.
 For a usual late notice, the worker records one attempt before it sends the notice.
 A refusal or hold ends that attempt. The worker continues to retry the original message.
 If the sender has no staff row, the worker saves no attempt and checks again on the next retry.
 
 For an ordinary open message with an ID, the worker checks the complete staff list.
 If neither the staff ID nor the current session matches, the worker sends “Recipient has no staff record”.
-The notice names the sender and says that the message stays saved for delivery if the recipient returns.
+The notice starts with the recipient address, the message ID and the instruction to contact the producer.
+The worker includes the first ten words of the message and names the sender.
+The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 If the worker cannot find exactly one holder, it checks again on the next retry.
 The worker records this notice after acceptance. A stop before acceptance permits another attempt.
