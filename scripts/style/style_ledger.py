@@ -3885,8 +3885,12 @@ class Ledger:
     def footprint_roots(self, commits: tuple[str, ...]) -> tuple[str, ...]:
         """Return local root candidates used by the existing footprint readers, once for each commit set."""
         if commits not in self._footprint_roots:
-            self._footprint_roots[commits] = tuple(sorted({str(parent) for commit in commits for path in self._tip(commit).blobs
-                                                           if path.endswith(".rs") for parent in PurePosixPath(path).parents}))
+            if self._ticket_writer is not None:
+                paths = [path for commit in commits for path in self._tip(commit).blobs]
+                self._footprint_roots[commits] = tuple(cast(list[str], _decision(self._ticket_writer, "search-roots", paths)))
+            else:
+                self._footprint_roots[commits] = tuple(sorted({str(parent) for commit in commits for path in self._tip(commit).blobs
+                                                               if path.endswith(".rs") for parent in PurePosixPath(path).parents}))
         return self._footprint_roots[commits]
 
     def record_finding_sources(self, commits: tuple[str, ...], blobs: tuple[str, ...]) -> None:

@@ -1822,6 +1822,20 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         replies: list[tuple[style_ledger.DeclarationOutcome, ...]] = []
 
         def exercise(copy: style_ledger.Ledger) -> None:
+            finding, = copy.named_held((identity,))
+            with closing(sqlite3.connect(copy.database)) as db:
+                rust = style_config.ticket_source() == style_config.ReaderSource.RUST
+                if rust:
+                    _ = style_reader.TicketWriter(db)
+                facts = refill_facts.RefillFacts(db, "store", "catalog", rust=rust)
+                results = refill_findings.FindingResults(facts, refill_findings.SearchIndex())
+                for outcome, expected in ((style_ledger.DeclarationInPlace(finding), "in_place"),
+                                          (style_ledger.DeclarationNotRead(finding), "not_read")):
+                    with db:
+                        results.store(identity, "synced", (), (outcome,), facts.source_versions(), (), (), ())
+                        saved = results.load_follow_outcome(identity, (), lambda _: True, lambda _: False)
+                        assert isinstance(saved, refill_findings.StoredFindingProof)
+                        self.assertEqual(saved.result, expected)
             with copy.follow_outcomes():
                 with self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved"):
                     _ = copy.follow_declarations([identity], self.initial_tip, lambda _: True)
