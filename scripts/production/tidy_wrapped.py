@@ -341,7 +341,7 @@ def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ..
                     raise TidyRefused(f"{target.name}: no Question store")
                 details = new_item_dialog.read_submission(record.item.get("review_submission"))
                 identity = record.item.get("review_id", "")
-                if re.fullmatch(r"Q[1-9][0-9]*", identity) is None:
+                if new_item_dialog.QuestionId.parse(identity) is None:
                     raise TidyRefused(f"{record.path}: the sent Question has no stored ID")
                 moves.append(ReviewRecordMove.plan(record.path, questions.review_question_path(folder, details.request_id),
                                                    source, target.id, identity, new_item_dialog.SubmissionKind.QUESTION, details))

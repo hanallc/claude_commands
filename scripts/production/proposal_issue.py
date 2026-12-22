@@ -37,7 +37,7 @@ from scripts.console_text import check as console_text
 from scripts.lib import atomic_file, urgency  # noqa: E402
 from scripts.lib.user_zone import user_zone  # noqa: E402
 from scripts.production.issues import PROPOSAL_TAG, Issue, frontmatter, header_fields, issue_text_header
-from scripts.production import record_store, staff, unit_names
+from scripts.production import list_records, list_settings, new_records, record_store, staff, unit_names
 from scripts.review_links import new_item_dialog, reply_proofs, reply_tokens, review_events
 from scripts.review_links.review_events import MarkChange, NoMark, ReviewLog, ReviewMark, StoredReviewLog
 
@@ -218,7 +218,8 @@ def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, 
     with issue_lock(path):
         if check is not None:
             _ = check()
-        issue = Issue(path, frontmatter(path))
+        original = read_issue(path)
+        issue = Issue(path, issue_text_header(original).decoded_fields())
         check_state()
         before = review_log(issue)
         if isinstance(submission_reply, ProposalSubmissionReply):
@@ -239,7 +240,6 @@ def record_review(path: Path, words: str | tuple[str, ...], change: MarkChange, 
         new_wait = change == ReviewMark.WAITING and bool(issue.value("review_submission"))
         if not new_wait and events == before and mark == review_mark(issue) and (not reason or reason == issue.value("waiting_why")):
             return False
-        original = read_issue(path)
         text = _with_review_log(original, path, events)
         if new_wait:
             _require_moved(path, original)
@@ -515,6 +515,113 @@ def number(paths: list[Path], today: date) -> list[str]:
         return lines
 
 
+def moved() -> bool:
+    return list_settings.is_moved(list_settings.Family.PROPOSALS)
+
+
+def proposal_details(text: str) -> new_records.ProposalDetails:
+    keys = INHERITED_FIELDS - {"stage"} | {
+        "proposed_by", "project", "area", "depends_on", "style_rules", "style_rule",
+        "style_crate", "style_rule_blob", "style_count", "tags",
+    }
+    fields = issue_text_header(text).decoded_fields(keys)
+    tags = [tag for tag in fields.pop("tags", []) if tag not in ("issue", PROPOSAL_TAG)]
+    if tags:
+        fields["tags"] = tags
+    return {"fields": {key: values for key, values in fields.items() if values}}
+
+
+def list_issue(path: Path, item: list_records.ListItem) -> Issue:
+    report = item.report
+    assert isinstance(report, list_records.ListReport)
+    details = cast(new_records.ProposalDetails, item.record_details[report.evidence_key])
+    fields = details["fields"].copy()
+    fields["tags"] = ["issue", PROPOSAL_TAG, *fields.get("tags", [])]
+    fields[NUMBER_FIELD] = [item.id]
+    fields["record_type"] = ["proposal"]
+    fields["production_id"] = [report.evidence_key.split("/")[1]]
+    fields["title"] = [item.title]
+    fields["body"] = [report.words]
+    fields["status"] = ["closed" if item.state is list_records.ItemState.CLOSED else "open"]
+    backlog = (list_records.ItemState.NEW, list_records.ItemState.QUEUED, list_records.ItemState.SCHEDULED)
+    fields["stage"] = ["backlog" if item.state in backlog else IN_PROGRESS_STAGE]
+    for key, stamp in (("date_created", item.opened), ("date_modified", item.updated), ("date_closed", item.closed)):
+        if isinstance(stamp, datetime):
+            fields[key] = [stamp.astimezone(user_zone()).date().isoformat()]
+    if "review_submission" in details:
+        fields["review_submission"] = [json.dumps(details["review_submission"])]
+        fields["waiting_why"] = [details.get("waiting_why", "")]
+        fields[REVIEW_MARK_FIELD] = [ReviewMark.WAITING]
+    return Issue(path, fields)
+
+
+def read_proposal(path: Path, *, sources: list[Path] | None = None) -> Issue:
+    if new_records.list_path(path):
+        return list_issue(path, list_records.load(staff.StaffId(path.parent.parent.name), path.stem, sources=sources))
+    return Issue(path, record_store.read_header(path, sources=sources, strict=True))
+
+
+def list_proposals(owner: staff.StaffId | None = None, identity: str = "") -> Iterator[tuple[Issue, new_records.ProposalDetails]]:
+    if not moved():
+        return
+    rows = list_records.scan_list_records(only_items=frozenset((identity,))) if identity else list_records.scan_list_records()
+    for row in rows:
+        report = row.item.report
+        if (isinstance(report, list_records.ListReport) and report.kind is list_records.ReportKind.PROPOSAL
+                and report.evidence_key in row.item.record_details
+                and (owner is None or report.evidence_key == f"proposal/{owner}/{row.item.id}")):
+            path = list_records.item_store(row.keeper).path(row.item.id)
+            yield list_issue(path, row.item), cast(new_records.ProposalDetails, row.item.record_details[report.evidence_key])
+
+
+@dataclass(frozen=True)
+class NewProposal:
+    owner: staff.StaffId
+    title: str
+    words: str
+    details: new_records.ProposalDetails
+    route: new_records.ListFilingRoute | None = None
+    submission: new_item_dialog.ReviewSubmission | None = None
+    before_write: Callable[[str, Path], None] = lambda _id, _path: None
+    result_file: Path | None = None
+    approved: bool = False
+
+    def file(self) -> Issue:
+        publish = cast(Callable[[NewProposal], Issue], import_module("scripts.review_links.decision_items").file_new_proposal)
+        return publish(self)
+
+    @contextmanager
+    def publication(self, path: Path) -> Generator[None]:
+        self.before_write(path.stem, path)
+        if self.submission is None:
+            with _creation_result(self.result_file, path):
+                yield
+        else:
+            proof = reply_proofs.NoteProof(reply=self.submission.reply_proof)
+            with reply_proofs.publishing(self.submission.proof_identity(path.stem), proof, published=path.is_file):
+                yield
+
+
+def _publish_list_draft(path: Path, draft_file: Path, selected_text: str, today: date) -> str:
+    with record_store.list_destination_lock():
+        issue, text, body = _numbering_input(path, draft_file)
+        if text != selected_text:
+            raise Refusal(f"{path}: the reviewed proposal draft changed.")
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        for saved, details in list_proposals():
+            if details.get("requested_path") == str(path):
+                if details.get("draft_digest") != digest:
+                    raise FileExistsError(f"The proposal already exists: {path}")
+                return saved.value(NUMBER_FIELD)
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"The proposal already exists: {path}")
+        draft = _numbered_proposal(issue, text, "", today, new_record=True)
+        fields = proposal_details(draft.text)
+        fields["requested_path"] = str(path)
+        fields["draft_digest"] = digest
+        return NewProposal(draft.owner, " ".join(path.stem.split()), body, fields).file().value(NUMBER_FIELD)
+
+
 def _file_list_report(path: Path, members: staff.StaffSnapshot, owner: staff.StaffId) -> None:
     file_report = cast(Callable[[Path, staff.StaffSnapshot, staff.StaffId], object],
                        import_module("scripts.review_links.decision_items").file_proposal)
@@ -529,6 +636,11 @@ def publish_numbered_draft(path: Path, draft_file: Path, today: date) -> str:
     if PROPOSAL_TAG not in issue.fields.get("tags", []) or issue.value(NUMBER_FIELD):
         raise Refusal("The draft must be an unnumbered proposal.")
     _review_numbering_body(path, body)
+
+    if moved():
+        identity = _publish_list_draft(path, draft_file, selected_text, today)
+        console_text.clear_refusal(console_text.key_for_identity("proposal", str(path)))
+        return f"number {path.name}: {identity}"
 
     with _folder_lock(path.parent):
         with issue_lock(path), proposal_numbers() as numbers:
@@ -566,6 +678,13 @@ def find_review_proposal(folders: Path | tuple[Path, ...], recipient: staff.Staf
                          lookup: new_item_dialog.ReviewSubmissionLookup, *, document: Path | None = None,
                          members: staff.StaffSnapshot | None = None) -> Issue | None:
     """Find a sent Proposal in the specified folders and the owner's folder history."""
+    identity = lookup.value if isinstance(lookup, new_item_dialog.ByItemId) else ""
+    if not identity or identity.startswith("L"):
+        for saved, fields in list_proposals(recipient, identity):
+            if "review_submission" in fields and (identity or fields["review_submission"].get("request_id") == lookup.value):
+                return saved
+        if identity:
+            return None
     keys = frozenset((NUMBER_FIELD, "production_id", "proposed_by", "review_submission", "tags"))
     folders = (folders,) if isinstance(folders, Path) else folders
     roots = record_store.known_folders(record_store.RecordKind.PROPOSAL, recipient, folders, document=document,
@@ -596,11 +715,21 @@ def find_review_proposal(folders: Path | tuple[Path, ...], recipient: staff.Staf
 @admitted
 def file_review_proposal(folder: Path, recipient: staff.StaffId, title: str, words: str, waiting_why: str,
                          details: new_item_dialog.ReviewSubmission, *,
+                         route: new_records.ListFilingRoute | None = None,
                          before_write: Callable[[str, Path], None] = lambda _id, _path: None) -> Issue:
-    """File the user's proposal with a P number in the existing vault."""
+    """File the proposal on the current route."""
     slug = " ".join(re.sub(r"[^\w ]", " ", title.lower()).split())[:50].rstrip() or "proposal"
     today = datetime.now(user_zone()).date()
     why = review_events.require_waiting_why(waiting_why)
+    if moved():
+        with record_store.list_destination_lock():
+            for saved, stored in list_proposals(recipient):
+                if stored.get("review_submission", {}).get("request_id") == details.request_id:
+                    before_write(saved.path.stem, saved.path)
+                    return saved
+            facts: new_records.ProposalDetails = {"fields": {"proposed_by": [recipient]}, "waiting_why": why,
+                                                   "review_submission": new_item_dialog.stored_submission(details)}
+            return NewProposal(recipient, title, words, facts, route, details, before_write).file()
     with _folder_lock(folder), proposal_numbers() as numbers:
         folders = _proposal_folders(folder, recipient, strict=True, require_existing_document=True)
         names = {path.name for path in record_store.stored_paths(folders, strict=True)}
@@ -646,7 +775,7 @@ def reply_to_submission(path: Path, key: new_item_dialog.ScopedSubmissionKey, wo
 def prepare_submission_reply(path: Path, key: new_item_dialog.ScopedSubmissionKey, words: str, token: str, *,
                              owner: staff.StaffId) -> Callable[[], bool]:
     """Review the reply and return a function that checks and saves it."""
-    selected = Issue(path, frontmatter(path))
+    selected = Issue(path, issue_text_header(read_issue(path)).decoded_fields())
     review_key = console_text.key_for_identity("reply", f"{path}/{key.request_id}")
     # List 2495: a repeat of words that saved in a rewritten form matches that saved form.
     reply = "Answer: " + console_text.saved_form(words, review_key)
@@ -675,6 +804,8 @@ def edit_rules(path: Path, urls: list[str], today: date) -> list[str]:
 
 
 def read_issue(path: Path) -> str:
+    if new_records.list_path(path):
+        raise Refusal(f"{path.stem}: this change of a List proposal is not available.")
     if not path.is_file():
         raise Refusal(f"{path} is not a file")
     with path.open(encoding="utf-8", newline="") as source:
@@ -682,6 +813,8 @@ def read_issue(path: Path) -> str:
 
 
 def write_issue(path: Path, text: str, *, preview: bool = False) -> None:
+    if new_records.list_path(path):
+        raise Refusal(f"{path.stem}: this change of a List proposal is not available.")
     header = issue_text_header(text)
     if not header.closing:
         raise Refusal(f"{path} has no complete frontmatter")
@@ -915,7 +1048,8 @@ def unapprove(path: Path, approved_in: str, today: date, *, dry_run: bool) -> li
     A dry run refuses the same issues and writes nothing.
     """
     with issue_lock(path):
-        issue = Issue(path, frontmatter(path))
+        original = read_issue(path)
+        issue = Issue(path, issue_text_header(original).decoded_fields())
         if issue.value("status") != "open" or PROPOSAL_TAG not in issue.fields.get("tags", []):
             raise Refusal(f"{path}: not an open proposal")
         if not isinstance(decision_answer(issue), ApprovedDecision):
@@ -924,7 +1058,7 @@ def unapprove(path: Path, approved_in: str, today: date, *, dry_run: bool) -> li
             raise Refusal(f"{path}: the user approved it; only the user's decline undoes it")
         if issue.value("approved_in") != approved_in:
             raise Refusal(f"{path}: approved in {issue.value('approved_in') or 'no showrunner'}, not in {approved_in}")
-        text, changed = set_fields(read_issue(path), {**dict.fromkeys(APPROVAL_FIELDS, ""), "stage": "backlog",
+        text, changed = set_fields(original, {**dict.fromkeys(APPROVAL_FIELDS, ""), "stage": "backlog",
                                                  "date_modified": _vault_date(today)}, path)
         if not dry_run:
             write_issue(path, text)
@@ -1131,7 +1265,7 @@ def _generated_span(text: str, path: Path) -> tuple[int, int]:
 
 def require_generated_body(path: Path) -> None:
     """Refuse a decision that a refresh cannot write."""
-    _ = _generated_span(read_issue(path), path)
+    _ = _generated_span(read_proposal(path).value("body") if new_records.list_path(path) else read_issue(path), path)
 
 
 @admitted
@@ -1188,6 +1322,9 @@ def _same_decision(path: Path, keys: Mapping[str, str], stores: DecisionStores, 
 
 def _existing_decision(path: Path, keys: Mapping[str, str], records: Iterable[Path],
                        roots: tuple[Path, ...], stores: DecisionStores, *, strict: bool) -> Path | None:
+    for saved, _ in list_proposals(stores.owner):
+        if all(saved.value(key) == value for key, value in keys.items()):
+            return saved.path
     seen: set[Path] = set()
     for candidate in chain((path,), records):
         seen.add(candidate)
@@ -1216,6 +1353,9 @@ def decision_file(path: Path, *, rule: str, crate: str, rule_blob: str, owner: s
 @admitted
 def ensure_decision_list_report(path: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
     """Confirm the List row for a decision found in the production's folders."""
+    if new_records.list_path(path):
+        _ = read_proposal(path)
+        return
     members = staff.snapshot()
     if owner is None:
         owner = staff.StaffId(Issue(path, frontmatter(path)).value("production_id")) or _proposal_owner(folder, "", members)
@@ -1247,8 +1387,9 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
             inherited[key] = staff_reference(inherited[key], kind).id
     if result_file is not None and (result_file.exists() or result_file.is_symlink()):
         raise FileExistsError(f"The result file already exists: {result_file}")
-    with _folder_lock(path.parent), ExitStack() as allocation:
-        numbers = allocation.enter_context(proposal_numbers())
+    on_list = moved()
+    with (record_store.list_destination_lock() if on_list else _folder_lock(path.parent)), ExitStack() as allocation:
+        numbers = None if on_list else allocation.enter_context(proposal_numbers())
         members = staff.snapshot()
         decision_owner = _proposal_owner(path.parent, proposed_by, members, strict=True) if owner is None else owner
         if owner is not None:
@@ -1260,7 +1401,7 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
         def publish_result(destination: Path) -> Generator[None]:
             with _creation_result(result_file, destination):
                 yield
-                if report_timing is DecisionReportTiming.ON_CREATION:
+                if not new_records.list_path(destination) and report_timing is DecisionReportTiming.ON_CREATION:
                     _file_list_report(destination, members, decision_owner)
 
         folders = _proposal_folders(path.parent, decision_owner, strict=True, members=members, require_existing_document=True)
@@ -1274,6 +1415,14 @@ def create(path: Path, project: str, short: str, proposed_by: str, tags: list[st
             return False
         draft = _decision_text(path, template, project, short, proposed_by, tags, keys, count, body, today,
                                proposed_ranking, rule_urls, inherited)
+        if numbers is None:
+            header = issue_text_header(draft)
+            words = draft[len(header.opening) + sum(map(len, header.lines)) + len(header.closing):]
+            approved = header.decoded_fields().get("stage") == [IN_PROGRESS_STAGE]
+            saved = NewProposal(decision_owner, " ".join(path.stem.split()), words, proposal_details(draft),
+                                result_file=result_file, approved=approved).file()
+            filed_at(saved.path)
+            return True
         names = {record.name for record in records}
         identity = numbers.next_id(*folders, covered_owner=decision_owner)
         while True:

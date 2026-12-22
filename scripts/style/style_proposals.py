@@ -890,8 +890,9 @@ def join_action(ledger: style_ledger.Ledger, issue: Path) -> JoinAction:
 
     Refuse a closed decision with a filed finding, or one with no answer that a person closed.
     """
-    fields = frontmatter(issue)
-    answer = decision_answer(Issue(issue, fields))
+    decision = proposal_issue.read_proposal(issue)
+    fields = decision.fields
+    answer = decision_answer(decision)
     if isinstance(answer, DeclinedDecision):
         return WaiveWithAnswer(answer.words)
     closed = fields.get("status") == ["closed"]
@@ -943,7 +944,7 @@ def file_decision(writer: DecisionWriter, key: DecisionKey, items: tuple[style_l
     if isinstance(action, ReopenBuiltDecision):
         apply_answer(writer.ledger, issue, action, finding_ids)
     elif isinstance(action, JoinOpenDecision) and isinstance(existing, Path):
-        writer.approve_by_rule(Issue(issue, frontmatter(issue)))
+        writer.approve_by_rule(proposal_issue.read_proposal(issue))
     confirm_list_report(issue, writer.proposals, owner=writer.owner)
     if isinstance(action, WaiveWithAnswer):
         apply_answer(writer.ledger, issue, action, finding_ids)

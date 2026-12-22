@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
 from io import BytesIO
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
 from scripts.review_links.console_paths import console_place_url
@@ -646,8 +646,21 @@ class ReviewSubmission:
 type SubmissionOrigin = ReviewSubmission | NoReviewSubmission
 
 KEY_PREFIX = "submission/"
-NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: "Q", SubmissionKind.PROPOSAL: "P",
-                    SubmissionKind.INVESTIGATION: "I", SubmissionKind.BUG: "I"}
+
+
+class QuestionId(str):
+    """A question keeps its original Q number or its List number."""
+
+    prefix: ClassVar[str] = "[QL]"
+    pattern: ClassVar[str] = prefix + r"[1-9][0-9]*"
+
+    @classmethod
+    def parse(cls, value: object) -> QuestionId | None:
+        return cls(value) if isinstance(value, str) and re.fullmatch(cls.pattern, value) else None
+
+
+NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "[PL]",
+                    SubmissionKind.INVESTIGATION: "[IL]", SubmissionKind.BUG: "[IL]"}
 
 
 def submission_key(kind: SubmissionKind, owner: staff.StaffId, identity: str, request_id: str) -> str:
@@ -3487,7 +3500,7 @@ function bindDraft(dialog, fresh = false) {
     if (submittedDraft) await storeSubmittedDraft({...submittedDraft, holdRequestId: heldFetch.newId()});
     result = await sendItem();
    }
-   const expectedId = item.kind === 'scheduled' ? /^L[1-9][0-9]*$/ : /^[QPI][1-9][0-9]*$/;
+   const expectedId = item.kind === 'scheduled' ? /^L[1-9][0-9]*$/ : /^[LQPI][1-9][0-9]*$/;
    if (typeof result.id !== 'string' || !expectedId.test(result.id)) {
     throw new Error('The server did not return a saved item ID.');
    }
