@@ -637,7 +637,8 @@ The worker reads launch history again before it checks a start or saves costs.
 The worker keeps AWS CLI call times in memory, including times for failed calls.
 The `started_at` field holds the wall-clock start time.
 The `ended_at` field adds the monotonic duration to that start time.
-Each existing launch reply or `finished` row can save those times in `aws_cli_calls`.
+Each launch reply or `finished` row can save those times in `aws_cli_calls`.
+The worker excludes direct HTTPS reads from this list.
 Each of those rows also saves `attempt_started_at`, the wall-clock time at which the worker started the attempt (List 781).
 The time from `attempt_started_at` to the first call is the local work before the first AWS call.
 Those rows also save `local_steps`: the name, start and end of each local step before the box starts (List 781).
@@ -726,33 +727,25 @@ Only a Spot log tied to the run's launch and source can supply passed modules to
 The route checks the attempt, commit, and tree again before it restores saved passes.
 The final fallback row includes the interruption count when retries or capacity choices end.
 
-### Short gate controller commands
+### Gate worker
 
-List 2710 part 1 adds commands that tests can run separately.
-The AWS user unit still starts `--worker`.
-The commands share the launch, observation, and termination logic of that worker.
-Use the worker's `--directory`, `--sidecar`, `--settings`, and placement journal arguments with the short commands.
+The AWS user unit starts `cloud_gate.py --worker FOLDER`.
+The worker owns the booking until it terminates the box and closes the booking.
+For a complete gate, `outcome.json` refers to the result in `remote-result.json`.
+After a stop, `cloud_gate.py --cleanup FOLDER` confirms termination and writes the receipt after the booking closes.
+Both commands require `--directory` and `--sidecar`.
 
-| Command | Effect | Exit status |
-| --- | --- | --- |
-| `cloud_gate.py --launch FOLDER` | Reserve spend, upload the inputs, launch the box, and save `poll-state.json`. | `0` to poll, `1` for a launch decline, or `11` if observation setup fails after launch. |
-| `cloud_gate.py --step FOLDER` | Read the saved state, observe the box and artifacts once, and save the updated state. | `0` to continue, `10` for a result, `11` for a lost box, or `12` at a deadline. |
-| `cloud_gate.py --finish FOLDER` | Publish `outcome.json` for the caller to import, terminate the box, and close its booking. | `0` when cleanup and the booking close succeed, or `1` while either is pending. |
-| `cloud_gate.py --cleanup FOLDER` | Clean up after a stop and write the receipt after the booking closes. | `0` when cleanup and the booking close succeed, or `1` while either is pending. |
-
-The launch records the parent process as the booking owner so the booking stays live between commands.
-The state file holds the deadlines, observation times, ETags, outage times, retry evidence, and outcome.
-The controller replaces the file atomically after each step.
-Finish writes the same invocation receipt as stop cleanup after it confirms the booking has closed.
-
-Run `busybox sh scripts/aws_target/gate_poll.sh FOLDER` with the same worker arguments after launch.
-The shell reads the intervals through `--poll-config` once.
-It uses `curl --aws-sigv4` to list the run's artifacts every `result_poll_s` seconds.
-It starts a step when an ETag changes or the next check is due.
-The next check follows `instance_check_s` and can move earlier for a saved deadline.
-The shell returns the terminal step status to its caller.
-Each curl call reads the `build-scaler` profile from `AWS_SHARED_CREDENTIALS_FILE` through a pipe.
-The shell sends the curl response only to the ETag comparison.
+The worker lists the artifacts in S3 every `result_poll_s` seconds (default 2).
+It checks the box every `instance_check_s` seconds (default 30).
+It compares log ETags and downloads the log when it changes.
+The worker signs each read for the bucket region and sends it over one shared HTTPS connection.
+It reads one response at a time. It reconnects once if S3 closes an idle connection.
+The worker makes up to three attempts for connection failures and HTTP 500, 502, 503 and 504.
+One deadline covers the wait for the connection and all attempts.
+If S3 rejects the credentials, the worker reads them again and retries once.
+The worker accepts a complete chunked response or a body that matches `Content-Length`.
+It rejects a response that uses only the connection close to mark the end.
+It replaces the destination only after it receives the complete body.
 
 An assigned gate exits 79 when the journal confirms no launch.
 It exits 75 when a known machine fault prevents a verdict and the AWS assignment cannot retry.
@@ -855,7 +848,6 @@ The guest uploads the final log first so it can report a log upload error in the
 Only the final log footer contains `Cloud gate: uploading` before the UTC timestamp.
 If the listing misses the result, the worker requests it as soon as it reads that footer.
 If the result is still absent, the normal poll continues.
-During a run, the worker can download a changed log and a listed result in parallel.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
 The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.
