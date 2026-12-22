@@ -129,7 +129,7 @@ class ConsoleTests(unittest.TestCase):
                                       "REBUILD_NEEDS_DIR": str(self.root / "needs")}),
               patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(()))):
             need.add_need("natedev", revision, "Apply the console settings.", "admin-console", "morty")
-            payload = console.for_you_payload()
+            payload = console.for_you_payload(delivery_status=change_page.DeliveryStatus(self.root / "reviews"))
         self.assertTrue(payload["available"])
         assert payload["available"] is True
         self.assertEqual((payload["count"], [row["key"] for row in payload["entries"]]), (1, ["rebuild/natedev"]))
@@ -1312,6 +1312,9 @@ addEventListener('load',async()=>{
 class ForYouNotifierTests(unittest.TestCase):
     'Use fixture snapshots for the notifier and browser controls.'
 
+    def delivery_status(self) -> change_page.DeliveryStatus:
+        return change_page.DeliveryStatus(Path(self.enterContext(tempfile.TemporaryDirectory())))
+
     @staticmethod
     def action(key: str = "action/fixture", status: Literal["open", "done", "withdrawn", "unknown"] = "open") -> for_you.ForYouRow:
         return for_you.ForYouRow(key, "action", "Restore GitHub access", "github-warmup", "natedev",
@@ -1322,7 +1325,7 @@ class ForYouNotifierTests(unittest.TestCase):
         rows = (self.action(), replace(self.action("rebuild/mac"), kind="rebuild", machine="mac"),
                 self.action("action/third"), replace(self.action("action/done"), status="done"))
         with patch.object(for_you, "read", return_value=for_you.ForYouSnapshot(rows, ())):
-            result = console.for_you_payload()
+            result = console.for_you_payload(delivery_status=self.delivery_status())
         self.assertTrue(result["available"])
         assert result["available"] is True
         self.assertEqual(result["count"], 3)
@@ -1333,7 +1336,7 @@ class ForYouNotifierTests(unittest.TestCase):
     def test_zero_and_unavailable_counts_have_distinct_answers(self) -> None:
         for failures, available in (((), True), ((for_you.UnavailableSource("fixture", "Read failed."),), False)):
             with self.subTest(available=available), patch.object(for_you, "read", return_value=for_you.ForYouSnapshot((), failures)):
-                answer = console.for_you_payload()
+                answer = console.for_you_payload(delivery_status=self.delivery_status())
                 self.assertEqual(answer["available"], available)
                 expected: console.ForYouPayload = ({"available": True, "count": 0, "entries": []} if available
                                                   else {"available": False, "unavailable": ["fixture"]})

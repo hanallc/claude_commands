@@ -849,7 +849,7 @@ def for_you_count_view(snapshot: for_you.ForYouSnapshot) -> dict[str, object]:
     return payload
 
 
-def for_you_payload(*, delivery_status: change_page.DeliveryStatus | None = None) -> ForYouPayload:
+def for_you_payload(*, delivery_status: change_page.DeliveryStatus) -> ForYouPayload:
     """Read the cards and count for the console."""
     # The badge skips one bad action file and names it; the Review page files its Bug.
     snapshot = for_you.read_for_console(delivery_status=delivery_status)
@@ -861,8 +861,18 @@ def for_you_payload(*, delivery_status: change_page.DeliveryStatus | None = None
         return {"available": False}
     # Use every open row for the count. The preview shows only the first two.
     actions = snapshot.open_rows
-    questions = {f"{target.keeper}/L{target.number}" for row in actions if (target := row.question_target) is not None}
-    total = the_list.studio_count(count.value, questions, snapshot.members)
+    questions = {(staff.StaffId(target.keeper), target.number) for row in actions if (target := row.question_target) is not None}
+    studio = the_list.studio_count(count.value, questions, snapshot.members)
+    total = studio.total
+    missing: list[for_you.ForYouCountPart] = []
+    if "staff" in unavailable:
+        missing.append(for_you.ForYouCountPart.STAFF)
+    if studio.incomplete_list:
+        missing.append(for_you.ForYouCountPart.LIST)
+    if missing:
+        previous = count.affected_parts if isinstance(count, for_you.PartialOpenCount) else (
+            count.kept_parts if isinstance(count, for_you.StaleOpenCount) else ())
+        count = for_you.PartialOpenCount(total, (*previous, *missing))
     entries: list[ForYouEntry] = []
     for row in actions[:2]:
         entries.append({"key": row.key, "kind": row.kind, "title": row.title, "command": row.command,

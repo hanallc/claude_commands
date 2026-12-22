@@ -9773,9 +9773,9 @@ def needs_me_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ..
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is not AskKind.GO)
 
 
-def needs_nate(item: ListItem, members: staff.StaffSnapshot, moment: datetime, *, asked_after_park: bool) -> bool:
+def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, asked_after_park: bool) -> bool:
     """Use the published parking history and the current question turn for the Needs me filter."""
-    if item.state is ItemState.CLOSED or (parking_active(item.parked_until, moment) and not asked_after_park):
+    if item.state is ItemState.CLOSED or (parked and not asked_after_park):
         return False
     if ItemMark.NEEDS_ME in item.marks or needs_me_asks(item, members):
         return True
@@ -9784,20 +9784,28 @@ def needs_nate(item: ListItem, members: staff.StaffSnapshot, moment: datetime, *
     return has_open_question_to_nate(item)
 
 
-def studio_count(open_actions: int, question_keys: set[str], members: staff.StaffSnapshot) -> int:
+@dataclass(frozen=True)
+class StudioCount:
+    total: int
+    incomplete_list: bool
+
+
+def studio_count(open_actions: int, questions: set[tuple[staff.StaffId, int]], members: staff.StaffSnapshot) -> StudioCount:
     """Count each action, each Go request and each remaining item that needs nate."""
-    scan = list_projections()
-    if scan.unreadable or scan.unindexed:
-        raise IncompleteListScan("The Studio count needs a complete List.")
+    folders: dict[Path, list[staff.StaffId]] = {}
+    scan = list_projections(aliases=folders)
+    aliases = {alias: names[0] for names in folders.values() for alias in names[1:]}
+    stops = {(aliases.get(keeper, keeper), number) for keeper, number in questions}
     moment = now()
     total = open_actions
     for row in scan.rows:
         item = row.studio.display
         total += len(go_requests(item, members))
-        if (f"{row.summary.keeper}/{item.id}" not in question_keys
-                and needs_nate(item, members, moment, asked_after_park=row.studio.facts["asked_after_park"])):
+        if ((row.summary.keeper, item.number) not in stops
+                and needs_nate(item, members, parked=parking_active(item.parked_until, moment),
+                               asked_after_park=row.studio.facts["asked_after_park"])):
             total += 1
-    return total
+    return StudioCount(total, scan.unreadable or scan.unindexed)
 
 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:

@@ -24,7 +24,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links import (
-    for_you, for_you_page, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
+    console, for_you, for_you_page, list_question_delivery, go_ledger, list_page, page_frame, serve, staff_names, studio_page, change_page,
     question_record, review_items,
 )
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, assert_status_states
@@ -1591,7 +1591,8 @@ class ListPageTests(ListPageFixture):
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_needs_me_count_includes_stops_once(self) -> None:
         question = self.studio_team_question()
-        href = studio_page.PAGE_PATH + page_frame.list_item_fragment(MORTY.id, question.number, only_item=True)
+        alias = staff.StaffId("zzz-list-alias")
+        href = studio_page.PAGE_PATH + page_frame.list_item_fragment(alias, question.number, only_item=True)
         refusal = for_you.ForYouRow(f"question/{MORTY.id}/{question.id}.md", "action", question.title, "", "", "",
                                     DWIGHT.name, "The permission check refused the change.", "", NOW.isoformat(),
                                     "open", "automatic", "", question_href=href)
@@ -1611,32 +1612,69 @@ class ListPageTests(ListPageFixture):
         status = change_page.DeliveryStatus(self.root / "reviews")
         _ = list_question_delivery.ask_question(MORTY.id, parked.id,
             list_records.PageRequest("ask", "question", "What changed?"), status)
+        key = "question/another-layout"
+        ask = list_exchange.Exchange(list_exchange.Source.STAFF_QUESTION, key, "initial",
+            list_exchange.Direction.QUESTION_TO_NATE, "Which width?", NOW, OWNER.id, list_exchange.Nate.USER,
+            list_exchange.QuestionWithoutAnswer.OPEN)
+        with the_list.lock_exchange_source(key) as source:
+            standalone = the_list.file_exchanges(source, (ask,), ask.question, linked=the_list.NextNumber.AVAILABLE,
+                                                 owner=OWNER.id, members=staff.snapshot())
         _ = self.answered_list_question()
         _ = the_list.close(MORTY.id, self.add("Old report").id, "The report is retired.", source="nate")
+        folder = list_records.folder(alias)
+        folder.parent.mkdir(parents=True)
+        folder.symlink_to(list_records.folder(MORTY.id), target_is_directory=True)
+        initial = self.render_card_fixture(self.root / "reviews", include_counts=False, query="show=needs-me").decode()
+        self.assertRegex(initial, rf'<tbody data-list-item[^>]*data-number="{standalone.number}"[^>]*?(?<! hidden)>')
         snapshot = for_you.ForYouSnapshot((refusal, rebuild), (), members=staff.snapshot())
         with patch.object(for_you, "read_for_console", return_value=snapshot), self.studio_review_server() as origin:
             self.open_studio_review_fixture(origin, "#show=needs-me")
             self.studio_wait("document.querySelector('[data-stops-count]')?.textContent==='3'")
-            self.assertEqual(self.studio_evaluate("fetch('/console/for-you.json').then(r=>r.json()).then(v=>v.count)"), 6)
+            self.assertEqual(self.studio_evaluate("fetch('/console/for-you.json').then(r=>r.json()).then(v=>v.count)"), 7)
             self.assertEqual(self.studio_evaluate("""['show','producer','type'].map(name=>
                 document.querySelector('[data-filter-row="'+name+'"] [aria-pressed="true"]').dataset.filterCount)"""),
-                ["6", "6", "6"])
+                ["7", "7", "7"])
             self.assertEqual(self.studio_evaluate("document.querySelector('[data-list-count]').textContent"),
-                             "6 things need you · 3 stop work now")
+                             "7 things need you · 3 stop work now")
+
+            self.studio_review_check(r"""
+ const select=(name,value)=>document.querySelector('[data-filter-row="'+name+'"] [data-filter-value="'+value+'"]').click();
+ const checkStops=(kind,expected)=>{
+  const cards=[...document.querySelectorAll('[data-stops-now] [data-action]:not([hidden])')];
+  check(cards.length===1 && cards[0].dataset.action.startsWith(kind),'Only '+kind+' matches.');
+  check(document.querySelector('[data-stops-count]').textContent==='1','One stop matches.');
+  check(document.getElementById('filter-show-needs-me').dataset.filterCount===expected,'The chip counts the matching rows.');
+  check(document.querySelector('[data-list-count]').textContent==='7 things need you · 3 stop work now','The total stays global.');
+ };
+ select('producer','staff:PRODUCER');await paint();
+ check(document.querySelector('[data-filter-row=producer] [aria-pressed=true]').dataset.filterValue==='staff:PRODUCER','The producer stays selected.');
+ checkStops('question/','1');
+ select('producer','all');await paint();
+ select('type','question');await paint();
+ checkStops('question/','2');
+ select('type','all');await paint();
+""".replace("PRODUCER", DWIGHT.id))
 
             parts = (for_you.ForYouCountPart.REBUILD_REQUESTS,)
             for count in (for_you.StaleOpenCount(2, parts), for_you.PartialOpenCount(2, parts)):
                 with self.subTest(count=count), patch.object(for_you, "read_for_console", return_value=replace(snapshot, count=count)):
                     self.assertEqual(self.studio_evaluate("""fetch('/console/for-you.json').then(r=>r.json())
                         .then(v=>[v.count,v.stale,v.partial ?? false,v.kept_parts])"""),
-                        [6, True, isinstance(count, for_you.PartialOpenCount), list(parts)])
+                        [7, True, isinstance(count, for_you.PartialOpenCount), list(parts)])
 
             _ = the_list.park(MORTY.id, marked.id, NOW + timedelta(hours=1), source="nate")
             self.open_studio_review_fixture(origin, "?show=needs-me#show=needs-me")
             self.studio_wait("document.querySelector('[data-stops-count]')?.textContent==='3'")
-            self.assertEqual(self.studio_evaluate("fetch('/console/for-you.json').then(r=>r.json()).then(v=>v.count)"), 5)
+            self.assertEqual(self.studio_evaluate("fetch('/console/for-you.json').then(r=>r.json()).then(v=>v.count)"), 6)
             self.assertEqual(self.studio_evaluate("document.querySelector('[data-list-count]').textContent"),
-                             "5 things need you · 3 stop work now")
+                             "6 things need you · 3 stop work now")
+
+        path = list_records.folder(MORTY.id) / f"{quiet.id}.md"
+        _ = path.write_bytes(b"unreadable record")
+        with patch.object(for_you, "read_for_console", return_value=snapshot):
+            partial = console.for_you_payload(delivery_status=status)
+        self.assertEqual((partial.get("count"), partial.get("partial"), partial.get("stale"), partial.get("kept_parts")),
+                         (6, True, True, (for_you.ForYouCountPart.LIST,)))
 
     def test_go_requests_show_as_needs_me_rows_and_no_closes_one(self) -> None:
         # List 3193: open Go requests show oldest first in the rows that stop work now.

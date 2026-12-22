@@ -384,10 +384,10 @@ class ForYouStudioTests(ListPageFixture):
                 wait_for_stop_rows(browser)
                 script = ("const done=arguments[0],end=performance.now()+10000;(function check(){"
                           + "const text=document.querySelector('[data-list-count]')?.textContent ?? '';"
-                          + "if(text.endsWith(' · 0 wait for you') || performance.now()>end) done(text);"
+                          + "if(text.endsWith(' · 1 stop work now') || performance.now()>end) done(text);"
                           + "else setTimeout(check,25);})();")
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {"args": [], "script": script}))
-        self.assertTrue(str(result["value"]).endswith(" · 1 need you: 1 stop work now · 0 wait for you"), result["value"])
+        self.assertEqual(result["value"], "1 thing needs you · 1 stop work now")
 
     def test_clear_accepts_the_card_with_an_unknown_creation_time(self) -> None:
         store = ActionStore(self.root / "actions")
@@ -570,7 +570,8 @@ window.fetch=async(url,options)=>{
 const choice=card.querySelector('[data-refusal-answer="Keep it"]');
 choice.focus();
 choice.click();
-const press={hidden:card.hidden};
+const press={hidden:card.hidden,count:document.querySelector('[data-list-count]').textContent,
+ chip:document.getElementById('filter-show-needs-me').dataset.filterCount};
 const timer=setTimeout(finish,5000);
 const observer=new MutationObserver(()=>{if(!card.hidden) finish();});
 observer.observe(card,{attributeFilter:['hidden']});
@@ -585,7 +586,7 @@ function finish(){
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                 {"args": [], "script": probe}))
                 self.assertEqual(result["value"], {
-                    "press": {"hidden": True}, "hidden": False,
+                    "press": {"hidden": True, "count": "0 things need you", "chip": "0"}, "hidden": False,
                     "status": "This question is no longer available.", "enabled": True,
                     "title": "Move the file?",
                 })
