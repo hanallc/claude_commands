@@ -1198,7 +1198,7 @@ def _read_native_submission(address: SubmissionAddress, path: Path,
                 issue = proposal_issue.read_proposal(path)
                 if ("proposal" in issue.fields.get("tags", [])
                         and proposal_issue.proposal_owner(issue, members=members) == owner):
-                    return _located(address, path, owner, issue.value("proposal_id"), issue)
+                    return _located(address, path, owner, proposal_issue.submission_identity(issue), issue)
             case SubmissionKind.INVESTIGATION | SubmissionKind.BUG:
                 report = investigation.read_review_record(path)
                 if (report.owner == owner and report.kind.value == address.kind.value
@@ -3268,6 +3268,22 @@ def attach_submission_screenshot(scoped: ScopedSubmissionKey, image: bytes | new
                     question.item["review_submission"] = new_item_dialog.stored_submission(details)
                     # TEMPORARY: removed in List 2973 phase 2
                     update_registration.write_question_record(question)
+            case Issue() if proposal_issue.moved() and identity.startswith("P"):
+                with proposal_issue.issue_lock(path):
+                    current = _read_native_submission(located.destination.address, path, owner)
+                    if not isinstance(current, LocatedSubmission) or current.destination.id != identity:
+                        raise SubmissionError("The selected Proposal changed.")
+                    origin = current.details
+                    details = _with_screenshot(origin, owner, image)
+                    if details == origin:
+                        return (ScreenshotAttachment.ALREADY_ATTACHED if PAGE_SCREENSHOT in origin.images
+                                else ScreenshotAttachment.UNAVAILABLE)
+                    assert isinstance(current.record, Issue)
+                    fields = cast(dict[str, object], json.loads(current.record.value("review_submission")))
+                    fields.update(new_item_dialog.stored_submission(details))
+                    text, _ = proposal_issue.set_fields(proposal_issue.read_issue(path),
+                                                        {"review_submission": json.dumps(fields)}, path)
+                    proposal_issue.write_issue(path, text)
             case investigation.Investigation(submission=origin) if isinstance(origin, ReviewSubmission):
                 details = _with_screenshot(origin, owner, image)
                 if details == origin:

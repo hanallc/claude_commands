@@ -1,6 +1,7 @@
 """Test the move of proposals and the writers that use the saved map."""
 from __future__ import annotations
 
+import base64
 import io
 import json
 import os
@@ -25,7 +26,8 @@ from scripts.production import record_store, staff, the_list, unit_names
 from scripts.production.list_records import ItemState, ListItem, ListReport, ReportKind
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import change_page, decision_items, moved_saves, new_item_dialog, reply_proofs, reply_tokens, review_events
-from scripts.review_links import review_items, review_page, send_hold
+from scripts.review_links import review_items, review_page, review_submissions, send_hold
+from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.list_page_test_support import MORTY, NOW, OTHER, OWNER, ListPageFixture
 
@@ -93,7 +95,7 @@ class ProposalMoveTests(ListPageFixture):
         missing = f"proposal/{self.folder / 'removed.md'}"
         old = the_list.link(MORTY.id, self.add("Removed").id, (missing,), source="nate")
         cases = (
-            (self.source("Current", held=CURRENT, extra="style_rules: [names, cases]\nstyle_findings: [a, b]\n"), CURRENT),
+            (self.source("Current", held=CURRENT, extra="category: idea\nstyle_rules: [names, cases]\nstyle_findings: [a, b]\n"), CURRENT),
             (self.source("Title", closed=True, extra=f"unit: {UNIT}\napproved_by: user\napproved_in: {OWNER.id}\n"), CURRENT),
             (self.source("Closed", held=EARLIER, closed=True, extra="style_answer: declined\nstyle_answer_words: Keep this\n"), EARLIER),
             (self.source("New", held=EARLIER), CURRENT),
@@ -114,7 +116,7 @@ class ProposalMoveTests(ListPageFixture):
                           "style_rule": [path.stem], "style_crate": ["alpha"], "style_rule_blob": ["original"],
                           "style_count": ["2"]}
                 if path.stem == "Current":
-                    fields.update(style_rules=["names", "cases"], style_findings=["a", "b"])
+                    fields.update(category=["idea"], style_rules=["names", "cases"], style_findings=["a", "b"])
                 if path.stem == "Title":
                     fields.update(unit=[UNIT], approved_by=["user"], approved_in=[OWNER.id])
                 if path.stem == "Closed":
@@ -213,12 +215,39 @@ class ProposalMoveTests(ListPageFixture):
 
     def test_changed_source_and_unknown_history_stop_before_the_first_write(self) -> None:
         self.prepare_stop()
-        first_path, first = self.source("First", held="First")
+        first_path, first = self.source("First", held=EARLIER)
         path, last = self.source("Last", history=("feedback sent: Keep this",))
         approved = self.root / "approved.json"
         family_move.write_map(family_move.make_plan(FAMILY), approved)
         original = path.read_text()
         first_bytes = first_path.read_bytes()
+        store = list_records.item_store(MORTY.id)
+        first_fields, first_body = store.read(first.id)
+        changed_report = json.dumps([ReportKind.PROPOSAL, f"proposal/{first_path}", "Keep these words."])
+        changed_fields = {**first_fields, "report": changed_report}
+        store.write(first.id, changed_fields, first_body)
+        files = (first_path, path, store.path(first.id), store.path(last.id), approved)
+        snapshots = {file: file.read_bytes() for file in files}
+        with self.assertRaisesRegex(family_move.MoveFault, first.id):
+            _ = family_move.move(FAMILY, approved)
+        self.assertFalse(admission.is_stopped())
+        self.assertIsNone(admission.read())
+        self.assertFalse((self.root / "backups").exists())
+        self.assertEqual({file: file.read_bytes() for file in files}, snapshots)
+        store.write(first.id, first_fields, first_body)
+        write_stop = admission.write
+
+        def edit_at_stop(record: admission.StopRecord) -> None:
+            write_stop(record)
+            if record.state is admission.StopState.STOPPED:
+                store.write(first.id, changed_fields, first_body)
+
+        with patch.object(admission, "write", edit_at_stop), self.assertRaisesRegex(family_move.MoveFault, first.id):
+            _ = family_move.move(FAMILY, approved)
+        self.assertFalse(admission.is_stopped())
+        self.assertEqual({file: file.read_bytes() for file in files}, snapshots)
+        store.write(first.id, first_fields, first_body)
+
         for change, reason in (("Unknown: Keep this", "Unknown"), ("feedback sent: Change this", "digest")):
             with self.subTest(change=change):
                 _ = path.write_text(original.replace("feedback sent: Keep this", change))
@@ -230,9 +259,7 @@ class ProposalMoveTests(ListPageFixture):
                 self.assertFalse(list_settings.is_moved(FAMILY))
 
         _ = path.write_text(original)
-        store = list_records.item_store(MORTY.id)
         fields, body = store.read(last.id)
-        first_fields, first_body = store.read(first.id)
         read_records = obsolete_records.old_records
 
         def change_after_scan() -> obsolete_records.OldRecords:
@@ -268,9 +295,13 @@ class ProposalMoveTests(ListPageFixture):
         self.assertEqual(list_records.load(MORTY.id, first.id), first)
         self.assertEqual(list_records.load(MORTY.id, last.id).filed_exchanges, (conflict,))
 
+        store.write(first.id, {**first_fields, "title": "New title only"}, first_body)
         store.write(last.id, {**fields, "title": "Changed before the stop"}, body)
         self.assertTrue(family_move.move(FAMILY, approved))
         self.assertTrue(family_move.release(FAMILY))
+        replaced = list_records.load(MORTY.id, first.id)
+        self.assertEqual(replaced.title, "New title only")
+        self.assertEqual(replaced.report, ListReport(ReportKind.PROPOSAL, f"proposal/{first_path}", CURRENT))
         moved = list_records.load(MORTY.id, last.id)
         self.assertEqual(moved.title, "Changed before the stop")
         self.assertEqual(moved.filed_exchanges[0].question, "feedback sent: Keep this")
@@ -478,6 +509,59 @@ class ProposalMoveTests(ListPageFixture):
                 else:
                     self.assertIn("backlog_rank:", proposal.read_text())
                     self.assertNotIn("backlog_rank:", closed.read_text())
+
+    def test_old_submission_delivery_screenshot_and_reply(self) -> None:
+        store = list_records.item_store(MORTY.id)
+        cases: list[tuple[Path, ListItem, str, reply_tokens.ReplyTokenProof, bytes]] = []
+        for number, closed in (("P814", False), ("P808", True)):
+            request = f"r1-{int(number[1:]):032x}-proposal-{OWNER.id}"
+            details = new_item_dialog.ReviewSubmission(request, "a" * 64, new_item_dialog.NoEvidence(), ())
+            proof = reply_tokens.mint()
+            with reply_proofs.publishing(details.proof_identity(number), reply_proofs.NoteProof(reply=proof)):
+                form = json.dumps(new_item_dialog.stored_submission(details))
+                path, item = self.source(number, closed=closed, extra=(
+                    f"review_submission: {form}\nreview_state: waiting\nwaiting_why: Choose the names\n"))
+                _ = path.write_text(path.read_text().replace(f"proposal_id: P{item.number}", f"proposal_id: {number}"))
+            if not closed:
+                fields, body = store.read(item.id)
+                store.write(item.id, {**fields, "state": ItemState.QUEUED}, body)
+                item = list_records.load(MORTY.id, item.id)
+            review_submissions.image_folder(details).parent.mkdir(parents=True, exist_ok=True)
+            key = new_item_dialog.submission_key(new_item_dialog.SubmissionKind.PROPOSAL, OWNER.id, number, details.request_id)
+            cases.append((path, item, key, proof, path.read_bytes()))
+            self.assertIs(review_submissions.attach_submission_screenshot(new_item_dialog.read_submission_key(key), base64.b64decode(PNG)),
+                          review_submissions.ScreenshotAttachment.UNAVAILABLE)
+        _ = self.move_records()
+        for path, item, key, proof, original in cases:
+            with self.subTest(state=item.state):
+                scoped = new_item_dialog.read_submission_key(key)
+                row = scoped.request_id
+                message = "Choose the names\n" + change_page.reply_command(key)
+                record = change_page.StoredReviewMessage(saved=True, source=str(path), owner=OWNER.id, row=row,
+                    message=message, submission_request=row, scoped_reply={"key": key, "exchange": reply_tokens.exchange_id(proof.sha256)})
+                page = change_page.ReviewMessagePage(path, self.folder, (row,), "", record)
+                delivery = change_page.MessageDelivery(page, row, (OWNER.id,), message, "saved-attempt")
+                outbound = change_page.outbound_review_message(delivery)
+                self.assertEqual(outbound.text, "Choose the names\n" + change_page.reply_command(key, reply_tokens.derive(proof)))
+                if item.state is ItemState.QUEUED:
+                    with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+                        self.assertEqual(change_page.resend_submission_reply(item.id), item.id)
+                    self.assertEqual(send.call_args.args[2], f"Reply command for {item.id}.\n\n"
+                                     + change_page.reply_command(key, outbound.token))
+                self.assertTrue(review_submissions.attach_page_screenshot(key, base64.b64decode(PNG)))
+                self.assertIs(review_submissions.attach_submission_screenshot(scoped, base64.b64decode(PNG)),
+                              review_submissions.ScreenshotAttachment.ALREADY_ATTACHED)
+                with review_submissions.scoped_submission(scoped) as located:
+                    self.assertIn(review_submissions.PAGE_SCREENSHOT, located.details.images)
+                    self.assertEqual(located.saved().key, key)
+                self.assertTrue(review_submissions.answer(key, "Both names", outbound.token))
+                saved = list_records.load(MORTY.id, item.id)
+                reply, = saved.filed_exchanges
+                self.assertEqual((reply.asker, reply.question), (OWNER.id, "Answer: Both names"))
+                self.assertEqual((saved.state, saved.closed, saved.closing_words), (item.state, item.closed, item.closing_words))
+                self.assertFalse(review_submissions.answer(key, "Both names", outbound.token))
+                self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+                self.assertEqual(path.read_bytes(), original)
 
     def test_writers_use_the_item_and_keep_the_files(self) -> None:
         token = reply_tokens.RawReplyToken("r" + "b" * 42)

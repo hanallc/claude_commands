@@ -110,8 +110,10 @@ def content_hash(issue: vault.Issue, areas: Sequence[str], definitions: Mapping[
     """Hash content plus area context, excluding all current field labels."""
     scoring_config = conf.read("issue_score") if isinstance(scoring_config, UseConfiguredValue) else scoring_config
     request_state = vault.build_state(issue, scoring_config=scoring_config) if isinstance(request_state, UseConfiguredValue) else request_state
+    description = request_state["issue"]
+    state = {**request_state, "issue": {**description, "body": description["body"].strip()}}
     text = json.dumps({"title": issue.title, "project": issue.project,
-                       "body": issue.body, "request_state": request_state, "areas": areas,
+                       "body": issue.body.strip(), "request_state": state, "areas": areas,
                        "style_inputs": asdict(issue.style_inputs),
                        "area_definitions": {area: definitions[area] for area in areas if area in definitions}},
                       sort_keys=True, ensure_ascii=False)

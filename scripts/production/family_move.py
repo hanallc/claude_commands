@@ -53,6 +53,7 @@ class PlannedRecord(TypedDict):
     open: bool
     group: str
     item_digest: NotRequired[str]
+    report_digest: NotRequired[str]
     state: NotRequired[str]
 
 
@@ -262,15 +263,15 @@ def _differences(approved: Plan, current: Plan) -> Iterable[str]:
     old = {row["key"]: row for row in approved.records}
     new = {row["key"]: row for row in current.records}
     for key in sorted(old.keys() - new.keys()):
-        yield f"{key}: removed"
+        yield f"{key} ({old[key]['item']}): removed"
     for key in sorted(new.keys() - old.keys()):
-        yield f"{key}: added"
+        yield f"{key} ({new[key]['item']}): added"
     for key in sorted(old.keys() & new.keys()):
         # Approval fixes the source digest, item, group and state. The item digest applies only during the stop.
         for name in sorted((old[key].keys() | new[key].keys()) - {"item_digest"}):
             before, after = old[key].get(name), new[key].get(name)
             if before != after:
-                yield f"{key}: {name}: {before} -> {after}"
+                yield f"{key} ({old[key]['item']}): {name}: {before} -> {after}"
     for identity in sorted(set(approved.writes) ^ set(current.writes)):
         yield f"{identity}: {'added to' if identity in current.writes else 'removed from'} the writes"
 
@@ -325,6 +326,10 @@ def _prepare(family: Family) -> tuple[Plan, dict[str, ItemWrite]]:
                 planned["group"] = steps.group(original, key, path)
             if planned["group"] == "earlier open" and state != list_records.ItemState.NEW:
                 raise MoveFault(f"{key}: {item} is {state} and holds an earlier edition.")
+            if planned["group"] == "earlier open":
+                report = list_records.report_with_key(original, key)
+                assert isinstance(report, list_records.ListReport)
+                planned["report_digest"] = sha256(report.words.encode()).hexdigest()
             planned["item_digest"] = sha256(raw).hexdigest()
         records.append(planned)
     if lost:
@@ -795,12 +800,18 @@ def backup_files(family: Family) -> list[Path]:
 def move(family: Family, approved_map: Path) -> bool:
     """Move the family in one List stop. A failed check gives back the old data and releases the List."""
     approved = _read_map(family, approved_map)
-    with list_stop.list_stop(f"move of the {family}") as stop:
+
+    def checked_plan() -> tuple[Plan, dict[str, ItemWrite]]:
         if list_settings.is_moved(family):
             raise MoveFault(f"The {family} moved before. Use check.")
         plan, words = _prepare(family)
         if differences := list(_differences(approved, plan)):
             raise MoveFault("The approved map differs:\n" + "\n".join(differences))
+        return plan, words
+
+    _ = checked_plan()
+    with list_stop.list_stop(f"move of the {family}") as stop:
+        plan, words = checked_plan()
         before = inventory(plan)
         stop.back_up(backup_files(family))
         steps = FAMILY_MOVES[family]
