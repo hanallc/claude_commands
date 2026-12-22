@@ -437,9 +437,8 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 - The SDLC live guide describes fresh document jobs (spec 15).
 - The brief of a Codex designer names its `plan_write` tools (`a864f3ffeb`).
 - brain accepted one real job of each caller kind on 2026-12-22: producer `7a6bd903de92`, showrunner `a0780ca43e80` and unit `2dbb38a55d12`. The folders are in `~/.local/state/staff/document-jobs`.
+- `worker.py add`, `worker.py assign` and `worker_panes.py start-or-resume` refuse the roles `astra-designer` and `astra-reviewer`. The `/astra_review` route keeps `astra-reviewer`, and old staff rows still read.
 
-**Waits for bob:**
-1. The branch `pugsley-5b` (`994a111ffe`). Main holds the same change as `90088968f3`. Do not delete the branch with git.
-2. The old records in `~/.local/state/astra`. No code on main reads or writes them. Remove nothing before bob answers.
-
-**Open for gomez:** `worker.py add` and `assign` still accept the roles `astra-designer` and `astra-reviewer` (`WorkerRole` in `scripts/production/staff.py`). `commands/showrunner/produce.md` still tells a showrunner to assign `astra-reviewer`. pugsley proposed to refuse the two roles and to correct that line. No order exists for this work.
+**Open:**
+1. The branch `pugsley-5b` (`994a111ffe`) waits for bob. Main holds the same change as `90088968f3`. Do not delete the branch with git.
+2. The old records in `~/.local/state/astra` go by the hand route (`docs/as-built/removal-by-hand.md`). They need the written yes of familyplan for the exact paths. No code reads them.
