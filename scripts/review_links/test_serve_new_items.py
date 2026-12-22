@@ -7384,13 +7384,15 @@ addEventListener('DOMContentLoaded', async () => {
                                           requested_by: list_records.ListRequester,
                                           new_item_draft_id: review_submissions.ListDraftOrigin,
                                           assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy,
+                                          assignment_notices: the_list.AssignmentNotices,
                                           before_save: Callable[[int], None] | None) -> list_records.ListItem:
                 if not intervening:
                     other = add(keeper, "Intervening item", owner=owner, source=source, changes={})
                     intervening.append(other.id)
                 return add(keeper, title, owner=owner, source=source, changes=changes,
                            requested_by=requested_by,
-                           new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)
+                           new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy,
+                           assignment_notices=assignment_notices, before_save=before_save)
 
             with self.subTest(allocation="intervening item"):
                 draft = "s1-" + uuid4().hex
