@@ -14226,7 +14226,7 @@ class Ledger:
         if self._ticket_writer is not None:
             return self._selected_rule(self._ticket_writer, rule_id, component=False)
         catalog = self._catalog
-        if isinstance(catalog, rule_catalog._Catalog):
+        if isinstance(catalog, rule_catalog.Catalog):
             if rule_id not in catalog.classified:
                 raise LedgerError(f"unknown rule {rule_id}")
             selected = catalog.classified[rule_id]
@@ -14246,7 +14246,7 @@ class Ledger:
         definition = self._rule(base_rule(rule_id))
         if rule_id.endswith("#uncovered"):
             catalog = self._catalog
-            if isinstance(catalog, rule_catalog._Catalog):
+            if isinstance(catalog, rule_catalog.Catalog):
                 if rule_id not in catalog.uncovered:
                     raise LedgerError(f"unknown rule {rule_id}")
                 return replace(catalog.uncovered[rule_id], rule_id=rule_id, tier="C")
@@ -14316,7 +14316,7 @@ class Ledger:
         self._loaded_catalog = UnloadedRuleCatalog()
         reply = _rule_request.read("rule_catalog", global_root=str(style_rules.NATE_STYLE_DIR.resolve()),
                                    repository=None if checkout is None else str(Path(text(checkout)).resolve()), names=[rule])
-        self._catalog = rule_catalog._selected_rules(reply)
+        self._catalog = rule_catalog.selected_rules(reply)
         try:
             return self._component_rule(rule)
         finally:
