@@ -4475,6 +4475,60 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 booking = next(row for row in self.book.read_snapshot().gate_reservations if row.attempt == folder.name)
                 self.assertIsInstance(booking.state, ledger.GateAbsent)
 
+    def cargo_upload_worker(self) -> cloud_gate.GateWorker:
+        self.configure_targets('enabled.cargo-aws=on\nlanes.cargo-aws.cargo-liner=4\ncap.cargo-aws.cargo-liner=0.30')
+        self.current_files_fixture()
+        self.request.update(task='cargo', placement_claim='a' * 32, cargo_commit='local', cargo_tree='tree',
+                            arguments=['--workspace'], nextest_version='0.9.143', modules=[])
+        cloud_gate.save(self.folder / 'request.json', self.request)
+        (self.folder / 'cargo').mkdir()
+        _ = (self.folder / 'cargo' / gate_source.SOURCE_ARCHIVE).write_bytes(b'pack')
+        return cloud_gate.GateWorker(AwsCli('fixture', 'fixture-region', 1, execute=self.fake),
+            self.book, self.settings, self.folder / 'progress', clock=lambda: self.now, pause=self.advance)
+
+    def test_cargo_cap_after_upload(self) -> None:
+        worker = self.cargo_upload_worker()
+
+        @contextmanager
+        def reduce(_path: Path, _seconds: float) -> Generator[LockResult]:
+            self.configure_targets('enabled.cargo-aws=on\nlanes.cargo-aws.cargo-liner=4\ncap.cargo-aws.cargo-liner=0.21')
+            yield LockResult.ACQUIRED
+
+        with mock.patch.object(cloud_gate, 'exclusive_within', side_effect=reduce):
+            _ = worker.execute(self.folder, self.request, self.deployment)
+        market = ledger.mapping(self.fake.launches[0]['InstanceMarketOptions'])
+        self.assertEqual(ledger.mapping(market['SpotOptions'])['MaxPrice'], '0.21')
+
+    def test_cargo_no_offer_after_upload(self) -> None:
+        worker = self.cargo_upload_worker()
+
+        @contextmanager
+        def reduce(_path: Path, _seconds: float) -> Generator[LockResult]:
+            self.configure_targets('enabled.cargo-aws=on\nlanes.cargo-aws.cargo-liner=4\ncap.cargo-aws.cargo-liner=0.19')
+            yield LockResult.ACQUIRED
+
+        with mock.patch.object(cloud_gate, 'exclusive_within', side_effect=reduce):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(outcome['reason'], cloud_gate.NO_LIVE_SPOT_OFFER)
+        self.assertEqual(self.fake.launches, [])
+
+    def test_cargo_key_refusal_at_pack_lock(self) -> None:
+        from scripts.aws_target import key_refusal
+
+        worker = self.cargo_upload_worker()
+
+        @contextmanager
+        def refuse(_path: Path, _seconds: float) -> Generator[LockResult]:
+            key_refusal.write(self.book.directory, key_refusal.KeyRefused('refused', int(self.now), False))
+            yield LockResult.ACQUIRED
+
+        with mock.patch.object(cloud_gate, 'exclusive_within', side_effect=refuse):
+            outcome = worker.execute(self.folder, self.request, self.deployment)
+        self.assertEqual(outcome['reason'], key_refusal.REFUSED_REASON)
+        self.assertEqual(outcome['status'], gate_dispatch.AWS_CLOSED)
+        for key in (gate_source.object_key(self.request), gate_source.cargo_key(self.request)):
+            self.assertFalse(any('put-object' in call and key in call for call in self.fake.commands))
+
     def test_cargo_key_refusal_precedes_price_reads(self) -> None:
         from scripts.aws_target import config, gpu_trial_records, key_refusal
 

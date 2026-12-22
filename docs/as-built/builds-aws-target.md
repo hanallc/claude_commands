@@ -385,7 +385,11 @@ scripts/lib/py -m scripts.aws_target.aws_trial --repo REPO --commit SHA \
 The controller sends separate Git packs for the guest and the local cargo-liner commit.
 The queued Cargo worker saves the offer order before it uploads the two packs in sequence.
 Each pack uses the same host lock as a Python gate.
-The worker checks the key again after the upload and before each launch attempt.
+The worker checks the key after it gets each pack lock and before each launch attempt.
+After upload, the worker reads the Cargo price cap again.
+It uses the lower cap for the bid and excludes offers above that cap.
+If no offer remains, the worker declines the step.
+If every zone refuses the launch, the cost report shows `0 USD, no box launched`.
 The box checks both checksums, commits and trees. The commit needs no remote branch.
 The box installs the minimal Rust toolchain and the components from `rust-toolchain.toml`.
 In parallel, it downloads the caller's cargo-nextest version and gets system libraries with `nix develop`.
@@ -393,7 +397,12 @@ It checks the version and runs `cargo fetch --locked`.
 The box removes signed links, known credential values and credential assignments before it writes to `gate.log`.
 It cannot identify unknown secrets without a label.
 It keeps preparation output when a command reaches the memory or time limit.
-It leaves out a single output record longer than 64 KiB, so a partial secret cannot reach the log.
+It writes each record as UTF-8 and replaces invalid bytes with the replacement character.
+For a record over 1 MiB, it writes `[record over 1 MiB omitted]` and continues with the next record.
+It keeps the final record without a newline.
+If that record ends with the start of a known credential, it replaces that part with `[redacted]`.
+During nextest, it writes each complete stderr record to the log once.
+The parser reads the original output.
 One `cargo nextest run` tests the selection in private folders.
 Only the box reads `cargo_test.debug_info` in `cloud_gate.conf`.
 The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0`. Set `on` to keep the project profile.
