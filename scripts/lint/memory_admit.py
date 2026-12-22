@@ -2586,9 +2586,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
                         else placement.CargoFolderFree())
         # A row that waits for its own repository limit, or behind such a row, holds back no
-        # other repository, also when it is not ready or does not fit in memory. Its place as
-        # memory head starts only when its limit no longer holds it (rule 8).
-        held_by_run_limit = (not can_start and local and not folder_busy and isinstance(gpu_wait, GpuSlotFree) and (
+        # other repository, also when it is not ready, does not fit in memory, or waits for a GPU
+        # test slot. Its place as memory head starts only when its limit no longer holds it (rule 8).
+        held_by_run_limit = (not can_start and local and not folder_busy and (
             records.waiter_owner(order_hold.waiter) in run_limit_waiters
             if isinstance(order_hold, HeldBehindHead) else isinstance(run_wait, records.RunLimitWait)))
         run_limit_line: HeldByRunLimit | NotHeldByRunLimit = HeldByRunLimit() if held_by_run_limit else NotHeldByRunLimit()
