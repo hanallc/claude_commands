@@ -126,7 +126,7 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertIn("retire_command_timeout_seconds", str(error.exception))
 
     def test_retirement_removes_only_empty_test_unit_build_folders(self) -> None:
-        for scenario in ("empty", "file", "interrupted", "live"):
+        for scenario in ("empty", "file", "interrupted", "live", "replaced", "renamed", "unverifiable", "reassigned"):
             with self.subTest(scenario=scenario), ExitStack() as stack:
                 case = RetireUnitTests()
                 case.setUp()
@@ -139,33 +139,61 @@ class RetireUnitTests(RetireUnitFixture):
                     _ = stack.enter_context(mock.patch.object(shutdown, "retirement_production_of", retirement_production_of))
                 root = case.root / "build"
                 _ = stack.enter_context(build_folders.use_build_root(root))
-                layout = worktrees.output_record("hana", row.name, "director")
+                name = "former" if scenario == "renamed" else row.name
+                layout = worktrees.output_record("hana", name, "director")
                 output = layout.output
                 self.assertTrue(output.is_relative_to(root))
                 output.mkdir(parents=True)
                 record = worktrees.new_record(case.worktree, "alpha-branch", case.checkout,
                                               git(case.checkout, "rev-parse", "main"), row.name, "main")
+                if scenario == "unverifiable":
+                    record = replace(record, stage=worktrees.MakeStage.MAKING)
                 worktrees.write_record(replace(record, layout=layout))
+                if scenario == "reassigned":
+                    with mock.patch.object(staff, "remove_unit_for_retirement", side_effect=staff.StaffUnreadable("busy")):
+                        code, report = case.retire()
+                    self.assertEqual(code, 1, report)
+                    self.assertIn("busy", report)
+                    layout = worktrees.output_record("hana", row.name, "next")
+                    layout.output.mkdir()
+                    worktrees.write_record(replace(record, layout=layout))
                 if scenario == "file":
                     _ = (output / "draft").write_text("work")
-                if scenario == "interrupted":
+                if scenario in ("interrupted", "replaced"):
                     with mock.patch("scripts.lib.session_move.remove_retired_folder", side_effect=PermissionError("busy")):
                         code, report = case.retire()
                     self.assertEqual(code, 0, report)
-                    self.assertIn(f"Cleanup journal retained. Run agents retire {row.id} again.", report)
-                    self.assertIn(row.id, staff.authority_snapshot().retirement_cleanup)
+                    self.assertIn(f"Cleanup journal retained. Run agents retire {row.id} again.", report, report)
+                    self.assertTrue(shutdown.retirement_journal(row).is_file())
+                    self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
                     self.assertFalse(worktrees.record_file(case.worktree).exists())
+                    if scenario == "replaced":
+                        other = case.root / "replacement"
+                        _ = git(case.checkout, "worktree", "add", "-q", "--detach", str(other))
+                        (other / "target").symlink_to(output, target_is_directory=True)
+                        _ = fixture_member("test_unit", name=row.name, parent=row.parent,
+                                           worktree=staff.PresentWorktree(remote.local_machine(), other),
+                                           runtime_id=fixture_runtime_id("replacement"))
                 code, report = case.retire()
                 self.assertEqual(code, 0, report)
                 self.assertIn("alpha retired", report)
                 self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
                 if scenario == "file":
                     self.assertEqual((output / "draft").read_text(), "work")
-                    self.assertIn(f"Keeping {output}. draft: unexpected name or file type. It stays.", report.splitlines())
+                    self.assertIn(f"Keeping {output}. draft: unexpected name or file type. It stays.", report.splitlines(), report)
+                elif scenario == "replaced":
+                    self.assertTrue(output.is_dir())
+                    self.assertIn(f"Keeping {output}. an active staff home uses this output. It stays.", report.splitlines(), report)
+                elif scenario == "unverifiable":
+                    self.assertTrue(output.is_dir())
+                    self.assertIn(f"{row.name}: {case.worktree}: worktree creation is incomplete. The build output stays.",
+                                  report.splitlines())
+                elif scenario == "reassigned":
+                    self.assertEqual(list(output.parent.iterdir()), [output])
                 elif scenario == "live":
                     self.assertTrue(output.is_dir())
                 else:
-                    self.assertEqual(list(output.parent.parent.iterdir()), [])
+                    self.assertEqual(list(output.parent.parent.iterdir()), [], report)
 
     def test_retirement_retries_cleanup_from_the_journal_after_record_removal(self) -> None:
         row = staff.by_id(self.unit_staff_id)

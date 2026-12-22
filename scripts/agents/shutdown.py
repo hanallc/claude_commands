@@ -3565,10 +3565,15 @@ def publish_unit_retirement(unit: RetiringUnit, *, settings: conf.ConfigRead, re
     workers = record.children(row.id, "worker")
     if kept_work:
         saved["kept_work"] = kept_work
-    if row.kind == "test_unit" and "build_output" not in saved:
-        layout = worktrees.worktree_output(unit.worktree)
-        if isinstance(layout, worktrees.RecordedWorktreeOutput):
-            saved["build_output"] = str(worktrees.checked_output(layout))
+    if row.kind == "test_unit":
+        try:
+            layout = worktrees.worktree_output(unit.worktree)
+            if isinstance(layout, worktrees.RecordedWorktreeOutput):
+                saved["build_output"] = str(worktrees.checked_output(layout))
+        except (ValueError, OSError) as error:
+            _ = saved.pop("build_output", None)
+            reason = " ".join(str(error).splitlines()).rstrip(".")
+            print(f"{row.name}: {reason}. The build output stays.")
     saved.update(cleanup_token=token, merge_branch=unit.production.merge_branch,
                  parent=parent.to_json(), workers=[worker.to_json() for worker in workers])
     save_retirement_completion(unit, saved)
@@ -3971,15 +3976,20 @@ def missing_retirement_journal(identity: staff.StaffId, record: staff.StaffSnaps
     return RetirementResult.COMPLETE
 
 
-def remove_test_unit_output(unit: str, output: Path) -> None:
+def remove_test_unit_output(output: Path) -> None:
     from scripts.lib import session_move
 
-    checked = worktrees.checked_output(worktrees.RecordedWorktreeOutput(unit, output.name, output))
-    for folder in (checked, checked.parent):
-        try:
-            session_move.remove_retired_folder(folder.parent, folder.name, allowed=frozenset())
-        except session_move.UnexpectedEntry as error:
-            reason = " ".join(str(error).splitlines()).rstrip(".")
+    checked = worktrees.checked_output(worktrees.RecordedWorktreeOutput(output.parent.name, output.name, output))
+    folders = (checked, checked.parent)
+    with build_folders.hold_publication_names(build_folders.publication_names(folders)):
+        for folder in folders:
+            try:
+                reason = build_folders.staff_home_output_use(folder, build_folders.build_root())
+                if not reason:
+                    session_move.remove_retired_folder(folder.parent, folder.name, allowed=frozenset())
+                    continue
+            except session_move.UnexpectedEntry as error:
+                reason = " ".join(str(error).splitlines()).rstrip(".")
             print(f"Keeping {folder}. {reason}. It stays.")
             return
 
@@ -4027,20 +4037,21 @@ def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
         elif row.id in staff.authority_snapshot().retirement_cleanup and not release_retirement_groups(row):
             return RetirementResult.PENDING
         try:
-            if row.kind == "test_unit" and not saved.get("kept_work") and "build_output" in saved:
-                # A journal can remain after the receipt expires and a new unit takes the name.
-                claim = staff.authority_snapshot().retirement_cleanup.get(row.id)
-                if isinstance(claim, staff.RetirementCheckoutClaim) and claim.token == token:
-                    remove_test_unit_output(row.name, Path(str(saved["build_output"])))
             staff.finish_unit_retirement(row.id, token)
-            retirement_journal(row).unlink(missing_ok=True)
         except (OSError, staff.StaffRefused) as error:
             report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
             return RetirementResult.PENDING
-        if isinstance(reason := saved.get("kept_work"), str) and reason:
-            detail = " ".join(reason.splitlines()).rstrip(".")
-            print(f"Retirement kept {location.path} and its branch refs: {detail}.")
-            return RetirementResult.KEPT
+    try:
+        if row.kind == "test_unit" and not saved.get("kept_work") and "build_output" in saved:
+            remove_test_unit_output(Path(str(saved["build_output"])))
+        retirement_journal(row).unlink(missing_ok=True)
+    except (OSError, staff.StaffRefused) as error:
+        report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
+        return RetirementResult.PENDING
+    if isinstance(reason := saved.get("kept_work"), str) and reason:
+        detail = " ".join(reason.splitlines()).rstrip(".")
+        print(f"Retirement kept {location.path} and its branch refs: {detail}.")
+        return RetirementResult.KEPT
     return RetirementResult.COMPLETE
 
 
