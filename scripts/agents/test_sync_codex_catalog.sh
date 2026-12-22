@@ -422,7 +422,7 @@ run_sync >/dev/null 2>"$STDERR_FILE"
 stderr_text="$(<"$STDERR_FILE")"
 assert_contains "$stderr_text" "worker.implement.model is assigned to 'gpt-retired'" \
     "stale impl row warning did not name the row"
-assert_contains "$stderr_text" "/default_models direct.impl <agent>[:<effort>]" \
+assert_contains "$stderr_text" "/default_models worker.implement <agent>[:<effort>]" \
     "stale row warning did not name the task reconfiguration command"
 assert_contains "$stderr_text" "worker.test.model is assigned to 'gpt-retired'" \
     "sync did not warn once for each stale assigned row"

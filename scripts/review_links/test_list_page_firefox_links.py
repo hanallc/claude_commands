@@ -1495,7 +1495,7 @@ window.fetch=async(_url,options)=>{
   const checkUnread=()=>{
    check(!row().hidden && recordIsOpen(row()) && detail().querySelector('.question-unread') &&
     detail().querySelector('[value="read"]')?.textContent==='Mark read','Answered keeps the open unread answer.');
-   check(answers().dataset.filterCount==='1' && count().startsWith('1 of 1 items shown · 1 need you'),
+   check(answers().dataset.filterCount==='1' && count().startsWith('1 of 1 items shown · 0 need you'),
     'The Answered count agrees with the visible row.');
   };
   checkUnread();
@@ -1658,7 +1658,7 @@ const change=async path=>{
    check(!current.hidden && hasDot() && detail.querySelector('[data-question="Q2"] .question-unread') &&
     recordIsOpen(current) && button?.getClientRects().length && !button.disabled &&
     currentDoc.getElementById('filter-show-answered').dataset.filterCount==='1' &&
-    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 1 need you',message);
+    currentDoc.querySelector('[data-list-count]').textContent==='1 of 2 items shown · 0 need you',message);
   };
   await openDetail(original);
   const panelQuestion=recordDetails(original).querySelector('[data-question="Q2"]');
@@ -1757,7 +1757,7 @@ const change=async path=>{
 
     def test_browser_needs_me_go_rows_send_go_and_no(self) -> None:
         # List 3193: the Go requests show oldest first above the Needs me rows; Needs me counts them.
-        first = self.add("Merge the needsme unit", number=1)
+        first = self.add("Merge the needsme unit", number=1, marks=frozenset({list_records.ItemMark.NEEDS_ME}))
         second = self.add("Push the test branch", number=2)
         _ = the_list.add_ask(MORTY.id, first.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge needsme to main.",
                              why="The merge needs nate's go.", config=False, requester=MORTY.id, source="morty")
@@ -1799,7 +1799,7 @@ const settle=async (done,message)=>{
   check(section.compareDocumentPosition(doc.querySelector('.list-table'))&Node.DOCUMENT_POSITION_FOLLOWING,
    'The rows that stop work are above the table.');
   check(!doc.querySelector('[data-waits-heading]').hidden,'The Waits for you heading shows.');
-  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='2','Needs me counts the Go requests.');
+  check(doc.getElementById('filter-show-needs-me').dataset.filterCount==='3','Needs me counts both Go requests and the marked item.');
   const go=rows()[0].querySelector('[data-go-box-form="go"] button');
   const no=rows()[0].querySelector('[data-go-box-form="no"] button');
   check(Math.abs(go.getBoundingClientRect().top-no.getBoundingClientRect().top)<2,'Go and No are on one line.');
@@ -1812,6 +1812,8 @@ const settle=async (done,message)=>{
   await settle(()=>!rows().length && section.hidden,'The group hides after the last answer.');
   await settle(()=>sent.length===2,'Both answers reach the server.');
   await Promise.allSettled(sent);
+  await settle(()=>doc.getElementById('filter-show-needs-me').dataset.filterCount==='0',
+   'The Go response removes the final Needs me mark.');
  }catch(error){errors.push(String(error));}
  await fetch('/results',{method:'POST',body:JSON.stringify(errors)});
 })();

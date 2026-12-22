@@ -9791,19 +9791,43 @@ def needs_me_asks(item: ListItem, members: staff.StaffSnapshot) -> tuple[Ask, ..
     return tuple(ask for ask in answerable_asks(item, members) if ask.kind is not AskKind.GO)
 
 
-def go_request_count() -> int:
-    """Count the open Go requests on the List for the console menu."""
-    members = staff.snapshot()
-    return sum(len(go_requests(row.studio.display, members)) for row in list_projections().rows)
+def needs_nate(item: ListItem, members: staff.StaffSnapshot, *, parked: bool, asked_after_park: bool) -> bool:
+    """Use the published parking history and the current question turn for the Needs me filter."""
+    if item.state is ItemState.CLOSED or (parked and not asked_after_park):
+        return False
+    if needs_me_asks(item, members):
+        return True
+    # The mark of a question item stays while its unit answers nate, so the turn of the conversation decides.
+    marked = ItemMark.NEEDS_ME in item.marks
+    if marked and (item.conversation is None or item.question_kind is NoQuestionItem.ORDINARY):
+        return True
+    if item.conversation is not None:
+        return item.conversation.membership() is list_exchange.ConversationMembership.QUESTIONS
+    return has_open_question_to_nate(item)
 
 
-def needs_me_count() -> int:
-    """Count the open items with the Needs me mark or an open ask, for the Studio count in the console menu."""
-    members = staff.snapshot()
+@dataclass(frozen=True)
+class StudioCount:
+    total: int
+    incomplete_list: bool
+
+
+def studio_count(open_actions: int, questions: set[tuple[staff.StaffId, int]], members: staff.StaffSnapshot) -> StudioCount:
+    """Count each action, each Go request and each remaining item that needs nate."""
+    folders: dict[Path, list[staff.StaffId]] = {}
+    scan = list_projections(aliases=folders)
+    aliases = {alias: names[0] for names in folders.values() for alias in names[1:]}
+    stops = {(aliases.get(keeper, keeper), number) for keeper, number in questions}
     moment = now()
-    return sum(1 for row in list_projections().rows
-               if (item := row.studio.display).state is not ItemState.CLOSED and not parking_active(item.parked_until, moment)
-               and (ItemMark.NEEDS_ME in item.marks or needs_me_asks(item, members)))
+    total = open_actions
+    for row in scan.rows:
+        item = row.studio.display
+        total += len(go_requests(item, members))
+        if ((row.summary.keeper, item.number) not in stops
+                and needs_nate(item, members, parked=parking_active(item.parked_until, moment),
+                               asked_after_park=row.studio.facts["asked_after_park"])):
+            total += 1
+    return StudioCount(total, scan.unreadable or scan.unindexed)
 
 
 def _waits_for_nate(item: ListItem, moment: datetime) -> bool:

@@ -1151,7 +1151,7 @@ class LaunchSettingsTests(unittest.TestCase):
         agents = Path(__file__).resolve().parents[1] / "agents"
         commands = (
             ["bash", "-c", 'source "$1"; agents_resolve direct.impl', "resolver", str(agents / "models_config.sh")],
-            ["bash", str(agents / "default_models.sh"), "direct"],
+            ["bash", str(agents / "default_models.sh"), "worker"],
         )
         _ = (self.root / "cli.conf").write_text("interactive.family=claude\n")
         cases = [(section, f"[{section}]\n") for section in (
