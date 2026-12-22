@@ -3748,9 +3748,13 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
         def exercise(copy: style_ledger.Ledger) -> None:
             held = copy.ticket_get("1")
             self.assertTrue(copy.open_ticket_reservation(held).blocks(self.sources[0]))
-            queued = copy.ticket_get("2")
-            self.assertEqual(copy.open_ticket_reservation(queued).base, self.initial_tip)
-            self.assertEqual(copy.open_ticket_reservation(queued, base=self.initial_tip).paths, {self.sources[0]})
+            with closing(sqlite3.connect(copy.database)) as db:
+                for branch in ("main", "missing-reservation-branch", ""):
+                    with db:
+                        _ = db.execute("UPDATE tickets SET branch=? WHERE id='2'", (branch,))
+                    queued = copy.ticket_get("2")
+                    self.assertEqual(copy.open_ticket_reservation(queued).base, self.initial_tip)
+                    self.assertEqual(copy.open_ticket_reservation(queued, base=self.initial_tip).paths, {self.sources[0]})
             location = style_ledger.LedgerLocation(self.repo, copy.database)
             with mock.patch.object(style_ledger, "ledger_location", return_value=location):
                 for reason in ("overlap:", "missing saved reservation"):

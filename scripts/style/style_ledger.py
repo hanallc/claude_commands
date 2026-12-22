@@ -5933,14 +5933,19 @@ class Ledger:
 
     def _reservation_base(self, ticket: TicketRecord, branch: str = "") -> str:
         if self._ticket_writer is not None:
-            source, branch = cast(tuple[str, str], _decision(
-                self._ticket_writer, "reservation-base", ticket["base"], branch, ticket["branch"]))
-            if source == "saved":
-                return branch
-        else:
-            if ticket["base"]:
-                return ticket["base"]
-            branch = branch or ticket["branch"]
+            plan = json_object(_decision(self._ticket_writer, "reservation-base",
+                                          ticket["base"], branch, ticket["branch"]))
+            if "commit" in plan:
+                return text(plan["commit"])
+            for candidate in json_list(plan["candidates"]):
+                result = _git_bytes(self.repo, "rev-parse", "--verify", "--quiet", f"{text(candidate)}^{{commit}}",
+                                    answers=GitExitAnswers(frozenset({0, 1})))
+                if result.returncode == 0:
+                    return result.stdout.decode().strip()
+            return _git(self.repo, "rev-parse", "--verify", f"{text(plan['required'])}^{{commit}}")
+        if ticket["base"]:
+            return ticket["base"]
+        branch = branch or ticket["branch"]
         if branch:
             result = _git_bytes(self.repo, "rev-parse", "--verify", "--quiet", f"{branch}^{{commit}}",
                                 answers=GitExitAnswers(frozenset({0, 1})))
