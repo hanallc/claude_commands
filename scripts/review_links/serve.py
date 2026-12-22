@@ -3048,7 +3048,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             except (review_items.ReviewRecordChanged, change_page.QuestionAnswerRefused, question_record.AnswerRefused):
                 if not moved:
                     raise
-                self.save_moved(key, fields, self.moved_request(body))
+                _ = self.moved_action(key, fields, self.moved_request(body), message_only=True)
                 return
         except review_items.ReviewRecordChanged as error:
             self.browser_failure(409, str(error), error)
@@ -3211,7 +3211,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         try:
                             for_you.clear_card(card)
                         except (the_list.ActionChanged, FileNotFoundError):
-                            self.save_moved(key, {"card": [card]}, request)
+                            _ = self.moved_action(key, {"card": [card]}, request, message_only=True)
                             return
                         self.json_response(200, {})
                         return
@@ -4758,7 +4758,28 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return self.direct_save.hold
         return self.hold_request_id() or self.review_save_attempt() or hashlib.sha256(body.encode()).hexdigest()
 
-    def moved_action(self, key: str, fields: dict[str, list[str]], request: str, attempt: str = "") -> bool:
+    def moved_action(self, key: str, fields: dict[str, list[str]], request: str, attempt: str = "", *,
+                     message_only: bool = False) -> bool:
+        """Keep an accepted form in the hold log until the save and delivery have a receipt."""
+        try:
+            if message_only:
+                self.save_moved(key, fields, request, attempt)
+            elif not self.apply_moved_action(key, fields, request, attempt):
+                return False
+            self.clear_review_save_fault(self.review_save_page())
+            return True
+        except (OSError, ValueError, RuntimeError, conf.Unusable, update_registration.RegistrationFailure,
+                update_registration.InputError, change_page.Refusal, change_review.ChangeReviewError) as error:
+            print(f"review-links moved form {request}: retry after {type(error).__name__}", file=sys.stderr)
+            _ = self.review_failure_fields("The answer could not be saved.", key, attempt or send_hold.action_id(request))
+            if self.direct_save is not None:
+                # The browser can read the result of this direct save with the same hold ID.
+                self.json_response(202, {"hold": self.direct_save.hold, "seconds": 0}, hold=send_hold.HoldHeader.HELD)
+            else:
+                self.json_response(202, {"outcome": "pending"})
+            return True
+
+    def apply_moved_action(self, key: str, fields: dict[str, list[str]], request: str, attempt: str) -> bool:
         """Return False only when the ordinary handler must run."""
         server = cast(ReviewLinksServer, self.server)
         decide = cast(Callable[[Path, str, dict[str, str], str, str, str, float], moved_saves.Decision],
@@ -4900,7 +4921,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     unapplied_saves.clear_review(server.store_folder, key)
         except (the_list.ActionChanged, review_items.ReviewRecordChanged, question_record.AnswerRefused) as error:
             if moved:
-                self.save_moved(key, fields, self.moved_request(body), attempt)
+                _ = self.moved_action(key, fields, self.moved_request(body), attempt, message_only=True)
             elif isinstance(error, (the_list.ActionChanged, review_items.ReviewRecordMissing)):
                 self.keep_action(fields, str(error), attempt, hold_id)
             else:
@@ -6812,7 +6833,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                       hold: send_hold.HoldHeader | None = None,
                       hold_outcome: Literal["undone", "missing"] | None = None) -> None:
         content = json.dumps(fields).encode("utf-8")
-        if self.direct_save is not None:
+        if self.direct_save is not None and hold is not send_hold.HoldHeader.HELD:
             self.direct_save.result = send_hold.HeldResponse(status, "application/json; charset=utf-8", content,
                                                              kept=fields.get("kept") is True)
         self.send_response(status)

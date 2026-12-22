@@ -4724,7 +4724,7 @@ async function saveReviewAction(data,{
   const saveAction=saveOnly || action==='validate' || (later && !data.get('feedback').trim());
   sending?.();
   const options={method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt}};
-  response=retrying ? await fetch(url,{...options,signal:reviewRequestSignal()}) :
+  response=retrying ? await heldFetch(url,{...options,allowUndo:false,requestTimeoutSeconds:seconds}) :
    await hold.post(url,{...options,undoText,requestTimeoutSeconds:seconds},saveAction ? null : shownReceiver ?? receiver);
   void flushReviewSaveReports();
   conflict=response.status===409;

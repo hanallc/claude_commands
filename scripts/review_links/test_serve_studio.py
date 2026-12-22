@@ -2810,6 +2810,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
 
     def test_successful_review_save_clears_a_refusal_alert(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
+        _ = write_config_fixture(conf.path('review_links'), 'save.retry_seconds=1\n')
         key, reason = 'page-owner/C1', 'The disk could not write.'
         form = case.card_body(cache.get(), key, 'works', 'Keep the verdict.')
         attempt = secrets.token_hex(16)
