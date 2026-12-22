@@ -26,8 +26,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import staff_record
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange
+from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
+from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
@@ -37,23 +38,7 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
-class ItemState(StrEnum):
-    NEW = "New"
-    # List 1103: the item has an owner and a place in that owner's queue.
-    QUEUED = "Queued"
-    WORKING = "Working"
-    ANSWERED = "Answered"
-    SCHEDULED = "Scheduled"
-    DELIVERED = "Delivered"
-    CLOSED = "Closed"
-
-
-class ItemMark(StrEnum):
-    NEEDS_ME = "Needs me"
-    WAITING_ON_QUESTION = "Waiting on question"
-    NEW_ANSWER = "New answer"
-    BLOCKED = "Blocked"
-    PAUSED = "Paused"
+AFTER_CONDITION = "Delivered"
 
 
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
@@ -79,20 +64,6 @@ class ReportKind(StrEnum):
     PROPOSAL = "Proposal"
     EFFICIENCY = "Efficiency"
     TASK = "Task"
-
-
-class ItemType(StrEnum):
-    """Item 941: each item has exactly one type."""
-
-    BUG = "Bug"
-    ENHANCEMENT = "Enhancement"
-    FEATURE = "Feature"
-    INVESTIGATION = "Investigation"
-    PROPOSAL = "Proposal"
-    QUESTION = "Question"
-    TASK = "Task"
-    PLAN = "Plan"
-    SCHEDULED = "Scheduled"
 
 
 OFFERED_TYPES = tuple(kind for kind in ItemType if kind not in (ItemType.PLAN, ItemType.SCHEDULED))
@@ -420,7 +391,7 @@ class PageRequest:
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
-                    "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
+                    "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -1137,6 +1108,7 @@ class ListItem:
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
     question_history: str = ""
+    record_details: new_records.RecordDetails = data_field(default_factory=dict)
     question_registration: str = ""
     conversation: list_exchange.Conversation | None = None
 
@@ -2468,7 +2440,9 @@ def change_verdicts(item: ListItem, key: str) -> tuple[ChangeVerdict, ...]:
                  if isinstance(entry.what, ChangeVerdict) and entry.what.evidence_key == key)
 
 
-def shown_step(item: ListItem) -> WorkStep | NoStep:
+def shown_step(item: ListItem | ListSummary) -> WorkStep | NoStep:
+    if isinstance(item, ListSummary):
+        return item.step
     if item.state is not ItemState.WORKING:
         return NoStep.ABSENT
     seen: set[str] = set()
@@ -3239,7 +3213,7 @@ KNOWN_HEADERS = frozenset("""
     id number title owner producer unit state next_check eta eta_kind unread_since parked_until blocked_by
     related_to reviews tags marks requested_by opened updated closed closing_words closed_by eta_move_request
     schedule description new_item_draft_id scheduled_check run_deliveries run_delivery questions question_history
-    question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
+    record_details question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
     asks agent_questions item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
     latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports later_report_review_keys
     proofs sections
@@ -3373,6 +3347,7 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
                     closed_by=fields.get("closed_by", ""),
                     question_history=fields.get("question_history", ""),
+                    record_details=new_records.decode(fields.get("record_details", "")),
                     question_registration=fields.get("question_registration", ""),
                     conversation=list_exchange.decode_conversation(fields.get("conversation", "")),
                     part_of=_part_of(int(fields["part_of"]), number) if "part_of" in fields else NoPlan.ABSENT,
@@ -3470,6 +3445,11 @@ class ListSummary:
     news_time: Timestamp
     blocked_by: tuple[ItemDependency, ...]
     start_delay_hours: int
+    step: WorkStep | NoStep
+    part_of: int | NoPlan
+    # True only if the item names a Plan and reached Delivered at least once.
+    delivered_in_plan: bool
+    plan_approved: bool
 
     @property
     def id(self) -> str:
@@ -3768,9 +3748,9 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
                           "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                           "start-delay", "edit-title", "edit-description", "unpause",
-                          "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue"):
+                          "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom"):
             raise ListError("invalid List request receipt")
-        if action not in ("read", ReportVerdict.WORKS) and not words.strip():
+        if action not in ("read", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
         received = PageRequest(request, ReportVerdict.WORKS if action == "works" else action,
                                words, form_words, parked_until)

@@ -17,8 +17,9 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 7 entry with the current record stamp needs no record read.
-For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+A version 8 entry with the current record stamp needs no record read.
+For version 6, version 7 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+The reader can reuse a matching version 6 or 7 entry if the item is not a Plan and the record contains no `part_of:`, `Step started` or `Plan approved`.
 Version 6 also requires a record header without `design` or `later_reports`.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
@@ -76,20 +77,38 @@ Only the linked List number can appear in the caption.
 The List commands save the unit name when `add` or `update` receives a known unit staff ID.
 The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
-With the new model, a Task waits for an open After item in its owner's queue.
-The link gives the reason. It does not set the Blocked mark.
-The row shows **Waits for item N**. The log shows **After**.
-For other items and the old model, an After link sets the Blocked mark and keeps the state.
-When only completed After links hold the item, the List clears Blocked and starts the item.
-The List saves the owner message with the start and then sends it (Lists 1114 and 5881).
-The message names the completed items.
-A failed send keeps the item Working and the message pending.
-At server start, Studio retries each pending message with its original key to prevent duplicates.
-An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
-The scheduled run does the next step of the item, and the message names the start time.
-`the_list.save_start_delay` sets the delay.
-A running clock moves its start by the change. The start cannot move before now.
-Removing the last After link sets the delay to 0.
+With the new model, a waiting Task has no Blocked mark. The link gives the reason.
+For other types and the old model, an open After link sets Blocked. The end of the wait clears it.
+The old model starts an item when only completed After links hold it.
+A start delay sends that item to Scheduled. Both models clear the delay when the last After link goes.
+
+With the new model, `scripts/production/followers.py` checks each wait.
+Each dependency of a Task counts, with any condition. Other items must have only After links.
+Questions do not follow other items.
+The wait ends when the last item before it enters Delivered or Closed.
+Closing a Delivered item keeps its delivery time. If the log has no change, the List uses the close time.
+A later link change or manual move to Queued excludes an earlier end.
+The new model omits unchanged `blocked_by` values from the update log.
+A move to Queued at the end of the wait keeps that end until the List saves the notice.
+Removing the last open dependency also ends the wait in the same write.
+
+- A Queued Task starts at once. A start delay sends it to Scheduled.
+- Other Queued items keep their places.
+- A Working item with the wait mark moves to the end of its owner's queue.
+- A New item stays New and gets no message.
+
+For other types, the List adds the delay to the time of the change and saves the result in `not_before`.
+It clears `start_delay_hours`.
+**Work on now** clears Paused and the wait mark. A later end leaves the item Working.
+
+The List saves a `follower-start` notice with the result and then sends it to the owner.
+A missing owner prevents the notice. A hold prevents it only if the item stays Queued.
+A Task that starts or becomes Scheduled gets its notice even if it has a mark.
+The message names the items before it and gives the state or start time.
+A pending notice keeps its key for a retry. The new model keeps the sent notice in the log.
+The page hides the sent notice and its links.
+A repeat of close can handle a missed end without a second message.
+A failed follower edit does not stop the List from checking the other followers.
 
 The Studio Sequence uses the connected group of After and Related links (List 2257).
 An After link is a `blocked_by` entry with the condition Delivered.
@@ -395,6 +414,7 @@ The header omits empty fields.
 - `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
 - `working_count` defaults to zero. `not_before` holds an ISO time.
 - `report` holds the first report. Each entry in `later_reports` uses the same format.
+- The optional `record_details` header holds a JSON object by record key. Each update keeps it.
 - A join keeps the original keys in the reports. The header `report_review_key` holds the current key of the first report.
 - The header `later_report_review_keys` holds one string per later report. An empty string means the original key still applies.
 - The writer omits this header if no later key changed. The reader rejects a different number of keys and reports.
@@ -450,12 +470,26 @@ The List folder can contain three settings files. Atomic writes keep unknown key
 No command changes these settings in this release.
 
 - `.model.json` selects old or new. The default is old.
+  A switch to new saves the UTC time in `since`. Another write of new keeps that time.
 - `.routes.json` selects source or moved for questions, investigations, proposals, efficiency and changes. Each family defaults to source.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
 The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
+
+`reserve_numbers` reserves consecutive List numbers without creating items.
+`add` accepts a `ReservedNumber` once. Unused numbers stay empty.
+`wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
+It rejects circles. A repeat adds no log entry.
+A Queued item with only After links stays Queued when the last linked item finishes.
+For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
+
+`end_queue_row` saves the Queue done entry and the item change together.
+Opening a row starts the owner's Queued item. A start preserves the working count.
+Removing a row closes only a New or Queued item that the row created and the owner still owns.
+When only the entry changes, the item keeps its other fields and its unread mark.
+A retry repairs the queue order without a second entry.
 
 ## Design work on a New item
 
@@ -486,7 +520,7 @@ A refused start keeps the old flag. A failed flag save leaves the item Working.
 A retry of the same request reuses the start notice. The producer receives any words in the text box.
 A New item with a design choice shows **Mockup first** and **No mockup** above the text box.
 The filled chip shows the current choice. Select the other chip to change it. The setting disappears when work starts.
-**Work on now** removes only Paused. A priority start keeps **Mark read** available.
+**Work on now** clears Paused and the wait mark. A priority start keeps **Mark read** available.
 The other page actions mark what nate saw as read.
 The List saves Working and one pending start message together without a readiness check.
 Both start buttons replace a retired ETA with No ETA yet.
@@ -525,6 +559,51 @@ The last delivery sets Delivered. Then nate can close the item.
 When a repeat is Working, **Close item** asks which runs to close.
 A reopened Task or Scheduled item starts again with No ETA yet unless it must wait for another item.
 The List saves the item before it updates the queue order. An order error does not stop the other starts or messages.
+
+## Earliest start time and missed waits
+
+With the new model, nate, the producer or the owner can set, move or remove the time.
+An owner can use `the_list.py update L42 --not-before 2026-12-23T09:00+07:00`.
+The producer options and the owner and producer refusal messages include `--not-before`.
+The time needs a UTC offset or a zone such as `[America/New_York]`.
+Use `--not-before none` to set the time to the moment of the edit.
+
+The header field `scheduled_check` includes the earliest start time of a Queued item with an owner.
+The first scheduled check at or after that time sends the owner an “Item N can start” message.
+If the item has no owner or leaves Queued, the check waits until both conditions apply again.
+The message does not start work or clear marks.
+A mark or an open After link does not prevent the message. The end of a wait has its own notice.
+
+The job sends outside the List write lock with the key `not-before:N:T`. T is the saved ISO time.
+A successful send or a skipped duplicate lets the job record `NotBeforePassed(T)`.
+The job reads the item again under the lock and records the entry only if T still matches.
+A failed send leaves the time due. The next turn uses the same key.
+A new time has its own key and entry.
+
+With `since`, the job reads each header before it sends messages.
+It checks New, Queued and Working items whose links can all end.
+In cursor order, it checks each due time and then repairs the wait for that item.
+The job checks for an unhandled end before it takes the write lock and again under the lock.
+It checks file stamps for Plan membership and reads changed headers again.
+An unreadable header or member keeps the affected Plan open for this check.
+
+New links and Task starts use the counted state of the Plan.
+An approved Plan reaches Delivered when all members finish and at least one has a delivery.
+The latest member completion gives the end time.
+For a Closed Plan, the List uses the count at the close. Later changes to member states have no effect.
+The log must show `PlanApproved` or a saved state other than New or Closed to prove approval.
+If the Plan had no counted delivery at the close, the close ends the wait.
+The job repairs only waits that ended after `since`. Without `since`, it skips repairs.
+A direct close or delivery uses the same wait rules without that time limit.
+If a stop interrupts a close before the followers change, the next turn can complete the change.
+A Queued item that loses its last hold can then receive its notice.
+The job resumes an interrupted scan on the next turn.
+
+A pending `follower-start` notice sets `scheduled_check` to `ready` even if the last link has gone.
+The job retries that notice with the saved key. This retry does not depend on `since`.
+The job skips sent notices.
+Each repair and each notice uses the scheduled send time limit within the job deadline.
+A timeout leaves the notice pending. The job reports the failure and continues.
 
 ## Questions on a List item
 
@@ -596,6 +675,71 @@ A Plan belongs to the producer and needs a plan document first.
 A Bug or Enhancement needs a mockup first.
 An owner change sends a message to the former owner. A Queued item leaves its queue.
 
+The menu changes only the selected item. The owner move calls `make_plan` with the item numbers in sequence order.
+An empty sequence leaves the Plan **New**.
+For each item, including Delivered and Closed items, `make_plan` sets `part_of`.
+In the same save, it removes any After link to the Plan and records the reason in the item log.
+It keeps all other links. It clears the start delay if it removes the last After link.
+It clears the Blocked mark only if the item waited for the Plan and all remaining links are After links to Delivered or Closed items.
+The item keeps its state. The conversion starts no work and sends no message to the item owner.
+The final save sets the Plan to **Queued** and records the request and time in the log.
+A Queued Plan takes no place in the owner's queue. `plan_state.counted` calculates the state that the List shows.
+After a stop, repeat the same request with the same sequence.
+The operation skips items that already name the Plan and have no After link to it.
+It stops if the log shows completion for that request or the item is Closed or no longer a Plan.
+Closing the Plan leaves its items unchanged.
+
+The index stores the shown step, the parent Plan number, the delivery history flag and the Plan approval flag.
+The delivery flag is true only if the item names a Plan and reached Delivered at least once.
+The approval flag records whether the log contains a Plan approval.
+`plan_state.counted` can use these summaries without reading the item logs.
+
+## Plan approval
+
+`plan_document.save_document` stores the document path in `record_details["plan"]["document"]`.
+It uses `~/` for paths under the home folder and an absolute path elsewhere.
+The same write sets the design to ready only if the design still names the run.
+`plan_document.document` expands `~` on the local machine and returns `NoDocument.ABSENT` when the item has no text path.
+
+The signed List action `approve-plan` uses the Undo hold and the List stop.
+The `revision` field names the saved document. The `words` field selects **Work on now** or **Add to queue**.
+The action reads the saved text from `plan_approval.approved_text`. With the new model off, it changes nothing and sends nothing.
+
+The caller holds List admission while `plan_approval.approve` applies one button to a revision.
+The SHA-256 of the document text identifies the revision.
+
+1. Save the text on each attempt at `<state root>/<keeper>/approved-plans/<revision>.md`.
+2. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
+3. Write the After links for the items that this revision created.
+4. Apply the button in line order.
+5. Record the revision and button in the Plan log if no line failed.
+
+**Work on now** starts each ready Queued item that supports the button.
+The start checks readiness again under the List write lock.
+Items that must wait go first in each owner's queue, in line order.
+**Add to queue** places only the items that this revision created.
+A retry inserts each missing item before the first later line that already has a queue position.
+If no later line has a position, the item goes last.
+Both buttons keep existing marks and leave items without an owner or outside **Queued** in place.
+
+The result lists each item and its outcome.
+It reports unreadable lines, missing or repeated numbers, unresolved owners and problems with After entries to the producer.
+The first line with a repeated number controls its item.
+If any After title has no unique match, the approval saves all After entries as text without links.
+The item stays Blocked until the producer corrects the dependency.
+
+After a failure, repeat the request to finish the approval.
+The first log entry identifies items that this revision created.
+A retry keeps the saved start notice and repairs the queue order.
+After approval, a retry leaves the After links as they are.
+
+The reply gives `plan_approved` and a `plan_lines` entry for each numbered result, including failures.
+Each entry gives the number, title, creation flag, result and reason.
+The action sends each pending start notice to its item owner.
+It saves one message on the Plan for all lines that need a correction and sends it to the producer.
+A retry uses the first message for that request and skips notices that the sender confirmed.
+Delivery continues after a failure and reports the first result without confirmation.
+
 ## Work queue
 
 Each owner has one queue of List items (List 1103).
@@ -612,12 +756,13 @@ Any staff session can run the queue commands. The item log names the caller.
   Both `start` and `update` accept `No ETA yet` for a Working item.
 - `the_list.py update` refuses a move to Queued and names the queue command.
 - `the_list.py queue --owner <staff id> [--json]` reads the queue. It needs no staff session.
-  The read lists Working items, then Queued items in queue order, then New items.
+  The new model uses the work read below.
+  The old model lists Working items, then Queued items in queue order, then New items.
   The read leaves out Question items. A question has no work.
   A marked item keeps its state and place.
   The read shows the first mark in this order. Needs me comes first, then Waiting on question, New answer, Blocked and Paused.
   Queued items not in the order file come after the ordered ones, by number.
-  The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
+  The old model returns `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
 
@@ -626,6 +771,7 @@ Any staff session can run the queue commands. The item log names the caller.
 `scripts/production/readiness.py` checks a Queued item from its owner, marks, number and state.
 It takes the item states, After links, earliest start time or `NoTimestamp.UNSET`, current time and user zone.
 It returns `Ready` or `NotReady` with all reasons in order.
+The Not before reason gives the local time and zone.
 It checks the four marks that hold work in this order — Needs me, Waiting on question, Blocked, and Paused.
 It raises `ListError` for other states. The work read calls it for Queued items.
 
@@ -633,13 +779,29 @@ It raises `ListError` for other states. The work read calls it for Queued items.
 
 `scripts/production/work_read.py` calculates the work that one owner sees.
 The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
-The function reads no file or clock and takes no lock. No page or command calls it yet.
+The function reads no file or clock and takes no lock.
+With the new model, `scripts/production/owner_work.py` supplies these inputs for the queue and take commands.
+It supplies no style item numbers yet. The org chart keeps the old read.
+
+`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action` and `reasons`.
+The action uses lower case and hyphens. The reasons give the text of each reason in order.
+Without `--json`, the last two columns show the action and reasons.
+
+`the_list.py take <item>` reads the caller's work before it takes the List write lock.
+The take uses only records in the List folder of the keeper. Two names can refer to the same folder.
+Only TAKE permits a start. The command checks the item again under the lock.
+If the item changed or a Task dependency opened again, it releases the lock and reads the work again.
+One write saves Working, the ETA, the first step, the Working count, the caller and the time.
+The start removes the item from the queue order.
+Success prints `L<n> Working`. A second take prints `not taken:` with the state, action and reasons.
+An item outside the caller's work gets a separate explanation. Both results return 0.
 
 Each `WorkRow` gives the item, state, case, action, queue place, reasons and step from `shown_step`.
 The result excludes Questions and old Answered items.
 It uses the counted state for approved Plans and omits Delivered and Closed items.
 Plan counts and After links include items of other owners and Closed items.
 An After link to a Plan uses its counted state.
+Readiness checks all dependencies of a Task. For other types, it checks only After links.
 
 The rows follow this order.
 

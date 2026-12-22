@@ -59,7 +59,7 @@ class WorkflowTests(unittest.TestCase):
             _ = self.fixture.add(changes={"item_type": ItemType.TASK, "state": ItemState.NEW})
         with self.assertRaisesRegex(r.ListError, "starts now"):
             _ = the_list.update(KEEPER, task.id, {"state": ItemState.NEW}, source="morty")
-        link = r.ItemDependency(task.number, the_list.AFTER_CONDITION)
+        link = r.ItemDependency(task.number, r.AFTER_CONDITION)
         after: the_list.ItemChanges = {"item_type": ItemType.TASK, "blocked_by": (link,)}
         first = self.fixture.add(changes=after)
         delayed = self.fixture.add(changes={**after, "start_delay_hours": 2})
@@ -92,7 +92,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual((task.state, task.eta), (ItemState.WORKING, r.EtaStatus.NO_ETA_YET))
             with self.assertRaisesRegex(r.ListError, the_list.DELIVER_COMMAND):
                 _ = the_list.update(KEEPER, task.id, {"state": ItemState.DELIVERED}, source="morty")
-        link = r.ItemDependency(1, the_list.AFTER_CONDITION)
+        link = r.ItemDependency(1, r.AFTER_CONDITION)
         queued = self.fixture.add(changes={"item_type": ItemType.TASK, "blocked_by": (link,)})
         timed = self.fixture.add(changes={"item_type": ItemType.SCHEDULED, "schedule": RUN})
         for row, expected in ((task, ItemState.WORKING), (timed, ItemState.WORKING), (queued, ItemState.QUEUED)):
@@ -103,17 +103,28 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(opened.eta, r.EtaStatus.NO_ETA_YET)
 
     def test_dependencies(self) -> None:
-        for route in ("state", "deliver", "add", "remove", "convert", "sequence", "schedule", "mixed", "unlink", "order"):
+        for route in ("state", "deliver", "add", "remove", "convert", "sequence", "schedule", "mixed",
+                      "unlink", "order", "condition-done", "condition-removed", "paused", "keep-delay"):
             with self.subTest(route=route):
                 first = self.fixture.add(changes={"item_type": ItemType.BUG})
-                link = r.ItemDependency(first.number, the_list.AFTER_CONDITION)
+                condition = "Check the chart" if route.startswith("condition-") else r.AFTER_CONDITION
+                link = r.ItemDependency(first.number, condition)
                 links = (link,)
                 if route == "mixed":
                     second = self.fixture.add(changes={"item_type": ItemType.BUG})
                     links += (r.ItemDependency(second.number, "Check the chart"),)
+                if route == "keep-delay":
+                    done = self.fixture.add(changes={"item_type": ItemType.BUG})
+                    _ = the_list.close(KEEPER, done.id, "Done.", source="nate")
+                    links += (r.ItemDependency(done.number, r.AFTER_CONDITION),)
                 kind = ItemType.BUG if route == "convert" else ItemType.TASK
                 initial = () if route in ("add", "sequence") else links
-                task = self.fixture.add(changes={"item_type": kind, "blocked_by": initial})
+                fields: the_list.ItemChanges = {"item_type": kind, "blocked_by": initial}
+                if route in ("paused", "keep-delay"):
+                    fields["marks"] = frozenset({r.ItemMark.PAUSED})
+                if route in ("remove", "unlink", "order", "keep-delay"):
+                    fields["start_delay_hours"] = 2
+                task = self.fixture.add(changes=fields)
                 key = KEEPER, task.id
                 if route == "state":
                     for state in (ItemState.WORKING, ItemState.SCHEDULED):
@@ -129,8 +140,13 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual((converted.state, converted.marks), (ItemState.QUEUED, r.NO_ITEM_MARKS))
                     bug = the_list.update(*key, {"item_type": ItemType.BUG}, source="morty")
                     self.assertIn(r.ItemMark.BLOCKED, bug.marks)
+                    self.fixture.notices.clear()
                     _ = the_list.close(KEEPER, first.id, "Finished.", source="nate")
-                    self.assertEqual(r.load(*key).state, ItemState.WORKING)
+                    saved = r.load(*key)
+                    self.assertEqual(saved.state, ItemState.QUEUED)
+                    self.assertNotIn(r.ItemMark.BLOCKED, saved.marks)
+                    self.assertEqual([owner for owner, text in self.fixture.notices
+                                      if text.startswith(f"Item {task.number} can start")], [RUNNER.id])
                     continue
                 elif route == "sequence":
                     words = json.dumps([task.number, "after", [first.number]])
@@ -146,7 +162,13 @@ class WorkflowTests(unittest.TestCase):
                     _ = the_list.close(KEEPER, f"L{links[-1].number}", "Done.", source="nate")
                 else:
                     count = len(self.fixture.notices)
-                    if route == "remove":
+                    if route in ("paused", "keep-delay"):
+                        self.assertEqual(task.marks, {r.ItemMark.PAUSED})
+                    if route in ("condition-done", "paused"):
+                        _ = the_list.close(KEEPER, first.id, "Done.", source="nate")
+                    elif route == "keep-delay":
+                        _ = the_list.update(*key, {"blocked_by": links[1:]}, source="morty")
+                    elif route in ("remove", "condition-removed"):
                         _ = the_list.update(*key, {"blocked_by": ()}, source="morty")
                     elif route == "unlink":
                         words = json.dumps([first.number, [], "after"])
@@ -155,8 +177,16 @@ class WorkflowTests(unittest.TestCase):
                         words = json.dumps([first.number, "related"])
                         _ = the_list.save_link_order(*key, r.PageRequest(route, "link-order", words))
                     self.assertEqual(len(self.fixture.notices), count + 1)
+                    owner, words = self.fixture.notices[-1]
+                    self.assertEqual(owner, RUNNER.id)
+                    self.assertIn(f"Item {task.number} can start", words)
                 saved = r.load(*key)
-                if route in ("mixed", "unlink", "remove", "order"):
+                if route in ("remove", "unlink", "order"):
+                    self.assertEqual(saved.start_delay_hours, 0)
+                if route == "keep-delay":
+                    self.assertEqual(saved.state, ItemState.SCHEDULED)
+                    self.assertEqual(saved.schedule, r.ScheduledRun(START + timedelta(hours=2), task.title))
+                elif route in ("mixed", "unlink", "remove", "order", "condition-done", "condition-removed", "paused"):
                     self.assertEqual(saved.state, ItemState.WORKING)
                     self.assertNotIn(task.id, queue_order.read(RUNNER.id))
                 else:
@@ -165,7 +195,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_queue_error_and_retry(self) -> None:
         first = self.fixture.add(changes={"item_type": ItemType.TASK})
-        link = r.ItemDependency(first.number, the_list.AFTER_CONDITION)
+        link = r.ItemDependency(first.number, r.AFTER_CONDITION)
         fields: the_list.ItemChanges = {"item_type": ItemType.TASK, "blocked_by": (link,)}
         task = self.fixture.add(changes=fields)
         _ = the_list.update(KEEPER, task.id, {"owner": OTHER.id}, source="morty")
@@ -189,7 +219,7 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(model=model):
                 list_settings.write_model(r.folder(KEEPER), model)
                 leader = self.fixture.add("Leader", changes={"state": ItemState.WORKING, "item_type": ItemType.BUG})
-                dependency = r.ItemDependency(leader.number, the_list.AFTER_CONDITION)
+                dependency = r.ItemDependency(leader.number, r.AFTER_CONDITION)
                 waiting: the_list.ItemChanges = {"item_type": ItemType.TASK, "blocked_by": (dependency,)}
                 if model is list_settings.Model.OLD:
                     waiting["marks"] = frozenset({r.ItemMark.BLOCKED})
@@ -212,7 +242,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_close_retry_checks_each_dependency_again(self) -> None:
         first = self.fixture.add(changes={"item_type": ItemType.BUG})
-        link = r.ItemDependency(first.number, the_list.AFTER_CONDITION)
+        link = r.ItemDependency(first.number, r.AFTER_CONDITION)
         task = self.fixture.add(changes={"item_type": ItemType.TASK, "blocked_by": (link,)})
         with patch.object(the_list, "_start_followers", side_effect=InterruptedError), self.assertRaises(InterruptedError):
             _ = the_list.close(KEEPER, first.id, "Done.", source="nate")
