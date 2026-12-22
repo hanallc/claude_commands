@@ -229,6 +229,17 @@ When the changes reach the limit, Send combines both files.
 Each full write replaces the base before Send removes the changes. A reader can safely apply the same edits again.
 The same rules apply in `notice-recovery`.
 
+Send checks for old event keys at most once every 24 hours.
+It saves the check time in the `postmaster:message-key-prune` record in `keys.json`.
+Only keys with the prefixes `worker-completion:`, `producer-batch:` and `detached-run:` can expire.
+Send requires at least one time in `last`. Every time must have a time zone and exceed seven days in age.
+Send permits `pending` only when it contains an empty object. It keeps even resolved entries in `pending`.
+Send also permits `once_accepted` and `once_confirmed`. Each flag must be true if present.
+Send keeps records with unreadable data, open work or other fields.
+Send prepares the replacement outside the shared lock.
+It replaces the file only if it can take the lock immediately and the original file has not changed.
+Send changes only `keys.json` during this check. Readers still use the latest edit in `keys.changes`.
+
 After Send saves an urgent producer message, it releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
 If the wait expires, the producer keeps the group for retry.
