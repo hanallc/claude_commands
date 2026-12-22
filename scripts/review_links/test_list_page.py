@@ -1215,6 +1215,35 @@ window.fetch=(path,options)=>{
  check(later.picturesHeight===earlier.picturesHeight,'The picture tabs keep their height.');
 ''')
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check the first refresh.")
+    def test_browser_reads_the_new_version_at_once_when_the_first_page_is_old(self) -> None:
+        _ = self.add("Read the kept page", number=1)
+        current = self.render_card_fixture(self.root / "reviews", include_counts=False).decode().replace(
+            "data-page-facts ", 'data-page-facts data-studio-etag="W/&quot;first&quot;" ', 1)
+        old = current.replace("data-page-facts ", "data-page-facts data-studio-old ", 1)
+        setup = r"""<script>
+window.pageReads=[];
+const fixtureFetch=window.fetch;
+window.fetch=(path,options)=>{
+ if(path!==location.pathname) return Promise.resolve(Response.json({}));
+ pageReads.push(new Headers(options.headers).get('If-None-Match'));
+ return Promise.resolve(new Response(null,{status:304,headers:{ETag:'W/"first"'}}));
+};
+</script>"""
+        probe = r"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ for(let i=0;i<50 && pageReads.length<EXPECTED;i++) await new Promise(resolve=>setTimeout(resolve,20));
+ await new Promise(resolve=>setTimeout(resolve,200));
+ if(JSON.stringify(pageReads)!==JSON.stringify(Array(EXPECTED).fill('W/"first"'))) failures.push('Page reads: '+JSON.stringify(pageReads));
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+});
+</script>"""
+        for state, markup, reads in (("old", old, 1), ("current", current, 0)):
+            with self.subTest(page=state):
+                self.browser_actions(markup, setup, probe.replace("EXPECTED", str(reads)))
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
     def test_browser_coalesces_refreshes_until_typing_stops(self) -> None:
         self.browser_action_sequence(r'''
