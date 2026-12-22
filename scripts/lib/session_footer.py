@@ -63,6 +63,6 @@ def _codex_model(name: str, catalog: dict[str, set[str]]) -> str:
 
 def current_codex_models(footer: tuple[str, ...], catalog: dict[str, set[str]]) -> set[ScreenModel]:
     """Read each full model ID and effort that Codex displays now. One entry is the usual result."""
-    fields = {part.strip() for line in footer for part in line.split(" · ")}
+    fields = {part.strip() for line in footer for part in line.split("|")}
     return {ScreenModel(model, match[2]) for part in fields if (match := _CODEX_MODEL_AND_EFFORT.fullmatch(part))
             and (model := _codex_model(match[1], catalog))}

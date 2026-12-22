@@ -3352,9 +3352,10 @@ def peer_uid(connection: Connection | NoConnection) -> int:
     return connection.credentials.uid
 
 
-def permission_key(member_id: str, machine: str) -> str:
-    """The key of a machine permission: one unit holds one permission for each machine (L2602 part b)."""
-    return f"{member_id}\t{machine}"
+def permission_key(member_id: str, machine: str, named_id: str = "") -> str:
+    """The key of a machine permission: the unit and the machine (L2602 part b), then the worker that it names (List 6007)."""
+    key = f"{member_id}\t{machine}"
+    return key if named_id in ("", member_id) else f"{key}\t{named_id}"
 
 
 def permission_covers(permission: wire.MachinePermission, member_id: str, staff_id: str) -> bool:
@@ -3710,11 +3711,12 @@ class AdmissionServer:
             self.run_places = state.run_places
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
-            # A unit holds one permission for each machine (L2602 part b); an older state keyed it by the unit alone.
-            self.machine_permissions = {permission_key(permission.member_id, permission.machine): permission
-                                        for permission in state.machine_permissions.values()
+            # An older state keyed a permission by the unit alone (L2602 part b), or left out the worker that it names.
+            keys = {saved: permission_key(permission.member_id, permission.machine, permission.named_id)
+                    for saved, permission in state.machine_permissions.items()}
+            self.machine_permissions = {keys[saved]: permission for saved, permission in state.machine_permissions.items()
                                         if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
-            self.pinned_episodes = {episode: member for episode, member in state.pinned_episodes.items()
+            self.pinned_episodes = {episode: keys.get(saved, saved) for episode, saved in state.pinned_episodes.items()
                                     if episode in state.placement_requests}
             self.run_steps = {key: steps for key, steps in state.run_steps.items() if self._run_alive(steps.run)}
             self.held_places = state.held_places
@@ -6982,7 +6984,7 @@ class AdmissionServer:
         return placement.HostEvidenceKey(destination, request.constraints.session,
             request.constraints.command, generation, request.constraints.repository,
             request.constraints.package, request.profile.step, settings,
-            request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
+            request.owner if destination.provider in ("local", "mac", "ssh") else placement.NoLocalHoldOwner(),
             request.constraints.command_kind, mac_switch_check=switch_check, aws_only=request.constraints.aws_only,
             mac_berth_installer=destination.target == "mac" and self._is_mac_berth_installer(request))
 
@@ -7132,7 +7134,8 @@ class AdmissionServer:
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, now, "", backoff)
         try:
-            block = mac_test.blocking_claim_block(mac_test.state_paths(), key.session)
+            block = mac_test.blocking_claim_block(
+                mac_test.state_paths(), key.session, self.owner_lineage(key.local_hold_owner))
         except claim_state.StateReadError as error:
             return placement.FreshHostEvidence(key, now, "", placement.TemporaryExclusion(
                 f"The guest block file is unreadable. {error}"))
@@ -7680,7 +7683,7 @@ class AdmissionServer:
         paths = claim_state.state_paths(name)
         settings = target.settings if isinstance(target, target_config.SshTarget) else eligibility.DEFAULT_MAC_SETTINGS
         capacity = mac_test.free_now(paths, settings, Path(key.repository), session=key.session,
-                                    configuration=reading.settings.configuration,
+                                    lineage=self.owner_lineage(key.local_hold_owner), configuration=reading.settings.configuration,
                                     mac_scope=key.destination.scope, recover_mac_backoff=True,
                                     switch_check=key.mac_switch_check)
         if capacity == "blocked":
@@ -7709,6 +7712,14 @@ class AdmissionServer:
                 return execution_identity.ExecutionNotStarted()
         return execution_identity.ExecutionEvidenceUnavailable("remote execution remains unresolved", reading.observed_at)
 
+    def owner_lineage(self, owner: placement.SubmittingOwner | placement.NoLocalHoldOwner) -> process_lineage.CallerLineage:
+        """Only the submitting process can use a kept run."""
+        from scripts.build_targets import build_targets
+
+        if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host:
+            return build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
+        return process_lineage.UnavailableCallerLineage("the caller identity is unavailable")
+
     def _target_hold(
         self, destination: placement.PlacementDestination, session: placement.SubmittingSession,
         owner: placement.SubmittingOwner | placement.NoLocalHoldOwner,
@@ -7725,9 +7736,7 @@ class AdmissionServer:
             unknown = placement.ResourceHolderUnknown()
             if not local and not holds.in_force:
                 return placement.AllowedHost(), unknown
-            lineage = (build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
-                       if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host
-                       else build_targets.UnavailableCallerLineage("the caller identity is unavailable"))
+            lineage = self.owner_lineage(owner)
             blocking = build_targets.hold_waited_on(holds, session, directory, lineage)
             if isinstance(blocking, build_targets.NoBlockingHold):
                 return placement.AllowedHost(), unknown
@@ -7747,7 +7756,21 @@ class AdmissionServer:
         if destination.provider not in ("mac", "ssh"):
             return placement.AllowedHost(), placement.ResourceHolderUnknown()
         try:
-            return self._target_hold(destination, session, owner)
+            hold, holder = self._target_hold(destination, session, owner)
+            if (isinstance(hold, placement.AllowedHost)
+                    and (destination.provider == "mac" or is_mac_linux_guest(destination))):
+                from scripts.mac_test import claim_state, mac_test
+
+                paths = mac_test.state_paths() if is_mac_linux_guest(destination) or destination.target == "mac" else mac_test.state_paths(destination.target)
+                try:
+                    block = mac_test.blocking_claim_block(paths, session, self.owner_lineage(owner))
+                except claim_state.StateReadError as error:
+                    # An unreadable block closes this host only. The run can use another host.
+                    return placement.TemporaryExclusion(
+                        f"The guest block file is unreadable. {error}" if destination.provider == "ssh" else "state"), holder
+                if not isinstance(block, mac_test.NoMacBlock):
+                    return placement.TemporaryExclusion("blocked"), holder
+            return hold, holder
         except (OSError, ValueError) as error:
             return (placement.EvidenceNeeded(f"{destination.target} hold state is unreadable: {error}"),
                     placement.ResourceHolderUnknown())
@@ -7830,7 +7853,8 @@ class AdmissionServer:
                 try:
                     answer = build_targets.ssh_target_eligibility(target, Path(request.constraints.repository),
                         request.constraints.package, kind, target_config.ANY_ELIGIBLE_TARGET, new_step=True,
-                        session=key.session, configuration=configuration, mac_scope=destination.scope,
+                        session=key.session, lineage=self.owner_lineage(key.local_hold_owner),
+                        configuration=configuration, mac_scope=destination.scope,
                         recover_mac_backoff=recover, request_disk_recovery=self._request_mac_disk_recovery)
                 finally:
                     if recover:
@@ -7839,7 +7863,7 @@ class AdmissionServer:
             else:
                 answer = build_targets.mac_target_eligibility(target, Path(request.constraints.repository),
                     request.constraints.package, kind, target_config.ANY_ELIGIBLE_TARGET, session=key.session,
-                    configuration=configuration, mac_scope=destination.scope,
+                    lineage=self.owner_lineage(key.local_hold_owner), configuration=configuration, mac_scope=destination.scope,
                     request_disk_recovery=self._request_mac_disk_recovery)
             if isinstance(answer, build_targets.MacDiskRecoveryPending):
                 disk_recovery = answer
@@ -7863,7 +7887,7 @@ class AdmissionServer:
                 and isinstance(target, target_config.SshTarget)
                 and target.platform == "macos"):
             mac_answer = mac_test.free_now(paths, target.settings, Path(request.constraints.repository),
-                                           session=key.session, configuration=configuration,
+                                           session=key.session, lineage=self.owner_lineage(key.local_hold_owner), configuration=configuration,
                                            mac_scope=destination.scope, switch_check=key.mac_switch_check)
             if mac_answer in ("blocked", "busy", "state"):
                 eligibility = placement.TemporaryExclusion(mac_answer)
@@ -7952,7 +7976,8 @@ class AdmissionServer:
         backoff = mac_linux_backoff(started_at, key=key)
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, started_at, "", backoff)
-        block = mac_test.blocking_claim_block(mac_test.state_paths(), key.session)
+        block = mac_test.blocking_claim_block(
+            mac_test.state_paths(), key.session, self.owner_lineage(key.local_hold_owner))
         if not isinstance(block, mac_test.NoMacBlock):
             return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("blocked"))
         declined = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
@@ -9220,6 +9245,10 @@ done
             destination = saved.assignment.destination
             hold, holder = self._remote_target_hold(destination, request.constraints.session, request.owner)
             if not isinstance(hold, placement.AllowedHost):
+                if (isinstance(saved.terminal_report, placement.NoTerminalReport)
+                        and (destination.provider == "mac" or is_mac_linux_guest(destination))):
+                    # Release the lane for a kept run. A closed attempt cannot consume permission.
+                    self._close_placement(saved, hold.reason, placement.RetryAt(0))
                 wait = (wire.PlacementResourceWait(destination.target, hold.reason, holder)
                         if isinstance(hold, placement.TemporaryExclusion) else wire.PlacementEvidenceWait())
                 return wire.PlacementWait(request.episode, request.since, position,
@@ -10166,7 +10195,13 @@ done
                     # Never wait for the lock here: a release holds it while it sends notices,
                     # and a wait would stop the service for every machine.
                     _ = hold_scope.enter_context(build_hold.release_lock(wait=False))
-                except build_hold.HoldStateChanging:
+                    if destination.provider == "mac" or is_mac_linux_guest(destination):
+                        from scripts.mac_test import claim_state
+
+                        # Keep the block check and the saved permission under the same lock as publication.
+                        target = "" if is_mac_linux_guest(destination) or destination.target == "mac" else destination.target
+                        _ = hold_scope.enter_context(claim_state.locked(claim_state.state_paths(target).lock, wait=False))
+                except (build_hold.HoldStateChanging, BlockingIOError):
                     reason = placement.TARGET_HOLD_CHANGING
                     return replace(self._placement_status(assignment, reason, check_lifetime=False),
                                    permission=placement.NoLaunchPermission(reason))
@@ -11121,8 +11156,7 @@ done
             return placing
         if not isinstance(pinned, wire.Refused) and held is not None:
             self.pinned_episodes[pinned.episode] = held[0]
-            if isinstance(permission.run, wire.NoRun) and not (
-                    isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned)):
+            if isinstance(self._permission_run(permission, _permission_holder(placing)), wire.NoRun):
                 # The first waiting run keeps the pin past the permission's end, until its assignment takes it.
                 self.machine_permissions[held[0]] = replace(permission, pinned=_permission_holder(placing))
             self.persist()
@@ -11318,35 +11352,37 @@ done
         for key, permission in list(self.machine_permissions.items()):
             if not permission_covers(permission, member_id, staff_id):
                 continue
-            if isinstance(permission.run, wire.RunIdentity):
-                if run == permission.run:
-                    return key, permission
-                if not self._run_alive(permission.run):
-                    del self.machine_permissions[key]
-                    changed = True
-            elif now >= permission.until:
-                # A run that the permission pinned and that waits keeps it past the end (fusion 17:50 +07 Dec 18).
-                if isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned):
-                    if run == permission.pinned:
-                        return key, permission
-                    continue
-                del self.machine_permissions[key]
-                changed = True
-            elif run == permission.pinned:
+            owner = self._permission_run(permission, run)
+            if run == owner:
                 # The pinned run keeps the permission, also when a new grant found it in line (L3116).
                 return key, permission
+            if isinstance(owner, wire.RunIdentity):
+                continue
+            if isinstance(permission.run, wire.RunIdentity) or now >= permission.until:
+                del self.machine_permissions[key]
+                changed = True
             elif unused is None and not self._in_line_at_grant(request, permission):
                 unused = key, permission
         if changed:
             self.persist()
         return unused
 
+    def _permission_run(self, permission: wire.MachinePermission, caller: wire.RunIdentity | wire.NoRun
+                        ) -> wire.RunIdentity | wire.NoRun:
+        """The live run that owns the permission: the run that took it, or the run that it pinned and that waits.
+
+        The end time does not change the owner (fusion 17:50 +07 Dec 18). No other run gets the permission while the owner lives.
+        The caller lives, because it asks.
+        """
+        run = permission.run if isinstance(permission.run, wire.RunIdentity) else permission.pinned
+        return run if isinstance(run, wire.RunIdentity) and (run == caller or self._run_alive(run)) else wire.NO_RUN
+
     def _untaken_permission(self, member_id: str, staff_id: str, request: wire.PlacementRequest) -> str:
         """Why a permission of the caller's member does not cover this run, or empty when the member has none (L3116)."""
         for permission in self.machine_permissions.values():
             if not permission_covers(permission, member_id, staff_id):
                 continue
-            if isinstance(permission.run, wire.RunIdentity):
+            if isinstance(self._permission_run(permission, _permission_holder(request)), wire.RunIdentity):
                 return (f" Producer {permission.producer} gave {permission.member} a {permission.machine} permission, "
                         + "and another run of it holds the permission.")
             if self._in_line_at_grant(request, permission):
@@ -11439,11 +11475,14 @@ done
         older = records.run_owner(run.pid, run.start_time) if isinstance(run, wire.RunIdentity) else ""
         waiting = [permission for permission in self.machine_permissions.values()
                    if permission_covers(permission, role.member_id, role.staff_id)
-                   and not isinstance(permission.run, wire.RunIdentity) and now < permission.until
-                   and (run == permission.pinned or not older or older not in permission.older)]
+                   and not isinstance(permission.run, wire.RunIdentity)
+                   and (run == owner if isinstance(owner := self._permission_run(permission, run), wire.RunIdentity)
+                        else now < permission.until and (not older or older not in permission.older))]
         if not waiting:
             return wire.MachinePin("")
-        return wire.MachinePin(waiting[0].machine, waiting[0].producer, waiting[0].words)
+        # A run that a permission pinned keeps that one; it does not read an older unused permission.
+        pin = next((permission for permission in waiting if permission.pinned == run), waiting[0])
+        return wire.MachinePin(pin.machine, pin.producer, pin.words)
 
     def _grant_machine_permission(self, request: wire.MachinePermissionRequest,
                                   connection: Connection | NoConnection) -> wire.MachinePermissionGranted | wire.Refused:
@@ -11466,7 +11505,7 @@ done
             return wire.Refused(f"no machine is named {machine}; the machines are {', '.join(machines)}")
         if machine == named_machines.local_machine() and named_machines.RESERVATION_WORDS.search(words.lower()):
             return wire.Refused(f"a {machine} permission needs a test that cannot pass on macOS (\"{words}\"). "
-                                + "To keep tests off the Mac, use /build:mac block <why>. Tests skip a held Mac. "
+                                + "To keep tests off the Mac, use /build:mac block <why> hours N. Tests skip a held Mac. "
                                 + "/build:status shows the hold. The hold ends at its expiry")
         try:
             row = self.member_row(request.member)
@@ -11477,13 +11516,18 @@ done
         if row.kind == "producer":
             return wire.Refused(f"{row.name} is a producer and needs no permission")
         holder = named_machines.permission_holder(row)
-        key = permission_key(holder, machine)
-        held = self.machine_permissions.get(key)
-        if held is not None and isinstance(held.run, wire.RunIdentity) and self._run_alive(held.run):
-            return wire.Refused(f"a live run of {held.member} holds a permission for {held.machine} until the run ends")
-        # A run that the old permission pinned and that waits keeps the pin under the new permission (L3116).
-        pinned = (held.pinned if held is not None and isinstance(held.pinned, wire.RunIdentity)
-                  and self._run_alive(held.pinned) else wire.NO_RUN)
+        key = permission_key(holder, machine, str(row.id))
+        earlier = {saved: permission for saved, permission in self.machine_permissions.items()
+                   if permission.member_id == holder and permission.machine == machine}
+        for permission in earlier.values():
+            if isinstance(permission.run, wire.RunIdentity) and self._run_alive(permission.run):
+                return wire.Refused(f"a live run of {permission.member} holds a permission for {machine} until the run ends")
+        # A run that the old permission pinned and that waits keeps the pin under a new permission of the same name (L3116).
+        # A permission of another name keeps its waiting run, because the new one does not name that run (List 6007).
+        pinned = self._permission_run(earlier[key], wire.NO_RUN) if key in earlier else wire.NO_RUN
+        for saved, permission in earlier.items():
+            if isinstance(self._permission_run(permission, wire.NO_RUN), wire.NoRun):
+                del self.machine_permissions[saved]
         # The next run goes there: a run or step already in line does not take it (L2602 part b, nate's model).
         self.machine_permissions[key] = wire.MachinePermission(
             holder, row.name, role.name, machine, words, request.until, older=self._in_line(), pinned=pinned, named_id=str(row.id))
