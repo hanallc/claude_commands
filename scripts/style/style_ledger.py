@@ -798,6 +798,7 @@ class TicketReservation:
     reference_names: frozenset[str] = frozenset()
     scan_path_attributes: bool = False
     crate_roots: frozenset[str] = frozenset()
+    _editable: frozenset[str] | None = field(default=None, compare=False, repr=False)
 
     @cached_property
     def paths(self) -> frozenset[str]:
@@ -805,6 +806,8 @@ class TicketReservation:
 
     @property
     def editable_paths(self) -> frozenset[str]:
+        if self._editable is not None:
+            return self._editable
         return frozenset(entry.path for entry in self.entries
                          if entry.role not in (ReservationRole.REFERENCE_UPDATE, ReservationRole.CHECKPOINT_EDIT))
 
@@ -5943,18 +5946,18 @@ class Ledger:
     def _read_reservation(self, ticket: TicketRecord, change: object, *, locked: bool = False,
                           **inputs: object) -> TicketReservation | RefusedReservation:
         revision = self.selection_revision()
-        if (self._ticket_writer is not None and revision is not None and ticket["kind"] != "proposal"
-                and (change == "assign" or "checkpoint" in inputs) and (locked or not self._connection.in_transaction)):
+        writer = self._ticket_writer
+        if writer is not None and revision is not None:
             request = {"id": ticket["id"], "change": change, "report": True, **inputs}
-            reply = json_object(_decision(self._ticket_writer, "reservation-plan", request))
-        elif "freed" in inputs and _rule_request.in_setup():
-            request = json.dumps({"operation": "reservation", "id": ticket["id"], "change": change, "report": True,
-                                  "word_class": self._reader_word_class.value if self._maintaining_findings else "ascii",
-                                  **inputs})
-            try:
-                reply = _rule_request.read("ticket_snapshot", repo=str(self.repo), ledger=str(self.database), request=request)
-            except (OSError, style_reader.ReaderError) as error:
-                raise LedgerError(str(error)) from error
+            reply = json_object(_decision(writer, "reservation-plan", request))
+            if "search" in reply:
+                words = self._reader_word_class.value if self._maintaining_findings else "ascii"
+                with _rule_request.session(_requirements(writer)):
+                    result = self._path_read(proposal={"input": reply["search"], "word_class": words})
+                if "plan" in result:
+                    result = json_object(_decision(writer, "reservation-finish", ticket["id"], ticket["unit"],
+                                                   change, result["plan"]))
+                reply.update(result)
         else:
             reply = self._ticket_read("reservation", id=ticket["id"], change=change, report=True, locked=locked,
                                       word_class=self._reader_word_class.value if self._maintaining_findings else "ascii",
@@ -5984,7 +5987,7 @@ class Ledger:
     def check_assignment_paths(self, ticket: TicketRecord, branch: str = "") -> TicketReservation:
         """Build the candidate plan and compare all its paths with active reservations."""
         base = self._reservation_base(ticket, branch)
-        if self._ticket_snapshot_available():
+        if self._ticket_writer is not None:
             result = self._read_reservation(ticket, "assign", branch_tip=base)
             if isinstance(result, RefusedReservation):
                 raise TicketReservationRefused(result.reason)
@@ -6034,6 +6037,13 @@ class Ledger:
 
     def _check_reservation_update(self, ticket: TicketRecord, previous: TicketReservation,
                                   updated: TicketReservation) -> None:
+        if self._ticket_writer is not None:
+            change = {"update": {"previous": self._reservation_data(previous), "release": True}}
+            reply = json_object(_decision(self._ticket_writer, "reservation-finish", ticket["id"], ticket["unit"],
+                                          change, self._reservation_data(updated)))
+            if "overlap" in reply:
+                raise TicketPathOverlap(frozenset(cast(list[str], reply["overlap"])), style_reader.json_text(reply["holder"]))
+            return
         added = frozenset(entry for entry in updated.entries if not previous.blocks(entry.path))
         if added:
             self._check_reservation_overlap(ticket, TicketReservation(added))
@@ -6041,10 +6051,16 @@ class Ledger:
     def _refresh_reservation(self, ticket: TicketRecord, previous: TicketReservation, *,
                              release: bool = False, actual: frozenset[str] = _NO_CHECKPOINT_EDITS) -> None:
         updated = self._updated_reservation(ticket, previous, release=release, actual=actual)
-        self._store_reservation_update(ticket, previous, updated)
+        if self._ticket_writer is not None:
+            self._save_reservation(ticket["id"], updated)
+        else:
+            self._store_reservation_update(ticket, previous, updated)
 
     def _updated_reservation(self, ticket: TicketRecord, previous: TicketReservation, *,
                              release: bool = False, actual: frozenset[str] = _NO_CHECKPOINT_EDITS) -> TicketReservation:
+        if self._ticket_writer is not None:
+            return self._reservation_change(self._ticket(ticket["id"]), previous, release=release,
+                                            checkpoint=ticket["checkpoint"], actual=sorted(actual))
         base = ticket["base"] or previous.base
         commits = self._reservation_commits(ticket, base)
         plan = self.reservation_plan(ticket, base, commits, extra_paths=actual)
@@ -6082,6 +6098,7 @@ class Ledger:
             frozenset(cast(list[str], encoded["names"])),
             cast(bool, encoded["attributes"]),
             frozenset(cast(list[str], encoded["roots"])),
+            frozenset(cast(list[str], encoded["editable"])) if "editable" in encoded else None,
         )
 
     def held_findings_for_reservation(self, ticket: TicketRecord) -> tuple[HeldFinding, ...]:
@@ -6186,7 +6203,7 @@ class Ledger:
     def reservation_plan(self, ticket: TicketRecord, base: str, commits: frozenset[str], *,
                          extra_paths: frozenset[str] = _NO_CHECKPOINT_EDITS) -> TicketReservation | RefusedReservation:
         """Classify edit paths and collect references at the requested trees."""
-        if self._ticket_snapshot_available():
+        if self._ticket_writer is not None:
             return self._read_reservation(ticket, "plan", trees=(base, sorted(commits)), actual=sorted(extra_paths))
         entries = set(self._widened_entries(ticket))
         entries.update(ReservedPath(path, ReservationRole.CHECKPOINT_EDIT) for path in extra_paths)
@@ -6206,15 +6223,10 @@ class Ledger:
         names: set[str] = set()
         scan_attributes = False
         moves = tuple(move for plan in plans.values() for move in plan)
-        if self._ticket_writer is not None:
-            needs = cast(list[tuple[str, str]], _decision(
-                self._ticket_writer, "reservation-needs", ticket["finding_ids"], ticket["state"] == "queued"))
-            entries.update(ReservedPath(path, ReservationRole.NEED) for _, path in needs)
         for finding in findings:
             entries.add(ReservedPath(finding.path, ReservationRole.SOURCE))
-            if self._ticket_writer is None:
-                acquired = self.finding_needs(finding.finding_id, acquired_only=ticket["state"] != "queued")
-                entries.update(ReservedPath(path, ReservationRole.NEED) for path in acquired)
+            acquired = self.finding_needs(finding.finding_id, acquired_only=ticket["state"] != "queued")
+            entries.update(ReservedPath(path, ReservationRole.NEED) for path in acquired)
             file_moves = plans.get(finding.finding_id, ())
             entries.update(ReservedPath(move.old, ReservationRole.SOURCE) for move in file_moves)
             destinations = self._classify_destinations(

@@ -3808,6 +3808,24 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 with db:
                     _ = db.execute("UPDATE tickets SET kind='proposal',files=? WHERE id='7001'",
                                    (json.dumps(sorted((self.kept_rename[0], self.freed_rename[0]))),))
+                with copy.selection_write(), copy.selection_effect():
+                    connection = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                    _ = connection.execute("SAVEPOINT proposal_inputs")
+                    _ = connection.execute("INSERT INTO blocked_finding_needs VALUES (?,?)", (first, "pending.rs"))
+                    ticket = copy.ticket_get("7001")
+                    plan = copy.open_ticket_reservation(ticket)
+                    self.assertIn("pending.rs", plan.editable_paths)
+                    extra = copy.reservation_plan(ticket, plan.base, frozenset(), extra_paths=frozenset({"actual.rs"}))
+                    assert isinstance(extra, style_ledger.TicketReservation)
+                    self.assertIn("actual.rs", extra.paths)
+                    self.assertNotIn("actual.rs", extra.editable_paths)
+                    self.assertEqual(len(plan.moves), 2)
+                    _ = connection.execute("UPDATE held_findings SET after='Rename b.rs to bad.rs and rename' WHERE finding_id=?",
+                                           (second,))
+                    with self.assertRaisesRegex(style_ledger.LedgerError, "cannot parse all file renames"):
+                        _ = copy.check_assignment_paths(ticket)
+                    _ = connection.execute("ROLLBACK TO proposal_inputs")
+                    _ = connection.execute("RELEASE proposal_inputs")
                 self._check_writer_rollback(copy, "INSERT ON ticket_reservations", lambda: copy.ticket_assign("7001", "main"))
                 assign(True)
                 assign(True)
