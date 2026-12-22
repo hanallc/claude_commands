@@ -417,7 +417,8 @@ class PageRequest:
     request: str
     action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
-                    "start-delay", "edit-title", "edit-description", "unpause", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
+                    "start-delay", "edit-title", "edit-description", "unpause",
+                    "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
     words: str
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -3451,9 +3452,10 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
             return PageRequest(request, ReportVerdict.NOT_FIXED, '')
         if action not in ("read", "remove", "park", "unpark", "question", "works", "unlink-item",
                           "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
-                          "start-delay", "edit-title", "edit-description", "unpause"):
+                          "start-delay", "edit-title", "edit-description", "unpause",
+                          "queue-move", "queue-top", "queue-bottom"):
             raise ListError("invalid List request receipt")
-        if action not in ("read", ReportVerdict.WORKS) and not words.strip():
+        if action not in ("read", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS) and not words.strip():
             raise ListError("invalid List request receipt")
         received = PageRequest(request, ReportVerdict.WORKS if action == "works" else action,
                                words, form_words, parked_until)

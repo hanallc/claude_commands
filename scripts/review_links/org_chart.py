@@ -343,28 +343,30 @@ def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_
     fields = list_page.list_action_fields(body)
     address = list_page.ListActionRequest.read(root, fields)
     keeper, identity, action, words = address.keeper, address.identity, fields["action"][0], fields["words"][0]
-    if action == "queue-move":
-        if words and not _ITEM_ID.fullmatch(words):
-            raise list_records.ListError("Move the item onto a row of this queue.")
-        if words:
-            the_list.move_before(keeper, identity, words)
+    if action in ("queue-move", "queue-bottom", "queue-top"):
+        request = list_records.PageRequest(address.request, action, words)
+        if action == "queue-move" and words:
+            if not _ITEM_ID.fullmatch(words):
+                raise list_records.ListError("Move the item onto a row of this queue.")
+            the_list.move_before(keeper, identity, words, request=request)
         else:
-            _ = the_list.queue_item(keeper, identity, top=False, source=list_records.PAGE_SOURCE)
-        return change_page.NoMessageDelivery()
-    if action in ("queue-bottom", "queue-top"):
-        _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=list_records.PAGE_SOURCE)
+            _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=list_records.PAGE_SOURCE,
+                                    request=request)
         return change_page.NoMessageDelivery()
     if action != "queue-start":
         raise list_records.ListError("Use a button of the queue view.")
     item = list_records.load(keeper, identity)
-    undated = item.eta is list_records.EtaStatus.NO_ETA_YET or the_list.working_without_person(item)
-    changes: the_list.ItemChanges = {"eta": list_records.EtaStatus.NO_ETA_YET} if undated else {}
-    started = the_list.start_item(keeper, identity, changes, source=list_records.PAGE_SOURCE)
-    if isinstance(started.owner, list_records.UnassignedOwner):
-        return change_page.NoMessageDelivery()
-    feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
-        address.request, _start_words(keeper, started, not undated), recipient=started.owner,
-        origin=list_records.PageNoticeOrigin.STUDIO))
+    feedback = the_list.feedback_requests(item).get(address.request)
+    if feedback is None:
+        undated = item.eta is list_records.EtaStatus.NO_ETA_YET or the_list.working_without_person(item)
+        if item.state is not list_records.ItemState.WORKING:
+            changes: the_list.ItemChanges = {"eta": list_records.EtaStatus.NO_ETA_YET} if undated else {}
+            item = the_list.start_item(keeper, identity, changes, source=list_records.PAGE_SOURCE)
+        if isinstance(item.owner, list_records.UnassignedOwner):
+            return change_page.NoMessageDelivery()
+        feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
+            address.request, _start_words(keeper, item, not undated), recipient=item.owner,
+            origin=list_records.PageNoticeOrigin.STUDIO))
     if feedback.state != "pending":
         return change_page.NoMessageDelivery()
     return review_actions.ListFeedbackDelivery(keeper, identity, address.request)

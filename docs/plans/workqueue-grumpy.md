@@ -93,7 +93,7 @@ A Git failure gives `null` and a reason, and the server continues. `first_change
 
 **Gotchas:** The Git call has a 5 second limit and uses `checkout_git_environment()`, so `GIT_DIR` in the environment does not change the repository.
 
-### Phase 3 — Each held action has a receipt  · status: todo
+### Phase 3 — Each held action has a receipt  · status: done
 
 **Depends on:** Phase 2
 
@@ -145,7 +145,7 @@ A Git failure gives `null` and a reason, and the server continues. `first_change
 1. The store is `send_hold.Holds` with the folder `.review-link-holds` (agreed with code-off, Dec 22). Do not make a second store.
 2. `hold_post` (`serve.py:6095`) stores the request before `validate_list`, the scheduled item check and each other check of the text or the item. The address check, the page token check and the size limit stay before the store. A stale token from another server start does not occur (`38bfb5d2af`).
 3. `_send` (`send_hold.py`) writes `REPLAY_GUARD_RESPONSE` over the request before the replay today. Replace this. Write a new state `applying` that keeps the path, headers, body, request id and due time. Write the result only after the action is recorded.
-4. `recover()` reads each `applying` file, asks `save_receipts` (Phase 3), and then gives the saved result, completes the missing part, or applies the action. The missing part includes the owner message of steps 19 and 20 of sdlc. It is sent one time. `recover()` settles every `applying` file before the server applies any other request of any item: some receipts are the present value, and a later request must not run before the repeat. `MAY_HAVE_LEFT` and `HoldReplayInterrupted` have no use after this. Remove them. A file of the old guard form can exist at the first start: read it as today.
+4. `recover()` reads each `applying` file, asks `save_receipts` (Phase 3), and then gives the saved result, completes the missing part, or applies the action. The missing part includes the owner message of steps 19 and 20 of sdlc. It is sent one time. `recover()` makes one attempt for every `applying` file before the server applies any other request of the same group (List paths, or `OTHER_POST_PATHS`): some receipts are the present value, and a later request must not run before the repeat. A request that still fails holds only its own item, and a List stop does not hold the paths outside the List. `MAY_HAVE_LEFT` and `HoldReplayInterrupted` have no use after this. Remove them. A file of the old guard form can exist at the first start: read it as today.
 5. Order: requests of one item apply in the order of their due times. `_drain_list` keeps its order after a List stop. A path in `OTHER_POST_PATHS` takes no List admission.
 6. The same request id with other words: keep the first request and store the other words as a second request with a derived id. Both sets of words are kept.
 7. A result stays until the page confirms that it has it. A result that no page confirms stays for `save.result_keep_days` (new key in `config/review_links.conf`, value 30). It replaces `RESULT_KEEP_SECONDS`.
