@@ -28,25 +28,22 @@ from zoneinfo import ZoneInfo
 from scripts.production.list_destination import ListDestination
 from scripts.production import list_records
 from scripts.lib import conf
-from scripts.for_you.action import ActionStore, ActionStoreError, REVIEW_PATH
+from scripts.for_you.action import ActionStore, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
 from scripts.production import change_review, change_routing, investigation, proposal_issue, proposals_table
 from scripts.production import delivery_state, list_exchange, producer_map, record_store, staff, the_list, update_registration
 from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
-from scripts.rebuild import need
 from scripts.lib import urgency
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
-from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
-from scripts.review_links.for_you_rows import ForYouRow
+from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
 from scripts.review_links.studio_cache import SourceWatch, StampPolling
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
-from scripts.statusline import rebuild_row
 
 PAGE_PATH = REVIEW_PATH
 DELIVERY_RESULT_HEADER = send_hold.REVIEW_DELIVERY_RESULT_HEADER
@@ -71,19 +68,16 @@ def shows_on_review(record: ReviewType | ReviewItem) -> bool:
     return kind not in (ReviewType.INVESTIGATION, ReviewType.PROPOSAL, ReviewType.EFFICIENCY)
 
 
-TYPE_CHIPS = (ReviewType.FOR_YOU,
-              *(kind for kind in TYPES
-                if shows_on_review(kind)
-                and kind not in (*review_items.QUESTION_TYPES, ReviewType.FOR_YOU, ReviewType.BUG, ReviewType.CHANGE)))
+TYPE_CHIPS = tuple(kind for kind in TYPES if shows_on_review(kind)
+                   and kind not in (*review_items.QUESTION_TYPES, ReviewType.BUG, ReviewType.CHANGE))
 ICONS = {ReviewType.QUESTION: 'circle-help', ReviewType.CHANGE: 'diff', ReviewType.INVESTIGATION: 'microscope',
-         ReviewType.PROPOSAL: 'lamp', ReviewType.EFFICIENCY: 'zap', ReviewType.BUG: 'bug', ReviewType.RESPONSE: 'inbox',
-         ReviewType.FOR_YOU: 'inbox'}
+         ReviewType.PROPOSAL: 'lamp', ReviewType.EFFICIENCY: 'zap', ReviewType.BUG: 'bug', ReviewType.RESPONSE: 'inbox'}
 INDEX_STATES = (ReviewState.OPEN, ReviewState.WAITING, ReviewState.VALIDATING, ReviewState.DONE)
 SHOWS = (('all', 'All'), ('open', 'Open'), (ReviewState.DONE, 'Done'))
 SHOW_VALUES = tuple(value for value, _ in SHOWS)
 SHOW_CHIPS = tuple(record_table.Chip(value, label) for value, label in SHOWS)
 LABELS = {ReviewType.QUESTION: 'Questions', ReviewType.CHANGE: 'Changes',
-          ReviewType.RESPONSE: 'Answers', ReviewType.FOR_YOU: 'For you'}
+          ReviewType.RESPONSE: 'Answers'}
 FRONT_MATTER = re.compile(r'\A\ufeff?---[ \t]*\r?\n.*?\r?\n---[ \t]*(?:\r?\n|\Z)', re.DOTALL)
 CARD_ERROR = b'<p role="status" data-review-card-unavailable>This card is not available.</p>'
 NO_SEND_RECEIVERS: Mapping[str, page_frame.SendReceiver] = MappingProxyType({})
@@ -245,7 +239,6 @@ class ReviewIndexEntry(TypedDict):
     urgency: str
     handoff: NotRequired[tuple[str, str]]
     waitingWhy: NotRequired[str]
-    actionStatus: NotRequired[str]
     unreadAnswer: NotRequired[bool]
     answering: NotRequired[bool]
     answerFollowup: NotRequired[bool]
@@ -318,6 +311,7 @@ def index_json(entries: list[ReviewIndexEntry]) -> str:
         (entry['sourceOwner'], entry['sourceName'], entry['sourceHtml'])))
     references = {pair: at for at,pair in enumerate(names)}
     # Older Review tabs read the Question type and ignore the Response flag.
+    # Keep the answer flags at their wire positions for open tabs.
     rows = [[entry['key'], '' if entry['id']==entry['key'] else entry['id'],
              WIRE_TYPES.index(ReviewType.QUESTION if entry['type'] == ReviewType.RESPONSE else entry['type']),
              references[(entry['owner'],entry['ownerName'],entry['ownerHtml'])],
@@ -325,11 +319,10 @@ def index_json(entries: list[ReviewIndexEntry]) -> str:
              entry['title'], INDEX_STATES.index(entry['state']), entry['filed'], entry['updated'],
              entry['hiddenUntil'], '' if entry['urgency']=='normal' else entry['urgency'],
              *([entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
-                entry.get('actionStatus'), entry.get('unreadAnswer', False), True,
+                None, entry.get('unreadAnswer', False), True,
                 *([True] if entry.get('answerFollowup') else [])] if entry.get('answering')
                else [entry.get('handoff'), entry.get('waitingWhy'), entry['type'] == ReviewType.RESPONSE,
-                entry.get('actionStatus'), True] if entry.get('unreadAnswer')
-               else [None, None, False, entry['actionStatus']] if 'actionStatus' in entry
+                None, True] if entry.get('unreadAnswer')
                else [entry.get('handoff'), entry.get('waitingWhy'), True] if entry['type'] == ReviewType.RESPONSE
                else [entry.get('handoff'), entry['waitingWhy']] if 'waitingWhy' in entry
                else [entry['handoff']] if 'handoff' in entry else [])] for entry in entries]
@@ -580,12 +573,10 @@ class ReviewSnapshot:
     page: bytes = b''
     page_gzip: bytes = b''
     full_index: ReviewIndexResponse = ReviewIndexResponse()
-    legacy_index: ReviewIndexResponse = ReviewIndexResponse()
     read_at: float = 0
     sequence: int = 0
     render_seconds: float = 0
     notices: tuple[str, ...] = ()
-    action_notices: tuple[str, ...] = ()
     unavailable_cards: frozenset[str] = frozenset()
     title_limit: int = 100
     undo_enabled: bool = False
@@ -698,10 +689,12 @@ class ReviewSnapshot:
             if len(found) == 1:
                 item = found[0]
         if item is not None:
+            if (allow_shown_id or not shows_on_review(item)) and (url := self.saved_links.get(item.key)):
+                return url
             if not shows_on_review(item):
                 return studio_report_url(item, targets=self.item_targets)
             if isinstance(handoff := item.exchange_handoff, review_items.FiledReviewExchange) and handoff.hides_card:
-                return filed_item_target(handoff.destination, self.item_targets).studio_url()
+                return self.saved_links.get(item.key) or filed_item_target(handoff.destination, self.item_targets).studio_url()
         return ""
 
     def list_review_at(self, root: Path, address: str, key: str) -> ReviewItem:
@@ -781,7 +774,14 @@ class ReviewSnapshot:
             if found:
                 card = found[0]
                 key = card.key
-        if card is None and legacy:
+        legacy_match = None
+        if card is None and legacy and LEGACY_NUMBER.fullmatch(key):
+            legacy_match = legacy_number_item(root, key, legacy, self)
+            if legacy_match is None:
+                raise LookupError('This item is not in the current snapshot.')
+            key = legacy_match.key
+            card = self.records.get(key)
+        elif card is None and legacy:
             card = legacy_item(self.records.values(), key, legacy)
             if card is not None:
                 key = card.key
@@ -804,7 +804,10 @@ class ReviewSnapshot:
                 if card is None or list_review_copy(card) != list_copy:
                     return self.render_list_history(item, list_copy)
         elif card is None:
-            item = completed_item(root, key, self.members, legacy=legacy, allow_shown_id=allow_shown_id)
+            if legacy_match is not None:
+                item = review_items.apply_list_handoffs([legacy_match], self.zone, members=self.members)[0]
+            else:
+                item = completed_item(root, key, self.members, legacy=legacy, allow_shown_id=allow_shown_id)
             if item is None:
                 raise LookupError('This item is not in the current snapshot.')
             item = review_items.normalize_times(item, self.zone)
@@ -837,6 +840,8 @@ class ReviewSnapshot:
         """Show the native report on Studio before a List item exists."""
         if view is StudioReportView.LINKED_CARD:
             return self.linked_card(root, key, view=ReviewBodyView.STUDIO_QUESTION, surface=CardSurface.STUDIO_LINKED)
+        if url := self.saved_links.get(key):
+            raise OpenStudioReport(url)
         item = self.records.get(key)
         assets = self.assets
         if item is None:
@@ -1246,8 +1251,6 @@ def card_entry(item: ReviewItem, members: staff.StaffSnapshot, names: staff_name
             isinstance(item.source, review_items.ChangeSource)
             or isinstance(review_items.submission_origin(item), new_item_dialog.ReviewSubmission))):
         entry['waitingWhy'] = item.waiting_why
-    if isinstance(item.source, review_items.ForYouSource):
-        entry['actionStatus'] = item.source.row.status
     validate_text(entry['title'])
     for value in entry.values():
         if isinstance(value, str):
@@ -1273,7 +1276,7 @@ def pack_snapshot(snapshot: ReviewSnapshot, index: str, started: float) -> Revie
     snapshot = replace(snapshot, render_seconds=time.perf_counter()-started,
                        sequence=page_frame.next_snapshot_sequence())
     metadata = (',"version":'+json.dumps(snapshot.version)
-               +',"notices":'+json.dumps(snapshot.notices)+',"actionNotices":'+json.dumps(snapshot.action_notices)
+               +',"notices":'+json.dumps(snapshot.notices)
                +',"presentation":'+json.dumps({'zone':snapshot.zone.key,'later':dict(snapshot.later),
                                                 'titleLimit':snapshot.title_limit,
                                                 'logMaxHeightRem':snapshot.log_max_height_rem,
@@ -1282,16 +1285,11 @@ def pack_snapshot(snapshot: ReviewSnapshot, index: str, started: float) -> Revie
                                                 'cardFadeOutMs':snapshot.card_motion.fade_out_ms,
                                                 'cardFadeInMs':snapshot.card_motion.fade_in_ms})
                +',"facts":'+json.dumps(snapshot.facts())+'}').encode()
-    def prepare_index(rows: str) -> ReviewIndexResponse:
-        body = b'{"index":'+rows.encode()+metadata
-        return ReviewIndexResponse(body, gzip.compress(body, compresslevel=1, mtime=0))
-
-    full_index = prepare_index(index)
-    legacy_entries = [entry for entry in snapshot.entries if entry['type'] != ReviewType.FOR_YOU]
-    legacy_index = full_index if len(legacy_entries) == len(snapshot.entries) else prepare_index(index_json(legacy_entries))
+    body = b'{"index":'+index.encode()+metadata
+    full_index = ReviewIndexResponse(body, gzip.compress(body, compresslevel=1, mtime=0))
     page = render_shell(snapshot,index,started,snapshot.read_at)
     return replace(snapshot, page=page, page_gzip=gzip.compress(page, compresslevel=1, mtime=0),
-                   full_index=full_index, legacy_index=legacy_index)
+                   full_index=full_index)
 
 
 def pack_complete_snapshot(snapshot: ReviewSnapshot, started: float) -> ReviewSnapshot:
@@ -1301,7 +1299,7 @@ def pack_complete_snapshot(snapshot: ReviewSnapshot, started: float) -> ReviewSn
     cards = records.cards if isinstance(records, ReviewCardRecords) else records
     retained = repr((cards, snapshot.assets, snapshot.members.rows, snapshot.browser,
                      snapshot.words_rows, snapshot.refresh_seconds, snapshot.request_timeout_seconds,
-                     snapshot.card_motion, snapshot.zone.key, snapshot.notices, snapshot.action_notices,
+                     snapshot.card_motion, snapshot.zone.key, snapshot.notices,
                      sorted(snapshot.unavailable_cards), snapshot.later, snapshot.title_limit,
                      snapshot.delivery_window_seconds, snapshot.names.colors, snapshot.log_max_height_rem,
                      snapshot.undo_enabled, snapshot.item_targets))
@@ -1478,38 +1476,13 @@ def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff
 
 
 def saved_item_links(rows: list[the_list.ListReviewRow], numbered: tuple[ReviewItem, ...]) -> dict[str, str]:
-    """Prefer a direct Review link. Use the highest List number to break ties."""
-    targets: dict[str, tuple[bool, int, str]] = {}
-    destinations: dict[ListDestination, str] = {}
     aliases: list[tuple[str, str]] = []
-
-    def add(key: str, destination: ListDestination, direct: bool = False) -> None:
-        if key and (url := destinations.get(destination)):
-            candidate = (direct, destination.number, url)
-            if key not in targets or candidate > targets[key]:
-                targets[key] = candidate
-
-    for row in rows:
-        item = row.item
-        destination = row.destination
-        destinations[destination] = item_links.ItemLinkTarget(
-            row.keeper, item.number, '', item.state is list_records.ItemState.CLOSED).studio_url()
-        for key in item.reviews:
-            add(key, destination, True)
-        if isinstance(question := item.native_question, list_records.NativeQuestionItem):
-            add(question.source_key, destination)
-        for report in list_records.item_reports(item):
-            add(report.evidence_key, destination)
-            add(report.original_evidence_key, destination)
-            if report.submission_scope:
-                add(report.submission_scope, destination)
-                aliases.append((report.submission_scope, report.evidence_key))
-
+    destinations: list[tuple[str, ListDestination]] = []
     for review in numbered:
         if isinstance(review.source, review_items.InvestigationSource):
             record = review.source.record
             if isinstance(record.list_destination, ListDestination):
-                add(review.key, record.list_destination)
+                destinations.append((review.key, record.list_destination))
             if record.submission_scope:
                 aliases.append((record.submission_scope, review.key))
         elif isinstance(origin := review_items.submission_origin(review), new_item_dialog.ReviewSubmission):
@@ -1518,11 +1491,13 @@ def saved_item_links(rows: list[the_list.ListReviewRow], numbered: tuple[ReviewI
             identity = review.id.rpartition('/')[2]
             aliases.append((new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
                                                            review.owner, identity, origin.request_id), source))
-    for alias, key in aliases:
-        if key in targets or alias in targets:
-            best = max(targets.get(key, (False, 0, '')), targets.get(alias, (False, 0, '')))
-            targets[alias] = targets[key] = best
-    return {key: value[2] for key, value in targets.items()}
+    targets = item_links.old_item_targets(rows, aliases, destinations)
+    urls: dict[int, str] = {}
+    for row in targets.values():
+        if id(row) not in urls:
+            urls[id(row)] = item_links.ItemLinkTarget(
+                row.keeper, row.item.number, '', row.item.state is list_records.ItemState.CLOSED).studio_url()
+    return {key: urls[id(row)] for key, row in targets.items()}
 
 
 @dataclass(frozen=True)
@@ -1733,12 +1708,6 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     handoffs = (SnapshotListHandoffs(keys, handoff_rows, list_publication.investigation_history)
                 if len(sources.notices) == notices_before_handoffs and len(keys.reports) == len(items)
                 else NoSnapshotListHandoffs.UNAVAILABLE)
-    action_folder = ActionStore().folder
-    native_keys = {item.key for item in items}
-    for row in actions.rows:
-        if not row.is_question_card and row.key not in native_keys and row.status not in ('done', 'withdrawn'):
-            with guard_source(action_folder, sources, entry=row.key, stage="action"):
-                items.append(for_you.review_item(row, members, zone=zone))
     for item in items:
         path = review_items.source_path(item)
         with guard_source(path, sources, entry=item.id, stage="snapshot"):
@@ -1776,10 +1745,9 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
         list_records = publish_list_records(root, records, members, zone, sources, numbered_reviews,
                                             list_publication, handoff_index)
     notices = tuple(sources.notices.values())
-    action_notices = tuple(review_items.utf8_display(f'{failure.source}: {failure.reason}') for failure in actions.unavailable)
     snapshot = ReviewSnapshot('',records,entries,members,
         browser,words_rows,refresh_seconds,request_timeout,card_motion,assets,zone,sources.before_read,later,names,log_max_height,read_at=read_at,
-        notices=notices, action_notices=action_notices, unavailable_cards=frozenset(unavailable_cards),
+        notices=notices, unavailable_cards=frozenset(unavailable_cards),
         title_limit=title_limit, undo_enabled=undo_enabled, delivery_window_seconds=delivery_window,
         submission_keys=submission_keys, source_checks=sources.checks(), list_handoffs=handoffs,
         numbered_reviews=numbered_reviews,
@@ -1938,7 +1906,6 @@ class ReviewActionSave:
     delivery: ReviewActionDelivery
     answer: str
     words_saved: bool
-    completed_action: ReviewItem | ReviewRecordNotPublished = field(default_factory=ReviewRecordNotPublished, kw_only=True)
 
 
 class ResponseDeliveryReservation(Enum):
@@ -2126,8 +2093,7 @@ class ReviewSnapshotCache:
             retained = selected or current.records.get(key)
             if retained is None:
                 # A delivery retry can succeed after the action removes the row.
-                item = action.completed_action
-                kind = item.type if isinstance(item, ReviewItem) else UnknownSubmittedReviewType()
+                kind = UnknownSubmittedReviewType()
                 return ReviewSave(action.delivery, answer, version, item, kind,
                                   words_saved=action.words_saved, detail=ClosedReviewDetail())
             try:
@@ -2349,12 +2315,12 @@ class ReviewSnapshotCache:
                 and review_items.source_path(previous) != review_items.source_path(selected)):
             item = pick_list_review((item,), members, retained=previous) or item
         if isinstance(item, ReviewRecordNotPublished) or (
-                item.state == ReviewState.DONE and (item.type == ReviewType.FOR_YOU or (
+                item.state == ReviewState.DONE and (
                     not review_items.on_list(item) and review_items.pending_list_move(item) is investigation.NoListMove.ABSENT
                     and not (isinstance(item.source, review_items.InvestigationSource)
                              and isinstance(item.source.record.list_destination, ListDestination))
                     and not (item.type in review_items.QUESTION_TYPES
-                             and any(review_items.list_move_event(event) for event in item.log))))):
+                             and any(review_items.list_move_event(event) for event in item.log)))):
             _ = records.pop(key, None)
             entries = [entry for entry in current.entries if entry['key'] not in (key, previous_key)]
             record_version = key
@@ -2522,7 +2488,7 @@ def waiting_items(request: console.NewsRequest, *, snapshot: ReviewSnapshot | No
         now = datetime.now(snapshot.zone)
         records = (item for item in snapshot.records.values() if item.for_you(now))
     return frozenset(item.key+'/'+item.times.updated.isoformat() for item in records
-                     if item.type != ReviewType.FOR_YOU and listed_in_review(item))
+                     if listed_in_review(item))
 
 
 def legacy_url(path: str, query: str) -> str:
@@ -2538,7 +2504,23 @@ def legacy_url(path: str, query: str) -> str:
     return PAGE_PATH + ('?' + urlencode(filters) if filters else '')
 
 
-def legacy_completed_item(root: Path, path: str, query: str, members: staff.StaffSnapshot) -> str:
+LEGACY_NUMBER = re.compile(r"(?:[^/]+/)?[IC]\d+", re.IGNORECASE)
+
+
+def legacy_number_item(root: Path, reference: str, legacy: str, snapshot: ReviewSnapshot) -> ReviewItem | None:
+    """Select an exact completed key first, then a number that only one record has."""
+    kinds = LEGACY_ITEM_TYPES.get(legacy, TYPES)
+    copies = review_items.records_by_key(root, reference, snapshot.members, kinds=kinds, states=(ReviewState.DONE,))
+    if exact := pick_list_review(copies, snapshot.members):
+        return exact
+    completed = review_items.completed_records_by_shown_id(root, reference, snapshot.members, kinds)
+    shown = reference.casefold()
+    matches = {item.key: item for item in chain(completed, snapshot.records.values())
+               if item.type in kinds and shown in (item.id.casefold(), item.id.rpartition("/")[2].casefold())}
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+def legacy_completed_item(root: Path, path: str, query: str, snapshot: ReviewSnapshot) -> str:
     """Resolve a selected result from an older Change or Investigation link."""
     filters = dict(parse_qsl(query))
     reference = filters.get('item') or filters.get('row') or filters.get('jump')
@@ -2551,10 +2533,24 @@ def legacy_completed_item(root: Path, path: str, query: str, members: staff.Staf
     owner = filters.get('showrunner') or filters.get('owner')
     if owner and '/' not in reference:
         reference = owner + '/' + reference
-    item = completed_item(root, reference, members, legacy=legacy)
-    if item is None:
-        return ''
-    return card_url(item.key) if shows_on_review(item) else studio_report_url(item)
+    if url := snapshot.saved_links.get(reference):
+        return url
+    if reference in snapshot.records:
+        return ""
+    if LEGACY_NUMBER.fullmatch(reference):
+        item = legacy_number_item(root, reference, legacy, snapshot)
+        if item is None:
+            return ""
+        if url := snapshot.saved_links.get(item.key):
+            return url
+        if item.state is not ReviewState.DONE:
+            return ""
+        item = review_items.apply_list_handoffs([item], snapshot.zone, members=snapshot.members)[0]
+    else:
+        item = completed_item(root, reference, snapshot.members, legacy=legacy)
+        if item is None:
+            return ""
+    return snapshot.saved_links.get(item.key) or (card_url(item.key) if shows_on_review(item) else studio_report_url(item))
 
 
 def records_with_shown_id(items: Iterable[ReviewItem], reference: str) -> list[ReviewItem]:
@@ -2634,8 +2630,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
         return ''
     inline = view is ReviewBodyView.STUDIO_INLINE
     studio_answer = view in (ReviewBodyView.STUDIO_QUESTION, ReviewBodyView.STUDIO_INLINE) and studio_question_open(item)
-    if linked is None and ((review_items.on_list(item) and not studio_answer) or item.state == ReviewState.DONE
-                           or (item.type == ReviewType.FOR_YOU and not item.actions)):
+    if linked is None and ((review_items.on_list(item) and not studio_answer) or item.state == ReviewState.DONE):
         return ''
     fields = (linked_change_fields(item, linked, browser) if linked is not None else
               {'row': item.key, 'token': change_browser.row_token(browser, item.key), 'revision': revision})
@@ -2667,7 +2662,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
     returns: list[str] = []
     labels = {'answer': 'Answer', 'validate': 'Ask showrunner to check',
               'question': 'Ask question', 'feedback': 'Send feedback', 'read': 'Mark read',
-              'approve': 'Approve', 'decline': 'Decline', 'done': 'Done'}
+              'approve': 'Approve', 'decline': 'Decline'}
     acknowledge = (page_frame.send_button('Mark read', page_frame.SendWithoutName.SAVE_ONLY,
                                           'name="outcome" value="read"')
                    if linked is None and can_acknowledge_answer(item) else '')
@@ -2709,12 +2704,12 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
             closes.append(assignment)
     later = ''
     if (linked is None and (inline or not studio_answer) and item.state not in (ReviewState.DONE, ReviewState.VALIDATING)
-            and item.type not in (ReviewType.RESPONSE, ReviewType.FOR_YOU) and not waiting_change(item) and not item.retry_change_ask()
+            and item.type != ReviewType.RESPONSE and not waiting_change(item) and not item.retry_change_ask()
             and not (item.type == ReviewType.QUESTION and (closes or returns))):
         # List 2412: a question has no Later; nate answers it at once. An unowned question keeps its only action.
         later = record_table.park_control('Later', field='later', action='outcome', value='later')
     words = ''
-    if item.type == ReviewType.FOR_YOU or (acknowledge and not (closes or returns or later)):
+    if acknowledge and not (closes or returns or later):
         words = '<input type="hidden" name="feedback" value="">'
     elif closes or returns or later:
         field = 'words-'+item.key
@@ -2862,54 +2857,6 @@ def log_html(item: ReviewItem, inputs: ReviewBodyInputs, owner: str,
     return ''.join(rows[index] + ''.join(replies.get(index, [])) for index in reversed(rows))
 
 
-def for_you_details(item: ReviewItem, row: ForYouRow, inputs: ReviewBodyInputs) -> str:
-    """Render the action in the shared Review card."""
-    rebuild = row.kind == 'rebuild'
-    if rebuild:
-        asker = (inputs.names.html(row.requester_reference, row.requested_by or 'Not recorded')
-                 if row.requests else 'Found by the system check')
-        request_fields = [('Asked by', asker)]
-    else:
-        request_fields = requester_fields(row, inputs.names, inputs.item_targets)
-        request_fields.append(('Waiting work', html.escape(row.waits)))
-    completion = 'Manual'
-    if row.completion == 'automatic':
-        completion = 'Automatic after rebuild' if rebuild else 'Automatic'
-    asked = for_you.requested_at(row, inputs.zone)
-    stamp = (f'<time datetime="{asked.moment.isoformat()}">{html.escape(asked.label)}</time>'
-             if asked else 'Not recorded')
-    fields = (
-        ('Asked at', stamp),
-        ('Machine', html.escape(row.machine)),
-        ('Working directory', html.escape(row.cwd or 'Not recorded')),
-        *request_fields,
-        ('Completion', completion),
-    )
-    metadata = '<dl class="page-state">'+''.join(f'<dt>{label}</dt><dd>{text}</dd>' for label, text in fields)+'</dl>'
-    reason = section('Reason', row.reason) if row.reason else ''
-    link = '<p><a href="/console/?page=rebuilds" target="_top">Rebuild details</a></p>' if rebuild else ''
-    if rebuild:
-        why: list[str] = []
-        for request in row.requests:
-            shown = datetime.fromisoformat(request.created_at).astimezone(inputs.zone)
-            name = inputs.names.html(request.requester_reference, request.requested_by or 'Not recorded')
-            label = f'{shown:%b} {shown.day}, {shown:%H:%M %Z}'
-            text = ('<span>' + html.escape(request.reason) + '</span>' if request.reason
-                    else f'<span class="rebuild-secondary">{need.NO_REASON}</span>')
-            why.append(f'<li>{text}<small>{name} · <time datetime="{shown.isoformat()}">{label}</time></small></li>')
-        history = '<ul class="rebuild-why">' + ''.join(why) + '</ul>' if why else ''
-        comparison = (f'<p>{html.escape(row.reason or rebuild_row.CHANGES_NOT_READ)}</p>'
-                      if row.reason or not why else '')
-        reason = '<section><h3>Why</h3>' + history + comparison + '</section>'
-        if not row.running_revision:
-            reason += '<p class="rebuild-secondary">The running revision is unknown.</p>'
-    form_item = replace(item, actions=('done',)) if row.kind == 'action' and row.status == 'open' else item
-    return ('<div class="list-panel review-panel for-you"><div data-review-body>'
-            +page_frame.copy_code_block(row.command)+reason+link+'</div><div>'+metadata+'</div>'
-            +form(form_item, inputs.browser, inputs.words_rows, record_revision(item, inputs.assets, inputs.members),
-                  receivers={"done": page_frame.SendWithoutName.SAVE_ONLY})+'</div>')
-
-
 def review_receivers(item: ReviewItem, members: staff.StaffSnapshot, *,
                      question_route: change_browser.QuestionRoute | change_browser.QuestionRouteReading =
                          change_browser.QuestionRouteReading.RESOLVE) -> dict[str, page_frame.SendReceiver]:
@@ -2932,8 +2879,6 @@ def review_receivers(item: ReviewItem, members: staff.StaffSnapshot, *,
     label = change_browser.receiver_names(members, (item.owner,))
     labels: dict[str, page_frame.SendReceiver] = {action: label for action in item.actions}
     labels["read"] = saved
-    if isinstance(source, review_items.ForYouSource):
-        labels["done"] = saved
     if isinstance(source, review_items.EfficiencySource):
         labels["decline"] = saved
     return labels
@@ -3295,8 +3240,6 @@ def details(item: ReviewItem, inputs: ReviewBodyInputs, *,
     names = inputs.names
     source = item.source
     linked = inputs.linked_change
-    if isinstance(source, review_items.ForYouSource):
-        return for_you_details(item, source.row, inputs)
     owner = owner_name(item, inputs.members)
     validator = owner if item.state == ReviewState.VALIDATING and isinstance(source, review_items.ChangeSource) else ''
     handoff = ''
@@ -3511,8 +3454,6 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
         +'<ul data-review-source-notices'+('' if snapshot.notices else ' hidden')+'>'
         +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.notices)+'</ul>'
         +'<button type="button" data-retry-review-read'+('' if snapshot.notices else ' hidden')+'>Retry</button>'
-        +'<ul data-for-you-notices hidden>'
-        +''.join('<li>'+html.escape(notice)+'</li>' for notice in snapshot.action_notices)+'</ul>'
         +'<script type="application/json" data-review-index>'+index+'</script><script>'+CARD_REQUEST_SCRIPT+'</script>'
         +SHELL_TABLE+record_table.render_inline_detail()+DRAFT_CONTROLS+'<script>'+SCRIPT+'</script>')
     return page_frame.rendered(change_page.document(content, 'Review'), started, read_at, sequence=snapshot.sequence)
@@ -3691,16 +3632,6 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
     selected = selected or studio_action_review(root, snapshot, fields)
     retained = selected or snapshot.records.get(key)
     if retained is None:
-        if key.startswith('action/') and outcome == 'done':
-            try:
-                action = ActionStore().get(key)
-            except ActionStoreError:
-                pass
-            else:
-                if action.status == 'done':
-                    item = for_you.review_item(for_you.action_row(action, action.requested_by), snapshot.members)
-                    return ReviewActionSave(change_page.NoMessageDelivery(), 'Done', words_saved=False,
-                                            completed_action=item)
         raise review_items.ReviewRecordMissing('This item is no longer on the list.')
 
     checked_recipients = fields.get('retry_recipients')
@@ -3760,30 +3691,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         _ = validate_revision(current, members)
         return current
 
-    if retained.type == ReviewType.FOR_YOU:
-        members = staff.snapshot()
-        item = review_items.read_current(root, retained, members)
-        source = item.source
-        if (outcome != 'done' or not isinstance(source, review_items.ForYouSource)
-                or source.row.kind != 'action'):
-            raise question_record.AnswerRefused('Choose an action on this card.')
-        if source.row.status == 'done':
-            return ReviewActionSave(change_page.NoMessageDelivery(), 'Done', words_saved=False)
-        _ = validate_revision(item, members)
-        store = ActionStore()
-        try:
-            _ = store.mark_done(key, evidence='Marked Done in Review.')
-        except (OSError, ActionStoreError):
-            try:
-                completed = store.get(key).status == 'done'
-            except (OSError, ActionStoreError):
-                completed = False
-            if not completed:
-                raise
-        return ReviewActionSave(change_page.NoMessageDelivery(), 'Done', words_saved=False)
-
-    retained_source = retained.source
-    if (isinstance(retained_source, review_items.QuestionSource) and retained.type == ReviewType.QUESTION
+    if (isinstance(retained.source, review_items.QuestionSource) and retained.type == ReviewType.QUESTION
             and outcome in ('answer', 'feedback', 'question')):
         with (status.locked(), update_registration.outstanding_lock(
                 update_registration.outstanding_path_for_owner(retained.owner))):
@@ -4037,13 +3945,7 @@ background:var(--card);border:1px solid var(--line);border-radius:999px;color:va
 [data-clear-linked-reviews][aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#fff}
 .review-icon{display:inline-flex;vertical-align:middle;margin-right:5px}.review-icon svg{width:18px;height:18px}
 .change{--type-color:#62b7ef}.investigation{--type-color:#30c1ad}
-.proposal{--type-color:#f27ab8}.efficiency{--type-color:#a3d63a}.bug{--type-color:#ed876b}.response,.for-you{--type-color:#edc46d}
-.review-panel.for-you dd{overflow-wrap:anywhere}
-.rebuild-why{padding:0;margin:0;list-style:none}
-.rebuild-why li+li{margin-top:12px}
-.rebuild-why li>span{white-space:pre-wrap;overflow-wrap:anywhere}
-.rebuild-why small{display:block;margin-top:4px;font-size:12px;overflow-wrap:anywhere}
-.rebuild-why small,.rebuild-secondary{color:var(--ink-3)}
+.proposal{--type-color:#f27ab8}.efficiency{--type-color:#a3d63a}.bug{--type-color:#ed876b}.response{--type-color:#edc46d}
 .review-icon{color:var(--type-color)}.review-panel{border-left-color:var(--type-color);grid-template-columns:1.25fr 1fr;padding:0 20px 18px 58px;gap:4px 28px}
 .response-answer time{display:block;margin-bottom:8px;color:var(--ink-3);font-size:12px}
 .review-log-column{display:flex;flex-direction:column;min-width:0}.review-log-column>.list-log-panel{flex:1 0 0}
@@ -4262,8 +4164,7 @@ const colored=(name,markup)=>markup || escapeText(name);
 // The Age column sorts by age, so its down arrow puts the largest age first.
 // A record with no filed time sorts as the oldest, as before.
 const ageSortValue=filed=>filed ? -filed : 0;
-const reviewShownState=entry=>entry.actionStatus==='withdrawn' ? 'Withdrawn' :
- entry.answering ? 'Answering' : entry.state;
+const reviewShownState=entry=>entry.answering ? 'Answering' : entry.state;
 const entrySortValues=entry=>[entry.id,entry.type,entry.ownerName,entry.title,reviewShownState(entry),ageSortValue(entry.filed)];
 const detailId=key=>'review-detail-'+encodeURIComponent(key);
 function reviewAge(since,full=false){
@@ -4293,7 +4194,7 @@ function reviewCardSummary(entry,titleLimit,icon){
   sortValues:JSON.stringify(entrySortValues(entry))});
  const short=titleLimit===null ? entry.title : entry.title.split(/\r?\n/)[0].slice(0,titleLimit);
  const stamp=entry.filed ? reviewAge(entry.filed*1000) : '';
- const typeLabel=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
+ const typeLabel=entry.type[0].toUpperCase()+entry.type.slice(1);
  const stateLabel=reviewShownState(entry);
  const validating=entry.state==='Validating' && entry.type==='change';
  const handoff=entry.handoff?.[0];
@@ -4828,7 +4729,7 @@ function standaloneRecord(entry){
  const row=document.createElement('article');
  row.className='review-box';
  Object.assign(row.dataset,{listItem:'',key:entry.key,state:entry.state,type:entry.type});
- const type=entry.type==='for-you' ? 'For you' : entry.type[0].toUpperCase()+entry.type.slice(1);
+ const type=entry.type[0].toUpperCase()+entry.type.slice(1);
  const state=reviewShownState(entry),urgency=reviewUrgency(entry);
  row.innerHTML='<header class="review-box-header"><div class="review-box-meta">'
   +'<span>'+escapeText(entry.id)+'</span><span>'+type+'</span><span>'+colored(entry.ownerName,entry.ownerHtml)+'</span>'
@@ -5041,12 +4942,11 @@ function indexEntry(payload,row,at){
  return {key:row[0],id:row[1] || row[0],type:row[13]?'response':kinds[row[2]],owner:owner[0],sourceOwner:source[0],
   ownerName:owner[1],sourceName:source[1],title:row[5],state:states[row[6]],filed:row[7],updated:row[8],
    hiddenUntil:row[9],ownerHtml:owner[2],sourceHtml:source[2],urgency:row[10] || 'normal',handoff:row[11],
-   waitingWhy:row[12],actionStatus:row[14],unreadAnswer:row[15]===true,answering:row[16]===true,
+   waitingWhy:row[12],unreadAnswer:row[15]===true,answering:row[16]===true,
    answerFollowup:row[17]===true,order:at+row[6]*payload.r.length};
 }
 function readIndex(payload){
- return new Map(payload.r.flatMap((row,at)=>['done','withdrawn'].includes(row[14]) ? [] :
-  [[row[0],indexEntry(payload,row,at)]]));
+ return new Map(payload.r.map((row,at)=>[row[0],indexEntry(payload,row,at)]));
 }
 let index=readIndex(JSON.parse(document.querySelector('[data-review-index]').textContent));
 function requestReviewCard(key,version,saved=false,fetchCard=reviewFetch){
@@ -5130,13 +5030,9 @@ function reviewQueue(entry,now){
  return questionQueue(reviewQueues[entry.state],entry.unreadAnswer,entry.hiddenUntil>now,false,false);
 }
 function rowShows(entry){
- if(entry.actionStatus==='withdrawn') return [];
  if(entry.answering && entry.answerFollowup) return ['open'];
  const queue=questionQueue(reviewQueues[entry.state],entry.unreadAnswer,false,false,false);
  return [showsForQueue[queue]];
-}
-function typeChipShow(show,type){
- return type==='for-you' ? 'open' : show;
 }
 const hasWaitingAnswers=()=>[...index.values()].some(entry=>entry.answering);
 function availableForFilters(entry,{query,keys,now=Date.now()}){
@@ -5158,9 +5054,8 @@ function isListed(entry,filters){
  const {owner,show,type,sourceOwner}=filters;
  const key=entry.key,departure=saved.get(key);
  const pending=pendingSaves.get(key);
- if(!index.has(key) || pending?.toast || pending?.departing || awaitsHandoff(key) ||
-    entry.actionStatus==='done' || entry.actionStatus==='withdrawn') return false;
- return (!departure || entry.type==='for-you' || departure.readAnswer && entry.state!=='Done' ||
+ if(!index.has(key) || pending?.toast || pending?.departing || awaitsHandoff(key)) return false;
+ return (!departure || departure.readAnswer && entry.state!=='Done' ||
   departure.handed && entry.state!=='Open' || departure.question && entry.answering) &&
   availableForFilters(entry,filters) && (!owner || rowOwners(entry).includes(owner)) &&
   rowTypes(entry).includes(type) && (!sourceOwner || entry.sourceOwner===sourceOwner) &&
@@ -5181,7 +5076,7 @@ function updateReviewChips(rows,filters,matches,shown){
  for(const item of rows){
   const row=item.dataset,ownersForRow=rowOwners(row),typesForRow=rowTypes(row);
   const showsForRow=['all',...rowShows(row)];
-  const typesForClick=typesForRow.filter(kind=>showsForRow.includes(typeChipShow(show,kind)));
+  const typesForClick=showsForRow.includes(show) ? typesForRow : [];
   if(availableForFilters(row,filters)){
    if(typesForRow.includes(type)) for(const id of ownersForRow) eligibleOwners.add(id);
    if(ownersForRow.includes(owner)) for(const kind of typesForRow) ownerTypes.add(kind);
@@ -5207,9 +5102,7 @@ function updateReviewChips(rows,filters,matches,shown){
   const value=filterControl.value(button),kind=value==='all' ? '' : value;
   if(['investigations','question','response'].includes(kind))
    button.hidden=type!==kind && !(kind==='response' && answersWaiting);
-  // A Show reset checks the current Type before the new Type applies.
-  const resetsShow=typeChipShow(show,kind)!==show;
-  const resetsOwner=owner && (!ownerTypes.has(kind) || resetsShow && !ownerTypes.has(type));
+  const resetsOwner=owner && !ownerTypes.has(kind);
   const counts=resetsOwner ? anyOwnerTypeCounts : types;
   filterControl.setCount(button,kind===type ? shown : counts.get(kind) ?? 0);
  }
@@ -5217,12 +5110,11 @@ function updateReviewChips(rows,filters,matches,shown){
 function savedEntry(key,result){
  const entry=index.get(key);if(!entry) return;
  // A Done row that shows its own result stays in the index and shows its new state.
- if(result.state==='Done' && (entry.type==='for-you' || !result.retained)){index.delete(key);return;}
+ if(result.state==='Done' && !result.retained){index.delete(key);return;}
  entry.state=result.state;entry.hiddenUntil=result.later;
  if(result.acknowledged) entry.unreadAnswer=false;
  if(result.answering!==undefined) entry.answering=result.answering;
  if(result.answerFollowup!==undefined) entry.answerFollowup=result.answerFollowup;
- if(result.state==='Done') entry.actionStatus='done';
  if(result.type) entry.type=result.type;
 }
 function snapshotPrecedesSave(entry,result){
@@ -5280,7 +5172,7 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   reviewPlace(params);
   if(params.get('type')==='bug') params.delete('type');
   const show=showValues.find(value=>value.toLowerCase()===params.get('show')?.toLowerCase());
-  if(show) params.set('show',params.get('type')==='for-you' ? 'open' : show);
+  if(show) params.set('show',show);
  },
  selectShow:show=>showValues.includes(show) ? show : 'open',
  persistLinkedTarget:true,
@@ -5318,11 +5210,6 @@ const view=createRecordTable({...reviewPlaceOptions,...reviewRecordLinks,content
   if(view.openItem) missingCard=false;
   if(missingCard) showActionFailure(content.querySelector('[data-missing-item]'),missingReview);
   loadBodies();
-  const actionNotices=content.querySelector('[data-for-you-notices]');
-  actionNotices.hidden=type!=='for-you' || !actionNotices.children.length;
-  for(const button of filterControl.buttons(filterRow('show'))){
-   if(filterControl.value(button)==='Done') button.hidden=type==='for-you';
-  }
   if(hiddenCreated){
    const row=rows.find(row=>row.dataset.key===hiddenCreated.key);
    const notice=reviewNotice();
@@ -5667,9 +5554,8 @@ function bindForm(row){
      saved.set(key,marker);savedEntry(key,marker);
      if(marker.closes) storeSavedVerdicts();
      pendingSaves.delete(key);
-     if(outcome==='done' && mountedRow(key)) bind();
      showResult(savedMessage);
-     if((handed || outcome==='done') && parent!==window) parent.postMessage('for-you-completed',location.origin);
+     if(handed && parent!==window) parent.postMessage('for-you-completed',location.origin);
     });
     if(outcome==='later') await afterRowAnimations(applySaved);
     else applySaved();
@@ -5774,10 +5660,6 @@ content.addEventListener('click',event=>{
   });
   return;
  }
- const chip=event.target.closest('[data-filter-row="type"] [data-filter-value][aria-pressed="false"]');
- const show=content.dataset.show,kind=chip && filterControl.value(chip);
- if(chip && typeChipShow(show,kind==='all' ? '' : kind)!==show)
-  filterControl.buttons(filterRow('show')).find(button=>filterControl.value(button)==='open').click();
 },true);
 function revealNewItem(){
  if(!revealCreated || !index.has(revealCreated.key)) return false;
@@ -5831,7 +5713,7 @@ async function refreshReview(current,pauseForTyping){
    content.dispatchEvent(new Event('review-refreshed'));return version.facts;
   },canApply,pauseForTyping);
  }
- const fresh=await reviewFetch(location.pathname+'?'+new URLSearchParams({index:'1',version:version.version,'for-you':'1'}),options);
+ const fresh=await reviewFetch(location.pathname+'?'+new URLSearchParams({index:'1',version:version.version}),options);
  if(!fresh.ok) throw new Error('HTTP '+fresh.status);
  const payload=await fresh.json();
  if(!current() || !currentReviewSnapshot(payload.facts)) return;
@@ -5863,9 +5745,6 @@ function applyReviewIndex(payload){
  notices.hidden=!notices.children.length;
  const retryRead=content.querySelector('[data-retry-review-read]');
  if(retryRead) retryRead.hidden=notices.hidden;
- content.querySelector('[data-for-you-notices]').replaceChildren(...(payload.actionNotices || []).map(text=>{
-  const line=document.createElement('li');line.textContent=text;return line;
- }));
  for(const [key,body] of bodies) if(body.version!==payload.version) bodies.delete(key);
  const ownerRow=filterRow('owner'),pairs=new Map();
  const focusedOwner=ownerRow.contains(document.activeElement);
@@ -5889,13 +5768,13 @@ function applyReviewIndex(payload){
  filterControl.updateOwners(ownerRow,new Map([...pairs].sort((a,b)=>a[1].name.localeCompare(b[1].name))));
  for(const [key,result] of saved){
   const entry=index.get(key);
-  if(!entry && result.retained && result.retained.type!=='for-you' && view.opened.has(key)){
+  if(!entry && result.retained && view.opened.has(key)){
    index.set(key,result.retained);continue;
   }
   if(!entry || (result.later && Date.now()>=result.later)) {saved.delete(key);continue;}
   // The index supplies the state and update time for each row.
   const submitted=snapshotPrecedesSave(entry,result);
-  if(!submitted && (entry.type==='for-you' || entry.unreadAnswer || result.readAnswer)){saved.delete(key);continue;}
+  if(!submitted && (entry.unreadAnswer || result.readAnswer)){saved.delete(key);continue;}
   if(!submitted && (result.restored || result.handed || entry.state!==result.state)){saved.delete(key);continue;}
   if(!result.closes && !result.question && !result.later && !submitted) saved.delete(key);
   else result.awaitingSnapshot=submitted;

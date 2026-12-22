@@ -42,13 +42,14 @@ from urllib.parse import SplitResult, parse_qs, parse_qsl, unquote, urlencode, u
 # Detect file changes before the first stamp, including changes during imports.
 STARTED_NS = time.time_ns()
 
-from scripts.production import list_records
+from scripts.production import list_records, workflow
 from scripts.accounts import accounts, moves, next_moves
 from scripts.alerts import aws_reads
 from scripts.aws_target import aws_page, machines_page, quota_amounts
 from scripts.build_queue import admission_client, admission_protocol as admission, kill_action, memory_feed, memory_files
 from scripts.build_queue import scheduled_runs
 from scripts.disks import capacity, disks_page, measure, report_health, sessions
+from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import atomic_file, conf, models_registry, scratch, session_folder, tailscale, zone
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
@@ -2068,10 +2069,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     return None
             try:
                 with server.staff_read_scope():
-                    if route.query == "view=count":
-                        payload = console.for_you_count_view(for_you.read_for_status_line(include_reasons=True))
-                    else:
-                        payload = console.for_you_payload(delivery_status=server.delivery_status)
+                    payload = console.for_you_payload(delivery_status=server.delivery_status)
             except (OSError, ValueError) as error:
                 print(f"review-links actions: {error}", file=sys.stderr)
                 self.json_response(503, {"available": False, **extra})
@@ -2105,7 +2103,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if any(name in parse_qs(route.query) for name in ('item', 'row', 'jump')):
                 with server.staff_read_scope():
                     try:
-                        location = review_page.legacy_completed_item(root, route.path, route.query, staff.snapshot())
+                        snapshot = server.review_cache.get()
+                        location = review_page.legacy_completed_item(root, route.path, route.query, snapshot)
                     except (OSError, ValueError):
                         pass
             self.redirect(location or review_page.legacy_url(route.path, route.query))
@@ -2144,6 +2143,15 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return None
         if route.path == review_page.PAGE_PATH:
             fields = parse_qs(route.query)
+            if fields.get('type', [''])[0] == 'for-you':
+                for name in ('item', 'jump', 'row', 'key', 'filter-key'):
+                    if name in fields:
+                        fields[name] = [value for value in fields[name] if not for_you.is_action_card(value)]
+                        if not fields[name]:
+                            del fields[name]
+            if any(for_you.is_action_card(fields[name][0]) for name in ('item', 'body', 'jump', 'row') if name in fields):
+                self.redirect('/console/' + FOR_YOU_QUERY)
+                return None
             if 'body' in fields and fields.get('view') == [review_page.ReviewBodyView.STUDIO_INLINE.value]:
                 self.write_studio_card(fields['body'][0], item=fields.get('item', [''])[0], legacy=True)
                 return None
@@ -2213,7 +2221,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     elif 'index' in fields:
                         key += '?index'
                         media = "application/json; charset=utf-8"
-                        response = snapshot.full_index if fields.get('for-you') == ['1'] else snapshot.legacy_index
+                        response = snapshot.full_index
                         content, prepared = response.body, response.gzip_body
                     elif 'version' in fields:
                         key += '?version'
@@ -2964,9 +2972,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def delivered_seen_post(self) -> None:
         """Save the Delivered keys that the browser displayed."""
+        delivered = workflow.read().word(list_records.ItemState.DELIVERED)
         server = cast(ReviewLinksServer, self.server)
         if not self.same_origin(required=True):
-            self.json_response(403, {"reason": "Open the Studio Delivered pill."})
+            self.json_response(403, {"reason": f"Open the Studio {delivered} pill."})
             return
         try:
             lengths = self.headers.get_all("Content-Length", [])
@@ -2979,7 +2988,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 raise ValueError("Use the Studio Delivered pill.")
             fields = cast(dict[str, object], payload)
             if not self.valid_request_token(fields.get("token")):
-                self.json_response(403, {"reason": "The Delivered token expired. Refresh the page."})
+                self.json_response(403, {"reason": f"The {delivered} token expired. Refresh the page."})
                 return
             keys = fields.get("keys")
             if not isinstance(keys, list) or not all(isinstance(key, str) for key in cast(list[object], keys)):
@@ -2988,7 +2997,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with server.list_store_access(), server.staff_read_scope():
                 list_page.mark_delivered_seen(server.root, shown)
         except ValueError as error:
-            self.browser_failure(400, "Use the Studio Delivered pill.", error)
+            self.browser_failure(400, f"Use the Studio {delivered} pill.", error)
         except OSError as error:
             self.browser_failure(503, "The seen items could not save.", error)
         else:
@@ -3053,7 +3062,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(400, {"error": str(error)})
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             print(f"review-links Scheduled runs: {error}", file=sys.stderr)
-            self.json_response(503, {"error": "Scheduled run logs are unavailable."})
+            scheduled = workflow.read().word(list_records.ItemType.SCHEDULED)
+            self.json_response(503, {"error": f"{scheduled} run logs are unavailable."})
         else:
             self.json_response(200, page)
 
@@ -3680,7 +3690,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         except (OSError, ValueError, TypeError, staff.StaffRefused) as error:
             print(f"review-links Scheduled Send: {error}", file=sys.stderr)
-            self.json_response(503, {"error": "Could not confirm the Scheduled save. Try again to recover this draft."})
+            scheduled = workflow.read().word(list_records.ItemType.SCHEDULED)
+            self.json_response(503, {"error": f"Could not confirm the {scheduled} save. Try again to recover this draft."})
             return
         claim = saved.claim
         response: dict[str, object] = {"id": saved.id, "list_key": f"{claim.keeper}/{saved.id}",

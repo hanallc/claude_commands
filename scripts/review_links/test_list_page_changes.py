@@ -22,7 +22,7 @@ from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
     list_destination, list_records, change_review, delivery_state, delivery_store, investigation, list_exchange,
-    merge_records, record_store, repeat_rule, staff, the_list, update_registration, waiting_why,
+    merge_records, record_store, repeat_rule, staff, the_list, update_registration, waiting_why, workflow,
 )
 from scripts.review_links import (
     console_paths, list_question_delivery, console, image_store, list_draft, list_page, picture_links, serve,
@@ -30,6 +30,7 @@ from scripts.review_links import (
     page_question, question_record, review_actions, review_events, review_items, review_link, review_page,
     review_submissions,
 )
+from scripts.for_you.action import FOR_YOU_QUERY
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import user_zone
@@ -589,8 +590,9 @@ class ListPageTests(ListPageFixture):
 
     def investigation_detail(self, *titles: str, closed: bool = True, other_link: str = "",
                              missing: bool = False, answer: str = "") -> str:
-        reports = [investigation.write_record(OWNER.id, title, "What happened?", waiting_why="Work continues.")
-                   for title in titles]
+        reports = [investigation.write_record(OWNER.id, title, "What happened?" if index == 0 else "Which worker ran?",
+                                              waiting_why="Work continues.")
+                   for index, title in enumerate(titles)]
         if answer:
             _ = investigation.answer(OWNER.id, reports[0].id, answer)
         keys = [review_items.investigation_record_key(report) for report in reports]
@@ -629,6 +631,11 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(detail.count("<h3>Investigation</h3>"), 1)
         self.assertEqual(detail.count('class="investigation-state"'), 2)
         self.assertLess(detail.index("First question"), detail.index("Second question"))
+        first, second = detail.split('<section class="list-investigations">')[1].split("</section>")[0].split("</li>")[:2]
+        self.assertIn("The queue stopped.", first)
+        self.assertNotIn("Which worker ran?", first)
+        self.assertIn("Which worker ran?", second)
+        self.assertNotIn("The queue stopped.", second)
 
     def test_closed_investigation_keeps_other_links(self) -> None:
         detail = self.investigation_detail("Check the queue", other_link="https://example.invalid/report")
@@ -3816,8 +3823,8 @@ class ListPageTests(ListPageFixture):
         self.assertEqual(path.read_text(), stored)
 
         names = staff_names.StaffNames(staff.StaffSnapshot((), retired_producers=(DWIGHT,)))
-        self.assertEqual(list_page.field_html("unit", DWIGHT.id, NOW, names), DWIGHT.name)
-        self.assertEqual(list_page.field_html("unit", "old-unit", NOW, names), "old-unit")
+        self.assertEqual(list_page.field_html("unit", DWIGHT.id, NOW, names, definition=workflow.FIXED), DWIGHT.name)
+        self.assertEqual(list_page.field_html("unit", "old-unit", NOW, names, definition=workflow.FIXED), "old-unit")
 
     def test_item_text_links_http_urls_and_escapes_other_text(self) -> None:
         source = 'See <proof> (https://console.test/path?x=1&y=2), http://console.test/end.:<next>"'
@@ -3834,6 +3841,16 @@ class ListPageTests(ListPageFixture):
                          f'<p>javascript:{second}</p>')
         self.assertEqual(list_page.item_text_html('See **proof** http://console.test/end.', paragraphs=True),
                          f'<p>See <strong>proof</strong> {second}.</p>')
+
+    def test_item_text_routes_action_cards_and_keeps_change_cards(self) -> None:
+        origin = "https://console.test"
+        for key in (f"action/{uuid4()}", "rebuild/mac", "action/C1", "rebuild/C1"):
+            expected = (console_paths.console_place_url("studio", review_actions.studio_card_url(key))
+                        if key.endswith("/C1") else "/console/" + FOR_YOU_QUERY)
+            for field in ("body", "item", "jump"):
+                with self.subTest(key=key, field=field):
+                    url = origin + review_page.PAGE_PATH + "?" + urlencode({field: key, "view": "card"})
+                    self.assertIn(f'href="{html.escape(origin + expected)}"', list_page.item_text_html(url))
 
     def test_item_text_splits_adjacent_urls_and_keeps_bold(self) -> None:
         first, second = "https://one.test/a,b", "https://two.test/b"
@@ -4208,7 +4225,7 @@ class ListPageTests(ListPageFixture):
         step = f'<p>Read <strong>this</strong> <a class="item-url" href="{url}" target="_blank" rel="noopener">{url}</a>.</p>'
         self.assertIn(f'<td data-label="Next step">{step}</td>', row)
         self.assertEqual(row.count("<a "), 1)
-        band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read())
+        band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW, staff_names.read(), definition=workflow.FIXED)
         self.assertIn(f'<div class="list-top-next">{step}</div>', band)
         saved = list_page.saved_action_state(MORTY.id, item.id, include_detail=True)
         self.assertEqual(saved.get("next_step_html"), step)
@@ -4395,14 +4412,14 @@ class ListPageTests(ListPageFixture):
         item = replace(item, questions=(question,))
         late = '<span class="list-state state-blocked" data-question-late>Late</span>'
         self.assertFalse(the_list.question_late(item, MORTY.id))
-        self.assertNotIn(late, list_page.item_state_badges(item))
+        self.assertNotIn(late, list_page.item_state_badges(item, definition=workflow.FIXED))
         receipts = list_records.folder(MORTY.id) / ".question-reminders"
         receipts.mkdir()
         _ = (receipts / f"{item.id}-Q1-owner").write_text(NOW.isoformat())
         self.assertFalse(the_list.question_late(item, MORTY.id))
         _ = (receipts / f"{item.id}-Q1-producer").write_text(NOW.isoformat())
         self.assertTrue(the_list.question_late(item, MORTY.id))
-        self.assertIn(late, list_page.item_state_badges(item, question_late=True))
+        self.assertIn(late, list_page.item_state_badges(item, question_late=True, definition=workflow.FIXED))
         answered = replace(question, answer=question_record.Answer("It ran out of disk.", NOW.isoformat()))
         self.assertFalse(the_list.question_late(replace(item, questions=(answered,)), MORTY.id))
 

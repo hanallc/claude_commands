@@ -48,7 +48,7 @@ from typing import BinaryIO, cast, override
 from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from scripts.agents.remote import local_machine
-from scripts.for_you.action import ActionStore
+from scripts.for_you.action import FOR_YOU_QUERY, ActionStore
 from scripts.message import send_result
 from scripts.review_links.browser_test_support import MarionetteFirefox, firefox_probe_results, shared_firefox
 from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
@@ -377,6 +377,44 @@ document.body.append(frame);
         for alias in (key, investigation_key, scope):
             self.assertEqual(links[alias], studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, 1))
 
+        state = list_records.ItemState
+        early = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        late = early + timedelta(days=1)
+
+        def saved(number: int, status: list_records.ItemState, time: datetime, direct: bool) -> the_list.ListReviewRow:
+            reviews = (investigation_key,) if direct else ()
+            return replace(first, item=replace(row.item, number=number, opened=time, state=status, reviews=reviews,
+                                            report=report))
+
+        for left, right, expected in (
+            (saved(495, state.WORKING, early, True), saved(509, state.CLOSED, late, True), 495),
+            (saved(1, state.CLOSED, early, True), saved(2, state.CLOSED, late, False), 1),
+            (saved(3, state.DELIVERED, early, False), saved(4, state.CLOSED, late, True), 3),
+            (saved(5, state.NEW, early, True), saved(6, state.WORKING, late, False), 5),
+            (saved(8, state.NEW, early, False), saved(7, state.WORKING, late, False), 7),
+            (saved(9, state.CLOSED, late, False), saved(10, state.CLOSED, late, False), 10),
+        ):
+            with self.subTest(expected=expected):
+                mention = replace(first, item=replace(row.item, number=99, title=investigation_key, reviews=(),
+                                                    report=list_records.NoListReport.ABSENT))
+                links = review_page.saved_item_links([right, mention, left], ())
+                for alias in (investigation_key, scope):
+                    self.assertIn(page_frame.list_item_fragment(row.keeper, expected), links[alias])
+
+        later = replace(report, evidence_key="later", original_evidence_key="original")
+        extra = replace(first, item=replace(first.item, later_reports=(later,)))
+        original = replace(newest, item=replace(newest.item, number=11, reviews=("original",), opened=late))
+        extra = replace(extra, item=replace(extra.item, opened=early))
+        links = review_page.saved_item_links([newest, extra, original], ())
+        self.assertIn(page_frame.list_item_fragment(row.keeper, 11), links[investigation_key])
+        for alias in ("later", "original", scope):
+            self.assertEqual(links[alias], links[investigation_key])
+        stored = case.question("Stored without an item")
+        question = update_registration.read_question_record(case.question_path(stored))
+        update_registration.write_question_record(replace(question, status="closed"))
+        snapshot = review_page.build_snapshot(case.root)
+        self.assertEqual(snapshot.saved_item_url(stored), studio_page.PAGE_PATH + "#" + urlencode({"stored-question": stored}))
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_saved_review_fragments_open_the_list_item(self) -> None:
         case = self.review_fixture(changes=1)
@@ -426,6 +464,29 @@ document.body.append(frame);
             legacy = self.request('/console/investigations.html?' + urlencode({'item': active.records[investigation_key].id}))
             self.assertEqual((legacy.status, legacy.headers.get('location')),
                              (303, studio_page.PAGE_PATH + '?' + urlencode({'report': investigation_key})))
+
+        first = replace(active.records[investigation_key], id="first/I82", key="investigation/first/I82")
+        second = replace(first, id="second/I82", key="investigation/second/I82", state=review_items.ReviewState.DONE)
+        targets = {first.key: "L495", second.key: "L509"}
+        snapshot = replace(active, records={first.key: first}, saved_links=targets)
+        for query, completed, expected in (
+            ("item=I82", [], "L495"),
+            ("item=I82", [second], ""),
+            ("I82", [second], None),
+            ("owner=first&item=I82", [second], "L495"),
+            ("item=second/I82", [second], "L509"),
+        ):
+            with (self.subTest(query=query, expected=expected),
+                  patch.object(review_items, "completed_records_by_shown_id", return_value=completed)):
+                if expected is None:
+                    with self.assertRaises(LookupError):
+                        _ = snapshot.linked_card(case.root, query, legacy="investigation")
+                    continue
+                self.assertEqual(review_page.legacy_completed_item(
+                    case.root, "/console/investigations.html", query, snapshot), expected)
+        renamed = replace(second, id="shown/C1", key="saved/C1", type=review_items.ReviewType.CHANGE)
+        with patch.object(review_items, "records_by_key", return_value=[renamed]):
+            self.assertEqual(review_page.legacy_number_item(case.root, "saved/C1", "change", snapshot), renamed)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for Studio.")
     def test_browser_review_proposal_jump_opens_studio(self) -> None:
@@ -1415,7 +1476,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         snapshot = review_page.build_snapshot(self.review_fixture().root)
         with patch.object(review_page.ReviewSnapshotCache, 'get', return_value=snapshot):
             for kind, show in (('', 'Closed'), ('', 'Waiting'), ('change', 'Validating'),
-                               ('investigations', 'Waiting'), ('response', 'Validating'), ('for-you', 'Validating')):
+                               ('investigations', 'Waiting'), ('response', 'Validating')):
                 with self.subTest(kind=kind, show=show):
                     query = urlencode({'state': show, 'type': kind})
                     reply = self.request(review_page.PAGE_PATH+'?'+query)
@@ -1423,6 +1484,50 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                     self.assertIn(b'data-show="open"', reply.body)
                     self.assertIn(b'data-filter-value="open" aria-pressed="true"', reply.body)
                     self.assertNotIn(f'data-filter-value="{show}" aria-pressed="true"'.encode(), reply.body)
+
+    def test_review_opens_old_action_filters_without_a_missing_card(self) -> None:
+        snapshot = review_page.build_snapshot(self.review_fixture().root)
+        with patch.object(self.server.review_cache, "get", return_value=snapshot):
+            for field in ("", "item", "jump", "row", "key", "filter-key"):
+                with self.subTest(field=field):
+                    fields = {"type": "for-you"}
+                    if field:
+                        fields.update({field: "rebuild/mac", "show": "all"})
+                    reply = self.request(review_page.PAGE_PATH + "?" + urlencode(fields))
+                    self.assertEqual(reply.status, 200)
+                    self.assertIn(b'data-review data-version=', reply.body)
+                    self.assertIn(b'id="filter-type-all" data-filter-value="all" aria-pressed="true"', reply.body)
+                    self.assertIn(b'data-show="all"' if field else b'data-show="open"', reply.body)
+                    self.assertIn(b'<p data-review-notice role="status" hidden></p>', reply.body)
+            for key in ("action/C1", "rebuild/C1"):
+                link = self.request(review_page.PAGE_PATH + "?" + urlencode({"item": key}))
+                self.assertEqual((link.status, link.headers["location"]), (303, review_page.card_url(key)))
+
+    def test_browser_old_action_filters_open_review(self) -> None:
+        case = self.review_fixture()
+        _ = case.question()
+        origin = f"http://127.0.0.1:{self.port}"
+        review = origin + review_page.PAGE_PATH
+        saved = origin + "/console/?" + urlencode({"page": "review", "at.review": review_page.PAGE_PATH + "?type=for-you"})
+        check = r"""
+const frame=document.querySelector('iframe[data-console-page="review"]');
+const doc=frame ? frame.contentDocument : document;
+return [doc.location.pathname,doc.querySelector('#filter-type-all')?.getAttribute('aria-pressed'),
+ doc.querySelector('[data-review]')?.dataset.show,doc.querySelector('[data-review-notice]')?.textContent,
+ !decodeURIComponent(location.href+doc.location.href).match(/for-you|rebuild\/mac|action\//),
+ !frame || !frame.hidden];
+"""
+        with studio_firefox(timeout=TEST_HANG_GUARD_SECS) as browser:
+            with browser.page(review + "#type=for-you&jump=rebuild%2Fmac", 1440, 900, dark=True):
+                self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "open", "", True, True])
+                for script, show in (("location.hash='type=for-you&filter-key=rebuild%2Fmac&show=all'", "all"),
+                                     ("window.consoleNavigate('?type=for-you&item=action%2F" + str(uuid4()) + "')", "open")):
+                    _ = browser.command("WebDriver:ExecuteAsyncScript", {
+                        "script": "const done=arguments[0];addEventListener('hashchange',()=>done(true),{once:true});" + script,
+                        "args": []})
+                    self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", show, "", True, True])
+            with browser.page(saved, 1440, 900, dark=True):
+                self.assertEqual(browser.script(check, []), [review_page.PAGE_PATH, "true", "open", "", True, True])
 
     def test_review_snapshot_endpoints_do_not_read_stores_and_use_gzip(self) -> None:
         case = self.review_fixture()
@@ -1444,14 +1549,14 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             index=self.request(review_page.PAGE_PATH+'?index=1')
             self.assertEqual(index.status,200)
             self.assertEqual(json.loads(index.body)['version'],snapshot.version)
-            legacy_rows = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
-            self.assertIn(key, {entry['key'] for entry in legacy_rows})
-            self.assertTrue(all(entry['type'] != review_items.ReviewType.FOR_YOU for entry in legacy_rows))
-            current = self.request(review_page.PAGE_PATH+'?index=1&for-you=1')
-            self.assertEqual(current.status, 200)
-            current_rows = test_review_page.unpack_index(json.dumps(json.loads(current.body)['index']))
-            self.assertIn(action.key, {entry['key'] for entry in current_rows if entry['type'] == review_items.ReviewType.FOR_YOU})
-            self.assertEqual(legacy_rows, [entry for entry in current_rows if entry['type'] != review_items.ReviewType.FOR_YOU])
+            rows = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
+            self.assertIn(key, {entry['key'] for entry in rows})
+            self.assertNotIn(action.key, {entry['key'] for entry in rows})
+            for query in ('?' + urlencode({'item': action.key}),
+                          '?' + urlencode({'body': action.key, 'view': 'card'})):
+                with self.subTest(query=query):
+                    link = self.request(review_page.PAGE_PATH + query)
+                    self.assertEqual((link.status, link.headers['location']), (303, '/console/' + FOR_YOU_QUERY))
             card=self.request(review_page.PAGE_PATH+'?'+urlencode({'body':key}))
             self.assertEqual(card.status,200)
             self.assertIn(b'data-review-form',card.body)
@@ -2025,11 +2130,10 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             self.assertNotIn(b'data-filter-value="change"', shell.body)
             embedded = shell.body.split(b'data-review-index>', 1)[1].split(b'</script>', 1)[0]
             self.assertEqual({entry['key'] for entry in test_review_page.unpack_index(embedded.decode())}, {question})
-            for query in ('?index=1', '?index=1&for-you=1'):
-                index = self.request(review_page.PAGE_PATH + query)
-                self.assertEqual(index.status, 200)
-                entries = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
-                self.assertEqual({entry['key'] for entry in entries}, {question})
+            index = self.request(review_page.PAGE_PATH + '?index=1')
+            self.assertEqual(index.status, 200)
+            entries = test_review_page.unpack_index(json.dumps(json.loads(index.body)['index']))
+            self.assertEqual({entry['key'] for entry in entries}, {question})
             link = self.request(review_page.PAGE_PATH + '?' + urlencode({'item': key}))
             self.assertEqual((link.status, link.headers['location']), (303, review_page.card_url(key)))
             lookup = self.request(review_page.PAGE_PATH + '?' + urlencode({'filed': key}))
@@ -2066,7 +2170,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                         response = connection.getresponse()
                         wire = response.read()
                         self.assertEqual(response.getheader('Content-Encoding') == 'gzip', compressed)
-                        self.assertEqual(gzip.decompress(wire) if compressed else wire, snapshot.legacy_index.body)
+                        self.assertEqual(gzip.decompress(wire) if compressed else wire, snapshot.full_index.body)
                     finally:
                         connection.close()
 

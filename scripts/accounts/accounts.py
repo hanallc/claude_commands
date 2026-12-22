@@ -1801,6 +1801,18 @@ def login_renewal_attempts() -> dict[str, LoginRenewalAttempt]:
         return {}
 
 
+def _reset_after_attempt(previous: LoginRenewalAttempt, reset: datetime | NoResetKnown, now: datetime) -> bool:
+    return isinstance(reset, datetime) and previous.at < reset <= now
+
+
+def next_login_renewal(previous: LoginRenewalAttempt | None, reset: datetime | NoResetKnown,
+                       now: datetime, interval: timedelta) -> datetime:
+    """A weekly reset permits a new attempt before the interval ends."""
+    if previous is None or _reset_after_attempt(previous, reset, now):
+        return now
+    return max(now, previous.at + interval)
+
+
 def save_login_renewal_attempt(label: str, attempt: LoginRenewalAttempt, *,
                                replaces: LoginRenewalAttempt | None = None) -> None:
     """Save one attempt without overwriting another writer's update."""
@@ -4723,7 +4735,15 @@ class WorkerResumePreview(Protocol):
     def detached_context(self) -> str: ...
 
 
+@dataclass(frozen=True)
+class WorkerMoveSelection:
+    selected: tuple[staff.StaffRow, ...]
+    empty: tuple[staff.StaffRow, ...]
+
+
 class PaneMoves(Protocol):
+    def select_workers(self, rows: tuple[staff.StaffRow, ...], record: staff.StaffSnapshot) -> WorkerMoveSelection: ...
+
     def move_worker(self, row: staff.StaffRow, record: staff.StaffSnapshot, target: str,
                     why: str, run: Path, *, operation: str = "") -> SessionMoveOutcome: ...
 
@@ -4972,7 +4992,7 @@ def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
                 return checked
     if not dry_run:
         destination = FollowWorkersRole() if _label_is(target, "codex") else FixedClaudeWorkersTarget(target)
-        return _run_worker_moves(destination, why, cause=cause, user_command=user_command)
+        return _run_worker_moves(destination, why, target=target, cause=cause, user_command=user_command)
     return _preview_worker_moves(target, why)
 
 
@@ -5007,8 +5027,9 @@ def _preview_worker_moves(target: str, why: str) -> GroupMoveDryRun:
     identities = tuple(str(row.id) for row in rows)
 
     lines: list[str] = []
-    nothing = 0
-    for row in rows:
+    selection = pane_moves.select_workers(rows, record)
+    nothing = len(selection.empty)
+    for row in selection.selected:
         if base_kind(row.kind) != "worker":
             lines.append(f"{row.name} ({row.id}): would stop and resume the same conversation on {target}")
             continue
@@ -5101,7 +5122,7 @@ def _codex_target_credit_block(label: str, now: datetime) -> TargetCanWork | Cre
 
 
 @settings_report_scope()
-def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *,
+def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *, target: str,
                       cause: moves.MoveCause, user_command: bool) -> GroupMoveStarted | GroupMoveStartFailed:
     from scripts.production import staff
 
@@ -5114,21 +5135,61 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
             with _workers_move_lock("schedule"):
                 if isinstance(_read_pending_worker_moves(), NoPendingWorkerMoves):
                     _queue_worker_moves(_resolve_worker_move_target(destination))
+        record = staff.local_snapshot()
+        selection = pane_moves.select_workers(_workers_move_rows(record, family), record)
+        pending_rows = list(selection.selected)
         while True:
-            record = staff.local_snapshot()
-            for row in _workers_move_rows(record, family):
-                target = _resolve_worker_move_target(destination)
-                if attempted.get(row.id) == target:
-                    continue
-                block = _codex_target_credit_block(target, datetime.now(timezone.utc)) if family == "codex" else TargetCanWork()
-                results[row.id] = (SessionMoveRefused(row.id, block.reason) if isinstance(block, CreditsOffTarget)
-                                   else _move_worker_row(pane_moves, row, record, target, why, cause=cause,
-                                                         user_command=user_command))
-                attempted[row.id] = target
+            for row in selection.empty:
+                if row.id not in attempted:
+                    results[row.id] = SessionMoveRefused(row.id, "nothing to move", 0)
+
+            deadline = worker_lifecycle.effective_deadline()
+            progress_lock = Lock()
+            output = worker_lifecycle.stop_progress.get() or sys.stdout
+
+            class MoveProgress(io.StringIO):
+                """Send each stop notice as soon as the worker flushes it."""
+
+                @override
+                def flush(self) -> None:
+                    if lines := self.getvalue():
+                        with progress_lock:
+                            print(lines, end="", file=output, flush=True)
+                        _ = self.seek(0)
+                        _ = self.truncate()
+
+            def move(row: staff.StaffRow) -> tuple[str, SessionMoveOutcome]:
+                destination_label = target
+                try:
+                    with operation_deadline.within(deadline), worker_lifecycle.show_stop_progress(MoveProgress()):
+                        destination_label = _resolve_worker_move_target(destination)
+                        if family == "codex":
+                            block = _codex_target_credit_block(destination_label, datetime.now(timezone.utc))
+                            if isinstance(block, CreditsOffTarget):
+                                return destination_label, SessionMoveRefused(row.id, block.reason)
+                        return destination_label, _move_worker_row(
+                            pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command)
+                except Exception as error:
+                    reason = " ".join(str(error).splitlines()) or type(error).__name__
+                    return destination_label, SessionMoveRefused(row.id, reason)
+
+            # Session moves and test roles use the caller's lock and reporting context.
+            workers = [row for row in pending_rows if row.kind == "worker"]
+            if len(workers) > 1:
+                limit = conf.read("shutdown").whole("restart.start_parallel")
+                with ThreadPoolExecutor(max_workers=limit) as pool:
+                    jobs = [pool.submit(copy_context().run, move, row) for row in workers]
+                    for row, job in zip(workers, jobs, strict=True):
+                        attempted[row.id], results[row.id] = job.result()
+                pending_rows = [row for row in pending_rows if row.kind != "worker"]
+            for row in pending_rows:
+                attempted[row.id], results[row.id] = move(row)
             with _workers_move_lock("schedule") if isinstance(destination, FollowWorkersRole) else nullcontext():
                 target = _resolve_worker_move_target(destination)
-                latest = staff.local_snapshot()
-                if any(attempted.get(row.id) != target for row in _workers_move_rows(latest, family)):
+                record = staff.local_snapshot()
+                selection = pane_moves.select_workers(_workers_move_rows(record, family), record)
+                pending_rows = [row for row in selection.selected if attempted.get(row.id) != target]
+                if pending_rows or any(row.id not in results for row in selection.empty):
                     continue
                 if isinstance(destination, FollowWorkersRole):
                     pending = _read_pending_worker_moves()
@@ -7934,6 +7995,38 @@ def _codex_limit_reset_count(label: str) -> int | StatusUnavailable:
     return StatusUnavailable()
 
 
+def weekly_unread_text(row: StatusRow, weekly: WeeklyNotReadSince, zone: tzinfo, now: datetime,
+                       *, account_config: conf.ConfigRead) -> str:
+    """Explain why the last reading cannot show this week's quota."""
+    prefix = f"not read since {weekly.read_at.astimezone(zone):%H:%M}: "
+    outcome = row.read_outcome
+    if row.tool == "claude" and outcome in CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
+        attempt = login_renewal_attempts().get(row.label)
+        expiry = claude_login_expiry(row.label, row.login, row.login_ends_at, outcome, attempt, now)
+        if expiry is not ClaudeLoginExpiry.UNPROVEN:
+            reason = "login expired"
+        elif (attempt is not None and not _reset_after_attempt(attempt, row.stored_weekly_reset, now)
+              and isinstance(attempt.result, (LoginRenewalFailed, LoginProbeRefused))):
+            reason = "login failed"
+        else:
+            reason = "login renewal due"
+        interval = timedelta(minutes=account_config.whole("login_renewal_interval_minutes"))
+        due = next_login_renewal(attempt, row.stored_weekly_reset, now, interval)
+        retry = "now" if due <= now else due.astimezone(zone).strftime("%H:%M")
+        return f"{prefix}{reason}, next try {retry}"
+    match outcome:
+        case agent_accounts.UsageReadOutcome.OK | agent_accounts.UsageReadOutcome.HELD:
+            return prefix + "next read is due"
+        case agent_accounts.UsageReadOutcome.RATE_LIMITED_429:
+            return prefix + "too many reads"
+        case agent_accounts.UsageReadOutcome.REFUSED_401:
+            return prefix + "login refused"
+        case agent_accounts.UsageReadOutcome.ERROR:
+            return prefix + "read failed"
+        case _:
+            return prefix + "login unavailable"
+
+
 def _status_row_cells(row: StatusRow, zone: tzinfo, checked_at: datetime, *, account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> tuple[str, ...]:
     account_config = read_account_settings(account_config)
     weekly = row.weekly_left_percent
@@ -7942,9 +8035,7 @@ def _status_row_cells(row: StatusRow, zone: tzinfo, checked_at: datetime, *, acc
     read = row.read_at
     role_cell = _role_count_text(row, row.roles[0]) if row.roles else NO_VALUE if row.tool == "codex" else ""
     if isinstance(weekly, WeeklyNotReadSince):
-        weekly_cell = f"not read since {weekly.read_at.astimezone(zone):%H:%M}"
-        if isinstance(weekly.reason, agent_accounts.StaleTokenSkip):
-            weekly_cell += ": no session to refresh its login"
+        weekly_cell = weekly_unread_text(row, weekly, zone, checked_at, account_config=account_config)
     else:
         weekly_cell = weekly.cell if isinstance(weekly, StatusUnavailable) else f"{weekly:.0f}%"
     failed = (row.read_outcome != agent_accounts.UsageReadOutcome.OK
@@ -8007,6 +8098,8 @@ def _role_spans(role: str, selected: bool, colors: dict[str, str]) -> list[Board
 
 
 def _read_ok(row: StatusRow, reading: StatusReading, *, account_config: conf.ConfigRead) -> bool:
+    if isinstance(row.weekly_left_percent, WeeklyNotReadSince):
+        return False
     if renewal_waits_for_reset(row, reading.checked_at):
         return isinstance(row.read_at, datetime) and row.on_credits != "stale"
     return (isinstance(row.read_at, datetime) and not _reading_is_old(row.read_at, reading.checked_at, account_config=account_config)
@@ -8015,7 +8108,9 @@ def _read_ok(row: StatusRow, reading: StatusReading, *, account_config: conf.Con
 
 
 def renewal_waits_for_reset(row: StatusRow, now: datetime) -> bool:
-    """Keep the reading current if the credit check refused the probe and the login has no known end in the past."""
+    """A refusal can keep the old reading current only until the weekly reset."""
+    if isinstance(row.weekly_left_percent, WeeklyNotReadSince):
+        return False
     if isinstance(row.login_ends_at, agent_accounts.LoginEndKnown) and row.login_ends_at.at <= now:
         return False
     if row.read_outcome not in CLAUDE_LOGIN_TOKEN_UNAVAILABLE:
@@ -8578,7 +8673,7 @@ def _read_failure_problem(row: StatusRow, zone: tzinfo,
                 failed_probe = f"a probe session at {attempt.at.astimezone(zone):%H:%M} failed"
                 cause, step = f"{failed_probe}; login state unknown", ""
             elif attempt is not None and isinstance(attempt.result, LoginProbeRefused):
-                waits_for_reset, step = True, ""
+                waits_for_reset, step = not isinstance(row.weekly_left_percent, WeeklyNotReadSince), ""
             else:
                 step = "start a session on it"
         case agent_accounts.UsageReadOutcome.REFUSED_401:

@@ -423,7 +423,7 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 
 **As built:** on `pugsley-w5` (`a06725ff5a`), with Phase 3h merged. `/astra_review` reads the caller once. The retry digest keeps plan paths and excludes their content. `document_job` is imported only on job paths. `document_job_idle_limit_minutes` in `config/design_roles.conf` counts from the last transcript change. The lens rule and the `test_astra_review` setUp are as on main. Each document job refusal states its reason.
 
-### Phase 5b — Live cutover and removal of the old design roles (specs 13–15)  · status: in progress
+### Phase 5b — Live cutover and removal of the old design roles (specs 13–15)  · status: done
 
 **Owner:** gomez takes this phase from pugsley (familyplan, 2026-12-22).
 
@@ -439,6 +439,6 @@ Run the four added suites for the direct command, showrunner guard, side pane an
 - brain accepted one real job of each caller kind on 2026-12-22: producer `7a6bd903de92`, showrunner `a0780ca43e80` and unit `2dbb38a55d12`. The folders are in `~/.local/state/staff/document-jobs`.
 - `worker.py add`, `worker.py assign` and `worker_panes.py start-or-resume` refuse the roles `astra-designer` and `astra-reviewer`. The `/astra_review` route keeps `astra-reviewer`, and old staff rows still read.
 
-**Open:**
-1. The branch `pugsley-5b` (`994a111ffe`) waits for bob. Main holds the same change as `90088968f3`. Do not delete the branch with git.
-2. The old records in `~/.local/state/astra` go by the hand route (`docs/as-built/removal-by-hand.md`). They need the written yes of familyplan for the exact paths. No code reads them.
+**Outside this phase:** bob has both lists for nate. This phase deletes nothing.
+1. The branch `pugsley-5b` (`994a111ffe`) stays until then. Main holds the same change as `90088968f3`.
+2. The 12 old records in `~/.local/state/astra` stay until then. No code reads them.
