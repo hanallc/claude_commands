@@ -879,6 +879,41 @@ Each holder corrects its Owner and State cells. morty settles the producer rows.
 - It changes no producer field. morty changes a producer field on a producer's word.
 - A rerun changes nothing.
 
+### Owner mapping
+
+Use `scripts/production/owner_mapping.py` before the owner moves work to the List.
+Use the staff name or ID for `<owner>`.
+
+1. Run `owner_mapping.py read <owner>`.
+2. Run `owner_mapping.py mark <owner> <key>... keep` for one or more entries to move.
+3. Run `owner_mapping.py mark <owner> <key>... drop --reason "<reason>"` for entries to omit.
+4. Run `owner_mapping.py show <owner>` to see the counts, reviews and results.
+
+The command reads the unit queue and plans with unfinished phases from the staff document and run history.
+It reads each `-next.md` file once and reads `next_items_pending.md` in the open run folder.
+It finds standing plans in `docs/style-production/units/` in the owner’s worktree.
+Only a standing plan uses the style item.
+Each later read includes the saved plan paths and add-on paths.
+The `mark` command applies the same options to all keys and uses the List facts from the last read.
+An unknown key stops the command before it saves any review.
+Use `--plan <path>` or `--add-ons <path>` with `read` for other files.
+The report lists missing files and open List items whose Unit names this owner while another role owns the item.
+
+- Use `--item <number>` for existing work or the item that holds a plan.
+- Use `--proof` for unfinished proof or `--approval "<sentence>"` for work that needs approval from nate.
+- Use `--working` for a phase in the merge line.
+- For an add-on, give the action, answer and target with `--action`, `--answer` and `--target`.
+  Use `--target L17` with `--answer current` to select the phase that uses L17.
+  A missing entry or an unavailable phase needs a new review.
+  Use `--same-as` for duplicate work and `--finished` for completed work.
+  Use `--ask-on`, `--recommend` and `--done-when` for a question.
+
+The mapping stores each source, order, text, After reference, review and result in `~/.local/state/owner-move/<staff ID>.json`.
+`OWNER_MOVE_STATE_DIR` selects another folder.
+A List restore keeps the mapping. These commands change no old source or List record.
+A second read keeps reviews for unchanged entries and reports new and missing keys.
+A change to the words or After reference replaces the old key with a new one.
+
 ## Go requests
 
 The List stores a Go request in the item's `asks` field with `kind` set to `go`.
