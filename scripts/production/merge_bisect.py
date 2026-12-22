@@ -533,6 +533,8 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
 
     unmerged names the commits of pending rows that do not merge on the new base by themselves. Each such row
     goes back at once, before any gate runs (List 2467: a main check has no rows, so it finds no conflict).
+    When no run was red and the rows were green together, or wait for their whole run, they run whole on the new
+    base. They split only after a red run (List 5961).
     """
     if base_commit is None:
         base_commit = plan.base_commit if main_commit == plan.main_commit else main_commit
@@ -544,6 +546,13 @@ def main_moved(plan: Plan, main_commit: str, scope: frozenset[str], *, base_comm
         return replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None, action=None,
                        pinned_rows=pinned_rows, recheck_tree=None)
     pending = tuple(row for row in plan.rows if row in _pending(plan))
+    whole = plan.stage is _Stage.WHOLE or isinstance(plan.action, Publish) and _pending(plan) <= set(plan.action.rows)
+    if whole and all(observation.gate.green for observation in plan.gates):
+        return _advance(replace(plan, main_commit=main_commit, base_commit=base, scope=scope, hold=None,
+                                pinned_rows=pinned_rows, stage=_Stage.WHOLE, parts=(), candidates=(), implied=(),
+                                remaining=(), search=Search(runs_used=plan.search.runs_used),
+                                action=None, recheck_tree=None, sequential=False, level=(), carry=(), joint=None,
+                                confirms=()))
     moved = (base, main_commit) != (plan.base_commit, plan.main_commit)
     if moved:
         # The split parts stay, so a main that moves often cannot hold a row in the group for ever (group 7, Dec 11).
