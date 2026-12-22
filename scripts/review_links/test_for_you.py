@@ -227,7 +227,7 @@ class ForYouTests(unittest.TestCase):
             refused_actions.scan(job, members)
         self.assertEqual(refused_actions.filing_failures(record), 0)
         row, = for_you.read(self.config, members=members, include_running_revision=False).open_rows
-        self.assertIn("Ask question", for_you_page.card(row))
+        self.assertIn("Ask a question", for_you_page.card(row))
 
     def test_parked_refusal_returns_to_for_you_at_its_deadline(self) -> None:
         members, unit = self.refusal_members()
@@ -545,7 +545,7 @@ class ForYouTests(unittest.TestCase):
         markup = for_you_page.card(row)
 
         self.assertIn('data-stop-at="1795050000.0"', markup)
-        self.assertIn('<span class="stop-waits old-request">waits ', markup)
+        self.assertRegex(markup, r'<dt>Waits</dt><dd><span class="stop-waits old-request">[0-9]+ (?:days|h)</span>')
         stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
         self.assertIn(f'<dl class="page-state"><dt>Asked at</dt><dd>{stamp}</dd><dt>Machine</dt>', self.review_card(row))
 
@@ -676,7 +676,7 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(generation.stat().st_mtime_ns, saved.st_mtime_ns)
         markup = for_you_page.card(snapshot.rows[0], today=first + timedelta(hours=25))
         self.assertIn('data-stop-at="1795050000.0"', markup)
-        self.assertIn('<span class="stop-waits old-request">waits 25 h</span>', markup)
+        self.assertIn('<span class="stop-waits old-request">25 h</span>', markup)
         stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
         self.assertIn(f"<dt>Asked at</dt><dd>{stamp}</dd>", self.review_card(snapshot.rows[0]))
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))

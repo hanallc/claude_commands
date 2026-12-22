@@ -1610,7 +1610,7 @@ class ListPageTests(ListPageFixture):
             rows = for_you_page.render(go_rows=list_page.go_rows(root)).decode()
         text = " ".join(re.sub(r"<[^>]+>", " ", rows).split())
         self.assertLess(text.index("Push the branch."), text.index("Merge needsme to main."))
-        for words in ("Stops: One test speed change.", "waits ", "Waiting for your Go"):
+        for words in ("Stops One test speed change.", "Waits ", "Waiting for your Go"):
             self.assertIn(words, text)
         self.assertEqual((text.count("Ask a question"), rows.count('data-go-box-form="no"')), (2, 2))
         self.assertIn('data-count="2"', rows)
