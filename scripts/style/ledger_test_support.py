@@ -395,7 +395,9 @@ class _Refusal:
     message: str
 
 
-class LedgerTestCase(unittest.TestCase):
+class WriterComparisonCase(unittest.TestCase):
+    root: Path = Path()
+    repo: Path = Path()
     ticket_sql: list[str] | None = None
 
     def observe_ticket_sql(self, sql: str) -> None:
@@ -464,10 +466,8 @@ class LedgerTestCase(unittest.TestCase):
                 outcomes.append(outcome)
                 self.assertEqual(outcomes[0], outcome, (first, second))
 
-    root: Path = Path()
 
-    repo: Path = Path()
-
+class LedgerTestCase(WriterComparisonCase):
     rule_dir: Path = Path()
 
     initial_tip: str = ""
@@ -522,8 +522,8 @@ class LedgerTestCase(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.repo = self.root / "sample"
+        self.root: Path = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repo: Path = self.root / "sample"
         self.rule_dir = self.root / "nate_style" / "rust"
         _ = shutil.copytree(self.template_repo, self.repo, symlinks=True, copy_function=_copy_fixture_file)
         self.rule_dir.mkdir(parents=True)

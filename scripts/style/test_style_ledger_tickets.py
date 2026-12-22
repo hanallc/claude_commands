@@ -60,15 +60,6 @@ berth-save-work
 berth-save-worktree
 berth-work-table
 berth-worktrees-table
-decide-checkpoint/arrived
-decide-checkpoint/base
-decide-checkpoint/binding_start
-decide-checkpoint/latest
-decide-checkpoint/missing
-decide-checkpoint/probe
-decide-checkpoint/publication
-decide-checkpoint/removals
-decide-checkpoint/require
 decide-claim-branch
 decide-claim-current
 decide-claim-drop
@@ -113,7 +104,6 @@ decide-claim-repository
 decide-claim-sessions
 decide-claim-staff-tree
 decide-claim-work
-decide-coverage/tools
 decide-finding-actor
 decide-finding-anchor/candidates
 decide-finding-anchor/judgment
@@ -155,14 +145,6 @@ decide-handoff/proposal
 decide-handoff/release
 decide-handoff/sync
 decide-handoff/unsynced
-decide-history/ancestor
-decide-history/carry
-decide-history/gaps
-decide-history/merge_branch
-decide-history/progress
-decide-history/restamp
-decide-listed-sites
-decide-listing
 decide-merge-pending
 decide-pin
 decide-pipeline-base
@@ -173,47 +155,13 @@ decide-pipeline-merge
 decide-pipeline-merged
 decide-pipeline-pairs
 decide-pipeline-release
-decide-plan/classify
-decide-plan/population
 decide-proof-rows/binding_renames
 decide-proof-rows/build/checkpoint
 decide-proof-rows/build/superseding
 decide-proof-rows/bulk_release
 decide-proof-rows/rename_proofs
 decide-proof-rows/ticket_refuse
-decide-record-begin
-decide-record-cell
-decide-record-components
-decide-record-conflicts
-decide-record-correctable
-decide-record-deletion-scope
-decide-record-draft
-decide-record-generation
-decide-record-inputs
-decide-record-latest-held
-decide-record-listed
-decide-record-listing
-decide-record-lock
-decide-record-paths
-decide-record-pins
-decide-record-proposal
-decide-record-proposal-cells
-decide-record-rules
-decide-record-site-paths
-decide-record-source
-decide-reservation-approved
-decide-reservation-at-tip
-decide-reservation-authorize
-decide-reservation-base
-decide-reservation-commits
-decide-reservation-finding-paths
-decide-reservation-findings
-decide-reservation-open
-decide-reservation-overlap
 decide-reservation-plan/update
-decide-reservation-publication
-decide-reservation-widened-plan
-decide-revision
 decide-rule-changes
 decide-rule-checkout
 decide-rule-code
@@ -240,7 +188,6 @@ decide-search-maintain
 decide-search-paths
 decide-search-references
 decide-search-roots
-decide-shared/unit_report
 decide-staff-bulk
 decide-staff-current
 decide-staff-kind
@@ -251,7 +198,6 @@ decide-staff-reference
 decide-staff-sources
 decide-staff-target
 decide-style-branch
-decide-texts
 decide-withdrawal-pins
 decide-withdrawal/checked
 handoff/branch_point
@@ -271,7 +217,6 @@ lookup-sources
 lookup-traits
 lookup-tree
 lookup-versions
-recover
 release-berth
 save-ancestor
 save-cell
@@ -284,7 +229,6 @@ save-removal
 save-traits
 save-tree
 save-versions
-schema
 """.split())
 
 
@@ -3596,7 +3540,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return replies[-1]
 
         self.compare_ticket_writers(ledger, ("build-change",) * 3, exercise,
-                                    proves=("build-change/unbuilt", "decide-finding-marks/mark_unbuilt",
+                                    proves=("build-change/confirm", "decide-finding-marks/mark_unbuilt",
                                             "decide-finding-marks/record_person_applied"))
         self.assertEqual(replies[0], replies[1])
         self.assertEqual(replies[0][0], 0)
