@@ -193,6 +193,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 add("1", "different fields", "--family", "other")
                 add("1", "different proposal decisions", "--proposal", "new")
                 add("01", "positive decimal")
+                for args, refusal in ((("--kind", "listed"), "listed ticket requires"),
+                                      (("--rules", "[]"), "ticket must cover"),
+                                      (("--files", '["../bad.rs"]'), "path must be relative"),
+                                      (("--rule", rule), "rule is for listed tickets only")):
+                    add("2", refusal, *args)
                 add("2", "proposal findings", "--proposal", "new")
                 add("2", "requires filed findings", "--kind", "proposal")
                 add("2", "unknown held finding missing", "--kind", "proposal", "--finding-ids", '["missing"]')

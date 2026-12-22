@@ -4532,6 +4532,16 @@ class Ledger:
         if self._write_rust_ticket(action, request) not in ({"status": "applied"}, {"status": "matching"}):
             raise LedgerError(f"cargo style ticket {action} did not confirm the change")
 
+    def _rule_facts(self) -> list[tuple[str, str, str]]:
+        return [(item.rule_id, item.tier, item.candidates.surface if item.candidates else "") for item in self._catalog]
+
+    def _ticket_definitions(self, names: list[str]) -> dict[str, Rule]:
+        if self._ticket_writer is None:
+            return {name: self._component_rule(name) for name in names}
+        selected = cast(list[tuple[int, Tier]], _decision(self._ticket_writer, "record-rules", names, self._rule_facts()))
+        return {name: replace(self._catalog[index], rule_id=name, tier=tier)
+                for name, (index, tier) in zip(names, selected, strict=True)}
+
     @_ticket_operation("add")
     def ticket_add(
         self, id: str, unit: str, kind: TicketKind, family: str, crate: str,
@@ -4542,25 +4552,31 @@ class Ledger:
         proposals: tuple[Path, ...] = (),
     ) -> None:
         holder = self.unit_row(unit)
-        if holder.kind == "showrunner" and (kind != "proposal" or not isinstance(batch_owner, BatchOwner)):
-            raise LedgerError("a showrunner holds only bulk proposal tickets")
-        unit = str(holder.id)
-        if kind == "listed" and (not rule or rule not in rules or rule.endswith("#uncovered")):
-            raise LedgerError(f"{id}: listed ticket requires its canonical rule in rules")
-        if kind != "listed" and rule:
-            raise LedgerError(f"{id}: rule is for listed tickets only")
-        if kind == "read" and sites:
-            raise LedgerError(f"{id}: sites are for listed or structure tickets only")
-        if not rules:
-            raise LedgerError(f"{id}: ticket must cover at least one rule")
-        if cells and kind != "structure":
-            raise LedgerError(f"{id}: explicit cells are for structure tickets only")
-        cells = tuple((rule_id, self._path(path)) for rule_id, path in cells)
-        if any(cell[0] not in rules for cell in cells):
-            raise LedgerError(f"{id}: cell rule is outside ticket rules")
-        finding_ids = tuple(sorted(set(finding_ids)))
-        files = [self._path(path) for path in files]
-        crate = self._path(crate)
+        writer = self._ticket_writer
+        combined = False
+        if writer is None:
+            if holder.kind == "showrunner" and (kind != "proposal" or not isinstance(batch_owner, BatchOwner)):
+                raise LedgerError("a showrunner holds only bulk proposal tickets")
+            unit = str(holder.id)
+            if kind == "listed" and (not rule or rule not in rules or rule.endswith("#uncovered")):
+                raise LedgerError(f"{id}: listed ticket requires its canonical rule in rules")
+            if kind != "listed" and rule:
+                raise LedgerError(f"{id}: rule is for listed tickets only")
+            if kind == "read" and sites:
+                raise LedgerError(f"{id}: sites are for listed or structure tickets only")
+            if not rules:
+                raise LedgerError(f"{id}: ticket must cover at least one rule")
+            if cells and kind != "structure":
+                raise LedgerError(f"{id}: explicit cells are for structure tickets only")
+            cells = tuple((rule_id, self._path(path)) for rule_id, path in cells)
+            if any(cell[0] not in rules for cell in cells):
+                raise LedgerError(f"{id}: cell rule is outside ticket rules")
+            finding_ids = tuple(sorted(set(finding_ids)))
+            files = [self._path(path) for path in files]
+            crate = self._path(crate)
+        else:
+            unit = str(holder.id)
+            finding_ids = tuple(sorted(set(finding_ids)))
         decisions = tuple(sorted(set((Path(proposal), *proposals)))) if proposal else ()
 
         fields: dict[str, object] = {
@@ -4579,14 +4595,21 @@ class Ledger:
                 "rule_blobs": json.dumps({pin.rule_id: pin.blob for pin in texts}, sort_keys=True),
             }
 
+        if writer is not None:
+            combined = bool(_decision(writer, "record-draft", draft([], ""), holder.kind == "showrunner"))
+            cells = tuple((name, str(PurePosixPath(path))) for name, path in cells)
+            files = [str(PurePosixPath(path)) for path in files]
+            crate = str(PurePosixPath(crate))
+            fields.update(files=json.dumps(files), cells=json.dumps(cells), member=crate)
+
         def added() -> bool:
             """Whether the ticket exists with these fields; refuses other fields, or findings a proposal cannot build."""
             if self._ticket_writer is not None:
                 if _decision(self._ticket_writer, "add", draft([], ""), bool(proposals)):
                     return True
-                if kind == "proposal" and len(decisions) > 1:
+                if combined:
                     snapshot = self._tip(self.synced_commit(), facts=TipFacts.ON_DEMAND)
-                    families = {rule_id: self._component_rule(rule_id).family for rule_id in rules}
+                    families = {name: item.family or "" for name, item in self._ticket_definitions(rules).items()}
                     _ = _decision(self._ticket_writer, "add-scope", id, finding_ids, snapshot.crate_dirs,
                                   families, crate, family)
                 return False
@@ -4633,16 +4656,20 @@ class Ledger:
                 return
             # Pin the rule texts before the write lock; under the lock the ticket checks run again.
             self._catalog = self._load_rules()
-            definitions = {rule_id: self._component_rule(rule_id) for rule_id in rules}
+            definitions = self._ticket_definitions(rules)
             texts: list[PinnedRuleText] = []
             for rule_id, definition in definitions.items():
                 text = definition.path.read_bytes()
                 hashed = git_blob_id(text)
-                if hashed != definition.blob:
+                if writer is None and hashed != definition.blob:
                     raise ChangedBeforeLock(f"{rule_id}: rule changed while pinning; rerun")
                 texts.append(PinnedRuleText(rule_id, hashed, text))
+            if writer is not None:
+                changed = _decision(writer, "record-pins", [(pin.rule_id, definitions[pin.rule_id].blob, pin.blob) for pin in texts])
+                if changed is not None:
+                    raise ChangedBeforeLock(style_reader.json_text(changed))
             with self._write_transaction(immediate=True):
-                if (self._ticket_writer is None or len(decisions) > 1) and added():
+                if (writer is None or combined) and added():
                     return
                 if self._ticket_source is style_config.ReaderSource.RUST:
                     result = self._write_rust_ticket("add", draft(texts, _now()))
@@ -13553,7 +13580,9 @@ class Ledger:
 
     def _path(self, path: str) -> str:
         candidate = PurePosixPath(path)
-        if candidate.is_absolute() or ".." in candidate.parts:
+        if self._ticket_writer is not None:
+            _ = _decision(self._ticket_writer, "record-paths", [path])
+        elif candidate.is_absolute() or ".." in candidate.parts:
             raise LedgerError(f"path must be relative to the repository: {path}")
         return str(candidate)
 
