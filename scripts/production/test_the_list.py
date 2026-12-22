@@ -33,6 +33,7 @@ from zoneinfo import ZoneInfo
 from scripts.production import list_design, list_destination
 from scripts.review_links import console_paths, settings_page
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
+from scripts.list_stop import admission
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
@@ -9373,6 +9374,21 @@ the_list.fire_scheduled(timedelta(minutes=2))
             {"id": fresh.id, "title": "New item", "state": "New", "place": None, "work_group": None,
              "mark": None, "top": True}]})
         self.assertEqual(self.command("queue", "--owner", OWNER.id), (0, "The queue is empty.\n", ""))
+
+    def test_queue_read_uses_the_model_after_admission(self) -> None:
+        item = self.add()
+        _ = the_list.queue_item(MORTY.id, item.id, top=False, source="runner")
+
+        @contextmanager
+        def switch_before_entry() -> Generator[admission.Admission]:
+            list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+            yield admission.Admission.ADMITTED
+
+        with patch.object(admission, "operation", switch_before_entry):
+            code, output, errors = self.command("queue", "--owner", RUNNER.id, "--json")
+        self.assertEqual((code, errors), (0, ""))
+        result = cast(dict[str, list[dict[str, str]]], json.loads(output))
+        self.assertEqual([(row["id"], row["action"]) for row in result["items"]], [(item.id, "take")])
 
     def test_queue_read_leaves_out_question_items(self) -> None:
         task = self.add("A task")

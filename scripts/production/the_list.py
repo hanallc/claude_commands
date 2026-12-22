@@ -12926,9 +12926,12 @@ def _parser(prog: str, argv: list[str]) -> argparse.ArgumentParser:
         _ = options.add_argument("--keeper", type=staff.StaffId)
         selected, _ = options.parse_known_args(argv[1:])
         chosen = cast(staff.StaffId | None, selected.keeper)
-        if chosen:
-            return _model_parser(prog, list_settings.read_model(folder(chosen)))
-    keepers = _list_keeper_if_set()
+        return _parser_for_keeper(prog, chosen)
+    return _parser_for_keeper(prog, None)
+
+
+def _parser_for_keeper(prog: str, chosen: staff.StaffId | None) -> argparse.ArgumentParser:
+    keepers = (chosen,) if chosen else _list_keeper_if_set()
     model = list_settings.read_model(folder(keepers[0])) if keepers else list_settings.Model.OLD
     return _model_parser(prog, model)
 
@@ -13342,7 +13345,15 @@ def main(argv: list[str] | None = None) -> int:
             if entered is admission.Admission.STOPPED:
                 return 0
             return _run_command(parser, argv, args)
-    return admitted(_run_command)(parser, argv, args)
+    return _after_admission(parser, argv, args)
+
+
+@admitted
+def _after_admission(parser: argparse.ArgumentParser, argv: list[str], args: argparse.Namespace) -> int:
+    chosen = cast(staff.StaffId | None, args.keeper) if cast(str, args.command) == "update" else None
+    current = _parser_for_keeper(parser.prog, chosen)
+    # The cache gives the same parser until the model changes.
+    return _run_command(current, argv, args if current is parser else current.parse_args(argv))
 
 
 def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argparse.Namespace) -> int:

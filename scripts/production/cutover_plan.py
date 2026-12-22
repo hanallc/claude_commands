@@ -6,12 +6,12 @@ from datetime import datetime
 from enum import Enum, auto
 
 from scripts.production.list_records import (
-    FieldChange, ItemChange, ItemMark, ItemState, ItemType, ListItem, LogFields, NoSchedule,
+    FieldChange, ItemChange, ItemState, ItemType, ListItem, LogFields, NoSchedule,
     NoQuestionItem, NoStep, QuestionItemKind, StepStarted, WorkStep, is_question_type, item_type, schedule_fields,
     shown_step,
 )
 from scripts.production.step_events import first_step_for_item, record, working_count
-from scripts.production.the_list import AFTER_CONDITION, follow_scheduled
+from scripts.production.the_list import follow_scheduled
 
 _SOURCE = "the List cutover"
 
@@ -19,7 +19,6 @@ _SOURCE = "the List cutover"
 class ChangeReason(Enum):
     FIRST_STEP = auto()
     AFTER_RUN = auto()
-    LINK_MARK = auto()
     QUESTION_WORKING = auto()
 
 
@@ -52,22 +51,6 @@ def _missing_step(item: ListItem) -> WorkStep | NoStep:
     return NoStep.ABSENT
 
 
-def _blocked_by_links_only(item: ListItem) -> bool:
-    if item.state is not ItemState.QUEUED or ItemMark.BLOCKED not in item.marks:
-        return False
-    if not item.blocked_by or any(link.condition != AFTER_CONDITION for link in item.blocked_by):
-        return False
-    for entry in reversed(item.log):
-        event = entry.what
-        if not isinstance(event, FieldChange) or "marks" not in event.fields:
-            continue
-        if ItemMark.BLOCKED not in event.fields["marks"]:
-            break
-        if event.action == "Updated" and "next_step" in event.fields:
-            return False
-    return True
-
-
 def _updated(item: ListItem, fields: LogFields, moment: datetime) -> ListItem:
     entry = ItemChange(moment, FieldChange("Updated", fields), _SOURCE)
     return replace(item, log=(*item.log, entry))
@@ -90,11 +73,6 @@ def plan_changes(items: Iterable[ListItem], moment: datetime) -> tuple[PlannedCh
             after = replace(after, state=ItemState.QUEUED, not_before=run.start, schedule=NoSchedule.UNSET)
             after = _updated(after, {"state": after.state, "not_before": run.start, "schedule": after.schedule}, moment)
             reasons.append(ChangeReason.AFTER_RUN)
-
-        if _blocked_by_links_only(after):
-            after = replace(after, marks=after.marks - {ItemMark.BLOCKED})
-            after = _updated(after, {"marks": after.marks}, moment)
-            reasons.append(ChangeReason.LINK_MARK)
 
         if before.state is ItemState.NEW and is_question_type(before):
             kind = before.question_kind
