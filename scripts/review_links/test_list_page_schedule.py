@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo
 from scripts.review_links.server_test_support import JoiningHTTPServer
 from scripts.production import (
     list_destination, list_records, list_settings, change_routing, delivery_state, investigation, list_exchange, record_store,
-    repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration,
+    repeat_rule, session_pane, session_staff, staff, the_list, unrouted_alert, update_registration, workflow,
 )
 from scripts.review_links import (
     console_paths, list_question_delivery, question_answers, console, list_page, page_frame, staff_names,
@@ -280,7 +280,7 @@ document.body.append(result);
                 markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
                 self.assertIn(f'<span class="list-eta-text">{expected}</span>', cell(row(markup, item.number), "ETA"))
                 band = list_page.top_item_band(list_page.ListRecord(MORTY.id, item), NOW,
-                                               staff_names.StaffNames(staff.snapshot()))
+                                               staff_names.StaffNames(staff.snapshot()), definition=workflow.FIXED)
                 self.assertIn(f'<small>ETA {expected}</small>', band)
                 if paused:
                     self.assertIn('>Paused</span>', band)
@@ -385,6 +385,46 @@ await search('Paused');
 check(!paused.hidden && working.hidden,'Paused matches only the paused question.');
 chip('show','answering').click();
 check(!paused.hidden && working.hidden,'Answering shows the paused question.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_new_answer_search_finds_each_row_that_shows_it(self) -> None:
+        # List 6010: a reply pill or a reply with no saved mark kept the row out of the search.
+        question = question_record.Question("Q1", NOW.isoformat(), "Does the check pass?", recipient=MORTY.id)
+        answer = question_record.Answer("The check passed.", NOW.isoformat())
+        waiting = question_record.Question("Q2", NOW.isoformat(), "Which cable?", recipient=MORTY.id)
+        base = self.add("Check the cable")
+        mark = frozenset({list_records.ItemMark.NEW_ANSWER})
+        asked = replace(base, item_type=list_records.ItemType.QUESTION, state=list_records.ItemState.NEW)
+        answered = (replace(question, answer=answer),)
+        items = (("a reply pill and the saved mark", asked, mark, (*answered, waiting)),
+                 ("a reply with no saved mark", base, list_records.NO_ITEM_MARKS, answered),
+                 ("no reply", base, list_records.NO_ITEM_MARKS, (question,)))
+        rows: list[list_page.ListRecord] = []
+        for number, (_, item, marks, questions) in enumerate(items, 1):
+            row = replace(item, number=number, marks=marks, questions=questions)
+            if questions[0].answer is not None:
+                reply = list_records.ItemChange(NOW, list_records.QuestionAnswered("Q1"), MORTY.name)
+                row = replace(row, unread_since=NOW, log=(*row.log, reply))
+            rows.append(list_page.ListRecord(MORTY.id, row))
+        with patch.object(list_page, "records", return_value=rows):
+            markup = self.render_card_fixture(self.root / "reviews", include_counts=False,
+                                              query=urlencode({"q": "New answer"})).decode()
+            shown: dict[str, tuple[bool, bool]] = {}
+            for number, (name, *_) in enumerate(items, 1):
+                body = markup.split(f'data-number="{number}"', 1)[1]
+                shown[name] = ("data-new-answer" in body.split("</tr>", 1)[0], not body.split(">", 1)[0].endswith(" hidden"))
+            self.assertEqual(shown, {"a reply pill and the saved mark": (True, True),
+                                     "a reply with no saved mark": (True, True), "no reply": (False, False)})
+            self.browser_row_expansion(r'''
+const input=document.querySelector('#list-search');
+const changed=new Promise(resolve=>input.addEventListener('filterchange',resolve,{once:true}));
+input.value='New answer';input.dispatchEvent(new Event('input'));
+await changed;
+for(const row of rows) check(row.hidden===!row.querySelector('.list-row [data-new-answer]'),
+ 'The search shows row '+row.dataset.number+' only with New answer.');
+check(rows.filter(row=>!row.hidden).length===2,'The search finds two rows.');
+check(rows.some(row=>!row.hidden && row.dataset.replyPill),'One found row has a reply pill.');
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
@@ -731,7 +771,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
         members = staff.snapshot()
         form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members,
                                        parking_label="", schedule=list_records.NoSchedule.UNSET, today=NOW,
-                                       routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
+                                       routing=the_list.ListQuestionRouting(members), unread_answers=frozenset(),
+                                       definition=workflow.FIXED)
         # List 1088: the words box and every button are one box; Ask question and Tell end its bottom bar.
         words = form.split('<div class="list-composer">', 1)[1]
         actions = words.split('<div class="list-actions">', 1)[1].split('<div class="list-tell">', 1)[0]
@@ -771,7 +812,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             list_page.feedback_form(
                 list_page.ListRecord(MORTY.id, item), "fixture-secret", members=members, parking_label="",
                 schedule=list_records.NoSchedule.UNSET, today=NOW, routing=the_list.ListQuestionRouting(members),
-                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP)
+                unread_answers=frozenset(), mark=list_page.TopPriorityMark.MAKE_TOP, definition=workflow.FIXED)
             for item, *_ in cases
         ]
         expected = [(item.title, actions, suggested, tell, repair) for item, actions, suggested, tell, repair in cases]
@@ -5765,7 +5806,7 @@ document.body.append(result);
                     reply = list_page.item_reply(item, parked=False, unread_reply=False, open_question=False,
                                                  open_ask=False, agent_question=True)
                     self.assertIs(reply.chip, list_page.ListChip.QUESTION)
-                    pills = list_page.item_state_badges(item, reply.state_pill)
+                    pills = list_page.item_state_badges(item, reply.state_pill, definition=workflow.FIXED)
                     label = "Question"
                     if state is not list_records.ItemState.DELIVERED and (mark is marks.BLOCKED or mark is marks.PAUSED):
                         label = mark.value

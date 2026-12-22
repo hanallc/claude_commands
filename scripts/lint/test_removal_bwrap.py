@@ -656,7 +656,10 @@ assert result.removed > 0, result
         self.assertIn(f"{str(candidate)!r}", preview.stdout)
         self.assertEqual(preview.stdout.count("\twould remove:"), 1, preview.stdout)
         for git_work in (worktree, bare.parent):
-            self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t<?[0-9]+\.[0-9]{{2}} MiB\tstays: holds Git work; the owner saves it first")
+            with self.subTest(folder=git_work):
+                self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t<?[0-9]+\.[0-9]{{2}} MiB\tstays: "
+                                 + "holds Git work; the owner saves it first")
+                self.assertNotIn("the owner saves it, then removes the folder by hand", preview.stdout)
         self.assertIn(f"{model.parent.parent.as_posix()!r}\tunknown\tstays: contains a model folder", preview.stdout)
         self.assert_canaries(sandbox, (payload, *keep))
         command = preview.stdout.splitlines()[-1]

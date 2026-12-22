@@ -413,6 +413,24 @@ with (patch.object(conf, 'read', read_config),
                 self.assertEqual(claim_state.read_claims(claim_state.state_paths(mac_linux.GUEST_CLAIM_TARGET)), ())
                 self.assert_guest_clean()
 
+    def test_a_changing_hold_makes_the_guest_run_ask_again(self) -> None:
+        consume = admission_client.consume_permission
+        requests: list[str] = []
+
+        def change_once(request: wire.ConsumePermission) -> wire.FirstAuthorization | wire.DispatchStatus:
+            requests.append(request.request_id)
+            if len(requests) == 1:
+                return wire.DispatchStatus(self.placed, placement.CurrentAssignment(),
+                                           placement.NoLaunchPermission(placement.TARGET_HOLD_CHANGING),
+                                           placement.TARGET_HOLD_CHANGING)
+            return consume(request)
+
+        with patch.object(admission_client, 'consume_permission', side_effect=change_once), patch.object(mac_linux, 'sleep'):
+            result = self.route()
+        assert isinstance(result, GateRun), result
+        self.assertTrue(result.passed)
+        self.assertEqual(len(set(requests)), 2)
+
     def test_the_route_consumes_the_assignment_it_got_and_reads_no_placement_file(self) -> None:
         # The gate checked its assignment at its start. The route reads no placement file again.
         placement_file = self.root / 'assignment.json'

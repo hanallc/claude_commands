@@ -716,8 +716,11 @@ A refusal prints `REFUSED: <reason>` to stderr and exits 1.
 - The checkout is on the wrong branch.
 - The pre-merge tip has changes beyond `origin/<merge branch>` other than local production doc commits.
   `check_local_doc_commits` accepts single-parent commits whose subject starts with `production(`.
-  `add_unit.commit_paths` makes these commits for `add_unit` and `promote_showrunner`.
-  The gate prints each commit, keeps it on rollback, and pushes it with the merge.
+  `add_unit.commit_paths` records unit briefs, changes from briefs to plans, and completed demotions.
+  On a separate merge branch, the gate prints each local commit and pushes it with the merge.
+  The gate keeps these commits if it reverses the merge.
+  On `main`, the command builds the commit on `origin/main` and pushes it under the main push lock.
+  The live checkout advances to the published commit after the push.
   Fetches use explicit `+refs/heads/X:refs/remotes/origin/X` refspecs.
 - The checkpoint is outside the history of `origin/<unit branch>`.
 - The previous checkpoint is outside the history of the checkpoint.
@@ -856,6 +859,15 @@ The reason is `read records are <h> h old; limit 48 h` or `no full run has read 
 A replay supplies its own records and always uses them.
 The targeted gate keeps the caller's build log, and it writes its own gate record there. Each test module has its own private build log.
 Only a direct test run (`start_test_run`) moves an unset `BUILDLOG_DIR` into its run folder.
+
+An affected gate selects its test modules before it asks the queue for a place, so it holds no machine during the selection.
+`first_step.admitted_run` runs `scripts/production/early_selection.py` from the source snapshot. The process ends before the request.
+It saves the modules and the name of its inputs in `assignment.json.early-selection`.
+The inputs are the tree, the base, the changed paths, the module list, the declared scan roots and the read records.
+After the grant, the gate reads the inputs again, which takes a few seconds. With equal inputs it uses the saved modules.
+If main, the test records or the checkout changed during the wait, the gate selects again.
+A failed early selection, a dirty checkout or an old source without the program also makes the gate select after the grant.
+A retry on another machine still uses the modules of the first attempt.
 
 Selection prints `affected: N of M modules (base <commit>, <user-zone time>), K changed files, selected in S s`.
 The same line gives cache hits, cache misses, part times, and the cache lock result.
@@ -1233,13 +1245,18 @@ The admission, scheduling caches, and rerun rules below apply to `SharedMachine`
   With no job running, the governor always permits one job.
   Completed jobs update their peak records; jobs stopped at the time or memory limit do not.
   Samples do not change reservation sizes during the run.
-  A test module above this limit stops, whether it runs alone or beside other jobs.
-  The sample includes resident and swapped memory for the module and its descendants.
+  Admission, peak records and reports use the resident and swapped memory samples.
+  When a module and its descendants exceed the limit in one sample, the runner reads their proportional set size (PSS).
+  It adds `Pss` and `SwapPss` from each process's `/proc/<pid>/smaps_rollup`.
+  Each process counts only its share of shared pages.
+  The runner counts resident and swapped memory for a process it cannot read. An exited process counts zero.
+  The runner stops the module only when this fresh PSS total exceeds the limit.
+  The AWS box uses the same check with `gate_box_module_memory_gib`.
   The type-check job has no memory stop.
   `memory_stop_reruns` in `config/gate.conf` sets the reruns alone after a memory stop; the default is one.
   The gate reads this count at use. Memory stops do not count toward the eight ordinary failures that prevent reruns.
   Another memory stop after the last allowed rerun fails the gate and retains the reason.
-  Each stop sends the `gate-alerts` duty holder a message with the gate, module, peak, limit, and next action.
+  The shared runner sends the `gate-alerts` duty holder the gate, module, PSS at the stop, limit and next action.
   A failed send prints one line and does not change the gate result.
   The gate record retains the key `cap_mib` for the governor value in MiB.
 - **Running job limit.** A module starts only when memory admits it and fewer than `max(1, (os.cpu_count() or 2) // 2)` jobs run: half the cores, with a minimum of one. The basedpyright job counts as one. `run_suites` accepts `max_running_jobs` for tests; there is no environment variable or command-line flag. The `Gate tests:` line names the limit once. On 2026-10-28, starting nearly all modules at once raised one-minute load from 71.6 to 339.7 and made every module 3–5 times slower.
@@ -1489,7 +1506,8 @@ A test that needs confirmation uses the same tree.
 When main moves, the group first runs `git merge-tree` for each pending row on the new base.
 A row that does not merge by itself goes back at once, before any gate.
 A main check has no rows, so it cannot find such a conflict.
-Then the planner checks the new main.
+When no run was red and all pending rows were green together, they run whole once on the new main. They split only after a red run.
+Otherwise the planner checks the new main.
 The split parts of the pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
 
@@ -1568,7 +1586,8 @@ The group files its remaining intermittent and unexplained failures before it ar
 The gate logs stay with the group evidence.
 Exit 0 reports a fully merged group. Exit 1 reports a hold, a return or a failure. Exit 77 reports a tree change.
 
-Shrink and as-built items use their commit subject's plan slug within the configured plan folder.
+Shrink and as-built items use the plan slug from the commit subject in the configured plan folder.
+For a plan outside the repository, the merge gate uses `docs/plans` for these items.
 Subjects without the closing-item format retain the configured plan.
 Ancestry uses each pending commit's first parent as the test merge base.
 It skips the commit if a clean test merge leaves the fetched `origin/main` tree unchanged.

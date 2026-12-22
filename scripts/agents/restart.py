@@ -30,7 +30,7 @@ from pathlib import Path
 from queue import SimpleQueue
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, cast, override
 from importlib import import_module
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from scripts.herdr import pane_reader, herdr
 from scripts.herdr import herdr_types
@@ -281,6 +281,13 @@ def restore_profile_work(launch: ProfileSwitchLaunch, source: staff.StaffRow, pu
         shutdown_record.update(started=[], pending=[published.id])
 
 
+def profile_session_id(operation: str, member: staff.StaffId, *, resume_source: bool) -> UUID:
+    """Make the session ID that this switch gives to a new Claude conversation."""
+    # A repeat of the switch must give the same ID. The staff record keeps UUID version 5 for fixtures.
+    source = uuid5(NAMESPACE_URL, f"account-profile-switch:{operation}:{member}:{resume_source}")
+    return UUID(bytes=source.bytes, version=4)
+
+
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                            settings: models_registry.LaunchSettings, label: str, operation: str, *,
                            resume_source: bool = False,
@@ -344,7 +351,7 @@ def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,
                              "--settings", '{"disableAgentView": true}']
             if resume_source:
                 arguments = ["--resume", identity, *arguments]
-    operation_member = uuid5(NAMESPACE_URL, f"account-profile-switch:{operation}:{row.id}:{resume_source}")
+    operation_member = profile_session_id(operation, row.id, resume_source=resume_source)
     if settings.kind == "claude" and not resume_source:
         arguments = ["--session-id", str(operation_member), *arguments]
     environment = configuration.environment(environment)
@@ -443,6 +450,7 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
                               started_at: datetime) -> ProvedSwitchDestination:
     """Bind a new launch or verify the native ID saved for this pane."""
     from scripts.agents import remote
+    from scripts.herdr import worker_panes
 
     start = launch.start
     if isinstance(start, UnreservedProfileStart) or start.pane.pane != pane:
@@ -478,6 +486,10 @@ def start_profile_destination(launch: ProfileSwitchLaunch, pane: str, client: he
             raise ValueError(started.outcome.reason)
         if started.pane != pane:
             raise ValueError("the launch pane does not match the saved switch")
+    if isinstance(start, NewProfileDestination) and launch.settings.kind == "codex":
+        # A fresh Codex reports its native ID only at its first turn.
+        start.pane.verify(client)
+        _ = worker_panes.codex_start_session(client, pane)
     expected = "" if isinstance(start, NewProfileDestination) else start.native
     native = start.pane.observe(client, launch.settings.kind, native=expected)
     identity = staff.native_id(native.process.current_identity)

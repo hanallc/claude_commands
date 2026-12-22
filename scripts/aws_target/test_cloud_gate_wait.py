@@ -40,6 +40,9 @@ class GateWaitTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {})))
+        # A test in a detached run must not add gate controllers to the live run slice index.
+        _ = os.environ.pop(process_stop.DETACHED_SLICE_ENV, None)
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.folder = Path(directory.name).resolve() / uuid4().hex
@@ -138,6 +141,25 @@ class GateWaitTests(unittest.TestCase):
             cloud_gate_run.finish_resumed_controller(other)
             self.assertEqual(os.environ[waits.WAIT_RESUME_ENV], str(controller.record))
         self.assertTrue(controller.record.exists())
+
+
+class GateWaitIsolationTests(unittest.TestCase):
+    def test_controller_stays_out_of_the_detached_run_index(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        run_slice = root / "builds.slice/builds-detached.slice/builds-detached-fixture.slice"
+        index = root / "claude-gate-controllers" / run_slice.name
+        index.mkdir(parents=True)
+        environment = {"XDG_RUNTIME_DIR": str(root), process_stop.DETACHED_SLICE_ENV: run_slice.name}
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(process_stop, "cgroup_path", return_value=run_slice / "step.scope")):
+            fixture = GateWaitTests()
+            try:
+                fixture.setUp()
+                controller = fixture.submitted(receipt=False)
+                self.assertTrue(controller.record.is_file())
+                self.assertEqual(list(index.iterdir()), [])
+            finally:
+                _ = fixture.doCleanups()
 
 
 class ResumedAuthorizationTests(unittest.TestCase):

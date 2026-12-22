@@ -36,6 +36,7 @@ from scripts.build_hold import override_guard
 from scripts.mac_test import claim_state
 from scripts.mac_test.eligibility import local_command_eligibility
 from scripts.build_targets.execution_transport import BoxTransport, CargoNextestTransport, HanaGpuNextestTransport, SshCommandTransport, is_box_target
+from scripts.lib.process_stat import PROC_ROOT
 from scripts.lib import cancellation, conf, process_lineage
 from scripts.lib.display_text import display_field
 from scripts.lib.process_lineage import (
@@ -338,6 +339,8 @@ def format_state(name: str, state: TargetState,
         line += f" release expected {local_time(state.end.when)}"
     elif isinstance(state.end, ReleaseOverdue):
         line += f" release overdue since {local_time(state.end.when)}"
+    if state.waiting:
+        line += f", {state.waiting}"
     reason = display_field(state.reason)
     return (f"{line} — {reason}" if reason else line) + kept_claims_suffix(state.kept_claims, labels)
 
@@ -520,7 +523,11 @@ def fixed_placement_constraints(
     candidates: list[placement.PlacementCandidate] = []
     selected = selection.target if isinstance(selection, Pinned) and isinstance(rule, AnyTarget) else ""
     with conf.report_key_changes():
-        for target in read_targets(selected=selected, purpose=RegistryRead.PLACEMENT):
+        targets = read_targets(selected=selected, purpose=RegistryRead.PLACEMENT)
+        if not selected:
+            # A routed Hana step can also take the pinned-only Hana GPU target, last in the order (List 132).
+            targets += routed_gpu_targets()
+        for target in targets:
             if gpu_test_targets and target.name not in gpu_test_targets:
                 continue
             if isinstance(target, LocalTarget):
@@ -537,6 +544,23 @@ def fixed_placement_constraints(
     return placement.PlacementConstraints(source, command, str(repo_root), package, session, tuple(candidates),
         placement.PinnedHost(selection.target) if isinstance(selection, Pinned) else placement.ConfiguredOrder(),
         command_kind=kind)
+
+
+def routed_gpu_targets() -> tuple[SshTarget, ...]:
+    """Read the pinned-only targets that run Hana steps on the AWS box (List 132)."""
+    from scripts.build_targets import target_config
+
+    def runs_hana(target: SshTarget) -> bool:
+        try:
+            return isinstance(target_config.read_execution_transport(target), HanaGpuNextestTransport)
+        except conf.Unusable:
+            # A routed step skips an unreadable box; a pinned step reports the reason.
+            return False
+
+    registry = target_config.read_registry()
+    return tuple(target for name in target_config.pinned_target_names(registry)
+                 for target in read_targets(selected=name, purpose=RegistryRead.PLACEMENT, configuration=registry)
+                 if isinstance(target, SshTarget) and runs_hana(target))
 
 
 def current_fixed_eligibility(constraints: placement.PlacementConstraints, route: StepRoute,
@@ -596,20 +620,30 @@ def fixed_remote_candidates(
         if isinstance(transport, BoxTransport):
             scope = (claim_state.RepositoryScope(repository.name, repository.key)
                      if isinstance(repository, eligibility.KnownRepository) else claim_state.WHOLE_MAC)
-            if isinstance(rule, NatedevOnly):
-                policy = placement.FixedExclusion(rule.reason)
-            elif isinstance(transport, CargoNextestTransport):
+            key = repository.key if isinstance(repository, eligibility.KnownRepository) else ''
+            # The adapter loads the Hana box module, so only a box target imports it.
+            from scripts.aws_target import hana_placement_adapter
+            if isinstance(transport, CargoNextestTransport):
                 from scripts.aws_target.cargo_placement import cargo_policy
 
-                policy = cargo_policy(repository, kind, command, merge_test=merge_test)
-            elif not isinstance(selection, Pinned) or selection.target != target.name:
-                policy = placement.FixedExclusion("This target requires a producer's hana-gpu permission")
+                policy = (placement.FixedExclusion(rule.reason) if isinstance(rule, NatedevOnly)
+                          else cargo_policy(repository, kind, command, merge_test=merge_test))
+            elif not isinstance(selection, Pinned):
+                # A routed step gets the Hana GPU place only when it can use it (List 132). An excluded place would
+                # make the step's route local, and a producer's later hana-gpu pin would then refuse the step.
+                if isinstance(rule, NatedevOnly) or hana_placement_adapter.routed_gpu_refusal(kind):
+                    return ()
+                policy = hana_placement_adapter.fixed_gpu_step(transport, key, package, kind, command,
+                                                               configuration=configuration)
+                if not isinstance(policy, placement.AllowedHost):
+                    return ()
+            elif isinstance(rule, NatedevOnly):
+                policy = placement.FixedExclusion(rule.reason)
+            elif selection.target != target.name:
+                policy = placement.FixedExclusion(hana_placement_adapter.GPU_PIN_REQUIRED)
             else:
-                # The adapter loads the Hana box module, so only a Hana target imports it.
-                from scripts.aws_target import hana_placement_adapter
-                policy = hana_placement_adapter.fixed_gpu_step(transport,
-                    repository.key if isinstance(repository, eligibility.KnownRepository) else '',
-                    package, kind, command, configuration=configuration)
+                policy = hana_placement_adapter.fixed_gpu_step(transport, key, package, kind, command,
+                                                               configuration=configuration)
             destination = placement.PlacementDestination('ssh', target.name, transport.host, scope, 1)
             return (placement.PlacementCandidate(destination, policy, settings),)
 
@@ -1087,6 +1121,7 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
                            answer: mac_test.FreeNowAnswer | CapacityNotRead = CAPACITY_NOT_READ,
                            configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
                            session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
+                           lineage: CallerLineage | claim_state.CallingSession = claim_state.CALLING_SESSION,
                            mac_scope: claim_state.ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
                            recover_mac_backoff: bool = False,
                            request_disk_recovery: RequestMacDiskRecovery | None = None,
@@ -1109,7 +1144,7 @@ def mac_target_eligibility(target: LocalTarget | SshTarget, repo_root: Path,
                   else eligibility.read_config())
         if isinstance(answer, CapacityNotRead):
             settings = config.source if isinstance(config, eligibility.OffloadConfig) else config.configuration.source
-            answer = mac_test.free_now(mac_test.state_paths(name), settings, repo_root, session=session,
+            answer = mac_test.free_now(mac_test.state_paths(name), settings, repo_root, session=session, lineage=lineage,
                                       configuration=configuration, mac_scope=mac_scope,
                                       recover_mac_backoff=recover_mac_backoff)
     except (OSError, UnicodeError, ValueError) as error:
@@ -1160,6 +1195,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
                            kind: StepKind, routing: Routing, *, selection: TargetSelection = ROUTED, new_step: bool = False,
                            configuration: conf.ConfigRead | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
                            session: SubmittingSession | claim_state.CallingSession = claim_state.CALLING_SESSION,
+                           lineage: CallerLineage | claim_state.CallingSession = claim_state.CALLING_SESSION,
                            mac_scope: claim_state.ClaimScope | claim_state.ResolveMacRepository = claim_state.RESOLVE_MAC_REPOSITORY,
                            recover_mac_backoff: bool = False,
                            request_disk_recovery: RequestMacDiskRecovery | None = None,
@@ -1181,7 +1217,8 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
         if isinstance(routing, LocalRequired):
             return ExcludedTarget(target, routing.reason)
         if not isinstance(selection, Pinned) or selection.target != target.name:
-            return ExcludedTarget(target, "This target requires a producer's hana-gpu permission")
+            from scripts.aws_target.hana_placement_adapter import GPU_PIN_REQUIRED
+            return ExcludedTarget(target, GPU_PIN_REQUIRED)
         identity = eligibility.repository_identity(repo_root)
         # The adapter loads the Hana box module, so only a Hana target imports it.
         from scripts.aws_target import hana_placement_adapter
@@ -1192,7 +1229,7 @@ def ssh_target_eligibility(target: SshTarget, repo_root: Path, package: str,
     if target.platform != "macos":
         reason = routing.reason if isinstance(routing, LocalRequired) else eligibility.LINUX_SSH_OFFLOAD_REFUSED
         return ExcludedTarget(target, reason)
-    answer = mac_test.free_now(mac_test.state_paths(target.name), target.settings, repo_root, session=session,
+    answer = mac_test.free_now(mac_test.state_paths(target.name), target.settings, repo_root, session=session, lineage=lineage,
                              configuration=configuration, mac_scope=mac_scope,
                              recover_mac_backoff=recover_mac_backoff)
     if new_step and not recover_mac_backoff and not isinstance(selection, Pinned) and answer == "bad":
@@ -1258,7 +1295,7 @@ def wait_claim_identity(paths: mac_test.StatePaths, repo_root: str, pid: int, *,
         return claim_state.NO_CLAIM_IDENTITY
     try:
         worktree = claim_state.claim_worktree_path(repo_root)
-        block = mac_test.blocking_claim_block(paths, session)
+        block = mac_test.blocking_claim_block(paths, session, read_caller_lineage(PROC_ROOT, pid, start.start))
         claims = [claim for claim in mac_test.read_claims(paths)
                   if claim.record["pid"] == pid and claim.record["proc_start"] == start.start
                   and "wait_released" not in claim.record
@@ -1827,9 +1864,7 @@ def blocking_hold(holds: build_hold.HomeHolds, own_key: str,
                   caller_lineage: CallerLineage) -> build_hold.Holder | NoBlockingHold:
     """Choose the oldest hold that applies to the caller, other than the hold of its own session."""
     for holder in holds.in_force:
-        kept = (isinstance(caller_lineage, ConfirmedCallerLineage)
-                and bool(caller_lineage.processes.intersection(holder.keep)))
-        if holder.key != own_key and not kept:
+        if holder.key != own_key and not claim_state.kept_caller(holder.keep, caller_lineage):
             return holder
     return NoBlockingHold()
 

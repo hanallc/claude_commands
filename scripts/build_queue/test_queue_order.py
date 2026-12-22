@@ -1438,7 +1438,9 @@ class QueueMoveTests(unittest.TestCase):
 
                 fixture.free(12 * GIB)
                 write_pressure_reading(fixture.root / "pressure")
-                _ = publish_candidate(fixture, mac)
+                for request in (first, mac):
+                    _ = publish_candidate(fixture, replace(request, constraints=replace(
+                        request.constraints, candidates=mac.constraints.candidates)))
                 _ = fixture.run_pass()
                 local, remote = (last, first) if moved else (first, mac)
                 self.assertEqual(set(fixture.caller_reservations()), {local.episode})

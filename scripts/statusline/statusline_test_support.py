@@ -26,7 +26,6 @@ from scripts.statusline import assignment, rebuild_row
 PROGRAM = Path(__file__).with_name("statusline.jq")
 
 
-CONSOLE_HOST_SHELL = "export STATUSLINE_SYSTEM=Linux; "
 
 
 USER_ZONE = ZoneInfo("America/New_York")
@@ -82,8 +81,7 @@ def fixture_colors(path: Path) -> Path:
         + "role.producer=#90fe42\n"
         + "account.claude1=#53d5fd\naccount.claude2=#cd54f2\naccount.claude3=#ffc800\n"
         + "account.claude4=#ff8700\naccount.claude5=#19d772\naccount.codex1=#ff1261\naccount.codex2=#4bf331\n"
-        + "counts.questions=bright-red\ncounts.proposals=purple\ncounts.adhoc_items=pink\n"
-        + "counts.changes=bright-cyan\ncounts.efficiency=bright-green\n"
+        + "counts.adhoc_items=pink\n"
         + "level.ok=bright-green\nlevel.warn=bright-yellow\nlevel.alarm=bright-red\n"
         + "tokens.warn=80\ntokens.alarm=90\nleft.warn=10\nleft.alarm=5\n", encoding="utf-8")
     return path
@@ -129,7 +127,7 @@ def limits(five_hour: dict[str, float | None], seven_day: dict[str, float | None
 
 def status_lines(*inputs: object, labels: Path | None = None, account: str = "claude1",
                  colors: Path | str = "",
-                 rebuild: str = "", adhoc: str = "", staff_text: str = "", **marks: str) -> list[str]:
+                 adhoc: str = "", staff_text: str = "", **marks: str) -> list[str]:
     """Run statusline.jq once over every input and return its output lines.
 
     `colors` is a file path or temporary config text; empty text omits the argument.
@@ -139,8 +137,7 @@ def status_lines(*inputs: object, labels: Path | None = None, account: str = "cl
     stdin = "\n".join(json.dumps(each) for each in inputs)
     stored = [] if labels is None else ["--slurpfile", "labels", str(labels)]
     parent = ["--arg", "assignment", label, "--arg", "role", role,
-              "--arg", "rebuild", rebuild, "--arg", "adhoc", adhoc,
-              "--arg", "for_you", marks.pop("for_you", "")]
+              "--arg", "adhoc", adhoc]
     with tempfile.TemporaryDirectory() as directory:
         configured: list[str] = []
         if colors:
@@ -213,7 +210,7 @@ class ConfiguredShellTests(unittest.TestCase):
     @override
     def setUpClass(cls) -> None:
         cls.runtime = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
-        cls.shell_command = CONSOLE_HOST_SHELL + fixture_command(cls.runtime)
+        cls.shell_command = fixture_command(cls.runtime)
 
 
 class RoleFixture(ConfiguredShellTests):

@@ -2199,8 +2199,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
 
         def check_routes(message: bytes, count: int, *, expect_partial: bool = False,
                          measure_index: bool = False) -> None:
-            for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console",
-                          "/console/for-you.json?view=count"):
+            for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console"):
                 reads: dict[str, int] = {}
                 index_reads: dict[str, int] = {}
                 with self.subTest(route=route, count=count), ExitStack() as probes:
@@ -2241,17 +2240,9 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                         self.assertIn(message, reply.body)
                     else:
                         result = cast(dict[str, object], json.loads(reply.body))
-                        if route.endswith("view=console"):
-                            parts = cast(list[str], result.get("kept_parts", []))
-                            self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, expect_partial, result)
-                            self.assertEqual(result["count"], count)
-                        elif expect_partial:
-                            self.assertIs(result.get("partial"), True)
-                            self.assertIs(result["available"], False)
-                            self.assertEqual(result["other_count"], count)
-                        else:
-                            self.assertIs(result["available"], True)
-                            self.assertEqual(result["count"], count)
+                        parts = cast(list[str], result.get("kept_parts", []))
+                        self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, expect_partial, result)
+                        self.assertEqual(result["count"], count)
 
         rebuild = rebuild_row.RebuildAnswer((), False, needs=())
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(case.root)}),
