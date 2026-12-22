@@ -786,6 +786,34 @@ Its contract calls for a notice on `open` and retirement on `given`, `closed_in_
 
 The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it.
 
+## Change history on List items
+
+`scripts/production/change_move.py` reads both sections of each change table.
+It indexes each row by the original owner and number, including the hana A and D numbers.
+The SHA-256 checksum covers the row bytes without the line ending.
+The reader uses the resolved table path and row number to find the delivery file.
+
+`obsolete_records.py` ranks the links to each item.
+For a withdrawn change, the Item cell takes priority.
+With no cell or link, the reader checks the second parent of the merge for `Change-Review-Item`.
+A withdrawn change without a destination stays in the table for reading only.
+
+Each change keeps its own report, submission scope, review link and entry in `record_details`.
+A Validation report can keep the same key as a Change report.
+The details keep the original merge text, check, picture ID, build, validation, verdict date and names of blank fields.
+The item log keeps the source order, time, author, change key and request ID.
+For a note with several lines, the log also keeps the original words in `extra_keys`.
+The reader compares replies by source and exchange ID before the save.
+A conflict stops the comparison. A reply or verdict that only the item has stays on the item.
+
+The writer combines the histories for one item in one save.
+It keeps the item type, owner, queue position, update time and original log entries.
+Only a Task in New with an unjudged change moves to Delivered.
+The writer sets the ETA to Delivered and records the state change.
+The next step gives the newest pending check on one line.
+The save sends no message. The release can mark these deliveries as seen in Studio.
+The comparison checks the original item and the evidence for each change separately.
+
 ## Move old questions to List items
 
 Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts five commands for questions.

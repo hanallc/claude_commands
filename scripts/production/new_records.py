@@ -50,6 +50,21 @@ class EfficiencyDetails(TypedDict):
     source_report: str
 
 
+class ChangeVerdict(TypedDict):
+    words: str
+    date: str
+
+
+class ChangeValidation(TypedDict, total=False):
+    attempt: str
+    state: str
+    feedback: str
+    recipients: list[str]
+    waiting_why: str
+    handed_at: str
+    completed_validation: str
+
+
 class ChangeDetails(TypedDict):
     merge: str
     live: str
@@ -61,6 +76,14 @@ class ChangeDetails(TypedDict):
     request: str
     listing: str
     urgency: str
+    merged: NotRequired[str]
+    mac_build: NotRequired[str]
+    kind: NotRequired[str]
+    verdict: NotRequired[ChangeVerdict]
+    saved_blank_fields: NotRequired[str]
+    live_at: NotRequired[str]
+    validation: NotRequired[ChangeValidation]
+    withdrawn: NotRequired[bool]
 
 
 type RecordDetails = dict[str, ChangeDetails | EfficiencyDetails | ProposalDetails | InvestigationDetails | dict[str, object]]

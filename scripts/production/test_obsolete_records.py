@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import chdir, redirect_stderr
 from io import StringIO
 import json
 import os
 import shutil
 from pathlib import Path
 import sqlite3
+import subprocess
 import tempfile
 from typing import override
 import unittest
@@ -461,6 +462,40 @@ class ObsoleteRecordsTests(unittest.TestCase):
             self.assertIn(text, body)
         for text in ("P570", "style-decision", "hidden", "&lt;!--"):
             self.assertNotIn(text, body)
+
+    def test_withdrawn_destinations(self) -> None:
+        linked = the_list.add(OTHER.id, "Keep the link", owner=OTHER.id, source="test", changes={})
+        _ = the_list.link(OTHER.id, linked.id, ("linus/C91", "linus/C92"), source="test")
+        repo = self.root / "merge"
+        repo.mkdir()
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        for role in ("AUTHOR", "COMMITTER"):
+            environment.update({f"GIT_{role}_NAME": "Writer", f"GIT_{role}_EMAIL": "writer@example.invalid",
+                                f"GIT_{role}_DATE": "2026-11-12T10:00:00Z"})
+
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], input="", text=True, check=True, capture_output=True).stdout.strip()
+
+        with chdir(repo), patch.dict(os.environ, environment, clear=True):
+            _ = git("init", "--bare")
+            tree = git("mktree")
+            first = git("commit-tree", tree, "-m", "Main", "-m", f"Change-Review-Item: {linked.id}")
+            second = git("commit-tree", tree, "-m", "Update", "-m", "Change-Review-Item: L1")
+            merge = git("commit-tree", tree, "-p", first, "-p", second, "-m", "Merge the update")[:8]
+            _ = self.table.write_text(
+                "## To review\n\n| # | Change |\n| --- | --- |\n\n## Reviewed\n\n"
+                + "| # | Change | Verdict | Date | Merged | Item |\n| --- | --- | --- | --- | --- | --- |\n"
+                + "| C91 | Use the cell | withdrawn | 2026-11-13 | | L1 |\n"
+                + f"| C92 | Use the link | withdrawn | 2026-11-13 | 2026-11-12 · {merge} | |\n"
+                + f"| C93 | Use the merge | withdrawn | 2026-11-13 | 2026-11-12 · {merge} | |\n"
+                + "| C94 | Keep the row | withdrawn | 2026-11-13 | | |\n")
+            records = archive.old_records()
+        for key, expected in (("linus/C91", "L1"), ("linus/C92", linked.id), ("linus/C93", "L1")):
+            with self.subTest(key=key):
+                self.assertEqual(records.targets[key].item.id, expected)
+                self.assertFalse(records.sources[key].stored)
+        self.assertTrue(records.sources["linus/C94"].stored)
+        self.assertNotIn("linus/C94", records.targets)
 
     def test_import_shows_hana_a_and_d_changes(self) -> None:
         path = self.table.with_name("change-review - hana.md")

@@ -23,8 +23,8 @@ import sys
 from typing import TypedDict, cast
 
 from scripts.list_stop.admission import admitted
-from scripts.lib import atomic_file, conf
-from scripts.production import change_review as tables
+from scripts.lib import atomic_file
+from scripts.production import change_move, change_review as tables
 from scripts.production import investigation, issues, list_records, proposal_issue, record_store, staff, the_list
 from scripts.production import update_registration
 from scripts.production.list_destination import ListDestination
@@ -548,15 +548,9 @@ class OldSource:
     stored: bool = False
 
     def digest(self, key: str) -> str:
-        data = self.path.read_bytes()
         if self.kind == "change":
-            identity = key.partition("/")[2]
-            rows = [line for line in data.splitlines() if line.startswith(b"|") and
-                    line.split(b"|", 2)[1].strip() == identity.encode()]
-            if len(rows) != 1:
-                raise ValueError(f"Expected one change row for {key}")
-            data = rows[0]
-        return sha256(data).hexdigest()
+            return change_move.digest(key, self.path)
+        return sha256(self.path.read_bytes()).hexdigest()
 
 
 @dataclass
@@ -607,24 +601,9 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
     for path in sorted([*root.glob("*/proposals/*.md"), *docs.glob("issues/*.md")]):
         if issues.issue_text_header(path.read_text()).decoded_fields().get("proposal_id"):
             sources[f"proposal/{path}"] = OldSource("proposal", path)
-    withdrawn: dict[str, list_records.ScannedListRow] = {}
-    try:
-        reviews = tables.lists_directory()
-    except conf.Unusable:
-        reviews = docs / "change-review"
-    for path in sorted(reviews.glob(f"{tables.PREFIX}*.md")):
-        owner = path.stem.removeprefix(tables.PREFIX)
-        lines = path.read_text().splitlines(True)
-        for section in (tables.SECTION, tables.REVIEWED):
-            columns, start, end = _table(path, lines, section)
-            for line in lines[start:end]:
-                change = dict(zip(columns, _table_cells(line, columns), strict=True))
-                key = owner + "/" + change["#"]
-                sources[key] = OldSource("change", path)
-                if change.get("Verdict") == tables.WITHDRAWN:
-                    number = change.get(tables.ITEM, "").removeprefix("L")
-                    if number.isdecimal() and (target := rows.get("L" + number)):
-                        withdrawn[key] = target
+    changes = list(change_move.records())
+    for key, path, _ in changes:
+        sources[key] = OldSource("change", path)
     ledger = Path.home() / ".local/state/nightly-review/ledger.md"
     if ledger.is_file():
         for index, line in enumerate(ledger.read_text().splitlines()):
@@ -642,7 +621,13 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
             aliases.append((origin.source_key, new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
                 metadata.owner, str(metadata.fields.get("review_id", "")), request)))
     targets = item_links.old_item_targets(rows.values(), aliases, destinations)
-    return OldRecords(sources, rows, withdrawn | targets)
+    for key, path, _ in changes:
+        destination = change_move.withdrawn_item(key, path, key in targets)
+        if destination == "stored":
+            sources[key] = OldSource("change", path, stored=True)
+        elif destination:
+            targets[key] = rows[destination]
+    return OldRecords(sources, rows, targets)
 
 
 def destination_map(records: OldRecords) -> str:

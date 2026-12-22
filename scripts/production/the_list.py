@@ -4519,6 +4519,37 @@ class MovedQuestion:
         return tuple(saved.values())
 
 
+def _moved_text(stored: record_store.RecordText, encoded: dict[str, str], names: Iterable[str]) -> record_store.RecordText:
+    for name in names:
+        if name in encoded:
+            stored.fields[name] = encoded[name]
+    return stored
+
+
+def save_moved_item(keeper: staff.StaffId, identity: str, transform: Callable[[ListItem], ListItem],
+                    fields: frozenset[str]) -> None:
+    """Keep the original text of each field and log entry outside the move."""
+    store = item_store(keeper)
+    with _item_question_lock(store, identity), store.locked():
+        stored = store.read(identity)
+        item = list_records.read_item(store, identity, stored.fields, stored.body)
+        changed = transform(item)
+        if changed == item:
+            return
+        old = _item_text(item).fields
+        encoded = _item_record(changed).fields
+        names = (name for name in fields if old.get(name) != encoded.get(name))
+        body = _moved_text(stored, encoded, names).body
+        if changed.next_step != item.next_step:
+            start = len(list_records.NEXT_STEP_SECTION)
+            body = body[:start] + changed.next_step + body[start + len(item.next_step):]
+        extra = changed.log[len(item.log):]
+        if extra:
+            body += ("\n" if item.log and not body.endswith("\n") else "") + "\n".join(map(_stored_log_line, extra))
+        # The folder stamp makes the next handoff reader rebuild the index once for the whole move.
+        _publish_item(store, changed, record_store.RecordText(stored.fields, body))
+
+
 def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestion) -> None:
     """Add the history of an old record to its item. Each other field of the item stays as it is."""
     store = item_store(keeper)
@@ -4536,10 +4567,8 @@ def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestio
             changed = replace(changed, conversation=registration.conversation,
                               question_registration=update_registration.question_metadata(registration.record))
         # Keep the original format of older fields and log entries.
-        encoded = _item_record(changed).fields
-        for name in ("filed_exchanges", "conversation", "question_registration"):
-            if name in encoded:
-                stored.fields[name] = encoded[name]
+        stored = _moved_text(stored, _item_record(changed).fields,
+                             ("filed_exchanges", "conversation", "question_registration"))
         before = _folder_stamp(store.folder())
         _publish_item(store, changed, stored, first_registration=registration is not None and not item.question_registration)
         if registration is not None:
