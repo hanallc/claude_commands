@@ -1639,7 +1639,7 @@ class ReviewSaveAttempts:
             record, receipt = self._record(attempt)
             if isinstance(receipt, SavedReviewAttempt) and not isinstance(receipt.delivery_outcome, ReviewDeliveryInProgress):
                 if (receipt.delivery_outcome is ReviewDeliveryFailureAbsent.NO_REPORTED_FAILURE or record in self._active
-                        or not isinstance(receipt.response_delivery, ResponseFeedbackDeliveryTarget)):
+                        or isinstance(receipt.response_delivery, ReviewDeliveryRetryAbsent)):
                     return receipt
             if isinstance(receipt, (ReviewSaveAttemptState, RefusedReviewSave)):
                 return receipt
@@ -2038,7 +2038,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if place.startswith(list_page.STUDIO_CARD_PATH + "?"):
                     card = parse_qs(urlsplit(place).query, keep_blank_values=True)
                     if card.keys() == {"body"} and len(card["body"]) == 1:
-                        url = server.review_cache.get().saved_item_url(card["body"][0])
+                        try:
+                            url = server.review_cache.for_page().saved_item_url(card["body"][0])
+                        except review_page.ReviewStarting:
+                            self.review_starting(body=False)
+                            return None
+                        except (OSError, ValueError):
+                            self.html_response(503, change_page.document("<p>The Review page is not available.</p>"))
+                            return None
                         if url:
                             saved = [(key, url if key == "at.studio" else value)
                                      for key, value in parse_qsl(route.query, keep_blank_values=True)]
@@ -3856,7 +3863,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if (route.path == review_page.ATTACHMENT_PATH and fields.keys() in ({"key"}, {"key", "id"})
                     and all(len(values) == 1 for values in fields.values())
                     and self.may_open_document()
-                    and (url := server.review_cache.get().saved_item_url(fields["key"][0]))):
+                    and (url := server.review_cache.for_page().saved_item_url(fields["key"][0]))):
                 if self.is_document_navigation():
                     self.redirect(url)
                 else:
@@ -3868,7 +3875,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     or any(len(values) != 1 for values in fields.values())):
                 raise ValueError("Invalid attachment query.")
             key = fields["key"][0]
-            snapshot = server.review_cache.get()
+            snapshot = server.review_cache.for_page()
             if "list-copy" in fields:
                 copy = fields["list-copy"][0]
                 if not re.fullmatch(r"[0-9a-f]{20}", copy):
@@ -3898,6 +3905,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 content = stream.read(limit + 1)
             if not 0 < len(content) <= limit:
                 raise FileNotFoundError()
+        except review_page.ReviewStarting:
+            self.review_starting(body=True)
+            return None
         except (LookupError, OSError, ValueError):
             self.html_response(404, change_page.document("<p>This attachment is not available.</p>", "Review attachment"))
             return None
@@ -3907,7 +3917,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if body and not self.may_open_document() and self.headers.get("Sec-Fetch-Dest") != "iframe":
             self.json_response(503, {"code": "starting"})
         else:
-            self.html_response(200, change_page.document('<meta http-equiv="refresh" content="2">', "Review"))
+            content = page_frame.reading_view("Review", console.SHELL_TOKENS)
+            self.html_response(200, change_page.document(content, "Review"))
 
     def studio_card_document(self, query: str) -> None:
         """Read the card or inline question for a Studio item."""
@@ -4066,7 +4077,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             if fields.get("view") == [review_page.StudioReportView.LINKED_CARD.value]
                             else review_page.StudioReportView.PAGE)
                     try:
-                        report = server.review_cache.get().studio_report(server.root, fields["report"][0], view=view)
+                        report = server.review_cache.for_page().studio_report(server.root, fields["report"][0], view=view)
                     except review_page.OpenStudioReport as target:
                         self.redirect(target.url)
                     except LookupError:
@@ -4079,6 +4090,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     page = server.studio_document(query)
                 else:
                     page = self.studio_kept_page(query, fields)
+        except review_page.ReviewStarting:
+            self.review_starting(body=fields.get("view") == [review_page.StudioReportView.LINKED_CARD.value])
+            return
         except (OSError, ValueError) as error:
             print(f"review-links studio: {error}", file=sys.stderr)
             self.html_response(503, change_page.document(f"<p>{studio_page.TITLE} page is not available.</p>"))
@@ -6307,7 +6321,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 try:
                     with holds.admission_lock:
                         original_body = self.save_identity(route.path, body, token)
-                        key = holds.request_key(request, self.path, original_body)
+                        key = holds.request_key(request, self.path, body, identity=original_body)
                         if request and request != key:
                             body = self.distinct_action(route.path, body, key)
                             self.rfile = BytesIO(body)
@@ -6335,9 +6349,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         """A new token for the same New item draft keeps its original hold."""
         if path not in NEW_ITEM_PATHS or token is None:
             return body
-        draft = cast(dict[str, object], json.loads(body))
-        del draft["token"]
-        return json.dumps(draft, sort_keys=True).encode()
+        return send_hold.draft_identity(body)
 
     def distinct_action(self, path: str, body: bytes, key: str) -> bytes:
         """Keep the signed prefix of a List request. Give different words their own action receipt."""
@@ -6404,7 +6416,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 if request and not send_hold.valid_hold_id(request):
                     request = ""
                 original = self.save_identity(route.path, body, token)
-                key = server.send_holds.request_key(request, self.path, original)
+                key = server.send_holds.request_key(request, self.path, body, identity=original)
                 if request and key != request:
                     body = self.distinct_action(route.path, body, key)
                 held = server.send_holds.hold(self.path, dict(self.headers.items()), body, 0,
@@ -6577,7 +6589,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     # Keep the hold active until the reply and any refusal writes are complete.
                     _ = answer.enter_context(server.send_holds.answering())
                     with server.send_holds.admission_lock:
-                        key = server.send_holds.request_key(request_id, route.path, original)
+                        key = server.send_holds.request_key(request_id, route.path, body, identity=original)
                         if request_id and request_id != key:
                             body = self.distinct_action(route.path, body, key)
                             if review_attempt:
@@ -6742,6 +6754,8 @@ class StudioWatchStaff:
 
 class StudioSendHolds(send_hold.Holds):
     """Share active holds for picture deletes and Sequence unlinks."""
+
+    new_item_paths: frozenset[str] = NEW_ITEM_PATHS
 
     def __init__(self, folder: Path, replay: send_hold.Replay, *,
                  record_replay: send_hold.RecordHoldReplay = send_hold.replay_response,

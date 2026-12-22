@@ -298,6 +298,34 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertFalse(review_items.on_list(updated['page-owner/C1']))
         self.assertTrue(review_items.on_list(updated['page-owner/C2']))
 
+    def test_failed_first_build_keeps_its_error_until_publication(self) -> None:
+        fresh = review_page.build_snapshot(self.root)
+        retry, release, published = threading.Event(), threading.Event(), threading.Event()
+        cache = review_page.ReviewSnapshotCache(self.root, initialize_on_start=True, start_worker=False,
+                                                on_review_publication=published.set)
+        self.addCleanup(cache.close)
+        first = True
+
+        def build() -> review_page.ReviewSnapshot:
+            nonlocal first
+            if first:
+                first = False
+                raise OSError("First build failed.")
+            retry.set()
+            self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+            return fresh
+
+        with patch.object(cache, "_build_from_stores", side_effect=build):
+            cache.start()
+            try:
+                self.assertTrue(retry.wait(TEST_HANG_GUARD_SECS))
+                with self.assertRaisesRegex(ValueError, "The Review snapshot is not available"):
+                    _ = cache.for_page()
+            finally:
+                release.set()
+            self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
+            self.assertIs(cache.for_page(), fresh)
+
     def test_review_retries_one_failed_build_without_a_second_request(self) -> None:
         reader = studio_cache.SourceWatcher.open()
         if not isinstance(reader, studio_cache.SourceWatcher):
@@ -949,8 +977,18 @@ class ReviewPageTests(ReviewPageFixture):
  const index=JSON.parse(content.querySelector('[data-review-index]').textContent);
  const firstLoad=FIRST_LOAD;
  let version=content.dataset.version,unavailable=firstLoad,recovered=false,bodyReads=0;
+ let firstVersionSignal,checkedIndex=false;
  window.fetch=(url,options)=>{
   const query=new URL(url,location.href).searchParams;
+  if(!firstLoad && version==='unavailable'){
+   if(query.has('index')){
+    check(options.signal!==firstVersionSignal,'The index reused the first timeout.');
+    checkedIndex=true;
+   }else if(query.has('version') && !firstVersionSignal){
+    firstVersionSignal=options.signal;
+    return Promise.resolve(Response.json({code:'starting'},{status:503}));
+   }
+  }
   if(options?.method==='POST') return Promise.resolve(Response.json({
    answer:'question saved',words_saved:true,version,detail_unavailable:true,delivery_pending:false}));
   if(query.has('body')){
@@ -995,6 +1033,7 @@ class ReviewPageTests(ReviewPageFixture):
    await until(()=>!form.dataset.sending && !error()?.hidden,'The confirmed save did not report the display error.');
    unavailable=true;version='unavailable';
    await refresh();
+   check(checkedIndex,'The new version needs a fresh index.');
    // The next refresh can retry once the page marks the failed read.
    await until(()=>bodyReads>=2 && content.querySelector('[data-list-item][data-body-loaded="failed"]'),
     'The refresh did not mark the unavailable body.');

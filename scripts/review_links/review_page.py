@@ -1987,6 +1987,7 @@ class ReviewSnapshotCache:
     _wake: threading.Event = field(default_factory=threading.Event,init=False)
     _stop: threading.Event = field(default_factory=threading.Event,init=False)
     _busy: bool = field(default=False,init=False)
+    _first_build_failed: bool = field(default=False, init=False)
     _initialization_requested: bool = field(default=False,init=False)
     _generation: int = field(default=0,init=False)
     _thread: threading.Thread = field(init=False)
@@ -2026,9 +2027,12 @@ class ReviewSnapshotCache:
         with self._condition:
             if isinstance(self._snapshot, SnapshotUnavailable) and self._thread.is_alive() and self.initialize_on_start:
                 if not self._condition.wait_for(
-                        lambda: isinstance(self._snapshot, ReviewSnapshot) or not (self._busy or self._wake.is_set()),
+                        lambda: isinstance(self._snapshot, ReviewSnapshot) or self._first_build_failed
+                        or not (self._busy or self._wake.is_set()),
                         timeout=0.5):
                     raise ReviewStarting()
+                if self._first_build_failed:
+                    raise ValueError('The Review snapshot is not available.')
         return self.get()
 
     def get(self) -> ReviewSnapshot:
@@ -2481,7 +2485,8 @@ class ReviewSnapshotCache:
                                 self._condition.notify_all()
                                 continue
                 with self._condition:
-                    full_build_requested = full_build_requested or self._wake.is_set()
+                    if self._wake.is_set():
+                        full_build_requested = True
                     if isinstance(snapshot, SnapshotUnavailable) and not self._initialization_requested:
                         continue
                     if isinstance(snapshot, ReviewSnapshot) and not (moved or full_build_requested or retry_build):
@@ -2498,6 +2503,7 @@ class ReviewSnapshotCache:
                         self._request_check()
                         continue
                     self._snapshot = fresh
+                    self._first_build_failed = False
                     retry_build = False
                     full_build_requested = False
                     # The Review version excludes linked detail copies. Studio checks its own reads.
@@ -2505,6 +2511,9 @@ class ReviewSnapshotCache:
                     self._condition.notify_all()
                 last_failure = None
             except Exception as error:
+                with self._condition:
+                    if isinstance(self._snapshot, SnapshotUnavailable):
+                        self._first_build_failed = True
                 failure = ' '.join(str(error).splitlines())
                 if failure != last_failure:
                     logging.getLogger(__name__).warning('Review snapshot update: %s', failure)
@@ -5845,10 +5854,10 @@ async function refreshReview(current,pauseForTyping){
  const hasOpenDraft=()=>Boolean(recordDetails(view.openItem)?.querySelector(
   '[data-review-feedback-retry],[data-review-saved-draft]'));
  const canApply=()=>!pendingSaves.size && !dateTimePickerOpen(document) && !hasOpenDraft() && current();
- const options={cache:'no-store',signal:reviewRequestSignal()};
+ const options=()=>({cache:'no-store',signal:reviewRequestSignal()});
  const delivery=view.deliveryRequest(),query=new URLSearchParams({version:'1'});
  if(delivery) query.set('delivery',delivery.delivery);
- const response=await reviewFetch(location.pathname+'?'+query,options);
+ const response=await reviewFetch(location.pathname+'?'+query,options());
  if(!response.ok) throw new Error('HTTP '+response.status);
  const version=await response.json();
  const pause=pauseForTyping();
@@ -5874,7 +5883,7 @@ async function refreshReview(current,pauseForTyping){
    content.dispatchEvent(new Event('review-refreshed'));return version.facts;
   },canApply,pauseForTyping);
  }
- const fresh=await reviewFetch(location.pathname+'?'+new URLSearchParams({index:'1',version:version.version,'for-you':'1'}),options);
+ const fresh=await reviewFetch(location.pathname+'?'+new URLSearchParams({index:'1',version:version.version,'for-you':'1'}),options());
  if(!fresh.ok) throw new Error('HTTP '+fresh.status);
  const payload=await fresh.json();
  if(!current() || !currentReviewSnapshot(payload.facts)) return;

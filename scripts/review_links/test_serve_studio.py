@@ -769,6 +769,11 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                          [[serve.LIST_STOP_WAIT]])
 
     def test_a_list_stop_accepts_a_new_token_for_the_same_draft_once(self) -> None:
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                self.check_draft_token(legacy)
+
+    def check_draft_token(self, legacy: bool) -> None:
         case, recipient, body = self.held_new_item()
         self.server.verified_tailscale_address = "127.0.0.1"
         _ = write_config_fixture(conf.path("review_links"), "page_request_timeout_seconds=1\n")
@@ -778,9 +783,18 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         with (patch.object(self.server, "review_cache", cache),
               patch.object(self.server, "delivery_status", case.status), capture_sender("send_message") as send):
             with self.list_stop():
+                if legacy:
+                    # Main stores the complete body before the browser loses its reply.
+                    host = f"127.0.0.1:{self.port}"
+                    saved_headers = {"Host": host, "Origin": f"http://{host}", "Content-Type": "application/json"}
+                    old = self.server.send_holds.hold(
+                        review_page.NEW_ITEM_PATH, saved_headers, body, 0,
+                        request_id=headers[send_hold.REQUEST_HEADER], token_checked=True)
+                    self.assertEqual(old["hold"], headers[send_hold.REQUEST_HEADER])
                 status, _, first = self.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=headers)
                 self.assertEqual(status, 202, first)
-                _ = self.enterContext(patch.object(self.server, "new_item_token", "new token"))
+                self.assertEqual(first["hold"], headers[send_hold.REQUEST_HEADER])
+                _ = self.enterContext(patch.object(self.server, "new_item_token", secrets.token_urlsafe(32)))
                 for path in serve.NEW_ITEM_PATHS:
                     self.assertEqual(self.held_http("POST", path, body)[::2], (
                         403, {"code": "stale_token", "error": serve.STALE_NEW_ITEM_TOKEN}))
@@ -794,6 +808,8 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 assert isinstance(result, send_hold.HeldResponse)
                 self.assertEqual(result.status, 200, result.body)
             self.finish_new_item_posts()
+            status, _, repeated = self.held_http("POST", review_page.NEW_ITEM_PATH, fresh, headers=headers)
+            self.assertEqual(status, 200, repeated)
             self.assertEqual(len(investigation.records(recipient.id)), 1)
             send.assert_called_once()
 
@@ -1661,6 +1677,18 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 waiting = self.request(review_page.PAGE_PATH + "?show=open")
                 self.assertEqual(waiting.status, 200)
                 self.assertIn(b'http-equiv="refresh" content="2"', waiting.body)
+                self.assertIn("Reading…", waiting.body.decode())
+                card = list_page.STUDIO_CARD_PATH + "?" + urlencode({"body": key})
+                attachment = review_page.ATTACHMENT_PATH + "?" + urlencode({"key": key, "id": "000000000001"})
+                report = studio_page.PAGE_PATH + "?" + urlencode({"report": key})
+                frame = "/console/?" + urlencode({"page": "studio", "at.studio": card})
+                for path in (frame, attachment, report):
+                    response = self.request(path, headers=DOCUMENT_NAVIGATION)
+                    self.assertEqual(response.status, 200, path)
+                    self.assertIn(b'http-equiv="refresh" content="2"', response.body)
+                for path in (attachment, report + "&view=linked-card", card):
+                    response = self.request(path)
+                    self.assertEqual((response.status, json.loads(response.body)), (503, {"code": "starting"}))
                 for query in ("index=1", "version=1", urlencode({"body": key}), urlencode({"filed": key})):
                     result = self.request(review_page.PAGE_PATH + "?" + query)
                     self.assertEqual((result.status, json.loads(result.body)), (503, {"code": "starting"}))
@@ -3886,6 +3914,37 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
             for _ in range(2):
                 self.assertEqual(self.review_save_report(form, attempt, 'The save reply was lost.'), saved)
         self.assertEqual(len(self.save_alerts), 0 if sent else 1)
+
+    def test_lost_result_keeps_the_sender_outcome_and_clears_a_stale_failure(self) -> None:
+        case = self.review_fixture(changes=1)
+        question = case.question()
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        for action, row in (("works", "page-owner/C1"), ("later", question)):
+            with self.subTest(action=action):
+                form = case.card_body(cache.get(), row, action, "Keep these notes.")
+                if action == "later":
+                    form += "&later=2099-12-02T18%3A30"
+                delivery = cache.save(form, case.status).delivery
+                assert isinstance(delivery, change_page.MessageDelivery)
+                kept = change_page.DeliveryUnconfirmed(held=True, kept=True)
+                expected = kept if action == "works" else change_page.DeliveryConfirmed()
+                with (patch.object(change_page, "send_to_staff", return_value=expected),
+                      patch.object(case.status, "record_result_locked", side_effect=OSError("Disk full."))):
+                    self.assertEqual(change_page.deliver_with_outcome(delivery, case.status), expected)
+                intents = case.status.slots(delivery.page, delivery.row).intents()
+                self.assertIn(delivery.attempt, [intent.attempt for intent in intents])
+                if action == "later":
+                    attempt = secrets.token_hex(16)
+                    target = serve.SavedReviewDelivery(delivery.page.review_list, delivery.row)
+                    stale = serve.SavedReviewAttempt(True, delivery_id=delivery.attempt, response_delivery=target,
+                        delivery_outcome=serve.ReviewDeliveryFailure("The reply was lost.", attempt))
+                    self.server.review_attempts.record_delivery(attempt, stale)
+                    case.status.record(delivery)
+                    reopened = serve.ReviewSaveAttempts(self.server.review_attempts.folder)
+                    result = reopened.outcome(attempt, case.status)
+                    assert isinstance(result, serve.SavedReviewAttempt)
+                    self.assertEqual(result.reply_fields(), {"words_saved": True})
 
     def test_review_restart_after_native_result_loss(self) -> None:
         for sent, receipt_fails in ((True, False), (True, True), (False, False)):

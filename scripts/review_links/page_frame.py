@@ -516,6 +516,22 @@ def warning_box(words: str) -> str:
     return f'<div class="page-warning" role="alert" data-page-warning><b>Warning</b><span>{html.escape(words)}</span></div>'
 
 
+def reading_view(text: str, shell_tokens: str) -> str:
+    """Show the frame status until the browser can open the same address."""
+    return ('''<meta http-equiv="refresh" content="2"><style>''' + shell_tokens + '''
+:root{scrollbar-gutter:auto}
+body{--bg:var(--page);--ink:var(--text);--ink-2:var(--muted)}
+body main{display:grid;place-content:center;justify-items:center;min-height:100dvh;padding:0}
+main .page-title{margin:0 0 16px}
+main .page-status{margin:0}
+main .page-status>span.page-status-state{gap:10px}
+.page-status-state [data-status-word]{font-weight:400;color:var(--ink-2)}
+</style>''' + f'<h1 class="page-title">{html.escape(text)}</h1>'
+            + '<p class="page-status" data-state="Reading" role="status"><span class="page-status-state">'
+            + '<span data-status-icon="Reading">' + icon_svg("loader-circle") + '</span>'
+            + '<span data-status-word>Reading…</span></span></p>')
+
+
 def title(text: str, page: str, version: str = "", *, status_companion: str = "",
           frozen_controls: str = "", status_options: Mapping[str, object] | None = None, warning: str = "") -> str:
     """Build the warning box, the title, refresh status, and optional frozen controls."""

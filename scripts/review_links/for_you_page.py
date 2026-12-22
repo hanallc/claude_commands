@@ -711,7 +711,8 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
   drawCards();
   let saved=false;
   try{
-   const response=await fetch(reviewPath+'?'+query,{cache:'no-store',signal:AbortSignal.timeout(pageRequestSeconds()*1000)});
+   const signal=()=>AbortSignal.timeout(pageRequestSeconds()*1000);
+   const response=await readReviewPage(reviewPath+'?'+query,{cache:'no-store',signal:signal()},signal);
    if(!response.ok) throw new Error('This question is no longer available.');
    const template=document.createElement('template');
    template.innerHTML=await response.text();

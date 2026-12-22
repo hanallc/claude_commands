@@ -4146,10 +4146,12 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
     try:
         status.record(delivery, result, alerts=alerts)
     except (OSError, ValueError) as error:
-        if confirm is not isinstance(result, FailedDelivery):
+        if isinstance(result, FailedDelivery) and not confirm:
             raise
         print(f"review-links delivery result {delivery.row}: {error}", file=sys.stderr)
         # Recovery uses the same message key for the saved intent.
+        if kept and not isinstance(result, FailedDelivery):
+            return DeliveryUnconfirmed(held=True, kept=True)
         return result if isinstance(result, FailedDelivery) else DeliveryConfirmed()
     if alerts:
         status.send_pending_alerts(status.closeout_path(delivery.page, delivery.row))

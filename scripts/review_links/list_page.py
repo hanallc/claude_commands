@@ -8954,7 +8954,7 @@ const changeCards=key=>document.querySelectorAll('[data-studio-change="'+CSS.esc
 ''' + page_frame.DETAIL_END_SCRIPT + r'''
 const studioDetailFailure='The item could not load. Close and open it to try again.';
 async function readStudioDetail(url,unavailable='The item is unavailable.'){
- const response=await fetch(url,{cache:'no-store',signal:listRequestSignal()});
+ const response=await readReviewPage(url,{cache:'no-store',signal:listRequestSignal()},listRequestSignal);
  if(!response.ok) throw new Error(unavailable);
  return await readCompleteDetail(response,unavailable);
 }

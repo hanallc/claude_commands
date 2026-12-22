@@ -604,10 +604,11 @@ document.querySelector('[data-refusal-answer="Keep it"]').click();
                 probe = r"""
 const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
 const card=cards.querySelector('[data-stop-refusal]'), fetchPage=window.fetch.bind(window);
-let release;
+let release,reads=0;
 const answer=new Promise(resolve=>release=resolve);
 window.fetch=async(url,options)=>{
  if(typeof url==='string' && url.includes('view=studio-inline')){
+  if(++reads===1) return Response.json({code:'starting'},{status:503});
   await answer;
   return new Response('',{status:404});
  }
@@ -625,14 +626,14 @@ release();
 function finish(){
  clearTimeout(timer);observer.disconnect();
  const status=card.querySelector('[data-refusal-status]');
- done({press,hidden:card.hidden,status:status.hidden ? null : status.textContent,
+ done({reads,press,hidden:card.hidden,status:status.hidden ? null : status.textContent,
   enabled:!choice.disabled,title:card.querySelector('h2').textContent});
 }
 """
                 result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                 {"args": [], "script": probe}))
                 self.assertEqual(result["value"], {
-                    "press": {"hidden": True, "count": "0 things need you", "chip": "0"}, "hidden": False,
+                    "reads": 2, "press": {"hidden": True, "count": "0 things need you", "chip": "0"}, "hidden": False,
                     "status": "This question is no longer available.", "enabled": True,
                     "title": "Move the file?",
                 })
@@ -920,6 +921,15 @@ section.querySelector('[data-go-box-form="go"] button').click();
                     return response["value"]
 
                 opening = r"""
+const originalFetch=window.fetch;
+let starting=true;
+window.fetch=async(url,options)=>{
+ if(starting && String(url).includes('/studio/card?') && String(url).includes('body=')){
+  starting=false;
+  return Response.json({code:'starting'},{status:503});
+ }
+ return originalFetch(url,options);
+};
 const done=arguments[0], link=document.querySelector('[data-stops-now] .stop-number a');
 const dialog=document.querySelector('[data-list-review-dialog]');
 const overlay=dialog.querySelector('[data-list-linked-overlay]');
@@ -929,7 +939,8 @@ function check(){
  const form=overlay.querySelector('[data-studio-question-card] [data-review-form]');
  if(!dialog.open || !form?.querySelector('[data-refusal-answer="Keep it"]')) return;
  clearTimeout(timer);observer.disconnect();
- done({open:dialog.open,item:overlay.querySelector('[data-list-item]')?.dataset.key ?? ''});
+ window.fetch=originalFetch;
+ done({retried:!starting,open:dialog.open,item:overlay.querySelector('[data-list-item]')?.dataset.key ?? ''});
 }
 observer.observe(dialog,{subtree:true,childList:true,attributes:true});
 link.focus();
@@ -937,7 +948,7 @@ link.click();
 check();
 """
                 expected = parse_qs(urlsplit(row.question_href).fragment)["item"][0]
-                self.assertEqual(run(opening), {"open": True, "item": expected})
+                self.assertEqual(run(opening), {"retried": True, "open": True, "item": expected})
                 escape = r"""
 const done=arguments[0], dialog=document.querySelector('[data-list-review-dialog]');
 const link=document.querySelector('[data-stops-now] .stop-number a');
@@ -948,7 +959,7 @@ document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',b
 """
                 self.assertEqual(run(escape), {"closed": True, "focus": True,
                                                "location": page_frame.STUDIO_PAGE_PATH, "show": "needs-me"})
-                self.assertEqual(run(opening), {"open": True, "item": expected})
+                self.assertEqual(run(opening), {"retried": True, "open": True, "item": expected})
                 submit = r"""
 const done=arguments[0], dialog=document.querySelector('[data-list-review-dialog]');
 const form=dialog.querySelector('[data-studio-question-card] [data-review-form]');

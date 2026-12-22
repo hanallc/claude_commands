@@ -67,11 +67,15 @@ SCRIPT = r'''window.saveOutbox || (() => {
      code=reply?.code;
      if(stage==='post' && response.status===403 && code==='stale_token' &&
         ['/console/review/new-item','/console/studio/new-item'].includes(entry.path)){
-      const fresh=await fetch(entry.path,{cache:'no-store',signal:AbortSignal.timeout(entry.timeout)});
+      const draft=JSON.parse(entry.body);
+      const query=draft.page ? '?'+new URLSearchParams({page:draft.page}) : '';
+      const fresh=await fetch(entry.path+query,{cache:'no-store',signal:AbortSignal.timeout(entry.timeout),
+       headers:{'X-New-Item-Route':'producer'}});
       if(fresh.ok){
-       const {token}=await fresh.json();
-       const draft=JSON.parse(entry.body);
+       const {token,recipients}=await fresh.json();
        if(!token || draft.token===token) return response;
+       if(draft.recipient_id && !recipients?.some(row=>row.id===draft.recipient_id &&
+          (draft.kind!=='proposal' || row.proposal))) return response;
        draft.token=token;
        options.body=entry.body=JSON.stringify(draft);
        update(entry);

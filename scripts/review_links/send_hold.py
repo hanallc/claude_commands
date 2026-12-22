@@ -242,6 +242,16 @@ def _digest(path: str, body: bytes) -> str:
     return hashlib.sha256(path.encode() + b"\0" + body).hexdigest()
 
 
+def draft_identity(body: bytes) -> bytes:
+    """Ignore a renewed token when the server compares New item drafts."""
+    try:
+        draft = cast(dict[str, object], json.loads(body))
+        del draft["token"]
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return body
+    return json.dumps(draft, sort_keys=True).encode()
+
+
 def released_file(response: HeldResponse) -> ReleasedFile:
     saved: ReleasedFile = {"state": "released", "status": response.status, "content_type": response.content_type,
                            "body": base64.b64encode(response.body).decode("ascii"), "released_at": time.time()}
@@ -394,7 +404,25 @@ class Holds:
             self._write(request_id, {"state": "joined", "hold": hold_id, "joined_at": time.time()})
         return self._held_fields(hold_id)
 
-    def request_key(self, request: str, path: str, body: bytes) -> str:
+    new_item_paths: frozenset[str] = NO_TRACKED_PATHS
+
+    def _matches_request(self, existing: HoldFile, path: str, body: bytes, digest: str) -> bool:
+        previous = existing.get("digest")
+        if previous == digest:
+            return True
+        # Main hashed the complete body. Only an unfinished hold still has its original token.
+        if path in self.new_item_paths and previous == _digest(path, body):
+            return True
+        if existing["state"] == "pending" or existing["state"] == "applying":
+            original = base64.b64decode(existing["body"])
+            if existing["path"] == path and path in self.new_item_paths:
+                if _digest(path, draft_identity(original)) == digest:
+                    return True
+            if not previous:
+                previous = _digest(existing["path"], original)
+        return not previous or previous == digest
+
+    def request_key(self, request: str, path: str, body: bytes, *, identity: bytes = b"") -> str:
         """Choose the hold before the server reserves an action receipt."""
         if not request:
             return new_hold_id()
@@ -402,11 +430,8 @@ class Holds:
             existing = self._active.get(request) or self._existing(request)
             if existing is BadFile.UNREADABLE or existing["state"] in ("closing", "joined"):
                 return request
-            previous = existing.get("digest")
-            if not previous and (existing["state"] == "pending" or existing["state"] == "applying"):
-                previous = _digest(existing["path"], base64.b64decode(existing["body"]))
-            digest = _digest(path, body)
-            if previous and previous != digest:
+            digest = _digest(path, identity or body)
+            if not self._matches_request(existing, path, body, digest):
                 return hashlib.sha256((request + digest).encode()).hexdigest()[:24]
             return request
 
@@ -481,10 +506,7 @@ class Holds:
                     saved["due"] = time.time()
                     seconds = 0
                     break
-                previous = existing.get("digest")
-                if not previous and (existing["state"] == "pending" or existing["state"] == "applying"):
-                    previous = _digest(existing["path"], base64.b64decode(existing["body"]))
-                if not previous or previous == digest:
+                if self._matches_request(existing, path, body, digest):
                     if hold_id not in self._active and existing["state"] == "pending":
                         try:
                             sync_folder(self._folder)
@@ -894,7 +916,12 @@ class Holds:
         target = self._targets[hold_id]
         released.update(item=target.item, action=target.action)
         saved = self._active[hold_id]
-        released["digest"] = saved.get("digest") or _digest(saved["path"], base64.b64decode(saved["body"]))
+        digest = saved.get("digest")
+        if saved["path"] in self.new_item_paths:
+            original = base64.b64decode(saved["body"])
+            if not digest or digest == _digest(saved["path"], original):
+                digest = _digest(saved["path"], draft_identity(original))
+        released["digest"] = digest or _digest(saved["path"], base64.b64decode(saved["body"]))
         try:
             self._write(hold_id, released)
         except OSError as error:
