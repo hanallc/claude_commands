@@ -6190,16 +6190,22 @@ class Ledger:
         return frozenset(ReservedPath(entry["path"], ReservationRole.WIDENED) for entry in ticket["widened"])
 
     def _pipeline_history(self, **inputs: object) -> object:
-        request = {"operation": "pipeline", "repo": str(self.repo), **inputs}
         command = ("cargo-style", "ticket-work")
         try:
-            command = (str(style_reader.reader_binary(use="ticket")), "ticket-work")
-            result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, check=False)
+            if _rule_request.in_setup():
+                reply = _rule_request.read("pipeline", repo=str(self.repo), **inputs)
+            else:
+                command = (str(style_reader.reader_binary(use="ticket")), "ticket-work")
+                request = {"operation": "pipeline", "repo": str(self.repo), **inputs}
+                result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, check=False)
+                if result.returncode:
+                    raise GitReadFailed(command, result.returncode, result.stderr.strip())
+                return cast(object, json.loads(result.stdout))
         except (OSError, style_reader.ReaderError) as error:
             raise GitReadFailed(command, -1, str(error)) from error
-        if result.returncode:
-            raise GitReadFailed(command, result.returncode, result.stderr.strip())
-        return cast(object, json.loads(result.stdout))
+        if "refusal" in reply:
+            raise GitReadFailed(command, 2, text(reply["refusal"]))
+        return reply["result"]
 
     def _pipeline_snapshot(self, pair: dict[str, object]) -> None:
         """Capture local work only for a branch that the unit has checked out."""
@@ -6812,8 +6818,6 @@ class Ledger:
                 raise LedgerError(f"{ticket['id']}: unit {ticket['unit']} already has {held['id']} in state {held['state']}")
         if target == "merged":
             waiting = self._ticket_merge_predecessors(ticket)
-            if self._ticket_writer is not None:
-                return bool(_decision(self._ticket_writer, "pipeline-predecessors", ticket["id"], waiting))
             if waiting:
                 raise LedgerError(f"{ticket['id']}: waiting for predecessor {waiting[0]} to merge")
         return False
@@ -6822,12 +6826,6 @@ class Ledger:
         """Read the assigned-ticket limit from the unit's production document."""
         row = self.unit_row(unit)
         parent = self.staff_resolver().record.parent_of(row)
-        if self._ticket_writer is not None:
-            path = str(parent.doc.path) if parent is not None and isinstance(parent.doc, (staff.LiveDoc, staff.WrappedDoc)) else None
-            result = json_object(_decision(self._ticket_writer, "pipeline-capacity", row.name, path))
-            if "error" in result:
-                raise style_config.StyleConfigError(text(result["error"]))
-            return style_config.read_config(Path(text(result["path"]))).assignment(row.name).open_tickets
         if parent is None or not isinstance(parent.doc, (staff.LiveDoc, staff.WrappedDoc)):
             raise style_config.StyleConfigError(f"{row.name}: no parent production document")
         return style_config.read_config(parent.doc.path).assignment(row.name).open_tickets
@@ -7391,11 +7389,6 @@ class Ledger:
 
     def skip_refused_ticket(self, id: str, reason: str) -> None:
         """Release a refused queued ticket and report its reason."""
-        if self._ticket_writer is not None:
-            plan = json_object(_decision(self._ticket_writer, "pipeline-refill", id, reason))
-            self.ticket_drop(id, queued_only=bool(plan["queued_only"]))
-            print(text(plan["message"]))
-            return
         self.ticket_drop(id, queued_only=True)
         print(f"skipped {id}: {reason}")
 

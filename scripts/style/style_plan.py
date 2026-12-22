@@ -1389,26 +1389,6 @@ def _publication_command(repo: Path) -> Generator[style_ledger.Ledger]:
         raise style_ledger.CheckCouldNotRun(str(error)) from error
 
 
-@contextmanager
-def _source_check() -> Generator[Callable[[dict[str, object]], bool] | None]:
-    """Use the ticket extension for immutable source facts outside the ledger transaction."""
-    if style_config.ticket_source() is style_config.ReaderSource.PYTHON:
-        yield None
-        return
-    with closing(sqlite3.connect(":memory:")) as connection:
-        writer = style_reader.TicketWriter(connection)
-
-        def check(request: dict[str, object]) -> bool:
-            row = cast(tuple[str], writer.connection.execute(
-                "SELECT style_ticket_write('decide-checkpoint', ?)", (json.dumps([request]),)).fetchone())
-            reply = cast(dict[str, object], json.loads(row[0]))
-            if "refused" in reply:
-                raise style_ledger.LedgerError(str(reply["refused"]))
-            return bool(reply["result"])
-
-        yield check
-
-
 def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: str, *, session_dir: str = "") -> None:
     """Allow paths outside the findings of an approved proposal ticket, and print the ticket's widened paths."""
     with _publication_command(repo) as ledger:
@@ -1776,17 +1756,13 @@ def checkpoint_source(ledger: style_ledger.Ledger, repo: Path, ticket: style_led
 def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str, message: str) -> str:
     """Publish the gated candidate and release its reservation before another publication."""
     repo = repo.resolve()
-    with _publication_command(repo) as ledger, _source_check() as check:
+    with _publication_command(repo) as ledger:
         with publication_lock(repo):
             _ = recover_publication(repo, ledger)
             ticket = ledger.ticket_get(ticket_id)
             ledger.check_blocked_needs(ticket)
             checked_plan = ledger.open_ticket_reservation(ticket)
-            if check is not None:
-                published = check({"published": ticket["state"]})
-            else:
-                published = ticket["state"] == "checkpointed"
-            if published:
+            if ticket["state"] == "checkpointed":
                 return ticket["checkpoint"]
             ledger.check_ticket_pipeline(ticket_id)
             isolated = isolated_ticket_source(ledger, ticket)
@@ -1809,16 +1785,10 @@ def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str
             _ = recover_publication(repo, ledger)
             current = ticket_snapshot(ledger, ticket, repo) if isolated else style_footprint.worktree_commit(repo)
             head = git(repo, "rev-parse", "HEAD").strip()
-            if check is not None:
-                _ = check({"source": [parent, head]})
-                actual_tree = git(repo, "rev-parse", current + "^{tree}").strip()
-                tree = git(repo, "rev-parse", snapshot + "^{tree}").strip()
-                _ = check({"source": [tree, actual_tree]})
-            else:
-                if (head != parent or git(repo, "rev-parse", current + "^{tree}").strip()
-                        != git(repo, "rev-parse", snapshot + "^{tree}").strip()):
-                    raise style_ledger.LedgerError("ticket source changed during verification; repeat checkpoint")
-                tree = git(repo, "rev-parse", snapshot + "^{tree}").strip()
+            if (head != parent or git(repo, "rev-parse", current + "^{tree}").strip()
+                    != git(repo, "rev-parse", snapshot + "^{tree}").strip()):
+                raise style_ledger.LedgerError("ticket source changed during verification; repeat checkpoint")
+            tree = git(repo, "rev-parse", snapshot + "^{tree}").strip()
             made = subprocess.run(["git", "-C", str(repo), "commit-tree", tree, "-p", parent],
                                   input=message, text=True, capture_output=True, check=False)
             if made.returncode:
