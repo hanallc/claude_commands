@@ -171,21 +171,17 @@ class FastTrackTests(FastTrackFixture):
         self.assert_refused(self.fast_track(path), "refused path")
 
 
-if __name__ == "__main__":
-    _ = unittest.main()
-
-
 @final
 class PatchTests(unittest.TestCase):
-    repo: Path
-    runner: fast_track.GitRunner
+    repo: Path = Path()
+    runner: fast_track.GitRunner = fast_track.GitRunner()
 
     @override
     def setUp(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         env = fixture_git_environment(root)
         env["FAST_TRACK_STATE_DIR"] = str(root / "state")
-        _ = self.enterContext(patch.dict(os.environ, env, clear=True))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, env, clear=True)))
         self.repo = root / "repo"
         self.runner = fast_track.GitRunner()
         _ = self.runner.git(root, "init", "--quiet", "repo")
@@ -246,3 +242,7 @@ class PatchTests(unittest.TestCase):
             }
             with self.subTest(setting=key), patch.dict(os.environ, settings):
                 self.assertEqual(fast_track.patch_for(self.runner, folder, paths), expected)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()
