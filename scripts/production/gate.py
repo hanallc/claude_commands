@@ -4893,8 +4893,12 @@ def _run_types_only(args: GateArguments, repo: Path, target: Callable[[], GateTa
 
     def run_types(assigned: GateTarget) -> GateRun:
         try:
+            job = args.gate_job
+            if isinstance(assigned, AwsGateAssignment):
+                with suppress(OSError, ValueError, LookupError):
+                    job = aws_test_job(args, admission_records.request_owner(str(repo)))
             return run_gate_suites(repo, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
-                                   full=True, gate_job=args.gate_job, target=assigned,
+                                   full=True, gate_job=job, target=assigned,
                                    types_only=True, daily_limit=daily_limit_scope(args.daily_limit_words))
         except (GatePlacementIncomplete, NightlyTypeCheckNotRun):
             raise
@@ -5800,6 +5804,34 @@ def _caller_address(session_id: str) -> str:
     return f"codex:{session_id}" if session_id == os.environ.get("CODEX_THREAD_ID") else f"session:{session_id}"
 
 
+def aws_staff_name(caller: admission_records.QueueCaller | admission_records.OwnerNotGiven) -> str:
+    """Use the staff list to confirm the name for the cost report."""
+    from scripts.production import staff
+
+    if isinstance(caller, admission_records.OwnerNotGiven):
+        return ""
+    members = admission_records.queue_staff()
+    if not isinstance(members, staff.StaffSnapshot):
+        return ""
+    for reference in (caller.session_id, os.environ.get("BUILDLOG_OWNER_STAFF_ID", ""), caller.name):
+        member = members.resolve_member_reference(reference)
+        if isinstance(member, staff.StaffRow):
+            owner = members.parent_of(member) if member.kind == "worker" else member
+            return owner.name if owner else ""
+    return ""
+
+
+def aws_test_job(args: GateArguments, caller: admission_records.QueueCaller | admission_records.OwnerNotGiven) -> StepJob | GateJobNotRecorded:
+    """Add the caller to the AWS record after the queue checks the command."""
+    from scripts.buildlog.aws_costs import recorded_unit
+
+    job = args.gate_job
+    if not isinstance(job, StepJob):
+        return job
+    name = job.unit or caller.unit or aws_staff_name(caller)
+    return replace(job, unit=recorded_unit(name), branch=job.branch or args.merge_branch or args.unit_branch)
+
+
 def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:
     from scripts.copies import copies
     try:
@@ -5811,12 +5843,18 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
             else:
                 owner = copies.source_owner(repo)
             _ = cleanup.enter_context(gate_recovery(repo))
+            job = args.gate_job
+            if isinstance(target, AwsGateAssignment):
+                with suppress(OSError, ValueError, LookupError):
+                    aws_caller = (admission_records.request_owner(str(repo))
+                                  if isinstance(caller, admission_records.OwnerNotGiven) else caller)
+                    job = aws_test_job(args, aws_caller)
             _ = cleanup.enter_context(admission_records.default_owner(
                 owner if isinstance(caller, admission_records.OwnerNotGiven) else ""))
             fail_fast = GATE_FAIL_FAST.set(args.fail_fast)
             try:
                 result = run_gate_suites(repo, module_time_limit_s=args.module_time_limit_s, full=args.full,
-                                         mode=mode, gate_job=args.gate_job, target=target, named=args.modules,
+                                         mode=mode, gate_job=job, target=target, named=args.modules,
                                          daily_limit=daily_limit_scope(args.daily_limit_words), imports=args.imports)
             finally:
                 GATE_FAIL_FAST.reset(fail_fast)
