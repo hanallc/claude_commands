@@ -31,7 +31,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar, copy_context
@@ -902,12 +902,14 @@ def fetch_queued_commit(destination: str, line: str) -> str:
     return ""
 
 
-def request_from(args: argparse.Namespace) -> MergeRequest:
-    bump = user_bump(args)
-    record = staff.snapshot()
-    production = read_production(cast(str, args.production), record)
-    name = cast(str, args.unit)
-    selected, parent, rows, main_checkout, work = _checkpoint_staff(production, name, record, cast(str, args.hash))
+class _RequestUnits(NamedTuple):
+    unit: Unit
+    units: tuple[Unit | UnitUnavailable, ...]
+    parent: Production | StaffParentIsDestination
+
+
+def _staff_units(production: Production, name: str, record: staff.StaffSnapshot, commit: str) -> _RequestUnits:
+    selected, parent, rows, main_checkout, work = _checkpoint_staff(production, name, record, commit)
     parent_production = read_production(parent) if parent is not None else StaffParentIsDestination()
     resolver = session_staff.RowResolver(record)
     unit = unit_from_row(selected, resolver)
@@ -917,6 +919,23 @@ def request_from(args: argparse.Namespace) -> MergeRequest:
         unit = unit._replace(worktree=work.path, branch=work.branch)
     units = (unit, *(unit_from_row(row, resolver) for row in rows
                      if row.id != selected.id and worktree_in_repo(row, main_checkout)))
+    return _RequestUnits(unit, units, parent_production)
+
+
+def _finished_member_units(production: Production, name: str) -> _RequestUnits:
+    """The unit of a group member that merged or went back. The unit can retire while its group runs (List 5994)."""
+    unit = Unit(unit_names.name(name), unit_config.StandbyPlan(), production.checkout, production.merge_branch,
+                production.owner.id)
+    return _RequestUnits(unit, (), StaffParentIsDestination())
+
+
+def request_from(args: argparse.Namespace, *, finished: bool = False) -> MergeRequest:
+    bump = user_bump(args)
+    record = staff.snapshot()
+    production = read_production(cast(str, args.production), record)
+    name = cast(str, args.unit)
+    unit, units, parent_production = (_finished_member_units(production, name) if finished
+                                      else _staff_units(production, name, record, cast(str, args.hash)))
     policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))))
     if cast(bool, args.cancel_prior) and isinstance(policy.push, GitPush):
         raise Refusal("--cancel-prior applies only to Push: validate_and_push")
@@ -6347,7 +6366,8 @@ def _restore_group_batch(batch: _GroupBatch, group: merge_group_record.GroupReco
     daily_words = next((scope.words for request in batch.requests.values() for command in request.merge_tests
                         if isinstance(scope := command_daily_limit(command), OutsideDailyLimit)), "")
     requests = tuple(_batch_request(member.line, group.group_id, group.pinned.production, daily_words,
-                                    saved_commit=member.row.commit) for member in group.members)
+                                    saved_commit=member.row.commit, finished=member.row in group.finished_rows)
+                     for member in group.members)
     restored = _group_batch(batch.production, resolve_batch_checkpoints(requests))
     if tuple(restored.requests) != saved.rows:
         raise Refusal(f"The saved arguments do not match the checkpoints of group {group.group_id}.")
@@ -6900,7 +6920,7 @@ def require_unit_arguments(parser: argparse.ArgumentParser, args: argparse.Names
 
 
 def _batch_request(line: str, source: str, production: str, daily_limit_words: str, *,
-                   saved_commit: str | None = None) -> MergeRequest:
+                   saved_commit: str | None = None, finished: bool = False) -> MergeRequest:
     words = shlex.split(line)
     parser = checkpoint_parser(batch_item=True, saved_item=saved_commit is not None)
     args = parser.parse_args(words)
@@ -6911,12 +6931,13 @@ def _batch_request(line: str, source: str, production: str, daily_limit_words: s
     require_unit_arguments(parser, args)
     if saved_commit is not None:
         args.hash = saved_commit
-    return request_from(args)._replace(batch_argument_line=shlex.join(words))
+    return request_from(args, finished=finished)._replace(batch_argument_line=shlex.join(words))
 
 
-def batch_requests(path: Path, production: str, daily_limit_words: str) -> tuple[MergeRequest, ...]:
-    """Read all item arguments before any batch merge starts."""
-    requests = tuple(_batch_request(line, f"{path}:{number}", production, daily_limit_words)
+def batch_requests(path: Path, production: str, daily_limit_words: str, *,
+                   finished: Collection[str] = ()) -> tuple[MergeRequest, ...]:
+    """Read all item arguments before any batch merge starts. finished holds the lines of the finished group members."""
+    requests = tuple(_batch_request(line, f"{path}:{number}", production, daily_limit_words, finished=line in finished)
                      for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if line.strip())
     if not requests:
         raise Refusal("the batch file has no items")
