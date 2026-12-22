@@ -42,6 +42,21 @@ class WatchState:
     message_sent: bool = False
 
 
+@dataclass(frozen=True)
+class NonDirector:
+    checked_at: float
+
+    def active(self, now: float, span: int) -> bool:
+        return 0 <= now - self.checked_at < span
+
+
+type SessionState = WatchState | NonDirector
+
+
+class WatchAction(Enum):
+    DISCARD_EDITS = "role unconfirmed at the edit limit"
+
+
 def _record(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         raise ValueError("expected a JSON object")
@@ -54,11 +69,13 @@ def _timestamp(value: object) -> float:
     return float(value)
 
 
-def _read_state(path: Path) -> WatchState:
+def _read_state(path: Path) -> SessionState:
     try:
         fields = _record(cast(object, json.loads(path.read_text(encoding="utf-8"))))
     except FileNotFoundError:
         return WatchState()
+    if fields.keys() == {"non_director_at"}:
+        return NonDirector(_timestamp(fields["non_director_at"]))
     times, start, sent = fields["edit_times"], fields["clock_start"], fields["message_sent"]
     if not isinstance(times, list) or not isinstance(sent, bool) or (sent and start is None):
         raise ValueError(f"invalid watch state in {path}")
@@ -66,13 +83,17 @@ def _read_state(path: Path) -> WatchState:
                       WatchClock.NOT_STARTED if start is None else _timestamp(start), sent)
 
 
-def _save_state(path: Path, state: WatchState) -> None:
-    clock = state.clock_start
-    atomic_file.write_locked_atomic(path, json.dumps({
-        "edit_times": state.edit_times,
-        "clock_start": None if clock is WatchClock.NOT_STARTED else clock,
-        "message_sent": state.message_sent,
-    }) + "\n", mode=0o600)
+def _save_state(path: Path, state: SessionState) -> None:
+    fields: dict[str, object]
+    if isinstance(state, NonDirector):
+        fields = {"non_director_at": state.checked_at}
+    else:
+        fields = {
+            "edit_times": state.edit_times,
+            "clock_start": None if state.clock_start is WatchClock.NOT_STARTED else state.clock_start,
+            "message_sent": state.message_sent,
+        }
+    atomic_file.write_locked_atomic(path, json.dumps(fields) + "\n", mode=0o600)
 
 
 def _is_code(path: Path, cwd: Path) -> bool:
@@ -126,7 +147,8 @@ def _fast_track_paths() -> set[Path]:
     }
 
 
-def _next_state(previous: WatchState, *, root: Path, now: float, count: int, limit: int, span: int) -> WatchState:
+def _next_state(previous: WatchState, *, session_id: str, root: Path, now: float, count: int,
+                limit: int, span: int) -> SessionState | WatchAction:
     cutoff = now - span
     recent = tuple(stamp for stamp in previous.edit_times if cutoff < stamp <= now)
     if not recent:
@@ -137,6 +159,19 @@ def _next_state(previous: WatchState, *, root: Path, now: float, count: int, lim
     edits = recent + (now,) * count
     if previous.message_sent:
         return replace(previous, edit_times=edits)
+    if not recent or len(edits) >= limit:
+        from scripts.production import staff
+        from scripts.production.development_roles import base_kind
+
+        record = staff.local_snapshot()
+        row = record.by_current_session(session_id)
+        if row is not None and base_kind(row.kind) not in ("unit", "showrunner"):
+            return NonDirector(now)
+        if len(edits) >= limit:
+            from scripts.hooks import conversation_pause
+
+            if row is None or not conversation_pause.is_showrunner_or_unit_director(session_id, record=record):
+                return WatchAction.DISCARD_EDITS
     if len(edits) < limit:
         return WatchState(edits)
 
@@ -155,34 +190,41 @@ def _next_state(previous: WatchState, *, root: Path, now: float, count: int, lim
     return WatchState(edits, clock)
 
 
-def _record_edits(session_id: str, count: int) -> None:
+def _record_edits(session_id: str, paths: set[Path]) -> None:
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "holds-watch"
+    state_path, lock_path = root / f"{session_id}.json", root / "watch.lock"
+    state = _read_state(state_path)
     settings = conf.read("holds")
     limit, minutes = settings.whole("watch_edit_count"), settings.whole("watch_minutes")
-    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "holds-watch"
+    span = minutes * 60
+    if isinstance(state, NonDirector) and state.active(time.time(), span):
+        return
+    count = len(paths - _fast_track_paths())
+    if not count:
+        return
     root.mkdir(parents=True, exist_ok=True)
-    state_path, lock_path = root / f"{session_id}.json", root / "watch.lock"
     with file_lock.exclusive(lock_path):
         previous = _read_state(state_path)
-        now, span = time.time(), minutes * 60
-        current = _next_state(previous, root=root, now=now, count=count, limit=limit, span=span)
-        clock = current.clock_start
-        if clock is WatchClock.NOT_STARTED or current.message_sent:
-            _save_state(state_path, current)
-            return
-
-        from scripts.hooks import conversation_pause
-        from scripts.production import staff
-
-        record = staff.local_snapshot()
-        if not conversation_pause.is_showrunner_or_unit_director(session_id, record=record):
+        now = time.time()
+        if isinstance(previous, NonDirector):
+            if previous.active(now, span):
+                return
+            previous = WatchState()
+        current = _next_state(previous, session_id=session_id, root=root, now=now, count=count, limit=limit, span=span)
+        if current is WatchAction.DISCARD_EDITS:
             state_path.unlink(missing_ok=True)
             return
         _save_state(state_path, current)
+        if isinstance(current, NonDirector) or current.message_sent:
+            return
+        clock = current.clock_start
+        if clock is WatchClock.NOT_STARTED:
+            return
         message_due = now - clock >= span
     if not message_due:
         return
 
-    from scripts.production import producer_map, unrouted_alert
+    from scripts.production import producer_map, staff, unrouted_alert
 
     record = staff.snapshot()
     row = record.by_current_session(session_id)
@@ -198,7 +240,8 @@ def _record_edits(session_id: str, count: int) -> None:
                                  timeout=timeout, key=f"self-edit-watch:{session_id}:{clock}")
     with file_lock.exclusive(lock_path):
         saved = _read_state(state_path)
-        _save_state(state_path, replace(saved, clock_start=clock, message_sent=True))
+        if isinstance(saved, WatchState):
+            _save_state(state_path, replace(saved, clock_start=clock, message_sent=True))
 
 
 def _watch(payload: dict[str, object]) -> None:
@@ -208,12 +251,8 @@ def _watch(payload: dict[str, object]) -> None:
     if Path(session_id).name != session_id or session_id in (".", ".."):
         raise ValueError("invalid session_id")
     paths = _edited_code(payload)
-    if not paths:
-        return
-
-    count = len(paths - _fast_track_paths())
-    if count:
-        _record_edits(session_id, count)
+    if paths:
+        _record_edits(session_id, paths)
 
 
 def main() -> None:

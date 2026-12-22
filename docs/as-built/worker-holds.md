@@ -80,21 +80,30 @@ If the registry is unreadable, the hook omits the line.
 
 ## Self-edit watch
 
-The Claude and Codex hooks count code edits by unit directors and showrunners.
-A Codex patch contributes one edit for each code file it names.
+The watch works only in Claude sessions because Codex homes lack the hook and installation requires Nate's approval.
+The watch counts code edits by unit directors and showrunners.
 The watch skips plans, as-built docs, memory files, and files in pending fast-track records.
 The watch saves edit times, the clock start, and message status in `$XDG_STATE_HOME/holds-watch/<session>.json`.
 One `watch.lock` file protects all session state in the folder.
 At the start of each episode, the watch deletes state files whose last write was more than `watch_minutes` minutes ago.
 The watch releases the lock before it sends a message.
-The watch checks staff and the session role only when the count reaches the limit and the clock can run.
+The watch checks the local staff record on the first counted edit of each episode.
+It checks the role again at the edit limit and before delivery.
+The watch saves a mark only when the staff row confirms a role other than unit director or showrunner.
+The mark records the time of the role check.
+A session without a staff row keeps its edits below the limit.
+The same rule applies to a unit or showrunner without an open run or a timer.
+At the limit, the watch deletes the state if it still cannot confirm the role and activity.
+For `watch_minutes` minutes, each code edit reads this mark and skips the lock, fast-track records, staff checks, and state writes.
+Edits do not extend the mark.
+After expiry, the next counted edit checks the role again.
+The same cleanup removes expired marks and old watch records.
 
 `config/holds.conf` sets the edit limit in `watch_edit_count` and the time window in `watch_minutes`.
 The clock starts when the edit count reaches the limit within the time window.
 Workers must have capacity and no hold can apply.
 An unreadable registry clears the clock if the watch has sent no message.
 The first eligible edit after `watch_minutes` minutes sends one message to the producer.
-The watch checks the session role in the local staff record.
 Before delivery, it reads the authoritative staff record and finds the producer with `producer_map.producer_for`.
 It sends the message to the producer's fixed staff ID through `send.py`.
 The watch saves the edits and clock before delivery.

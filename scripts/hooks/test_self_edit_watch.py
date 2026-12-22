@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TypedDict, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 
+from scripts.lib import atomic_file, file_lock
 from scripts.production import staff, unrouted_alert
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.production.test_holds import write_holds_config
@@ -140,11 +141,35 @@ class SelfEditWatchTests(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.state_path().unlink(missing_ok=True)
-                with patch.object(staff, "local_snapshot", side_effect=AssertionError("early staff read")):
-                    self.edit(0, tool="Edit")
+                self.edit(0, tool="Edit")
+                with patch.object(staff, "local_snapshot", side_effect=AssertionError("repeated staff read")):
                     self.edit(1, path, tool="MultiEdit")
                 self.assertEqual(self.state()["edit_times"], [START, START + 1])
                 self.assertIsNone(self.state()["clock_start"])
+                self.send.assert_not_called()
+
+        director = staff.local_snapshot().by_current_session(DIRECTOR)
+        assert director is not None
+        closed = staff.StaffSnapshot((replace(director, run=staff.NoRun()),))
+        for case, initial, opens in (
+            ("unit starts", closed, True),
+            ("unit stays closed", closed, False),
+            ("unknown session", staff.StaffSnapshot(()), False),
+        ):
+            with self.subTest(case=case):
+                self.state_path().unlink(missing_ok=True)
+                with patch.object(staff, "local_snapshot", return_value=initial):
+                    self.edit(0)
+                    self.edit(1)
+                    self.assertEqual(self.state()["edit_times"], [START, START + 1])
+                    self.assertIsNone(self.state()["clock_start"])
+                    if not opens:
+                        self.edit(2)
+                        self.assertFalse(self.state_path().exists())
+                if opens:
+                    self.edit(2)
+                    self.assertEqual(self.state()["edit_times"], [START, START + 1, START + 2])
+                    self.assertEqual(self.state()["clock_start"], START + 2)
                 self.send.assert_not_called()
 
     def test_message_at_deadline_once_per_episode(self) -> None:
@@ -294,15 +319,45 @@ class SelfEditWatchTests(unittest.TestCase):
             timeout=ANY, key=f"self-edit-watch:{SHOWRUNNER}:{START + 2}")
 
     def test_worker_edit_does_not_start_a_watch(self) -> None:
-        for seconds in (0, 1, 2):
-            self.edit(seconds, session=WORKER)
-        self.assertFalse(self.state_path(WORKER).exists())
+        self.edit(0, session=WORKER)
+        path = self.state_path(WORKER)
+        self.assertEqual(cast(object, json.loads(path.read_text())), {"non_director_at": START})
+        before = path.stat()
+        with (patch.object(HOOK, "_fast_track_paths", side_effect=AssertionError("fast-track read")),
+              patch.object(staff, "local_snapshot", side_effect=AssertionError("local staff read")),
+              patch.object(staff, "snapshot", side_effect=AssertionError("authority read")),
+              patch.object(file_lock, "exclusive", side_effect=AssertionError("lock")),
+              patch.object(atomic_file, "write_locked_atomic", side_effect=AssertionError("state write"))):
+            for seconds in (1, 2, 299):
+                self.edit(seconds, session=WORKER)
+        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(cast(object, json.loads(path.read_text())), {"non_director_at": START})
+
+        expired = self.state_path(PRODUCER)
+        _ = expired.write_text(json.dumps({"non_director_at": START - 1}))
+        os.utime(expired, (START - 1, START - 1))
+        director = staff.local_snapshot().by_current_session(DIRECTOR)
+        assert director is not None
+        promoted = replace(director, current_session=staff.StaffId(WORKER))
+        with patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((promoted,))):
+            self.edit(300, session=WORKER)
+        self.assertFalse(expired.exists())
+        self.assertEqual(self.state(WORKER)["edit_times"], [START + 300])
+        self.assertIsNone(self.state(WORKER)["clock_start"])
         self.send.assert_not_called()
 
     def test_state_error_emits_one_line_and_allows_the_tool(self) -> None:
         _ = self.state_path().parent.write_text("The state path is a file.", encoding="utf-8")
         errors = self.invoke(0, "Edit", {"file_path": str(self.root / "src/main.py")}, DIRECTOR)
         self.assertEqual(len(errors.splitlines()), 1, errors)
+        self.state_path().parent.unlink()
+        self.state_path().parent.mkdir()
+        for damaged in ('{"non_director_at": false}', '{"edit_times":'):
+            with self.subTest(damaged=damaged):
+                _ = self.state_path().write_text(damaged)
+                errors = self.invoke(0, "Edit", {"file_path": "main.py"}, DIRECTOR)
+                self.assertEqual(len(errors.splitlines()), 1, errors)
+                self.assertEqual(self.state_path().read_text(), damaged)
         self.send.assert_not_called()
 
 
