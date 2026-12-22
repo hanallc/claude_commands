@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import deque
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, chdir, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -152,11 +153,12 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 
     def test_isolated_commands_keep_the_parent_guard(self) -> None:
         _ = self.outside.write_text("original")
-        for flags in (["-I"], ["-S"], ["-I", "-S"]):
-            with self.subTest(flags=flags):
+        for flags, container in ((["-I"], list), (["-S"], list), (["-I", "-S"], list), (["-I", "-S"], deque)):
+            with self.subTest(flags=flags, container=container):
+                command = container([sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()",
+                                     str(self.outside)])
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.outside)):
-                    result = subprocess.run([sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()",
-                                             str(self.outside)], capture_output=True, text=True)
+                    result = subprocess.run(command, capture_output=True, text=True)
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.outside.read_text(), "original")
 
@@ -219,12 +221,15 @@ unittest.main()""")
         del home["XDG_STATE_HOME"]
         default = self.private / ".local/state"
         default.mkdir(parents=True)
-        for child, folder in ((environment, self.outside), (home, default)):
+        review = default / "adhoc_review"
+        for child, folder in ((environment, self.outside), (home, default), (dict(environment, PAUSE="1"), review)):
+            if "PAUSE" in child:
+                review.mkdir()
             with self.subTest(folder=folder), private_report():
                 result = subprocess.run([sys.executable, "-c", """import os, sys, unittest
 from pathlib import Path
-from scripts.message.review_hold import message_state_directory
-live = message_state_directory()
+from scripts.message.review_hold import message_state_directory, _pause_root
+live = _pause_root() if "PAUSE" in os.environ else message_state_directory()
 class Example(unittest.TestCase):
     def test_write(self):
         os.environ["XDG_STATE_HOME"] = os.environ["HOME"]
@@ -259,16 +264,18 @@ unittest.main()
         self.outside.mkdir()
         target = self.private / "target"
         target.touch()
-        for operation in ("unlink", "rename", "utime", "link", "chown"):
+        for operation in ("unlink", "rename", "utime", "link", "chown", "lchown"):
             with self.subTest(operation=operation):
                 private = self.private / operation
                 live = self.outside / operation
                 live.symlink_to(target)
                 private.symlink_to(self.outside / "protected")
-                if operation in ("utime", "link", "chown"):
+                if operation in ("utime", "link", "chown", "lchown"):
                     def change(link: Path) -> None:
                         if operation == "chown":
                             os.chown(link, os.getuid(), os.getgid(), follow_symlinks=False)
+                        elif operation == "lchown":
+                            os.lchown(link, os.getuid(), os.getgid())
                         elif operation == "utime":
                             os.utime(link, ns=(0, 0), follow_symlinks=False)
                         else:
@@ -323,6 +330,26 @@ except AssertionError:
                 self.assertEqual(result.stdout.strip(), "caught")
                 self.assertFalse(self.outside.exists())
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write .*caller"):
+                    check_failures()
+
+        shim = Path(__file__).parents[1] / "lib/py"
+        for case in ("missing", "exhausted"):
+            with self.subTest(case=case), private_report():
+                child = startup_environment()
+                child["DEVTOOLS_TEST_MESSAGE_ROOT"] = str(self.outside)
+                if case == "missing":
+                    del child["DEVTOOLS_TEST_MESSAGE_REPORT"]
+                result = subprocess.run([str(shim), "-c", """import resource, sys
+if sys.argv[2] == "exhausted":
+    resource.setrlimit(resource.RLIMIT_NOFILE, (0, 0))
+try:
+    open(sys.argv[1], "w").close()
+except (AssertionError, OSError):
+    print("caught")
+""", str(self.outside), case], env=child, capture_output=True, text=True)
+                self.assertEqual(result.stdout.strip(), "caught", result.stderr)
+                self.assertFalse(self.outside.exists())
+                with self.assertRaises(AssertionError):
                     check_failures()
 
         self.assertEqual(replacement.read_text(), "private")

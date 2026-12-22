@@ -412,14 +412,27 @@ class PythonRootTests(unittest.TestCase):
             # An unmarked command continues after a secondary startup hook fails.
             environment = {"PATH": os.environ["PATH"], "HOME": str(base), "CLAUDE_PYTHON": sys.executable,
                            "PYTHONPATH": str(hook), "XDG_CACHE_HOME": str(base / "cache")}
-            result = subprocess.run(
-                [str(shim), "-c", "import sys; print(len(sys.modules['_devtools_checkout'].__dict__.get('startup_hooks', [])))"],
-                cwd=base, env=environment, capture_output=True, text=True,
-                timeout=TEST_HANG_GUARD_SECS,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("RuntimeError: failed startup hook", result.stderr)
-            self.assertEqual(result.stdout.strip(), "0")
+            inherited = {**os.environ, "PYTHONPATH": str(hook), "XDG_CACHE_HOME": str(base / "cache")}
+            for child in (environment, inherited):
+                with self.subTest(marked=child.get("DEVTOOLS_TEST_MESSAGE_GUARD")):
+                    result = subprocess.run(
+                        [str(shim), "-c", "import sys; print(len(sys.modules['_devtools_checkout'].__dict__.get('startup_hooks', [])))"],
+                        cwd=base, env=child, capture_output=True, text=True,
+                        timeout=TEST_HANG_GUARD_SECS,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("RuntimeError: failed startup hook", result.stderr)
+                    self.assertEqual(result.stdout.strip(), "0")
+
+            startup = shim.parent / "python_startup/sitecustomize.py"
+            with startup.open("a") as source:
+                _ = source.write("\ndef start_process(arguments):\n    raise RuntimeError('checkout failed')\n")
+            result = subprocess.run([str(shim), "--isolated", "-c", "open('executed', 'w').close()"],
+                                    cwd=base, env=environment, capture_output=True, text=True,
+                                    timeout=TEST_HANG_GUARD_SECS)
+            self.assertIn("checkout failed", result.stderr)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((base / "executed").exists())
 
     def test_copy_imports_stay_in_the_copy(self) -> None:
         repository = Path(__file__).resolve().parents[2]
