@@ -140,6 +140,7 @@ class Investigation:
     cli_output: CliFilingOutput = CliFilingOutput.NONE
     list_move: PendingListMove | NoListMove = NoListMove.ABSENT
     review_presence: InvestigationReviewPresence = InvestigationReviewPresence.LISTED
+    answered_on_item: bool = False
 
     @property
     def display_title(self) -> str:
@@ -631,11 +632,15 @@ def item_record(item: list_records.ListItem, destination: ListDestination, key: 
         state = InvestigationState.OPEN
     elif fields["read"] or item.state is list_records.ItemState.CLOSED:
         state = InvestigationState.READ
+    # An old answer keeps the read state of the move. Only a read action reads an answer that came later.
+    at_move = fields.get("at_move", fields) if identity.startswith("I") else None
+    answered_on_item = bool(fields["answered"]) and (at_move is None or not at_move["answered"])
     return Investigation(identity, staff.StaffId(owner), fields["title"], state, fields["filed"], fields["answered"],
                          fields["read"], fields.get("original_question", report.words), fields["answer"], log,
                          fields["waiting_why"], InvestigationKind(fields["kind"]), origin, destination,
                          InvestigationPurpose(fields["purpose"]), CliFilingOutput(fields["cli_output"]),
-                         review_presence=InvestigationReviewPresence(fields["review_presence"]))
+                         review_presence=InvestigationReviewPresence(fields["review_presence"]),
+                         answered_on_item=answered_on_item)
 
 
 def investigation_report(item: list_records.ListItem, key: str) -> list_records.ListReport:

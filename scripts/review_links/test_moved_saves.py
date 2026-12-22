@@ -501,6 +501,41 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(investigation.load(saved.owner, saved.id).answer, "The label was wrong.")
         self.assertEqual(saved.path.read_bytes(), original)
 
+    def test_late_answer_on_a_closed_item_stays_unread_until_a_read(self) -> None:
+        case, _, row = self.filed_studio_team_question()
+        saved = review_submissions.submit(case.submission_request(new_item_dialog.SubmissionKind.BUG, row.keeper),
+                                          initial_delivery=review_submissions.InitialDelivery())
+        key = review_items.submission_review_key(saved)
+        listed = the_list.add(row.keeper, "Repair the label", owner=row.keeper, source="nate", changes={})
+        _ = the_list.link(row.keeper, listed.id, (key,), source="nate")
+        plan = family_move.Plan(Family.INVESTIGATIONS, row.keeper, (family_move.PlannedRecord(
+            key=key, path=str(saved.path), digest="", item=listed.id, open=True, group="history"),))
+        family_move.write_plan(plan)
+        family_move.missing_words(plan)[listed.id].save()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.INVESTIGATIONS: Route.MOVED})
+        _ = the_list.close(row.keeper, listed.id, "Finished the work.", source="nate")
+
+        def unread() -> list[tuple[str, str]]:
+            item = list_records.load(row.keeper, listed.id)
+            self.assertIs(item.state, list_records.ItemState.CLOSED)
+            self.assertNotIn(key, {card.key for card in review_items.read_open(case.root)})
+            replies = [(entry.what.identity.source_key, entry.what.words) for entry in item.log
+                       if isinstance(entry.what, list_records.ReturnedAnswer)
+                       and entry.what.identity in list_records.unread_answer_ids(item)]
+            chip = list_page.action_state(row.keeper, item)["reply_chip"]
+            self.assertEqual(chip == "answered", bool(replies), chip)
+            return replies
+
+        before = unread()
+        for changed in (True, False):
+            self.assertIs(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token), changed)
+            late = [reply for reply in unread() if reply not in before]
+            self.assertEqual([words for _, words in late], ["The label was wrong."])
+        _ = the_list.mark_read(row.keeper, listed.id, source="nate")
+        self.assertEqual(unread(), [])
+        self.assertFalse(review_submissions.answer(saved.key, "The label was wrong.", saved.reply_token))
+        self.assertEqual(unread(), [])
+
     def moved_submission(self, words: str) -> tuple[review_submissions.SavedSubmission, str, staff.StaffId]:
         """File one old question of nate, give it a List item and register it as the move does."""
         case, _, row = self.filed_studio_team_question()

@@ -1038,8 +1038,9 @@ class ExchangeVerifier:
         slot = self.slot
         history = self.history
         read_times = tuple(_read_times(log))
-        acknowledged = item.state is review_items.ReviewState.DONE
         record = self.report
+        acknowledged = item.state is review_items.ReviewState.DONE and not (
+            record is not None and record.answered_on_item and not record.read)
         if record is not None and record.read:
             read_times += (review_items.moment(record.read, zone),)
         legacy_bug = self.legacy_bug
