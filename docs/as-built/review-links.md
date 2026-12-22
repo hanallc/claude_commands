@@ -266,8 +266,8 @@ The first line names the recipient, the producer when different, and the List it
 The receipt omits the source when it repeats the producer.
 The next two lines show the start and repeat.
 An assignment notice warning appears on the last line.
-If the dialog cannot confirm the save, **Retry** sends the original submitted fields.
-A retry of a filed Scheduled draft returns the same List number.
+If the server does not confirm the save, the page sends the original submitted fields again by itself.
+A repeated Send of a filed Scheduled draft returns the same List number.
 
 The List colors Owner, Producer, staff names in log sources, and showrunner names in the count strip.
 The log shows the staff name for a stored unit ID when the staff snapshot has the ID.
@@ -1350,7 +1350,7 @@ This holds for the New item window and `/new_item`.
 A Bug or Enhancement title starts with "Fix:" and a verb, and states the result wanted. Other types use plain words.
 A Scheduled item gets no request: its instruction is its title.
 Changing the producer keeps **None** selected.
-The browser keeps the assignee choice in the submitted draft for recovery and Retry.
+The browser keeps the assignee choice in the submitted draft for each repeated Send.
 **Undo** restores the assignee choice.
 **Send** closes the New item dialog at once.
 The user can work on the page while the **Undo** toast shows.
@@ -1359,12 +1359,19 @@ If the reply includes a List number, the same toast shows the number and any own
 The receipt starts a new fade at full opacity. Each line adds three seconds to the fade.
 The server sends the notice even if it cannot read the receipt.
 **Undo** reopens the dialog with the same type, recipient, words, images and page capture.
-A failed send reopens the draft and shows the error.
+A Send that the server does not confirm goes again by itself with the same draft ID. The server saves one item for each draft ID.
+The first wait is 1 s. Each next wait is twice as long, up to `new_item.max_resend_wait_seconds` in `config/review_links.conf`.
+The page also sends again at once when the network returns or when the user returns to the page.
+The window opens again with the words after the first failure. It shows **Sending…** and no error.
+**Close** hides the window, and the page continues to send. **Cancel** ends the sends and clears the draft.
+After a reload, the page sends each stored draft again without the window.
+Only the first Send of a draft offers **Undo**, unless the reply to that Send was lost.
+A refusal of the fields opens the window with its reason, and the user can edit the draft.
+A screenshot that expired opens the window with the choice to take a new one or to send without it.
 When New item opens with a submitted draft, it checks the filing receipt for that request ID.
 The check only reads the receipt.
 If a receipt exists, the dialog clears the submitted draft and opens with empty words.
-If the check cannot confirm filing, the dialog keeps the submitted fields and offers **Retry** and **Cancel**.
-**Retry** sends the original request again.
+If the check cannot confirm filing, the dialog keeps the submitted fields and sends the original request again by itself.
 **Cancel** clears the submitted draft from the browser.
 Review refreshes when Send succeeds and opens the new item if it matches the current filters.
 Review tells you when the current filters hide the new item.
@@ -2255,7 +2262,7 @@ For a new draft, select a producer in **To**.
 For a Review kind, **Send** files and delivers the Review item to the selected recipient.
 The List assigns numbers when its own record writer creates an item.
 The browser stores the recipient selection with the draft ID and restores both after a reload.
-Retry uses the submitted fields when the browser saved them.
+A repeated Send uses the submitted fields when the browser saved them.
 The receipt check also applies when the browser stored only a draft ID and recipient from an earlier version.
 If that check cannot confirm filing, enter the original fields and select **Send**, or select **Cancel** to clear the draft.
 Each Review draft ID can file one Review item and one linked List row.
@@ -5252,8 +5259,8 @@ A page can read a result again until the sweep deletes it, 10 minutes after the 
 The live server keeps the request token of its pages in `.review-link-page-token` in its private store, with mode `0600`.
 The token stays the same after a restart, so an open page can save and a held New item can leave.
 If the file is not valid, the server makes a new token. The journal shows the fault, but not the token.
-A page with an old token then gets the stale token answer. The Studio shows it.
-Other pages load the new token and send again, with a new Undo time.
+A page with an old token then gets the stale token answer.
+The New item window loads the new token and sends again, with a new Undo time.
 Studio checks the signed keeper, item and request before it accepts an Undo hold.
 At release, the server uses the hold ID to commit the saved Studio request.
 The release uses the token check from hold admission.
