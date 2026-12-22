@@ -13,6 +13,7 @@ from typing import override
 from unittest.mock import patch
 
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.maintenance.test_vault_save import job_config_fixture
 from scripts.maintenance.vault_commit import main as tool_main, subject
 
@@ -37,12 +38,10 @@ class Fixture(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
-        config = self.root / "agent_notes.toml"
-        _ = config.write_text(job_config_fixture())
+        _ = write_config_fixture(self.root / "agent_notes.conf", job_config_fixture())
         _ = (self.root / "main_push_lock.conf").write_text("# whole: 1..\nrecord_days=1\n")
         self.enterContext(patch.dict(os.environ, {
             **fixture_git_environment(self.root),
-            "AGENT_NOTES_JOB_CONFIG": str(config),
             "CONF_DIR": str(self.root),
         }, clear=True))
 

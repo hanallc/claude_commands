@@ -13,7 +13,7 @@ import os
 import socket
 import struct
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
@@ -46,6 +46,7 @@ class DaemonSession:
     thread_id: str
     cwd: str
     status: str
+    user_thread: bool = False
 
 
 @dataclass(frozen=True)
@@ -69,9 +70,14 @@ class QueueFailed:
     reason: str
 
 
+class QueueDisconnected(QueueFailed):
+    """The connection ended without a response from the daemon."""
+
+
 @dataclass(frozen=True)
 class QueueTimedOut:
     seconds: float
+    submitted: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,15 +128,60 @@ def daemons(environment: Mapping[str, str]) -> list[CodexDaemon]:
             for home in agent_accounts.codex_homes(agent_accounts.observe_workers_home())]
 
 
-def read_daemons(environment: Mapping[str, str]) -> list[DaemonRead]:
+def read_daemons(environment: Mapping[str, str], *, timeout: float | None = None) -> list[DaemonRead]:
     """Read every account concurrently within one discovery budget, in registry order."""
+    limit = _OperationDeadline.starting_now(timeout) if timeout is not None else None
     owners = daemons(environment)
     if not owners:
         return []
     deadline = _OperationDeadline.starting_now(timeout_seconds())
+    if limit is not None and limit.expires_at < deadline.expires_at:
+        deadline = limit
     with ThreadPoolExecutor(max_workers=len(owners)) as readers:
         pending = [readers.submit(loaded_sessions, owner.socket, deadline=deadline) for owner in owners]
         return [DaemonRead(owner, result.result()) for owner, result in zip(owners, pending)]
+
+
+@dataclass(frozen=True)
+class DaemonThread:
+    """One client owns this loaded user thread."""
+
+    id: str
+
+
+def prove_thread(home: Path, pid: int, clients: Mapping[int, str], sessions: list[DaemonSession] | DaemonUnreadable,
+                 cwd: Callable[[], str]) -> DaemonThread:
+    """Match clients by loaded resume claims, then by the single remaining pair."""
+    threads = {} if isinstance(sessions, DaemonUnreadable) else {
+        session.thread_id: session.cwd for session in sessions if session.user_thread}
+
+    def refusal(reason: str) -> ValueError:
+        return ValueError(f"{home}: {reason}. Candidate pids {sorted(clients)}, threads {sorted(threads)}. "
+                          + f"Close the other Codex session of {home}, or wait until it ends, then run the command again.")
+
+    if isinstance(sessions, DaemonUnreadable):
+        raise refusal(sessions.reason)
+    if pid not in clients or len(clients) != len(threads):
+        raise refusal("The client and thread counts do not match. A Codex session started with a -c option runs "
+                      + "without the daemon. End that session, start it again with a plain codex resume <thread>, "
+                      + "then run the command again")
+    claims = {client: thread for client, thread in clients.items() if thread in threads}
+    free = threads.keys() - set(claims.values())
+    if len(free) != len(clients) - len(claims):
+        raise refusal("Several clients claim the same thread")
+    if pid in claims:
+        identity = claims[pid]
+    else:
+        if len(free) != 1:
+            raise refusal("Several clients have no claim")
+        identity, = free
+        try:
+            folder = cwd()
+        except (OSError, ValueError) as error:
+            raise refusal(str(error)) from error
+        if not folder or threads[identity] != folder:
+            raise refusal("The working folders differ")
+    return DaemonThread(identity)
 
 
 def _as_dict(value: object) -> dict[str, object]:
@@ -141,6 +192,10 @@ def _as_dict(value: object) -> dict[str, object]:
 
 def _as_string(value: object) -> str:
     return value if isinstance(value, str) else ""
+
+
+def _as_list(value: object) -> list[object]:
+    return cast(list[object], value) if isinstance(value, list) else []
 
 
 def _loads(payload: bytes) -> object:
@@ -169,11 +224,13 @@ class _WebSocket:
             response = bytearray()
             while not response.endswith(b"\r\n\r\n"):
                 if len(response) >= 64 * 1024:
-                    raise ConnectionError("WebSocket handshake was too large")
+                    raise ValueError("WebSocket handshake was too large")
                 response.extend(self._receive_exact(1))
             first_line = bytes(response).split(b"\r\n", 1)[0]
             if not first_line.startswith(b"HTTP/1.1 101 "):
                 detail = first_line.decode("utf-8", errors="replace")
+                if first_line.split()[1:2] in ([b"400"], [b"401"], [b"403"], [b"404"]):
+                    raise ValueError(f"WebSocket upgrade was refused: {detail}")
                 raise ConnectionError(f"WebSocket upgrade was refused: {detail}")
         except BaseException:
             self._socket.close()
@@ -185,8 +242,11 @@ class _WebSocket:
     def _prepare_operation(self) -> None:
         self._socket.settimeout(self._deadline.remaining_seconds())
 
-    def _send_bytes(self, payload: bytes) -> None:
+    def _send_bytes(self, payload: bytes, before_write: Callable[[], None] | None = None) -> None:
         self._prepare_operation()
+        if before_write is not None:
+            before_write()
+            self._prepare_operation()
         self._socket.sendall(payload)
         self.writes += 1
         _ = self._deadline.remaining_seconds()
@@ -202,7 +262,7 @@ class _WebSocket:
         _ = self._deadline.remaining_seconds()
         return bytes(received)
 
-    def _send_frame(self, opcode: int, payload: bytes) -> None:
+    def _send_frame(self, opcode: int, payload: bytes, before_write: Callable[[], None] | None = None) -> None:
         mask = os.urandom(4)
         length = len(payload)
         if length < 126:
@@ -212,10 +272,10 @@ class _WebSocket:
         else:
             header = bytes((0x80 | opcode, 0x80 | 127)) + struct.pack(">Q", length)
         masked = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
-        self._send_bytes(header + mask + masked)
+        self._send_bytes(header + mask + masked, before_write)
 
-    def send(self, message: Mapping[str, object]) -> None:
-        self._send_frame(0x1, json.dumps(message, separators=(",", ":")).encode("utf-8"))
+    def send(self, message: Mapping[str, object], before_write: Callable[[], None] | None = None) -> None:
+        self._send_frame(0x1, json.dumps(message, separators=(",", ":")).encode("utf-8"), before_write)
 
     def receive(self) -> dict[str, object]:
         while True:
@@ -243,8 +303,9 @@ class _WebSocket:
             return cast("dict[str, object]", cast("object", parsed))
 
 
-class _RequestRejected(ConnectionError):
-    """The daemon returned a JSON-RPC error for this request."""
+@final
+class _RequestRejected(ValueError):
+    """The daemon refused the JSON-RPC request."""
 
 
 @final
@@ -266,11 +327,12 @@ class _DaemonClient:
             message["params"] = dict(params)
         self._websocket.send(message)
 
-    def call(self, method: str, params: Mapping[str, object]) -> dict[str, object]:
+    def call(self, method: str, params: Mapping[str, object], *,
+             before_write: Callable[[], None] | None = None) -> dict[str, object]:
         request_id = self._next_id
         self._next_id += 1
         self._websocket.send(
-            {"jsonrpc": "2.0", "id": request_id, "method": method, "params": dict(params)}
+            {"jsonrpc": "2.0", "id": request_id, "method": method, "params": dict(params)}, before_write,
         )
         while True:
             response = self._websocket.receive()
@@ -320,7 +382,11 @@ def _read_thread(client: _DaemonClient, thread_id: str) -> DaemonSession:
     returned_id = _as_string(thread.get("id"))
     if not returned_id:
         raise ValueError(f"thread/read: thread {thread_id} has no id")
+    if returned_id != thread_id:
+        raise ValueError(f"thread/read: expected {thread_id}, received {returned_id}")
     return DaemonSession(
+        user_thread=(thread.get("threadSource") == "user" and thread.get("ephemeral") is False
+                     and thread.get("parentThreadId") is None),
         thread_id=returned_id,
         cwd=_as_string(thread.get("cwd")),
         status=_as_string(_as_dict(thread.get("status")).get("type")) or "unknown",
@@ -350,6 +416,9 @@ def loaded_sessions(
         return sessions
     except TimeoutError:
         return DaemonUnreadable(deadline.timeout_reason)
+    except (ConnectionRefusedError, FileNotFoundError):
+        # A socket file with no listener is left by a stopped daemon, and a stopped daemon has no sessions.
+        return []
     except (ConnectionError, OSError, ValueError, json.JSONDecodeError) as error:
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
         return DaemonUnreadable(reason)
@@ -358,35 +427,50 @@ def loaded_sessions(
             client.close()
 
 
+def _initialize_queue_client(client: _DaemonClient) -> None:
+    _ = client.call("initialize", {
+        "clientInfo": {"name": "message", "version": "1"},
+        "capabilities": {"experimentalApi": True},
+    })
+    client.notify("initialized")
+
+
 def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
-                  *, message_id: str = "") -> QueueResult:
+                  *, message_id: str = "", before_request: Callable[[], None] | None = None) -> QueueResult:
     deadline = _OperationDeadline.starting_now(timeout)
     client: _DaemonClient | None = None
     before_queue: int | None = None
     try:
         client = _DaemonClient(socket_path, deadline)
-        _ = client.call("initialize", {
-            "clientInfo": {"name": "message", "version": "1"},
-            "capabilities": {"experimentalApi": True},
-        })
-        client.notify("initialized")
+        _initialize_queue_client(client)
         before_queue = client.writes
-        _ = client.call("thread/queue/add", {
+        request = {
             "threadId": thread_id,
             "clientUserMessageId": message_id or f"message-{os.urandom(16).hex()}",
             "input": [{"type": "text", "text": text}],
-        })
+        }
+
+        def before_write() -> None:
+            _ = deadline.remaining_seconds()
+            if before_request is not None:
+                before_request()
+
+        _ = client.call("thread/queue/add", request, before_write=None if before_request is None else before_write)
         _ = deadline.remaining_seconds()
         return Queued()
     except (OSError, ValueError) as error:
         submitted = before_queue is not None and client is not None and client.writes > before_queue
         if isinstance(error, TimeoutError):
-            if message_id and submitted:
-                return QueueUnconfirmed(f"Codex queue acceptance is unconfirmed after {timeout:g} s")
-            return QueueTimedOut(timeout)
+            return QueueTimedOut(timeout, submitted=submitted)
         reason = str(error).splitlines()[0] if str(error).splitlines() else type(error).__name__
-        if message_id and submitted and not isinstance(error, _RequestRejected):
+        if isinstance(error, _RequestRejected):
+            if any(word in reason.lower() for word in ("busy", "try again", "temporarily unavailable", "overloaded")):
+                return QueueDisconnected(reason)
+            return QueueFailed(reason)
+        if submitted:
             return QueueUnconfirmed(reason)
+        if isinstance(error, OSError):
+            return QueueDisconnected(reason)
         return QueueFailed(reason)
     finally:
         if client is not None:
@@ -404,9 +488,74 @@ def queue(
     timeout: float | ConfiguredQueueTimeout = ConfiguredQueueTimeout.CURRENT,
     *,
     message_id: str = "",
+    before_request: Callable[[], None] | None = None,
 ) -> QueueResult:
     """Queue only through the live daemon that supplied the recipient's row."""
     seconds = queue_timeout_seconds() if isinstance(timeout, ConfiguredQueueTimeout) else timeout
+    if before_request is not None:
+        return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id,
+                             before_request=before_request)
     if message_id:
         return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id)
     return _queue_socket(daemon.socket, thread_id, text, seconds)
+
+
+def _pages(client: _DaemonClient, method: str, **params: object) -> Iterator[dict[str, object]]:
+    seen: set[str] = set()
+    while True:
+        result = client.call(method, params)
+        for item in _as_list(result.get("data")):
+            yield _as_dict(item)
+        cursor = _as_string(result.get("nextCursor"))
+        if not cursor:
+            return
+        if cursor in seen:
+            raise ValueError(f"{method}: nextCursor repeated")
+        seen.add(cursor)
+        params["cursor"] = cursor
+
+
+def _matches_text(value: object, text: str) -> bool:
+    parts = _as_list(value)
+    if len(parts) != 1:
+        return False
+    part = _as_dict(parts[0])
+    return part.get("type") == "text" and part.get("text") == text
+
+
+class BatchReceipt(Enum):
+    """What one daemon read proves about a queued batch."""
+    RECEIVED = "received"
+    # The queue and every turn page were read to the end, and no copy is there.
+    ABSENT = "absent"
+    # A read failed or passed its deadline, so a copy can still be there.
+    UNKNOWN = "unknown"
+    # No daemon listens on the socket, so the daemon queue is gone.
+    STOPPED = "stopped"
+
+
+def batch_received(socket_path: Path, thread_id: str, message_id: str, text: str, *, timeout: float) -> BatchReceipt:
+    """Find the batch in the daemon queue or in the thread's turns, and tell a complete miss from a failed read."""
+    if not thread_id or not message_id:
+        return BatchReceipt.UNKNOWN
+    client: _DaemonClient | None = None
+    try:
+        try:
+            client = _DaemonClient(socket_path, _OperationDeadline.starting_now(timeout))
+        except (ConnectionRefusedError, FileNotFoundError):
+            return BatchReceipt.STOPPED
+        _initialize_queue_client(client)
+        for entry in _pages(client, "thread/queue/list", threadId=thread_id):
+            if entry.get("clientUserMessageId") == message_id and _matches_text(entry.get("input"), text):
+                return BatchReceipt.RECEIVED
+        for turn in _pages(client, "thread/turns/list", threadId=thread_id, itemsView="full", limit=20):
+            for item in map(_as_dict, _as_list(turn.get("items"))):
+                if (item.get("type") == "userMessage" and item.get("clientId") == message_id
+                        and _matches_text(item.get("content"), text)):
+                    return BatchReceipt.RECEIVED
+    except (OSError, ValueError):
+        return BatchReceipt.UNKNOWN
+    finally:
+        if client is not None:
+            client.close()
+    return BatchReceipt.ABSENT

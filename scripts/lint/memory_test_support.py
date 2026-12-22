@@ -1,6 +1,8 @@
 """Private memory readings for tests that use the admission gate."""
 from __future__ import annotations
 
+from collections.abc import Generator
+from contextlib import contextmanager
 from enum import Enum
 import os
 import re
@@ -10,11 +12,27 @@ import time
 from functools import cache, lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest import mock
 
 from scripts.build_hold.override_guard import require_checkout
-from scripts.lib import atomic_file, conf, conf_fixture, conf_reads
+from scripts.lib import build_folders, conf, conf_fixture, conf_reads
 from scripts.lib.atomic_file import atomic_sample
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.helper_tree_test_support import FIXTURE_OWNER
+
+def require_prefix_before_legacy(*paths: Path) -> None:
+    """Prove the prefix is held when the caller takes a legacy lock."""
+    for path in paths:
+        names = build_folders.path_change_names((path,))
+        if not names:
+            raise AssertionError(f"{path}: the fixture has no managed prefix")
+        with build_folders.independent_publications():
+            try:
+                with build_folders.hold_publication_names(names):
+                    pass
+            except build_folders.PublicationNameHeld:
+                continue
+        raise AssertionError(f"{path}: the prefix must precede the legacy lock")
 
 if TYPE_CHECKING:
     from scripts.build_queue.admission_records import AdmissionPolicy, MemoryConfig
@@ -31,8 +49,9 @@ def admission_configuration_fixture() -> MemoryConfig:
     from unittest.mock import patch
 
     from scripts.build_queue.admission_records import read_memory_config
+    from scripts.build_targets.exempt_test_support import exempt_staff
 
-    with patch.dict(os.environ, {"CONF_DIR": str(ADMISSION_CONFIG_FIXTURE.parent)}):
+    with patch.dict(os.environ, {"CONF_DIR": str(ADMISSION_CONFIG_FIXTURE.parent)}), exempt_staff():
         return read_memory_config(report=False)
 
 
@@ -42,22 +61,35 @@ def admission_policy_fixture() -> AdmissionPolicy:
 
 # The committed configuration folder; each fixture copy reads its templates here.
 _CONFIG_ROOT = Path(__file__).resolve().parents[2] / "config"
+_ROLE_CONFIG_FIXTURES = Path(conf_fixture.__file__).with_name("fixtures") / "role_migration" / "migrated"
+_ROLE_CONFIG_NAMES = frozenset(("models.conf", "cli.conf"))
 
 
 def _template(name: str) -> Path:
     if name == ADMISSION_CONFIG_FIXTURE.name:
         return ADMISSION_CONFIG_FIXTURE
+    if name in _ROLE_CONFIG_NAMES:
+        return _ROLE_CONFIG_FIXTURES / f"{name}.fixture"
     return _CONFIG_ROOT / name
 
 
-# Every SSH route reads this build target registry key. 45 seconds gives an SSH keepalive count of 3.
+# Every SSH route reads these build target registry keys: the unreachable wait, and for an rsync copy
+# the stall limit. 45 seconds gives an SSH keepalive count of 3.
 UNREACHABLE_WAIT_FIXTURE_SECONDS = 45
-UNREACHABLE_WAIT_FIXTURE = f"# whole: 1..86400\nunreachable_wait_seconds={UNREACHABLE_WAIT_FIXTURE_SECONDS}\n"
+UNREACHABLE_WAIT_LINES = f"# whole: 1..86400\nunreachable_wait_seconds={UNREACHABLE_WAIT_FIXTURE_SECONDS}\n"
+
+
+def stall_timeout_lines(seconds: int = 120) -> str:
+    """The copy stall key of a fixture build_targets.conf, with its limit line."""
+    return f"# whole: 1..2147483647\nstall_timeout_seconds={seconds}\n"
+
+
+UNREACHABLE_WAIT_FIXTURE = UNREACHABLE_WAIT_LINES + stall_timeout_lines()
 
 
 def fixture_config_lines(source: Path, existing: str, overrides: str) -> list[str]:
     text = source.read_text(encoding="utf-8") if source.exists() else ""
-    return conf_fixture.config_lines(source.name, text, existing, overrides,
+    return conf_fixture.config_lines(source.name.removesuffix(".fixture"), text, existing, overrides,
                                      settings=conf.settings, decimal=conf.decimal,
                                      explicit=source == ADMISSION_CONFIG_FIXTURE)
 
@@ -78,9 +110,27 @@ def write_config_fixture(path: Path, overrides: str = "", *, template: str | Non
     return len(text)
 
 
+@contextmanager
+def mac_on_configuration(overrides: str = "") -> Generator[Path]:
+    """Use a private copy of the configuration folder with the Mac target on and the given settings."""
+    # The live switch changes when the Mac is away, so a test that needs the Mac sets its own switch.
+    with tempfile.TemporaryDirectory() as directory:
+        folder = Path(directory)
+        _ = shutil.copytree(conf.directory(), folder, dirs_exist_ok=True)
+        _ = write_config_fixture(folder / "build_targets.conf", "enabled.mac=on\n" + overrides)
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(folder)}):
+            yield folder
+
+
+def write_main_checkout_fixture(directory: Path, word: str, checkout: Path) -> None:
+    """Add a main checkout to a private configuration folder."""
+    _ = write_config_fixture(directory / "build_folders.conf", conf_fixture.main_checkout_setting(word, checkout))
+
+
 def copy_config_file_fixture(source: Path, destination: Path) -> Path:
     """Copy one config with shifted numbers and pinned words."""
-    text = _copied_config_text(source.name, _template_text(source), source == ADMISSION_CONFIG_FIXTURE)
+    text = _copied_config_text(source.name.removesuffix(".fixture"), _template_text(source),
+                               source == ADMISSION_CONFIG_FIXTURE)
     _ = destination.write_text(text, encoding="utf-8")
     return destination
 
@@ -140,7 +190,8 @@ def copy_config_fixture(source: Path, destination: Path) -> Path:
     def copy_file(original: str, target: str) -> str:
         path = Path(original)
         if path.name.endswith(".conf"):
-            return str(copy_config_file_fixture(path, Path(target)))
+            fixture = _template(path.name) if path.parent == _CONFIG_ROOT and path.name in _ROLE_CONFIG_NAMES else path
+            return str(copy_config_file_fixture(fixture, Path(target)))
         return shutil.copy2(original, target)
 
     return shutil.copytree(source, destination, copy_function=copy_file)
@@ -183,7 +234,7 @@ def commit_config_fixture(path: Path) -> None:
     if folder == temporary_root or not folder.is_relative_to(temporary_root):
         raise ConfigFixtureRefused(f"{folder} is not a private folder under {temporary_root}")
     environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    environment |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    environment |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", **NO_DETACHED_MAINTENANCE}
     enclosing = subprocess.run(["git", "-C", str(folder), "rev-parse", "--show-toplevel"], capture_output=True,
                                text=True, env=environment, timeout=TEST_HANG_GUARD_SECS)
     if enclosing.returncode == 0 and Path(enclosing.stdout.strip()).resolve() != folder:
@@ -230,7 +281,8 @@ def write_private_build_roots(path: Path, build_root: Path, *, hosts: tuple[str,
         separator = "\n\n" if lines and lines[-1].lstrip().startswith(conf_fixture.LIMIT_PREFIXES) else "\n"
         updated = updated.rstrip("\n") + separator + "\n".join(missing) + "\n"
     if updated != source:
-        atomic_file.write_text_atomic(path, updated)
+        # A fixture reader sees the old or the new file; a disposable fixture needs no fsync.
+        atomic_sample(path, updated)
 
 
 def _has_private_build_roots(path: Path, owner: Path) -> bool:
@@ -255,6 +307,9 @@ def _has_private_build_roots(path: Path, owner: Path) -> bool:
 def _private_fixture_directory(folder: Path) -> Path:
     """Find the private temporary directory that contains the configuration."""
     temporary_roots = {Path(path).resolve() for path in (tempfile.gettempdir(), "/tmp", "/var/tmp", "/dev/shm")}
+    # A test-run parent on the build disk holds private test folders as a temporary root does.
+    temporary_roots.update(parent for parent in folder.parents
+                           if parent.name in (build_folders.TEST_RUNS_NAME, build_folders.GATE_TEST_RUNS_NAME))
     for parent in (folder, *folder.parents):
         if not any(parent != base and parent.is_relative_to(base) for base in temporary_roots):
             break
@@ -289,7 +344,8 @@ def config_environment(root: Path, *, values: FixtureConfigValues = FixtureConfi
             if not resolved.is_relative_to(owner) or resolved == owner:
                 raise ConfigFixtureRefused(f"{default_root} resolves outside the fixture")
             write_private_build_roots(Path(path), default_root)
-    return {"CONF_DIR": str(folder), "BUILD_TARGETS_CONFIG": str(folder / "build_targets.conf")}
+    # An empty pin clears the caller's pin when this overlay updates an environment.
+    return {"CONF_DIR": str(folder), "MODELS_CONFIG_FILE": ""}
 
 
 def memory_gate_shell_environment() -> dict[str, str]:

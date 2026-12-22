@@ -6,7 +6,10 @@ import json
 import subprocess
 import unittest
 from typing import cast
+from unittest import mock
 
+from scripts.build_queue import placement
+from scripts.build_queue.admission_test_support import caller_admission
 from scripts.direct.verify_hold_wait_test_support import (
     INVOKE,
     LINT_STEP,
@@ -34,8 +37,19 @@ class VerifyHoldWaitTests(VerifyHoldWaitFixture):
         self.hold()
         before = self.cycle_file.read_bytes()
         self.fixture.environment.update({"TEST_RUNNER_MAC": "passed", "TEST_RUNNER_STATUS": "0"})
-        result = self.fixture.verify("test", "sample", "--filter", "smoke")
+        server = caller_admission(self.fixture, self.fixture.root, self.fixture.environment).server
+        read_evidence = server.host_evidence
+
+        def evidence_with_mac_ready(key: placement.HostEvidenceKey) -> placement.HostEvidence:
+            if key.destination.provider == "mac":
+                return server.host_probe(key)
+            return read_evidence(key)
+
+        # Supply a ready Mac reading on the first placement pass.
+        with mock.patch.object(server, "host_evidence", evidence_with_mac_ready):
+            result = self.fixture.verify("test", "sample", "--filter", "smoke")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("PASS on the Mac (macOS), so nothing ran on natedev.", result.stdout)
         self.assertEqual(self.fixture.local_runs(), [])
         self.assertEqual(len(self.fixture.runner_events()), 1)
         self.assertEqual(self.cycle_file.read_bytes(), before)

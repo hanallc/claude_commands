@@ -10,9 +10,9 @@ from enum import StrEnum
 from pathlib import Path
 from typing import cast, get_args
 
-from scripts.production import production_doc, staff
+from scripts.production import production_doc, session_staff, staff
 from scripts.lib import conf
-from scripts.style import rules
+from scripts.style._rule_family import Family
 
 
 class StyleConfigError(ValueError):
@@ -20,17 +20,43 @@ class StyleConfigError(ValueError):
 
 
 class ReaderSource(StrEnum):
-    """The reader that supplies tree inventories and name searches."""
+    """The source of a style input."""
 
     PYTHON = "python"
     RUST = "rust"
 
 
-def refill_reader() -> ReaderSource:
-    """Read the configured reader for the next operation."""
-    if source := os.environ.get("STYLE_TEST_READER_SOURCE"):
+def _configured_source(key: str, override: str, *,
+                       default: ReaderSource | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT) -> ReaderSource:
+    if source := os.environ.get(override):
         return ReaderSource(source)
-    return ReaderSource(conf.read_or_repository("style_reader").text("reader"))
+    return ReaderSource(conf.read_or_repository("style_reader").value(key, str, default=default))
+
+
+def refill_reader() -> ReaderSource:
+    """Read the source of tree inventories and name searches."""
+    return _configured_source("reader", "STYLE_TEST_READER_SOURCE")
+
+
+def require_rust_selection() -> None:
+    """Require the Rust selector for refill and queue."""
+    if _configured_source("selection", "STYLE_TEST_SELECTION_SOURCE") is ReaderSource.PYTHON:
+        raise StyleConfigError("selection=python is no longer supported. Set selection=rust in style_reader.conf.")
+
+
+def refill_membership() -> ReaderSource:
+    """Read the source of the listed sites that the refill stores for each candidate rule."""
+    return _configured_source("membership", "STYLE_TEST_MEMBERSHIP_SOURCE")
+
+
+def finding_source() -> ReaderSource:
+    """Read the source of the held and proposal finding proofs."""
+    return _configured_source("finding", "STYLE_TEST_FINDING_SOURCE", default=ReaderSource.PYTHON)
+
+
+def ticket_source() -> ReaderSource:
+    """Select the writer for ticket operations."""
+    return _configured_source("ticket", "STYLE_TEST_TICKET_SOURCE", default=ReaderSource.PYTHON)
 
 
 def reader_protocol() -> int:
@@ -46,7 +72,7 @@ def reader_minimum_version() -> str:
 @dataclass(frozen=True)
 class StyleUnitAssignment:
     unit: str
-    families: tuple[rules.Family, ...]
+    families: tuple[Family, ...]
     open_tickets: int = 1
 
 
@@ -71,7 +97,7 @@ class StyleRepositoryConfig:
     assignments: tuple[StyleUnitAssignment, ...]
     route: StyleShowrunnerRoute | ParentUnitRoute
 
-    def owner(self, family: rules.Family) -> StyleUnitAssignment:
+    def owner(self, family: Family) -> StyleUnitAssignment:
         """Return the assignment that owns the family."""
         return next(assignment for assignment in self.assignments if family in assignment.families)
 
@@ -107,8 +133,8 @@ def _assignments(lines: list[str]) -> tuple[StyleUnitAssignment, ...]:
     assignments: list[StyleUnitAssignment] = []
     has_retired_rows = False
     units: set[str] = set()
-    owners: dict[rules.Family, str] = {}
-    families = cast(tuple[rules.Family, ...], get_args(rules.Family))
+    owners: dict[Family, str] = {}
+    families = cast(tuple[Family, ...], get_args(Family))
     for row in rows:
         if row == ["Unit", "Families", "Open tickets"] or all(re.fullmatch(r":?-+:?", cell) for cell in row):
             continue
@@ -125,7 +151,7 @@ def _assignments(lines: list[str]) -> tuple[StyleUnitAssignment, ...]:
             raise StyleConfigError(f"{unit}: Open tickets must be a positive integer") from error
         if open_tickets < 1:
             raise StyleConfigError(f"{unit}: Open tickets must be a positive integer")
-        owned: list[rules.Family] = []
+        owned: list[Family] = []
         for value in family_text.split(","):
             value = value.strip().strip("`")
             if value not in families:
@@ -149,9 +175,8 @@ def read_config(doc: Path) -> StyleRepositoryConfig:
     try:
         lines = doc.read_text(encoding="utf-8").splitlines()
         assignments = _assignments(lines)
-        receiving_branch = production_doc.production_field(lines, "Merge branch")
-        checkout = (production_doc.read_new_production(doc, doc.stem).checkout if staff.declares_merge_checkout(lines)
-                    else Path(production_doc.production_field(lines, "Showrunner checkout")).expanduser().resolve())
+        location = session_staff.production_merge_git(doc, lines)
+        checkout, receiving_branch = location.folder, location.branch
         if production_doc.optional_field(lines, "Kind") == production_doc.FieldPresent("style"):
             branch_point = production_doc.production_field(lines, "Branch point").removeprefix("refs/heads/")
             route = StyleShowrunnerRoute(receiving_branch, branch_point, doc, checkout)
@@ -168,9 +193,7 @@ def proposals_folder(doc: Path) -> Path:
     folder = Path(production_doc.production_field(lines, "Proposals")).expanduser()
     if folder.is_absolute():
         return folder
-    root = (Path(production_doc.production_field(lines, "Repository")).expanduser()
-            if staff.declares_merge_checkout(lines) else doc.parent.parent)
-    return root / folder
+    return session_staff.showrunner_folder(doc) / folder
 
 
 def config_for_unit(unit: str | staff.StaffRow, record: staff.StaffSnapshot) -> StyleRepositoryConfig:

@@ -9,11 +9,13 @@ import unittest
 from unittest import mock
 from typing import cast, override
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_records as records
-from scripts.build_queue import admission_service, build_queue, head_facts, person_actions, queue_snapshot
+from scripts.build_queue import build_queue, head_facts, person_actions, queue_snapshot
 from scripts.buildlog import record as buildlog_record
 from scripts.production import staff
 from scripts.build_queue.admission_test_support import AdmissionFixture, InjectedCrash
+from scripts.lib import conf
 from scripts.lint import memory_admit
 from scripts.message import unit_labels
 
@@ -69,7 +71,7 @@ class QueueTests(unittest.TestCase):
         for arguments in ((), ("--help",)):
             with (self.subTest(arguments=arguments),
                   mock.patch.object(memory_feed, "page_url", return_value="https://fixture/builds"),
-                  mock.patch.object(queue_snapshot, "read_queue_snapshot") as read):
+                  mock.patch.object(queue_snapshot, "read_view_snapshot") as read):
                 self.assertEqual(self.bump_output(*arguments),
                     (0, "Usage: /build:bump <position|session|folder> | clear [unit]\nhttps://fixture/builds\n", ""))
                 read.assert_not_called()
@@ -92,7 +94,7 @@ class QueueTests(unittest.TestCase):
             "berth", "actor-id", 123.0, "/build:bump 1"))
         view.assert_not_called()
         set_priority.assert_not_called()
-        self.assertIsInstance(admission_service.read_state(self.fixture.state_dir).priority, records.NoQueuePriority)
+        self.assertIsInstance(admission_state.read_state(self.fixture.state_dir).priority, records.NoQueuePriority)
         self.fixture.restart()
         priority = self.fixture.server.priority
         assert isinstance(priority, records.QueuePriority)
@@ -184,14 +186,14 @@ class QueueTests(unittest.TestCase):
         _ = self.fixture.server.run_pass()
         self.assertEqual(self.priority_units(), ["other", "tail"])
         self.assertEqual(self.fixture.queue_pids(), [300, 200, 100])
-        state = admission_service.read_state(self.fixture.state_dir)
+        state = admission_state.read_state(self.fixture.state_dir)
         journal = self.fixture.state_dir / person_actions.JOURNAL_NAME
         self.assertEqual(state.bumps.offset, journal.stat().st_size)
         self.assertEqual({episode: move.from_place for episode, move in state.bumps.moves.items()},
                          {other.episode: 3, tail.episode: 3})
         self.fixture.restart()
         self.assertEqual(self.priority_units(), ["other", "tail"])
-        self.assertEqual(admission_service.read_state(self.fixture.state_dir).bumps, state.bumps)
+        self.assertEqual(admission_state.read_state(self.fixture.state_dir).bumps, state.bumps)
         self.assertEqual(len(self.priority_events()), 2)
 
     def test_bump_restart_applies_the_tail_after_the_state_write(self) -> None:
@@ -242,33 +244,88 @@ class QueueTests(unittest.TestCase):
             self.assertEqual(self.bump_output("missing"), (3, "build queue: no waiting step matches missing\n", ""))
         self.assertEqual(self.bumps(), [])
 
-    def test_bump_uses_the_place_numbers_that_include_a_kept_place(self) -> None:
+    def test_bump_finds_a_kept_place_by_number_session_and_folder_and_bumps_its_unit(self) -> None:
+        """List 835: the caller finds its kept place with the same lookups that find its waiting step."""
         _ = self.waiter(100, "head")
         worker = self.waiter(200, "worker")
         published = queue_snapshot.read_view_snapshot(self.fixture.state_dir)
         now = self.fixture.clock.now()
-        kept = records.HeldPlace("queue", "fixture", "lint", now, now, now + 60, "4242-99",
-                                 ("natedev",), 1, "failed", position=2)
+        kept = records.HeldPlace("queue", "fixture", "lint", now, now, now + 60, "4242-99", ("natedev",), 1,
+                                 "failed", position=2, move_id="kept-id", session_id="kept-session",
+                                 folder="/fixture/kept-tree")
         reading = replace(published.reading, held_places=(kept,))
         queue_snapshot.write_view_snapshot(self.fixture.state_dir, published.written_at, published.fresh_until,
                                           wire.encode_reply(wire.ViewReply(reading)).encode())
-        with mock.patch.object(admission_client, "priority_set") as priority:
-            self.assertEqual(self.bump_output("2"), (3, "build queue: place #2 is kept for queue\n", ""))
-            self.assertEqual(self.bumps(), [])
-            status, output, errors = self.bump_output("3")
+        self.fixture.server.held_places = (kept,)
+        with (mock.patch.object(admission_client, "priority_set") as priority,
+              mock.patch.object(unit_labels, "unit_labels_for", return_value={})):
+            outputs: list[str] = []
+            for selector in ("2", "kept-session", "/fixture/kept-tree", "kept-tree", "3"):
+                with self.subTest(selector=selector):
+                    status, output, errors = self.bump_output(selector)
+                    self.assertEqual((status, errors), (0, ""))
+                    outputs.append(output)
             priority.assert_not_called()
-        self.assertEqual((status, errors), (0, ""))
-        bump, = self.bumps()
-        self.assertEqual(output, f"build queue: recorded {bump.id}\n")
+        self.assertEqual(outputs, [f"build queue: recorded {each.id}\n" for each in self.bumps()])
+        *kept_bumps, bump = self.bumps()
+        self.assertEqual([(each.action, each.unit) for each in kept_bumps],
+                         [(person_actions.SetBump("kept-id", 2), "queue")] * 4)
         step_key = self.fixture.server.waiters[worker.episode].row.get("move_id", "")
         self.assertTrue(step_key)
         self.assertEqual((bump.action, bump.unit), (person_actions.SetBump(step_key, 3), "worker"))
+        _ = self.fixture.server.run_pass()
+        self.assertEqual((self.priority_units(), self.fixture.server.bumps.refusals), (["queue", "worker"], ()))
 
     def test_bump_requires_exactly_one_selector_without_running_priority(self) -> None:
         for selectors in (("berth", "other"), ("two words",), ("--run", "1")):
             with self.subTest(selectors=selectors):
                 self.assertEqual(self.bump_output(*selectors),
                     (3, "build bump: use /build:bump <position|session|folder>\n", ""))
+        self.assertEqual(self.bumps(), [])
+
+    def publish_gpu_floor_wait(self) -> tuple[wire.AdmitRequest, wire.AdmitRequest]:
+        floor = self.waiter(100, "gpu", session_id="shared-session")
+        ordinary = self.waiter(200, "ordinary", session_id="shared-session")
+        published = queue_snapshot.read_view_snapshot(self.fixture.state_dir)
+        reading = published.reading
+        floor_step, ordinary_step = reading.view.waiting
+        self.assertEqual((floor_step.pid, ordinary_step.pid), (floor.owner.pid, ordinary.owner.pid))
+        floor_step = replace(floor_step, reason=records.NeedsMemory())
+        ordinary_step = replace(ordinary_step, folder=floor_step.folder)
+        (floor_path, floor_row), (ordinary_path, ordinary_row) = reading.ordered
+        reading = replace(reading, view=replace(reading.view, waiting=(floor_step, ordinary_step)),
+                          ordered=[(floor_path, {**floor_row, "gpu_claim": "hana-gpu"}),
+                                   (ordinary_path, {**ordinary_row, "folder": floor_step.folder})])
+        queue_snapshot.write_view_snapshot(self.fixture.state_dir, published.written_at, published.fresh_until,
+                                          wire.encode_reply(wire.ViewReply(reading)).encode())
+        return floor, ordinary
+
+    def test_numeric_bump_skips_the_gpu_floor_wait(self) -> None:
+        _, ordinary = self.publish_gpu_floor_wait()
+
+        self.assertEqual(self.bump_output("1")[0], 0)
+        step_key = self.fixture.server.waiters[ordinary.episode].row.get("move_id", "")
+        self.assertTrue(step_key)
+        bump, = self.bumps()
+        self.assertEqual((bump.action, bump.unit), (person_actions.SetBump(step_key, 1), "ordinary"))
+        self.assertEqual(self.bump_output("2")[0], 3)
+        self.assertEqual(self.bumps(), [bump])
+
+    def test_named_bump_refuses_a_gpu_floor_wait_before_a_later_match(self) -> None:
+        floor, _ = self.publish_gpu_floor_wait()
+        _ = conf.path("machines").write_text(
+            """aliases=worker-mac build-host
+worker-mac.platform=darwin
+worker-mac.hosts=worker-mac
+build-host.platform=linux
+build-host.hosts=build-host
+""", encoding="utf-8")
+        labels = {floor.identity.session_id: unit_labels.UnitLabels("shared-worker")}
+        with mock.patch.object(unit_labels, "unit_labels_for", return_value=labels):
+            for selector in (floor.identity.session_id, "shared-worker", floor.identity.folder, "tree-100", "recorded-gpu"):
+                with self.subTest(selector=selector):
+                    self.assertEqual(self.bump_output(selector), (3,
+                        "build queue: the step waits for the build-host safety floor and has no place to bump\n", ""))
         self.assertEqual(self.bumps(), [])
 
     def test_bump_selectors_record_the_selected_step_and_unit(self) -> None:
@@ -296,18 +353,38 @@ class QueueTests(unittest.TestCase):
         bump, = self.bumps()
         self.assertEqual((bump.action, bump.unit), (person_actions.SetBump(selected, 1), "roster-unit"))
 
-    def test_unitless_bump_refuses_without_writing_priority(self) -> None:
-        _ = self.waiter(100, "")
+    def test_unitless_bump_with_words_moves_the_run_alone_to_the_head(self) -> None:
+        # List 949: a showrunner run has no unit; the bump moves that row to place 1, as a page drag does.
         with mock.patch.object(memory_admit, "priority_labels", return_value={}):
-            self.assertEqual(self.bump_output("1"), (3, "build queue: waiting step 1 has no unit\n", ""))
-        self.assertEqual(self.bumps(), [])
+            _ = self.waiter(100, "head")
+            _ = self.waiter(200, "tail")
+            run = self.waiter(300, "")
+            selected = self.fixture.server.waiters[run.episode].row.get("move_id", "")
+            output = self.bump_output("3", "--words", "move the merge test first")
+            bump, = self.bumps()
+            self.assertEqual(output, (0, f"build queue: recorded {bump.id}\n", ""))
+            self.assertEqual((bump.action, bump.unit, bump.reason),
+                             (person_actions.SetBump(selected, 3), "", "move the merge test first"))
+            _ = self.fixture.server.run_pass()
+            self.assertEqual(self.fixture.queue_pids(), [300, 100, 200])
+            self.assertEqual(self.priority_units(), [])
+            self.assertEqual(person_actions.bump_status(self.fixture.state_dir), ())
+            state = admission_state.read_state(self.fixture.state_dir)
+            move = state.bumps.moves[run.episode]
+            self.assertEqual((move.step_key, move.from_place, move.to_place), (selected, 3, 1))
+            # A restart applies the bump no second time.
+            self.fixture.restart()
+            self.assertEqual(admission_state.read_state(self.fixture.state_dir).bumps, state.bumps)
 
-    def test_waiter_with_no_session_or_unit_cannot_be_bumped(self) -> None:
-        _ = self.waiter(100, "", session_id="")
+    def test_waiter_with_no_session_or_unit_moves_to_the_head(self) -> None:
+        _ = self.waiter(100, "head")
+        _ = self.waiter(200, "", session_id="")
         with mock.patch.object(memory_admit, "priority_labels") as read:
-            self.assertEqual(self.bump_output("1"), (3, "build queue: waiting step 1 has no unit\n", ""))
-        read.assert_not_called()
-        self.assertEqual(self.bumps(), [])
+            self.assertEqual(self.bump_output("2")[0], 0)
+            read.assert_not_called()
+            _ = self.fixture.server.run_pass()
+        self.assertEqual(self.fixture.queue_pids(), [200, 100])
+        self.assertEqual(self.priority_units(), [])
 
     def test_clear_from_any_session_records_the_actor(self) -> None:
         for claude, codex, actor in (("ordinary-session", "codex-session", "ordinary-session"),
@@ -330,18 +407,33 @@ class QueueTests(unittest.TestCase):
 
     def test_numeric_bump_requires_the_published_view(self) -> None:
         _ = self.waiter(100, "head")
-        worker = self.waiter(200, "worker")
+        _ = self.waiter(200, "worker")
         (self.fixture.state_dir / queue_snapshot.VIEW_NAME).unlink()
 
         self.assertEqual(self.bump_output("2"),
                          (2, "", "build queue: a numeric selector requires the published queue view\n"))
         self.assertEqual(self.bumps(), [])
 
+    def test_named_bump_requires_the_complete_view_when_the_snapshot_omits_a_floor_wait(self) -> None:
+        floor, _ = self.publish_gpu_floor_wait()
+        directory = self.fixture.state_dir
+        published = queue_snapshot.read_view_snapshot(directory)
+        snapshot = queue_snapshot.read_queue_snapshot(directory)
+        assert isinstance(snapshot, queue_snapshot.QueueSnapshot)
+        queue_snapshot.write_queue_snapshot(directory, replace(snapshot.inputs, ordered=published.reading.ordered[1:]),
+                                            snapshot.policy)
+        view_path = directory / queue_snapshot.VIEW_NAME
+        view_path.unlink()
+        refused = (2, "", "build queue: a named selector requires the complete published queue view\n")
         with mock.patch.object(unit_labels, "unit_labels_for", return_value={}):
-            self.assertEqual(self.bump_output(worker.identity.folder)[0], 0)
-        bump, = self.bumps()
-        step_key = self.fixture.server.waiters[worker.episode].row.get("move_id", "")
-        self.assertEqual((bump.action, bump.unit), (person_actions.SetBump(step_key, 2), "worker"))
+            for selector in (floor.identity.session_id, floor.identity.folder):
+                with self.subTest(view="missing", selector=selector):
+                    self.assertEqual(self.bump_output(selector), refused)
+            _ = view_path.write_text("{", encoding="utf-8")
+            for selector in (floor.identity.session_id, floor.identity.folder):
+                with self.subTest(view="unreadable", selector=selector):
+                    self.assertEqual(self.bump_output(selector), refused)
+        self.assertEqual(self.bumps(), [])
 
 
 class ServiceQueryTests(unittest.TestCase):

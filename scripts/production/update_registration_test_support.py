@@ -23,12 +23,14 @@ from typing import ClassVar, TypedDict, cast, override
 from scripts.production import update_registration
 registration = update_registration
 from scripts.production import showrunners as showrunners
-from scripts.production import production_admission, staff, unit_names
+from scripts.production import staff, unit_names
+from scripts.production.admission_test_support import write_legacy_receipt
 from scripts.production.production_doc import read_production as read_production
 from scripts.production.cli_fixture import invoke_cli, production_paths
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import config_environment
 from scripts.production.staff_test_support import (
     fixture_member, isolated_staff_file, recorded_showrunner, showrunner_launch, showrunner_relationship,
 )
@@ -108,6 +110,7 @@ class RegistrationFixture(unittest.TestCase):
         cls.command_snapshot = cls.fixture_root.with_name("command")
         builder = cls()
         try:
+            cls.fixture_root.mkdir()
             _ = builder.enterContext(mock.patch.object(os, "fsync", return_value=None))
             builder.bind_fixture(cls.fixture_root)
             builder.build_fixture()
@@ -134,13 +137,13 @@ class RegistrationFixture(unittest.TestCase):
         self.home = self.root / "home"
         self.checkout = self.root / "checkout"
         self.state = self.root / "state"
-        self.config = self.root / "showrunners.json"
+        self.config = self.root / "registration-config/showrunners.conf"
         self.doc = self.checkout / "docs/plans/registration-notes.md"
         bin_dir = self.root / "bin"
         self.env = {**fixture_git_environment(root.parent), "HOME": str(self.home), "USER_ZONE": "America/Los_Angeles",
                     "PATH": str(bin_dir) + os.pathsep + os.environ.get("PATH", ""),
                     "REGISTRATION_TEST_STATE": str(self.state), "SHOWRUNNER_STATE_DIR": str(self.state / "showrunner"),
-                    "NOTIFIER_STATE_DIR": str(self.state / "notifier"), "SHOWRUNNERS_CONFIG": str(self.config),
+                    "NOTIFIER_STATE_DIR": str(self.state / "notifier"), "CONF_DIR": str(self.config.parent),
                     "USAGE_STATE_DIR": str(self.state / "usage"),
                     "MAC_TEST_STATE_DIR": str(self.state / "mac-test"), "NEXT_STATE_DIR": str(self.state / "next"),
                     "CLAUDE_CODE_SESSION_ID": "current-session-id", "NOTIFIER_SESSIONS_DIR": str(self.state / "sessions"),
@@ -148,7 +151,8 @@ class RegistrationFixture(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.state / "staff/staff.json", self.env))
 
     def build_fixture(self) -> None:
-        self.root.mkdir()
+        _ = config_environment(self.config.parent)
+        self.config.unlink()
         self.home.mkdir()
         self.checkout.mkdir()
         self.state.mkdir()
@@ -178,8 +182,7 @@ class RegistrationFixture(unittest.TestCase):
         (self.root / "issues").mkdir()
         _ = self.doc.write_text("\n".join((
             "# Production — example", "", "## Production Context", "",
-            "- **Merge branch:** `production`", f"- **Showrunner checkout:** `{self.checkout}`",
-            "- **Log:** `production.log`",
+            "- **Merge branch:** `production`",
             "- **User zone:** America/Los_Angeles", "- **Updates:** every 15 minutes",
             f"- **Proposals:** `{self.root / 'issues'}`", "",
         )), encoding="utf-8")
@@ -194,7 +197,7 @@ class RegistrationFixture(unittest.TestCase):
 
     def capture_fixture_admission(self) -> None:
         with mock.patch.dict(os.environ, self.env, clear=True):
-            _ = production_admission.capture_rollout_inventory([self.owner_id])
+            write_legacy_receipt(self.owner_id)
 
     def git(self, *args: str, cwd: Path | None = None) -> str:
         process = subprocess.run(["git", *args], cwd=cwd or self.checkout, env=self.env if self.env else None,
@@ -203,8 +206,9 @@ class RegistrationFixture(unittest.TestCase):
         return process.stdout.strip()
 
     def fixture_owner_name(self) -> str:
-        return next(row.name for row in staff.snapshot().find(kind="showrunner")
-                    if row.id == self.owner_id)
+        owner = staff.initial_snapshot().by_id(self.owner_id)
+        assert owner is not None
+        return owner.name
 
     def run_command(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         environment = env or self.env
@@ -310,7 +314,8 @@ class RegistrationFixture(unittest.TestCase):
         if fixed is not None:
             return fixed.id
         matches = [row for row in record.find(kind="showrunner") if row.name == name]
-        owner = matches[0] if matches else fixture_member("showrunner", name=name)
+        owner = matches[0] if matches else fixture_member(
+            "showrunner", name=name, doc=staff.LiveDoc(remote.local_machine(), self.document_for(name)))
         _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), self.document_for(name)))
         if not reference or reference == "showrunner":
             return owner.id
@@ -345,14 +350,9 @@ class RegistrationFixture(unittest.TestCase):
             return registration.read_open_items(path or self.outstanding(), document=self.doc)
 
     def question_record_path(self, title: str) -> Path:
-        paths: list[Path] = []
-        for path in (self.root / "issues").glob("*.md"):
-            lines = path.read_text().splitlines()
-            if "record_type: question" in lines and "status: open" in lines:
-                fields = cast(dict[str, str], json.loads(next(line.removeprefix("registration: ")
-                              for line in lines if line.startswith("registration: "))))
-                if fields["text"] == title:
-                    paths.append(path)
+        with mock.patch.dict(os.environ, self.env), production_paths(self.env):
+            records = registration.question_records(read_production("example"), registration.QuestionStaff.read())
+            paths = [record.path for record in records if record.status == "open" and record.item["text"] == title]
         self.assertEqual(len(paths), 1, title)
         return paths[0]
 

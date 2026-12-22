@@ -12,6 +12,7 @@ from typing import cast, override
 from contextlib import contextmanager
 from collections.abc import Generator
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib import ssh_text
 from scripts.production import staff
 from scripts.message.recipient_test_support import staff_child_command
 from unittest.mock import patch
@@ -51,8 +52,7 @@ class SendMessageMissTests(unittest.TestCase):
             **interpreter_cache_environment(self.root / "cache"), "HOME": str(self.root), "PATH": str(binaries), "AGENT_NOTES_DIR": str(self.root / "agents"),
             "PROCESS_TABLE_PS": str(binaries / "ps"), "XDG_STATE_HOME": str(self.root / "state"),
             "NOTIFIER_SESSIONS_DIR": str(self.root / "sessions"), "ROSTER_RUN_ROOT": str(self.root / "runs"),
-            "NOTIFIER_STATE_DIR": str(self.root / "notifier"), "DESIGN_ROLES_STATE": str(self.root / "roles"),
-            "DESIGN_OWNERSHIP_STATE": str(self.root / "ownership"),
+            "NOTIFIER_STATE_DIR": str(self.root / "notifier"),
             "UNIT_HISTORY_DIR": str(self.root / "history"),
         }
         self.peer_snapshot()
@@ -81,7 +81,7 @@ class SendMessageMissTests(unittest.TestCase):
             snapshot = roster.RosterSnapshot(roster.Roster(rows, list(problems))).encode()
         _ = (self.root / "peer.json").write_text(snapshot)
         _ = (self.root / "bin/ssh").write_text(
-            f"#!/bin/sh\nprintf '%s' {shlex.quote(snapshot)}\n"
+            f"#!/bin/sh\nprintf '%s' {shlex.quote(ssh_text.pack(snapshot))}\n"
             + f"printf contacted >> {shlex.quote(str(self.root / 'peer-read'))}\n")
 
     def run_hook(self, name: str = "morty", *, success: bool = False,

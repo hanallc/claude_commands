@@ -11,10 +11,11 @@ from pathlib import Path
 from typing import cast
 from uuid import uuid4
 
+from scripts.alerts import switch
 from scripts.lib import conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.maintenance.schedule import schedule_directory
-from scripts.message import send_result
+from scripts.message import send_result, session_send
 from scripts.production import staff
 
 
@@ -107,17 +108,25 @@ def _folder_bytes(root_directory: int) -> int:
     return total
 
 
+# The Producer folder size row on the Alerts page (scripts/alerts/registry.py).
+FOLDER_SIZE_ALERT = 14
+
+
 def _notify(folder: MeasuredProducerFolder, limit_mb: int, crossing: LimitCrossing) -> None:
+    if not switch.allowed(FOLDER_SIZE_ALERT):
+        return
     whole, fraction = divmod(folder.size_bytes, BYTES_PER_MB)
     amount = f"{whole}.{fraction:06}".rstrip("0").rstrip(".")
     address = f"staff:{folder.staff_id}"
     message = f"The producer folder {str(folder.path)!r} uses {amount} MB. The limit is {limit_mb} MB."
     try:
         result = subprocess.run(
-            [str(SCRIPTS / "lib/py"), str(SCRIPTS / "message/send.py"), "--to", address,
-             "--from", "agent-notes", "--text", message, "--key", crossing.message_key,
-             "--recipient-key", address, "--repeat-minutes", str(RETRY_WINDOW_MINUTES),
-             "--timeout", str(DELIVERY_SECONDS)],
+            session_send.send_argv(
+                "--to", address, "--from", "agent-notes", "--text", message, "--key", crossing.message_key,
+                "--recipient-key", address, "--repeat-minutes", str(RETRY_WINDOW_MINUTES),
+                "--timeout", str(DELIVERY_SECONDS), urgent=False,
+                send_script=SCRIPTS / "message/send.py", python_interpreter=SCRIPTS / "lib/py",
+            ),
             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=SEND_SECONDS,
         )
     except subprocess.TimeoutExpired as error:

@@ -17,11 +17,12 @@ from pathlib import Path
 from typing import cast, override
 from unittest import mock
 
+from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message import process_table
 from scripts.herdr import herdr_types
 from scripts.message import codex_daemon
 from scripts.message import roster
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader
 from scripts.message import sessions
 from scripts.message import top_level
 from scripts.message.process_test_support import OwnedTestProcesses
@@ -322,7 +323,7 @@ class TopLevelRunningRecordTests(unittest.TestCase):
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(repr(sys.argv[1:]) + '\\n')\n"
             + "raise SystemExit(91)\n", encoding="utf-8")
         ssh.chmod(0o755)
-        self.socket_path = self.folder / "live.sock"
+        self.socket_path = Path(self.enterContext(short_socket_directory())) / "live.sock"
         listener = self.enterContext(socket.socket(socket.AF_UNIX))
         listener.bind(str(self.socket_path))
         owned = OwnedTestProcesses()
@@ -349,7 +350,7 @@ class TopLevelRunningRecordTests(unittest.TestCase):
         _ = self.enterContext(mock.patch.object(process_table, "snapshot", return_value={}))
         _ = self.enterContext(mock.patch.object(codex_daemon, "loaded_sessions", return_value=[]))
         # The roster lists herdr panes; a live herdr on the test machine would reach the real server.
-        _ = self.enterContext(mock.patch.object(herdr, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")))
+        _ = self.enterContext(mock.patch.object(pane_reader, "herdr_binary", side_effect=herdr_types.HerdrMissing("herdr is not installed")))
 
     def write_record(self, pid: int, *, socket_path: str, updated: int, proc_start: str = "") -> None:
         started = sessions.process_start(pid)

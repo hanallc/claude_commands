@@ -24,6 +24,7 @@ import json
 import math
 import os
 import contextvars
+import secrets
 import subprocess
 import time
 from collections.abc import Callable, Generator, Iterator
@@ -32,10 +33,9 @@ from dataclasses import asdict, dataclass, field
 from subprocess import Popen
 from typing import Literal, cast
 
-from scripts.lib import conf_reads
-from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib import conf
+from scripts.lib.atomic_file import write_locked_atomic
 
-CONFIG = _WORKER_PATH.parents[2] / "config/send_repeat_guard.conf"
 NOTICE_SENDER = "send-repeat-guard"
 
 
@@ -50,6 +50,7 @@ class Limits:
     notice_timeout_seconds: int
     drain_timeout_seconds: int
     notice_max_age_seconds: int
+    notice_retry_seconds: int
 
 
 @dataclass(frozen=True)
@@ -67,31 +68,18 @@ def warn(reason: str) -> None:
 
 
 def configuration() -> Limits | GuardUnavailable:
-    """Read at use. A bad config fails open, without invented code defaults."""
-    path = Path(os.environ.get("SEND_REPEAT_CONFIG", str(CONFIG)))
+    """Read the guard limits. Keep delivery enabled when recovery fails."""
     try:
-        values: dict[str, int] = {}
-        contents = conf_reads.read_text(path)
-        for line in contents.splitlines():
-            line = line.split("#", 1)[0].strip()
-            if not line:
-                continue
-            key, separator, value = line.partition("=")
-            if not separator or key.strip() in values:
-                raise ValueError("expected unique key=value lines")
-            values[key.strip()] = int(value.strip())
-        if set(values) != set(Limits.__dataclass_fields__) or any(value <= 0 for value in values.values()):
-            raise ValueError("all configured limits must be positive integers")
-        if values["repeat_count"] < 3:
-            raise ValueError("repeat_count must allow the first two copies")
-        for key, origin in conf_reads.shift_origins(path, contents).items():
-            if key in values and origin.shift.value == str(values[key]):
-                origin.record()
-        return Limits(**values)
-    except (OSError, ValueError, TypeError) as error:
-        reason = f"{path}: {error}"
+        with conf.diagnostics(report=False) as diagnostics:
+            settings = conf.read("send_repeat_guard")
+            limits = Limits(**{key: settings.whole(key) for key in Limits.__dataclass_fields__})
+    except conf.Unusable as error:
+        reason = str(error)
         warn(reason)
         return GuardUnavailable(reason)
+    for diagnostic in diagnostics:
+        print(diagnostic, file=sys.stderr)
+    return limits
 
 
 def normalize(text: str) -> str:
@@ -141,6 +129,8 @@ class Notice:
     id: str = ""
     status: Literal["pending", "claimed", "delivered", "queued", "unknown"] = "pending"
     created: float = 0
+    # The drain time of the last finished delivery attempt; 0 before the first attempt.
+    attempted: float = 0
 
 
 @dataclass
@@ -161,6 +151,7 @@ class SenderState:
     notices: list[Notice] = field(default_factory=list)
     holds: list[float] = field(default_factory=list)
     identity_version: int = 2
+    applied_refunds: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -315,6 +306,10 @@ def decode(text: str) -> SenderState:
             int(number(item["count"], integer=True)), number(item["last"]))
     for key, value in object_map(raw["floods"]).items():
         state.floods[key] = flood(value)
+    refunds = raw.get("applied_refunds", [])
+    if not isinstance(refunds, list):
+        raise ValueError("expected refund names")
+    state.applied_refunds = [string(name) for name in cast(list[object], refunds)]
     notices = raw["notices"]
     holds = raw["holds"]
     if not isinstance(notices, list) or not isinstance(holds, list):
@@ -330,7 +325,7 @@ def decode(text: str) -> SenderState:
         state.notices.append(Notice(kind, string(item["text"]),
             number(item["first"]), number(item["last"]), int(number(item["copies"], integer=True)),
             int(number(item["receivers"], integer=True)), string(item["id"]),
-            status, number(item.get("created", item["last"]))))
+            status, number(item.get("created", item["last"])), number(item.get("attempted", 0))))
     state.holds = [number(value) for value in cast(list[object], holds)]
     # Sender-wide rate episodes are obsolete, including their pending notices.
     _ = state.floods.pop("rate", None)
@@ -354,7 +349,31 @@ def sender_record(root: Path, sender: str) -> Generator[Path]:
         os.close(descriptor)
 
 
-def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decision:
+def cancel_copy(state: SenderState, address: str, identity: str, at: float) -> None:
+    """Release one reservation after a definite refusal. Preserve later concurrent copies."""
+    key = digest(address + "\0" + identity)
+    receiver = state.receivers.get(key)
+    if receiver is None or receiver.first > at:
+        return
+    receiver.count -= 1
+    if receiver.count == 0:
+        del state.receivers[key]
+    flood = state.floods.get(identity)
+    if flood and flood.first <= at:
+        flood.count -= 1
+        if not receiver.count and address in flood.receivers:
+            flood.receivers.remove(address)
+        if not flood.count:
+            del state.floods[identity]
+    rate = state.rates.get(address)
+    if rate and rate.first <= at:
+        rate.count -= 1
+        rate.episode.count -= 1
+        if not rate.episode.count:
+            del state.rates[address]
+
+
+def _stored_check(root: Path, attempt: Attempt, *, event: bool = False, cancel: bool = False) -> Decision:
     if not math.isfinite(attempt.at) or attempt.at < 0:
         warn("invalid attempt timestamp")
         return Decision()
@@ -365,7 +384,8 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decis
         if max(len(attempt.sender), len(attempt.receiver)) > limits.preview_characters:
             raise ValueError("routing identity exceeds configured capacity")
         with sender_record(root, attempt.sender) as path:
-            if path.exists():
+            new_sender = not path.exists()
+            if not new_sender:
                 try:
                     state = decode(path.read_text())
                     if state.sender != attempt.sender or len(state.receivers) > limits.max_keys or len(state.floods) > limits.max_keys or len(state.rates) > limits.max_keys:
@@ -374,20 +394,56 @@ def _stored_check(root: Path, attempt: Attempt, *, event: bool = False) -> Decis
                     path.unlink(missing_ok=True)
                     raise
             else:
+                state = SenderState(attempt.sender, attempt.host, attempt.at)
+            refunds = path.with_suffix(".refunds")
+            # Save the refund names with the counters. A restart before removal must not apply a refund twice.
+            pending = list(refunds.glob("*.refund")) if refunds.exists() else []
+            for refund in pending:
+                if refund.name not in state.applied_refunds:
+                    address, identity, timestamp = refund.read_text().rsplit("\n", 2)
+                    cancel_copy(state, address, identity, float(timestamp))
+            state.applied_refunds = [refund.name for refund in pending]
+            if cancel:
+                if new_sender:
+                    return Decision()
+                cancel_copy(state, attempt.receiver, digest("literal-v2\0" + normalize(attempt.text)), attempt.at)
+                decision = Decision()
+            else:
+                decision = transition(state, attempt, limits)
+            encoded = json.dumps(asdict(state))
+            if new_sender:
                 capacity = os.open(root, os.O_RDONLY)
                 try:
                     fcntl.flock(capacity, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     if len(list(root.glob("*.json"))) >= limits.max_senders:
                         raise ValueError("sender state capacity reached")
-                    state = SenderState(attempt.sender, attempt.host, attempt.at)
-                    write_text_atomic(path, json.dumps(asdict(state)))
+                    write_locked_atomic(path, encoded)
                 finally:
                     os.close(capacity)
-            decision = transition(state, attempt, limits)
-            write_text_atomic(path, json.dumps(asdict(state)))
+            else:
+                write_locked_atomic(path, encoded)
+            for refund in pending:
+                try:
+                    refund.unlink(missing_ok=True)
+                except OSError as error:
+                    warn(str(error))
             if event and decision.held:
                 record_event(root.parent, attempt, "held")
             return decision
+    except BlockingIOError as error:
+        if not cancel:
+            warn(str(error))
+            return Decision()
+        # The next reservation for this sender must apply the refund first.
+        refunds = root / (digest(attempt.sender) + ".refunds")
+        try:
+            refunds.mkdir(exist_ok=True)
+            identity = digest("literal-v2\0" + normalize(attempt.text))
+            write_locked_atomic(refunds / (secrets.token_hex(12) + ".refund"),
+                                f"{attempt.receiver}\n{identity}\n{attempt.at}", mode=0o600)
+        except OSError as failure:
+            warn(str(failure))
+        return Decision()
     except Exception as error:
         warn(str(error))
         return Decision()
@@ -463,6 +519,10 @@ def bounded(operation: Literal["check", "event"], root: Path, attempt: Attempt, 
     return isolated([sys.executable, "-I", "-S", str(_WORKER_PATH), operation], request, GUARD_IO_CEILING_SECONDS)
 
 
+def cancel(root: Path, attempt: Attempt) -> None:
+    _ = _stored_check(root, attempt, cancel=True)
+
+
 def check(root: Path, attempt: Attempt, *, event: bool = False) -> Decision:
     if attempt.protected or attempt.sender.casefold() == "user" or attempt.sender == NOTICE_SENDER or attempt.receiver == "user":
         return Decision()
@@ -504,14 +564,30 @@ def record_event(root: Path, attempt: Attempt, outcome: str) -> None:
     append_jsonl(root / "transports.jsonl", entry)
 
 
+def write_jsonl_row(descriptor: int, entry: object) -> None:
+    """Append one row. A short write can leave a fragment before another writer's row."""
+    row = (json.dumps(entry) + "\n").encode("utf-8")
+    while True:
+        written = start = end = 0
+        while written < len(row):
+            count = os.write(descriptor, row[written:])
+            if not count:
+                raise OSError("Incomplete write to the message log")
+            # Each open file has its own offset. Other writers cannot advance it.
+            end = os.lseek(descriptor, 0, os.SEEK_CUR)
+            if not written:
+                start = end - count
+            written += count
+        # Retry on a fresh line if this row followed a fragment or another writer split it.
+        if end - start == len(row) and (start == 0 or os.pread(descriptor, 1, start - 1) == b"\n"):
+            return
+
+
 def append_jsonl(path: Path, entry: object, *, durable: bool = False) -> None:
-    """One append owner and one nonblocking file lock for every message event."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _ = handle.write(json.dumps(entry) + "\n")
+    with path.open("a+b", buffering=0) as handle:
+        write_jsonl_row(handle.fileno(), entry)
         if durable:
-            handle.flush()
             os.fsync(handle.fileno())
 
 
@@ -534,6 +610,8 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
 
     Unknown/interrupted delivery retries: at-least-once accepts a rare duplicate
     after provider acceptance, rather than silently losing an owner notice.
+    A finished attempt that did not deliver waits notice_retry_seconds before the next one,
+    because each send of a flooding sender starts a drain.
     """
     limits = configuration()
     if isinstance(limits, GuardUnavailable):
@@ -562,11 +640,12 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
                                       if item.first == notice.first and item.text == notice.text), None)
                         if notice.status == "claimed":
                             notice.status = "unknown"
-                        if notice.status in ("pending", "unknown"):
+                        waiting = notice.attempted > 0 and at - notice.attempted < limits.notice_retry_seconds
+                        if notice.status in ("pending", "unknown") and not waiting:
                             if flood is not None:
                                 notice.copies, notice.receivers, notice.last = flood.count, len(flood.receivers), flood.last
                             pending.append(notice)
-                    write_text_atomic(locked_path, json.dumps(asdict(state)))
+                    write_locked_atomic(locked_path, json.dumps(asdict(state)))
                 for notice in pending:
                     # Progress records admitted attempts, never inspection: a budget
                     # deferral leaves the sender cursor and notice order unchanged.
@@ -579,8 +658,8 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
                         selected.status = "claimed"
                         latest.notices.remove(selected)
                         latest.notices.append(selected)
-                        write_text_atomic(locked_path, json.dumps(asdict(latest)))
-                        write_text_atomic(cursor, path.name)
+                        write_locked_atomic(locked_path, json.dumps(asdict(latest)))
+                        write_locked_atomic(cursor, path.name)
                     try:
                         outcome = deliver(state, notice, limits)
                     except Exception as error:
@@ -591,7 +670,8 @@ def drain(root: Path, deliver: Callable[[SenderState, Notice, Limits], NoticeOut
                         for saved in latest.notices:
                             if (saved.id, saved.kind) == (notice.id, notice.kind):
                                 saved.status = "pending" if outcome == "failed" else outcome
-                        write_text_atomic(locked_path, json.dumps(asdict(latest)))
+                                saved.attempted = at
+                        write_locked_atomic(locked_path, json.dumps(asdict(latest)))
             except Exception as error:
                 warn(f"{path.name}: {error}")
     except BlockingIOError:

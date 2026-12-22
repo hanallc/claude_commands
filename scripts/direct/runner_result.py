@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import sys
 from typing import Final, Literal, cast, get_args
@@ -53,7 +54,7 @@ def read_result(path: Path, status: int, selected_is_mac: bool) -> UsableRunnerR
             continue
         if name == "mac" or name == "outcome" and not selected_is_mac:
             words.append(value)
-        elif name in {"reason", "seconds", "holder", "fetch", "fix", "build_target_directory"}:
+        elif name in {"reason", "seconds", "holder", "fetch", "fix", "build_target_directory", "outage", "outage_since"}:
             fields[name] = value
     if len(words) != 1 or words[0] not in get_args(ResultWord):
         return UnusableRunnerResult()
@@ -67,7 +68,19 @@ def read_result(path: Path, status: int, selected_is_mac: bool) -> UsableRunnerR
             return UnusableRunnerResult()
     if word == "hana_command_admission_refused" and (selected_is_mac or status != 75 or not fields.get("reason")):
         return UnusableRunnerResult()
-    return UsableRunnerResult(word, fields.get("reason", ""), fields.get("seconds", ""),
+    reason = fields.get("reason", "")
+    if reason == "mac_restarted" and (not selected_is_mac or word != "lost" or status != 75):
+        return UnusableRunnerResult()
+    if (selected_is_mac and word == "lost" and status == 75 and reason == "cleanup_unconfirmed"
+            and fields.get("outage") == "MAC_STATUS_MISSING"):
+        try:
+            since = float(fields.get("outage_since", ""))
+        except ValueError:
+            pass
+        else:
+            if math.isfinite(since) and since > 0:
+                reason = "unreachable"
+    return UsableRunnerResult(word, reason, fields.get("seconds", ""),
                               fields.get("holder", ""), fields.get("fetch", "failed"),
                               fields.get("fix", ""), fields.get("build_target_directory", ""))
 

@@ -18,7 +18,7 @@ with the flag (git 2.54, 2026-10-02), and plumbing diff-index lists a
 stat-dirty file as changed, so the key would move whenever another session's
 git refreshed the index. No git objects are written either. Both git calls
 run at once; any failure (not a repository, an unborn HEAD, a timeout) gives
-None.
+None. read_tree_key gives a KeyUnread with the reason in place of None.
 
 A checkout that is not trusted can name programs in its git config: an
 fsmonitor hook, or a clean filter that git status runs on a changed file.
@@ -31,6 +31,7 @@ ignored_paths asks git in the same form.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 import hashlib
 import os
 import subprocess
@@ -43,13 +44,19 @@ GIT_TIMEOUT_S = 10
 NO_FETCH_ENVIRONMENT = {"GIT_NO_LAZY_FETCH": "1"}
 
 
+@dataclass(frozen=True)
+class KeyUnread:
+    """The reason why the tree key cannot be read."""
+    reason: str
+
+
 def git(directory: str, *args: str, environment: Mapping[str, str] | None = None,
         stdin: int = subprocess.DEVNULL) -> subprocess.Popen[bytes]:
     return subprocess.Popen(
         ["git", "--no-optional-locks", "-C", directory, *args],
         stdin=stdin,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         env=environment,
     )
 
@@ -86,22 +93,40 @@ def finish(processes: list[subprocess.Popen[bytes]], *, missing_ok: bool = False
     With missing_ok, exit 1 is no failure: git config and git check-ignore give it when they find no name.
     A process started with a stdin pipe gets stdin_bytes.
     """
+    outputs = finish_or_reason(processes, missing_ok=missing_ok, stdin_bytes=stdin_bytes)
+    return None if isinstance(outputs, KeyUnread) else outputs
+
+
+def git_command(process: subprocess.Popen[bytes]) -> str:
+    """The git command words of a process that git() started, without the folder."""
+    words = [os.fsdecode(word) for word in process.args] if isinstance(process.args, list) else []
+    return " ".join(["git", *words[4:6]])
+
+
+def finish_or_reason(processes: list[subprocess.Popen[bytes]], *, missing_ok: bool = False,
+                     stdin_bytes: bytes = b"") -> list[bytes] | KeyUnread:
+    """Each process's stdout, or the reason why one failed or the shared deadline passed."""
     deadline = time.monotonic() + GIT_TIMEOUT_S
     outputs: list[bytes] = []
+    running = processes[0] if processes else None
     try:
         for process in processes:
-            stdout, _ = process.communicate(stdin_bytes or None, timeout=max(0.0, deadline - time.monotonic()))
+            running = process
+            stdout, stderr = process.communicate(stdin_bytes or None, timeout=max(0.0, deadline - time.monotonic()))
             if process.returncode not in ((0, 1) if missing_ok else (0,)):
-                return None
+                message = os.fsdecode(stderr).strip().splitlines()
+                return KeyUnread(f"{git_command(process)} exited {process.returncode}"
+                                 + (f": {message[0]}" if message else ""))
             outputs.append(stdout)
     except subprocess.TimeoutExpired:
-        return None
+        command = git_command(running) if running is not None else "git"
+        return KeyUnread(f"{command} did not end in {GIT_TIMEOUT_S} s")
     finally:
         for process in processes:
             if process.poll() is None:
                 process.kill()
                 _ = process.wait()
-            for pipe in (process.stdin, process.stdout):
+            for pipe in (process.stdin, process.stdout, process.stderr):
                 if pipe is not None:
                     pipe.close()
     return outputs
@@ -136,14 +161,20 @@ def committed_tree_key(tree_id: bytes) -> str:
 
 
 def tree_key(directory: str, *, checkout_programs: bool = True) -> str | None:
-    """The key of the worktree; with checkout_programs=False, git runs no program that the checkout names."""
+    """The key of the worktree, or None; with checkout_programs=False, git runs no program that the checkout names."""
+    key = read_tree_key(directory, checkout_programs=checkout_programs)
+    return None if isinstance(key, KeyUnread) else key
+
+
+def read_tree_key(directory: str, *, checkout_programs: bool = True) -> str | KeyUnread:
+    """The key of the worktree, or the reason why it cannot be read."""
     submodules: list[str] = []
     environment = None
     try:
         if not checkout_programs:
             environment = no_program_git_environment(directory)
             if environment is None:
-                return None
+                return KeyUnread("git config cannot be read")
             submodules = ["--ignore-submodules=dirty"]
         processes = [
             git(directory, "rev-parse", "--show-toplevel", "HEAD^{tree}", environment=environment),
@@ -152,15 +183,15 @@ def tree_key(directory: str, *, checkout_programs: bool = True) -> str | None:
             git(directory, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames", *submodules,
                 environment=environment),
         ]
-    except OSError:
-        return None
-    outputs = finish(processes)
-    if outputs is None:
-        return None
+    except OSError as error:
+        return KeyUnread(f"git cannot start: {error}")
+    outputs = finish_or_reason(processes)
+    if isinstance(outputs, KeyUnread):
+        return outputs
     heads, status = outputs
     lines = heads.splitlines()
     if len(lines) != 2:
-        return None
+        return KeyUnread(f"git rev-parse gave {len(lines)} lines, not 2")
     top, tree = lines
     if not status:
         return committed_tree_key(tree)
@@ -169,8 +200,8 @@ def tree_key(directory: str, *, checkout_programs: bool = True) -> str | None:
     try:
         for path in sorted({entry[3:] for entry in status.split(b"\0") if len(entry) > 3}):
             key.update(path + b"\0" + content(os.path.join(top, path)))
-    except OSError:
-        return None
+    except OSError as error:
+        return KeyUnread(f"a changed file cannot be read: {error}")
     return key.hexdigest()
 
 

@@ -16,8 +16,9 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import Callable, Generator, Mapping
-from contextlib import contextmanager
+import tempfile
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -26,10 +27,12 @@ from enum import Enum
 from functools import cache
 
 from scripts.agents import remote
+from scripts.alerts import switch
 from scripts.lib import conf, git_files
 from scripts.lib.atomic_file import create_text_atomic, prepared_replacement, sync_folder, write_text_atomic
 from scripts.lib.process_group import run_process_group
-from scripts.production import showrunners, staff
+from scripts.message import session_send
+from scripts.production import duty_alert, showrunners, staff
 from scripts.production.production_doc import (
     EnrolledPaths, Refusal, production_backup_checkout, production_backup_root, read_production, resolve_production_paths,
     staged_notes_directory,
@@ -44,9 +47,17 @@ SSH_OPTIONS = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "-o", "S
                "-o", "ServerAliveCountMax=4")
 BACKUP_MARKER = ".production-backup"
 PEER_STATUS = "log_backup-status="
+SETUP_READY = "log_backup-setup-ready="
+SETUP_FAILED = "log_backup-setup-failed="
 BACKUP_MARKER_TEXT = "production backup checkout\n"
 HOURLY_ACTIVE = ".hourly-active"
 FAILURE_ALERT_TEXT = "The hourly production backup failed. Read ~/.local/state/notifier/production-backup/run.log."
+# A Mac step error with one of these texts means the Mac did not answer, so the run skips the other Mac pushes.
+MAC_UNREACHABLE = re.compile(r"ssh: connect to host|timed out|No route to host|Could not resolve hostname|passed its \d+ s limit")
+
+
+class MacMirrorFailed(OSError):
+    """A Mac mirror step failed. The local backup is saved, and the failure alone sends no alert."""
 
 
 class NoStagedNotes(Enum):
@@ -62,9 +73,25 @@ class BackupSources:
 
 @dataclass(frozen=True)
 class BackupMirror:
+    """One production's bare repository on the Mac; collect repacks it."""
     destination: str
-    maintenance: Callable[[bool], str]
-    prepare: Callable[[], None]
+    collect: Callable[[], None]
+    ssh: tuple[str, ...] = SSH_OPTIONS
+
+
+@dataclass(frozen=True)
+class MirrorSetup:
+    """The result of one setup call: the backups whose mirror is ready, and the error of each other backup."""
+    ready: frozenset[staff.StaffId]
+    failures: Mapping[staff.StaffId, str]
+
+
+@dataclass(frozen=True)
+class MacPeer:
+    """The Mac steps of a run; prepare and measure each cover all backups in one call."""
+    mirror: Callable[[staff.StaffId], BackupMirror]
+    prepare: Callable[[Sequence[staff.StaffId]], MirrorSetup]
+    measure: Callable[[Sequence[staff.StaffId]], str]
 
 
 @cache
@@ -90,12 +117,12 @@ def command(*arguments: str, env: Mapping[str, str] | None = None) -> str:
     return result.stdout.strip()
 
 
-def on_peer(peer: str, script: str) -> str:
+def on_peer(peer: str, script: str, ssh: tuple[str, ...] = SSH_OPTIONS) -> str:
     """Run a shell script on the peer and return its output; the status line it prints decides, not ssh.
 
     ssh to the Mac always exits 0 (Tailscale SSH runs each command under login).
     """
-    result = limited((*SSH_OPTIONS, peer, f"(\n{script}\n)\nprintf '\\n{PEER_STATUS}%s\\n' \"$?\""))
+    result = limited((*ssh, peer, f"(\n{script}\n)\nprintf '\\n{PEER_STATUS}%s\\n' \"$?\""))
     body, _, status = result.stdout.rstrip("\n").rpartition("\n")
     if result.returncode or status != f"{PEER_STATUS}0":
         raise OSError(result.stderr.strip() or f"{peer}: the script ended with {status or 'no status line'}")
@@ -294,53 +321,162 @@ def mirror_setup(home: str, root: PurePosixPath, identity: staff.StaffId) -> str
     ))
 
 
-def mac_mirror(identity: staff.StaffId, peer: str) -> BackupMirror:
-    relative = (BACKUP_ROOT / identity / MAC_BACKUP_REPOSITORY).as_posix()
-    remote_path = '"$HOME"/' + shlex.quote(relative)
+@contextmanager
+def shared_connection(peer: str) -> Generator[tuple[str, ...]]:
+    """Yield ssh options that share one connection to the peer, and close that connection at the end.
 
-    def maintenance(repack: bool) -> str:
-        measure = f"du -sk -- {remote_path}"
-        check = f"test -d {remote_path}/objects"
-        collect = f"git --git-dir={remote_path} gc --no-prune"
-        return on_peer(peer, " && ".join([check, collect, measure] if repack else [check, measure]))
+    A new ssh session to the Mac takes about 3 s; a session on the shared connection takes about 1 s.
+    """
+    with tempfile.TemporaryDirectory(prefix="log_backup-") as folder:
+        # A short socket name keeps the path inside the Unix socket path limit.
+        path = f"ControlPath={folder}/c"
+        # Past the step limit with no session, the connection closes itself, also after a killed run.
+        ssh = (*SSH_OPTIONS, "-o", "ControlMaster=auto", "-o", path, "-o", f"ControlPersist={step_timeout()}")
+        try:
+            yield ssh
+        finally:
+            with suppress(OSError):
+                _ = limited((*SSH_OPTIONS, "-o", path, "-O", "exit", peer))
 
-    def prepare() -> None:
-        _ = on_peer(peer, mirror_setup('"$HOME"', PurePosixPath(BACKUP_ROOT.as_posix()), identity))
 
-    return BackupMirror(f"{peer}:{relative}", maintenance, prepare)
+def isolated_setup(script: str, identity: staff.StaffId) -> str:
+    """Run one backup's setup in its own subshell, so its failure stops no other setup; print its result line."""
+    name = shlex.quote(identity)
+    # A plain statement, not an if condition: sh ignores set -e inside a tested command.
+    return "\n".join((
+        f"error=$( ( {script}\n) 2>&1 >/dev/null )",
+        # Not "status": zsh, the Mac login shell, keeps that name read-only.
+        "setup_status=$?",
+        f"if [ \"$setup_status\" -eq 0 ]; then printf '%s%s\\n' {SETUP_READY} {name}",
+        f"else printf '%s%s: %s\\n' {SETUP_FAILED} {name} \"$(printf '%s' \"$error\" | tr '\\n' ' ')\"; fi",
+    ))
 
 
-def publish(repository: Path, mirror: BackupMirror, repack_after_commits: int) -> None:
-    """Keep local history and retry the push on each run."""
+def read_mirror_setup(output: str) -> MirrorSetup:
+    """Read the result lines of isolated_setup. A backup with no ready line gets no push."""
+    ready: set[staff.StaffId] = set()
+    failures: dict[staff.StaffId, str] = {}
+    for line in output.splitlines():
+        if line.startswith(SETUP_READY):
+            ready.add(staff.StaffId(line.removeprefix(SETUP_READY)))
+        elif line.startswith(SETUP_FAILED):
+            identity, _, error = line.removeprefix(SETUP_FAILED).partition(": ")
+            failures[staff.StaffId(identity)] = error.strip() or "the setup failed"
+    return MirrorSetup(frozenset(ready), failures)
+
+
+def mac_peer(peer: str, ssh: tuple[str, ...]) -> MacPeer:
+    def remote_path(identity: staff.StaffId) -> str:
+        return '"$HOME"/' + shlex.quote((BACKUP_ROOT / identity / MAC_BACKUP_REPOSITORY).as_posix())
+
+    def mirror(identity: staff.StaffId) -> BackupMirror:
+        path = remote_path(identity)
+
+        def collect() -> None:
+            _ = on_peer(peer, f"test -d {path}/objects && git --git-dir={path} gc --no-prune", ssh)
+
+        return BackupMirror(f"{peer}:{(BACKUP_ROOT / identity / MAC_BACKUP_REPOSITORY).as_posix()}", collect, ssh)
+
+    def prepare(identities: Sequence[staff.StaffId]) -> MirrorSetup:
+        root = PurePosixPath(BACKUP_ROOT.as_posix())
+        return read_mirror_setup(on_peer(peer, "\n".join(
+            isolated_setup(mirror_setup('"$HOME"', root, identity), identity) for identity in identities), ssh))
+
+    def measure(identities: Sequence[staff.StaffId]) -> str:
+        return on_peer(peer, f"du -sk -- {' '.join(remote_path(identity) for identity in identities)}", ssh)
+
+    return MacPeer(mirror, prepare, measure)
+
+
+def _repack_marker(repository: Path, location: str) -> Path:
+    return repository / ".git" / f"backup-repack-{location}"
+
+
+def _repack_due(repository: Path, location: str, total: int, repack_after_commits: int) -> bool:
+    try:
+        previous = int(_repack_marker(repository, location).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        previous = 0
+    return total - previous >= repack_after_commits
+
+
+def _history(repository: Path) -> tuple[str, int]:
+    """The tip of the backup branch and its commit count."""
     _check_backup_checkout(repository)
     tip = git(repository, "log", "-1", "--format=%H", BACKUP_BRANCH)
-    total = int(git(repository, "rev-list", "--count", tip))
-    for location in ("local", "mac"):
-        marker = repository / ".git" / f"backup-repack-{location}"
-        try:
-            previous = int(marker.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            previous = 0
-        repack = total - previous >= repack_after_commits
-        if location == "local":
-            if repack:
-                _ = git(repository, "gc", "--no-prune")
-            size = command("du", "-sk", "--", str(repository))
-        else:
-            mirror.prepare()
-            _ = git(repository, "-c", f"core.sshCommand={shlex.join(SSH_OPTIONS)}",
-                    "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}")
-            size = mirror.maintenance(repack)
+    return tip, int(git(repository, "rev-list", "--count", tip))
+
+
+def publish_local(repository: Path, repack_after_commits: int) -> None:
+    """Repack the local history when due and print its size."""
+    _, total = _history(repository)
+    repack = _repack_due(repository, "local", total, repack_after_commits)
+    if repack:
+        _ = git(repository, "gc", "--no-prune")
+    size = command("du", "-sk", "--", str(repository))
+    if repack:
+        write_text_atomic(_repack_marker(repository, "local"), f"{total}\n")
+    print(f"local: {size}", flush=True)
+
+
+def publish_mac(repository: Path, mirror: BackupMirror, repack_after_commits: int) -> None:
+    """Push the tip to the prepared Mac mirror and repack the mirror when due."""
+    tip, total = _history(repository)
+    repack = _repack_due(repository, "mac", total, repack_after_commits)
+    try:
+        _ = git(repository, "-c", f"core.sshCommand={shlex.join(mirror.ssh)}",
+                "push", "--", mirror.destination, f"{tip}:{BACKUP_BRANCH}")
         if repack:
-            write_text_atomic(marker, f"{total}\n")
-        print(f"{location}: {size}", flush=True)
+            mirror.collect()
+    except OSError as error:
+        raise MacMirrorFailed(str(error)) from error
+    if repack:
+        write_text_atomic(_repack_marker(repository, "mac"), f"{total}\n")
 
 
-def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
-               mirror: Callable[[staff.StaffId], BackupMirror], repack_after_commits: int, *,
+def publish_all_mac(published: Sequence[tuple[staff.StaffId, Path]], peer: MacPeer, repack_after_commits: int) -> int:
+    """Push each backup with one Mac setup call and one Mac size call for all; return the count of local failures."""
+    if not published:
+        return 0
+    try:
+        setup = peer.prepare([identity for identity, _ in published])
+    except OSError as error:
+        print(f"log_backup: Mac mirror: {error}", file=sys.stderr)
+        return 0
+    failures = 0
+    pushed: list[staff.StaffId] = []
+    mac_answers = True
+    for identity, repository in published:
+        if not mac_answers:
+            print(f"log_backup: {identity}: Mac mirror skipped: the Mac did not answer", file=sys.stderr)
+            continue
+        if identity not in setup.ready:
+            error = setup.failures.get(identity, "the setup gave no result")
+            print(f"log_backup: {identity}: Mac mirror: setup: {error}", file=sys.stderr)
+            continue
+        try:
+            publish_mac(repository, peer.mirror(identity), repack_after_commits)
+            pushed.append(identity)
+        except MacMirrorFailed as error:
+            print(f"log_backup: {identity}: Mac mirror: {error}", file=sys.stderr)
+            mac_answers = MAC_UNREACHABLE.search(str(error)) is None
+        except (OSError, ValueError) as error:
+            print(f"log_backup: {identity}: {error}", file=sys.stderr)
+            failures += 1
+    if pushed:
+        try:
+            for line in peer.measure(pushed).splitlines():
+                print(f"mac: {line}", flush=True)
+        except OSError as error:
+            print(f"log_backup: Mac mirror: {error}", file=sys.stderr)
+    return failures
+
+
+def backup_all(root: Path, state: Path, record: staff.StaffSnapshot, peer: MacPeer, repack_after_commits: int, *,
                hourly: bool = False) -> int:
     standard_root = production_backup_root()
     failures = 0
+    published: list[tuple[staff.StaffId, Path]] = []
     with _backup_lock(root):
         owners = {row.id: row for row in record.find(kind="showrunner")
                   if isinstance(row.doc, staff.LiveDoc) and row.doc.machine == remote.local_machine()}
@@ -361,10 +497,13 @@ def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
                 failures += 1
             if (repository / ".git").is_dir():
                 try:
-                    publish(repository, mirror(identity), repack_after_commits)
+                    publish_local(repository, repack_after_commits)
+                    published.append((identity, repository))
                 except (OSError, ValueError) as error:
                     print(f"log_backup: {identity}: {error}", file=sys.stderr)
                     failures += 1
+        # The Mac steps follow the local ones, so one setup call and one size call cover every backup.
+        failures += publish_all_mac(published, peer, repack_after_commits)
         if hourly and not failures:
             _ = create_text_atomic(root / HOURLY_ACTIVE, "legacy LOG migration verified\n")
     return int(failures != 0)
@@ -373,16 +512,26 @@ def backup_all(root: Path, state: Path, record: staff.StaffSnapshot,
 def failure_alert() -> tuple[str, ...]:
     """The send.py arguments of the failure alert, from production_backup.conf."""
     settings = conf.read("production_backup")
-    return ("--to", settings.text("failure_alert_recipient"), "--from", "production-backup",
+    recipient = duty_alert.configured(settings, "failure_alert_recipient")
+    return ("--to", recipient.address, "--from", "production-backup",
             "--key", "production-backup-failed",
-            "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")), "--text", FAILURE_ALERT_TEXT)
+            "--repeat-minutes", str(settings.whole("failure_alert_repeat_minutes")),
+            "--text", recipient.message(FAILURE_ALERT_TEXT))
+
+
+# The Production backup row on the Alerts page (scripts/alerts/registry.py).
+BACKUP_ALERT = 43
 
 
 def alert_failure() -> None:
     """Tell the configured session while the hourly backup fails; a failed send prints one line."""
+    if not switch.allowed(BACKUP_ALERT):
+        return
     scripts = Path(__file__).resolve().parents[1]
     try:
-        result = limited((str(scripts / "lib/py"), str(scripts / "message/send.py"), *failure_alert()))
+        result = limited(tuple(session_send.send_argv(
+            *failure_alert(), urgent=False, send_script=scripts / "message/send.py", python_interpreter=scripts / "lib/py",
+        )))
     except (OSError, ValueError) as error:
         print(f"log_backup: the failure alert did not send: {error}", file=sys.stderr)
         return
@@ -430,8 +579,9 @@ def run(arguments: list[str]) -> int:
             return 1
         peer = remote.other_machine()
         repack_after_commits = conf.read("production_backup").whole("repack_after_commits")
-        return backup_all(root, state, staff.local_snapshot(), lambda identity: mac_mirror(identity, peer),
-                          repack_after_commits, hourly=arguments == ["--hourly"])
+        with shared_connection(peer) as ssh:
+            return backup_all(root, state, staff.local_snapshot(), mac_peer(peer, ssh),
+                              repack_after_commits, hourly=arguments == ["--hourly"])
     except BlockingIOError:
         print("log_backup: another backup is active", file=sys.stderr)
         return 1

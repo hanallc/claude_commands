@@ -2,6 +2,7 @@
 message sender: nothing real starts and nothing real is sent."""
 from __future__ import annotations
 
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.checkout_test_support import write_python_tool
 
 from scripts.agents import remote
@@ -24,13 +25,13 @@ from typing import ClassVar, cast, override
 from unittest.mock import patch
 
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production.add_unit_test_support import fixture_claude_name_lookup, fixture_claude_pane_launch
 from scripts.accounts import accounts
 from scripts.whoami.account_test_support import create_claude_account, write_claude_account
-from scripts.production import add_showrunner, production_doc
+from scripts.production import add_showrunner
 from scripts.production import showrunners, showrunner_tree, staff
-from scripts.production.production_names import GUARD_READY_FILE, LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
+from scripts.production.production_names import LIVE_DOCUMENT_SUFFIX, MERGE_CHECKOUT_FIELD
 from scripts.herdr import herdr, pane_launch
-from scripts.hooks.codex_hooks import SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST
 from scripts.message import sessions
 from scripts.herdr.fake_herdr import CommandResponse
 from scripts.production.fake_unit_host import private_process_registry, confirm_tab_close, native_claude, process as write_process
@@ -79,34 +80,6 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 def tool_code(path: str, source: str) -> CodeType:
     """Compile a fixture tool once for each source; one test runs the same tool many times."""
     return compile(source, path, "exec")
-
-
-def write_guard_proof(root: Path, state: Path, repository: Path) -> None:
-    settings = root / "guard-settings.json"
-    codex_home = root / "guard-codex"
-    codex_home.mkdir(exist_ok=True)
-    events = ("PreToolUse", "PostToolUse")
-    claude = [{"settings": str(settings), "event": event, "matcher": "Bash", "command": f"claude-{event}"}
-              for event in events]
-    codex = [{"event": hook.event, "matcher": hook.matcher, "command": hook.command}
-             for hook in (SHOWRUNNER_GUARD, SHOWRUNNER_GUARD_POST)]
-
-    def registrations(entries: list[dict[str, str]]) -> str:
-        return json.dumps({"hooks": {event: [
-            {"matcher": entry["matcher"], "hooks": [{"type": "command", "command": entry["command"]}]}
-            for entry in entries if entry["event"] == event] for event in events}})
-
-    revision = subprocess.run(["git", "-C", str(repository), "rev-parse", "refs/heads/main"],
-                              check=True, capture_output=True, text=True).stdout.strip()
-    _ = settings.write_text(registrations(claude), encoding="utf-8")
-    _ = (codex_home / "hooks.json").write_text(registrations(codex), encoding="utf-8")
-    state.mkdir(parents=True, exist_ok=True)
-    _ = (state / GUARD_READY_FILE).write_text(json.dumps({
-        "version": 1, "revision": revision, "recorded_at": "2026-11-20T00:00:00Z",
-        "claude": claude,
-        "codex": [{**entry, "codex_home": str(codex_home), "tool": tool}
-                  for entry in codex for tool in ("Bash", "apply_patch")],
-    }), encoding="utf-8")
 
 
 def run_forked_tool(tool: Callable[[], subprocess.CompletedProcess[str]]) -> int:
@@ -201,7 +174,6 @@ class AddShowrunnerFixture(unittest.TestCase):
         self.state = self.root / "stub"
         self.env = self.fixture_env.copy()
         self.env["STAFF_FILE"] = str(self.staff.staff_file)
-        _ = self.enterContext(patch.object(production_doc, "GUARD_REPOSITORY", self.root / "kid-checkout"))
         _ = self.enterContext(patch.object(showrunners, "SHOWRUNNER_STATE_DIR",
                                            Path(self.env["SHOWRUNNER_STATE_DIR"])))
         self.env["HERDR_PANE_RECORD_DIR"] = str(self.staff.source_root / "panes")
@@ -231,7 +203,7 @@ class AddShowrunnerFixture(unittest.TestCase):
         _ = (self.root / "sessions.py").write_text(SESSIONS, encoding="utf-8")
         _ = (self.root / "send.py").write_text(SEND, encoding="utf-8")
         fake = bin_path / "submitting-herdr"
-        source = (SCRIPT.parents[1] / "herdr/fake_herdr.py").read_text()
+        source = fixture_claude_name_lookup((SCRIPT.parents[1] / "herdr/fake_herdr.py").read_text())
         source = source.replace('responses.get("default", {"stdout": "", "code": 0})',
             'responses.get(" ".join(argv[2:4]), responses.get("default", {"stdout": "", "code": 0}))')
         source = source.replace('raise SystemExit(main(sys.argv[1:]))', 'raise SystemExit(submitting_main(sys.argv[1:]))')
@@ -261,23 +233,38 @@ class AddShowrunnerFixture(unittest.TestCase):
         shell = max(int(item.name) for item in root.iterdir() if item.name.isdecimal()) + 1
         process(os.environ, shell, 1, ["zsh"], {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": "w1:p1"})
         write_text_atomic(Path(os.environ["STUB_STATE"]) / "pane-shell", str(shell))
-    if result == 0 and argv[2:4] == ["agent", "start"]:
+    if result == 0 and argv[2:4] == ["pane", "run"] and " exec-claude --prepared " in argv[5]:
         with open(Path(os.environ["FIXTURE_CHECKOUT"]) / "scripts/lib/package_root.py") as package_root:
             exec(package_root.read(), {"__file__": package_root.name})
         from scripts.production.staff_test_support import record_fixture_claude_start
+        from scripts.production.add_unit_test_support import fixture_claude_ready, record_fixture_claude_arguments
         from scripts.production.fake_unit_host import private_process_registry, process
+        from scripts.lib.atomic_file import write_text_atomic
         from scripts.message import sessions
+        arguments = record_fixture_claude_arguments(argv)
+        if "--session-id" in arguments:
+            os.environ.setdefault("FAKE_CLAUDE_SESSION_ID", arguments[arguments.index("--session-id") + 1])
         pid = int(os.environ["FAKE_CLAUDE_PID"])
-        shell = int((Path(os.environ["STUB_STATE"]) / "pane-shell").read_text())
-        process(os.environ, pid, shell, ["claude"],
-                {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": argv[argv.index("--pane") + 1]},
+        pane_shell = Path(os.environ["STUB_STATE"]) / "pane-shell"
+        shell = int(pane_shell.read_text()) if pane_shell.exists() else 998040
+        pane = argv[4]
+        calls = [json.loads(line) for line in Path(os.environ["FAKE_HERDR_LOG"]).read_text().splitlines()]
+        config = next(value.split("=", 1)[1] for row in reversed(calls) for value in row
+                      if row[:2] == argv[:2] and value.startswith("CLAUDE_CONFIG_DIR="))
+        process(os.environ, pid, shell, ["claude", *arguments],
+                {"HERDR_SESSION": argv[1], "HERDR_PANE_ID": pane, "CLAUDE_CONFIG_DIR": config},
                 started=sessions.process_start(pid) or "1")
         with private_process_registry():
-            record_fixture_claude_start(argv)
+            record_fixture_claude_start(arguments)
+        registry = Path(os.environ["NOTIFIER_SESSIONS_DIR"]) / f"{pid}.json"
+        identity = json.loads(registry.read_text())["sessionId"]
+        response_path = Path(os.environ["FAKE_HERDR_RESPONSES"])
+        responses = json.loads(response_path.read_text())
+        fixture_claude_ready(responses, argv[1], pane, identity)
+        write_text_atomic(response_path, json.dumps(responses))
     if result == 0 and argv[2:4] == ["agent", "prompt"]:
         from datetime import datetime, timezone
         calls = [json.loads(line) for line in Path(os.environ["FAKE_HERDR_LOG"]).read_text().splitlines()]
-        start = next(row for row in reversed(calls) if row[:2] == argv[:2] and row[2:4] == ["agent", "start"])
         session_id = json.loads((Path(os.environ["NOTIFIER_SESSIONS_DIR"]) /
                                 (os.environ["FAKE_CLAUDE_PID"] + ".json")).read_text())["sessionId"]
         config = next(value.split("=", 1)[1] for row in reversed(calls) for value in row
@@ -327,10 +314,9 @@ class AddShowrunnerFixture(unittest.TestCase):
             write_claude_account("claude2", "main@example.invalid", 1, datetime.now(timezone.utc) + timedelta(days=2))
         _ = self.configure_groups()
         _ = self.doc("kid")
-        write_guard_proof(self.root, Path(self.env["SHOWRUNNER_STATE_DIR"]), self.root / "kid-checkout")
 
     def configure_groups(self, *, units: str = "claude2", showrunners: str = "claude2") -> Path:
-        path = Path(self.env["HOME"]) / ".local/state/accounts/groups.json"
+        path = checked_groups_file(Path(self.env["HOME"]) / ".local/state/accounts/groups.json")
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text(json.dumps({"units": units, "showrunners": showrunners}))
         return path
@@ -344,17 +330,16 @@ class AddShowrunnerFixture(unittest.TestCase):
     def doc(self, production_name: str) -> Path:
         main = self.root / f"{production_name}-checkout"
         legacy = production_name == "top"
-        path = (self.root / f"{production_name}-production.md" if legacy else
-                main / f"{production_name}-production{LIVE_DOCUMENT_SUFFIX}")
+        suffix = ".md" if legacy else LIVE_DOCUMENT_SUFFIX
+        path = main / f"{production_name}-production{suffix}"
         if not path.exists():
             main.mkdir(exist_ok=True)
-            checkout = main
-            log = f"docs/plans/{production_name}-log.md"
+            _ = subprocess.run(["git", "-C", str(main), "init", "-qb", production_name if legacy else "main"], check=True, capture_output=True)
+            log = f"{production_name}-log.md"
             fields: list[str] = []
             if not legacy:
                 checkout = self.root / f"{production_name}-integration"
                 for command in (
-                    ("init", "-qb", "main"),
                     ("commit", "--allow-empty", "-qm", "Create fixture repository"),
                     ("worktree", "add", "-qb", production_name, str(checkout), "main"),
                 ):
@@ -363,11 +348,11 @@ class AddShowrunnerFixture(unittest.TestCase):
                         "-c", "core.hooksPath=/dev/null", *command], check=True, capture_output=True)
                 with (main / ".git/info/exclude").open("a", encoding="utf-8") as excluded:
                     _ = excluded.write(f"\n/*{LIVE_DOCUMENT_SUFFIX}\n/{log}\n")
-                fields = [f"- **Repository:** `{main}`", f"- **{MERGE_CHECKOUT_FIELD}:** `{main}`"]
+                fields = [f"- **{MERGE_CHECKOUT_FIELD}:** `{checkout}`"]
             _ = path.write_text("\n".join([
-                f"# {production_name}", "", f"- **Merge branch:** `{production_name}`",
-                f"- **Showrunner checkout:** `{checkout}`", *fields,
-                f"- **Log:** `{log}`", "- **User zone:** America/Los_Angeles",
+                f"# {production_name}", "",
+                *fields,
+                "- **User zone:** America/Los_Angeles",
                 "- **Updates:** every 15 minutes", ""]),
                 encoding="utf-8")
         return path
@@ -449,13 +434,8 @@ class AddShowrunnerFixture(unittest.TestCase):
     def invoke(self, arguments: list[str], *, cwd: Path | None = None,
                subprocess_cli: bool = False) -> subprocess.CompletedProcess[str]:
         if subprocess_cli:
-            bootstrap = (
-                "import sys; from pathlib import Path; "
-                "from scripts.production import add_showrunner, production_doc; "
-                "production_doc.GUARD_REPOSITORY = Path(sys.argv[1]); "
-                "raise SystemExit(add_showrunner.main(sys.argv[2:]))"
-            )
-            return subprocess.run([sys.executable, "-c", bootstrap, str(self.root / "kid-checkout"), *arguments],
+            bootstrap = "import sys; from scripts.production import add_showrunner; raise SystemExit(add_showrunner.main(sys.argv[1:]))"
+            return subprocess.run([sys.executable, "-c", bootstrap, *arguments],
                                   env={**self.env, "PYTHONPATH": str(SCRIPT.parents[2])},
                                   capture_output=True, text=True, check=False, cwd=cwd,
                                   timeout=TEST_HANG_GUARD_SECS)
@@ -497,8 +477,8 @@ class AddShowrunnerFixture(unittest.TestCase):
         children = ForkChildren()
 
         def popen(command: list[str], *arguments: object, **options: object) -> subprocess.Popen[str] | ForkedTool:
-            # herdr starts agent start and agent prompt with Popen. A forked fixture tool has
-            # its own pid and runs beside the caller, and needs no new Python with its imports.
+            # A forked fixture tool runs beside the caller in its own process.
+            # It can use the Python modules that the caller already loaded.
             tool = fixture_tool(command, cast(Mapping[str, str] | None, options.get("env")),
                                 cast(Path | str | None, options.get("cwd")))
             if tool is None:
@@ -580,7 +560,11 @@ class AddShowrunnerFixture(unittest.TestCase):
         return [cast(list[str], json.loads(line)) for line in path.read_text().splitlines()] if path.exists() else []
 
     def started(self) -> list[str]:
-        return next(row for row in self.herdr_calls() if row[2:4] == ["agent", "start"])
+        return next(row for row in self.herdr_calls() if fixture_claude_pane_launch(row))
+
+    def claude_arguments(self) -> list[list[str]]:
+        return [cast(list[str], json.loads(line)) for line in
+                (self.state / "claude-arguments.jsonl").read_text().splitlines()]
 
     def opened(self) -> list[str]:
         return next(row for row in self.herdr_calls() if row[2:4] == ["workspace", "create"])

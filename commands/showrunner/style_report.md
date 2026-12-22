@@ -9,7 +9,7 @@ for `**Kind:** style`. Otherwise walk `showrunners.py children <showrunner name>
 and inspect each child's doc from `showrunners.py list`. Report every style
 production found, naming each when there is more than one. With none, say so.
 
-Read `**Showrunner checkout:**` from each style production doc and run:
+Find the Git top level that contains each staff document. Run the report for that repository.
 
 ```sh
 "$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/style/coverage_report.py" --repo <style checkout> [--rule <rule id or stem> | --crate <crate directory or package name>]

@@ -13,7 +13,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
-from typing import cast, override
+from typing import ClassVar, cast, override
 from unittest import mock
 
 
@@ -24,8 +24,14 @@ from scripts.lib.land_main import land
 from scripts.buildlog import sync
 from scripts.buildlog import vault_pull
 from scripts.buildlog.health import Machine
+from scripts.console_text import check
+from scripts.console_text.test_support import ConsoleEditingReviewer, using_console_reviewer
 from scripts.buildlog.test_index import point_root_at
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.notify import review
+from scripts.production import staff, update_registration
+from scripts.production.cli_fixture import invoke_cli
+from scripts.production.update_registration_test_support import RegistrationFixture
 
 
 QUESTION_STAND_IN = '''import json, pathlib, sys
@@ -37,6 +43,16 @@ status = int((folder / ("withdraw_exit" if args[0] == "withdraw" else "question_
 if status == 0 and args[0] == "ask":
     with (folder / "questions.jsonl").open("a") as stream:
         stream.write(json.dumps(args) + "\\n")
+raise SystemExit(status)
+'''
+
+SEND_STAND_IN = '''import json, pathlib, sys
+folder = pathlib.Path(__file__).parent
+with (folder / "sends.jsonl").open("a") as stream:
+    stream.write(json.dumps(sys.argv[1:]) + "\\n")
+status = int((folder / "send_exit").read_text())
+if status:
+    print("FAILED: fixture send error", file=sys.stderr)
 raise SystemExit(status)
 '''
 
@@ -94,6 +110,10 @@ class VaultPullTests(unittest.TestCase):
     reject_push: bool = False
     lock_operation: str = ""
     lock_failures: int = 0
+    owner: staff.StaffRow | vault_pull.Refused = staff.StaffRow(
+        staff.StaffId("fixture-owner"), "showrunner", "fixture", staff.StaffRoot(),
+        current_session=staff.StaffId("fixture-session"),
+    )
     index_path: str = ""
     unknown_remote_error: bool = False
     lock_detail: str = "fatal: Unable to create 'rust/hanadocs/.git/index.lock': File exists"
@@ -134,6 +154,7 @@ class VaultPullTests(unittest.TestCase):
         self.mac.parent.mkdir(parents=True)
         self.enterContext(mock.patch.dict(os.environ, {
             **vault_fixture_environment(self.folder), "HOME": str(self.folder), "BUILDLOG_PEER": "fixture-mac",
+            "USER_ZONE": "America/Los_Angeles",
         }, clear=True))
         for name, destination in (("github.git", self.github), ("natedev", self.local), ("mac", self.mac)):
             _ = shutil.copytree(self.template / name, destination)
@@ -144,18 +165,21 @@ class VaultPullTests(unittest.TestCase):
         build_targets = settings / "build_targets.conf"
         _ = build_targets.write_text(
             "# whole: 0..10\nvault.lock_retries=2\n# range: 0..5\nvault.lock_retry_delay_s=0\n"
-            + "vault.question_production=natedev\n"
             + "# range: 1..86400\nvault.lock_question_age_s=3600\n"
             + "sync.connect_timeout_s=10\n"
+            + "# whole: 1..2147483647\nstall_timeout_seconds=120\n"
         )
         self.enterContext(mock.patch.dict(os.environ, {
-            "CONF_DIR": str(settings), "BUILD_TARGETS_CONFIG": str(build_targets),
+            "CONF_DIR": str(settings),
         }))
         point_root_at(self, self.root)
         script = self.folder / "update_registration.py"
         _ = script.write_text(QUESTION_STAND_IN)
         _ = (self.folder / "question_exit").write_text("0")
         _ = (self.folder / "withdraw_exit").write_text("0")
+        sender = self.folder / "send.py"
+        _ = sender.write_text(SEND_STAND_IN)
+        _ = (self.folder / "send_exit").write_text("0")
         shim = self.folder / "bin"
         shim.mkdir()
         _ = (shim / "git").write_text(GIT_STAND_IN)
@@ -164,6 +188,8 @@ class VaultPullTests(unittest.TestCase):
         (shim / "sleep").chmod(0o700)
         _ = self.enterContext(mock.patch.object(vault_pull, "LOCAL_VAULT", self.local))
         _ = self.enterContext(mock.patch.object(vault_pull, "REGISTRATION", script))
+        _ = self.enterContext(mock.patch.object(vault_pull, "SEND", sender))
+        _ = self.enterContext(mock.patch.object(vault_pull, "owner", new=lambda: self.owner))
         _ = self.enterContext(mock.patch.object(time, "time", side_effect=lambda: self.now))
         _ = self.enterContext(mock.patch.object(vault_pull, "run", new=self.run_transport))
         _ = self.enterContext(mock.patch.object(ci, "warm", new=self.credentials_warm))
@@ -228,7 +254,8 @@ class VaultPullTests(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 128, "", "ssh: connect: Connection refused")
             args = [str(self.mac) if arg == "fixture-mac:rust/hanadocs" else arg for arg in args]
         else:
-            self.assertEqual(args[:2], ["python3", str(self.folder / "update_registration.py")])
+            self.assertIn(args[:2], (["python3", str(self.folder / "update_registration.py")],
+                                     ["python3", str(self.folder / "send.py")]))
         return subprocess.run(args, capture_output=True, text=True, check=False, timeout=timeout)
 
     def hour(self) -> tuple[int, str]:
@@ -242,6 +269,9 @@ class VaultPullTests(unittest.TestCase):
     def questions(self, name: str = "questions.jsonl") -> list[list[str]]:
         file = self.folder / name
         return [cast(list[str], json.loads(line)) for line in file.read_text().splitlines()] if file.exists() else []
+
+    def sends(self) -> list[list[str]]:
+        return self.questions("sends.jsonl")
 
     def withdrawals(self) -> list[list[str]]:
         return [args for args in self.questions("attempts.jsonl") if args[0] == "withdraw"]
@@ -345,11 +375,12 @@ class VaultPullTests(unittest.TestCase):
         self.assertEqual(self.questions(), [])
         self.assertEqual(self.hour()[0], 0)
         self.assertEqual(len(self.questions()), 1)
-        self.assertIn("shared.md", self.question())
-        self.assertIn("In a terminal on the Mac", self.question())
-        self.assertIn("Combine the edits: the next hourly sync", self.question())
+        self.assertIn("Files: shared.md.", line)
+        self.assertIn("Terminal on the Mac", self.question())
+        self.assertIn("Combine and commit the edits to save work from the Mac and GitHub.", self.question())
         self.assertFalse(any("push" in args and "origin" in args for args in self.commands))
-        self.assertFalse(any("pushover" in " ".join(args) or "send.py" in " ".join(args) for args in self.commands))
+        self.assertFalse(any("pushover" in " ".join(args) for args in self.commands))
+        self.assertFalse((self.mac / ".git/ORIG_HEAD").exists())
 
     def test_open_mac_merge_files_a_conflict_question_without_changing_the_commit_or_file(self) -> None:
         local, mac = self.conflict()
@@ -370,8 +401,8 @@ class VaultPullTests(unittest.TestCase):
                 status = self.git(self.mac, "status", "--porcelain")
                 self.assertEqual(self.hour()[0], 0)
                 self.assertEqual(len(self.questions()), 1)
-                self.assertIn("shared.md", self.question())
-                self.assertIn("In a terminal on the Mac", self.question())
+                self.assertIn("If Git has no merge open", self.question())
+                self.assertIn("Terminal on the Mac", self.question())
                 self.assertEqual(self.git(self.mac, "rev-parse", "HEAD"), mac)
                 self.assertEqual(self.git(self.mac, "rev-parse", "MERGE_HEAD"), local)
                 self.assertEqual((self.mac / "shared.md").read_text(), text)
@@ -391,9 +422,8 @@ class VaultPullTests(unittest.TestCase):
         self.now += 3600
         self.assertEqual(self.hour(), (0, "buildlog vault: stopped: The hanadocs merge has a conflict on Mac. Files: shared.md."))
         self.assertEqual(len(self.questions()), 1)
-        self.assertIn("conflict on Mac", self.question())
-        self.assertIn("shared.md", self.question())
-        self.assertIn("In a terminal on the Mac", self.question())
+        self.assertIn("The Mac and GitHub changed the same content.", self.question())
+        self.assertIn("Terminal on the Mac", self.question())
         self.assertEqual(self.git(self.local, "rev-parse", "HEAD"), head)
         self.assertEqual(self.git(self.mac, "show", "HEAD:shared.md"), "Mac")
         self.assertEqual(self.git(self.github, "show", "main:shared.md"), "GitHub")
@@ -559,8 +589,8 @@ class VaultPullTests(unittest.TestCase):
         self.assertEqual(self.hour()[0], 0)
         self.assertEqual(self.git(self.mac, "rev-parse", "HEAD"), head)
         self.assertEqual(len(self.questions()), 1)
-        self.assertIn("not on main", self.question())
-        self.assertIn("In a terminal on the Mac", self.question())
+        self.assertIn("Only main syncs with GitHub.", self.question())
+        self.assertIn("Terminal on the Mac", self.question())
 
     def test_unreachable_window_files_one_question_at_twenty_four_hours(self) -> None:
         self.assertEqual(self.hour()[0], 0)
@@ -582,6 +612,7 @@ class VaultPullTests(unittest.TestCase):
         self.now += vault_pull.UNREACHABLE_GRACE_S
         self.assertEqual(self.hour()[0], 0)
         self.assertEqual(len(self.questions()), 1)
+        self.assertIn("No good sync recorded.", option(self.questions()[0], "--context"))
 
     def test_failed_or_held_questions_retry_until_the_command_succeeds(self) -> None:
         _ = self.conflict()
@@ -610,22 +641,24 @@ class VaultPullTests(unittest.TestCase):
         self.assertEqual(self.hour()[0], 0)
         args = self.questions()[0]
         self.assertEqual(args[0], "ask")
-        self.assertEqual(option(args, "--production"), "natedev")
-        self.assertIn("conflict", option(args, "--context"))
-        self.assertEqual(option(args, "--ask"), "In a terminal on the Mac, run `git -C ~/rust/hanadocs merge --ff origin/main`, then resolve the conflicting edits.")
+        self.assertEqual(option(args, "--production"), "fixture-owner")
+        self.assertIn("`git -C ~/rust/hanadocs merge --ff origin/main`", option(args, "--context"))
+        self.assertIn("The Mac and GitHub changed the same content.", option(args, "--ask"))
         self.assertEqual([args[index + 1] for index, value in enumerate(args) if value == "--choice"], [
-            "Combine the edits and commit the result. This keeps the wanted content from both copies.",
-            "Choose one copy for each file and commit the result. This replaces the other copy's content."])
-        self.assertEqual(option(args, "--recommend"), "Combine the edits: the next hourly sync retries the merge.")
+            "Combine and commit the edits in Terminal on the Mac. The next hourly sync tries to send the result.",
+            "Keep one version per conflict and commit in Terminal on the Mac. The sync tries to send the selected edits."])
+        self.assertEqual(option(args, "--recommend"), "Combine and commit the edits to save work from the Mac and GitHub.")
         self.assertNotIn("--question", args)
-        self.assertEqual(option(args, "--text"), "Hanadocs vault sync stopped, 2027-01-15T08:00:00+00:00")
+        self.assertEqual(option(args, "--text"), "Hanadocs vault sync stopped, Jan 15, 2027, 00:00 PST")
         self.assertEqual(option(args, "--urgency"), "soon")
         self.assertEqual(option(args, "--due"), "2027-01-16")
-        settings = self.folder / "config/build_targets.conf"
-        _ = settings.write_text("vault.question_production=fixture-production\n" + settings.read_text())
+        self.owner = staff.StaffRow(staff.StaffId("fixture-renamed"), "showrunner", "fixture", staff.StaffRoot(),
+                                    current_session=staff.StaffId("fixture-session"))
+        os.environ["USER_ZONE"] = "Asia/Hong_Kong"
         _ = self.git(self.mac, "merge", "-s", "ours", "--no-edit", "origin/main")
         self.assertEqual(self.hour()[0], 0)
-        self.assertEqual(option(self.withdrawals()[0], "--production"), "fixture-production")
+        self.assertEqual(option(self.withdrawals()[0], "--production"), "fixture-renamed")
+        self.assertEqual(option(self.withdrawals()[0], "--item"), option(args, "--text"))
 
     def test_cold_credentials_defer_without_a_question_or_an_origin_fetch(self) -> None:
         self.warm = False
@@ -651,12 +684,111 @@ class VaultPullTests(unittest.TestCase):
 
     def test_unknown_remote_errors_keep_exit_one_after_the_question_is_filed(self) -> None:
         self.unknown_remote_error = True
-        self.assertEqual(self.hour()[0], 1)
+        status, line = self.hour()
+        self.assertEqual(status, 1)
         self.assertEqual(self.hour()[0], 1)
         self.assertEqual(len(self.questions()), 1)
-        self.assertIn("fixture remote error", self.question())
-        self.assertIn("error on Mac", self.question())
-        self.assertIn("In the natedev session on natedev", self.question())
+        self.assertIn("fixture remote error", line)
+        self.assertIn("A vault sync command failed on the Mac", self.question())
+        self.assertIn("journalctl --user -u buildlog.service", self.question())
+
+    def test_a_stop_tells_the_owner_at_once_with_the_cause_files_and_step(self) -> None:
+        _ = self.conflict()
+        self.assertEqual(self.hour()[0], 0)
+        self.assertEqual(self.questions(), [])
+        [args] = self.sends()
+        self.assertEqual(option(args, "--to"), "fixture-owner")
+        self.assertEqual(option(args, "--key"), f"vault-stop:{int(self.now)}:conflict")
+        self.assertIn("--once-per-key", args)
+        text = option(args, "--text")
+        for part in ("stopped (conflict)", "Files: shared.md.", "merge --ff origin/main"):
+            self.assertIn(part, text)
+        self.now += 3600
+        self.assertEqual(self.hour()[0], 0)
+        self.assertEqual(len(self.questions()), 1)
+        self.assertEqual({option(args, "--key") for args in self.sends()}, {f"vault-stop:{int(self.now - 3600)}:conflict"})
+
+    def test_a_refused_ask_tells_the_owner_and_names_the_refusal(self) -> None:
+        _ = self.conflict()
+        _ = (self.folder / "question_exit").write_text("2")
+        self.assertEqual(self.hour()[0], 0)
+        status, line = self.hour()
+        self.assertEqual(status, 1)
+        self.assertIn("; the question was refused: ", line)
+        refused = [args for args in self.sends() if option(args, "--key").startswith("vault-ask-refused:")]
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(option(refused[0], "--to"), "fixture-owner")
+        self.assertIn("stop question was refused", option(refused[0], "--text"))
+
+    def test_a_failed_send_exits_one_and_names_the_failure(self) -> None:
+        _ = self.conflict()
+        _ = (self.folder / "send_exit").write_text("3")
+        status, line = self.hour()
+        self.assertEqual(status, 1)
+        self.assertIn("; the showrunner message failed: ", line)
+        self.assertIn("fixture send error", line)
+        _ = (self.folder / "send_exit").write_text("1")
+        self.assertEqual(self.hour()[0], 0)
+
+    def test_no_staff_owner_exits_one_and_names_the_cause(self) -> None:
+        _ = self.conflict()
+        self.owner = vault_pull.Refused("0 root showrunners have a production document in the repository /fixture")
+        status, line = self.hour()
+        self.assertEqual(status, 1)
+        self.assertIn("0 root showrunners have a production document", line)
+        self.assertEqual(self.questions(), [])
+        self.assertFalse((self.folder / "sends.jsonl").exists())
+
+    def test_sleeping_and_young_lock_stops_send_no_message(self) -> None:
+        for outcome in (vault_pull.MacUnreachable(),
+                        vault_pull.VaultLocked(self.lock_detail, vault_pull.IndexLockIdentity("1:2:3"))):
+            with self.subTest(outcome=outcome):
+                (self.folder / "sends.jsonl").unlink(missing_ok=True)
+                vault_pull.write_state(vault_pull.VaultState(vault_pull.LastGoodPull(self.now), vault_pull.NoOutage()))
+                with mock.patch.object(vault_pull, "pull", return_value=outcome):
+                    self.assertEqual(self.hour()[0], 0)
+                self.assertEqual(self.sends(), [])
+
+    def test_every_stop_ask_fits_the_question_title_limit(self) -> None:
+        production = Path(vault_pull.__file__).resolve().parents[2] / "config/production.conf"
+        [limit] = [int(line.split("=", 1)[1]) for line in production.read_text().splitlines()
+                   if line.startswith("question_title_max_chars=")]
+        for outcome in (vault_pull.VaultConflict(("shared.md",)), vault_pull.NotOnMain(), vault_pull.MacUnreachable(),
+                        vault_pull.VaultLocked(self.lock_detail), vault_pull.VaultCommandFailed("fixture")):
+            with self.subTest(outcome=outcome):
+                question = vault_pull.stop_details(outcome)[2]
+                self.assertLessEqual(len(question.ask), limit)
+                self.assertLessEqual(len(vault_pull.question_text(self.now)), limit)
+
+    def test_every_stop_question_passes_the_question_review_checks(self) -> None:
+        for outcome in (vault_pull.VaultConflict(("agents/shared.md",)), vault_pull.NotOnMain(), vault_pull.MacUnreachable(),
+                        vault_pull.VaultLocked(self.lock_detail),
+                        vault_pull.VaultCommandFailed("fatal: cannot read /tmp/vault/.git/index", Machine.MAC)):
+            cause, reason, question = vault_pull.stop_details(outcome)
+            lock = vault_pull.observe_index_lock(outcome, vault_pull.NoIndexLockObservation(), self.now - 5400)
+            outage = vault_pull.OpenOutage(cause, self.now - 3600, True, reason, lock)
+            last_good = vault_pull.LastGoodPull(self.now - 90000)
+            with self.subTest(cause=cause):
+                with mock.patch.object(vault_pull, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+                    _ = vault_pull.ask_question(question, last_good, outage, self.now)
+                args = cast(list[str], run.call_args.args[0])
+                title = option(args, "--text")
+                context = option(args, "--context")
+                self.assertIn("The last good sync was Jan 13, 2027, 23:00 PST, 25 hours ago.", context)
+                self.assertIn("Pick one choice here. No session reply is needed.", context)
+                if cause == "vault_locked":
+                    self.assertIn("The sync first saw this lock 1 hour ago.", context)
+                parts = update_registration.QuestionParts(
+                    ask=option(args, "--ask"), context=context, items=[],
+                    recommend=option(args, "--recommend"),
+                    choices=[args[index + 1] for index, value in enumerate(args) if value == "--choice"])
+                body = update_registration.question_text(parts)
+                with (mock.patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.folder / "notify")}),
+                      mock.patch.object(review, "rewrite_console_text", return_value="no rewrite"),
+                      mock.patch.object(review, "review_question", return_value=review.QuestionAccepted(body)) as model):
+                    accepted = check.check(body, "question", title=title)
+                self.assertEqual(accepted, review.QuestionAccepted(body), repr(accepted))
+                model.assert_called_once()
 
     def locked_hour(self, operation: str, failures: int) -> tuple[int, str]:
         self.lock_operation = operation
@@ -720,8 +852,7 @@ class VaultPullTests(unittest.TestCase):
                     self.now += 1 if same_observation else 3600
                     self.assertEqual(self.locked_hour(operation, 6)[0], 0)
                     self.assertEqual(len(self.questions()), questions_before + 1)
-                    self.assertIn("index.lock", self.question())
-                    self.assertEqual(self.question().count(self.lock_detail), 1)
+                    self.assertIn("rm ~/rust/hanadocs/.git/index.lock", self.question())
                     self.assertEqual(self.locked_hour(operation, 6)[0], 0)
                     self.assertEqual(len(self.questions()), questions_before + 1)
         self.assertEqual(len(self.questions()), 10)
@@ -755,7 +886,8 @@ class VaultPullTests(unittest.TestCase):
         self.assertIn("would be overwritten by merge", line)
         self.assertEqual(self.questions(), [])
         self.assertEqual(self.hour()[0], 1)
-        self.assertIn("protected.txt", self.question())
+        self.assertIn("protected.txt", line)
+        self.assertIn("A vault sync command failed on the Mac", self.question())
 
     def test_no_state_save_after_a_filed_question_can_make_the_next_hour_repeat_it(self) -> None:
         _ = self.conflict()
@@ -770,7 +902,8 @@ class VaultPullTests(unittest.TestCase):
         with mock.patch.object(vault_pull, "write_state", side_effect=fail_after_question):
             self.assertEqual(self.hour()[0], 0)
         self.assertEqual(vault_pull.read_state().outage, vault_pull.OpenOutage(
-            "conflict", self.now, True, vault_pull.stop_details(vault_pull.VaultConflict(("shared.md",)))[1]))
+            "conflict", self.now, True, vault_pull.stop_details(vault_pull.VaultConflict(("shared.md",)))[1],
+            title=vault_pull.question_text(self.now)))
         self.now += 3600
         _ = self.git(self.mac, "switch", "-c", "feature")
         self.assertEqual(self.hour()[0], 0)
@@ -901,10 +1034,11 @@ class VaultPullTests(unittest.TestCase):
         self.assertEqual(self.hour()[0], 1)
         self.assertEqual(self.hour()[0], 1)
         self.assertEqual(len(self.questions()), 1)
-        self.assertIn("[remote rejected]", self.question())
+        self.assertIn("A vault sync command failed on natedev", self.question())
         self.assertEqual(vault_pull.read_state().outage, vault_pull.OpenOutage(
             "command_failed", self.now, True,
-            "The hanadocs sync has an unknown command error on natedev. Detail: stdout: !\tmain:main\t[remote rejected] (fetch first)"))
+            "The hanadocs sync has an unknown command error on natedev. Detail: stdout: !\tmain:main\t[remote rejected] (fetch first)",
+            title=vault_pull.question_text(self.now)))
 
     def test_rejection_text_without_a_porcelain_rejected_line_is_a_command_failure(self) -> None:
         _ = (self.mac / "note.md").write_text("Mac\n")
@@ -1055,6 +1189,149 @@ class VaultPullTests(unittest.TestCase):
         with redirect_stdout(StringIO()):
             self.assertEqual(cli.main(["vault"]), 0)
         self.assertEqual(vault_pull.read_state().last_good, vault_pull.LastGoodPull(self.now))
+
+
+class VaultQuestionRegistrationTests(RegistrationFixture):
+    seed_admission: ClassVar[bool] = False
+    since: float = 1_800_000_000.0
+
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": self.env["USER_ZONE"]})))
+
+    def file_stop_question(self, question: vault_pull.StopQuestion, runner: ConsoleEditingReviewer
+                           ) -> tuple[int, list[subprocess.CompletedProcess[str]]]:
+        state_path = self.state / "vault.json"
+        environment = {**self.env, "NOTIFY_STATE_DIR": str(self.state / "notify"),
+                       "BUILDLOG_DIR": str(self.state / "buildlog")}
+        receiver = staff.snapshot().by_id(self.owner_id)
+        assert receiver is not None
+        attempts: list[subprocess.CompletedProcess[str]] = []
+
+        def submit(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(timeout, vault_pull.COMMAND_TIMEOUT_S)
+            self.assertEqual(argv[2:5], ["ask", "--production", self.owner_id])
+            result = invoke_cli(update_registration, update_registration.main, argv[2:],
+                                environment, self.checkout, production_state=True)
+            attempts.append(result)
+            return result
+
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(vault_pull, "owner", return_value=receiver),
+              mock.patch.object(vault_pull, "state_path", return_value=state_path),
+              mock.patch.object(vault_pull, "tell_owner", return_value=vault_pull.Done()),
+              mock.patch.object(vault_pull, "pull", return_value=vault_pull.VaultConflict(("shared.md",))),
+              mock.patch.object(vault_pull, "stop_details", return_value=("conflict", "Merge conflict.", question)),
+              mock.patch.object(vault_pull, "run", new=submit),
+              using_console_reviewer(runner, self.root),
+              redirect_stdout(StringIO())):
+            outage = vault_pull.OpenOutage("conflict", self.since, False, "Merge conflict.")
+            vault_pull.write_state(vault_pull.VaultState(vault_pull.NeverPulled(), outage))
+            status = vault_pull.vault()
+            saved = vault_pull.read_state().outage
+            assert isinstance(saved, vault_pull.OpenOutage)
+            self.assertEqual(saved.asked, status == 0)
+        return status, attempts
+
+    def test_model_refusal_files_question_in_the_same_vault_run(self) -> None:
+        question = vault_pull.stop_details(vault_pull.VaultConflict(("shared.md",)))[2]
+        accepted: dict[str, object] = {"questions": [], "failed_rules": []}
+        parts = [{"number": number, **accepted} for number in range(1, 9)]
+        refused = {"draft": {**accepted, "failed_rules": [
+            {"rule": "short-plain-sentences", "quote": question.recommend},
+        ]}, "parts": parts}
+        runner = ConsoleEditingReviewer((refused, "timeout"))
+
+        status, attempts = self.file_stop_question(question, runner)
+
+        self.assertEqual(status, 0)
+        self.assertEqual([attempt.returncode for attempt in attempts], [2, 0], attempts)
+        self.assertIn("question held for review", attempts[0].stdout)
+        self.assertEqual(cast(list[str], attempts[0].args), cast(list[str], attempts[1].args))
+        self.assertEqual(len(runner.prompts), 2)
+        [filed] = self.open_rows()
+        self.assertEqual(filed["text"], vault_pull.question_text(self.since))
+        self.assertIn(question.recommend, filed["question"])
+
+    def test_model_refusal_files_approved_rewrite_with_the_same_key(self) -> None:
+        question = vault_pull.stop_details(vault_pull.VaultConflict(("shared.md",)))[2]
+        accepted: dict[str, object] = {"questions": [], "failed_rules": []}
+        parts = [{"number": number, **accepted} for number in range(1, 9)]
+        refused = {"draft": {**accepted, "failed_rules": [
+            {"rule": "short-plain-sentences", "quote": question.recommend},
+        ]}, "parts": parts}
+        title = vault_pull.question_text(self.since)
+        recommendation = "Combine the edits to keep work from both copies."
+        context = ("The title shows when the outage started. No good sync recorded.\n\n"
+                   + question.context + "\n\nPick one choice here. No session reply is needed.")
+        rewrite = update_registration.question_text(update_registration.QuestionParts(
+            ask=question.ask, context=context, items=[], choices=list(question.choices), recommend=recommendation,
+        ))
+        runner = ConsoleEditingReviewer((refused, {"title": title, "text": rewrite},
+                                         {"draft": accepted, "parts": parts, "preserves_original": True}))
+
+        status, attempts = self.file_stop_question(question, runner)
+
+        self.assertEqual(status, 0)
+        self.assertEqual([attempt.returncode for attempt in attempts], [2, 0], attempts)
+        self.assertIn("The Console check rewrote the draft.", attempts[0].stdout)
+        for attempt in attempts:
+            self.assertEqual(option(cast(list[str], attempt.args), "--text"), title)
+        self.assertEqual(len(runner.prompts), 3)
+        [filed] = self.open_rows()
+        self.assertEqual(filed["question"], rewrite)
+
+    def test_code_refusal_does_not_retry_even_when_a_model_marker_exists(self) -> None:
+        question = vault_pull.StopQuestion("The merge stopped.", "Open /tmp/shared.md.",
+                                           ("Combine the edits.", "Keep one copy."), "Combine the edits.")
+        key = review.QuestionKey(self.fixture_owner_name(), vault_pull.question_text(self.since))
+        marker = self.state / "notify/console-refusals" / key.digest
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        runner = ConsoleEditingReviewer(())
+
+        with mock.patch.object(review, "rewrite_console_text", return_value="no rewrite"):
+            status, attempts = self.file_stop_question(question, runner)
+
+        self.assertEqual(status, 1)
+        [refused] = attempts
+        self.assertEqual(refused.returncode, 2)
+        self.assertIn("omit-file-path", refused.stdout)
+        self.assertEqual(runner.prompts, [])
+        self.assertEqual(self.open_rows(), [])
+
+
+class RootShowrunnerTests(unittest.TestCase):
+    HOME: Path = Path("/fixture/claude/.git")
+
+    @staticmethod
+    def row(name: str, parent: staff.ReportsTo | staff.StaffRoot, doc: Path | None) -> staff.StaffRow:
+        identity = staff.StaffId(f"{name}-id")
+        return staff.StaffRow(identity, "showrunner", name, parent, current_session=identity,
+                              doc=staff.LiveDoc("natedev", doc) if doc is not None else staff.DocUnfilled())
+
+    @classmethod
+    def repository_of(cls, folder: Path) -> Path | None:
+        return {Path("/fixture/claude/linus/docs"): cls.HOME, Path("/fixture/claude/builds/docs"): cls.HOME,
+                Path("/fixture/hana/docs"): Path("/fixture/hana/.git")}.get(folder)
+
+    def test_the_root_whose_document_is_in_this_repository_receives(self) -> None:
+        linus = self.row("linus", staff.StaffRoot(), Path("/fixture/claude/linus/docs/linus-production.md"))
+        rows = [self.row("hana", staff.StaffRoot(), Path("/fixture/hana/docs/hana-production.md")),
+                self.row("builds", staff.ReportsTo(linus.id), Path("/fixture/claude/builds/docs/builds-production.md")),
+                self.row("cargo-liner", staff.StaffRoot(), Path("/fixture/elsewhere/docs/cargo-liner-production.md")),
+                self.row("unfilled", staff.StaffRoot(), None), linus]
+        self.assertEqual(vault_pull.root_showrunner(rows, self.HOME, self.repository_of), linus)
+
+    def test_no_root_or_two_roots_refuse_and_name_the_count(self) -> None:
+        linus = self.row("linus", staff.StaffRoot(), Path("/fixture/claude/linus/docs/linus-production.md"))
+        second = self.row("second", staff.StaffRoot(), Path("/fixture/claude/builds/docs/second-production.md"))
+        for rows, home, count in (([linus, second], self.HOME, 2), ([linus], None, 0), ([], self.HOME, 0)):
+            with self.subTest(count=count, home=home):
+                refused = vault_pull.root_showrunner(rows, home, self.repository_of)
+                self.assertIsInstance(refused, vault_pull.Refused)
+                self.assertIn(f"{count} root showrunners", cast(vault_pull.Refused, refused).detail)
 
 
 if __name__ == "__main__":

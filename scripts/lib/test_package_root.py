@@ -47,7 +47,7 @@ class PackageRootTests(unittest.TestCase):
             "message/send.py", "production/update_registration.py",
             "production/change_review.py", "style/style_sync.py",
             "production/unit_phases.py", "agents/detached_runs.py", "hooks/herdr_tab_title.py",
-            "accounts/new_account.py", "whoami/codex_pacer.py", "lib/scratch.py",
+            "accounts/new_account.py", "lib/scratch.py",
         )
         environment = {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}
         with tempfile.TemporaryDirectory() as directory:

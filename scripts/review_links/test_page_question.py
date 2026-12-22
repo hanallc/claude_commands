@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 import threading
 import tempfile
@@ -66,7 +67,8 @@ class PageQuestionTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='page-question-')))
         config = self.root / 'config'
         config.mkdir()
-        _ = (config / 'review_links.conf').write_text('# whole: 1..20\ndelivery_tries=2\n# range: 0..300\ndelivery_pause_seconds=0\n')
+        _ = (config / 'review_links.conf').write_text(
+            '# range: 0..60\npage_typing_quiet_seconds=2\n')
         _ = cast(object, self.enterContext(patch.dict(os.environ, {'CONF_DIR': str(config)})))
         self.store = FixtureStore()
         self.status = change_page.DeliveryStatus(self.root / 'delivery')
@@ -141,12 +143,12 @@ class PageQuestionTests(unittest.TestCase):
         assert isinstance(delivery.job, change_page.QuestionJob)
         return delivery.job
 
-    def test_failed_delivery_keeps_the_question_for_a_retry(self) -> None:
+    def test_user_can_ask_again_after_a_final_refusal(self) -> None:
         with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "owner offline")) as sender,
               patch.object(change_page, "alert_delivery_failures")):
             delivery = self.ask()
             change_page.deliver(delivery, self.status)
-        self.assertEqual(sender.call_count, 2)
+        sender.assert_called_once()
         self.assertEqual(len(self.store.questions("image-1")), 1)
         self.assertIsNone(self.store.questions("image-1")[0].answer)
         self.assertFalse(self.status.question_jobs)
@@ -154,6 +156,10 @@ class PageQuestionTests(unittest.TestCase):
         failed = self.attempt(delivery)
         self.assertEqual((failed.state, failed.attempt_id, failed.error),
                          (delivery_state.QuestionSendState.FAILED, delivery.attempt, "owner offline"))
+        with patch.object(change_page, "send_question") as automatic:
+            change_page.recover_review_messages(self.status)
+            change_page.recover_deferred_studio_notices(self.status)
+        automatic.assert_not_called()
         retry = self.ask()
         self.assertNotEqual(retry.attempt, delivery.attempt)
         self.assertEqual(self.attempt(retry).message_id, failed.message_id)
@@ -250,7 +256,7 @@ class PageQuestionTests(unittest.TestCase):
         change_page.deliver(retry, self.status)
         self.assertEqual(len(self.sent), 1)
 
-    def test_recovery_reuses_the_send_marker_with_or_without_a_receipt(self) -> None:
+    def test_recovery_sends_a_started_question_again_with_the_same_message_id(self) -> None:
         store = image_store.ImageQuestionStore(self.status.root / image_store.IMAGES_FOLDER)
         for number, accepted in enumerate((False, True)):
             with self.subTest(accepted=accepted):
@@ -267,6 +273,8 @@ class PageQuestionTests(unittest.TestCase):
                 with self.status.locked():
                     change_page.advance_question_attempt(path, attempt,
                                                          replace(attempt, state=delivery_state.QuestionSendState.SENDING))
+                started = self.attempt(first)
+                self.assertEqual(started.state, delivery_state.QuestionSendState.SENDING)
                 _ = self.job(first).release()
                 self.status = change_page.DeliveryStatus(self.status.root)
                 self.assertEqual(self.effective(first), delivery_state.QuestionSendState.UNKNOWN)
@@ -274,12 +282,9 @@ class PageQuestionTests(unittest.TestCase):
                 with patch.object(change_page, "send_question", return_value=outcome) as send:
                     change_page.recover_review_messages(self.status)
                     change_page.recover_review_messages(self.status)
-                send.assert_called_once_with(attempt.recipient_id, attempt.message, attempt.message_id)
-                recovered = self.attempt(first)
-                self.assertEqual(recovered.state, delivery_state.QuestionSendState.SENT)
-                self.assertEqual(recovered.attempt_id, attempt.attempt_id)
-                self.assertEqual(recovered.receipt, delivery_state.QuestionSendReceipt("kept" if accepted else "sent",
-                                                                                       "fixture receipt"))
+                send.assert_called_once_with(started.recipient_id, started.message, started.message_id)
+                self.assertEqual(self.attempt(first).attempt_id, started.attempt_id)
+                self.assertEqual(self.effective(first), delivery_state.QuestionSendState.SENT)
                 self.assertEqual([question.question_id for question in store.questions(item)], ["Q1"])
 
     def test_stale_job_cannot_replace_the_new_result(self) -> None:
@@ -342,7 +347,7 @@ class PageQuestionTests(unittest.TestCase):
     def test_typed_transport_results_set_the_delivery_state(self) -> None:
         state = delivery_state.QuestionSendState
         cases: tuple[tuple[send_result.Outcome, delivery_state.QuestionSendState], ...] = (
-            ("sent", state.SENT), ("kept", state.SENT), ("queued", state.QUEUED),
+            ("sent", state.SENT), ("kept", state.UNKNOWN), ("queued", state.QUEUED),
             ("failed", state.FAILED), ("refused", state.FAILED), ("skipped", state.SENT),
             ("replaced", state.FAILED), ("held", state.UNKNOWN), ("pending", state.UNKNOWN),
             ("retry", state.UNKNOWN),
@@ -354,13 +359,30 @@ class PageQuestionTests(unittest.TestCase):
                 change_page.deliver(delivery, self.status)
                 result = self.attempt(delivery)
                 self.assertEqual(result.state, expected)
-                tries = 2 if expected in (state.FAILED, state.UNKNOWN) else 1
-                self.assertEqual(send.call_args_list, [call(result.recipient_id, result.message, result.message_id)] * tries)
+                self.assertEqual(send.call_args_list, [call(result.recipient_id, result.message, result.message_id)])
                 path = self.status.path(delivery.page, delivery.row)
                 self.assertNotIn('"resend_requests"', path.read_text())
-                self.assertEqual(set(self.status.take_deferred_questions()), {path} if expected is state.UNKNOWN else set())
+                self.assertFalse(self.status.has_deferred_studio_notices())
                 if outcome == "skipped":
-                    self.assertEqual(result.receipt, delivery_state.QuestionSendReceipt("kept", "fixture receipt"))
+                    self.assertEqual(result.receipt, delivery_state.QuestionSendReceipt("sent", "fixture receipt"))
+
+    def test_a_refusal_before_transport_fails_and_a_send_without_a_header_stays_unconfirmed(self) -> None:
+        state = delivery_state.QuestionSendState
+
+        def send(recipient: staff.StaffId, message: str, key: str) -> tuple[change_page.ConsoleWordsOutcome, str]:
+            return change_page.console_words_outcome("session:fixture", "fixture", message, key, recipient)
+
+        for code, expected in ((2, state.FAILED), (1, state.UNKNOWN)):
+            stopped = subprocess.CompletedProcess([], code, "", "send.py: the roster entry cannot receive messages")
+            with (self.subTest(code=code), patch.object(change_page, "alert_delivery_failures"),
+                  patch.object(change_page, "send_question", side_effect=send),
+                  patch.object(subprocess, "run", return_value=stopped)):
+                delivery = self.ask(f"image-exit-{code}")
+                change_page.deliver(delivery, self.status)
+                result = self.attempt(delivery)
+                self.assertEqual(result.state, expected)
+                self.assertEqual(result.error, "send.py: the roster entry cannot receive messages")
+                self.assertFalse(self.status.has_deferred_studio_notices())
 
     def test_an_empty_question_does_not_write_or_claim(self) -> None:
         with self.assertRaisesRegex(question_record.AnswerRefused, 'Enter a question first'):

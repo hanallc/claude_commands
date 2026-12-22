@@ -1,10 +1,12 @@
 """Apply the shared configuration fixture rules."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
 from decimal import Decimal, DecimalException
 from functools import lru_cache
 import math
+from pathlib import Path
 import re
 from typing import Protocol
 
@@ -26,10 +28,79 @@ type SettingsReader = Callable[[str], Mapping[str, FixtureSetting]]
 type NumberReader = Callable[[str], Decimal]
 
 
+def main_checkout_setting(word: str, checkout: Path) -> str:
+    """Set the main checkout for a fixture repo."""
+    return f"main_checkout.{word}={checkout}\n"
+
+
+@contextmanager
+def host_account_home(home: Path) -> Generator[None]:
+    """Set the home in the fixture host account record."""
+    import os
+    import pwd
+    from unittest.mock import patch
+
+    get_account = pwd.getpwuid
+
+    def account(uid: int) -> pwd.struct_passwd:
+        original = get_account(uid)
+        if uid != os.getuid():
+            return original
+        return pwd.struct_passwd((*original[:5], str(home), original.pw_shell))
+
+    with patch.object(pwd, "getpwuid", account):
+        yield
+
+
+APPROVED_MODEL_PROFILES = """
+[roles]
+producer=claude:fable:high
+showrunner=claude:opus:high
+unit=claude:opus:xhigh
+worker.implement=codex:sol:high
+worker.test=codex:sol:high
+worker.fix=codex:sol:high
+worker.review=codex:sol:high
+designer=codex:astra:xhigh
+design_reviewer=codex:astra:xhigh
+"""
+
+APPROVED_CLI_CHOICES = """
+# one of: claude, codex
+interactive.family=claude
+
+# one of: claude, codex
+merge_branch.family=codex
+
+# agent: codex
+merge_branch.codex.model=gpt-test:medium
+
+# one of: default, fast, flex
+merge_branch.codex.service_tier=fast
+"""
+
+
+_SESSION_RETRIES_FIXTURE = """# whole: 1..
+registry_reads=4
+
+# range: 0..
+registry_delay_seconds=0.1
+"""
+
+
+def write_session_retries_fixture(directory: Path) -> None:
+    """Supply the session registry retry policy to a private config folder."""
+    path = directory / "session_retries.conf"
+    if not path.exists():
+        directory.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(_SESSION_RETRIES_FIXTURE, encoding="utf-8")
+
+
 # Give fixtures short deadlines and the word values their tests expect.
 # Explicit fixture settings take precedence.
 TEST_CONFIG_DEFAULTS = {
     "accounts.conf": (
+        "# whole: 1..300\nmove.stop_margin_seconds=3\n"
         "usage_stale_minutes=10\n"
         "notes_directory=~/rust/hanadocs/agents\n"
         "quota_relay_timeout_seconds=30\n"
@@ -41,19 +112,19 @@ TEST_CONFIG_DEFAULTS = {
         "codex_update_timeout_seconds=30\n"
         "login_probe_timeout_seconds=30\n"
         "role_map_timeout_seconds=20\n"
-        "login_peer_read_timeout_seconds=30\n"
         "codex_credit_accounts=none\n"
-        "no_worker_mode_fyi=morty dwight\n"
+        "no_worker_mode_fyi=no-worker-mode-notices\n"
         "no_worker_mode_on=Codex workers have no capacity. Send no assign. Do your current work yourself: write the code, run the tests and do the reviews directly. Keep to this rule until the workers-back notice arrives.\n"
         "no_worker_mode_off=Codex workers are up again. Use workers again. This notice ends no-worker mode.\n"
         "login_probe_directory=/tmp\n"
         "nixos_repository_root=/etc/nixos\n"
         "home_nixos_repository_root=~/nixos\n"
+        "trust.folders=~/worktrees\n"
         "login_sitting_machine=natedev\n"
         "login_sitting_first=2026-11-17T10:00:00-05:00\n"
     ),
     "adhoc_review.conf": (
-        "simplify_report_recipient=morty\n"
+        "simplify_report_recipient=simplify-reports\n"
     ),
     "aws_page.conf": (
         "output_folder=~/.local/share/review-links/x2tl3v\n"
@@ -61,6 +132,7 @@ TEST_CONFIG_DEFAULTS = {
     "aws_target.conf": (
         "gpu_size_trial_preflight_timeout_s=30\n"
         "notification_timeout_s=30\n"
+        "notification_settings_read_attempts=3\n"
         "aws_timeout_s=30\n"
         "snapshot_notification_timeout_s=30\n"
         "deployment_timeout_s=30\n"
@@ -68,11 +140,12 @@ TEST_CONFIG_DEFAULTS = {
         "box_setup_timeout_s=60\n"
         "limit_action=drain\n"
         "accounting_zone=UTC\n"
-        "cost_explorer_change_recipient=bob\n"
+        "cost_explorer_change_recipient=aws-cost-changes\n"
+        "cost_explorer_request_retries=1\n"
         "cost_explorer_tag_key=BuildTarget\n"
         "cost_explorer_tag_value=aws-build\n"
         "instance_type=m7a.4xlarge\n"
-        "notification_recipient=builds\n"
+        "notification_recipient=aws-notices\n"
         "region=us-east-2\n"
         "credentials_profile=build-scaler\n"
         "deployment_profile=build-admin\n"
@@ -99,8 +172,6 @@ TEST_CONFIG_DEFAULTS = {
         "source_settle_seconds=2\n"
         "ci_label=hana CI · {runner} · {job}\n"
         "ci_memory_slice=hana-ci.slice\n"
-        "gpu_test_repositories=hana\n"
-        "max_runs.exempt_unit=natemerge\n"
         "program_probe_arguments.rust-analyzer=--version --help -V -h\n"
     ),
     "build_folders.conf": (
@@ -120,13 +191,14 @@ TEST_CONFIG_DEFAULTS = {
         "roots.session=~/session\n"
         "prefixes.verify-hold=verify-hold.{owner}.\n"
         "roots.scratch=/tmp/claude/scratch\n"
+        "roots.archive=~/build/archive\n"
+        "roots.archive.natedev=/build/archive\n"
         "roots.temporary=${TMPDIR}/builds\n"
         "patterns.editable={repository}-{owner}/{purpose}\n"
         "prefixes.verify-copy=verify-copy.{owner}.\n"
         "patterns.legacy-stable={purpose}\n"
         "repo_word.claude_commands=claude\n"
         "roots.gate=/dev/shm\n"
-        "roots.gate.nates-macbook-pro-2023=/private/tmp\n"
         "roots.copies=/tmp/claude/copies\n"
         "roots.session.natedev=/session\n"
         "removal.path_templates.natedev=/build/<repo>/<unit>/<short> /build/<repo>/<unit>/<number> /build/<repo>/ci/<number> /build/<repo>/<unit> /build/<repo> /build/<repo>/main\n"
@@ -162,6 +234,9 @@ TEST_CONFIG_DEFAULTS = {
         "prefixes.style-review={owner}-\n"
         "prefixes.checkpoint-doc=checkpoint-doc-\n"
         "prefixes.checkpoint-paths=checkpoint-paths-\n"
+        "forms.build.natedev=per-unit\n"
+        "forms.build.mac=per-repository\n"
+        "forms.build.mac-linux=per-repository\n"
     ),
     "build_steps.conf": (
         "changes.default=no branch\n"
@@ -221,7 +296,17 @@ TEST_CONFIG_DEFAULTS = {
         "about.build-step=Runs a build step\n"
     ),
     "build_targets.conf": (
-        "targets=hana-aws,mac,mac-linux,natedev\n"
+        "targets=cargo-aws,mac,mac-linux,natedev\n"
+        "kind.cargo-aws=ssh\n"
+        "platform.cargo-aws=linux\n"
+        "settings.cargo-aws=cloud_gate.conf\n"
+        "enabled.cargo-aws=off\n"
+        "lanes.cargo-aws.cargo-liner=4\n"
+        "# range: 0.01..10\n"
+        "cap.cargo-aws.cargo-liner=0.157\n"
+        "needs.cargo-aws.cargo-liner=cpu\n"
+        "# what: The repositories we build or test ourselves. The Build limits table shows one row for each.\n"
+        "repositories=claude_commands hana bevy bevy_brp cargo-liner nateroids obsidian_knife studio\n"
         "pinned_targets=hana-gpu\n"
         "kind.hana-gpu=ssh\n"
         "platform.hana-gpu=linux\n"
@@ -234,11 +319,37 @@ TEST_CONFIG_DEFAULTS = {
         "kind.mac-linux=ssh\n"
         "platform.mac-linux=linux\n"
         "settings.mac-linux=mac_linux.conf\n"
+        "enabled.natedev=on\n"
+        "enabled.mac=on\n"
+        "enabled.claude-aws=on\n"
+        "enabled.hana-gpu=on\n"
+        "lanes.natedev.claude_commands=99\n"
+        "lanes.natedev.hana=99\n"
+        "lanes.natedev.cargo-liner=99\n"
+        "lanes.natedev.fixture=99\n"
+        "lanes.natedev.case=99\n"
+        "lanes.natedev.hana.gpu_tests=1\n"
+        "lanes.claude-aws.claude_commands=9\n"
+        "# range: 0.01..10\n"
+        "cap.claude-aws.claude_commands=0.80\n"
+        "needs.claude-aws.claude_commands=cpu\n"
+        "lanes.hana-gpu.hana=1\n"
+        "# range: 0.01..10\n"
+        "cap.hana-gpu.hana=0.25\n"
+        "needs.hana-gpu.hana=cpu\n"
+        "lanes.hana-gpu.hana.gpu_tests=4\n"
+        "# range: 0.01..10\n"
+        "cap.hana-gpu.hana.gpu_tests=0.25\n"
+        "needs.hana-gpu.hana.gpu_tests=gpu\n"
+        "lanes.mac.hana=1\n"
+        "lanes.mac.bevy_brp=1\n"
+        "lanes.mac.cargo-liner=1\n"
+        "lanes.mac.claude_commands=1\n"
+        "lanes.mac.fixture=1\n"
+        "lanes.mac.case=1\n"
+        "lanes.mac.peer=1\n"
+        "lanes.mac-linux.claude_commands=1\n"
         "enabled.mac-linux=on\n"
-        "kind.hana-aws=ssh\n"
-        "platform.hana-aws=linux\n"
-        "settings.hana-aws=hana_aws.conf\n"
-        "notices.mac=on\n"
         "hold_sender_timeout_seconds=30\n"
         "sync.connect_timeout_s=10\n"
         "sync.reach_timeout_s=30\n"
@@ -253,44 +364,55 @@ TEST_CONFIG_DEFAULTS = {
         "sync.hosts.aws=aws-build\n"
         "sync.hosts.mac=Mac,Nates-MacBook-Pro-2023,mac,macbook\n"
         "sync.hosts.natedev=natedev\n"
-        "vault.question_production=natedev\n"
     ),
     "buildlog.conf": "index_read_wait_seconds=1\n",
     "change_review.conf": (
         "review_links_directory=~/.local/share/review-links\n"
         "lists_directory=~/rust/hanadocs/change-review\n"
+        "# whole: 1..\n"
+        "git_step_timeout_seconds=300\n"
+        "change_record_count_since=\n"
+        "change_record_alert_recipient=change-record-alerts\n"
     ),
     "cloud_gate.conf": (
-        "enabled=on\n"
+        "cargo_test.debug_info=off\n"
         "execution_transport=hana-gpu\n"
-        "hana_gpu_route_enabled=on\n"
         "gpu_setup_dry_run_retry_timeout_s=30\n"
         "gpu_setup_dry_run_retry_interval_s=5\n"
         "spot_price_live_read_timeout_s=3\n"
         "git_network_timeout_s=30\n"
         "api_timeout_s=30\n"
         "termination_timeout_s=30\n"
+        "fork_server_memory_max_mib=256\n"
+        "fork_server_restart_to=unit-anomalies\n"
         "expiry_timeout_s=30\n"
         "module_time_limit_s=60\n"
         "gpu_size_trial_result_poll_s=10\n"
         "result_poll_s=2\n"
         "result_margin_s=60\n"
+        "# range: 0..100\n"
+        "estimate_headroom_percent=25\n"
         "credential_file=~/.config/aws-build/credentials\n"
         "clone_url=https://github.com/natepiano/claude_commands.git\n"
-        "regions=us-east-2 us-west-2 eu-north-1 eu-south-2 us-east-1 us-west-1 eu-south-1 ca-central-1 sa-east-1 eu-west-1 eu-west-2 eu-west-3 eu-central-1 ap-south-1 ap-northeast-1 ap-northeast-2 ap-northeast-3 ap-southeast-1 ap-southeast-2\n"
-        "spot_candidate_regions=us-east-2 us-west-2 eu-north-1 eu-south-2 us-east-1 us-west-1 eu-south-1 ca-central-1 sa-east-1 eu-west-1 eu-west-2 eu-west-3 eu-central-1 ap-south-1 ap-northeast-1 ap-northeast-2 ap-northeast-3 ap-southeast-1 ap-southeast-2\n"
-        "gpu_size_trial_gp3_usd_per_gib_month_by_region={\"ap-northeast-1\":0.096,\"ap-northeast-2\":0.0912,\"ap-northeast-3\":0.096,\"ap-south-1\":0.0912,\"ap-southeast-1\":0.096,\"ap-southeast-2\":0.096,\"ca-central-1\":0.088,\"eu-central-1\":0.0952,\"eu-north-1\":0.0836,\"eu-south-1\":0.0924,\"eu-south-2\":0.088,\"eu-west-1\":0.088,\"eu-west-2\":0.0928,\"eu-west-3\":0.0928,\"sa-east-1\":0.152,\"us-west-1\":0.096}\n"
+        "regions=us-east-2 us-west-2 eu-north-1 eu-south-2 us-east-1 us-west-1 eu-south-1 eu-west-1 eu-west-2 eu-west-3 eu-central-1\n"
+        "spot_candidate_regions=us-east-2 us-west-2 eu-north-1 eu-south-2 us-east-1 us-west-1 eu-south-1 eu-west-1 eu-west-2 eu-west-3 eu-central-1\n"
+        "gpu_size_trial_gp3_usd_per_gib_month_by_region={\"eu-central-1\":0.0952,\"eu-north-1\":0.0836,\"eu-south-1\":0.0924,\"eu-south-2\":0.088,\"eu-west-1\":0.088,\"eu-west-2\":0.0928,\"eu-west-3\":0.0928,\"us-west-1\":0.096}\n"
         "gpu_size_trial_spot_max_usd_per_hour={\"g6.xlarge\":0.81,\"g6.2xlarge\":0.98,\"g6.4xlarge\":1.32,\"g6.8xlarge\":2.01,\"g4dn.xlarge\":0.53}\n"
         "gpu_instance_types=g6.xlarge g4dn.xlarge g4ad.xlarge g5.xlarge\n"
         "hana_gpu_repository=https://github.com/hanallc/hana\n"
-        "hana_gpu_selections=hana_mimesis_tools:shader_variants\n"
         "hana_gpu_instance_types=g4dn.2xlarge g6.2xlarge\n"
         "hana_gpu_spot_max_usd_per_hour={\"g4dn.2xlarge\":0.75,\"g6.2xlarge\":0.98,\"g6.4xlarge\":1.32,\"g6.8xlarge\":2.01}\n"
-        "region_transfer_usd={\"ca-central-1\":0.0002,\"sa-east-1\":0.0014,\"eu-west-1\":0.0002,\"eu-west-2\":0.0002,\"eu-west-3\":0.0002,\"eu-central-1\":0.0002,\"ap-south-1\":0.0009,\"ap-northeast-1\":0.0009,\"ap-northeast-2\":0.0008,\"ap-northeast-3\":0.0009,\"ap-southeast-1\":0.0009,\"ap-southeast-2\":0.001}\n"
+        "hana_cpu_spot_max_usd_per_hour={\"c7a.4xlarge\":0.25}\n"
+        "region_transfer_usd={\"eu-west-1\":0.0002,\"eu-west-2\":0.0002,\"eu-west-3\":0.0002,\"eu-central-1\":0.0002}\n"
         "region_extra_gate_seconds={}\n"
-        "unmeasured_region_extra_seconds={\"eu-south-1\":15,\"eu-west-1\":15,\"eu-west-2\":15,\"eu-west-3\":15,\"eu-central-1\":15,\"ca-central-1\":10,\"sa-east-1\":30,\"ap-south-1\":30,\"ap-northeast-1\":30,\"ap-northeast-2\":30,\"ap-northeast-3\":30,\"ap-southeast-1\":30,\"ap-southeast-2\":30}\n"
-        "instance_types=c7a.8xlarge m7a.8xlarge\n"
+        "unmeasured_region_extra_seconds={\"eu-south-1\":15,\"eu-west-1\":15,\"eu-west-2\":15,\"eu-west-3\":15,\"eu-central-1\":15}\n"
+        "instance_types.default=c7a.8xlarge m7a.8xlarge\n"
+        "instance_types.allowed_for_testing=\n"
         "price_compare_instance_types=m7a.4xlarge m7a.8xlarge\n"
+        "machines=c7a.8xlarge cpu 32, m7a.8xlarge cpu 32, c7a.4xlarge cpu 16, m7a.4xlarge cpu 16\n"
+        "test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8, g6.4xlarge gpu 16\n"
+        "# range: 0.01..10\n"
+        "cap.trial=1.00\n"
         "trial_branch_prefix=aws-trial\n"
         "packages=git python3 cargo rustc rustup cargo-nextest uv curl openssh rsync gnupg ripgrep jq gcc pkg-config tmux taplo zsh bash gh sqlite chromium nodejs util-linux bubblewrap noto-fonts hack-font imagemagick firefox\n"
     ),
@@ -298,6 +420,9 @@ TEST_CONFIG_DEFAULTS = {
         "timeout_seconds=5.0\n"
         "queue_timeout_seconds=30\n"
         "agents_slice=app-agents.slice\n"
+        "# range: 0.5..\nagent_memory.high_gib=6\n"
+        "# range: 0.5..\nagent_memory.max_gib=10\n"
+        "# range: 0..\nagent_memory.swap_max_gib=2\n"
     ),
     "console.conf": (
         "page.accounts.label=Accounts\n"
@@ -325,6 +450,11 @@ TEST_CONFIG_DEFAULTS = {
         "page.disks.title=Disks\n"
         "page.disks.url=python:scripts.disks.disks_page:page_url\n"
         "page.disks.owner=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "page.alerts.label=Alerts\n"
+        "page.alerts.icon=bell\n"
+        "page.alerts.title=Alerts\n"
+        "page.alerts.url=python:scripts.review_links.alerts_page:page_url\n"
+        "page.alerts.owner=8f90aab3-fd40-47ea-8d7a-2858d9c26d6e\n"
         "page.images.label=Images\n"
         "page.images.icon=image\n"
         "page.images.title=Images\n"
@@ -378,10 +508,6 @@ TEST_CONFIG_DEFAULTS = {
         "owner.style=style\n"
         "owner.verify=verify\n"
     ),
-    "design_roles.conf": (
-        "host=natedev\n"
-        "new_open=true\n"
-    ),
     "dev_shell.conf": (
         "timeout_s=30\n"
         "cache=.local/state/build-target/shells\n"
@@ -396,10 +522,7 @@ TEST_CONFIG_DEFAULTS = {
         "worker_publish_lock_seconds=15\n"
         "verify_result_env_names=NO_COLOR CLICOLOR CLICOLOR_FORCE FORCE_COLOR CI TZ LANG LC_ALL LC_COLLATE LC_CTYPE LC_MESSAGES LC_MONETARY LC_NUMERIC LC_TIME LC_ADDRESS LC_IDENTIFICATION LC_MEASUREMENT LC_NAME LC_PAPER LC_TELEPHONE\n"
         "verify_result_env_prefixes=HANA_ WGPU_ BEVY_ INSTA_ TRACE_\n"
-        "simplify_agents=reuse simplification efficiency altitude\n"
         "verify_test_fixed_env=TERM=xterm-256color COLORTERM=truecolor TERM_PROGRAM=verify COLUMNS=80 LINES=24\n"
-        "simplify_lens=off\n"
-        "simplify_first_run_before=2026-11-05T22:50:00-05:00\n"
         "worker_first_turn_text=Reply with ready. Do not use tools.\n"
     ),
     "disks.conf": (
@@ -414,56 +537,18 @@ TEST_CONFIG_DEFAULTS = {
         "cleanup.dead.mac=~/tmp/cargo-liner-phase-verify/target, ~/worktrees/claude-prioritize-index-refresh, ~/build/cargo/claude_commands-slot1\n"
         "cleanup.list_only.natedev=/build/sccache\n"
         "cleanup.list_only_reason.natedev=shared tool cache\n"
-        "cleanup.list_only.mac=~/build/slot\n"
-        "cleanup.list_only_reason.mac=bob's hand step\n"
     ),
     "fast_track.conf": (
         "check_time_limit_seconds=30\n"
         "fetch_lock_wait_seconds=0.5\n"
-        "refused_paths=settings.json scripts/hooks/* scripts/lib/py .local/state/staff/staff.json **/staff.json scripts/production/staff.py scripts/production/staff_sources.py scripts/production/production_lifecycle.py scripts/production/add_unit.py scripts/production/add_showrunner.py scripts/production/promote_showrunner.py scripts/production/showrunner_parent.py scripts/production/staff_move.py scripts/production/transfer_unit.py scripts/production/rename*.py scripts/production/unit_move.py scripts/accounts/moves.py scripts/accounts/next_moves.py scripts/accounts/accounts.py scripts/agents/*.py scripts/production/merge_gate.py scripts/production/gate.py scripts/production/merge_checkpoint.py scripts/direct/verify.sh scripts/production/build_hold.py scripts/production/fast_track.py config/fast_track.conf\n"
+        "refused_paths=settings.json scripts/hooks/* scripts/lib/py .local/state/staff/staff.json **/staff.json scripts/production/staff.py scripts/production/staff_sources.py scripts/production/production_lifecycle.py scripts/production/add_unit.py scripts/production/add_showrunner.py scripts/production/promote_showrunner.py scripts/production/showrunner_parent.py scripts/production/staff_move.py scripts/production/transfer_unit.py scripts/production/rename*.py scripts/production/unit_move.py scripts/accounts/moves.py scripts/accounts/next_moves.py scripts/accounts/accounts.py scripts/agents/*.py scripts/production/gate.py scripts/production/merge_checkpoint.py scripts/direct/verify.sh scripts/production/build_hold.py scripts/production/fast_track.py config/fast_track.conf\n"
     ),
     "gate.conf": (
         "landing_branches=main builds natedev sdlc\n"
         "nightly_result_push=on\n"
-        "scan_roots=build_queue/test_queue_evidence.py:scripts/build_queue build_queue/test_queue_evidence.py:scripts/lint build_queue/test_queue_evidence.py:config build_queue/test_queue_place.py:scripts/build_queue build_queue/test_queue_place.py:scripts/lint build_queue/test_queue_place.py:config exclude/test_exclude.py:scripts/exclude feature_log/test_feature_log.py:scripts/feature_log feature_log/test_inventory.py:scripts/feature_log hooks/test_push_gate.py:scripts/hooks hooks/test_push_gate.py:scripts/notify issue_score/test_experiment.py:scripts/issue_score issue_score/test_score_issues.py:scripts/issue_score maintenance/test_vault_commit.py:scripts/maintenance message/test_install_codex_agents.py:scripts/message message/test_install_codex_agents.py:codex new_rust_project/test_rust_generate.py:scripts/new_rust_project new_rust_project/test_rust_generate.py:templates review_links/test_review_link.py:scripts/review_links review_links/test_review_link.py:config usage/test_collect_mac.py:scripts/usage aws_target/test_admin_secrets.py:scripts/aws_target aws_target/test_admin_secrets.py:config aws_target/test_box.py:scripts/aws_target aws_target/test_box.py:config build_hold/test_hold_enforcer.py:scripts/build_hold build_hold/test_hold_enforcer.py:scripts/agents build_hold/test_hold_enforcer.py:scripts/direct build_hold/test_hold_enforcer.py:scripts/production build_hold/test_target_hold.py:scripts/build_hold build_hold/test_target_hold.py:scripts/mac_test build_hold/test_target_hold.py:scripts/build_targets build_hold/test_target_hold.py:config mac_test/test_target_state.py:scripts/mac_test mac_test/test_target_state.py:scripts/build_targets mac_test/test_target_state.py:config message/test_postmaster.py:scripts/message message/test_postmaster.py:config aws_target/test_cloud_gate.py:scripts/aws_target aws_target/test_cloud_gate.py:config notify/test_push_texts.py:scripts/notify notify/test_push_texts.py:scripts/message production/test_merge_checkpoint_batch.py:scripts/production production/test_merge_checkpoint_batch.py:scripts/style issue_score/test_experiment.py:config/issue_score.conf issue_score/test_score_issues.py:config/issue_score.conf maintenance/test_vault_commit.py:config/agent_notes.toml review_links/test_review_link.py:scripts/lib/py usage/test_collect_mac.py:scripts/lib/py\n"
+        "type_checker_heap_mib=6144\n"
+        "scan_roots=build_queue/test_queue_evidence.py:scripts/build_queue build_queue/test_queue_evidence.py:scripts/lint build_queue/test_queue_evidence.py:config build_queue/test_queue_place.py:scripts/build_queue build_queue/test_queue_place.py:scripts/lint build_queue/test_queue_place.py:config exclude/test_exclude.py:scripts/exclude feature_log/test_feature_log.py:scripts/feature_log feature_log/test_inventory.py:scripts/feature_log hooks/test_push_gate.py:scripts/hooks hooks/test_push_gate.py:scripts/notify issue_score/test_experiment.py:scripts/issue_score issue_score/test_score_issues.py:scripts/issue_score maintenance/test_vault_commit.py:scripts/maintenance message/test_install_codex_agents.py:scripts/message message/test_install_codex_agents.py:codex new_rust_project/test_rust_generate.py:scripts/new_rust_project new_rust_project/test_rust_generate.py:templates review_links/test_review_link.py:scripts/review_links review_links/test_review_link.py:config aws_target/test_admin_secrets.py:scripts/aws_target aws_target/test_admin_secrets.py:config aws_target/test_box.py:scripts/aws_target aws_target/test_box.py:config build_hold/test_hold_enforcer.py:scripts/build_hold build_hold/test_hold_enforcer.py:scripts/agents build_hold/test_hold_enforcer.py:scripts/direct build_hold/test_hold_enforcer.py:scripts/production build_hold/test_target_hold.py:scripts/build_hold build_hold/test_target_hold.py:scripts/mac_test build_hold/test_target_hold.py:scripts/build_targets build_hold/test_target_hold.py:config mac_test/test_target_state.py:scripts/mac_test mac_test/test_target_state.py:scripts/build_targets mac_test/test_target_state.py:config message/test_postmaster.py:scripts/message message/test_postmaster.py:config aws_target/test_cloud_gate.py:scripts/aws_target aws_target/test_cloud_gate.py:config notify/test_push_texts.py:scripts/notify notify/test_push_texts.py:scripts/message production/test_merge_checkpoint_batch.py:scripts/production production/test_merge_checkpoint_batch.py:scripts/style issue_score/test_experiment.py:config/issue_score.conf issue_score/test_score_issues.py:config/issue_score.conf maintenance/test_vault_commit.py:config/agent_notes.conf review_links/test_review_link.py:scripts/lib/py\n"
         "live_state_checks=scripts.build_queue.admission_service\n"
-    ),
-    "hana_aws.conf": (
-        "enabled=on\n"
-        "host=aws-hana\n"
-        "execution_transport=hana-control\n"
-        "kinds=check,lint\n"
-        "guard_grace_seconds=30\n"
-        "mount_timeout_seconds=15\n"
-        "stop_poll_seconds=10\n"
-        "control_poll_seconds=1\n"
-        "start_timeout_seconds=30\n"
-        "controller_tick_timeout_s=30\n"
-        "aws_timeout_s=10\n"
-        "stop_wait_timeout_s=30\n"
-        "setup_idle_wait_timeout_s=30\n"
-        "intent_lookup_timeout_s=30\n"
-        "image_upload_timeout_s=60\n"
-        "image_wait_interval_s=10\n"
-        "source_download_timeout_s=30\n"
-        "source_upload_timeout_s=30\n"
-        "result_transfer_timeout_s=30\n"
-        "source_git_timeout_s=30\n"
-        "ami_id=\n"
-        "ami_owner_id=\n"
-        "availability_zone=us-east-2c\n"
-        "execution_shell=ci\n"
-        "fallback_instance_types=c7a.4xlarge,m7i.4xlarge,m6a.4xlarge\n"
-        "image_upload_tool=/etc/nixos#nixosConfigurations.aws-hana.pkgs.coldsnap\n"
-        "instance_type=m7a.4xlarge\n"
-        "region=us-east-2\n"
-        "repository_identity=https://github.com/hanallc/hana\n"
-        "source_allowed_environment=RUSTFLAGS RUSTDOCFLAGS CARGO_INCREMENTAL RUST_BACKTRACE\n"
-        "source_allowed_ignored=target/ .direnv/ __pycache__/ **/__pycache__/ .claude/settings.local.json .unit.toml\n"
-        "source_forbidden_paths=.claude/settings.local.json .direnv/ .aws/ .env .env.* **/.env **/.env.* *.pem **/*.pem *.key **/*.key\n"
-        "stack_name=hana-build\n"
-        "subnet_id=\n"
-        "vpc_id=\n"
     ),
     "hana_instances.conf": "stop_grace_seconds=5\n",
     "hana_instances.conf": (
@@ -526,7 +611,6 @@ TEST_CONFIG_DEFAULTS = {
         "ssh.hops=mac linux-guest\n"
     ),
     "mac_test.conf": (
-        "offload=on\n"
         "host=mac\n"
         "ci_repo=hanallc/hana\n"
         "ci_variable=MACOS_CI\n"
@@ -554,8 +638,9 @@ TEST_CONFIG_DEFAULTS = {
         "natedev.hosts=natedev\n"
         "mac.platform=darwin\n"
         "mac.hosts=Nates-MacBook-Pro-2023\n"
+        "peer.connect_seconds=5\n"
+        "peer.not_reached_seconds=60\n"
     ),
-    "merge_checkpoint.conf": "mac_pull_retry_seconds=2\n",
     "memory_feed.conf": (
         "remote_memory_light=626a78\n"
         "output_folder=~/.local/share/review-links/h7uj5c\n"
@@ -567,74 +652,52 @@ TEST_CONFIG_DEFAULTS = {
         "machine_mac_dark=b5ca72\n"
         "machine_aws_dark=dbaa7d\n"
     ),
-    "merge_gate.conf": (
-        "landing_branches=main builds natedev sdlc\n"
-        "nightly_result_push=on\n"
-        "scan_roots=build_queue/test_queue_evidence.py:scripts/build_queue build_queue/test_queue_evidence.py:scripts/lint build_queue/test_queue_evidence.py:config build_queue/test_queue_place.py:scripts/build_queue build_queue/test_queue_place.py:scripts/lint build_queue/test_queue_place.py:config exclude/test_exclude.py:scripts/exclude feature_log/test_feature_log.py:scripts/feature_log feature_log/test_inventory.py:scripts/feature_log hooks/test_push_gate.py:scripts/hooks hooks/test_push_gate.py:scripts/notify issue_score/test_experiment.py:scripts/issue_score issue_score/test_score_issues.py:scripts/issue_score maintenance/test_vault_commit.py:scripts/maintenance message/test_install_codex_agents.py:scripts/message message/test_install_codex_agents.py:codex new_rust_project/test_rust_generate.py:scripts/new_rust_project new_rust_project/test_rust_generate.py:templates review_links/test_review_link.py:scripts/review_links review_links/test_review_link.py:config usage/test_collect_mac.py:scripts/usage aws_target/test_admin_secrets.py:scripts/aws_target aws_target/test_admin_secrets.py:config aws_target/test_box.py:scripts/aws_target aws_target/test_box.py:config build_hold/test_hold_enforcer.py:scripts/build_hold build_hold/test_hold_enforcer.py:scripts/agents build_hold/test_hold_enforcer.py:scripts/direct build_hold/test_hold_enforcer.py:scripts/production build_hold/test_target_hold.py:scripts/build_hold build_hold/test_target_hold.py:scripts/mac_test build_hold/test_target_hold.py:scripts/build_targets build_hold/test_target_hold.py:config mac_test/test_target_state.py:scripts/mac_test mac_test/test_target_state.py:scripts/build_targets mac_test/test_target_state.py:config message/test_postmaster.py:scripts/message message/test_postmaster.py:config aws_target/test_cloud_gate.py:scripts/aws_target aws_target/test_cloud_gate.py:config notify/test_push_texts.py:scripts/notify notify/test_push_texts.py:scripts/message production/test_merge_checkpoint_batch.py:scripts/production production/test_merge_checkpoint_batch.py:scripts/style issue_score/test_experiment.py:config/issue_score.conf issue_score/test_score_issues.py:config/issue_score.conf maintenance/test_vault_commit.py:config/agent_notes.toml review_links/test_review_link.py:scripts/lib/py usage/test_collect_mac.py:scripts/lib/py\n"
-        "live_state_checks=scripts.build_queue.admission_service\n"
-    ),
     "models.conf": (
-        "direct=codex\n"
-        "direct.simplify=claude\n"
-        "cli=codex\n"
-        "production=claude\n"
-        "design_roles=codex\n"
-        "model=claude:fable:high\n"
-        "morty=claude:fable:high\n"
-        "brain=claude:fable:high\n"
-        "dwight=claude:fable:high\n"
-        "bob=claude:fable:high\n"
-        "director=opus:xhigh\n"
-        "showrunner=opus:high\n"
-        "designer=astra:xhigh\n"
-        "reviewer=astra:xhigh\n"
-        "impl=sol:high\n"
-        "test=sol:high\n"
-        "fix=sol:high\n"
-        "review=sol:high\n"
-        "simplify=opus:high\n"
-        "merge_branch=luna:high\n"
-        "interactive=sol:high\n"
-        "claude.model=opus:high\n"
-        "claude.role=units\n"
+        "[roles]\n"
+        "producer=claude:fable:high\n"
+        "unit=claude:opus:xhigh\n"
+        "showrunner=claude:opus:high\n"
+        "designer=codex:astra:xhigh\n"
+        "design_reviewer=codex:astra:xhigh\n"
+        "worker=codex:sol:high\n\n"
+        "[compact_windows]\n"
+        "producer=300000\n\n"
+        "[codex.agents]\n"
         "gpt-6.1-sol=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-astra=low,medium,high,xhigh,max,ultra\n"
         "gpt-6.1-terra=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-sol=low,medium,high,xhigh,max,ultra\n"
         "gpt-6-luna=low,medium,high,xhigh,max\n"
         "gpt-5.6-sol=low,medium,high,xhigh,max,ultra\n"
+        "gpt-5.6-terra=low,medium,high,xhigh,max,ultra\n"
         "gpt-5.6-luna=low,medium,high,xhigh,max\n"
         "gpt-6.2-sol=low,medium,high,xhigh,max,ultra\n"
-        "gpt-6.2-astra=low,medium,high,xhigh,max,ultra\n"
+        "gpt-6.2-astra=low,medium,high,xhigh,max,ultra\n\n"
+        "[codex.families]\n"
         "astra=gpt-6.2-astra\n"
+        "luna=gpt-6-luna\n"
         "sol=gpt-6.2-sol\n"
+        "terra=gpt-6.1-terra\n\n"
+        "[claude.agents]\n"
         "fable=low,medium,high,xhigh,max\n"
         "opus=low,medium,high,xhigh,max\n"
         "sonnet=low,medium,high,xhigh,max\n"
-        "haiku=low,medium,high,xhigh,max\n"
+        "haiku=low,medium,high,xhigh,max\n\n"
+        "[claude.families]\n\n"
+        "[claude.context]\n"
         "default=200k\n"
-        "claude_account.simplify=caller\n"
-        "gpt-5.6-terra=low,medium,high,xhigh,max,ultra\n"
-        "luna=gpt-6-luna\n"
-        "terra=gpt-6.1-terra\n"
-        "mythos=5:1m\n"
+        "mythos=5:1m\n\n"
+        "[producer_creations]\n"
     ),
     "nightly_review.conf": (
         "state_folder=nightly-review\n"
-        "review_modes=config rust messages\n"
         "note_path=~/rust/hanadocs/nightly improvement list.md\n"
-        "primary_showrunner_name=natedev\n"
-        "sessions_directory=~/.claude/sessions\n"
         "state_directory=~/.local/state\n"
-        "command_path=~/.claude/commands/nightly_review.md\n"
     ),
     "nix_env.conf": (
         "command_timeout_seconds=30\n"
-        "alert_timeout_seconds=30\n"
         "trusted_home_prefix=.claude\n"
-        "session_directory_glob=.claude*/sessions\n"
         "trusted_home_folders=rust worktrees\n"
-        "heal_state_directory=~/.local/state/nix-heal\n"
     ),
     "notify.conf": "review_timeout_seconds=30\n",
     "postmaster.conf": (
@@ -654,6 +717,8 @@ TEST_CONFIG_DEFAULTS = {
         "e46c8ba2-9fde-4b71-b1ee-c1d87ad1f850=01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a\n"
     ),
     "production.conf": (
+        "document_job_idle_limit_minutes=30\n"
+        "review_part_bytes=524288\n"
         "retire_term_wait_seconds=10\n"
         "retire_command_timeout_seconds=30\n"
         "mac_run_example_seconds=20\n"
@@ -671,7 +736,7 @@ TEST_CONFIG_DEFAULTS = {
         "rename_command_timeout_seconds=30\n"
         "units_census_seconds=10\n"
         "units_table_width_read_milliseconds=50\n"
-        "unit_anomalies_to=sdlc\n"
+        "unit_anomalies_to=unit-anomalies\n"
         "mac_run_host=natemccoy@mac\n"
         "mac_run_log=/tmp/mac_run_hana.log\n"
         "mac_run_launch=/tmp/mac_run_hana.command\n"
@@ -686,7 +751,7 @@ TEST_CONFIG_DEFAULTS = {
         "page_request_timeout_seconds=15\n"
         "tailscale_timeout_seconds=10\n"
         "review_attachments_root=review-attachments\n"
-        "unrouted_alert_recipient=natedev\n"
+        "unrouted_alert_recipient=unrouted-alerts\n"
         "changes_first_root=natedev\n"
         "later_week_day=Monday\n"
         "operator_login=local-node-owner\n"
@@ -709,8 +774,8 @@ TEST_CONFIG_DEFAULTS = {
         "check_timeout=20\n"
         "caller_margin_seconds=15\n"
         "remote_transport_seconds=30\n"
-        "failed_lookup_owners=aws-spending-guard=builds\n"
-        "review_hold=on\n"
+        "failed_lookup_owners=aws-spending-guard=aws-spending-guard-alerts\n"
+        "producer_batch_minutes=15\n"
     ),
     "send_repeat_guard.conf": (
         "notice_timeout_seconds=15\n"
@@ -720,21 +785,21 @@ TEST_CONFIG_DEFAULTS = {
         "default_effort=high\n"
     ),
     "settings.conf": (
-        "local_key_notice_to=natedev\n"
+        "local_key_notice_to=settings-key-notices\n"
     ),
+    "session_retries.conf": _SESSION_RETRIES_FIXTURE,
     "showrunners.conf": (
-        "faults_to=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "faults_to=showrunner-faults\n"
         "token_expiry.lead_days=30 7\n"
         "token_expiry.hana_linux_runners.ends=2027-11-22\n"
         "token_expiry.hana_macos_runner_query.ends=2027-11-22\n"
         "mac_token.account=claude2\n"
         "mac_token.gpg_recipient=7E1AAF076B73678BCD8FB72C633FE655092420F1\n"
-        "always=96b016bf-87cf-4a19-af7a-77425852c2e2\n"
+        "always=quota-notices\n"
     ),
     "shutdown.conf": (
         "stop_grace_seconds=2\n"
         "kill_grace_seconds=5\n"
-        "move_stop_margin_seconds=3\n"
         "start_seconds=20\n"
         "opening_prompt_seconds=30\n"
         "stay_seconds=10\n"
@@ -768,8 +833,6 @@ TEST_CONFIG_DEFAULTS = {
         "role.showrunner=#a379fd\n"
         "role.unit-director=#ffaf02\n"
         "role.producer=#90fe42\n"
-        "role.astra-designer=mauve\n"
-        "role.astra-reviewer=bright-green\n"
         "role.worker=#ff9898\n"
         "account.claude1=#53d5fd\n"
         "account.claude2=#d64fff\n"
@@ -804,13 +867,15 @@ TEST_CONFIG_DEFAULTS = {
     ),
     "style_reader.conf": (
         "reader=rust\n"
+        "selection=python\n"
+        "membership=python\n"
         "minimum_version=0.1.0\n"
     ),
     "test_times.conf": (
         "module_cost_stage_timeout_s=60\n"
         "module_cost_leftover_s=2\n"
-        "top_checkout=~/worktrees/claude-natedev-builds\n"
-        "top_aws_checkout=/var/lib/gate-trial/repo\n"
+        "slowest.claude_commands.showrunner=builds\n"
+        "slowest.claude_commands.aws_checkout=/var/lib/gate-trial/repo\n"
         "coverage_leaf_programs=git\n"
     ),
     "user_zone.conf": (
@@ -929,11 +994,31 @@ def config_lines(filename: str, text: str, existing: str = "", overrides: str = 
                  settings: SettingsReader, decimal: NumberReader, explicit: bool = False) -> list[str]:
     """Shift inherited numbers and keep explicit fixture settings."""
     defaults = "" if explicit else TEST_CONFIG_DEFAULTS.get(filename, "")
+    if filename == "models.conf" and not explicit:
+        from scripts.lib import registry_rows
+
+        # Use fixture settings for the model registry. Match each row by section and key.
+        for layer in (existing, overrides):
+            if layer:
+                edits = [registry_rows.RowChange(row.section, row.key, row.line)
+                         for row in registry_rows.rows(layer).values()]
+                defaults = registry_rows.replay(defaults, edits, False)
+        return defaults.splitlines()
+    return list(_config_lines(text, defaults, existing, overrides, settings, decimal, explicit))
+
+
+# Each setUp merges the same layers again, so a repeated merge returns the kept lines.
+# The key holds only strings, a flag and the two module-level readers, so no caller can change a cached input.
+@lru_cache(maxsize=256)
+def _config_lines(text: str, defaults: str, existing: str, overrides: str, settings: SettingsReader,
+                  decimal: NumberReader, explicit: bool) -> tuple[str, ...]:
     if explicit:
         lines = text.splitlines()
     else:
         fixture_keys = frozenset(settings("\n".join((defaults, existing, overrides))))
         lines = list(_fixture_template_lines(text, fixture_keys, settings, decimal))
+    # One key for each line, kept in step with the lines, so each search is one list scan.
+    line_keys = [_line_key(line) for line in lines]
     for layer, keep_shifts in ((defaults, False), (existing, True), (overrides, False)):
         previous = before_limit = ""
         for raw in layer.splitlines():
@@ -946,16 +1031,24 @@ def config_lines(filename: str, text: str, existing: str = "", overrides: str = 
             key = key.strip()
             if mark and not conf_reads.shifted_original(mark, re.split(r"\s+#", value, maxsplit=1)[0].strip()):
                 mark = ""
-            for index, line in enumerate(lines):
-                if line.partition("=")[0].strip() == key:
-                    start = index
-                    if index and lines[index - 1].strip().startswith(LIMIT_PREFIXES):
-                        start -= 1
-                        limit = limit or lines[start]
-                        if start and lines[start - 1].startswith(conf_reads.SHIFT_MARK):
-                            start -= 1
-                    lines[start:index + 1] = [part for part in (mark, limit, f"{key}={value}") if part]
-                    break
-            else:
-                lines.extend(part for part in (mark, limit, raw) if part)
-    return lines
+            try:
+                index = line_keys.index(key)
+            except ValueError:
+                added = [part for part in (mark, limit, raw) if part]
+                lines.extend(added)
+                line_keys.extend(map(_line_key, added))
+                continue
+            start = index
+            if index and lines[index - 1].strip().startswith(LIMIT_PREFIXES):
+                start -= 1
+                limit = limit or lines[start]
+                if start and lines[start - 1].startswith(conf_reads.SHIFT_MARK):
+                    start -= 1
+            replaced = [part for part in (mark, limit, f"{key}={value}") if part]
+            lines[start:index + 1] = replaced
+            line_keys[start:index + 1] = map(_line_key, replaced)
+    return tuple(lines)
+
+
+def _line_key(line: str) -> str:
+    return line.partition("=")[0].strip()

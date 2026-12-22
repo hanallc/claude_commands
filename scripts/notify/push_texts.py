@@ -18,11 +18,14 @@ from scripts.message import session_send
 from scripts.message.send_result import SEND_RETRY_EXIT as SEND_RETRY_EXIT
 
 from scripts.notify.user_action import (ActionRequired, NoActionRequired, UserAction, NotificationSession,
-                         NoSessionLine, NO_SESSION_LINE, SessionLine, notification_message)
+                         NoSessionLine, NO_SESSION_LINE, SessionLine, notification_message, phone_message)
 
 Need = Literal["note", "decision", "blocked"]
 REVIEWED_FILE = Path(__file__).with_name("push_texts_reviewed.json")
 TEMPLATE_REQUIRED = "phone pushes require --text-id: decision.choices for choices, alert.blocked for emergencies, or nate.adhoc for notes"
+# An example stores this marker, not an agent name. The fingerprint covers the marker, so a new holder of the
+# sample duty or a rename ends no approval. push_samples puts in the name of the current holder (List 3021).
+SAMPLE_AGENT = "sample-agent"
 
 
 @dataclass(frozen=True)
@@ -107,6 +110,15 @@ class RenderedPush:
         if self.one_line:
             return self.title
         return notification_message(self.action, self.body, self.session, header=self.header)
+
+    @property
+    def phone_message(self) -> str:
+        """The message as the phone shows it, before the sender and template footer."""
+        if self.one_line:
+            return self.title
+        if not self.header:
+            return notification_message(self.action, self.body, self.session, header=False)
+        return phone_message(self.action, self.body, self.session)
 
 
 def catalog() -> tuple[PushText, ...]:
@@ -214,18 +226,18 @@ def listing(entries: tuple[PushText, ...]) -> str:
     return "\n".join(f"{entry.id:<{width}}  {entry.purpose}" for entry in ordered)
 
 
-def shown(entry: PushText) -> str:
-    """The entry's template with its placeholders, then its first example as the phone shows it."""
+def shown(entry: PushText, values: dict[str, str]) -> str:
+    """The entry's template with its placeholders, then its first example, filled with the values, as the phone shows it."""
     template = RenderedPush(entry.id, entry.sender, entry.need, entry.title,
                             ActionRequired(entry.action.text) if isinstance(entry.action, ActionTemplate) else NoActionRequired(),
                             entry.body, {},
                             SessionLine(entry.session.text) if isinstance(entry.session, SessionTemplate) else NO_SESSION_LINE,
                             entry.header, entry.one_line)
     example = entry.examples[0]
-    filled = render_entry(entry, example.values)
+    filled = render_entry(entry, values)
     return (f"{entry.id}  {entry.purpose}\n\n"
-            + f"Template:\n{shown_title(template)}\n{template.message}\n\n"
-            + f"Example ({example.name}):\n{shown_title(filled)}\n{filled.message}")
+            + f"Template:\n{shown_title(template)}\n{template.phone_message}\n\n"
+            + f"Example ({example.name}):\n{shown_title(filled)}\n{filled.phone_message}")
 
 
 def shown_title(rendered: RenderedPush) -> str:
@@ -238,7 +250,8 @@ def user_send_argv(rendered: RenderedPush, *, sender: str = "", machine: str = "
     """The send.py argv; a `key` lets `send.py retire --to user --key KEY` stop a blocked push's repeats.
     `self_clearing`: the caller retires its own blocked push, so send.py needs no --clears-when."""
     command = session_send.send_argv("--to", "user", "--from", sender or rendered.sender,
-                                     "--need", rendered.need, "--text-id", rendered.id, send_script=send_script)
+                                     "--need", rendered.need, "--text-id", rendered.id, send_script=send_script,
+                                     urgent=False)
     if key:
         command.extend(["--key", key])
     if self_clearing:
@@ -276,9 +289,10 @@ def send_user_push(rendered: RenderedPush, *, sender: str, key: str, clears_when
     return False
 
 
-def user_retire_argv(sender: str, key: str) -> list[str]:
+def user_retire_argv(sender: str, key: str, *,
+                     send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[str]:
     """The send.py argv that stops the repeats of the emergency push `user_send_argv` sent with `key`."""
-    return session_send.send_argv("retire", "--to", "user", "--from", sender, "--key", key)
+    return session_send.send_argv("retire", "--to", "user", "--from", sender, "--key", key, send_script=send_script, urgent=False)
 
 
 class FilledExampleRecord(TypedDict):

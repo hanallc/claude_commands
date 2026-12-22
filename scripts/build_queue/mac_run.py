@@ -4,10 +4,12 @@ from contextlib import contextmanager
 from enum import Enum
 import os
 from pathlib import Path
+import time
 from uuid import uuid4
 
+from scripts.agents import worker_lifecycle
 from scripts.build_queue.admission_jobs import GateJobNotRecorded, StepJob
-from scripts.lib import cancellation, process_start
+from scripts.lib import cancellation, conf, process_start
 from scripts.mac_test import claim_state, mac_test
 from scripts.production.gate_routes import SuiteMode
 
@@ -55,9 +57,8 @@ def repository_claim(repo: Path, target: str, what: str,
     if not isinstance(repository, claim_state.MacRepositoryIdentity):
         raise MacRunRefused(f"{repo} has no history key for the Mac claim")
     scope = claim_state.RepositoryScope(repository.mirror_name, repository.key)
-    # The holder releases its own claim; the prefix keeps the Mac activity watch from releasing it.
-    identity = claim_state.ClaimIdentity(mac_test.MAC_LINUX_CLAIM_ID_PREFIX + uuid4().hex,
-                                         uuid4().hex, uuid4().hex)
+    prefix = mac_test.MAC_LINUX_CLAIM_ID_PREFIX if kind is mac_test.MacClaimKind.GUEST else ""
+    identity = claim_state.ClaimIdentity(prefix + uuid4().hex, uuid4().hex, uuid4().hex)
     session = claim_state.submitting_session(claim_state.CALLING_SESSION)
     args = mac_test.CliArguments()
     args.pid, args.target, args.worktree = os.getpid(), target, worktree
@@ -108,8 +109,16 @@ def claim_held(target: str, claim_id: str, pid: int, start: str) -> bool:
 
 def _release(paths: claim_state.StatePaths, owner: claim_state.ClaimProcessOwner,
              identity: claim_state.ClaimIdentity) -> None:
+    # Cancellation signals wait during the release, so the stop limit bounds its lock waits.
+    stop_seconds = conf.read_or_repository(
+        "build_admission", missing_keys_from_repository=True).number("program_stop_seconds")
+    deadline = claim_state.ClaimReleaseDeadline(time.monotonic() + stop_seconds)
     with cancellation.defer_cleanup_signals():
-        released = mac_test.release_exact_claims(paths, owner.pid, identity, "", expected_owner=owner)
+        try:
+            released = mac_test.release_exact_claims(paths, owner.pid, identity, "", expected_owner=owner,
+                                                     release_deadline=deadline)
+        except worker_lifecycle.OperationDeadlineExpired as error:
+            raise RuntimeError(f"{paths.target}: {mac_test.CLAIM_RELEASE_DEADLINE_EXPIRED}") from error
         if isinstance(released, mac_test.ClaimReleaseRefused):
             raise RuntimeError(released.reason)
         if released.count != 1:

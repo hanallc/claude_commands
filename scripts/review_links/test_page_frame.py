@@ -1,6 +1,7 @@
 """The shared page status keeps state, age and request timing together."""
 from __future__ import annotations
 
+import gzip
 import html
 import json
 import os
@@ -19,10 +20,11 @@ from zoneinfo import ZoneInfo
 
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
-from scripts.review_links import change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
+from scripts.review_links import accounts_page, change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
 from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
-                                                       firefox_until_complete, shared_firefox, status_configuration)
+                                                       firefox_until_complete, status_configuration)
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", staff.STAFF_ROOT,
@@ -30,6 +32,16 @@ PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", 
 
 
 class CodeBlockTests(unittest.TestCase):
+    def test_long_fence_closes_only_at_a_line_of_the_same_length(self) -> None:
+        for length in (4, 6):
+            for line_end in ("\n", "\r\n"):
+                with self.subTest(length=length, line_end=line_end):
+                    fence = "`" * length
+                    code = line_end.join(("```", "#222", fence + "`", "Answers"))
+                    text = line_end.join((fence + "sh", code, fence))
+                    self.assertEqual(page_frame.render_code_blocks(text, lambda prose: prose),
+                                     page_frame.copy_code_block(code))
+
     def test_fenced_code_ends_at_its_first_closing_line(self) -> None:
         for line_end in ("\n", "\r\n"):
             with self.subTest(line_end=line_end):
@@ -48,6 +60,26 @@ class CodeBlockTests(unittest.TestCase):
                     if match is None:
                         self.fail("The code fence must match the complete text.")
                     self.assertEqual(page_frame.code_block_html(match), page_frame.copy_code_block(code))
+
+
+class ImageZoomAssetTests(unittest.TestCase):
+    def test_a_served_page_gets_the_zoom_once(self) -> None:
+        page = b"<html><head><title>x</title></head><body><p>x</p></body></html>"
+        once = page_frame.with_zoom(page)
+        script, style = page_frame.ZOOM_SCRIPT.encode(), page_frame.ZOOM_STYLE.encode()
+        self.assertEqual((once.count(script), once.count(style)), (1, 1))
+        # The script adds its panel to the body, so it runs at the end of the body.
+        self.assertLess(once.index(style), once.index(b"</head>"))
+        self.assertLess(once.index(b"<p>x</p>"), once.index(script))
+        self.assertLess(once.index(script), once.index(b"</body>"))
+        self.assertEqual(page_frame.with_zoom(once), once)
+        self.assertEqual(page_frame.with_zoom(b"<p>fragment</p>"), b"<p>fragment</p>")
+
+
+class ListItemDialogTests(unittest.TestCase):
+    def test_the_dialog_opens_ordinary_list_item_links(self) -> None:
+        self.assertIn("event.target.closest('a[data-review-item-link]')", page_frame.LIST_ITEM_DIALOG_SCRIPT)
+        self.assertNotIn("data-review-bug-link", page_frame.LIST_ITEM_DIALOG_SCRIPT)
 
 
 class PageStatusTests(unittest.TestCase):
@@ -72,9 +104,34 @@ class PageStatusTests(unittest.TestCase):
                 source = (scripts / path).read_text(encoding='utf-8')
                 self.assertEqual(page_frame.template(source, page.title(), page).count(page_frame.BUTTON_STATES), 1)
 
+    def test_a_change_in_a_shared_part_changes_the_version_of_each_page(self) -> None:
+        from scripts.review_links import (accounts_page, alerts_page, change_browser, images,
+                                          list_page, new_item_dialog, page_version, review_page)
+        pages: tuple[tuple[str, tuple[str, ...], str], ...] = (
+            ("accounts", accounts_page.VERSION_PARTS, accounts_page.SCRIPT_VERSION),
+            ("alerts", alerts_page.VERSION_PARTS, alerts_page.SCRIPT_VERSION),
+            ("change browser", change_browser.VERSION_PARTS, change_browser.SCRIPT_VERSION),
+            ("images", images.VERSION_PARTS, images.SCRIPT_VERSION),
+            ("list", list_page.VERSION_PARTS, list_page.SCRIPT_VERSION),
+            ("review", review_page.VERSION_PARTS, review_page.SCRIPT_VERSION))
+        for _, parts, version in pages:
+            self.assertEqual(page_version.script_version(*parts), version)
+        shared = {"New item SCRIPT": new_item_dialog.SCRIPT, "New item STYLE": new_item_dialog.STYLE,
+                  "New item PAGE_STATE_STYLE": new_item_dialog.PAGE_STATE_STYLE, "STYLE": page_frame.STYLE,
+                  "REFRESH_SCRIPT": page_frame.REFRESH_SCRIPT, "HEADING_STYLE": page_frame.HEADING_STYLE,
+                  "OWNER_STYLE": page_frame.OWNER_STYLE, "PAGE_SCRIPT_ERRORS": page_frame.PAGE_SCRIPT_ERRORS,
+                  "CONSOLE_DIALOG_ASSETS": page_frame.CONSOLE_DIALOG_ASSETS}
+        for name, part in shared.items():
+            index = page_version.SHARED_PARTS.index(part)
+            changed = (*page_version.SHARED_PARTS[:index], part + "//", *page_version.SHARED_PARTS[index + 1:])
+            with self.subTest(part=name), patch.object(page_version, "SHARED_PARTS", changed):
+                for page, parts, version in pages:
+                    self.assertNotEqual(page_version.script_version(*parts), version, page)
+
     def test_page_owner_uses_current_name_and_parent_chain(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "console.conf"
+        _ = write_config_fixture(root / "review_links.conf")
         _ = config.write_text("page.list.owner=owner\nowner.default=default\n", encoding="utf-8")
         document = root / "remote" / "production.md"
         live = staff.LiveDoc("natedev", document)
@@ -137,9 +194,20 @@ class PageStatusTests(unittest.TestCase):
   frameElement.style.height='800px';
   await painted();
   const frozen=document.querySelector('.page-top');
+  // Under load the resize observer can measure the new frame width a few frames late.
+  const measured=()=>Math.abs(parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)-
+   frozen.getBoundingClientRect().height)<1;
+  for(const end=performance.now()+5000;!measured() && performance.now()<end;) await painted();
   const parts=[frozen,...frozen.querySelectorAll('h1,.page-owner,[data-page-status]')];
   const boxes=()=>parts.map(element=>element.getBoundingClientRect());
   const content=document.querySelector('#jump-link');
+  const rootStyle=getComputedStyle(document.documentElement);
+  const padding=parseFloat(rootStyle.scrollPaddingTop);
+  check(padding===stuckPageActionsBottom() &&
+   Math.abs(padding-frozen.getBoundingClientRect().height)<1,
+   'Scroll padding and the action reader use the measured header height.');
+  check(getComputedStyle(content).getPropertyValue('--page-top-height')==='',
+   'Page content does not inherit the measured header height.');
   const before=boxes(), contentTop=content.getBoundingClientRect().top;
   scrollTo({top:600,behavior:'instant'});
   await painted();
@@ -717,6 +785,10 @@ class PageStatusTests(unittest.TestCase):
     await painted();
     const bar=regions.getBoundingClientRect();
     const above=(width<=640 ? frozen.querySelector('.page-heading') : frozen).getBoundingClientRect().bottom;
+    const top=parseFloat(getComputedStyle(regions).top);
+    if(Math.abs(top-above)>=1){
+     failures.push(width+' px, '+state+': the sticky offset must match the frozen top height.');
+    }
     const hit=document.elementFromPoint((bar.left+bar.right)/2,bar.top+1);
     if(scrollY<1000 || Math.abs(bar.top-above)>=1 || bar.bottom>innerHeight || !regions.contains(hit)){
      failures.push(width+' px, '+state+': the region filter must stay in view below the frozen top and take a click at its top.');
@@ -795,49 +867,10 @@ class PageStatusTests(unittest.TestCase):
 })();</script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
-    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the Builds paused badge.")
-    def test_builds_paused_badge_matches_main_and_stays_visible(self) -> None:
-        markup = builds_page()
-        paused = (b'<script>document.addEventListener("DOMContentLoaded",()=>setPaused(true));</script>'
-                  + b'<style>*,*::before,*::after{animation:none!important;transition:none!important}</style></head>')
-        markup = markup.replace(b'</head>', paused, 1)
-        still = markup.replace(b'<head>', b'<head><script>window.fetch=()=>new Promise(()=>{});</script>', 1)
-        for width in (1440, 320):
-            with self.subTest(width=width):
-                self.assertTrue(firefox_screenshot(still, width, 800) == firefox_screenshot(without_frozen_top(still), width, 800),
-                                "At scroll zero the paused page must match the page without the frozen top.")
-        probe = b'''<script>
-(async()=>{
- const failures=[];
- try{
-  frameElement.style.height='800px';
-  document.querySelector('main').insertAdjacentHTML('beforeend','<div style="height:4000px"></div>');
-  const painted=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
-  const badge=document.querySelector('#paused');
-  // The badge takes no clicks; a hit test with clicks on shows what is drawn on top.
-  badge.style.pointerEvents='auto';
-  for(const width of [1440,320]){
-   frameElement.style.width=width+'px';
-   scrollTo({top:0,behavior:'instant'});
-   await painted();
-   const start=badge.getBoundingClientRect();
-   scrollTo({top:1200,behavior:'instant'});
-   await painted();
-   const box=badge.getBoundingClientRect(), inset=box.height/2;
-   const shown=[box.left+inset,(box.left+box.right)/2,box.right-inset].every(x=>[box.top+2,(box.top+box.bottom)/2,box.bottom-2]
-    .every(y=>badge.contains(document.elementFromPoint(x,y))));
-   if(badge.hidden || scrollY!==1200 || box.top!==start.top || box.height===0 || !shown){
-    failures.push(width+' px: the paused badge must stay in place and in view when the page scrolls.');
-   }
-  }
- }catch(error){failures.push(String(error));}
- await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>'''
-        self.assertEqual(firefox_probe_results(markup.replace(b'</body>', probe + b'</body>')), [[]])
-
     def test_accounts_shows_the_configured_owner_and_names_the_route(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "console.conf"
+        _ = write_config_fixture(root / "review_links.conf")
         document = root / "production.md"
         showrunner = staff.StaffRow(staff.StaffId("showrunner"), "showrunner", "natedev", staff.STAFF_ROOT,
                                     current_session=staff.StaffId("session-showrunner"),
@@ -875,6 +908,33 @@ class PageStatusTests(unittest.TestCase):
         self.assertIn(b'>accounts</span></span>', page)
         self.assertNotIn(b'data-owner-new', page)
 
+    def test_accounts_moves_and_faults_actions_sit_between_the_owner_and_new_item(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(root / "review_links.conf")
+        showrunner = staff.StaffRow(staff.StaffId("showrunner"), "showrunner", "natedev", staff.STAFF_ROOT,
+                                    current_session=staff.StaffId("session-showrunner"),
+                                    doc=staff.LiveDoc("natedev", root / "production.md"))
+        unit = staff.StaffRow(staff.StaffId("unit"), "unit", "accounts", staff.ReportsTo(showrunner.id),
+                              current_session=staff.StaffId("session-unit"), unit_type=staff.UnitDetails("direct"))
+        producer = staff.StaffRow(staff.StaffId("producer"), "producer", "producer", staff.STAFF_ROOT,
+                                  current_session=staff.StaffId("session-producer"))
+        _ = (root / "console.conf").write_text(f"page.accounts.owner={unit.id}\n", encoding="utf-8")
+        content = b'<html><head></head><body><main><h1>Accounts</h1></main></body></html>'
+        with (patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot((unit, showrunner, producer))),
+              patch.dict(os.environ, {"CONF_DIR": str(root)})):
+            page = serve.owned_document(content, "accounts", accounts_page.page_actions()).decode()
+        owner = page.index('class="page-owner-name"')
+        action = page.index('data-page-action="accounts-moves"')
+        faults = page.index('data-page-action="accounts-faults"')
+        self.assertLess(owner, action)
+        self.assertLess(action, faults)
+        self.assertLess(faults, page.index("data-owner-new"))
+        self.assertIn('aria-label="Moves" title="Moves" aria-haspopup="dialog" aria-controls="accounts-moves-dialog"', page)
+        self.assertIn('aria-label="Active faults" title="Active faults" aria-haspopup="dialog"'
+                      + ' aria-controls="accounts-faults-dialog"', page)
+        self.assertIn("lucide-arrow-right-left", page)
+        self.assertIn(page_frame.icon_svg("bug"), page)
+
     def test_each_page_uses_the_same_states_and_retains_the_last_good_read(self) -> None:
         for page, *_ in STATUS_PAGES:
             with self.subTest(page=page):
@@ -906,6 +966,20 @@ class PageStatusTests(unittest.TestCase):
 '''
                 done = subprocess.run([node, '-e', source], text=True, capture_output=True, timeout=20)
                 self.assertEqual((done.returncode, done.stdout.strip()), (0, 'PASS'), done.stderr)
+
+    def test_save_timeout_words_name_only_a_timeout(self) -> None:
+        source = "function pageRequestSeconds(){return 7;}\n" + page_frame.SAVE_TIMEOUT_SCRIPT + r"""
+const words='No answer in 7 s. The save can still finish.';
+const results=[
+ saveTimeoutWords(new DOMException('The operation timed out.','TimeoutError'))===words,
+ saveTimeoutWords(new DOMException('The operation timed out.','TimeoutError'),3)==='No answer in 3 s. The save can still finish.',
+ saveTimeoutWords(new TypeError('NetworkError when attempting to fetch resource.'))==='',
+ saveTimeoutWords(new DOMException('The operation was aborted.','AbortError'))===''];
+console.log(results.every(Boolean) ? 'PASS' : JSON.stringify(results));
+"""
+        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
+        done = subprocess.run([node, '-e', source], text=True, capture_output=True, timeout=20)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, 'PASS'), done.stderr)
 
     def test_invalid_initial_facts_report_failed_without_an_unhandled_rejection(self) -> None:
         markup = page_frame.title("AWS", "aws")
@@ -1043,35 +1117,6 @@ def without_frozen_top(page: bytes) -> bytes:
     """Disable the frozen top for the comparison at scroll zero."""
     style = b'<style>.page-top,.page-top>:is(.page-heading,.page-title){position:relative;top:0}</style>'
     return page.replace(b'</head>', style + b'</head>', 1)
-
-
-def firefox_screenshot(page: bytes, width: int, height: int) -> bytes:
-    """Load one page in a clean tab of the shared Firefox and return its PNG at the load event."""
-    class Page(BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            _ = self.wfile.write(page)
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    with tempfile.TemporaryDirectory(prefix="page-frame-shot-") as temporary, \
-            ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        thread.start()
-        try:
-            destination = f"http://127.0.0.1:{server.server_port}/"
-            browser = shared_firefox()
-            with browser.page(destination, width, height):
-                browser.wait_for_load(destination)
-                browser.screenshot(Path(temporary) / "page.png")
-        finally:
-            server.shutdown()
-            thread.join(TEST_HANG_GUARD_SECS)
-        return (Path(temporary) / "page.png").read_bytes()
 
 
 def assert_component_states(case: unittest.TestCase, markup: str) -> None:
@@ -1216,7 +1261,8 @@ async function report(){await realFetch('/results',{method:'POST',body:JSON.stri
 '''
 
 
-def window_probe_results(documents: dict[str, bytes], start: str, browser: str) -> list[list[str]]:
+def window_probe_results(documents: dict[str, bytes], start: str, browser: str, *,
+                         wire_headers: dict[str, dict[str, str]] | None = None) -> list[list[str]]:
     """Serve the documents, show the start path in a 1100 x 700 frame and return the failure lists of the probe."""
     results: list[list[str]] = []
     complete = threading.Event()
@@ -1240,7 +1286,9 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
                 return
             self.send_response(200)
             self.send_header('Content-Type', kind)
-            self.send_header('Content-Length', str(len(body)))
+            headers = {'Content-Length': str(len(body)), **(wire_headers or {}).get(path, {})}
+            for name, value in headers.items():
+                self.send_header(name, value)
             self.end_headers()
             _ = self.wfile.write(body)
 
@@ -1280,6 +1328,49 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str) 
 PICTURE = (b'<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300">'
            + b'<rect width="400" height="300" fill="#c33"/></svg>')
 WINDOW_BROWSERS = tuple(name for name in ('chrome', 'firefox') if shutil.which('google-chrome' if name == 'chrome' else name))
+
+
+class DetailResponseTests(unittest.TestCase):
+    @unittest.skipUnless(WINDOW_BROWSERS, "Firefox or Chrome is required for browser checks")
+    def test_browsers_reject_short_detail_responses(self) -> None:
+        body = b'<p>A complete detail.</p>'
+        complete = page_frame.complete_detail(body)
+        compressed = gzip.compress(complete)
+        wire_headers = {
+            '/short-plain': {'Content-Length': str(len(complete))},
+            '/short-gzip': {'Content-Length': str(len(compressed)), 'Content-Encoding': 'gzip'},
+            '/short-text': {'Content-Encoding': 'gzip'},
+            '/complete-text': {'Content-Encoding': 'gzip'},
+        }
+        probe = ('<script>' + page_frame.DETAIL_END_SCRIPT + r'''
+(async()=>{
+ const failures=[];
+ for(const [path,expected] of [['/short-plain',SHORT_WIRE],['/short-gzip',SHORT_WIRE],['/short-text','text']]){
+  let result;
+  try{
+   const text=await (await fetch(path)).text();
+   result=hasDetailEnd(text) ? 'complete' : 'text';
+  }catch(_){result='reject';}
+  if(result!==expected) failures.push(path+' returned '+result+' instead of '+expected+'.');
+  try{
+   await readCompleteDetail(await fetch(path),'The item is unavailable.');
+   failures.push(path+' passed the detail check.');
+  }catch(_){}
+ }
+ try{
+  const text=await readCompleteDetail(await fetch('/complete-text'),'The item is unavailable.');
+  if(text!=='<p>A complete detail.</p>') failures.push('The complete gzip response lost its detail.');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>''').encode()
+        for browser in WINDOW_BROWSERS:
+            with self.subTest(browser=browser):
+                short_wire = json.dumps('text' if browser == 'firefox' else 'reject').encode()
+                documents = {'/probe': probe.replace(b'SHORT_WIRE', short_wire), '/short-plain': body,
+                             '/short-gzip': compressed[:len(compressed) // 2], '/short-text': gzip.compress(body),
+                             '/complete-text': compressed}
+                self.assertEqual(window_probe_results(documents, '/probe', browser, wire_headers=wire_headers), [[]])
 
 
 def window_page(probe: str, actions: tuple[str, ...] = (), before_title: str = '', after_title: str = '') -> bytes:

@@ -16,7 +16,8 @@ Use this command for each field change:
 
 The command locks the issue and sets `date_modified`.
 Report command failures.
-Use the proposal number and title when you name a proposal to the user.
+Show the List number and proposal title to the user.
+Show only the title if you do not know the List number.
 
 | State | Fields | Command |
 | --- | --- | --- |

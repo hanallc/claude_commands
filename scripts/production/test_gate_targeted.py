@@ -1,21 +1,26 @@
 """Targeted tests select affected modules through the shared real runner."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from datetime import UTC, datetime, timedelta
+from io import StringIO
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 from typing import ClassVar, cast, override
+import unittest
 from unittest import mock
 
 from scripts.build_queue import admission_records
-from scripts.copies import copies
+from scripts.copies import caller_env
 from scripts.production import gate
 from scripts.build_queue.admission_jobs import StepJob
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.production.affected_modules import NoCertifiedBase
+from scripts.lib.user_zone import user_zone
+from scripts.production.affected_modules import AffectedSelection, CertifiedBase, NoCertifiedBase, RecordsFresh
 from scripts.production.gate_test_support import MergeGateFixture, SUITE_MODULE, gate_suites
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.test_times.gate_record_test_support import gate_run
@@ -25,10 +30,15 @@ class TargetedTestTests(MergeGateFixture):
     suite_mode: ClassVar[gate.SuiteMode] = gate.SuiteMode.TARGETED
 
     @override
+    def install_tool_runtime(self) -> None:
+        # These cases use the checkout runner and the tool fakes in tools/bin.
+        self.bin.parent.mkdir()
+
+    @override
     def setUp(self) -> None:
         super().setUp()
         self.environment["BUILDLOG_PREPARED_COPY"] = str(self.checkout)
-        _ = self.enterContext(mock.patch.object(copies, "take_prepared_gate_handoff", return_value=True))
+        _ = self.enterContext(mock.patch.object(caller_env, "take_prepared_gate_handoff", return_value=True))
         _ = self.enterContext(mock.patch.object(gate, "checked_gate_target", return_value="natedev"))
         # The fixture's main branch has no full gate pass.
         _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "gate.conf",
@@ -142,7 +152,8 @@ argparse.ArgumentParser.exit = checked_exit
             seconds = r"[0-9]+\.[0-9] s"
             self.assertRegex(result.stdout, rf"\), 1 changed files, selected in {seconds} "
                              + rf"\(cache \d+ hits, (\d+) misses; read {seconds}, extract \1 files {seconds}, "
-                             + rf"graph {seconds}, other {seconds}; lock taken(?:, published)?\)\nhooks/test_first\.py\n")
+                             + rf"graph {seconds}, other {seconds}; lock taken(?:, published)?\)\n"
+                             + r"read records: newest full run [^\n]+, \d+ h old; limit \d+ h\nhooks/test_first\.py\n")
             self.assertIn("message: skipped (not affected)", result.stdout)
             self.assertNotIn("tests reused from", result.stdout)
         self.assertEqual([record["kind"] for record in self.pass_records()], ["full", "affected", "affected"])
@@ -161,9 +172,10 @@ argparse.ArgumentParser.exit = checked_exit
         modules: list[dict[str, object]] = []
         for path in sorted((self.checkout / "scripts").glob("*/test_*.py")):
             config_reads: list[str] = ["fixture_settings"] if path.name == "test_second.py" else []
-            modules.append({"suite": path.parent.name, "module": path.name, "attempt": 1, "config_reads": config_reads})
+            modules.append({"suite": path.parent.name, "module": path.name, "attempt": 1, "content_reads": [], "config_reads": config_reads})
         reads: dict[str, object] = {
             **gate_run(), "kind": "gate_run", "v": 1, "id": "fixture-config-reads", "host": "fixture-host",
+            "sha": self.git(self.checkout, "rev-parse", "HEAD"),
             "started_at": "2100-01-01T00:00:00.000Z", "selection": "full", "aborted": False, "modules": modules}
         self.write(caller_log / "fixture-host/config-reads.jsonl", json.dumps(reads) + "\n")
         self.write(self.checkout / "config/fixture_settings.conf", "value=changed\n")
@@ -187,7 +199,7 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertIn(("test-affected", "affected"), [(row.get("step"), row.get("selection")) for row in rows])
 
     @gate_suites("lib", "hooks", "message")
-    def test_a_nightly_red_marker_keeps_selection_by_the_four_rules(self) -> None:
+    def test_selection_by_the_four_rules(self) -> None:
         subject = self.checkout / "scripts/hooks/affected_subject.py"
         self.write(subject, "VALUE = 1\n")
         self.write(self.checkout / "scripts/hooks/test_first.py", SUITE_MODULE + "\n# affected_subject\n")
@@ -198,7 +210,6 @@ argparse.ArgumentParser.exit = checked_exit
         base = self.commit(self.checkout, "four selection routes")
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        marker, notice = self.write_nightly_red_marker()
         self.write(subject, "VALUE = 2\n")
         self.write(self.checkout / "assets/changed.txt", "after\n")
         self.write(self.checkout / "scripts/lib/test_second.py", SUITE_MODULE + "\n# Changed test module.\n")
@@ -211,26 +222,22 @@ argparse.ArgumentParser.exit = checked_exit
                                        ("lib", "test_second.py"), ("message", "test_first.py")])
         self.assertIn(f"affected: 4 of 5 modules (base {base[:12]}, ", result.stdout)
         self.assertNotIn("full suite:", result.stdout)
-        self.assertEqual(marker.read_text(), notice)
         self.assertEqual(self.pass_records()[-1]["kind"], "affected")
 
-    def test_a_nightly_red_marker_allows_reuse_and_stays_after_an_explicit_full_test(self) -> None:
+    def test_reuse_then_explicit_full_test(self) -> None:
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        marker, notice = self.write_nightly_red_marker()
         self.clear_gate_events()
         reused = self.run_gate()
         self.assertEqual(reused.returncode, 0, reused.stdout + reused.stderr)
         self.assertIn("tests reused from", reused.stdout)
         self.assertEqual(self.module_events(), [])
-        self.assertEqual(marker.read_text(), notice)
         self.assertEqual(len(self.pass_records()), 1)
         self.assertEqual(self.gate_run_records()[-1]["selection"], "reused")
         explicit = self.run_gate("--full")
         self.assertEqual(explicit.returncode, 0, explicit.stdout + explicit.stderr)
         self.assert_all_modules_started()
         self.assertIn("full suite: --full", explicit.stdout)
-        self.assertEqual(marker.read_text(), notice)
 
     @gate_suites("lib", "hooks", "message")
     def test_a_dirty_path_selects_affected_modules_without_reuse_or_a_pass_record(self) -> None:
@@ -253,14 +260,72 @@ argparse.ArgumentParser.exit = checked_exit
         self.assertEqual(record["dirty_paths"], ["scripts/hooks/affected_subject.py"])
         self.assertEqual(record["dirty_path_count"], 1)
 
-    def test_unrelated_change_can_pass_with_zero_selected_modules(self) -> None:
+    def test_unrelated_change_with_zero_selected_modules_says_no_test_ran_and_writes_no_pass(self) -> None:
         first = self.run_gate()
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        passes = self.pass_records()
         self.write(self.checkout / "subject.txt", "unrelated document\n")
         _ = self.commit(self.checkout, "documentation changed")
         self.clear_gate_events()
         result = self.run_gate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn(f"affected: 0 of {self.module_count} modules", result.stdout)
+        last = result.stdout.strip().splitlines()[-1]
+        self.assertTrue(last.startswith(f"NO TESTS: no test ran. 0 of {self.module_count} modules are affected"), last)
+        self.assertTrue(last.endswith("This is not a pass."), last)
         self.assertEqual(self.module_events(), [])
-        self.assertEqual(self.pass_records()[-1]["kind"], "affected")
+        self.assertEqual(self.pass_records(), passes)
+
+    def test_a_run_with_no_test_ends_no_tests_in_its_record(self) -> None:
+        self.assertEqual(gate.gate_run_end(0, tests_ran=False), "no-tests")
+        self.assertEqual(gate.gate_run_end(1, tests_ran=False), "red")
+        self.assertEqual(gate.gate_run_end(0), "normal")
+
+
+class SelectionReportTests(unittest.TestCase):
+    def test_placement_retry_keeps_the_first_selection(self) -> None:
+        from scripts.production.test_affected_modules import AffectedModulesTests
+
+        fixture = AffectedModulesTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        repo = fixture.repo
+        fixture.add_test("checks/test_one.py", "VALUE = 1\n")
+        fixture.add_test("checks/test_two.py", "VALUE = 1\n")
+        fixture.certify()
+        fixture.record_configs({"test_one.py": ["limits"]})
+        fixture.write("config/limits.conf", "value=changed\n")
+        _ = fixture.commit()
+        tree = gate.head_test_tree(repo)
+        modules = [(path.parent.name, path) for path in fixture.modules]
+        assignment = repo / ".git/assignment"
+        with (mock.patch.dict(os.environ, {"BUILDLOG_PLACEMENT_FILE": str(assignment),
+                                          "BUILDLOG_PLACEMENT_EPISODE": "fixture"}),
+              mock.patch.object(gate.PassedTreeLedger, "certified_base", return_value=fixture.base),
+              mock.patch.object(gate, "gate_state_dir", return_value=repo / ".git/state"),
+              mock.patch.object(gate, "report_selection")):
+            def attempt() -> tuple[Path, ...]:
+                token = gate.ACTIVE_ROUTED_GATE_TREE.set(gate.RoutedGateTree(repo, tree.tree))
+                try:
+                    selection, _ = gate.select_targeted_modules(repo, tree, modules)
+                    assert isinstance(selection, AffectedSelection), selection
+                    return selection.modules
+                finally:
+                    gate.ACTIVE_ROUTED_GATE_TREE.reset(token)
+
+            first = attempt()
+            self.assertEqual(first, (repo / "scripts/checks/test_one.py",))
+            fixture.record_configs({"test_two.py": ["limits"]})
+            self.assertEqual(attempt(), first)
+            os.environ["BUILDLOG_PLACEMENT_FILE"] = str(assignment.with_name("next"))
+            self.assertEqual(attempt(), (repo / "scripts/checks/test_two.py",))
+
+    def test_the_selection_report_names_the_read_record_age(self) -> None:
+        newest = datetime.now(UTC) - timedelta(hours=5, minutes=10)
+        selection = AffectedSelection(CertifiedBase("a" * 40, "2026-12-01T00:00:00+00:00"), ("x.py",), (),
+                                      records=RecordsFresh(newest, 48))
+        output = StringIO()
+        with redirect_stdout(output):
+            gate.report_selection(selection, 3)
+        when = newest.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M %Z")
+        self.assertIn(f"read records: newest full run {when}, 5 h old; limit 48 h\n", output.getvalue())

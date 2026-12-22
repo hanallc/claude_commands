@@ -7,6 +7,7 @@ except FileNotFoundError:
     pass
 
 import argparse
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import cast
@@ -53,12 +54,18 @@ def gib(value: object) -> str:
     return f"{value / memory.GIB:.2f}" if type(value) is int else "not recorded"
 
 
-def starts_table(directory: Path, stop: datetime, zone: tzinfo, *, window_minutes: int | None = None) -> str:
-    """Show the steps still running at the stop or all starts in the requested window."""
-    window = timedelta(hours=DEFAULT_LOOKBACK_HOURS) if window_minutes is None else timedelta(minutes=window_minutes)
-    start = stop - window
-    lower, upper = start.timestamp(), stop.timestamp()
+@dataclass(frozen=True)
+class QueueStart:
+    """One memory admission in queue_times.jsonl and its first end."""
+    at: float
+    event: dict[str, object]
+    ended_at: float | None
+    peak: int | None
+    peak_source: str
 
+
+def queue_starts(directory: Path, lower: float, upper: float, *, running_only: bool) -> list[QueueStart]:
+    """Read the admissions in [lower, upper); with running_only, keep those not ended by upper."""
     def reached(event: dict[str, object]) -> bool:
         at = event.get("at")
         return not isinstance(at, (int, float)) or at >= lower
@@ -79,13 +86,27 @@ def starts_table(directory: Path, stop: datetime, zone: tzinfo, *, window_minute
             previous = endings.get(identifier)
             if isinstance(at, (int, float)) and (previous is None or at < previous[0]):
                 endings[identifier] = (at, ended_peak(event))
-    if window_minutes is None:
+    if running_only:
         events = [event for event in events if (end := endings.get(event[1])) is None or end[0] > upper]
     events.sort(key=lambda entry: entry[0])
     identifiers = {identifier for _, identifier, _ in events if identifier}
     peaks: dict[str, int] = {}
     if identifiers and isinstance(policy := memory_trace.read_policy(), memory_trace.MemoryTracePolicy):
         peaks = memory_trace.TraceStore(directory / "memory_traces", policy).peaks_for(identifiers)
+    starts: list[QueueStart] = []
+    for at, identifier, event in events:
+        ended_at, fallback = endings.get(identifier, (None, None))
+        peak = peaks.get(identifier)
+        source = "trace" if peak is not None else "ended" if fallback is not None else "none"
+        starts.append(QueueStart(at, event, ended_at, peak if peak is not None else fallback, source))
+    return starts
+
+
+def starts_table(directory: Path, stop: datetime, zone: tzinfo, *, window_minutes: int | None = None) -> str:
+    """Show the steps still running at the stop or all starts in the requested window."""
+    window = timedelta(hours=DEFAULT_LOOKBACK_HOURS) if window_minutes is None else timedelta(minutes=window_minutes)
+    lower, upper = (stop - window).timestamp(), stop.timestamp()
+    starts = queue_starts(directory, lower, upper, running_only=window_minutes is None)
 
     def show_time(at: float) -> str:
         return datetime.fromtimestamp(at, zone).strftime(TIME_FORMAT)
@@ -93,18 +114,17 @@ def starts_table(directory: Path, stop: datetime, zone: tzinfo, *, window_minute
     header = ("Time", "Unit or session", "Repo", "Step", "Need (GiB)", "Room (GiB)", "Loan (GiB)", "Fit",
               "Peak (GiB)", "Peak source")
     rows: list[tuple[str, ...]] = [header if window_minutes is None else (*header, "Ended")]
-    for at, identifier, event in events:
+    for start in starts:
+        event = start.event
         owner = event.get("unit") or event.get("session_name") or event.get("session_id")
-        ended_at, fallback = endings.get(identifier, (None, None))
-        peak = peaks.get(identifier)
-        source = "trace" if peak is not None else "ended" if fallback is not None else "none"
         names = (" ".join(str(value).split()) if value else "not recorded"
                  for value in (owner, event.get("repo"), event.get("step")))
         fit = event.get("fit") or "not recorded"
-        row = (show_time(at), *names, *(gib(event.get(key)) for key in ("need", "room", "loan")),
-               str(fit), gib(peak if peak is not None else fallback), source)
+        row = (show_time(start.at), *names, *(gib(event.get(key)) for key in ("need", "room", "loan")),
+               str(fit), gib(start.peak), start.peak_source)
         if window_minutes is not None:
-            row = (*row, show_time(ended_at) if ended_at is not None and ended_at <= upper else "running at stop")
+            row = (*row, show_time(start.ended_at) if start.ended_at is not None and start.ended_at <= upper
+                   else "running at stop")
         rows.append(row)
     widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
     return "\n".join("  ".join(value.ljust(width) for value, width in zip(row, widths, strict=True)).rstrip()

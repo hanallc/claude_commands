@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import socket
 import sqlite3
 import subprocess
@@ -24,8 +25,11 @@ from typing import TYPE_CHECKING, BinaryIO, Self, cast, override
 import unittest
 from unittest import mock
 
+from scripts.agents import remote
 from scripts.lib import conf, file_lock
 from scripts.aws_target import ledger
+from scripts.production import staff
+from scripts.production.staff_test_support import isolated_staff_file, recorded_showrunner
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 if TYPE_CHECKING:
@@ -133,10 +137,11 @@ def write_trend_ledger(directory: Path, reservations: Sequence[ledger.GateReserv
          "usd_per_hour": str(row.usd_per_hour), "allowance_usd": str(row.allowance_usd),
          "applied_usd_per_hour": str(row.rate.usd_per_hour), "rate_source": row.rate.source,
          "instance_type": row.instance_type,
-         "state": {"kind": "terminated", "at": row.state.at, "instance_id": row.state.instance_id},
+         "state": ({"kind": "absent", "at": row.state.at} if isinstance(row.state, ledger.GateAbsent) else
+                   {"kind": "terminated", "at": row.state.at, "instance_id": row.state.instance_id}),
          **({"booked_allowance": {"usd": str(row.booked_allowance.usd), "source": row.booked_allowance.source}}
             if isinstance(row.booked_allowance, ledger.GateAllowance) else {})}
-        for row in reservations if isinstance(row.state, ledger.GateTerminated)]
+        for row in reservations if isinstance(row.state, (ledger.GateAbsent, ledger.GateTerminated))]
     _ = book.path.write_text(json.dumps(document))
 
 
@@ -144,7 +149,7 @@ def trend_tables(output: str) -> dict[str, list[list[str]]]:
     tables: dict[str, list[list[str]]] = {}
     heading = ""
     for line in output.splitlines():
-        if line.endswith((" full suite runs", " targeted tests")):
+        if line.endswith((" full suite runs", " type check alone runs", " targeted tests")):
             heading = line
             tables[heading] = []
         elif not re.fullmatch(r"\d+ of \d+ runs have no cost record\.", line):
@@ -192,8 +197,8 @@ class TestTimesTests(unittest.TestCase):
         }))
         _ = configure_cleanup(self, self.log)
         _ = write_config_fixture(self.config / "test_times.conf",
-                                 "top_runs=3\ntop_checkout=~/.claude\ntop_max_age_days=7\nnextest_slow_test_s=1.0\n"
-                                 + "trend_settle_minutes=45\n")
+                                 "slowest.claude_commands.runs=3\nslowest.nextest.max_age_days=7\n"
+                                 + "nextest_slow_test_s=1.0\ntrend_settle_minutes=45\n")
         _ = write_config_fixture(self.config / "buildlog.conf")
         _ = self.enterContext(mock.patch.object(show, "datetime", ReportTime))
         for name in ("test_alpha.py", "test_beta.py", "test_missing.py"):
@@ -201,9 +206,20 @@ class TestTimesTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             _ = path.write_text("# A live fixture module.\n", encoding="utf-8")
         initialize_repository(self.repo, self.root / "claude-origin.git", os.environ)
+        self.enterContext(isolated_staff_file(self.root / "staff.json", {
+            "CONF_DIR": str(self.config),
+            "SHUTDOWN_STATE_DIR": str(self.root / "shutdown"),
+        }))
+        self.record_showrunner("builds", self.repo)
         _ = self.enterContext(mock.patch.object(show, "TOOL_REPOSITORY", self.repo))
         self.tool_identity = repository.repository_key(str(self.repo))
         _ = self.enterContext(chdir(self.repo))
+
+    def record_showrunner(self, name: str, checkout: Path) -> None:
+        document = checkout / "plans" / f"{name}-production.md"
+        document.parent.mkdir(exist_ok=True)
+        _ = document.write_text(f"# Production — {name}\n", encoding="utf-8")
+        _ = recorded_showrunner(name, document)
 
     def repository(self, name: str) -> tuple[Path, str]:
         path = self.root / name
@@ -248,8 +264,9 @@ class TestTimesTests(unittest.TestCase):
                 mock.patch.object(socket, "gethostname", return_value=host):
             gate_record.write_gate_run(run, fixture_executions(run))
 
-    def report(self, *arguments: str) -> str:
-        status, output, errors = run(*arguments)
+    def report(self, *arguments: str, update_index: bool = True) -> str:
+        report = run if update_index else report_without_update
+        status, output, errors = report(*arguments)
         self.assertEqual(status, 0, output + errors)
         return output
 
@@ -611,7 +628,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertIn("tools/test_beta.py", limited)
         self.assertNotIn("tools/test_alpha.py", limited)
         self.assertIn(type_line, limited)
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=1")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=1")
         changed = self.report("top", "--repo", str(self.repo))
         self.assertLess(changed.index("tools/test_alpha.py"), changed.index("types/basedpyright"))
 
@@ -763,7 +780,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
 
     def test_top_aws_host_ranks_every_aws_gate_host_from_the_aws_checkout(self) -> None:
         gate = self.root / "gate-trial"
-        _ = write_config_fixture(self.config / "test_times.conf", f"top_checkout=~/.claude\ntop_aws_checkout={gate}")
+        _ = write_config_fixture(self.config / "test_times.conf", f"slowest.claude_commands.aws_checkout={gate}")
         self.write_run([module_run("test_alpha.py", 4.0)], host="ip-10-0-0-1.us-east-2.compute.internal",
                        checkout=str(gate))
         self.write_run([module_run("test_alpha.py", 8.0)], host="ip-10-0-0-2.us-east-2.compute.internal",
@@ -772,7 +789,8 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
                        epoch=EPOCH + 120)
         # A gate host runs this test, so the run off the AWS hosts names its host.
         self.write_run([module_run("test_alpha.py", 700.0)], host="natedev", epoch=EPOCH + 180, checkout=str(gate))
-        output = self.report("top", "--host", "aws", "--repo", str(self.repo))
+        with mock.patch("scripts.production.staff.snapshot", side_effect=AssertionError("AWS history uses its configured checkout")):
+            output = self.report("top", "--host", "aws", "--repo", str(self.repo))
         alpha = self.line(output, "tools/test_alpha.py")
         self.assertEqual(self.cell(output, alpha, "median s"), "6.000", output)
         self.assertEqual(self.cell(output, alpha, "runs counted"), "2", output)
@@ -803,7 +821,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
                 case _:
                     self.fail(f"unexpected Git command {arguments}")
 
-        _ = write_config_fixture(self.config / "test_times.conf", "top_runs=2")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.runs=2")
         self.write_run([module_run("test_alpha.py", 40.0)], sha=shared)
         self.write_run([module_run("test_alpha.py", 6.0)], epoch=EPOCH + 60, sha=newer)
         self.write_run([module_run("test_alpha.py", 8.0)], epoch=EPOCH + 120, sha=shared)
@@ -931,27 +949,122 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
             self.assertEqual(json.loads(saved.read_text()),
                              {"main": main, "shallow": "", "times": {main: base_time + 60, run_commit: base_time}})
 
-    def test_top_reads_history_when_the_configured_checkout_is_a_symlink(self) -> None:
+    def test_top_reads_history_when_the_staff_checkout_is_a_symlink(self) -> None:
         self.write_run([module_run("test_alpha.py", 8.0)], checkout=str(self.repo.resolve()))
         alias = self.repo.with_name("checkout-alias")
         alias.symlink_to(self.repo, target_is_directory=True)
-        _ = write_config_fixture(self.config / "test_times.conf", "top_checkout=~/checkout-alias")
+        self.record_showrunner("builds", alias)
         output = self.report("top", "--repo", str(self.repo))
         alpha = self.line(output, "tools/test_alpha.py")
         self.assertEqual(self.cell(output, alpha, "median s"), "8.000")
         self.assertEqual(self.cell(output, alpha, "runs counted"), "1")
 
-    def test_top_reads_checkout_and_age_settings_at_each_report(self) -> None:
+    def remote_showrunner(self, checkout: Path, *, error: str = "", stdout_prefix: str = "") -> tuple[str, Path]:
+        _ = write_config_fixture(self.config / "machines.conf")
+        machine = remote.other_machine()
+        document = checkout.parent / "staff alias" / "docs" / "plans" / "builds-production.md"
+        row, = staff.snapshot().find(kind="showrunner")
+        _ = staff.set_doc(row.id, staff.LiveDoc(machine, document))
+        self.assertFalse(document.parent.exists())
+        command = shlex.join(["git", "--no-optional-locks", "-C", str(document.parent),
+                              "rev-parse", "--show-toplevel"])
+        expected = ["-o", "BatchMode=yes", machine, command]
+        output = f"{stdout_prefix}{checkout}\n" if not error else ""
+        ssh = self.root / "ssh"
+        _ = ssh.write_text("\n".join((
+            f"#!{sys.executable}",
+            "import sys",
+            f"if sys.argv[1:] != {expected!r}:",
+            "    sys.exit(f'Unexpected SSH command {sys.argv[1:]!r}')",
+            f"sys.stdout.write({output!r})",
+            f"sys.stderr.write({error!r})",
+            f"sys.exit({255 if error else 0})",
+            "",
+        )), encoding="utf-8")
+        ssh.chmod(0o700)
+        _ = cast(object, self.enterContext(mock.patch.dict(
+            os.environ, {"PATH": f"{self.root}{os.pathsep}{os.environ['PATH']}"})))
+        return machine, document
+
+    def test_top_skips_parent_history_when_the_remote_checkout_has_no_runs(self) -> None:
+        checkout = self.root / "remote" / "builds"
+        machine, _ = self.remote_showrunner(checkout)
+        self.write_run([module_run("test_alpha.py", 99.0)], host=machine, checkout=str(checkout.parent))
+
+        output = self.report("top", "--host", machine, "--repo", str(self.repo))
+
+        self.assertIn("no modules recorded yet", output)
+
+    def test_top_matches_the_exact_checkout_reported_by_remote_git(self) -> None:
+        checkout = self.root / "remote" / "canonical builds"
+        machine, document = self.remote_showrunner(checkout)
+        self.write_run([module_run("test_alpha.py", 8.0)], host=machine, checkout=str(checkout))
+        self.write_run([module_run("test_alpha.py", 99.0)], host=machine, checkout=str(checkout.parent))
+        self.write_run([module_run("test_alpha.py", 100.0)], host=machine, checkout=str(document.parents[2]))
+        self.write_run([module_run("test_alpha.py", 102.0)], host=machine, checkout=str(checkout / "nested"))
+        self.write_run([module_run("test_alpha.py", 101.0)], checkout=str(checkout))
+
+        output = self.report("top", "--host", machine, "--repo", str(self.repo))
+
+        alpha = self.line(output, "tools/test_alpha.py")
+        self.assertEqual(self.cell(output, alpha, "median s"), "8.000")
+        self.assertEqual(self.cell(output, alpha, "runs counted"), "1")
+
+    def test_top_reports_the_machine_and_document_when_remote_git_fails(self) -> None:
+        checkout = self.root / "remote" / "builds"
+        machine, document = self.remote_showrunner(checkout, error="ssh: Could not connect\n")
+        self.write_run([module_run("test_alpha.py", 8.0)], host=machine, checkout=str(checkout))
+
+        status, output, errors = run("top", "--host", machine, "--repo", str(self.repo))
+
+        self.assertEqual(status, 1)
+        self.assertEqual(output, "")
+        self.assertEqual(errors, f"module ranks unavailable: {machine} {document}: "
+                                 + "cannot read the Git checkout: ssh: Could not connect\n")
+
+    def test_top_rejects_a_line_before_the_remote_checkout(self) -> None:
+        checkout = self.root / "remote" / "builds"
+        machine, document = self.remote_showrunner(checkout, stdout_prefix="/home/fixture\n")
+        self.write_run([module_run("test_alpha.py", 8.0)], host=machine, checkout=str(checkout))
+
+        status, output, errors = run("top", "--host", machine, "--repo", str(self.repo))
+
+        self.assertEqual(status, 1)
+        self.assertEqual(output, "")
+        self.assertEqual(errors, f"module ranks unavailable: {machine} {document}: "
+                                 + "Git did not report exactly one absolute checkout path\n")
+
+    def test_top_reads_the_named_showrunner_and_age_limit_at_each_report(self) -> None:
+        other, _ = self.repository("other")
+        self.record_showrunner("alternate", other)
         self.write_run([module_run("test_alpha.py", 8.0)], epoch=EPOCH - 2 * 86400)
-        self.write_run([module_run("test_beta.py", 9.0)], checkout=str(self.root / "other"))
+        self.write_run([module_run("test_beta.py", 9.0)], checkout=str(other))
         output = self.report("top", "--repo", str(self.repo))
         self.assertEqual(self.cell(output, self.line(output, "tools/test_alpha.py"), "median s"), "8.000")
-        _ = write_config_fixture(self.config / "test_times.conf", "top_max_age_days=1")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.nextest.max_age_days=1")
         output = self.report("top", "--repo", str(self.repo))
         self.assertIn("no modules recorded yet", output)
-        _ = write_config_fixture(self.config / "test_times.conf", f"top_checkout={self.root / 'other'}")
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.showrunner=alternate")
         output = self.report("top", "--repo", str(self.repo))
         self.assertEqual(self.cell(output, self.line(output, "tools/test_beta.py"), "median s"), "9.000")
+
+    def test_top_reads_the_showrunner_by_its_staff_id(self) -> None:
+        other, _ = self.repository("other")
+        self.record_showrunner("alternate", other)
+        identity = next(row.id for row in staff.snapshot().rows if row.name == "alternate")
+        self.write_run([module_run("test_alpha.py", 8.0)])
+        self.write_run([module_run("test_beta.py", 9.0)], checkout=str(other))
+        _ = write_config_fixture(self.config / "test_times.conf", f"slowest.claude_commands.showrunner={identity}")
+        output = self.report("top", "--repo", str(self.repo))
+        self.assertEqual(self.cell(output, self.line(output, "tools/test_beta.py"), "median s"), "9.000")
+
+    def test_top_reports_a_missing_staff_showrunner(self) -> None:
+        self.write_run([module_run("test_alpha.py", 8.0)])
+        _ = write_config_fixture(self.config / "test_times.conf", "slowest.claude_commands.showrunner=unlisted")
+        status, output, errors = run("top")
+        self.assertEqual(status, 1)
+        self.assertEqual(output, "")
+        self.assertEqual(errors, "module ranks unavailable: showrunner 'unlisted' is missing from the staff record\n")
 
     def test_top_names_unmeasured_live_modules_without_counting_the_display_limit(self) -> None:
         nested = self.repo / "scripts" / "tools" / "nested" / "test_deep.py"
@@ -1014,13 +1127,13 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertEqual(self.cell(suites, latest_run, "tests run"), "26")
         self.assertEqual(self.cell(suites, self.line(suites, "11-03 09:31"), "tests run"), "0")
         self.assertEqual(float(self.cell(suites, latest_run, "wall s")), 30.0)
-        suite = self.report("suite", "tools", "--days", "100000")
+        suite = self.report("suite", "tools", "--days", "100000", update_index=False)
         self.assertIn("aborted", self.line(suite, "11-03 09:32"))
         self.assertNotIn("11-03 09:31", suite)
         self.assertNotIn("11-03 09:33", suite)
         latest_suite = self.line(suite, "11-03 09:32")
         self.assertEqual(float(self.cell(suite, latest_suite, "wall s")), 111.0)
-        module = self.report("module", "tools/test_alpha.py", "--runs", "2")
+        module = self.report("module", "tools/test_alpha.py", "--runs", "2", update_index=False)
         self.assertEqual(module.count("aborted"), 2, module)
         self.assertIn("hold", module)
         self.assertNotIn("11-03 09:30", module)
@@ -1033,9 +1146,9 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
             self.assertEqual(float(self.cell(module, latest_module, header)), value, module)
         self.assertLess(latest_module.index("Case.test_slow"), latest_module.index("Case.test_middle"))
         self.assertLess(latest_module.index("Case.test_middle"), latest_module.index("Case.test_last"))
-        top = self.report("top", "--repo", str(self.repo))
+        top = self.report("top", "--repo", str(self.repo), update_index=False)
         self.assertEqual(self.cell(top, self.line(top, "tools/test_alpha.py"), "median s"), "8.000")
-        history = self.report("test", "test_slow", "--runs", "2")
+        history = self.report("test", "test_slow", "--runs", "2", update_index=False)
         self.assertIn("aborted", history)
         self.assertNotIn("other-host", history)
         latest_test = history.splitlines()[1]
@@ -1084,6 +1197,43 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
             for test in tests:
                 self.assertEqual(sum(test["test"] in line for line in matches), 1, output)
         self.assertLess(output.index("11-03 09:32"), output.index("11-03 09:31"))
+
+    def git(self, *arguments: str) -> str:
+        identity = {"GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                    "GIT_COMMITTER_NAME": "fixture", "GIT_COMMITTER_EMAIL": "fixture@example.invalid"}
+        return subprocess.run(["git", "-C", str(self.repo), *arguments], env={**os.environ, **identity},
+                              capture_output=True, text=True, check=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
+
+    def commit(self, message: str) -> str:
+        _ = self.git("commit", "--quiet", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def test_reds_count_only_commits_on_the_main_line_as_main(self) -> None:
+        base = self.commit("base")
+        _ = self.git("switch", "--quiet", "-c", "candidate")
+        candidate = self.commit("candidate tip")
+        _ = self.git("switch", "--quiet", "main")
+        main_line = self.commit("main line")
+        _ = self.git("merge", "--quiet", "--no-ff", "-m", "merge candidate", "candidate")
+        _ = self.git("switch", "--quiet", "-c", "forward")
+        forward = self.commit("fast-forward tip")
+        _ = self.git("switch", "--quiet", "main")
+        _ = self.git("merge", "--quiet", "--ff-only", "forward")
+        _ = self.git("update-ref", "refs/remotes/origin/main", "main")
+        red: TestTime = {"test": "Case.test_target", "s": 0.5, "status": "fail"}
+        self.write_run([module_run("test_alpha.py", 8.0)], sha=base)
+        self.write_run([module_run("test_alpha.py", 8.0, status=1, tests=[red])], epoch=EPOCH + 60, sha=main_line)
+        self.write_run([module_run("test_alpha.py", 8.0, status=1, tests=[red])], epoch=EPOCH + 120,
+                       sha=candidate, host="ip-fixture.compute.internal")
+        self.write_run([module_run("test_alpha.py", 8.0, status=1, tests=[red])], epoch=EPOCH + 180, sha=forward)
+        status, output, errors = run("reds", "target")
+        self.assertEqual(status, 0, output + errors)
+        self.assertIn(f"origin/main {forward[:10]}", errors)
+        for sha, role in ((main_line, "main"), (candidate, "candidate"), (forward, "main")):
+            self.assertEqual(self.cell(output, self.line(output, sha[:10]), "role"), role, output)
+        self.assertEqual(self.cell(output, self.line(output, candidate[:10]), "place"), "aws", output)
+        self.assertNotIn("compute.internal", output)
+        self.assertIn("tools/test_alpha.py: red in 2 of 3 main runs; red in 1 candidate runs.", output)
 
     def test_legacy_histories_leave_counts_blank_and_name_the_unknown_threshold(self) -> None:
         kept: TestTime = {"test": "Example.test_target", "s": 0.75, "status": "pass"}
@@ -1206,6 +1356,19 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
             ["2026-11-03", "1", "10", "10", "40", "40", "—", "—", "—", "2"]])
         self.assertEqual(tables["natedev full suite runs"][0], tables["builder full suite runs"][0])
 
+    def test_trend_separates_type_checks_from_full_runs_at_the_same_place(self) -> None:
+        self.write_run([module_run("test_alpha.py", 40), type_job(10)], host="builder")
+        folder = type_job(8)
+        folder["module"] = "lib"
+        self.write_run([folder], host="builder")
+        self.write_run([type_job(4)], host="builder")
+        tables = trend_tables(self.report("trend", "--days", "1"))
+        full = tables["builder full suite runs"]
+        types = tables["builder type check alone runs"]
+        self.assertEqual(full[0], types[0])
+        self.assertEqual(full[1:], [["2026-11-03", "1", "25", "25", "30", "30", "—", "—", "—"]])
+        self.assertEqual(types[1:], [["2026-11-03", "2", "3", "4", "30", "30", "—", "—", "—"]])
+
     def test_trend_joins_cloud_cost_to_the_attempt_and_uses_the_applied_rate(self) -> None:
         from scripts.build_targets import target_config
 
@@ -1268,6 +1431,38 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertEqual(output.count("2 of 5 runs have no cost record."), 1)
         self.assertNotIn("aws-build full suite runs", output)
         self.assertNotIn("aws-unpriced full suite runs", output)
+
+    def test_trend_sums_split_gate_cost_only_when_both_boxes_have_prices(self) -> None:
+        from scripts.build_targets import target_config
+
+        state = target_config.ssh_target_state_directory("aws")
+        state.mkdir(parents=True)
+        self.write_run([module_run("test_alpha.py", 10)], host="ip-10-1-1-1")
+        _ = show.index.update()
+        with closing(sqlite3.connect(index_path_in(self.log))) as writer:
+            writer.execute("UPDATE gate_modules SET run_id='gate-split'").close()
+            writer.execute("UPDATE gate_runs SET id='gate-split'").close()
+            writer.commit()
+        result = {"boxes": [{"attempt": "left"}, {"attempt": "right"}]}
+        _ = record.keep_result(json.dumps(result).encode(), store.CLOUD_GATE_PLACE, EPOCH, "gate-split")
+        start = int(EPOCH)
+        first = ledger.GateReservation("split", start, start + 10000, Decimal(9), Decimal(0),
+                                       ledger.GateAbsent(start))
+        left = ledger.GateReservation("left", start, start + 10000, Decimal(9), Decimal("0.02"),
+            ledger.GateTerminated(start + 3600, "i-left"), rate=ledger.BoxRate(Decimal("0.3"), "applied price"))
+        for source, expected in (("applied price", "$1.350"), ("not priced", "—")):
+            with self.subTest(source=source):
+                right = ledger.GateReservation("right", start, start + 10000, Decimal(9), Decimal("0.03"),
+                    ledger.GateTerminated(start + 7200, "i-right"),
+                    rate=ledger.BoxRate(Decimal("0.5") if source == "applied price" else Decimal(0), source))
+                write_trend_ledger(state, [first, left, right])
+                status, output, errors = report_without_update("trend")
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(trend_tables(output)["aws full suite runs"][1][-3:], [expected] * 3)
+                if source == "applied price":
+                    self.assertNotIn("runs have no cost record.", output)
+                else:
+                    self.assertIn("1 of 1 runs have no cost record.", output)
 
     def test_trend_updates_missing_cost_on_an_open_day_and_caches_it_after_settling(self) -> None:
         from scripts.build_targets import target_config
@@ -1379,7 +1574,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         self.assertNotEqual(output.getvalue(), first)
         path = self.log / show.TREND_CACHE_NAME
         document = cast(dict[str, object], json.loads(path.read_text()))
-        for damaged in ("not JSON", json.dumps({**document, "version": 3})):
+        for damaged in ("not JSON", json.dumps({**document, "version": 4})):
             with self.subTest(cache=damaged):
                 _ = path.write_text(damaged)
                 status, output, errors = report_without_update("trend", "--days", "2")

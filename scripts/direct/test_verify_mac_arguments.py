@@ -139,6 +139,20 @@ raise SystemExit(offload.write_result(result, destination))
 
 @final
 class NextestArgumentTests(unittest.TestCase):
+    def test_step_list_keeps_plus_as_a_routing_option_value(self) -> None:
+        parser = shell_functions(VERIFY, "verify_option_takes_value", "parse_verify_step_list") + r'''
+VERIFY_STEP_LENGTHS=() VERIFY_STEP_WORDS=()
+parse_verify_step_list "$@"
+printf '%s\n' "${VERIFY_STEP_LENGTHS[@]}"
+'''
+        result = subprocess.run(
+            ["bash", "-e", "-c", parser, "verify-parser", "test", "sample", "--target", "hana-gpu",
+             "--outside-daily-limit", "+", "+", "doc"],
+            env=verify_test_environment(), text=True, capture_output=True, timeout=TEST_HANG_GUARD_SECS,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["6", "1"])
+
     @staticmethod
     def compose_script(root: Path, *extra: str) -> str:
         """Return the verify.sh functions that compose nextest words, with fixture metadata for one package."""
@@ -154,10 +168,12 @@ class NextestArgumentTests(unittest.TestCase):
                                       {"name": "integration_suite", "kind": ["test"], "test": True,
                                        "src_path": str(root / "tests/integration_suite.rs")}]}],
         }
+        metadata_file = root / "cargo-metadata"
+        _ = metadata_file.write_text(json.dumps(metadata))
         return functions + "\n" + "\n".join((
             "PY=" + shlex.quote(sys.executable),
             "VERIFY_METADATA_SCRIPT=" + shlex.quote(str(VERIFY.with_name("verify_metadata.py"))),
-            "GATE_METADATA=" + shlex.quote(json.dumps(metadata)),
+            "GATE_METADATA_FILE=" + shlex.quote(str(metadata_file)),
             "CMD=test", "DEV_FEATURES=", "METADATA_READY=0",
         )) + "\n"
 
@@ -170,7 +186,7 @@ class NextestArgumentTests(unittest.TestCase):
             ("--run-ignored", "only"),
         )
         with tempfile.TemporaryDirectory() as directory:
-            script = self.compose_script(Path(directory), "parse_command_arguments") + r'''
+            script = self.compose_script(Path(directory), "verify_option_takes_value", "parse_command_arguments") + r'''
 for arguments in "$@"; do
     FEATURE_FLAGS=() TEST_SELECTION=() NEXTEST_ARGS=()
     eval "words=($arguments)"
@@ -224,7 +240,11 @@ done
                 nextest_arguments = answer.split("\0")
                 self.assertEqual("--no-tests=warn" in nextest_arguments, allow_empty)
 
-        parser = shell_functions(VERIFY, "parse_command_arguments") + '\nCMD=$1; shift; parse_command_arguments "$@"\n'
+        parser = shell_functions(VERIFY, "verify_option_takes_value", "parse_command_arguments") + r'''
+CMD=$1
+shift
+parse_command_arguments "$@"
+'''
         refusals = (
             ("test", "sample", "--run-ignored", "all"),
             ("test", "sample", "--run-ignored"),

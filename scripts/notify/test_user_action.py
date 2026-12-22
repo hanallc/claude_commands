@@ -4,7 +4,8 @@ from __future__ import annotations
 import unittest
 
 from scripts.notify import push_texts
-from scripts.notify.user_action import ActionRequired, NoActionRequired, action_conflicts
+from scripts.notify.user_action import (ActionRequired, NoActionRequired, SessionLine, action_conflicts,
+                                        notification_message, phone_message, read_notification)
 
 TILE = ActionRequired("On natedev, in the tile pane, type: Go: run the refused command")
 
@@ -54,6 +55,25 @@ class ActionConflictTests(unittest.TestCase):
         body = "Then type /whoami."
         self.assertEqual(len(action_conflicts(action, body)), 1)
         self.assertEqual(action_conflicts(NoActionRequired(), body), [])
+
+
+class PhoneMessageTests(unittest.TestCase):
+    def test_one_empty_line_separates_the_header_from_the_body_on_the_phone(self) -> None:
+        action, session = ActionRequired("choose a branch"), SessionLine("trunk")
+        self.assertEqual(phone_message(action, "Two branches are ready.", session),
+                         "Session: trunk\nAction: choose a branch\n\nTwo branches are ready.")
+        self.assertEqual(notification_message(action, "Two branches are ready.", session),
+                         "Session: trunk\nAction: choose a branch\nTwo branches are ready.")
+
+    def test_a_message_without_a_header_or_a_body_gets_no_empty_line(self) -> None:
+        self.assertEqual(phone_message(NoActionRequired(), "Done."), "Done.")
+        self.assertEqual(phone_message(ActionRequired("choose a branch"), ""), "Action: choose a branch")
+
+    def test_a_logged_phone_post_reads_back_the_same_body(self) -> None:
+        action, session = ActionRequired("choose a branch"), SessionLine("trunk")
+        posted = phone_message(action, "Two branches are ready.", session)
+        self.assertEqual(read_notification(posted, "Session: trunk\nAction: choose a branch"),
+                         (action, "Two branches are ready.", session))
 
 
 if __name__ == "__main__":

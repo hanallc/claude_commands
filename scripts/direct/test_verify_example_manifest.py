@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import unittest
+from typing import override
 
 from scripts.direct.verify_examples_test_support import SeededExampleWorkspaceFixture
 
 
 class ExampleManifestTests(SeededExampleWorkspaceFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.environment.update({"BUILDLOG_ITEM": "L2467", "BUILDLOG_ITEM_SOURCE": "STANDING"})
+
     def test_true_example_with_test_module_is_refused(self) -> None:
         manifest = self.package(manifest_extra='\n[[example]]\nname = "demo"\ntest = true\n')
         example = self.example(source="#[cfg(test)]\nmod tests {}\nfn main() {}\n")

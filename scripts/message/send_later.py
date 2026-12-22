@@ -35,8 +35,11 @@ PY = Path.home() / ".claude/scripts/lib/py"
 def timer_argv(span: str | None, at: str | None, send_args: Sequence[str], stamp: int, script: str = "send") -> list[str]:
     """The systemd-run command that runs the script once, at `at` (in the user's zone) or `span` from now."""
     when = f"--on-active={span}" if span else f"--on-calendar={calendar(at or '')}"
+    # Keep the original CLI arguments, including any urgency flag.
+    command = (session_send.send_argv(*send_args, urgent=False, send_script=SCRIPTS[script], python_interpreter=PY)
+               if script == "send" else [str(PY), str(SCRIPTS[script]), *send_args])
     return ["systemd-run", "--user", "--collect", f"--unit={script}-later-{stamp}", when,
-            "--timer-property=AccuracySec=1s", str(PY), str(SCRIPTS[script]), *send_args]
+            "--timer-property=AccuracySec=1s", *command]
 
 
 def calendar(at: str) -> str:

@@ -2,16 +2,23 @@
 from __future__ import annotations
 
 import unittest
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from shlex import split
 from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 
+from scripts.production.question_test_support import legacy_question_store
+from scripts.production import list_destination
+from scripts.production import list_records
 from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib import file_lock
 from scripts.agents.remote import local_machine
-from scripts.production import investigation, staff, update_registration
+from scripts.production import change_review, change_routing, investigation, record_store, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_member
 from scripts.production import test_waiting_why as fixtures
 from scripts.review_links import change_browser, change_page, new_item_dialog, reply_tokens, review_actions, review_items, review_page, review_submissions
@@ -24,13 +31,148 @@ class WaitingActionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fixture = set_up_fixture(self.addCleanup, fixtures.WaitingWhyTests('runTest'))
 
+    def test_does_not_work_with_a_blank_item_files_a_report_on_the_linked_item(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        keeper = the_list.report_route(owner, staff.snapshot()).keeper
+        row = change_review.pending(fixture.review_list)[0] | {change_review.ITEM: ''}
+        key = f"page-owner/{row['#']}"
+        item = the_list.add(keeper, 'Existing change', owner=owner, source='test',
+                            changes={'state': list_records.ItemState.WORKING,
+                                     'marks': frozenset({list_records.ItemMark.NEEDS_ME}),
+                                     'needs_me_sentence': 'Check the change.'})
+        item = the_list.link(keeper, item.id, (key,), source='test')
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', 'Check the margin.')
+        self.assertEqual(destination, list_destination.ListDestination(keeper, item.number))
+        words = 'Check the other margin.'
+        self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
+        saved, = the_list.records(keeper, include_closed=True)
+        self.assertEqual((saved.id, saved.state), (item.id, list_records.ItemState.WORKING))
+        self.assertEqual(saved.report, list_records.ListReport(list_records.ReportKind.CHANGE, key, words))
+
+    def test_does_not_work_files_on_the_closed_item_saved_in_the_row(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        keeper = the_list.report_route(owner, staff.snapshot()).keeper
+        item = the_list.add(keeper, 'Original work', owner=owner, source='test', changes={})
+        row = change_review.pending(fixture.review_list)[0] | {change_review.ITEM: item.id}
+        key = f"page-owner/{row['#']}"
+        _ = the_list.link(keeper, item.id, (key,), source='test')
+        closed = the_list.close(keeper, item.id, 'Finished', source='test')
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        for words in ('Check the left margin.', 'Check the right margin.'):
+            with self.subTest(words=words):
+                destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', words)
+                self.assertEqual(destination, list_destination.ListDestination(keeper, item.number))
+                saved, = the_list.records(keeper, include_closed=True)
+                self.assertEqual(saved.report, list_records.ListReport(list_records.ReportKind.CHANGE, key, words))
+                self.assertEqual(saved.state, closed.state)
+                self.assertEqual(saved.state_entered, closed.state_entered)
+                self.assertEqual(saved.closed, closed.closed)
+
+    def test_does_not_work_skips_a_closed_report_without_its_review_link(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        route = the_list.report_route(owner, staff.snapshot())
+        row = change_review.pending(fixture.review_list)[0]
+        key = f"page-owner/{row['#']}"
+        report = list_records.ListReport(list_records.ReportKind.CHANGE, key, 'Original words.')
+        original = the_list.file_report(route.keeper, report, 'Original work', owner=owner, producer=route.producer,
+                                        unit=route.unit, source='test')
+        identity = f'L{original.number}'
+        _ = the_list.unlink(route.keeper, identity, (key,), source='test')
+        closed = the_list.close(route.keeper, identity, 'Finished', source='test')
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        row[change_review.ITEM] = identity
+        words = 'Check the margin.'
+
+        destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', words)
+
+        self.assertNotEqual(destination, original)
+        self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
+        self.assertEqual(list_records.load(route.keeper, identity), closed)
+        self.assertEqual(list_records.load(route.keeper, f'L{destination.number}').report, replace(report, words=words))
+
+    def test_does_not_work_locks_images_before_the_list(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        keeper = the_list.report_route(owner, staff.snapshot()).keeper
+        row = change_review.pending(fixture.review_list)[0]
+        key = f"page-owner/{row['#']}"
+        item = the_list.add(keeper, 'Existing change', owner=owner, source='test', changes={})
+        _ = the_list.link(keeper, item.id, (key,), source='test')
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        image_lock = change_routing.review_root() / '.change-image-references.lock'
+        probes: list[file_lock.LockAvailability] = []
+
+        @contextmanager
+        def list_lock(path: Path) -> Generator[file_lock.LockResult]:
+            if path.name == '.list-allocation.lock':
+                probes.append(file_lock.probe_existing_exclusive(image_lock))
+            with file_lock.exclusive(path) as result:
+                yield result
+
+        with patch.object(record_store, 'exclusive', side_effect=list_lock):
+            destination = review_actions.file_change_work(fixture.page, row, assignment, 'not works', 'Check the margin.')
+
+        self.assertEqual(destination, list_destination.ListDestination(keeper, item.number))
+        self.assertEqual(change_review.pending(fixture.review_list)[0][change_review.ITEM], item.id)
+        self.assertEqual(probes, [file_lock.LockAvailability.HELD])
+
+    def test_does_not_work_logs_the_words_when_the_item_has_another_report(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        route = the_list.report_route(owner, staff.snapshot())
+        original = list_records.ListReport(list_records.ReportKind.CHANGE, 'page-owner/C2', 'Keep these words.')
+        destination = the_list.file_report(route.keeper, original, 'Original work', owner=owner, producer=route.producer,
+                                           unit=route.unit, source='test')
+        item_id = f'L{destination.number}'
+        row = change_review.pending(fixture.review_list)[0] | {change_review.ITEM: item_id}
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        words = 'Check the margin.\nKeep the second line.'
+        for _attempt in range(2):
+            self.assertEqual(review_actions.file_change_work(fixture.page, row, assignment, 'not works', words), destination)
+        saved, = the_list.records(route.keeper, include_closed=True)
+        self.assertEqual(saved.report, original)
+        verdict, = [entry.what for entry in saved.log if isinstance(entry.what, list_records.ChangeVerdict)]
+        self.assertEqual((verdict.evidence_key, verdict.words), ('page-owner/C1', words))
+
+    def test_does_not_work_does_not_duplicate_a_legacy_report_on_another_item(self) -> None:
+        fixture = self.fixture.fixture
+        owner = fixture.unit.id
+        route = the_list.report_route(owner, staff.snapshot())
+        row = change_review.pending(fixture.review_list)[0]
+        key = f"page-owner/{row['#']}"
+        report = list_records.ListReport(list_records.ReportKind.CHANGE, key, 'Original words.')
+        original = the_list.file_report(route.keeper, report, 'Original work', owner=owner, producer=route.producer,
+                                        unit=route.unit, source='test')
+        record = list_records.folder(route.keeper) / f'L{original.number}.md'
+        _ = record.write_text(''.join(line for line in record.read_text().splitlines(keepends=True)
+                                      if not line.startswith('reviews: ')))
+        item = the_list.add(route.keeper, 'Selected work', owner=owner, source='test', changes={})
+        assignment = change_routing.ChangeAssignment(
+            change_routing.StaffRoutedChange(owner, fixture.showrunner_id, 'page-owner'), fixture.production)
+        destination = review_actions.file_change_work(fixture.page, row | {change_review.ITEM: item.id},
+                                                      assignment, 'not works', 'Check the margin.')
+        self.assertEqual(destination, list_destination.ListDestination(route.keeper, item.number))
+        self.assertEqual(list_records.load(route.keeper, f'L{original.number}').report, report)
+        saved = list_records.load(route.keeper, item.id)
+        self.assertIs(saved.report, list_records.NoListReport.ABSENT)
+        self.assertIn('Check the margin.', str(saved.log[-1].what))
+
     def test_interrupted_mark_read_recovers_words_from_the_native_log(self) -> None:
         owner = self.fixture.fixture.unit.id
         root = self.fixture.root
         words = 'Keep the saved explanation.  \n'
         for recovery in ('startup', 'retry'):
             with self.subTest(recovery=recovery):
-                record = investigation.file(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
+                record = investigation.write_record(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
                 _ = investigation.answer(owner, record.id, 'The cause is known.')
                 key = review_items.investigation_record_key(record)
                 item = next(item for item in review_items.read(root) if item.key == key)
@@ -65,7 +207,7 @@ class WaitingActionTests(unittest.TestCase):
     def test_unsaved_mark_read_cannot_claim_a_later_requests_words(self) -> None:
         owner = self.fixture.fixture.unit.id
         root = self.fixture.root
-        record = investigation.file(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
+        record = investigation.write_record(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
         key = review_items.investigation_record_key(record)
         words = 'Keep this explanation.'
 
@@ -106,7 +248,7 @@ class WaitingActionTests(unittest.TestCase):
     def test_startup_releases_an_unsaved_mark_read_for_the_same_form(self) -> None:
         owner = self.fixture.fixture.unit.id
         root = self.fixture.root
-        record = investigation.file(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
+        record = investigation.write_record(owner, 'Check the reply', 'What caused this?', waiting_why=fixtures.WHY)
         key = review_items.investigation_record_key(record)
         _ = change_page.console_folder(root)
         snapshot = review_page.build_snapshot(root)
@@ -175,9 +317,11 @@ class WaitingActionTests(unittest.TestCase):
 
         owner = self.fixture.fixture.unit.id
         for report_kind in investigation.InvestigationKind:
-            record = investigation.file(owner, f'Check the {report_kind}', 'What caused this?',
+            record = investigation.write_record(owner, f'Check the {report_kind}', 'What caused this?',
                                         waiting_why=fixtures.WHY, kind=report_kind)
-            _ = investigation.answer(owner, record.id, 'The cause is known.')
+            # Keep the answer on Review to exercise its own Waiting reason.
+            with patch.object(the_list, 'file_exchanges', side_effect=OSError('The List save failed.')):
+                _ = investigation.answer(owner, record.id, 'The cause is known.')
         for kind in review_items.REVIEW_TYPES:
             with self.subTest(kind=kind):
                 item = next(item for item in review_items.read(self.fixture.root) if item.type == kind)
@@ -205,6 +349,7 @@ class WaitingActionTests(unittest.TestCase):
                 self.assertEqual(current.state, review_items.ReviewState.WAITING)
                 self.assertEqual(current.waiting_why, words)
 
+    @legacy_question_store()
     def test_review_sends_a_followup_with_trailing_spaces_and_a_newline(self) -> None:
         doc = self.fixture.fixture.production
         _ = doc.write_text(doc.read_text() + '\n> **Status: PRODUCTION — running.**\n')

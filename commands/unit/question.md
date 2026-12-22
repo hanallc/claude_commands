@@ -44,6 +44,7 @@ Send design choices and proposed additions to the showrunner.
    ~/.claude/scripts/lib/py ~/.claude/scripts/production/update_registration.py reply --production <showrunner name> --item "<question text>" --text "<your reply>"
    ```
    The question then returns to the user with the follow-up and your reply.
+   An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
    A skip message needs no action; the question stays open.
 
 ## Question form

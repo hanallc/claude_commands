@@ -14,8 +14,10 @@ import unittest
 from scripts.lib.helper_tree_test_support import verify_test_environment
 from scripts.direct.test_verify_mac_offload import stub_build_tool_path
 from scripts.direct.wait_for_test_state import wait_until
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.shell_test_support import shell_function
+from scripts.lib import testing_folders
 
 
 VERIFY = Path(__file__).with_name("verify.sh")
@@ -69,6 +71,8 @@ class VerifyStepOwnerTests(unittest.TestCase):
         for name in ("home", "tmp", "runtime", "state", "buildlog", "stubs"):
             (self.root / name).mkdir()
         self.environment = {
+            # The run marker and private roots keep the sweep off the live build state.
+            **testing_folders.run_environment(),
             "PATH": stub_build_tool_path(self.root / "stubs"),
             "HOME": str(self.root / "home"),
             "TMPDIR": str(self.root / "tmp"),
@@ -107,12 +111,10 @@ class VerifyStepOwnerTests(unittest.TestCase):
         _ = (self.root / "step.py").write_text('''import json
 import os
 from pathlib import Path
-import signal
 import sys
 with open(sys.argv[1] + "/scripts/lib/package_root.py") as package_root: exec(package_root.read(), {"__file__": package_root.name})
 from scripts.direct.wait_for_test_state import wait_for_file
 
-signal.signal(signal.SIGTERM, signal.SIG_DFL)
 root = Path(os.environ["TEST_ROOT"])
 name = sys.argv[2]
 ready = root / (name + ".pid")
@@ -124,13 +126,17 @@ wait_for_file(root / (name + ".release"))
 ''')
         self.environment["TEST_REPO"] = str(VERIFY.parent.parent.parent)
 
-    def wrapper(self, *command: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["bash", "-c", self.shell + '\nbuildlog_exec "$@"', "step-owner-test", *command],
-            cwd=self.root, env=self.environment, capture_output=True, text=True,
-            check=False, timeout=TEST_HANG_GUARD_SECS, start_new_session=True)
+    def start_wrapper(self, *command: str) -> ManagedProcess[str]:
+        arguments = ["bash", "-c", self.shell + '\nbuildlog_exec "$@"', "step-owner-test", *command]
+        return launch(arguments, cwd=self.root, env=self.environment,
+                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
-    def background_sweep(self) -> subprocess.Popen[str]:
+    def wrapper(self, *command: str) -> subprocess.CompletedProcess[str]:
+        with self.start_wrapper(*command) as process:
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            return subprocess.CompletedProcess(process.args, process.wait(), output, errors)
+
+    def background_sweep(self) -> ManagedProcess[str]:
         script = self.shell + '''
 buildlog_exec "$TEST_PYTHON" "$TEST_COMMAND" "$TEST_REPO" real &
 real_step=$!
@@ -153,13 +159,13 @@ bash "$BOARD_HELPER" release "$BOARD_DIR" fixture cargo --pid "$$"
 : > "$TEST_ROOT/cleanup-done"
 "$TEST_PYTHON" "$TEST_WAIT" "$TEST_ROOT/sweep.status"
 '''
-        process = subprocess.Popen(
+        process = self.enterContext(launch(
             ["bash", "-c", script], cwd=self.root, env=self.environment,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         self.addCleanup(self.finish_background_sweep, process)
         return process
 
-    def finish_background_sweep(self, process: subprocess.Popen[str]) -> None:
+    def finish_background_sweep(self, process: ManagedProcess[str]) -> None:
         for name in ("real.release", "cleanup.release", "sweep.release"):
             (self.root / name).touch()
         try:
@@ -170,7 +176,7 @@ bash "$BOARD_HELPER" release "$BOARD_DIR" fixture cargo --pid "$$"
             raise
         self.assertEqual(process.returncode, 0, output + errors)
 
-    def wait_for(self, name: str, process: subprocess.Popen[str]) -> None:
+    def wait_for(self, name: str, process: ManagedProcess[str]) -> None:
         path = self.root / name
         wait_until(lambda: path.exists() or process.poll() is not None,
                    self.root, processes=(process,))
@@ -208,8 +214,7 @@ bash "$BOARD_HELPER" release "$BOARD_DIR" fixture cargo --pid "$$"
         for victim in ("os.getpid()", "os.getppid()"):
             for signum, expected in ((signal.SIGKILL, 137), (signal.SIGTERM, 143)):
                 with self.subTest(victim=victim, signal=signum):
-                    source = ("import os, signal; signal.signal(signal.SIGTERM, signal.SIG_DFL); "
-                              f"os.kill({victim}, {int(signum)})")
+                    source = f"import os; os.kill({victim}, {int(signum)})"
                     result = self.wrapper(sys.executable, "-c", source)
                     self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
 
@@ -218,6 +223,60 @@ bash "$BOARD_HELPER" release "$BOARD_DIR" fixture cargo --pid "$$"
             with self.subTest(status=status):
                 result = self.wrapper(sys.executable, "-c", f"raise SystemExit({status})")
                 self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+
+    def test_term_before_workload_launch_closes_the_owner_pipe(self) -> None:
+        guardian = self.root / "guardian.py"
+        _ = guardian.write_text("""\
+import os
+from pathlib import Path
+import runpy
+import select
+import sys
+
+owner_read, status_write, result_write = map(int, sys.argv[2:5])
+if not select.select([owner_read], [], [], 10)[0]:
+    raise TimeoutError("The owner pipe did not close.")
+supervisor = runpy.run_path(sys.argv[1])
+status = supervisor["supervise"](owner_read, status_write, result_write, sys.argv[5:])
+assert status == 0
+Path(os.environ["TEST_ROOT"], "guardian-finished").touch()
+""")
+        self.environment["TEST_GUARDIAN"] = str(guardian)
+        launch = "with process_supervisor.launch("
+        self.assertIn(launch, self.shell)
+        terminate_after_spawn = f"""\
+start_process = subprocess.Popen
+def start_guardian(command, **options):
+    guardian = start_process([*command[:3], os.environ["TEST_GUARDIAN"], *command[3:]], **options)
+    os.kill(os.getpid(), {int(signal.SIGTERM)})
+    return guardian
+subprocess.Popen = start_guardian
+
+"""
+        self.shell = self.shell.replace(launch, terminate_after_spawn + launch, 1)
+        result = self.wrapper(sys.executable, "-c", "pass")
+        self.assertEqual(result.returncode, 143, result.stdout + result.stderr)
+        self.assertTrue((self.root / "guardian-finished").exists(), result.stdout + result.stderr)
+        self.assertFalse((self.root / "board" / "locks" / "cargo.d" / "owned").exists())
+
+    def test_term_after_workload_launch_stops_the_group(self) -> None:
+        launch_workload = "with process_supervisor.launch("
+        self.assertIn(launch_workload, self.shell)
+        self.shell = self.shell.replace(
+            launch_workload, 'os.environ["TEST_STEP_OWNER"] = str(os.getpid())\n' + launch_workload, 1)
+        with self.start_wrapper(sys.executable, "-c", """
+import os, signal, subprocess, sys
+
+member = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"])
+assert os.getpgid(member.pid) == os.getpgrp()
+print("workload and child started", flush=True)
+os.kill(int(os.environ["TEST_STEP_OWNER"]), signal.SIGTERM)
+signal.pause()
+""") as process:
+            # The group members hold the output pipes open until they exit.
+            output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(process.returncode, 143, output + errors)
+            self.assertIn("workload and child started", output)
 
 
 if __name__ == "__main__":

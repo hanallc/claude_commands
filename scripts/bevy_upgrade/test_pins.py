@@ -37,8 +37,7 @@ class PinsTests(unittest.TestCase):
         self.write_manifest()
         _ = (self.checkout / "demo-production.md").write_text(
             "# Test production\n\n- **Merge branch:** demo\n"
-            + f"- **Showrunner checkout:** {self.checkout}\n"
-            + "- **Log:** log.md\n- **User zone:** America/New_York\n",
+            + "- **User zone:** America/New_York\n",
             encoding="utf-8",
         )
 

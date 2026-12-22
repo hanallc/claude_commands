@@ -45,16 +45,12 @@ def load_owners(path: Path) -> tuple[tuple[str, str], ...]:
     try:
         data = cast(object, json.loads(path.read_text(encoding="utf-8")))
         if not isinstance(data, dict):
-            raise ValueError("expected an object with generated_on, sources and rules")
+            raise ValueError("expected an object with generated_on and rules")
         document = cast(dict[str, object], data)
-        generated_on, sources, rows = (document.get(key) for key in ("generated_on", "sources", "rules"))
+        generated_on, rows = document.get("generated_on"), document.get("rules")
         if not isinstance(generated_on, str):
             raise ValueError("generated_on must be an ISO date")
         _ = date.fromisoformat(generated_on)
-        if not isinstance(sources, list) or not sources:
-            raise ValueError("sources must be a nonempty list of document paths")
-        if any(not isinstance(source, str) or not source for source in cast(list[object], sources)):
-            raise ValueError("sources must contain nonempty document paths")
         if not isinstance(rows, list) or not rows:
             raise ValueError("rules must be a nonempty list")
         rules: list[tuple[str, str]] = []

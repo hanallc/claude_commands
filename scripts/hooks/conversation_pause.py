@@ -47,7 +47,7 @@ from scripts.hooks.pause_record import (
     write_record as write_record,
     write_scheduled_task_prompts as write_scheduled_task_prompts,
 )
-from scripts.message import review_hold, send_budget, send_result, session_send
+from scripts.message import send_budget, send_result, session_send
 from scripts.lib.script_envelope import SCRIPT_ENVELOPE_END, SCRIPT_ENVELOPE_START
 from scripts.production import staff
 
@@ -85,12 +85,12 @@ KEEP_COMMAND = (
 )
 NOTICE_TAG = re.compile(r"^<(?:task-notification|system-reminder|agent-message)(?:\s|>)")
 CROSS_SESSION_TAG = re.compile(r"^<cross-session-message\b[^>]*>")
-CROSS_SESSION_END = "</cross-session-message>"
 # Claude Code types these itself: a session it was asked to watch is idle, or a message was dropped.
 HARNESS_NOTICE = re.compile(r"^\[Cross-session [a-z]+ notice\]")
 USAGE_RESET = "Your claude.ai usage limit has reset."
+# Claude Code types a /loop timer's prompt itself, from ScheduleWakeup or a cron job.
+AUTONOMOUS_LOOP = re.compile(r"^# Autonomous loop (?:check|tick)\b")
 FROM_NAME = re.compile(r'\bfrom-name="([^"]*)"')
-FROM_ADDRESS = re.compile(r'\sfrom="([^"]*)"')
 CLIPPED_PROMPT_MARKER = re.compile(r"… \[\+\d+ chars\]")
 WHOLE_PASTE = re.compile(
     r'<pasted_content id="(?P<id>[^"]+)">'
@@ -207,7 +207,7 @@ def sessions_command() -> list[str]:
 
 def send_command() -> list[str]:
     override = os.environ.get("CONVERSATION_PAUSE_SEND")
-    return [override] if override else session_send.send_argv()
+    return [override] if override else session_send.send_argv(urgent=False)
 
 
 def first_error_line(message: str) -> str:
@@ -294,20 +294,6 @@ def is_return_question(prompt: str) -> bool:
     return match is not None and message_sender_name(match.group(1)) == WATCHER
 
 
-def keep_native_review_prompt(session_id: str, prompt: str, now: int) -> bool:
-    text = prompt.strip()
-    opening = CROSS_SESSION_TAG.match(text)
-    if opening is None or not text.endswith(CROSS_SESSION_END):
-        return False
-    sender = FROM_NAME.search(opening.group())
-    address = FROM_ADDRESS.search(opening.group())
-    body = text[opening.end():-len(CROSS_SESSION_END)]
-    body = re.sub(r"^\r?\n|\r?\n\Z", "", body)
-    message = review_hold.ReviewMessage(sender.group(1) if sender else "unavailable", now, body,
-                                        address.group(1) if address else "unavailable")
-    return review_hold.keep_native_message(session_id, message)
-
-
 def prompt_source(
     prompt: str,
     senders: ScheduledSenderLookup,
@@ -324,8 +310,9 @@ def prompt_source(
     if script_text.startswith(SCRIPT_ENVELOPE_START):
         return PromptSource.SCHEDULED
     recorded_script = typed_by_script(script_text)
-    if CROSS_SESSION_TAG.match(text) is not None:
-        opening_tag = text.partition(">")[0]
+    envelope = text.removeprefix("Another Claude session sent a message:\n")
+    if CROSS_SESSION_TAG.match(envelope) is not None:
+        opening_tag = envelope.partition(">")[0]
         match = FROM_NAME.search(opening_tag)
         name = message_sender_name(match.group(1)) if match is not None else ""
         return (PromptSource.SCHEDULED if name in JOB_SENDERS or name in senders()
@@ -336,7 +323,8 @@ def prompt_source(
             or HARNESS_NOTICE.match(text) is not None
             or text.startswith(USAGE_RESET)):
         return PromptSource.NOTICE
-    if _is_recorded_scheduled_prompt(text, scheduled_prompts()) or recorded_script:
+    if (AUTONOMOUS_LOOP.match(text) is not None
+            or _is_recorded_scheduled_prompt(text, scheduled_prompts()) or recorded_script):
         return PromptSource.SCHEDULED
     return PromptSource.TYPED
 

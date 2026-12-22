@@ -16,6 +16,7 @@ from typing import final, override
 
 from scripts.build_hold.override_guard import require_checkout
 from scripts.lib import dev_shell
+from scripts.lib.nix_env_test_support import flake_shell_environment
 from scripts.lib.shell_test_support import shell_functions
 
 require_checkout(Path(__file__))
@@ -218,34 +219,45 @@ class DevShellTests(unittest.TestCase):
         self.assertEqual(self.use_cached_shell(workspace, shell)[0], "loaded")
         self.assertEqual(len(self.shell_calls()), 2)
 
-    def test_invoke_adds_the_folders_last_and_only_outside_a_nix_shell(self) -> None:
+    def test_invoke_adds_folders_last_without_a_current_worktree_shell(self) -> None:
+        workspace = self.root / "workspace"
+        _ = (workspace / ".envrc").write_text("use flake\n")
         library = self.root / "lib"
         library.mkdir()
         fake_py = library / "py"
-        # The fake helper proves the arguments and prints one folder, or fails when told to.
-        expected = f"path --root {self.root / 'workspace'}"
-        _ = fake_py.write_text(f'#!{shutil.which("bash")}\n[[ "$2 $3 $4" == "{expected}" ]] || exit 9\n'
+        calls = self.root / "helper-calls"
+        expected = shlex.quote(f"path --root {workspace}")
+        _ = fake_py.write_text(f'#!{shutil.which("bash")}\nprintf "%s\\n" "$1" >> {shlex.quote(str(calls))}\n'
+                               + f'[[ "$1" != -S ]] || exec {shlex.quote(sys.executable)} "$@"\n'
+                               + f'[[ "$2 $3 $4" == {expected} ]] || exit 9\n'
                                + '[[ -z "${HELPER_FAILS:-}" ]] || exit 1\necho /nix/store/x-tools/bin\n')
         fake_py.chmod(0o755)
         script = (shell_functions(INVOKE, "lint_dev_shell_path")
                   + f"\nBUILD_FOLDERS_SCRIPT={library}/build_folders.py\nPATH=/host/bin:{library}\n"
                   + 'lint_dev_shell_path; status=$?; printf "%s %s\\n" "$status" "$PATH"\n')
         rows: tuple[tuple[dict[str, str], str, str], ...] = (
-            ({}, f"0 /host/bin:{library}:/nix/store/x-tools/bin\n", ""),
-            ({"IN_NIX_SHELL": "impure"}, f"0 /host/bin:{library}\n", ""),
-            ({"HELPER_FAILS": "1"}, f"1 /host/bin:{library}\n", ""),
+            ({}, f"0 /host/bin:{library}:/nix/store/x-tools/bin\n", "dev_shell.py"),
+            ({"IN_NIX_SHELL": "impure"}, f"0 /host/bin:{library}:/nix/store/x-tools/bin\n", "-S dev_shell.py"),
+            (flake_shell_environment(workspace), f"0 /host/bin:{library}\n", "-S"),
+            ({"HELPER_FAILS": "1"}, f"1 /host/bin:{library}\n", "dev_shell.py"),
         )
-        for extra, stdout, stderr in rows:
+        environment = {name: value for name, value in os.environ.items() if name not in
+                       {"IN_NIX_SHELL", "DIRENV_FILE", "DIRENV_WATCHES", "NIX_DIRENV_DID_FALLBACK"}}
+        environment["PYTHONPATH"] = str(INVOKE.parents[2])
+        for extra, stdout, helper_calls in rows:
             with self.subTest(extra=extra):
-                environment = {name: value for name, value in os.environ.items() if name != "IN_NIX_SHELL"}
+                _ = calls.write_text("")
                 result = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=False,
-                                        cwd=self.root / "workspace", env={**environment, **extra})
-                self.assertEqual((result.stdout, result.stderr), (stdout, stderr))
-        (self.root / "workspace/flake.nix").unlink()
-        # No flake: the empty PATH proves the check starts no process.
+                                        cwd=workspace, env={**environment, **extra})
+                self.assertEqual((result.stdout, result.stderr), (stdout, ""))
+                self.assertEqual([Path(arg).name for arg in calls.read_text().splitlines()], helper_calls.split())
+        (workspace / "flake.nix").unlink()
+        _ = calls.write_text("")
         result = subprocess.run(["bash", "-c", script.replace(f"PATH=/host/bin:{library}", "PATH=/nonexistent")],
-                                capture_output=True, text=True, check=False, cwd=self.root / "workspace")
+                                capture_output=True, text=True, check=False, cwd=workspace,
+                                env={**environment, "IN_NIX_SHELL": "impure"})
         self.assertEqual((result.stdout, result.stderr), ("0 /nonexistent\n", ""))
+        self.assertEqual(calls.read_text(), "")
 
 
 if __name__ == "__main__":

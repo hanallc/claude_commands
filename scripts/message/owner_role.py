@@ -1,5 +1,7 @@
-"""The role of the owner for whom a session runs a step."""
+"""The owner for whom a session runs a step: its role, and the text for an owner not recorded."""
 from enum import StrEnum
+
+OWNER_NOT_RECORDED = "owner not recorded"
 
 
 class OwnerRole(StrEnum):

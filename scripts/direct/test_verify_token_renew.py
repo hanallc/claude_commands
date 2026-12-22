@@ -1,6 +1,7 @@
 """Check lease renewal, admission retry, and loaded lint input identity."""
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch
 from contextlib import ExitStack
 import fcntl
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import override
+from typing import NamedTuple
 import unittest
 from unittest import mock
 
@@ -27,12 +28,16 @@ SCRIPTS = VERIFY.parent.parent
 
 
 def token_renewal_functions() -> str:
-    return shell_functions(VERIFY, "collect_child", "start_token_renewer", "stop_token_renewer")
+    return shell_functions(VERIFY, "collect_child", "wait_for_token_renewal", "start_token_renewer", "stop_token_renewer")
 
 
 def token_admission_functions() -> str:
     return shell_functions(VERIFY, "record_token_wait", "buildlog_wait_for_memory")
 
+
+
+class StepMember(NamedTuple):
+    pid: int
 
 
 class LongStepOwnershipTests(VerifyTokenWaitFixture):
@@ -67,6 +72,11 @@ class LongStepOwnershipTests(VerifyTokenWaitFixture):
                 output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(process.returncode, 0, output + errors)
             self.assertFalse(lock.exists())
+            # The exit status can arrive before the remaining group members stop.
+            members = self.live_group_processes(process.pid) + self.live_group_processes(step_group)
+            if members:
+                wait_until(lambda: not (self.live_group_processes(process.pid) or self.live_group_processes(step_group)),
+                           self.root, processes=[StepMember(pid) for pid in members])
             self.assert_no_step_survivors(process.pid, step_group)
 
     def test_expired_matching_live_step_keeps_ownership_but_dead_holder_is_freed(self) -> None:
@@ -120,7 +130,7 @@ bash "$BOARD_HELPER" release "$BOARD_DIR" "$BOARD_SLOT" cargo --pid $$
         self.assertEqual(result.stdout.count("command started after renewal"), 2)
 
     def memory_wait_process(self, *, lose_at_launch: bool = False, scoped_attempt: bool = False,
-                            board_helper: Path = BOARD, noncompiling: bool = False) -> subprocess.Popen[str]:
+                            board_helper: Path = BOARD, noncompiling: bool = False) -> ManagedProcess[str]:
         # Use the real board and ownership guard with controlled admission replies.
         _ = write_config_fixture(self.root / "direct.conf", "verify_token_hold_seconds=2\nverify_token_renew_seconds=1")
         source = VERIFY.read_text()
@@ -242,15 +252,13 @@ release_token
                        "TEST_SCOPED_ATTEMPT": "1" if scoped_attempt else "0",
                        "TEST_REAL_BOARD": str(BOARD), "TEST_NONCOMPILING": "1" if noncompiling else "0",
                        "TEST_BLOCK": "1", "TEST_RUNNING": str(self.root / "command-ran")}
-        process = subprocess.Popen(["bash", str(harness), str(board_helper), str(self.root / "board"), sys.executable,
+        process = self.enterContext(launch(["bash", str(harness), str(board_helper), str(self.root / "board"), sys.executable,
                                     str(SCRIPTS / "lint" / "invoke.sh")],
-                                   cwd=self.root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                   start_new_session=True)
-        self.started_groups.add(process.pid)
+                                   cwd=self.root, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
         self.addCleanup(self.finish_memory_wait, process)
         return process
 
-    def finish_memory_wait(self, process: subprocess.Popen[str]) -> None:
+    def finish_memory_wait(self, process: ManagedProcess[str]) -> None:
         (self.root / "release").touch()
         if process.poll() is None:
             self.end_group(process.pid)
@@ -268,7 +276,7 @@ release_token
         self.assertEqual((self.root / "admission-holders").read_text().splitlines(), ["0"])
         self.assertEqual((self.root / "acquisitions").read_text().splitlines(), ["acquired"])
         self.assertFalse(lock.exists())
-        self.assertEqual(self.live_group_processes(process.pid), [])
+        self.assertEqual(self.live_owned_processes(process), [])
 
     def test_a_grant_keeps_its_reservation_while_a_peer_holds_the_token(self) -> None:
         process = self.memory_wait_process()
@@ -290,7 +298,7 @@ release_token
         self.assertEqual((self.root / "recorded-statuses").read_text().splitlines(), ["0"])
         self.assertFalse((self.root / "reservation").exists())
         self.assertFalse((self.root / "hold").exists())
-        self.assertEqual(self.live_group_processes(process.pid), [])
+        self.assertEqual(self.live_owned_processes(process), [])
 
     def test_ownership_guard_refusal_readmits_before_running_and_records_only_the_step(self) -> None:
         os.mkfifo(self.root / "sampler-stop")
@@ -348,7 +356,7 @@ release_token
         survivors = self.live_group_processes(wrapper_pid) + self.live_group_processes(step_group)
         self.assertEqual(survivors, [], f"Live PIDs in the fixture sessions: {survivors}")
 
-    def test_survivor_check_detects_a_step_after_its_wrapper_exits(self) -> None:
+    def test_survivor_check_detects_a_live_step_and_the_wrapper_end_ends_it(self) -> None:
         board = self.root / "board"
         with ExitStack() as cleanup:
             process = self.start_owned_step(self.blocked_step_environment(board))
@@ -358,21 +366,40 @@ release_token
             step_group = self.owned_step_group(board)
             self.started_groups.add(step_group)
             with self.verified_step_cleanup(process.pid, step_group):
-                self.end_group(process.pid)
-                _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
-                self.assertEqual(self.live_group_processes(process.pid), [])
-                self.assertIn(int((self.root / "cargo-pid").read_text()), self.live_group_processes(step_group))
+                step_members = self.live_group_processes(step_group)
+                self.assertIn(int((self.root / "cargo-pid").read_text()), step_members)
                 with self.assertRaisesRegex(AssertionError, "Live PIDs in the fixture sessions"):
                     self.assert_no_step_survivors(process.pid, step_group)
+                # The step guardian ends the step when its owner in the wrapper group ends.
+                self.end_group(process.pid)
+                _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+                wait_until(lambda: not self.live_group_processes(step_group), self.root,
+                           processes=[StepMember(pid) for pid in step_members])
+                self.assert_no_step_survivors(process.pid, step_group)
 
 
 class LintInputIdentityTests(VerifyLintCacheFixture):
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        # The class owns the bytecode cache. Each test restores source at the same path and mtime.
-        self.environment["PYTHONPYCACHEPREFIX"] = str(self.fixture_seed.parent / "bytecode")
-        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+    def test_helper_replacement_keeps_size_and_mtime_but_runs_new_code(self) -> None:
+        helper = self.root / "fixture_answer.py"
+
+        def answer() -> str:
+            result = subprocess.run(
+                [sys.executable, "-c", "import fixture_answer; print(fixture_answer.value)"],
+                cwd=self.root, env=self.environment, text=True, capture_output=True, check=True,
+                timeout=TEST_HANG_GUARD_SECS,
+            )
+            return result.stdout
+
+        self.write_executable(helper, "value = 1\n")
+        original = helper.stat()
+        self.assertEqual(answer(), "1\n")
+        cache = self.root.parent / "bytecode"
+        self.assertTrue(any(cache.rglob("fixture_answer.*.pyc")))
+        self.write_executable(helper, "value = 2\n")
+        os.utime(helper, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(helper.stat().st_size, original.st_size)
+        self.assertEqual(helper.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(answer(), "2\n")
 
     def private_scripts(self) -> tuple[Path, Path]:
         scripts = Path(self.environment["HOME"]) / ".claude" / "scripts"
@@ -383,8 +410,9 @@ class LintInputIdentityTests(VerifyLintCacheFixture):
         verify, invoke = self.private_scripts()
         _ = self.enable_cache()
         cargo = lint_support.CARGO_STUB.replace('if arguments[:1] == ["clippy"]:', '''if arguments[:1] == ["clippy"]:
-    for name in ("TEST_PRIVATE_VERIFY", "TEST_PRIVATE_INVOKE", "LINT_CONFIG_FILE"):
-        with Path(os.environ[name]).open("a") as script:
+    for path in (Path(os.environ["TEST_PRIVATE_VERIFY"]), Path(os.environ["TEST_PRIVATE_INVOKE"]),
+                 Path(os.environ["CONF_DIR"]) / "lint.conf"):
+        with path.open("a") as script:
             script.write("\\n# changed while clippy ran\\n")
 if arguments[:1] == ["clippy"]:''')
         self.write_executable(self.root / "bin" / "cargo", cargo)
@@ -454,13 +482,13 @@ class LintKeyInputTests(unittest.TestCase):
             config = root / "lint.conf"
             _ = script.write_text(shell_functions(VERIFY, "lint_code_files", "tree_key") + "\n" + r'''
 verify_helper() { printf '%s\0' "$@"; }
-CMD=lint ARGS=(sample) FILTER_RUN=0 CACHE_DIR=cache GATE_METADATA={} VERIFY_USER_ENVIRONMENT=()
+CMD=lint ARGS=(sample) FILTER_RUN=0 CACHE_DIR=cache VERIFY_USER_ENVIRONMENT=()
 TREE_WATCH_SCRIPT=tree_watch.py FIX_RETURN_SCRIPT=fix_return.py
 BUILD_HELPER_ROOT=$HOME/.claude/scripts
 tree_key --with-tree-content
 ''')
             result = subprocess.run(["bash", "-e", str(script)], cwd=root, text=True, capture_output=True,
-                                    env={**verify_test_environment(), "HOME": str(root), "LINT_CONFIG_FILE": str(config)},
+                                    env={**verify_test_environment(), "HOME": str(root), "CONF_DIR": str(config.parent)},
                                     timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         words = result.stdout.split("\0")[:-1]

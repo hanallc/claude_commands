@@ -15,14 +15,12 @@ import tempfile
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
-from typing import Protocol, cast, final, override
+from typing import Protocol, cast, override
 from unittest.mock import patch
 
 from scripts.usage import collect, outcomes, usage_report
 from scripts.whoami import worker_usage
-from scripts.usage.test_collect import (
-    CollectorFixture, FIXTURES as COLLECT_FIXTURES, MacRun, MacStreamReport, SshBehavior,
-)
+from scripts.usage.collect_test_support import CollectorFixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file, recorded_showrunner
@@ -216,17 +214,34 @@ class StoredWorkerRoleTests(unittest.TestCase):
 
 
 class ProductionPathsTests(unittest.TestCase):
+    def test_default_production_scope_includes_builds_linus_and_sdlc(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = self.enterContext(isolated_staff_file(root / "staff.json", {}))
+        folders: set[Path] = set()
+        for name in ("builds", "linus", "sdlc"):
+            checkout = root / name
+            _ = subprocess.run(["git", "init", "--quiet", f"--initial-branch={name}", str(checkout)],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+            document = checkout / "docs/plans" / f"{name}-production.md"
+            document.parent.mkdir(parents=True)
+            _ = document.write_text("# Production\n")
+            _ = recorded_showrunner(name, document)
+            folders.add(checkout)
+        scope = outcomes.default_sources().production_docs
+        owners = tuple(outcomes.production_owners(scope, staff.snapshot()))
+        self.assertEqual({owner.name for owner in owners}, {"builds", "linus", "sdlc"})
+        self.assertEqual({folder for owner in owners for folder in outcomes.production_paths(owner)}, folders)
+
     def test_production_documents_contribute_repositories_and_worktrees(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        document = Path(directory.name) / "sample-production.md"
+        checkout = Path(directory.name) / "showrunner"
+        document = checkout / "sample-production.md"
         branch_worktree = Path(directory.name) / "worktree"
-        result = subprocess.run(
-            ["git", "init", "--quiet", str(branch_worktree)],
-            capture_output=True, text=True, check=False, timeout=TEST_HANG_GUARD_SECS,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        _ = document.write_text("# Production\n\n- **Repository:** `/repo/main`\n", encoding="utf-8")
+        for folder in (checkout, branch_worktree):
+            _ = subprocess.run(["git", "init", "--quiet", "--initial-branch=main", str(folder)],
+                               capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
+        _ = document.write_text("# Production\n", encoding="utf-8")
         with isolated_staff_file(Path(directory.name) / "staff.json", {}):
             owner = fixture_member("showrunner", name="sample", doc=staff.LiveDoc(remote.local_machine(), document))
             _ = fixture_member("unit", name="a", parent=owner.id,
@@ -235,10 +250,10 @@ class ProductionPathsTests(unittest.TestCase):
             self.assertEqual(tuple(outcomes.production_owners(document.parent / "other", staff.snapshot())), ())
             self.assertEqual(
                 outcomes.production_paths(owner),
-                (Path("/repo/main"), branch_worktree),
+                (checkout, branch_worktree),
             )
 
-    def test_staff_worktree_finds_the_repository_despite_a_stale_header(self) -> None:
+    def test_staff_worktree_shares_the_showrunner_repository(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name)
@@ -252,8 +267,8 @@ class ProductionPathsTests(unittest.TestCase):
             ["git", "-C", str(repository), "worktree", "add", "--quiet", "-b", "unit", str(worktree)],
         ):
             _ = subprocess.run(command, capture_output=True, check=True, timeout=TEST_HANG_GUARD_SECS)
-        document = root / "sample-production.md"
-        _ = document.write_text("# Production\n\n- **Repository:** `/wrong/header`\n", encoding="utf-8")
+        document = repository / "sample-production.md"
+        _ = document.write_text("# Production\n", encoding="utf-8")
         _ = self.enterContext(isolated_staff_file(Path(directory.name) / "staff.json", {}))
         owner = recorded_showrunner("fixture-owner", document)
         _ = fixture_member("unit", name="a", parent=owner.id,
@@ -325,7 +340,7 @@ class OutcomeTests(OutcomeFixture):
         self.assertEqual(self.values(columns, "name"),
                          [("machine",), ("family",), ("parent_id",), ("agent_id",), ("folder",)])
         self.assertEqual(self.values(columns, "pk"), [(1,), (2,), (3,), (4,), (0,)])
-        self.assertEqual(cast(int, self.rows("PRAGMA user_version")[0][0]), 10)
+        self.assertEqual(cast(int, self.rows("PRAGMA user_version")[0][0]), 11)
         self.assertEqual(self.values(self.rows("PRAGMA index_info(turns_at)"), "name"), [("at",)])
 
     def test_claude_folder_uses_first_cwd_even_after_saved_cursor(self) -> None:
@@ -512,23 +527,47 @@ class OutcomeTests(OutcomeFixture):
         self.assertEqual(len(self.rows("SELECT * FROM account_readings")), 11)
         self.assertEqual(len(self.rows("SELECT * FROM account_role_changes")), 4)
 
+    def test_account_reading_import_skips_fable_only_samples(self) -> None:
+        _ = self.collect()
+        path = self.root / "readings.jsonl"
+        self.append_bytes(path, (
+            b'{"account":"fixture-fable","at":"2026-10-10T22:00:00Z","remaining":50,"fable_remaining":42}\n'
+            b'{"account":"fixture-fable","at":"2026-10-10T22:00:00Z","fable_remaining":41}\n'
+            b'{"account":"fixture-fable","at":"2026-10-10T22:01:00Z","fable_remaining":40}\n'
+        ))
+        output = self.collect()
+        self.assert_outcomes_added(output, "readings", 1)
+        rows = self.rows("SELECT * FROM account_readings WHERE account = 'fixture-fable'")
+        self.assertEqual(self.values(rows, "at", "remaining_state", "remaining"),
+                         [("2026-10-10T22:00:00+00:00", "read", 50)])
+        self.assertEqual(self.cursor_for(path), path.stat().st_size)
+
     def test_checkpoint_subjects_committer_times_and_latest_active_phase_mapping(self) -> None:
         self.append_bytes(self.history_path(), json.dumps({
             "event_id": "phase-restart", "event_type": "phase_started", "timestamp": "2026-10-10T21:30:00Z",
             "phase_instance_id": "latest-phase", "phase_id": "6", "phase_title": "Repeated phase",
         }).encode("utf-8") + b"\n")
+        self.append_bytes(self.history_path(), json.dumps({
+            "event_id": "repeat-end", "event_type": "phase_finished", "timestamp": "2026-10-10T21:45:00Z",
+            "phase_instance_id": "latest-phase", "status": "complete",
+        }).encode("utf-8") + b"\n")
+        first = self.commit("checkpoint(fixture-plan): phase 6 — First start", "2026-10-10T21:01:00Z")
         mapped = self.commit("checkpoint(fixture-plan): phase 6 — Outcomes", "2026-10-10T21:40:00Z")
+        resumed = self.commit("checkpoint(fixture-plan): phase 6 — Still open", "2026-10-10T21:45:01Z")
         before = self.commit("checkpoint(fixture-plan): phase 6 — Before start", "2026-10-10T20:59:00Z")
         unknown = self.commit("checkpoint(other-plan): phase 6 — Unknown plan")
         malformed = self.commit("checkpoint(fixture-plan): saved work")
         _ = self.commit("Ordinary commit")
         _ = self.collect()
         rows = self.rows("SELECT * FROM checkpoints")
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 6)
         by_id = {cast(str, row["commit_id"]): row for row in rows}
-        self.assertEqual(self.values([by_id[mapped]], "at", "plan_slug", "phase_id", "mapping", "machine", "run_id",
+        self.assertEqual(self.values([by_id[first], by_id[mapped], by_id[resumed]],
+                                     "at", "plan_slug", "phase_id", "mapping", "machine", "run_id",
                                      "phase_instance_id"), [
+            ("2026-10-10T21:01:00+00:00", "fixture-plan", "6", "mapped", "natedev", "fixture-run", "fixture-phase"),
             ("2026-10-10T21:40:00+00:00", "fixture-plan", "6", "mapped", "natedev", "fixture-run", "latest-phase"),
+            ("2026-10-10T21:45:01+00:00", "fixture-plan", "6", "mapped", "natedev", "fixture-run", "fixture-phase"),
         ])
         for commit_id in (before, unknown):
             self.assertEqual(self.values([by_id[commit_id]], "mapping", "machine", "run_id", "phase_instance_id"),
@@ -574,10 +613,10 @@ class OutcomeTests(OutcomeFixture):
         _ = self.git(second_repo, "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m",
                      "checkpoint(fixture-plan): phase 6 — Other repository")
         second = self.git(second_repo, "rev-parse", "HEAD")
-        _ = (self.production_docs / "fixture-production.md").write_text(
-            f"- **Repository:** `{second_repo}`\n",
-            encoding="utf-8")
-        owner = recorded_showrunner("second-owner", self.production_docs / "fixture-production.md")
+        _ = self.git(self.production_docs, "init", "--quiet", "--initial-branch=production")
+        document = self.production_docs / "fixture-production.md"
+        _ = document.write_text("# Production\n", encoding="utf-8")
+        owner = recorded_showrunner("second-owner", document)
         _ = fixture_member("unit", name="second", parent=owner.id,
                            worktree=staff.PresentWorktree(remote.local_machine(), second_repo))
         _ = fixture_member("unit", name="first", parent=owner.id,
@@ -594,7 +633,6 @@ class OutcomeTests(OutcomeFixture):
             self.assert_family_state(output, "natedev", family, "ready")
             self.assertFalse(self.rows("SELECT * FROM turn_sources WHERE machine = 'mac' AND family = ?", (family,)))
         self.assert_family_state(output, "fixture-local", "history", "ready")
-        self.assert_family_state(output, "mac", "history", "skipped")
         complete = self.values(self.rows("SELECT family, last_complete_at FROM turn_sources WHERE machine = 'natedev' "
                                           + "AND family IN ('readings', 'account_roles') ORDER BY family"),
                                "family", "last_complete_at")
@@ -621,6 +659,7 @@ class OutcomeTests(OutcomeFixture):
 
     def test_removed_worktree_named_by_production_doc_leaves_checkpoints_ready(self) -> None:
         commit_id = self.commit("checkpoint(fixture-plan): phase 6 — Outcomes")
+        _ = self.git(self.production_docs, "init", "--quiet", "--initial-branch=production")
         _ = (self.production_docs / "fixture-production.md").write_text(
             "# Production\n", encoding="utf-8")
         owner = fixture_member("showrunner", name="fixture",
@@ -775,311 +814,6 @@ class OutcomeTests(OutcomeFixture):
         before_rows = self.snapshot()
         _ = self.collect()
         self.assertEqual(self.snapshot(), before_rows, "The new version does not clear cursors again")
-
-
-@final
-class MacOutcomeTests(OutcomeFixture):
-    mac_home: Path  # pyright: ignore[reportUninitializedInstanceVariable]
-    execution_directory: Path  # pyright: ignore[reportUninitializedInstanceVariable]
-
-    @override
-    def setUp(self) -> None:
-        super().setUp()
-        self.mac_home = self.root / "fixture-mac-home"
-        _ = shutil.copytree(FIXTURES / "home", self.mac_home)
-        self.execution_directory = self.root / "outside-checkout"
-        self.execution_directory.mkdir()
-        binary_directory = self.root / "bin"
-        binary_directory.mkdir()
-        ssh = binary_directory / "ssh"
-        _ = ssh.write_text((COLLECT_FIXTURES / "mac/fake_ssh.py").read_text().replace(
-            "${HOME}/.claude/scripts/lib/py", str(Path(__file__).resolve().parents[1] / "lib/py")))
-        ssh.chmod(0o700)
-
-    def mac_collect(self, behavior: SshBehavior = "complete") -> MacRun:
-        report_path = self.root / "ssh-report.json"
-        self.assertFalse(report_path.exists())
-        configuration = {
-            "home": str(self.mac_home), "execution_directory": str(self.execution_directory),
-            "report": str(report_path), "behavior": behavior, "database": str(self.db_path),
-            "previous_role_read_at": "",
-        }
-        _ = (self.root / "ssh-configuration.json").write_text(json.dumps(configuration), encoding="utf-8")
-        output = self.collect(mac_pass="fixture")
-        self.assertTrue(report_path.is_file())
-        report = cast(MacStreamReport, json.loads(report_path.read_text(encoding="utf-8")))
-        report_path.unlink()
-        return MacRun(output, report)
-
-    def remote_history(self) -> Path:
-        return self.mac_home / ".local/state/plan-delegate/runs/fixture-run.jsonl"
-
-    def add_folder_files(self, home: Path) -> tuple[Path, Path]:
-        claude = home / ".claude/projects/project/folder-session.jsonl"
-        codex = home / ".codex/sessions/2026/10/10/rollout-folder.jsonl"
-        _ = shutil.copyfile(FIXTURES / "updates/claude-folders.jsonl", claude)
-        _ = shutil.copyfile(FIXTURES / "updates/codex-folders.jsonl", codex)
-        return claude, codex
-
-    def test_mac_folders_match_local_first_claude_and_latest_codex_metadata(self) -> None:
-        _ = self.add_folder_files(self.root)
-        _ = self.add_folder_files(self.mac_home)
-        run = self.mac_collect()
-        self.assertEqual(run.stream["folder_records"], 3)
-        for machine in ("natedev", "mac"):
-            rows = self.rows("SELECT * FROM folders WHERE machine = ? ORDER BY family", (machine,))
-            self.assertEqual(self.values(rows, "family", "parent_id", "agent_id", "folder"), [
-                ("claude", "", "folder-session", "/invented/first"),
-                ("codex", "", "folder-thread", "/invented/later"),
-            ])
-        before = self.all_values(self.rows("SELECT * FROM folders ORDER BY machine, family"))
-        repeated = self.mac_collect()
-        self.assertEqual(repeated.stream["folder_records"], 0)
-        self.assertEqual(self.all_values(self.rows("SELECT * FROM folders ORDER BY machine, family")), before)
-
-    def test_mac_folder_update_after_cursor_keeps_claude_and_changes_codex(self) -> None:
-        claude, codex = self.add_folder_files(self.mac_home)
-        _ = self.mac_collect()
-        claude_lines = (FIXTURES / "updates/claude-folders.jsonl").read_bytes().splitlines(keepends=True)
-        codex_lines = (FIXTURES / "updates/codex-folders.jsonl").read_bytes().splitlines(keepends=True)
-        self.append_bytes(claude, claude_lines[2])
-        self.append_bytes(codex, codex_lines[0])
-        _ = self.mac_collect()
-        self.assertEqual(self.values(self.rows("SELECT * FROM folders WHERE machine = 'mac' ORDER BY family"), "folder"),
-                         [("/invented/first",), ("/invented/first",)])
-
-    def test_mac_folder_record_requires_a_string_folder_and_rolls_back_file(self) -> None:
-        _ = self.add_folder_files(self.mac_home)
-        for behavior in ("missing_folder", "invalid_folder"):
-            with self.subTest(behavior=behavior):
-                self.db_path = self.state / f"{behavior}.db"
-                run = self.mac_collect(behavior)
-                self.assertEqual(run.stream["altered_lifecycle_records"], 1)
-                self.assertFalse(self.rows("SELECT * FROM folders WHERE machine = 'mac'"))
-                self.assertFalse(self.rows("SELECT * FROM cursors WHERE machine = 'mac' AND path = ?",
-                                           (str(self.mac_home / '.claude/projects/project/folder-session.jsonl'),)))
-                self.assert_family_state(run.output, "mac", "claude", "partial")
-
-    def test_version_six_mac_store_is_refused_without_reading_remote_sources(self) -> None:
-        _ = self.add_folder_files(self.mac_home)
-        _ = self.mac_collect()
-        with closing(sqlite3.connect(self.db_path)) as database, database:
-            _ = database.execute("PRAGMA user_version = 6")
-        before = self.snapshot()
-        result = self.cli(db=self.db_path, mac_pass="fixture")
-        self.assertEqual(result.returncode, 1)
-        self.assertEqual(result.stdout, "")
-        self.assertEqual(result.stderr, "collect: store version 6 predates file-named Codex keys; "
-                         + f"delete {self.db_path} and run the collector again to rebuild it\n")
-        self.assertEqual(cast(int, self.rows("PRAGMA user_version")[0][0]), 6)
-        self.assertEqual(self.snapshot(), before)
-        self.assertFalse((self.root / "ssh-report.json").exists())
-
-    def test_mac_outcomes_and_lifecycle_equal_local_rows_without_remote_checkout(self) -> None:
-        before = {str(path.relative_to(self.mac_home)): path.read_bytes()
-                  for path in self.mac_home.rglob("*") if path.is_file()}
-        run = self.mac_collect()
-        for table in (*OUTCOME_TABLES, "openings", "edits"):
-            with self.subTest(table=table):
-                remote = self.rows(f"SELECT * FROM {table} WHERE machine = 'mac'")
-                local = self.rows(f"SELECT * FROM {table} WHERE machine = 'natedev'")
-                remote_values = [tuple(cast(object, row[index]) for index in range(1, len(row))) for row in remote]
-                local_values = [tuple(cast(object, row[index]) for index in range(1, len(row))) for row in local]
-                self.assertEqual(sorted(remote_values, key=repr), sorted(local_values, key=repr))
-                self.assertTrue(remote)
-        self.assertEqual(run.stream["opening_records"], 4)
-        self.assertGreaterEqual(run.stream["edit_records"], 4)
-        self.assertEqual(run.stream["outcome_records"], 14)
-        self.assertEqual(run.stream["history_chunks"], 0)
-        self.assertEqual(run.stream["history_cursor_records"], 1)
-        self.assertEqual(self.cursor_for(self.remote_history(), "mac"), self.remote_history().stat().st_size)
-        self.assertEqual(list(self.execution_directory.iterdir()), [])
-        after = {str(path.relative_to(self.mac_home)): path.read_bytes()
-                 for path in self.mac_home.rglob("*") if path.is_file()}
-        self.assertEqual(after, before)
-        self.assert_outcomes_added(run.output, "history", 9, "mac")
-        self.assert_family_state(run.output, "mac", "history", "ready")
-        for family in ("checkpoints", "readings", "account_roles"):
-            self.assertFalse(self.rows("SELECT * FROM turn_sources WHERE machine = 'mac' AND family = ?", (family,)))
-        for table in ("account_readings", "account_role_changes"):
-            self.assertFalse(self.rows(f"SELECT * FROM {table} WHERE machine = 'mac'"))
-
-    def test_mac_history_updates_incrementally_and_unchanged_pass_sends_no_outcomes(self) -> None:
-        _ = self.mac_collect()
-        self.append_bytes(self.remote_history(), (FIXTURES / "updates/finish.jsonl").read_bytes())
-        run = self.mac_collect()
-        self.assertEqual(run.stream["outcome_records"], 4)
-        self.assertEqual(run.stream["measurement_records"], 0)
-        self.assertEqual(run.stream["history_cursor_records"], 1)
-        self.assert_outcomes_added(run.output, "history", 0, "mac")
-        self.assertEqual(self.values(self.rows("SELECT * FROM runs WHERE machine = 'mac'"), "finished_at", "source_event"),
-                         [("2026-10-10T22:03:00+00:00", "run-create")])
-        before = self.snapshot()
-        repeated = self.mac_collect()
-        self.assertEqual(repeated.stream["outcome_records"], 0)
-        self.assertEqual(repeated.stream["measurement_records"], 0)
-        self.assertEqual(repeated.stream["history_cursor_records"], 0)
-        self.assertEqual(repeated.stream["cursor_records"], 0)
-        self.assertEqual(self.snapshot(), before)
-
-    def test_mac_codex_latest_metadata_corrects_opening_in_a_single_read(self) -> None:
-        path = self.mac_home / ".codex/sessions/2026/10/10/rollout-opening-correction.jsonl"
-        _ = shutil.copyfile(FIXTURES / "updates/codex-opening-earlier.jsonl", path)
-        run = self.mac_collect()
-        self.assertEqual(run.stream["opening_records"], 6)
-        self.assert_corrected_opening("2026-10-10T21:00:00+00:00", "mac")
-        self.assertEqual(self.cursor_for(path, "mac"), path.stat().st_size)
-        before = self.all_values(self.rows("SELECT * FROM openings ORDER BY machine, family, parent_id, agent_id"))
-        repeated = self.mac_collect()
-        self.assertEqual(repeated.stream["opening_records"], 0)
-        self.assertEqual(self.all_values(self.rows("SELECT * FROM openings ORDER BY machine, family, parent_id, agent_id")),
-                         before)
-
-    def test_mac_codex_metadata_after_saved_cursor_moves_opening_later(self) -> None:
-        path = self.mac_home / ".codex/sessions/2026/10/10/rollout-opening-correction.jsonl"
-        first, correction = (FIXTURES / "updates/codex-opening-later.jsonl").read_bytes().splitlines(keepends=True)
-        _ = path.write_bytes(first)
-        _ = self.mac_collect()
-        self.assert_corrected_opening("2026-10-10T21:00:00+00:00", "mac")
-        self.assertEqual(self.cursor_for(path, "mac"), len(first))
-        self.append_bytes(path, correction)
-        corrected = self.mac_collect()
-        self.assertEqual(corrected.stream["opening_records"], 1)
-        self.assert_corrected_opening("2026-10-10T21:25:00+00:00", "mac")
-        self.assertEqual(self.cursor_for(path, "mac"), path.stat().st_size)
-        before = self.all_values(self.rows("SELECT * FROM openings ORDER BY machine, family, parent_id, agent_id"))
-        repeated = self.mac_collect()
-        self.assertEqual(repeated.stream["opening_records"], 0)
-        self.assertEqual(self.all_values(self.rows("SELECT * FROM openings ORDER BY machine, family, parent_id, agent_id")),
-                         before)
-
-    def test_mac_claude_edit_without_message_id_keeps_first_timestamp_opening(self) -> None:
-        path = self.mac_home / ".claude/projects/project/edit-without-id.jsonl"
-        _ = shutil.copyfile(FIXTURES / "updates/claude-edit-without-id.jsonl", path)
-        _ = self.mac_collect()
-        opening = self.rows("SELECT * FROM openings WHERE machine = 'mac' AND agent_id = 'edit-without-id'")
-        self.assertEqual(self.values(opening, "family", "parent_id", "at"),
-                         [("claude", "", "2026-10-10T21:15:00+00:00")])
-        self.assertFalse(self.rows("SELECT * FROM edits WHERE machine = 'mac' AND agent_id = 'edit-without-id'"))
-        self.assertEqual(self.cursor_for(path, "mac"), path.stat().st_size)
-
-    def test_mac_history_without_newline_waits_then_finishes_run(self) -> None:
-        _ = self.mac_collect()
-        path = self.remote_history()
-        previous = path.stat().st_size
-        tail = b'{"event_id":"mac-finish","event_type":"run_finished","timestamp":"2026-10-10T22:00:00Z"}'
-        self.append_bytes(path, tail)
-        incomplete = self.mac_collect()
-        self.assertEqual(incomplete.stream["outcome_records"], 0)
-        self.assertEqual(self.cursor_for(path, "mac"), previous)
-        self.assertEqual(self.values(self.rows("SELECT finished_at FROM runs WHERE machine = 'mac'"), "finished_at"), [(None,)])
-        self.append_bytes(path, b"\n")
-        complete = self.mac_collect()
-        self.assertEqual(complete.stream["outcome_records"], 1)
-        self.assertEqual(self.cursor_for(path, "mac"), path.stat().st_size)
-        self.assertEqual(self.values(self.rows("SELECT finished_at FROM runs WHERE machine = 'mac'"), "finished_at"),
-                         [("2026-10-10T22:00:00+00:00",)])
-
-    def test_cut_inside_history_rolls_back_its_rows_and_cursor_then_resume_adds_once(self) -> None:
-        cut = self.mac_collect("cut_inside_history")
-        self.assertEqual(cut.stream["outcome_records"], 1)
-        self.assertEqual(cut.stream["history_cursor_records"], 0)
-        for table in OUTCOME_TABLES:
-            self.assertFalse(self.rows(f"SELECT * FROM {table} WHERE machine = 'mac'"))
-        self.assertFalse(self.rows("SELECT * FROM cursors WHERE machine = 'mac' AND path = ?", (str(self.remote_history()),)))
-        resumed = self.mac_collect()
-        self.assert_outcomes_added(resumed.output, "history", 9, "mac")
-        self.assertEqual([len(self.rows(f"SELECT * FROM {table} WHERE machine = 'mac'")) for table in OUTCOME_TABLES],
-                         [1, 1, 2, 3, 2])
-        self.assertEqual(self.cursor_for(self.remote_history(), "mac"), self.remote_history().stat().st_size)
-        before = self.snapshot()
-        _ = self.mac_collect()
-        self.assertEqual(self.snapshot(), before)
-
-    def test_history_file_commit_survives_cut_after_its_cursor(self) -> None:
-        cut = self.mac_collect("cut_after_history_cursor")
-        self.assertEqual(cut.stream["history_cursor_records"], 1)
-        self.assertEqual([len(self.rows(f"SELECT * FROM {table} WHERE machine = 'mac'")) for table in OUTCOME_TABLES],
-                         [1, 1, 2, 3, 2])
-        self.assertEqual(self.cursor_for(self.remote_history(), "mac"), self.remote_history().stat().st_size)
-        self.assert_outcomes_added(cut.output, "history", 9, "mac")
-        for family in ("history", "claude", "codex"):
-            self.assert_family_state(cut.output, "mac", family, "partial")
-        run = self.mac_collect()
-        self.assertEqual(run.stream["outcome_records"], 0)
-        self.assert_outcomes_added(run.output, "history", 0, "mac")
-
-    def test_malformed_mac_outcome_ends_read_without_partial_file_rows(self) -> None:
-        run = self.mac_collect("missing_outcome_field")
-        self.assertEqual(run.stream["altered_outcome_records"], 1)
-        for table in OUTCOME_TABLES:
-            self.assertFalse(self.rows(f"SELECT * FROM {table} WHERE machine = 'mac'"))
-        self.assertFalse(self.rows("SELECT * FROM cursors WHERE machine = 'mac' AND path = ?", (str(self.remote_history()),)))
-        for family in ("history", "claude", "codex"):
-            rows = self.rows("SELECT state FROM turn_sources WHERE machine = 'mac' AND family = ?", (family,))
-            self.assertEqual(len(rows), 1)
-            self.assertIn(cast(str, rows[0]["state"]), ("partial", "unreachable"))
-
-    def test_malformed_mac_lifecycle_measurements_fail_read_and_leave_no_defaults(self) -> None:
-        behaviors: tuple[SshBehavior, ...] = ("missing_opening_time", "invalid_edit_time")
-        for behavior in behaviors:
-            with self.subTest(behavior=behavior):
-                self.db_path = self.state / f"{behavior}.db"
-                run = self.mac_collect(behavior)
-                self.assertEqual(run.stream["altered_lifecycle_records"], 1)
-                table = "openings" if behavior == "missing_opening_time" else "edits"
-                self.assertFalse(self.rows(f"SELECT * FROM {table} WHERE machine = 'mac' AND agent_id = ?", (SESSION,)))
-                self.assertFalse(self.rows("SELECT * FROM cursors WHERE machine = 'mac' AND path = ?",
-                                           (str(self.mac_home / '.claude/projects/project' / f'{SESSION}.jsonl'),)))
-                self.assertTrue(any("unreachable" in line or "partial" in line
-                                    for line in run.output.splitlines() if line.startswith("mac claude:")))
-
-    def test_checkpoint_mapping_selects_the_latest_phase_on_either_machine(self) -> None:
-        record = cast(dict[str, object], json.loads(self.remote_history().read_bytes().splitlines()[1]))
-        record.update(timestamp="2026-10-10T21:30:00Z", phase_instance_id="remote-latest", event_id="remote-restart")
-        self.append_bytes(self.remote_history(), json.dumps(record).encode("utf-8") + b"\n")
-        commit_id = self.commit("checkpoint(fixture-plan): phase 6 — Mac phase")
-        _ = self.mac_collect()
-        mapped = self.rows("SELECT * FROM checkpoints WHERE commit_id = ?", (commit_id,))
-        self.assertEqual(self.values(mapped, "mapping", "machine", "run_id", "phase_instance_id"),
-                         [("mapped", "mac", "fixture-run", "remote-latest")])
-
-    def test_old_mac_cursors_replay_lifecycle_once_and_keep_turn_counts(self) -> None:
-        _ = self.mac_collect()
-        before = self.all_values(self.rows("SELECT * FROM turns WHERE machine = 'mac' ORDER BY family, agent_id, turn_key"))
-        with closing(sqlite3.connect(self.db_path)) as database, database:
-            _ = database.execute("DELETE FROM openings WHERE machine = 'mac'")
-            _ = database.execute("DELETE FROM edits WHERE machine = 'mac'")
-            _ = database.execute("PRAGMA user_version = 0")
-        replayed = self.mac_collect()
-        self.assertGreater(replayed.stream["measurement_records"], 0)
-        self.assertEqual(len(self.rows("SELECT * FROM openings WHERE machine = 'mac'")), 4)
-        self.assertEqual(len(self.rows("SELECT * FROM edits WHERE machine = 'mac'")), 4)
-        self.assertEqual(self.all_values(self.rows("SELECT * FROM turns WHERE machine = 'mac' ORDER BY family, agent_id, turn_key")), before)
-        self.assert_source_additions(replayed.output, "claude", 0, "mac")
-        self.assert_source_additions(replayed.output, "codex", 0, "mac")
-        repeated = self.mac_collect()
-        self.assertEqual(repeated.stream["measurement_records"], 0)
-        self.assertEqual(repeated.stream["outcome_records"], 0)
-
-    def test_history_source_keeps_last_complete_time_when_unreachable_skipped_or_missing(self) -> None:
-        _ = self.mac_collect()
-        query = "SELECT last_complete_at FROM turn_sources WHERE machine = 'mac' AND family = 'history'"
-        complete = self.all_values(self.rows(query))
-        self.assertIsInstance(complete[0][0], str)
-        failed = self.mac_collect("unreachable")
-        self.assert_family_state(failed.output, "mac", "history", "unreachable")
-        self.assertEqual(self.all_values(self.rows(query)), complete)
-        skipped = self.collect()
-        self.assert_family_state(skipped, "mac", "history", "skipped")
-        self.assertEqual(self.all_values(self.rows(query)), complete)
-        shutil.rmtree(self.remote_history().parent)
-        missing = self.mac_collect()
-        self.assert_family_state(missing.output, "mac", "history", "missing")
-        self.assertEqual(self.all_values(self.rows(query)), complete)
-        self.assertEqual(len(self.rows("SELECT * FROM runs WHERE machine = 'mac'")), 1)
-
-
 
 
 from scripts.production.staff_test_support import StaffTestCase

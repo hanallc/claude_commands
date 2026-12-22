@@ -6,9 +6,12 @@ import binascii
 import gzip
 import hashlib
 import json
-import math
 import re
+import sys
 import zlib
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
@@ -16,27 +19,121 @@ from io import BytesIO
 from typing import Literal, cast
 from uuid import UUID, uuid4
 
+from scripts.review_links.console_paths import console_place_url
+from scripts.lib import conf
 from scripts.production import staff
 from scripts.production.record_store import SubmissionConflict, SubmissionError
 from scripts.review_links import page_frame, reply_proofs, reply_tokens
 
 
-MAX_WORDS_LENGTH = 40_000
 MAX_REQUEST_ID_LENGTH = 210
-MAX_IMAGES = 4
-MAX_IMAGE_BYTES = 5 * 1024 * 1024
-MAX_LIVE_CAPTURE_BYTES = 5 * 1024 * 1024
-MAX_LIVE_CAPTURE_DOCUMENT_BYTES = 32 * 1024 * 1024
-MAX_LIVE_CAPTURE_BASE64_LENGTH = 4 * ((MAX_LIVE_CAPTURE_BYTES + 2) // 3)
-MAX_TOTAL_IMAGE_BYTES = 12 * 1024 * 1024
-MAX_PAGE_DATA_BYTES = 64 * 1024
-MAX_PAGE_ROWS = 48
-MAX_PAGE_SECTIONS = 16
-MAX_PAGE_SECTION_ROWS = 128
-MAX_BUG_PAGE_STATE_BYTES = 512 * 1024
-MAX_PAGE_URL_LENGTH = 8192
 BUILD_EVIDENCE_LIMITS = {"title": 300, "label": 200, "text": 4_000, "tipEntries": 64}
 IMAGE_FORMATS = {"image/png": "png", "image/jpeg": "jpeg", "image/gif": "gif", "image/webp": "webp"}
+
+
+@dataclass(frozen=True)
+class PageDataLimits:
+    bytes: int
+    rows: int
+    sections: int
+    section_rows: int
+
+
+@dataclass(frozen=True)
+class LivePageCaptureLimits:
+    compressed_bytes: int
+    document_bytes: int
+    max_width: int
+    max_height: int
+
+    @property
+    def base64_chars(self) -> int:
+        return _base64_chars(self.compressed_bytes)
+
+
+@dataclass(frozen=True)
+class NewItemLimits:
+    words_chars: int
+    images: int
+    image_bytes: int
+    total_image_bytes: int
+    page_data: PageDataLimits
+    page_url_chars: int
+    active_captures: int
+    capture: LivePageCaptureLimits
+    capture_read_chars: int
+    body_bytes: int
+    body_read_bytes: int
+
+    @property
+    def base64_image_chars(self) -> int:
+        return _base64_chars(self.image_bytes)
+
+
+def _base64_chars(decoded_bytes: int) -> int:
+    return 4 * ((decoded_bytes + 2) // 3)
+
+
+def _page_data_limits(read: Callable[[str], int]) -> PageDataLimits:
+    return PageDataLimits(read("new_item.max_page_data_bytes"), read("new_item.max_page_rows"),
+                          read("new_item.max_page_sections"), read("new_item.max_page_section_rows"))
+
+
+def _body_budget(total_image_bytes: int, page_data_bytes: int, bug_state_bytes: int) -> int:
+    """Allow encoded images, page evidence, and the remaining request fields."""
+    return _base64_chars(total_image_bytes) + 256 * 1024 + page_data_bytes + bug_state_bytes
+
+
+def read_new_item_limits() -> NewItemLimits:
+    """Read the intake values and the bounds for reading requests."""
+    settings = conf.read("review_links")
+
+    def limit(key: str) -> int:
+        return min(settings.value(key, conf.positive_whole), settings.whole_upper_bound(key))
+
+    return _new_item_limits(limit, settings.whole_upper_bound)
+
+
+def read_saved_item_limits() -> NewItemLimits:
+    """Read the effective upper bounds for checks against a saved item."""
+    upper_bound = conf.read("review_links").whole_upper_bound
+    return _new_item_limits(upper_bound, upper_bound)
+
+
+def _new_item_limits(read: Callable[[str], int], upper_bound: Callable[[str], int]) -> NewItemLimits:
+    total_image_key = "new_item.max_total_image_bytes"
+    bug_state_key = "new_item.max_bug_page_state_bytes"
+    capture_bytes_key = "new_item.max_capture_bytes"
+    total_image_bytes = read(total_image_key)
+    page_data = _page_data_limits(read)
+    body_bytes = _body_budget(total_image_bytes, page_data.bytes, read(bug_state_key))
+    body_read_bytes = _body_budget(upper_bound(total_image_key), upper_bound("new_item.max_page_data_bytes"),
+                                   upper_bound(bug_state_key))
+    return NewItemLimits(
+        read("new_item.max_words_chars"), read("new_item.max_images"), read("new_item.max_image_bytes"),
+        total_image_bytes, page_data, read("new_item.max_page_url_chars"), read("page_capture.max_active"),
+        LivePageCaptureLimits(read(capture_bytes_key), read("new_item.max_capture_document_bytes"),
+                              read("new_item.max_capture_width"), read("new_item.max_capture_height")),
+        _base64_chars(upper_bound(capture_bytes_key)),
+        body_bytes, body_read_bytes)
+
+
+def read_stored_image_byte_limit() -> int:
+    """Read the effective upper bound for saved images."""
+    return _stored_byte_limit("new_item.max_image_bytes")
+
+
+def read_stored_capture_document_limit() -> int:
+    """Read the effective upper bound for a saved live page."""
+    return _stored_byte_limit("new_item.max_capture_document_bytes")
+
+
+def _stored_byte_limit(key: str) -> int:
+    settings = conf.read("review_links")
+    bound = settings.whole_upper_bound(key)
+    if bound <= 0:
+        raise conf.Unusable(f"{settings.source}: {key}: expected a positive upper bound")
+    return bound
 
 
 class SubmissionScreenshotExpired(SubmissionConflict):
@@ -63,6 +160,25 @@ class SubmissionKind(StrEnum):
     PROPOSAL = "proposal"
     INVESTIGATION = "investigation"
     BUG = "bug"
+
+
+# The server files these List types in the investigation store (List 1114 adds Task, List 591 adds Feature).
+type ListKind = Literal["enhancement", "feature", "task"]
+LIST_KINDS: tuple[ListKind, ...] = ("enhancement", "feature", "task")
+# An Enhancement (a better thing) and a Feature (a new thing) are filed as reports, as a Bug is:
+# the type starts the title, the words are the description, and nate picks the mockup choice.
+type ReportListKind = Literal["enhancement", "feature"]
+REPORT_LIST_KINDS: tuple[ReportListKind, ...] = ("enhancement", "feature")
+
+
+def report_list_kind(value: object) -> ReportListKind | None:
+    """Read an Enhancement or Feature kind; other values are not report List kinds."""
+    return next((kind for kind in REPORT_LIST_KINDS if kind == value), None)
+
+
+def list_kind(value: object) -> ListKind | None:
+    """Read an Enhancement, Feature or Task kind; other values are not List kinds."""
+    return next((kind for kind in LIST_KINDS if kind == value), None)
 
 
 @dataclass(frozen=True)
@@ -290,6 +406,11 @@ class BugPageState:
 
 
 @dataclass(frozen=True)
+class NoBugPageState:
+    """The saved item has no Bug page state."""
+
+
+@dataclass(frozen=True)
 class PastedImage:
     media_type: str
     base64_data: str
@@ -313,17 +434,120 @@ def is_list_submission_page(page: object) -> bool:
     return page in ("studio", "list")
 
 
+def log_page_send(page: str, request_id: str) -> None:
+    """Log the page when a Send files an item."""
+    if page:
+        print(f"review-links New item Send {request_id} from {page}", file=sys.stderr)
+
+
 class DefaultSubmissionNotice(StrEnum):
     FILED_KIND_FROM_REVIEW = "filed-kind-from-review"
 
 
 @dataclass(frozen=True)
+class StaffFiler:
+    staff_id: staff.StaffId
+
+
+@dataclass(frozen=True)
+class SessionFiler:
+    session_id: str
+
+    @property
+    def label(self) -> str:
+        return self.session_id + NO_STAFF_ROW
+
+
+NO_STAFF_ROW = " (no staff row)"
+UNKNOWN_FILING_SESSION = "unknown session"
+COMMAND_SOURCE = " via /new_item"
+NATE_WORDS_SOURCE = " (nate's words)"
+
+
+class FilingWords(StrEnum):
+    NATE = "nate"
+    FILER = "filer"
+
+
+@dataclass(frozen=True)
+class CommandFiling:
+    filer: StaffFiler | SessionFiler
+    words: FilingWords
+
+    @property
+    def source(self) -> str:
+        filer = self.filer.staff_id if isinstance(self.filer, StaffFiler) else self.filer.label
+        return filer + COMMAND_SOURCE + (NATE_WORDS_SOURCE if self.words is FilingWords.NATE else "")
+
+
+class NoCommandFiling(StrEnum):
+    RECORDED = "no recorded command filer"
+
+
+def valid_filing_session(value: str) -> bool:
+    return value == UNKNOWN_FILING_SESSION or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) is not None
+
+
+def read_command_filing(value: object) -> CommandFiling:
+    fields = _mapping(value, "Command filing")
+    words = fields.get("words")
+    if fields.keys() != {"filer", "words"} or not isinstance(words, str) or words not in FilingWords:
+        raise SubmissionError("Invalid command filing source.")
+    filer = _mapping(fields["filer"], "Command filer")
+    if filer.keys() == {"staff_id"} and isinstance(identity := filer["staff_id"], str):
+        try:
+            return CommandFiling(StaffFiler(staff.native_id(identity)), FilingWords(words))
+        except staff.StaffRefused:
+            pass
+    if filer.keys() == {"session_id"} and isinstance(session := filer["session_id"], str) and valid_filing_session(session):
+        return CommandFiling(SessionFiler(session), FilingWords(words))
+    raise SubmissionError("Invalid command filing source.")
+
+
+def command_filing_source(source: str) -> CommandFiling | NoCommandFiling:
+    """Recover the filer and words author from an Added source."""
+    reference = source.removesuffix(NATE_WORDS_SOURCE)
+    if not reference.endswith(COMMAND_SOURCE):
+        return NoCommandFiling.RECORDED
+    words = FilingWords.FILER if reference == source else FilingWords.NATE
+    filer = reference.removesuffix(COMMAND_SOURCE)
+    if filer.endswith(NO_STAFF_ROW):
+        session = filer.removesuffix(NO_STAFF_ROW)
+        if valid_filing_session(session):
+            return CommandFiling(SessionFiler(session), words)
+    try:
+        return CommandFiling(StaffFiler(staff.native_id(filer)), words)
+    except staff.StaffRefused:
+        return NoCommandFiling.RECORDED
+
+
+@dataclass(frozen=True)
 class SubmissionNotice:
-    kind: SubmissionKind | Literal["feedback", "efficiency", "enhancement"]
+    kind: SubmissionKind | Literal["feedback", "efficiency"] | ListKind
     from_command: bool = False
+    filing: CommandFiling | NoCommandFiling = NoCommandFiling.RECORDED
+
+    def fields(self) -> dict[str, object]:
+        fields: dict[str, object] = {"kind": self.kind, "from_command": self.from_command}
+        if isinstance(self.filing, CommandFiling):
+            fields["filing"] = asdict(self.filing)
+        return fields
 
 
 type Notice = SubmissionNotice | DefaultSubmissionNotice
+
+
+def command_filing(notice: Notice) -> CommandFiling | NoCommandFiling:
+    return notice.filing if isinstance(notice, SubmissionNotice) else NoCommandFiling.RECORDED
+
+
+def filing_source(notice: Notice, *, legacy_command: bool = False) -> str:
+    filing = command_filing(notice)
+    if isinstance(filing, CommandFiling):
+        return filing.source
+    if isinstance(notice, SubmissionNotice):
+        legacy_command = legacy_command or notice.from_command
+    return "nate via /new_item" if legacy_command else "nate via New item"
 
 
 @dataclass(frozen=True)
@@ -347,7 +571,7 @@ def assignment_id(assignment: Assignment) -> staff.StaffId | None:
 @dataclass(frozen=True)
 class NewItemRequest:
     request_id: str
-    kind: SubmissionKind | Literal["enhancement"]
+    kind: SubmissionKind | ListKind
     recipient_id: staff.StaffId
     words: str
     evidence: Evidence
@@ -357,6 +581,7 @@ class NewItemRequest:
     page_recipient: PageRecipient = PageRecipient.PAGE_OWNER
     notice: Notice = DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW
     assignment: Assignment = ProducerAssigns()
+    mockup_first: bool = True
 
 
 @dataclass(frozen=True)
@@ -370,8 +595,7 @@ class ReviewSubmission:
     request_digest: str
     evidence: Evidence
     images: tuple[ImageReference, ...]
-    page: str = ""
-    page_state: BugPageState | None = None
+    page_state: BugPageState | NoBugPageState = NoBugPageState()
     page_state_data: PageDataEvidence | None = None
     capture_intent: SubmissionCaptureIntent = NoDeferredCapture.ABSENT
     notice: Notice = DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW
@@ -407,7 +631,7 @@ class ReviewSubmission:
 
     @property
     def bug_page_data(self) -> PageDataEvidence | None:
-        if self.page_state is None:
+        if isinstance(self.page_state, NoBugPageState):
             return None
         if self.page_state_data is not None:
             return self.page_state_data
@@ -552,23 +776,28 @@ def _page_cells(value: object) -> tuple[str, ...]:
                  for cell in _entries(value, "Page cells", 16))
 
 
-def read_evidence(value: object) -> Evidence:
+def read_evidence(value: object, limits: PageDataLimits | None = None) -> Evidence:
     """Decode the structured evidence supplied by the dialog."""
     data = _mapping(value, "Evidence")
     match data.get("kind"):
         case "none":
             return NoEvidence()
         case "page-data":
-            rows = tuple(_page_cells(row) for row in _entries(data.get("rows"), "Page rows", MAX_PAGE_ROWS))
+            if limits is None:
+                settings = _submission_settings.get(None)
+                if settings is None:
+                    settings = conf.read("review_links")
+                limits = _page_data_limits(settings.whole_upper_bound)
+            rows = tuple(_page_cells(row) for row in _entries(data.get("rows"), "Page rows", limits.rows))
             sections = tuple(
                 PageDataSection(_text(section.get("label"), "Page section", 240), _page_cells(section.get("columns")),
                                 tuple(_page_cells(row) for row in _entries(
-                                    section.get("rows"), "Section rows", MAX_PAGE_SECTION_ROWS)))
-                for value in _entries(data.get("sections", ()), "Page sections", MAX_PAGE_SECTIONS)
+                                    section.get("rows"), "Section rows", limits.section_rows)))
+                for value in _entries(data.get("sections", ()), "Page sections", limits.sections)
                 for section in (_mapping(value, "Page section"),))
             evidence = PageDataEvidence(_text(data.get("title"), "Page title", 240), rows, sections)
             if sections and len(json.dumps(
-                    evidence_fields(evidence), ensure_ascii=False, separators=(",", ":")).encode()) > MAX_PAGE_DATA_BYTES:
+                    evidence_fields(evidence), ensure_ascii=False, separators=(",", ":")).encode()) > limits.bytes:
                 raise SubmissionError("The page data exceeds its size limit.")
             return evidence
         case "build-step":
@@ -617,12 +846,12 @@ def capture_key_matches_draft(key: str, draft: str) -> bool:
     return len(key) == 67 and key[:35] == draft and PAGE_CAPTURE_KEY.fullmatch(key) is not None
 
 
-def read_capture_viewport(value: object) -> PageViewport:
+def read_capture_viewport(value: object, *, limits: LivePageCaptureLimits) -> PageViewport:
     """Check the viewport dimensions for a screenshot."""
     data = _mapping(value, "Capture viewport")
     width, height, dark = data.get("width"), data.get("height"), data.get("dark")
-    if (type(width) is not int or not 240 <= width <= 4096
-            or type(height) is not int or not 200 <= height <= 2160 or not isinstance(dark, bool)):
+    if (type(width) is not int or not 240 <= width <= limits.max_width
+            or type(height) is not int or not 200 <= height <= limits.max_height or not isinstance(dark, bool)):
         raise SubmissionError("The page size is outside the screenshot limits.")
     return PageViewport(width, height, dark)
 
@@ -634,32 +863,32 @@ def _capture_place(data: dict[str, object]) -> str:
     return place
 
 
-def read_page_capture(value: object) -> PageCaptureRequest:
+def read_page_capture(value: object, *, limits: LivePageCaptureLimits) -> PageCaptureRequest:
     """Check the source address and viewport of a screenshot."""
     data = _mapping(value, "Page capture")
-    viewport = read_capture_viewport(data)
+    viewport = read_capture_viewport(data, limits=limits)
     place = _capture_place(data)
     return PageCaptureRequest(place, viewport.width, viewport.height, viewport.dark)
 
 
-def read_live_page_capture(value: object) -> LivePageCapture:
+def read_live_page_capture(value: object, *, limits: LivePageCaptureLimits) -> LivePageCapture:
     """Read a gzip snapshot within both size limits."""
     data = _mapping(value, "Live page capture")
-    request = read_page_capture(data)
+    request = read_page_capture(data, limits=limits)
     encoded = data.get("document_gzip")
     if not isinstance(encoded, str) or not encoded:
         raise SubmissionError("Supply a compressed live page.")
-    if len(encoded) > MAX_LIVE_CAPTURE_BASE64_LENGTH:
+    if len(encoded) > limits.base64_chars:
         raise SubmissionError("The live page exceeds the screenshot limit.")
     try:
         compressed = base64.b64decode(encoded, validate=True)
-        if len(compressed) > MAX_LIVE_CAPTURE_BYTES:
+        if len(compressed) > limits.compressed_bytes:
             raise SubmissionError("The live page exceeds the screenshot limit.")
         with gzip.GzipFile(fileobj=BytesIO(compressed)) as stream:
-            document = stream.read(MAX_LIVE_CAPTURE_DOCUMENT_BYTES + 1)
+            document = stream.read(limits.document_bytes + 1)
     except (binascii.Error, EOFError, OSError, zlib.error) as error:
         raise SubmissionError("Invalid compressed live page.") from error
-    if len(document) > MAX_LIVE_CAPTURE_DOCUMENT_BYTES:
+    if len(document) > limits.document_bytes:
         raise SubmissionError("The live page exceeds the screenshot limit.")
     try:
         markup = document.decode("utf-8")
@@ -686,13 +915,13 @@ def _script_error(value: object) -> PageScriptError:
         _page_integer(row.get("line"), "error line", 0), _page_integer(row.get("column"), "error column", 0), at)
 
 
-def read_bug_page_state(value: object) -> BugPageState | None:
+def read_bug_page_state(value: object, url_chars: int) -> BugPageState | None:
     """Check the page state supplied by the Bug dialog."""
     if value is None:
         return None
     row = _mapping(value, "Page state")
     reported_url = row.get("url")
-    url = reported_url[:MAX_PAGE_URL_LENGTH] if isinstance(reported_url, str) else ""
+    url = reported_url[:url_chars] if isinstance(reported_url, str) else ""
     url = url.encode("utf-8", errors="replace").decode("utf-8")
     viewport = None
     if row.get("viewport") is not None:
@@ -726,17 +955,29 @@ def _read_notice(value: object) -> Notice:
     from_command = fields.get("from_command", False)
     if not isinstance(from_command, bool):
         raise SubmissionError("Invalid submission notice source.")
-    if isinstance(kind, str) and (kind == "feedback" or kind == "efficiency" or kind == "enhancement"):
-        return SubmissionNotice(kind, from_command)
-    return SubmissionNotice(read_kind(kind), from_command)
+    filing = fields.get("filing", NoCommandFiling.RECORDED)
+    if "filing" in fields and filing != NoCommandFiling.RECORDED:
+        if not from_command:
+            raise SubmissionError("Invalid command filing source.")
+        filing = read_command_filing(filing)
+    else:
+        filing = NoCommandFiling.RECORDED
+    if kind == "feedback":
+        return SubmissionNotice("feedback", from_command, filing)
+    if kind == "efficiency":
+        return SubmissionNotice("efficiency", from_command, filing)
+    if (listed := list_kind(kind)) is not None:
+        return SubmissionNotice(listed, from_command, filing)
+    return SubmissionNotice(read_kind(kind), from_command, filing)
 
 
-def read_request(value: object, *, has_capture: bool = False) -> NewItemRequest:
+def read_request(value: object, *, has_capture: bool = False, limits: NewItemLimits | None = None) -> NewItemRequest:
     """Decode the JSON fields for Send."""
+    limits = limits if limits is not None else read_new_item_limits()
     data = _mapping(value, "New item")
     page = _text(data.get("page", ""), "Console page", 32, allow_empty=True)
     kind_value = data.get("kind")
-    kind = "enhancement" if kind_value == "enhancement" else read_kind(kind_value)
+    kind = list_kind(kind_value) or read_kind(kind_value)
     notice = _read_notice(data.get("notice"))
     if isinstance(notice, SubmissionNotice):
         notice_kind = SubmissionKind.INVESTIGATION if notice.kind in ("feedback", "efficiency") else notice.kind
@@ -753,30 +994,33 @@ def read_request(value: object, *, has_capture: bool = False) -> NewItemRequest:
     assignment = _read_assignment(data.get("assignee_id"))
     if isinstance(assignment, ChosenAssignee) and page_recipient != PageRecipient.PRODUCER:
         raise SubmissionError("Select a producer for the assignee.")
+    mockup_first = data.get("mockup_first", True)
+    if not isinstance(mockup_first, bool):
+        raise SubmissionError("Invalid mockup choice.")
     try:
-        evidence = read_evidence(data.get("evidence"))
+        evidence = read_evidence(data.get("evidence"), limits.page_data)
     except SubmissionError:
         if not (page and has_capture):
             raise
         evidence = NoEvidence()
-    page_state = read_bug_page_state(data.get("page_state"))
+    page_state = read_bug_page_state(data.get("page_state"), limits.page_url_chars)
     if page_state is not None and (
             not page or kind != SubmissionKind.BUG or
             not (isinstance(evidence, PageDataEvidence) or isinstance(evidence, NoEvidence) and page_state.title)):
         raise SubmissionError("Send page state from a console Bug dialog.")
     if page_state is not None and len(json.dumps(
-            evidence_fields(evidence), ensure_ascii=False, separators=(",", ":")).encode()) > MAX_PAGE_DATA_BYTES:
+            evidence_fields(evidence), ensure_ascii=False, separators=(",", ":")).encode()) > limits.page_data.bytes:
         raise SubmissionError("The Bug page data exceeds its size limit.")
     images = tuple(
         PastedImage(_text(image.get("media_type"), "Image type", 32),
-                    _text(image.get("base64_data"), "Image data", max_base64_size()))
-        for entry in _entries(data.get("images"), "Images", MAX_IMAGES)
+                    _text(image.get("base64_data"), "Image data", limits.base64_image_chars))
+        for entry in _entries(data.get("images"), "Images", limits.images)
         for image in (_mapping(entry, "Image"),))
     return NewItemRequest(
         read_request_id(data.get("request_id")), kind,
         staff.StaffId(_text(data.get("recipient_id"), "Recipient ID", 128)),
-        _text(data.get("words"), "Your words", MAX_WORDS_LENGTH),
-        evidence, images, page, page_state, page_recipient, notice, assignment)
+        _text(data.get("words"), "Your words", limits.words_chars),
+        evidence, images, page, page_state, page_recipient, notice, assignment, mockup_first)
 
 
 def read_image_reference(value: object) -> ImageReference:
@@ -803,10 +1047,12 @@ def stored_submission(details: ReviewSubmission) -> dict[str, object]:
         _ = fields.pop("image_digests")
     if isinstance(details.notice, DefaultSubmissionNotice):
         _ = fields.pop("notice")
+    else:
+        fields["notice"] = details.notice.fields()
     _ = fields.pop("assignment")
     if isinstance(details.assignment, ChosenAssignee):
         fields["assignee_id"] = details.assignment.id
-    if details.page_state is None:
+    if isinstance(details.page_state, NoBugPageState):
         _ = fields.pop("page_state")
     if details.page_state_data is None:
         _ = fields.pop("page_state_data")
@@ -829,25 +1075,61 @@ def _read_capture_intent(value: object) -> DeferredCaptureIntent:
     draft = read_request_id(row.get("submitted_draft_id"))
     if not capture_key_matches_draft(key, draft):
         raise SubmissionError("The screenshot belongs to another draft.")
-    request = read_page_capture(row["request"]) if "request" in row else UnavailableCapture.UNAVAILABLE
+    request = (read_page_capture(row["request"], limits=read_saved_item_limits().capture)
+               if "request" in row else UnavailableCapture.UNAVAILABLE)
     return DeferredCaptureIntent(key, draft, request)
+
+
+_submission_settings: ContextVar[conf.ConfigRead] = ContextVar("saved_submission_settings")
+
+
+@contextmanager
+def saved_submission_settings(settings: conf.ConfigRead) -> Generator[None]:
+    """Use one set of validation settings for a batch of saved submissions."""
+    scope = _submission_settings.set(settings)
+    try:
+        yield
+    finally:
+        _submission_settings.reset(scope)
+
+
+def _saved_submission_upper_bound(key: str) -> int:
+    settings = _submission_settings.get(None)
+    if settings is None:
+        settings = conf.read("review_links")
+    return settings.whole_upper_bound(key)
 
 
 def read_submission(value: object) -> ReviewSubmission:
     row = _mapping(value, "Review submission")
-    images = tuple(read_image_reference(image) for image in _entries(row.get("images"), "Image references", MAX_IMAGES))
+    image_rows = row.get("images")
+    image_entries = () if image_rows in ((), []) else _entries(
+        image_rows, "Image references", _saved_submission_upper_bound("new_item.max_images"))
+    images = tuple(read_image_reference(image) for image in image_entries)
     image_ids = {image.id for image in images}
     image_digests: list[tuple[str, str]] = []
     for identity, digest in _mapping(row.get("image_digests", {}), "Image digests").items():
         if identity not in image_ids or not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
             raise SubmissionError("Invalid saved image digest.")
         image_digests.append((identity, digest))
-    page = _text(row.get("page", ""), "Console page", 32, allow_empty=True)
-    if page and page not in page_frame.OWNER_PAGES:
-        raise SubmissionError("Invalid page in Review submission.")
     data = read_evidence(row["page_state_data"]) if row.get("page_state_data") is not None else None
     if data is not None and not isinstance(data, PageDataEvidence):
         raise SubmissionError("Invalid page data in Review submission.")
+    revision = read_reply_wait_revision(row)
+    page_state: BugPageState | NoBugPageState = NoBugPageState()
+    if row.get("page_state") is not None:
+        url_chars = _saved_submission_upper_bound("new_item.max_page_url_chars")
+        page_state = read_bug_page_state(row["page_state"], url_chars) or NoBugPageState()
+    return ReviewSubmission(
+        read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
+        read_evidence(row.get("evidence")), images, page_state, data,
+        capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
+        reply_wait_revision=revision,
+        image_digests=tuple(image_digests),
+        notice=_read_notice(row.get("notice")), assignment=_read_assignment(row.get("assignee_id")))
+
+
+def read_reply_wait_revision(row: Mapping[str, object]) -> reply_proofs.ReplyWaitRevision:
     revision = row.get("reply_wait_revision", reply_proofs.INITIAL_REPLY_WAIT)
     if not isinstance(revision, str):
         raise SubmissionError("Invalid reply wait revision.")
@@ -857,14 +1139,15 @@ def read_submission(value: object) -> ReviewSubmission:
                 raise ValueError
         except ValueError:
             raise SubmissionError("Invalid reply wait revision.") from None
-    return ReviewSubmission(
-        read_request_id(row.get("request_id")), _text(row.get("request_digest"), "Request digest", 64),
-        read_evidence(row.get("evidence")), images,
-        page, read_bug_page_state(row.get("page_state")), data,
-        capture_intent=_read_capture_intent(row["capture_intent"]) if "capture_intent" in row else NoDeferredCapture.ABSENT,
-        reply_wait_revision=reply_proofs.ReplyWaitRevision(revision),
-        image_digests=tuple(image_digests),
-        notice=_read_notice(row.get("notice")), assignment=_read_assignment(row.get("assignee_id")))
+    return reply_proofs.ReplyWaitRevision(revision)
+
+
+def saved_submission_proof_identity(value: str, number: str) -> reply_proofs.SubmissionIdentity | None:
+    """Find the proof path without reading the saved submission evidence."""
+    if not value:
+        return None
+    row = _mapping(cast(object, json.loads(value)), "Review submission")
+    return reply_proofs.SubmissionIdentity(number, read_request_id(row.get("request_id")), read_reply_wait_revision(row))
 
 
 def decode_submission(value: str) -> SubmissionOrigin:
@@ -888,10 +1171,6 @@ def require_reply_token(details: SubmissionOrigin, token: str) -> None:
         raise SubmissionError("The reply token does not match this item.")
 
 
-def max_base64_size() -> int:
-    return 4 * math.ceil(MAX_IMAGE_BYTES / 3)
-
-
 def read_request_id(value: object) -> str:
     identity = _text(value, "Request ID", MAX_REQUEST_ID_LENGTH)
     if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", identity):
@@ -899,10 +1178,36 @@ def read_request_id(value: object) -> str:
     return identity
 
 
-def read_words(value: object, label: str, *, kind: SubmissionKind | Literal["enhancement"] | None = None) -> str:
-    """Check the user's words before adding the Enhancement prefix."""
-    words = _text(value, label, MAX_WORDS_LENGTH)
-    return f"Enhancement: {words.lstrip()}" if kind == "enhancement" else words
+def read_words(value: object, label: str, maximum: int | None = None, *,
+               kind: SubmissionKind | ListKind | None = None) -> str:
+    """Check the user's words before adding the Enhancement or Feature prefix."""
+    if maximum is None:
+        maximum = conf.read("review_links").whole_upper_bound("new_item.max_words_chars")
+    words = _text(value, label, maximum)
+    reported = report_list_kind(kind)
+    return f"{reported.capitalize()}: {words.lstrip()}" if reported is not None else words
+
+
+def submitted_title(words: str, kind: object) -> str:
+    """Read the title line before Review shortens it."""
+    title = next((line.strip() for line in words.splitlines() if line.strip()), "")
+    reported = report_list_kind(kind)
+    return f"{reported.capitalize()}: {title}" if title and reported is not None else title
+
+
+MOCKUP_FIRST = ("Mockup first: register one dark desktop picture for this item on the Mockups page. "
+                + "Build nothing before nate answers it.")
+NO_MOCKUP = "No mockup."
+
+
+def request_words(request: NewItemRequest, maximum: int, *, nate_requested: bool = True) -> str:
+    """Check the words, then add the type prefix and the mockup choice of a Bug, Enhancement or Feature."""
+    words = read_words(request.words, "Your words", maximum, kind=request.kind)
+    if request.kind != SubmissionKind.BUG and report_list_kind(request.kind) is None:
+        return words
+    if not request.mockup_first:
+        return f"{words.rstrip()}\n\n{NO_MOCKUP}"
+    return f"{words.rstrip()}\n\n{MOCKUP_FIRST}" if nate_requested else words
 
 
 def optional_feedback(words: str) -> str:
@@ -911,12 +1216,29 @@ def optional_feedback(words: str) -> str:
     return _text(words, "Your words", 10000) if words else ""
 
 
-ACTION_WORDS_HEADING = "\n\nNate's words:\n"
+NATE_AUTHOR = "Nate"
 
 
-def append_feedback(message: str, words: str) -> str:
-    """Add the words from the box to an action message."""
-    return message + ACTION_WORDS_HEADING + words if words.strip() else message
+def words_heading(author: str) -> str:
+    """Name who wrote the words, so an agent never reads the words of another agent as Nate's (List 5767)."""
+    return f"\n\n{author}'s words:\n"
+
+
+ACTION_WORDS_HEADING = words_heading(NATE_AUTHOR)
+
+
+def append_feedback(message: str, words: str, *, author: str = NATE_AUTHOR) -> str:
+    """Add the words from the box to an action message, under the name of their author."""
+    return message + words_heading(author) + words if words.strip() else message
+
+
+def filing_author(filing: CommandFiling | NoCommandFiling) -> str:
+    """Name the author of filed words: Nate, or the agent that filed its own words."""
+    if not isinstance(filing, CommandFiling) or filing.words is FilingWords.NATE:
+        return NATE_AUTHOR
+    if isinstance(filing.filer, SessionFiler):
+        return f"session {filing.filer.session_id}"
+    return staff.snapshot().page_name(filing.filer.staff_id, unavailable=filing.filer.staff_id)
 
 
 SCHEDULED_KIND = "scheduled"
@@ -975,40 +1297,51 @@ def read_scheduled_request(fields: dict[str, object]) -> ScheduledSubmission:
                                _read_assignment(fields.get("assignee_id")))
 
 
-_SPARKLES = """<!-- @license lucide-static v0.468.0 - ISC -->
-<svg aria-hidden="true" focusable="false" class="lucide lucide-sparkles"
-    xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"
-    fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-  <path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z" />
-  <path d="M20 3v4" />
-  <path d="M22 5h-4" />
-  <path d="M4 17v2" />
-  <path d="M5 18H3" />
-</svg>"""
-
 KINDS = ((SubmissionKind.BUG, "Bug", "bug"),
-         (SubmissionKind.QUESTION, "Question", "circle-help"),
-         ("feedback", "Feedback", "message-circle-question"),
-         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
-         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
          ("enhancement", "Enhancement", "sparkles"),
-         (SCHEDULED_KIND, "Scheduled", "clock-alert"))
+         ("feature", "Feature", "zap"),
+         (SubmissionKind.INVESTIGATION, "Investigation", "microscope"),
+         (SubmissionKind.PROPOSAL, "Proposal", "lamp"),
+         (SubmissionKind.QUESTION, "Question", "circle-help"),
+         (SCHEDULED_KIND, "Scheduled", "clock-alert"),
+         ("task", "Task", "list-checks"))
 
 
+NEW_ITEM_PATH = '/console/review/new-item'
+STUDIO_NEW_ITEM_PATH = '/console/studio/new-item'
+STUDIO_CARD_PATH = '/console/studio/card'
 def render() -> str:
+    return render_dialog(NEW_ITEM_PATH)
+
+
+def render_studio() -> str:
+    return render_dialog(STUDIO_NEW_ITEM_PATH)
+
+
+def render_unavailable_page() -> str:
+    return render_dialog(NEW_ITEM_PATH, studio_endpoint=STUDIO_NEW_ITEM_PATH)
+
+
+def render_dialog(endpoint: str, *, studio_endpoint: str = "") -> str:
     """Render the dialog for the page owner and Builds row buttons."""
+    settings = read_new_item_limits()
     chips = "".join(
-        f'<label class="new-item-chip" data-kind="{kind}"><input type="radio" name="kind" value="{kind}">'
-        + f'<span data-button-face>{_SPARKLES if icon == "sparkles" else page_frame.icon_svg(icon)}'
-        + f'<span data-kind-label>{label}</span></span></label>'
+        f'<label class="new-item-chip" data-kind="{kind}" title="{label}">'
+        + f'<input type="radio" name="kind" value="{kind}" aria-label="{label}">'
+        + f'<span data-button-face>{page_frame.icon_svg(icon)}</span></label>'
         for kind, label, icon in KINDS)
-    limits = json.dumps({"types": list(IMAGE_FORMATS), "images": MAX_IMAGES,
-                         "imageBytes": MAX_IMAGE_BYTES, "captureBytes": MAX_LIVE_CAPTURE_BYTES,
-                         "captureDocumentBytes": MAX_LIVE_CAPTURE_DOCUMENT_BYTES,
-                         "totalImageBytes": MAX_TOTAL_IMAGE_BYTES, "pageDataBytes": MAX_PAGE_DATA_BYTES,
-                         "pageRows": MAX_PAGE_ROWS, "pageSections": MAX_PAGE_SECTIONS,
-                         "sectionRows": MAX_PAGE_SECTION_ROWS,
-                         "pageUrlLength": MAX_PAGE_URL_LENGTH, "buildEvidence": BUILD_EVIDENCE_LIMITS})
+    limits = json.dumps({"types": list(IMAGE_FORMATS), "images": settings.images,
+                         "imageBytes": settings.image_bytes, "captureBytes": settings.capture.compressed_bytes,
+                         "captureDocumentBytes": settings.capture.document_bytes,
+                         "captureMaxWidth": settings.capture.max_width, "captureMaxHeight": settings.capture.max_height,
+                         "totalImageBytes": settings.total_image_bytes, "pageDataBytes": settings.page_data.bytes,
+                         "pageRows": settings.page_data.rows, "pageSections": settings.page_data.sections,
+                         "sectionRows": settings.page_data.section_rows,
+                         "pageUrlLength": settings.page_url_chars, "buildEvidence": BUILD_EVIDENCE_LIMITS,
+                         "resendMaxWaitSeconds": conf.read_or_repository(
+                             "review_links", missing_keys_from_repository=True).whole("new_item.max_resend_wait_seconds"),
+                         "requestTimeoutSeconds": conf.read_or_repository("review_links").whole(
+                             "page_request_timeout_seconds")})
     body = f'''
    <fieldset><legend>Type</legend><div class="new-item-chips">{chips}</div></fieldset>
    <fieldset data-recipient-group><legend>To</legend>
@@ -1022,21 +1355,29 @@ def render() -> str:
     <div class="page-state-box">
      <div class="route-steps">
       <div><strong>You</strong></div>{_ROUTE_ARROW}
-      <div><strong data-route-producer></strong><small>tracks it</small></div>{_ROUTE_ARROW}
       <div>
        <div class="route-assignment"><strong data-route-assignee></strong>
         <button type="button" data-route-change aria-expanded="false" hidden>Change {page_frame.icon_svg("chevron-down")}</button>
+        <fieldset class="route-assignees" id="new-item-assignees" data-assignees aria-label="Assignee" tabindex="-1" hidden>
+         <div data-assignee-menu>
+          <button type="button" class="route-assignee-option" data-other-assignees>Other studio personnel</button>
+         </div>
+         <div class="new-item-chips" data-assignee-personnel role="group" aria-label="Other studio personnel" hidden></div>
+        </fieldset>
        </div>
        <small data-route-assigned hidden>assigned</small>
       </div>
      </div>
-     <p data-route-copy aria-live="polite"></p>
-     <fieldset class="route-assignees" id="new-item-assignees" aria-label="Assignee" hidden>
-      <div class="new-item-chips" data-assignees></div>
-     </fieldset>
     </div>
    </section>
-   <textarea name="words" rows="4" maxlength="{MAX_WORDS_LENGTH}" aria-label="Your words"
+   <fieldset class="new-item-mockup" data-mockup hidden><legend>Mockup</legend>
+    <div class="new-item-chips">
+     <label class="new-item-chip"><input type="radio" name="mockup" value="first" checked><span data-button-face>Mockup first</span></label>
+     <label class="new-item-chip"><input type="radio" name="mockup" value="none"><span data-button-face>No mockup</span></label>
+    </div>
+    <p>You get a picture on the Mockups page before any build.</p>
+   </fieldset>
+   <textarea name="words" rows="4" maxlength="{settings.words_chars}" aria-label="Your words"
     placeholder="Type your words. You can paste an image." required></textarea>
    <p data-scheduled-help hidden>Enter the instruction. Then add <code>Start Mon Nov 30 09:00.</code>
     You can add <code>Repeat every 2 weeks on Monday and Thursday.</code></p>
@@ -1051,7 +1392,7 @@ def render() -> str:
      <input type="checkbox" name="include_page" checked><span>Include a screenshot</span>
     </label>
     <div class="capture-slot" data-capture-slot hidden>
-     <a data-shot target="_blank" rel="noopener" hidden>
+     <a data-shot data-image-zoom target="_blank" rel="noopener" hidden>
       <img alt="Screenshot of this page">
       <span>Open full size ↗</span>
      </a>
@@ -1083,8 +1424,11 @@ def render() -> str:
 '''
     dialog = page_frame.console_dialog('review-new-item', 'new-item-title', 'New item', body,
                                        footer=footer, form=True, body_class='new-item-body')
-    return (f'<style>{STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
-            f'<script>{page_frame.HELD_SEND_SCRIPT}{SCRIPT.replace("__LIMITS__", limits)}</script>')
+    script = (SCRIPT.replace("__LIMITS__", limits).replace("__NEW_ITEM_ENDPOINT__", json.dumps(endpoint))
+              .replace("__STUDIO_ENDPOINT__", json.dumps(studio_endpoint or endpoint))
+              .replace("__STUDIO_PLACE__", json.dumps(console_place_url("studio", ""))))
+    return (f'<style>{STYLE}{PASTE_IMAGE_PREVIEW_STYLE}{PAGE_STATE_STYLE}</style>{dialog}'
+            f'<script>{page_frame.HELD_SEND_SCRIPT}{script}</script>')
 
 
 _ROUTE_ARROW = ('<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" '
@@ -1108,15 +1452,27 @@ PAGE_STATE_STYLE = '''
 '''
 
 
+PASTE_IMAGE_PREVIEW_STYLE = '''
+.paste-image-preview{display:grid;grid-template-columns:auto auto;align-items:start;gap:5px}
+.paste-image-preview .paste-image-remove{display:grid;place-items:center;box-sizing:border-box;
+ width:28px;height:28px;min-width:28px;min-height:28px;margin:0;padding:0;
+ border:1px solid light-dark(#303030,#747474);border-radius:50%;font:18px/1 system-ui,sans-serif;
+ color:#fff;background:light-dark(#505050,#393939);cursor:pointer}
+.paste-image-preview .paste-image-remove:is(:hover,:focus-visible){background:light-dark(#303030,#555)}
+.paste-image-preview .paste-image-remove:focus-visible{outline:2px solid var(--accent,#5287d1);outline-offset:1px}
+'''
+
 STYLE = '''
 /* Keep the page at the same scroll position when a save adds a row. */
-:root:has(:is(#review-new-item,[data-new-item-draft])[open]) { overflow-anchor: none; }
-:is(#review-new-item,[data-new-item-draft]) button:where(:not([data-close])) { margin: 0; min-height: 0; font: inherit; cursor: pointer; }
+:root[data-new-item-open] { overflow-anchor: none; }
+:is(#review-new-item,[data-new-item-draft]) { --console-dialog-width-limit: 700px; }
+:is(#review-new-item,[data-new-item-draft]) button:where(:not([data-close], .paste-image-remove)) { margin: 0; min-height: 0; font: inherit; cursor: pointer; }
 :is(#review-new-item,[data-new-item-draft]) button:disabled { opacity: .55; cursor: default; }
-:is(#review-new-item,[data-new-item-draft]) button:focus-visible, :is(#review-new-item,[data-new-item-draft]) textarea:focus-visible,
+:is(#review-new-item,[data-new-item-draft]) button:where(:not(.paste-image-remove)):focus-visible,
+:is(#review-new-item,[data-new-item-draft]) textarea:focus-visible,
 :is(#review-new-item,[data-new-item-draft]) input:focus-visible + span { outline: 2px solid var(--accent, #3987e5); outline-offset: 2px; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-body {
- display: grid; align-content: start; gap: 18px;
+ display: grid; align-content: start; gap: 16px;
 }
 :is(#review-new-item,[data-new-item-draft]) fieldset { min-inline-size: 0; margin: 0; padding: 0; border: 0; }
 :is(#review-new-item,[data-new-item-draft]) legend, :is(#review-new-item,[data-new-item-draft]) h3 {
@@ -1134,19 +1490,20 @@ STYLE = '''
  border: 1px solid var(--line, #34332f); color: var(--ink-2, #c3c2b7);
  font-size: 14px; overflow-wrap: anywhere; cursor: pointer;
 }
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind] > span { min-height: 36px; }
+:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind]:has(input:focus-visible)::after {
+ content: attr(title) / ""; position: absolute; z-index: 1; inset-block-start: calc(100% + 3px);
+ inset-inline-start: 50%; transform: translateX(-50%); pointer-events: none;
+ padding: 6px 10px; border: 1px solid #a0a0a0; white-space: nowrap;
+ background: light-dark(#fff, #000); color: light-dark(#000, #fff); font: 13px/19px system-ui, sans-serif;
+}
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:checked + span,
 :is(#review-new-item,[data-new-item-draft]) button[type="submit"] {
  background: #2670c5; color: white; border-color: transparent;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip svg { width: 16px; height: 16px; flex: none; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="question"] { --item-icon: #af90ed; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="proposal"] { --item-icon: #ed7da9; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="investigation"] { --item-icon: #1cc1b5; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="bug"] { --item-icon: #ed876b; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="enhancement"] { --item-icon: #efbd63; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="scheduled"] { --item-icon: #4fd1d9; }
 :is(#review-new-item,[data-new-item-draft]) [data-scheduled-help] { margin: 0; color: var(--ink-2); }
-:is(#review-new-item,[data-new-item-draft]).scheduled-locked .new-item-chip:has(input:disabled:not(:checked)) > span { opacity: .55; cursor: default; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-chip input:not(:checked) + span svg { color: var(--item-icon); }
 :is(#review-new-item,[data-new-item-draft]) :is([data-recipients-status], [data-recipients-loading]) {
  margin: 0; color: var(--ink-2, #c3c2b7);
@@ -1162,26 +1519,66 @@ STYLE = '''
 }
 .new-item-route .route-steps {
  display: grid; gap: 8px;
- grid-template-columns: max-content minmax(16px, 1fr) minmax(0, 1.45fr) minmax(16px, 1fr) minmax(0, 2.8fr);
+ grid-template-columns: max-content 16px minmax(0, 1fr);
 }
 .new-item-route .route-steps strong { font-weight: 650; }
 .new-item-route .route-steps small:not([hidden]) { display: block; color: var(--ink-3); font-size: 12px; }
 .new-item-route .route-steps > svg { justify-self: center; width: 16px; height: 16px; margin-top: 3px; color: var(--ink-3); }
-.new-item-route .route-assignment { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 9px; }
+.new-item-route .route-assignment { position: relative; display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 9px; }
 :is(#review-new-item,[data-new-item-draft]) [data-route-change]:not([hidden]) {
  display: inline-flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none;
  color: var(--accent); font-size: 13px; text-decoration: underline; text-underline-offset: 2px;
 }
 .new-item-route [data-route-change] svg { width: 14px; height: 14px; transform: rotate(-90deg); }
 .new-item-route [data-route-change][aria-expanded="true"] svg { transform: none; }
-.new-item-route [data-route-copy] { margin: 10px 0 0; font-size: 14px; color: var(--ink-2); }
-:is(#review-new-item,[data-new-item-draft]) .route-assignees { margin-top: 12px; max-height: 12rem; overflow: auto; }
+.new-item-mockup p { margin: 8px 0 0; font-size: 13px; color: var(--ink-2); }
+.new-item-mockup:has(input[value="none"]:checked) p { display: none; }
+:is(#review-new-item,[data-new-item-draft]) .route-assignees {
+ position: absolute; z-index: 1; inset-inline-end: 0; inset-block-start: calc(100% + var(--assignee-gap, 6px));
+ inline-size: min(14rem, 65vw);
+ overflow: auto; overscroll-behavior: contain;
+ padding: 4px; border: 1px solid var(--line); border-radius: 8px;
+ background: var(--card); box-shadow: 0 8px 24px #0005;
+}
+:is(#review-new-item,[data-new-item-draft]) .route-assignees[data-above] {
+ inset-block-start: auto; inset-block-end: calc(100% + var(--assignee-gap, 6px));
+}
+.new-item-route .route-assignee-option {
+ display: flex; align-items: center; gap: 10px; min-height: 36px; padding: 6px 8px;
+ border-radius: 4px; cursor: pointer; font-size: 14px; overflow-wrap: anywhere;
+}
+:is(#review-new-item,[data-new-item-draft]) [data-other-assignees] {
+ width: 100%; min-height: 36px; padding: 6px 8px; border: 0; background: none;
+ color: var(--ink); font-size: 14px; text-align: start;
+}
+.new-item-route .route-assignee-option:is(:hover, :focus-within) { background: var(--bg); }
+:is(#review-new-item,[data-new-item-draft]) [data-other-assignees]:focus-visible { outline-offset: -2px; }
+:is(#review-new-item,[data-new-item-draft]) .route-assignees:has([data-assignee-personnel]:not([hidden])) {
+ inline-size: min(20rem, 65vw); padding: 8px;
+}
+:is(#review-new-item,[data-new-item-draft]) [data-assignee-personnel][hidden] { display: none; }
+:is(#review-new-item,[data-new-item-draft]) [data-assignee-personnel] .new-item-chip {
+ border: 1px solid var(--line); border-radius: 999px; padding: 7px 14px;
+ background: transparent; color: var(--ink-2); font-size: 14px; overflow-wrap: anywhere;
+}
+:is(#review-new-item,[data-new-item-draft]) [data-assignee-personnel] .new-item-chip[aria-pressed="true"] {
+ background: #2670c5; color: white; border-color: transparent;
+}
+.new-item-route .route-assignee-option:has(input:focus-visible) {
+ outline: 2px solid var(--accent); outline-offset: -2px;
+}
+:is(#review-new-item,[data-new-item-draft]) .route-assignee-option :is(input:focus-visible, input:focus-visible + span) {
+ outline: none;
+}
+.new-item-route .route-assignee-option input { flex: none; margin: 0; accent-color: var(--accent); }
+.new-item-route .route-assignee-option span { min-width: 0; }
 :is(#review-new-item,[data-new-item-draft]) [data-producer-hint] {
  align-self: center; margin-right: 4px; color: var(--ink-2); font-size: 13px;
 }
 :is(#review-new-item,[data-new-item-draft]) textarea {
  display: block; width: 100%; min-width: 0; margin: 0; padding: 10px 12px; resize: vertical;
  border: 1px solid var(--line, #34332f); border-radius: 8px;
+ min-height: calc(3 * 1.45em + 22px);
  background: var(--bg, #121211); color: inherit; font: 16px/1.45 system-ui, sans-serif;
 }
 :is(#review-new-item,[data-new-item-draft]) textarea::placeholder { color: var(--ink-3, #9a988f); }
@@ -1192,6 +1589,9 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .sent-details h4 { margin: 0 0 11px; }
 :is(#review-new-item,[data-new-item-draft]) [data-bug-page-state] { margin: 0 0 12px; padding: 0 0 12px; border-bottom: 1px solid var(--line); }
 :is(#review-new-item,[data-new-item-draft]) [data-bug-page-state] dd { min-width: 0; overflow-wrap: anywhere; }
+:is(#review-new-item,[data-new-item-draft]) [data-bug-page-state] .page-address {
+ white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 :is(#review-new-item,[data-new-item-draft]) .sent-details p { margin: 8px 0 0; font-size: 13px; color: var(--ink-2); }
 :is(#review-new-item,[data-new-item-draft]) .sent-details .new-item-page-capture { font-size: 14px; }
 :is(#review-new-item,[data-new-item-draft]) .sent-details .new-item-previews { margin-top: 10px; }
@@ -1236,7 +1636,7 @@ STYLE = '''
 :is(#review-new-item,[data-new-item-draft]) .new-item-tip p { margin: 3px 0; color: #c3c2b7; white-space: pre-wrap; }
 :is(#review-new-item,[data-new-item-draft]) .new-item-tip h4 { font-weight: 700; }
 :is(#review-new-item,[data-new-item-draft]) .capture-slot {
- position: relative; width: min(320px, 100%); aspect-ratio: 1440 / 1000; margin-top: 10px;
+ position: relative; width: min(240px, 100%); height: 104px; margin-top: 10px;
  overflow: hidden; background: var(--card); border-radius: 7px; border: 1px solid var(--line);
 }
 :is(#review-new-item,[data-new-item-draft]) .capture-slot a, :is(#review-new-item,[data-new-item-draft]) [data-taking] { position: absolute; inset: 0; }
@@ -1247,21 +1647,18 @@ STYLE = '''
 }
 :is(#review-new-item,[data-new-item-draft]) .capture-slot a:is(:hover, :focus-visible) span { border-color: var(--accent); }
 :is(#review-new-item,[data-new-item-draft]) [data-taking]:not([hidden]) {
- display: flex; justify-content: center; align-items: center; gap: 9px; color: var(--ink-2); font-size: 14px;
+ display: flex; justify-content: center; align-items: center; gap: 9px; padding: 10px; color: var(--ink-2); font-size: 13px;
 }
 :is(#review-new-item,[data-new-item-draft]) .capture-spinner {
  width: 14px; height: 14px; border: 2px solid var(--line);
  border-top-color: var(--accent); border-right-color: var(--accent); border-radius: 50%;
 }
 :is(#review-new-item,[data-new-item-draft]) .new-item-previews:not([hidden]) { display: flex; flex-wrap: wrap; gap: 8px; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-preview {
- position: relative; border: 1px solid var(--line, #34332f); border-radius: 7px;
- max-width: 100%; background: var(--bg, #121211);
-}
-:is(#review-new-item,[data-new-item-draft]) .new-item-preview img { display: block; width: 145px; height: 80px; object-fit: contain; }
-:is(#review-new-item,[data-new-item-draft]) .new-item-preview button {
- position: absolute; top: 3px; right: 3px; width: 28px; height: 28px; padding: 0;
- border: 1px solid #6c6b66; border-radius: 5px; background: #1a1a19; color: #f0efec;
+:is(#review-new-item,[data-new-item-draft]) .new-item-preview { max-width: 100%; }
+:is(#review-new-item,[data-new-item-draft]) .new-item-preview img {
+ display: block; width: 145px; height: 80px; object-fit: contain;
+ outline: 1px solid var(--line, #34332f); outline-offset: -1px; border-radius: 7px;
+ background: var(--bg, #121211);
 }
 :is(#review-new-item,[data-new-item-draft]) footer { padding-block: 0 20px; }
 :is(#review-new-item,[data-new-item-draft]) footer > div:not([hidden]) {
@@ -1281,11 +1678,13 @@ STYLE = '''
  :is(#review-new-item,[data-new-item-draft]) footer { padding-bottom: 14px; }
  :is(#review-new-item,[data-new-item-draft]) .new-item-body { gap: 14px; }
 }
-'''
+''' + "".join(f':is(#review-new-item,[data-new-item-draft]) .new-item-chip[data-kind="{kind}"] {{ --item-icon: {color}; }}\n'
+          for kind, (_, color) in page_frame.ITEM_TYPE_STYLES.items() if kind != "task")
 
 
 SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
- const endpoint = '/console/review/new-item';
+ const endpoint = __NEW_ITEM_ENDPOINT__;
+ const studioEndpoint = __STUDIO_ENDPOINT__;
  const limits = __LIMITS__;
  const original = document.querySelector('#review-new-item');
  const template = original.cloneNode(true);
@@ -1294,11 +1693,20 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
  const listDraftPrefix = listSendKey + '.';
  const listStatePrefix = listDraftPrefix + 'state.';
  const browserDraftId = /^(?:r6|s1)-[0-9a-f]{32}$/;
+ const editKey = source => 'console.new-item.edit.' + source;
+ function storedEdit(source) {
+  try {
+   return JSON.parse(sessionStorage.getItem(editKey(source)));
+  } catch (_) { return null; }
+ }
  const submittedKey = 'console.new-item.submitted';
  const submittedPrefix = submittedKey + '.';
  const reportDraftPrefix = source => 'console.report.pending-send.' + source + '.';
- const isReportKind = kind => kind === 'bug' || kind === 'enhancement';
+ const isReportKind = kind => kind === 'bug' || kind === 'enhancement' || kind === 'feature';
  let nextDraft = 0;
+ // The frames of one tab share the stored drafts. Each live Send has its ID here, so no other frame sends it again.
+ let liveSends = new Set();
+ try { liveSends = window.top.newItemLiveSends ||= new window.top.Set(); } catch (_) {}
 
  function storedListDraft() {
   try {
@@ -1348,7 +1756,212 @@ SCRIPT = page_frame.ACTION_STATUS_SCRIPT + r'''(() => {
   return null;
  }
 
+ function node(tag, text = '', css = '') {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  if (css) element.className = css;
+  return element;
+ }
+
+ function radioChoice(name, choice, selected, className) {
+  const label = node('label', '', className), input = node('input');
+  input.type = 'radio';
+  input.name = name;
+  input.value = choice.id;
+  input.checked = choice.id === selected;
+  const face = node('span', choice.label || choice.name);
+  face.setAttribute('data-button-face', '');
+  label.append(input, face);
+  return label;
+ }
+
+ function assignmentChoices(data) {
+  return [...new Map([...data.recipients, ...data.assignees].map(choice => [choice.id, choice])).values()];
+ }
+
+ function bindAssignee(dialog, body, choose) {
+  const route = dialog.querySelector('[data-route]'), changeAssignee = dialog.querySelector('[data-route-change]');
+  let assignees, pageAssignee;
+  const routeAssignee = route.querySelector('[data-route-assignee]');
+  const routeAssigned = route.querySelector('[data-route-assigned]');
+  const assigneeGroup = route.querySelector('[data-assignees]');
+  const assigneeMenu = assigneeGroup.querySelector('[data-assignee-menu]');
+  const otherAssignees = assigneeMenu.querySelector('[data-other-assignees]');
+  const personnel = assigneeGroup.querySelector('[data-assignee-personnel]');
+  const assignment = changeAssignee.parentElement;
+  const assigneeMenuResize = new ResizeObserver(placeAssigneeChoices);
+  changeAssignee.setAttribute('aria-controls', assigneeGroup.id);
+
+  function setChoices(people, pageRole, selectedAssignee) {
+   assignees = people;
+   pageAssignee = pageRole?.id || '';
+   const choices = assignees ? [{id:'', name:'None'}] : [];
+   if (pageRole) choices.push(pageRole);
+   assigneeMenu.replaceChildren(...choices.map(choice =>
+    radioChoice('assignee_id', choice, selectedAssignee ?? '', 'route-assignee-option')), otherAssignees);
+  }
+
+  function placeAssigneeChoices() {
+   if (assigneeGroup.hidden) return;
+   const anchor = assignment.getBoundingClientRect(), bounds = body.getBoundingClientRect(), gap = 6;
+   const top = bounds.top + gap, bottom = bounds.bottom - gap;
+   const aboveEdge = Math.min(anchor.top - gap, bottom), belowEdge = Math.max(anchor.bottom + gap, top);
+   const above = Math.max(0, aboveEdge - top), below = Math.max(0, bottom - belowEdge);
+   const scrollTop = assigneeGroup.scrollTop;
+   assigneeGroup.style.maxBlockSize = '';
+   const preferred = assigneeGroup.getBoundingClientRect().height;
+   const opensAbove = below < preferred && above > below;
+   assigneeGroup.toggleAttribute('data-above', opensAbove);
+   assigneeGroup.style.setProperty('--assignee-gap', `${opensAbove ? anchor.top - aboveEdge : belowEdge - anchor.bottom}px`);
+   assigneeGroup.style.maxBlockSize = `${opensAbove ? above : below}px`;
+   assigneeGroup.scrollTop = scrollTop;
+   if (!personnel.hidden) {
+    const focused = document.activeElement;
+    const chip = personnel.contains(focused) ? focused : personnel.querySelector('button[aria-pressed="true"]');
+    if (chip) revealAssigneeChoice(chip);
+   }
+  }
+
+  function showAssigneeChoices(open) {
+   if (open === !assigneeGroup.hidden) return;
+   changeAssignee.setAttribute('aria-expanded', String(open));
+   assigneeGroup.hidden = !open;
+   if (open) {
+    placeAssigneeChoices();
+    assigneeMenuResize.observe(body);
+    assigneeMenuResize.observe(assignment);
+   } else {
+    assigneeMenuResize.disconnect();
+    personnel.hidden = true;
+    assigneeMenu.hidden = false;
+   }
+  }
+
+  function revealAssigneeChoice(choice) {
+   const top = assigneeGroup.getBoundingClientRect().top + assigneeGroup.clientTop;
+   const bottom = top + assigneeGroup.clientHeight;
+   const row = choice.getBoundingClientRect();
+   if (row.bottom > bottom) assigneeGroup.scrollTop += Math.ceil(row.bottom - bottom);
+   else if (row.top < top) assigneeGroup.scrollTop += Math.floor(row.top - top);
+  }
+
+  function showStudioPersonnel() {
+   const alphabetical = new Intl.Collator(undefined, {sensitivity: 'base'});
+   const ordered = [...assignees].sort((a, b) => alphabetical.compare(a.name, b.name));
+   const chips = ordered.map(choice => {
+    const chip = node('button', choice.label || choice.name, 'new-item-chip');
+    chip.type = 'button';
+    chip.value = choice.id;
+    chip.setAttribute('aria-pressed', String(choice.id === pageAssignee));
+    return chip;
+   });
+   personnel.replaceChildren(...chips);
+   personnel.hidden = false;
+   const firstFocus = chips.find(chip => chip.value === pageAssignee) || chips[0];
+   firstFocus.focus({preventScroll: true});
+   assigneeMenu.hidden = true;
+   assigneeGroup.scrollTop = 0;
+   placeAssigneeChoices();
+  }
+
+  function closeAssigneeChoices() {
+   showAssigneeChoices(false);
+   changeAssignee.focus({preventScroll: true});
+  }
+
+  function showRoute(producer, selectedAssignee, task) {
+   route.hidden = !assignees;
+   if (route.hidden) return;
+   for (const input of assigneeMenu.querySelectorAll('input'))
+    input.checked = input.value === (selectedAssignee ?? '');
+   const assignee = assignees.find(choice => choice.id === selectedAssignee);
+   const subject = producer?.label || producer?.name || 'The producer';
+   // List 1114: the owner of a Task does it, so a Task has no "assigns it" step.
+   routeAssignee.textContent = assignee?.label || assignee?.name || (task ? subject : subject + ' assigns it');
+   routeAssigned.textContent = task ? 'does it' : 'assigned';
+   routeAssigned.hidden = !assignee && !task;
+   changeAssignee.hidden = !producer || !assignees.length;
+   if (changeAssignee.hidden) showAssigneeChoices(false);
+  }
+
+  body.addEventListener('scroll', placeAssigneeChoices);
+  assignment.addEventListener('mousedown', event => {
+   if (!assigneeGroup.hidden && event.button === 0 &&
+       (changeAssignee.contains(event.target) || event.target.closest('label.route-assignee-option') &&
+        !event.target.matches('input'))) event.preventDefault();
+  });
+  changeAssignee.addEventListener('click', () => {
+   if (!assigneeGroup.hidden) {
+    closeAssigneeChoices();
+    return;
+   }
+   showAssigneeChoices(true);
+   const selected = assigneeMenu.querySelector('input:checked');
+   assigneeGroup.scrollTop = 0;
+   (selected || otherAssignees).focus({preventScroll: true});
+   revealAssigneeChoice(selected ? selected.labels[0] : otherAssignees);
+  });
+  otherAssignees.addEventListener('click', showStudioPersonnel);
+  personnel.addEventListener('click', event => {
+   const chip = event.target.closest('button');
+   if (!chip) return;
+   closeAssigneeChoices();
+   choose(chip.value);
+  });
+  assigneeGroup.addEventListener('focusout', event => {
+   if (!assigneeGroup.contains(event.relatedTarget)) showAssigneeChoices(false);
+  });
+  assigneeGroup.addEventListener('click', event => {
+   if (event.target.matches('input')) closeAssigneeChoices();
+  });
+  assigneeGroup.addEventListener('keydown', event => {
+   if (event.key !== 'Enter' || !event.target.matches('input[name="assignee_id"]')) return;
+   event.preventDefault();
+   event.target.click();
+  });
+  dialog.addEventListener('keydown', event => {
+   if (event.key !== 'Escape' || assigneeGroup.hidden) return;
+   event.preventDefault();
+   event.stopPropagation();
+   closeAssigneeChoices();
+  });
+  dialog.addEventListener('click', event => {
+   if (!assigneeGroup.hidden && !changeAssignee.contains(event.target) && !assigneeGroup.contains(event.target))
+    showAssigneeChoices(false);
+  });
+  return {setChoices, showRoute, showAssigneeChoices, closeAssigneeChoices};
+ }
+
+ let taskRouteNumber = 0;
+ window.bindTaskAssignment = (panel, data) => {
+  const route = template.querySelector('[data-route]').cloneNode(true);
+  const box = panel.querySelector('[data-task-assignment]');
+  const id = 'task-' + ++taskRouteNumber;
+  route.querySelector('h3').id = 'route-' + id;
+  route.setAttribute('aria-labelledby', 'route-' + id);
+  route.querySelector('[data-assignees]').id = 'assignees-' + id;
+  box.prepend(route);
+  const people = assignmentChoices(data);
+  const producer = data.recipients.find(person => person.id === data.producer.id) || data.producer;
+  const owner = people.find(person => person.id === data.owner);
+  const picker = bindAssignee(box, panel, choose);
+  function choose(value) {
+   box.dataset.assignee = value || producer.id;
+   picker.showRoute(producer, value, true);
+  }
+  picker.setChoices(people, owner, data.owner);
+  route.addEventListener('change', event => choose(event.target.value));
+  choose(data.owner);
+  if (!owner) route.querySelector('[data-route-assignee]').textContent = data.ownerName;
+  return picker;
+ };
+
 function bindDraft(dialog, fresh = false) {
+ const syncNewItemOpen = trackDialogRoot(dialog, 'data-new-item-open');
+ function showDialog() {
+  dialog.showModal();
+  syncNewItemOpen();
+ }
  const heading = dialog.querySelector('h2');
  heading.tabIndex = -1;
  const form = dialog.querySelector('form'), body = dialog.querySelector('.new-item-body');
@@ -1359,10 +1972,13 @@ function bindDraft(dialog, fresh = false) {
  const ownerReason = dialog.querySelector('[data-owner-reason]');
  const ownerReasonText = ownerReason.querySelector('span');
  const route = dialog.querySelector('[data-route]'), changeAssignee = dialog.querySelector('[data-route-change]');
- const routeProducer = route.querySelector('[data-route-producer]'), routeAssignee = route.querySelector('[data-route-assignee]');
- const routeAssigned = route.querySelector('[data-route-assigned]'), routeCopy = route.querySelector('[data-route-copy]');
- const assigneeChips = route.querySelector('[data-assignees]'), assigneeGroup = assigneeChips.closest('fieldset');
- changeAssignee.setAttribute('aria-controls', assigneeGroup.id);
+ const mockup = dialog.querySelector('[data-mockup]');
+ const picker = bindAssignee(dialog, body, value => {
+  selectedAssignee = value;
+  storeListDraft();
+  editDraft();
+ });
+ const {showAssigneeChoices} = picker;
  const words = form.elements.words, previews = dialog.querySelector('[data-previews]');
  const wordsPlaceholder = words.placeholder;
  const includePage = form.elements.include_page, sentDetails = dialog.querySelector('[data-sent-details]');
@@ -1382,32 +1998,27 @@ function bindDraft(dialog, fresh = false) {
  const kindInputs = [...form.querySelectorAll('input[name="kind"]')];
  const sendNotice = dialog.querySelector('[data-send-disabled]');
  const confirmation = dialog.querySelector('[data-saved-confirmation]'), done = dialog.querySelector('[data-done]');
- const closeButton = dialog.querySelector('[data-close]');
+ const closeButton = dialog.querySelector('[data-close]'), cancelButton = dialog.querySelector('[data-cancel]');
  const sendControls = dialog.querySelector('[data-send-controls]'), savedControls = done.parentElement;
  const producerHint = dialog.querySelector('[data-producer-hint]');
- const fields = [...form.querySelectorAll('fieldset'), changeAssignee, words, includePage, closeButton,
-                 dialog.querySelector('[data-cancel]')];
+ const fields = [...form.querySelectorAll('fieldset'), changeAssignee, words, includePage, closeButton, cancelButton];
  let launcher, opening, token, recipients, images = [], sending = false;
- let draftId, keepDraft = false, ownerPage = '', launcherPage = '';
+ let draftId, keepDraft = false, ownerPage = '', launcherPage = '', rowRecipientPage = '';
  const isListPage = (page = ownerPage) => page === 'studio' || page === 'list';
+ const newItemEndpoint = (page = ownerPage) => isListPage(page) ? studioEndpoint : endpoint;
  // Null means the user must choose again. An empty string means the page has no default.
  let selectedRecipient = '';
  let pageOwner = '';
- let assignees, selectedAssignee = null;
- let captureSession, pageContext, savedItem, laterDraft, laterBase;
+ let assignees, selectedAssignee = null, pageAssignee = '';
+ let captureSession, pageContext, savedItem;
  let awaitingEarlierSend = false, awaitingNativeRecovery = false, submittedDraft;
  let separateFromNativeDraft = false, nativeListEdit, separateListEdit;
- let draftDatabase, submittedStorageKey;
+ let draftDatabase, submittedStorageKey, imageKey;
+ // A Send without a clear answer goes again by itself until the server confirms it or the user cancels it.
+ const resend = {active: false, waits: 0, timer: 0, canceled: false};
  let pageCapture = {status: 'unavailable'};
 
  let source = '', evidence = {kind: 'none'}, tipPreview = null;
-
- function node(tag, text = '', css = '') {
-  const element = document.createElement(tag);
-  element.textContent = text;
-  if (css) element.className = css;
-  return element;
- }
 
  function captionAndValue(label, value) {
   const row = node('div');
@@ -1474,10 +2085,6 @@ function bindDraft(dialog, fresh = false) {
   return submittedDraft?.mode === 'retry' || submittedDraft?.mode === 'screenshot-expired';
  }
 
- function isEditingLater() {
-  return submittedDraft?.mode === 'edit-later';
- }
-
  function pendingPayload() {
   if (isRecovering()) return submittedDraft.payload;
  }
@@ -1492,25 +2099,24 @@ function bindDraft(dialog, fresh = false) {
   const recipient = recipientChips.querySelector('input:checked');
   const scheduled = isScheduled();
   const recovering = isRecovering();
-  const locked = recovering || (scheduled && !!savedItem);
-  dialog.classList.toggle('scheduled-locked', scheduled && locked);
-  words.readOnly = locked;
-  includePage.disabled = sending || locked;
-  changeAssignee.disabled = sending || locked;
-  for (const button of previews.querySelectorAll('button')) button.disabled = sending || locked;
-  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || locked;
+  words.readOnly = recovering;
+  includePage.disabled = sending || recovering;
+  changeAssignee.disabled = sending || recovering;
+  if (changeAssignee.disabled) showAssigneeChoices(false);
+  for (const button of previews.querySelectorAll('button')) button.disabled = sending || recovering;
+  for (const fieldset of form.querySelectorAll('fieldset')) fieldset.disabled = sending || recovering;
   send.textContent = sending ? 'Sending…' : recovering ? 'Retry' : 'Send';
-  laterButton.hidden = !canEditSeparateListDraft() && !['retry', 'edit-later'].includes(submittedDraft?.mode);
+  laterButton.hidden = !canEditSeparateListDraft();
   laterButton.disabled = sending;
-  laterButton.textContent = isEditingLater() ? 'Return to Retry' : 'Edit a separate draft';
   sentDetails.hidden = scheduled;
-  scheduledHelp.hidden = !scheduled || !!savedItem;
+  mockup.hidden = !isReportKind(form.elements.kind.value);
+  scheduledHelp.hidden = !scheduled;
   words.placeholder = scheduled ? 'Enter the instruction, start time, and repeat.' : wordsPlaceholder;
   for (const input of kindInputs) {
-   input.disabled = sending || locked || !!savedItem ||
-     (input.value === 'scheduled' && awaitingEarlierSend && !isEditingLater());
+   input.disabled = sending || recovering || !!savedItem ||
+     (input.value === 'scheduled' && awaitingEarlierSend);
   }
-  send.disabled = !!savedItem || sending || !token || isEditingLater() || submittedDraft?.mode === 'screenshot-expired' ||
+  send.disabled = !!savedItem || sending || !token || submittedDraft?.mode === 'screenshot-expired' ||
     (scheduled && awaitingEarlierSend && !recovering) ||
     (!pendingPayload() && (!recipient || !words.value.trim() || words.value.length > words.maxLength));
   renewButton.disabled = sending || !token || !canCapturePage();
@@ -1520,40 +2126,9 @@ function bindDraft(dialog, fresh = false) {
   else send.setAttribute('aria-describedby', producerHint.id);
  }
 
- function choiceChip(name, choice, selected) {
-  const chip = node('label', '', 'new-item-chip'), input = node('input');
-  input.type = 'radio';
-  input.name = name;
-  input.value = choice.id;
-  input.checked = choice.id === selected;
-  const face = node('span', choice.name);
-  face.setAttribute('data-button-face', '');
-  chip.append(input, face);
-  return chip;
- }
-
- function showAssigneeChoices(open) {
-  changeAssignee.setAttribute('aria-expanded', String(open));
-  assigneeGroup.hidden = !open;
- }
-
  function showRoute() {
-  route.hidden = !assignees;
-  if (route.hidden) return;
-  for (const input of assigneeChips.querySelectorAll('input'))
-   input.checked = input.value === (selectedAssignee ?? '');
-  const producer = recipients.find(choice => choice.id === selectedRecipient);
-  const assignee = assignees.find(choice => choice.id === selectedAssignee);
-  const kind = form.elements.kind.value || 'item';
-  const subject = producer?.name || 'The producer';
-  routeProducer.textContent = producer?.name || 'a producer';
-  routeAssignee.textContent = assignee?.name || subject + ' assigns it';
-  routeAssigned.hidden = !assignee;
-  changeAssignee.hidden = !producer || !assignees.length;
-  if (changeAssignee.hidden) showAssigneeChoices(false);
-  routeCopy.textContent = producer && assignee
-   ? subject + ' tracks this ' + kind + ' and gives it to ' + assignee.name + '.'
-   : subject + ' tracks this ' + kind + ' and assigns it.';
+  picker.showRoute(recipients?.find(choice => choice.id === selectedRecipient), selectedAssignee,
+                   form.elements.kind.value === 'task');
  }
 
  function showRecipients() {
@@ -1570,7 +2145,7 @@ function bindDraft(dialog, fresh = false) {
   }
   recipientChips.replaceChildren();
   for (const recipient of available)
-   recipientChips.append(choiceChip('recipient_id', recipient, selectedRecipient));
+   recipientChips.append(radioChoice('recipient_id', recipient, selectedRecipient, 'new-item-chip'));
   showActionFailure(recipientStatus, selectedRecipient === null
    ? (assignees ? 'The producer you chose is unavailable.' : 'The recipient you chose is not available. Choose a recipient.')
    : available.length ? '' : (assignees ? 'No producers are available.' : 'No recipients are available.'));
@@ -1589,8 +2164,8 @@ function bindDraft(dialog, fresh = false) {
   if (sending || isRecovering()) return;
   if (event?.target.name === 'kind') {
    discardCapture();
-   if (!awaitingNativeRecovery || isEditingLater()) {
-    if (!awaitingEarlierSend && !isEditingLater()) forgetListDraft();
+   if (!awaitingNativeRecovery) {
+    if (!awaitingEarlierSend) forgetListDraft();
     draftId = undefined;
    }
    ensureDraftId();
@@ -1614,6 +2189,7 @@ function bindDraft(dialog, fresh = false) {
   showSentDetails();
   setError('');
   updateSend();
+  saveEdit();
  }
 
  function removeImage(image) {
@@ -1621,6 +2197,7 @@ function bindDraft(dialog, fresh = false) {
   images = images.filter(entry => entry !== image);
   URL.revokeObjectURL(image.url);
   image.row.remove();
+  saveImages();
   previews.hidden = images.length === 0;
   (next?.querySelector('button') || words).focus();
   editDraft();
@@ -1637,19 +2214,21 @@ function bindDraft(dialog, fresh = false) {
   }
   if (images.length + files.length > limits.images || total > limits.totalImageBytes ||
       files.some(file => !file.size || file.size > limits.imageBytes)) {
-   showActionFailure(error, 'Paste up to four images, at most 5 MiB each and 12 MiB total.'); return;
+   setError(`Paste up to ${limits.images} images, at most ${limits.imageBytes} bytes each and ${limits.totalImageBytes} bytes total.`);
+   return;
   }
   addImagePreviews(files);
+  saveImages();
   editDraft();
  });
 
  function addImagePreviews(files) {
   for (const file of files) {
-   const row = node('div', '', 'new-item-preview'), photo = node('img');
+   const row = node('div', '', 'new-item-preview paste-image-preview'), photo = node('img');
    const url = URL.createObjectURL(file);
    photo.src = url;
    photo.alt = 'Pasted image';
-   const remove = node('button', '×');
+   const remove = node('button', '×', 'paste-image-remove');
    remove.type = 'button';
    remove.setAttribute('aria-label', 'Remove pasted image');
    const image = {file, row, url};
@@ -1679,8 +2258,15 @@ function bindDraft(dialog, fresh = false) {
   });
  }
 
+ function filingLabel(data, text) {
+  if (Number.isInteger(data.list_number) && data.list_number > 0) return 'List item ' + data.list_number;
+  if (/^L[1-9][0-9]*$/.test(data.id)) return 'List item ' + data.id.slice(1);
+  const title = data.title || text.trim().split(/[\r\n]/, 1)[0];
+  return '“' + clip(title, 120) + '”';
+ }
+
  function listFilingSkipped(data) {
-  // New item receipts have a Review version. A receipt without a List number saved only the Review item.
+  // A receipt with a version and no List number confirms only the record save.
   return typeof data.version === 'string' && (!Number.isInteger(data.list_number) || data.list_number < 1);
  }
 
@@ -1688,12 +2274,15 @@ function bindDraft(dialog, fresh = false) {
   const data = await response.json().catch(() => null);
   if (!response.ok || !data) {
    const failure = new Error(data?.error || data?.reason || fallback);
-   failure.definiteRefusal = response.status >= 400 && response.status < 500 && data?.code !== 'draft_pending';
+   // The server keeps a held result for a limited time and then answers 404. The save is not known then.
+   failure.definiteRefusal = response.status >= 400 && response.status < 500 && response.status !== 404 &&
+     data?.code !== 'draft_pending';
    failure.staleToken = response.status === 403 && data?.code === 'stale_token';
    failure.screenshotExpired = response.status === 409 && data?.code === 'screenshot_expired';
    if (response.status === 409 && data?.code === 'already_filed' &&
        typeof data.id === 'string' && /^[QPIL][1-9][0-9]*$/.test(data.id)) {
-    failure.filedId = data.id;
+    failure.filed = data;
+    failure.filedLabel = filingLabel(data, submittedDraft?.payload.words ?? words.value);
     failure.listFilingSkipped = listFilingSkipped(data);
    }
    throw failure;
@@ -1701,8 +2290,9 @@ function bindDraft(dialog, fresh = false) {
   return data;
  }
 
- async function loadOptions(signal, page = ownerPage) {
-  const path = page ? endpoint + '?' + new URLSearchParams({page}) : endpoint;
+ async function loadOptions(signal, page = rowRecipientPage || ownerPage) {
+  const route = newItemEndpoint();
+  const path = page ? route + '?' + new URLSearchParams({page}) : route;
   const response = await fetch(path, {cache: 'no-store', signal, headers: {'X-New-Item-Route': 'producer'}});
   const data = await responseData(response, 'Could not load recipients.');
   if (!Array.isArray(data.recipients) || typeof data.token !== 'string' || (!data.token && !data.send_disabled)) {
@@ -1711,41 +2301,88 @@ function bindDraft(dialog, fresh = false) {
   return data;
  }
 
- function setOptions(data, newDraft = false, recipientName = '') {
+ async function draftIsFiled(id, signal) {
+  if (!id) return false;
+  try {
+   const path = newItemEndpoint() + '?' + new URLSearchParams({request_id: id});
+   const deadline = AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
+   const response = await fetch(path, {cache: 'no-store', signal: AbortSignal.any([signal, deadline]),
+                                       headers: {'X-New-Item-Route': 'producer'}});
+   return response.ok && (await response.json())?.filed === true;
+  } catch (_) {
+   return false;
+  }
+ }
+
+ function setOptions(data, newDraft = false) {
   token = data.token;
   sendNotice.textContent = data.send_disabled || '';
   sendNotice.hidden = !data.send_disabled;
   includePage.closest('label').hidden = !pageContext || !sendNotice.hidden;
   recipients = data.recipients;
-  assignees = ownerPage && Array.isArray(data.assignees) ? data.assignees : null;
+  assignees = ownerPage && Array.isArray(data.assignees) ? assignmentChoices(data) : null;
+  const pageRole = assignees?.find(choice => choice.id === data.page_assignee);
+  pageAssignee = pageRole?.id || '';
   pageOwner = data.page_owner || '';
-  ownerReasonText.textContent = data.page_owner_reason || '';
+  ownerReasonText.textContent = (rowRecipientPage ? data.row_recipient_reason : data.page_owner_reason) || '';
   if (newDraft) {
-   selectedRecipient = ownerPage ? pageOwner : recipients.find(recipient => recipient.name === recipientName)?.id || '';
-   selectedAssignee = assignees ? data.page_assignee || null : null;
+   selectedRecipient = pageOwner;
+   selectedAssignee = pageAssignee || null;
   }
   if (assignees && selectedAssignee !== null && !assignees.some(choice => choice.id === selectedAssignee))
    selectedAssignee = null;
-  const choices = assignees ? [{id:'', name:'None'}, ...assignees] : [];
-  assigneeChips.replaceChildren(...choices.map(choice => choiceChip('assignee_id', choice, selectedAssignee ?? '')));
+  picker.setChoices(assignees, pageRole, selectedAssignee);
   showRecipients();
   showRoute();
   updateSend();
  }
 
- function listFilingReceipt({list_number: number, list_owner: owner, list_producer: producer}) {
-  if (!Number.isInteger(number) || number < 1) return '';
-  const item = 'List item ' + number + '.';
-  return typeof owner === 'string' && typeof producer === 'string'
-   ? item + ' Owner ' + owner + '. Producer ' + producer + '.' : item;
+ function studioReceiptUrl(item) {
+  return typeof item?.list_url === 'string' &&
+   item.list_url.startsWith(''' + json.dumps(page_frame.STUDIO_PAGE_PATH + "#") + r''')
+   ? __STUDIO_PLACE__ + encodeURIComponent(item.list_url) : '';
  }
 
- async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId} = {}) {
+ function listFilingReceipt(item) {
+  if (/^L[1-9][0-9]*$/.test(item.id)) {
+   return [item.receipt || 'Saved List item ' + item.id.slice(1) + '.',
+           ...(Array.isArray(item.readback) ? item.readback : []), item.notice_warning].filter(Boolean).join('\n');
+  }
+  const {list_number: number, list_owner: owner, list_producer: producer} = item;
+  if (!Number.isInteger(number) || number < 1) return '';
+  const label = 'List item ' + number + '.';
+  const url = studioReceiptUrl(item);
+  const message = typeof owner === 'string' && typeof producer === 'string'
+   ? label + ' Owner ' + owner + '. Producer ' + producer + '.' : label;
+  if (url) {
+   let host = document;
+   try { host = window.top.document; } catch (_) {}
+   const earlier = new Set(host.querySelectorAll('[data-report-receipt]'));
+   // The send handler writes the toast before the microtask runs.
+   queueMicrotask(() => {
+    const toast = [...host.querySelectorAll('[data-report-receipt]')].find(entry =>
+     !earlier.has(entry) && entry.querySelector('span')?.textContent.endsWith(message));
+    const text = toast?.querySelector('span');
+    const start = text?.textContent.indexOf(message) ?? -1;
+    if (start < 0) return;
+    const link = host.createElement('a');
+    link.href = url;
+    link.target = '_top';
+    link.textContent = label;
+    text.replaceChildren(text.textContent.slice(0, start), link, text.textContent.slice(start + label.length));
+   });
+  }
+  return message;
+ }
+
+ async function post(payload, {keepalive = false, hold = false, receiver, signal, holdRequestId, allowUndo} = {}) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
-  const response = hold ? heldFetch(endpoint, {...options, holdRequestId, filedReceipt: listFilingReceipt},
-                                   receiver) : fetch(endpoint, options);
-  return response.then(reply => responseData(reply, 'Could not send this item.'));
+  const route = newItemEndpoint();
+  const response = await (hold ? heldFetch(route, {...options, holdRequestId, allowUndo, filedReceipt: listFilingReceipt,
+                                           requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver)
+                               : fetch(route, options));
+  return responseData(response, 'Could not send this item.');
  }
 
  function clip(value, length = 240) {
@@ -1833,16 +2470,16 @@ function bindDraft(dialog, fresh = false) {
   return data;
  }
 
- function viewport() {
-  const dark = document.documentElement.dataset.theme
-   ? document.documentElement.dataset.theme === 'dark'
-   : matchMedia('(prefers-color-scheme: dark)').matches;
-  return {width: innerWidth, height: innerHeight, dark};
+ function viewport(view = window) {
+  const theme = view.document.documentElement.dataset.theme;
+  const dark = theme ? theme !== 'light' : view.matchMedia('(prefers-color-scheme: dark)').matches;
+  return {width: view.innerWidth, height: view.innerHeight, dark};
  }
 
  function copyLiveDocument(doc, depth = 0, focused = doc.activeElement) {
   const view = doc.defaultView, root = doc.documentElement;
   const copy = root.cloneNode(true);
+  copy.dataset.captureDocumentPath = view.location.pathname;
   const originals = root.querySelectorAll('*'), copies = copy.querySelectorAll('*');
   const windows = view.pageCaptureWindows?.() ?? [...root.querySelectorAll('dialog:modal')];
   function imagePixels(image) {
@@ -1899,7 +2536,7 @@ function bindDraft(dialog, fresh = false) {
     duplicate.removeAttribute('srcdoc');
     duplicate.removeAttribute('loading');
     const inside = element.contentDocument;
-    if (depth < 3 && inside?.documentElement) {
+    if (!element.hidden && depth < 3 && inside?.documentElement) {
      duplicate.setAttribute('data-capture-frame-path', inside.location.pathname);
      duplicate.setAttribute('srcdoc', copyLiveDocument(inside, depth + 1,
       element === focused ? inside.activeElement : null));
@@ -1923,14 +2560,35 @@ function bindDraft(dialog, fresh = false) {
 
  async function preparePageSnapshot(signal) {
   try {
-   const request = {place: location.pathname, ...viewport()};
-   const documentBytes = new Blob([copyLiveDocument(document)]);
-   if (documentBytes.size > limits.captureDocumentBytes) return;
-   const stream = documentBytes.stream().pipeThrough(new CompressionStream('gzip'), {signal});
-   const compressed = await new Response(stream).blob();
-   if (compressed.size > limits.captureBytes) return;
-   const {base64_data} = await pastedData(compressed, signal);
-   if (!signal.aborted) pageCapture = {status: 'prepared', request, document_gzip: base64_data};
+   let doc = document;
+   for (let frame = window.frameElement; frame; frame = frame.ownerDocument.defaultView.frameElement) {
+    const host = frame.ownerDocument;
+    if (!host.getElementById('console-shell')) continue;
+    const view = host.defaultView;
+    if (view.innerWidth <= limits.captureMaxWidth && view.innerHeight <= limits.captureMaxHeight) doc = host;
+    break;
+   }
+   const candidates = [];
+   // Copy before New item changes the focus. Copy the page frame too only when the shell copy may not fit:
+   // gzip adds at most 18 bytes plus 5 bytes for each 64 KiB, so half the limit always fits.
+   for (const candidate of doc === document ? [document] : [doc, document]) {
+    if (candidates[0]?.bytes.size <= limits.captureBytes / 2) break;
+    try {
+     const request = {place: location.pathname, ...viewport(candidate.defaultView)};
+     const bytes = new Blob([copyLiveDocument(candidate)]);
+     if (bytes.size <= limits.captureDocumentBytes) candidates.push({request, bytes});
+    } catch (_) {
+     // Try the page frame if a console window cannot be copied.
+    }
+   }
+   for (const {request, bytes} of candidates) {
+    const stream = bytes.stream().pipeThrough(new CompressionStream('gzip'), {signal});
+    const compressed = await new Response(stream).blob();
+    if (compressed.size > limits.captureBytes) continue;
+    const {base64_data} = await pastedData(compressed, signal);
+    if (!signal.aborted) pageCapture = {status: 'prepared', request, document_gzip: base64_data};
+    return;
+   }
   } catch (_) {
    // Use the page data if the browser cannot prepare a screenshot.
   } finally {
@@ -2005,8 +2663,14 @@ function bindDraft(dialog, fresh = false) {
   ];
   if (state.notices.length) rows.push(['Error lines', state.notices.join('\n'), true]);
   if (state.script_errors.length) rows.push(['Script errors', state.script_errors.map(error => error.message).join('\n'), true]);
-  bugStateBox.querySelector('dl').replaceChildren(...rows.flatMap(([label, value, failed]) =>
-   [node('dt', label), node('dd', value, failed ? 'error-line' : '')]));
+  bugStateBox.querySelector('dl').replaceChildren(...rows.flatMap(([label, value, failed]) => {
+   const cell = node('dd', value, failed ? 'error-line' : '');
+   if (label === 'Address') {
+    cell.classList.add('page-address');
+    cell.title = value;
+   }
+   return [node('dt', label), cell];
+  }));
  }
 
  function hasCaptureSpace(image) {
@@ -2034,7 +2698,7 @@ function bindDraft(dialog, fresh = false) {
    fallback.hidden = choosing || !includePage.checked;
    fallback.textContent = submittedDraft.payload.defer_capture
     ? 'The screenshot joins the saved item when ready.'
-    : key ? 'Retry includes the screenshot.' : 'Retry sends the page data without a screenshot.';
+    : key ? 'The Send includes the screenshot.' : 'The Send has the page data without a screenshot.';
    updateSend();
    return;
   }
@@ -2054,7 +2718,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function startCapture(renewed = false) {
-  if (isScheduled() || isRecovering() || isEditingLater() || (savedItem && !renewed) ||
+  if (isScheduled() || isRecovering() || (savedItem && !renewed) ||
       !includesPageCapture() || !token || captureSession || pageCapture.status !== 'prepared') return;
   const requestKey = ensureDraftId() + randomNonce();
   const session = {token, renewed, requestKey, sent: false, page: ownerPage,
@@ -2070,7 +2734,7 @@ function bindDraft(dialog, fresh = false) {
   const signal = session.controller.signal;
   void captureKey.then(async key => {
    if (!key) return null;
-   const path = endpoint + '?' + new URLSearchParams({capture_key: key});
+   const path = newItemEndpoint(session.page) + '?' + new URLSearchParams({capture_key: key});
    const getPreview = () => fetch(path, {cache: 'no-store',
     headers: {'X-Review-Token': session.token}, signal});
    let refreshToken = true;
@@ -2140,7 +2804,7 @@ function bindDraft(dialog, fresh = false) {
  }
 
  function storeListDraft() {
-  if (!isListPage() || !draftId || isEditingLater() ||
+  if (!isListPage() || !draftId ||
       separateFromNativeDraft || !sendNotice.hidden) return;
   try {
    const saved = assignees ? JSON.stringify({recipient: selectedRecipient || null, assignee: selectedAssignee})
@@ -2183,9 +2847,10 @@ function bindDraft(dialog, fresh = false) {
   }
   submittedStorageKey = key;
   submittedDraft = draft;
+  clearEdit();
  }
 
- async function restoreSubmittedDraft() {
+ async function restoreSubmittedDraft(signal, unansweredOnly = false) {
   if (submittedDraft) return submittedDraft;
   const keys = draftId ? [submittedPrefix + draftId, submittedKey] :
    [...Object.keys(sessionStorage).filter(key => key.startsWith(submittedPrefix)), submittedKey];
@@ -2194,10 +2859,12 @@ function bindDraft(dialog, fresh = false) {
    if (!stored) continue;
    const saved = browserDraftId.test(stored)
     ? await draftTransaction('readonly', store => store.get(stored)) : JSON.parse(stored);
+   if (signal.aborted) return;
    const id = saved?.payload?.request_id || '';
    const prefix = saved?.payload?.kind === 'scheduled' ? 's1-' : 'r6-';
    if (!browserDraftId.test(id) || !id.startsWith(prefix)) throw new Error('Could not restore the submitted New item.');
-   if (drafts.some(other => other !== draft && other.id === id)) continue;
+   if (liveSends.has(id) || drafts.some(other => other !== draft && other.id === id)) continue;
+   if (unansweredOnly && saved.mode === 'screenshot-expired') continue;
    if (saved.payload.kind === 'scheduled') {
     delete saved.payload.evidence;
     delete saved.payload.images;
@@ -2240,6 +2907,20 @@ function bindDraft(dialog, fresh = false) {
   awaitingEarlierSend = awaitingNativeRecovery = false;
  }
 
+ function discardRecovery(id) {
+  const page = submittedDraft?.payload.page;
+  if (id) {
+   try {
+    sessionStorage.removeItem(listDraftPrefix + id);
+    sessionStorage.removeItem(listStatePrefix + id);
+    sessionStorage.removeItem(reportDraftPrefix(page ? 'page:' + page : source) + id);
+   } catch (_) {}
+  }
+  clearSubmittedDraft();
+  draftId = undefined;
+  awaitingEarlierSend = awaitingNativeRecovery = false;
+ }
+
  function replaceImages(files) {
   for (const image of images) URL.revokeObjectURL(image.url);
   images = [];
@@ -2247,21 +2928,51 @@ function bindDraft(dialog, fresh = false) {
   addImagePreviews(files);
  }
 
- function editSnapshot() {
-  return {kind: form.elements.kind.value, recipient: selectedRecipient, assignee: selectedAssignee, words: words.value,
-          include: includePage.checked, files: images.map(image => image.file), pageContext, ownerPage, id: draftId};
+ function saveImages() {
+  if (awaitingEarlierSend || separateFromNativeDraft) return;
+  imageKey ||= 'images.' + randomNonce();
+  const key = imageKey, files = images.map(image => image.file);
+  void draftTransaction('readwrite', store => files.length ? store.put(files, key) : store.delete(key))
+   .catch(() => setError('Could not save pasted images for reload.'));
+  if (!files.length) imageKey = undefined;
  }
 
- function showLaterDraft() {
-  const draft = laterDraft;
-  laterDraft = undefined;
-  if (draft) showEdit(draft);
+ function saveEdit() {
+  if (!source || savedItem || submittedDraft || awaitingEarlierSend || separateFromNativeDraft) return;
+  if (!words.value && !images.length && !imageKey) return clearEdit();
+  ensureDraftId();
+  const edit = {...editFields(), imageKey, evidence, open: dialog.open};
+  try {
+   sessionStorage.setItem(editKey(source), JSON.stringify(edit));
+  } catch (_) { setError('Could not save the draft for reload.'); }
+ }
+
+ function clearEdit() {
+  if (!source) return;
+  try {
+   if (storedEdit(source)?.id === draftId) sessionStorage.removeItem(editKey(source));
+  } catch (_) {}
+  if (imageKey) {
+   const key = imageKey;
+   imageKey = undefined;
+   void draftTransaction('readwrite', store => store.delete(key)).catch(() => {});
+  }
+ }
+
+ function editFields() {
+  return {kind: form.elements.kind.value, mockup: form.elements.mockup.value, recipient: selectedRecipient,
+          assignee: selectedAssignee, words: words.value, include: includePage.checked, id: draftId};
+ }
+
+ function editSnapshot() {
+  return {...editFields(), files: images.map(image => image.file), pageContext, ownerPage};
  }
 
  function showEdit(draft) {
   ownerPage = draft.ownerPage;
   pageContext = draft.pageContext;
   form.elements.kind.value = draft.kind;
+  form.elements.mockup.value = draft.mockup || 'first';
   draftId = draft.id;
   selectedRecipient = draft.recipient;
   selectedAssignee = draft.assignee || null;
@@ -2281,15 +2992,6 @@ function bindDraft(dialog, fresh = false) {
 
  function showSubmittedDraft(draft) {
   const original = draft.payload;
-  const editingLater = isEditingLater();
-  if (editingLater) {
-   const draft = editSnapshot();
-   const sameFiles = draft.files.length === laterBase.files.length &&
-    draft.files.every((file, index) => file === laterBase.files[index]);
-   if (draft.words !== laterBase.words || draft.kind !== laterBase.kind || draft.recipient !== laterBase.recipient ||
-       draft.assignee !== laterBase.assignee || draft.include !== laterBase.include || !sameFiles) laterDraft = draft;
-   laterBase = undefined;
-  }
   draft.mode = draft.mode === 'screenshot-expired' ? 'screenshot-expired' : 'retry';
   draftId = original.request_id;
   ownerPage = original.page === 'studio' ? 'list' : original.page ?? '';
@@ -2305,6 +3007,7 @@ function bindDraft(dialog, fresh = false) {
   }
   awaitingEarlierSend = true;
   form.elements.kind.value = draft.selectedKind || original.kind;
+  form.elements.mockup.value = original.mockup_first === false ? 'none' : 'first';
   selectedRecipient = original.recipient_id;
   selectedAssignee = original.assignee_id || null;
   words.value = original.words;
@@ -2315,12 +3018,10 @@ function bindDraft(dialog, fresh = false) {
    place: original.defer_capture?.place || (url ? url.pathname + url.search + url.hash : ''),
    viewport: original.defer_capture || original.page_state?.viewport || viewport()
   };
-  if (editingLater || images.length !== (original.images?.length || 0)) {
+  if (images.length !== (original.images?.length || 0)) {
    replaceImages(decodePastedFiles(original.images || []));
   }
-  if (!keepDraft || error.hidden || draft.mode === 'screenshot-expired') {
-   setError(draft.mode === 'retry' ? 'Retry to confirm the save.' : '');
-  }
+  if (!keepDraft || draft.mode === 'screenshot-expired') setError('');
   showRecipients();
   showRoute();
   showBugPage();
@@ -2328,37 +3029,19 @@ function bindDraft(dialog, fresh = false) {
  }
 
  laterButton.addEventListener('click', () => {
-  if (canEditSeparateListDraft()) {
-   discardCapture();
-   if (awaitingNativeRecovery) {
-    nativeListEdit = editSnapshot();
-    separateFromNativeDraft = true;
-    awaitingEarlierSend = awaitingNativeRecovery = false;
-   }
-   showEdit(separateListEdit || {...nativeListEdit, kind: 'scheduled', id: undefined, words: '', files: []});
-   separateListEdit = undefined;
-   ensureDraftId();
-   setError('');
-   showSentDetails();
-   startCapture();
-   words.focus();
-   return;
-  }
-  if (isEditingLater()) {
-   showSubmittedDraft(submittedDraft);
-   setError('Retry to confirm the save.');
-   send.focus();
-   return;
-  }
-  if (!isRecovering()) return;
-  laterBase = editSnapshot();
-  submittedDraft.mode = 'edit-later';
+  if (!canEditSeparateListDraft()) return;
   discardCapture();
-  draftId = undefined;
-  showLaterDraft();
+  if (awaitingNativeRecovery) {
+   nativeListEdit = editSnapshot();
+   separateFromNativeDraft = true;
+   awaitingEarlierSend = awaitingNativeRecovery = false;
+  }
+  showEdit(separateListEdit || {...nativeListEdit, kind: 'scheduled', id: undefined, words: '', files: []});
+  separateListEdit = undefined;
   ensureDraftId();
-  setError('Confirm the earlier Send before you send these edits.');
+  setError('');
   showSentDetails();
+  startCapture();
   words.focus();
  });
 
@@ -2394,17 +3077,33 @@ function bindDraft(dialog, fresh = false) {
  renewButton.addEventListener('click', () => void chooseScreenshot(true));
  omitButton.addEventListener('click', () => void chooseScreenshot(false));
 
- function showConfirmation(item, {missingListRow = false} = {}) {
+ function showConfirmation(item, label, {missingListRow = false} = {}) {
   savedItem = item;
   const saved = Boolean(item);
-  const scheduled = saved && item.id.startsWith('L');
-  confirmation.textContent = scheduled
-   ? ['Saved List item ' + item.id.slice(1) + '.', item.receipt?.replace(/ List item [1-9][0-9]*\.$/, ''),
-      ...(item.readback || []), item.notice_warning].filter(Boolean).join('\n')
-   : missingListRow ? 'Saved ' + item.id + ' in Review. No List row was filed.'
-   : saved ? ['Saved ' + item.id + '.', item.attachment_warning].filter(Boolean).join('\n') : '';
+  const url = item?.studio_report;
+  const place = typeof url === 'string' && URL.canParse(url, location.origin)
+   ? new URL(url, location.origin) : null;
+  const studio = place?.origin === location.origin && place.pathname === '/console/studio.html';
+  const locationText = studio ? ' in Studio' : missingListRow && !item.attachment_warning ? ' in Review' : '';
+  confirmation.textContent = saved ? ['Saved ' + label + locationText + '.' +
+      (missingListRow && locationText ? ' No List row was filed.' : ''), item.attachment_warning]
+      .filter(Boolean).join('\n') : '';
+  const receiptUrl = studioReceiptUrl(item);
+  if (receiptUrl) {
+   const text = confirmation.textContent;
+   const end = text.indexOf('.');
+   const link = node('a', text.slice(0, end + 1));
+   link.href = receiptUrl;
+   link.target = '_top';
+   confirmation.replaceChildren(link, text.slice(end + 1));
+  } else if (studio) {
+   const link = node('a', 'Open ' + label + ' on Studio');
+   link.href = __STUDIO_PLACE__ + encodeURIComponent(place.pathname + place.search + place.hash);
+   link.target = '_top';
+   confirmation.append('\n', link);
+  }
   confirmation.hidden = savedControls.hidden = !saved;
-  body.hidden = saved && !scheduled;
+  body.hidden = saved;
   sendControls.hidden = saved;
   closeButton.hidden = Boolean(item?.attachment_warning);
   updateSend();
@@ -2421,36 +3120,37 @@ function bindDraft(dialog, fresh = false) {
   else showSentDetails();
  }
 
- function close({sent = false, acknowledged = false} = {}) {
+ function close({sent = false, acknowledged = false, cancel = false} = {}) {
+  if (resend.active && dialog.open) {
+   // Close only hides the window. Cancel ends the resends and removes the draft.
+   if (!cancel || !resend.timer) {
+    resend.canceled = cancel;
+    return hideDialog();
+   }
+   endResend();
+   setSending(false);
+  }
   if (sending || (!sent && !dialog.open)) return;
   const result = savedItem;
   if (result?.attachment_warning) {
    if (!acknowledged) return;
    discardCapture();
    finishDraft();
-   if (laterDraft) {
-    showConfirmation();
-    showLaterDraft();
-    showSentDetails();
-    startCapture();
-    updateSend();
-    words.focus();
-    dialog.dispatchEvent(new CustomEvent('review-item-created', {bubbles: true, detail: result}));
-    return;
-   }
   }
-  if (isEditingLater()) showSubmittedDraft(submittedDraft);
+  const cancelRecovery = !sent && !result && Boolean(submittedDraft || awaitingEarlierSend);
+  if (cancelRecovery) discardRecovery(submittedDraft?.payload.request_id || draftId);
   const returnToNative = separateFromNativeDraft && !submittedDraft;
   if (returnToNative) {
-   if (!sent && !result) separateListEdit = editSnapshot();
+   if (!sent && !result && !cancelRecovery) separateListEdit = editSnapshot();
    separateFromNativeDraft = false;
    draftId = undefined;
    awaitingEarlierSend = false;
   }
   releasePageCapture();
   if (dialog.open) hideDialog();
-  keepDraft = !returnToNative && !sent && !result &&
-    Boolean(submittedDraft || awaitingEarlierSend || words.value || images.length);
+  keepDraft = !returnToNative && !sent && !result && !cancelRecovery && Boolean(words.value || images.length);
+  if (keepDraft) saveEdit();
+  else if (!sent && !returnToNative) clearEdit();
   if (!keepDraft) {
    if (!returnToNative) finishDraft();
    if (result) showConfirmation();
@@ -2461,31 +3161,82 @@ function bindDraft(dialog, fresh = false) {
    source = '';
   }
   launcher = null;
-  if (fresh && !keepDraft) {
-   dialog.remove();
-   drafts.splice(drafts.indexOf(draft), 1);
-  }
+  if (fresh && !keepDraft) removeDialog();
+ }
+
+ function removeDialog() {
+  dialog.remove();
+  drafts.splice(drafts.indexOf(draft), 1);
  }
 
  function hideDialog() {
+  showAssigneeChoices(false);
   dialog.close();
+  syncNewItemOpen();
   if (launcher?.isConnected) launcher.focus({preventScroll: true});
  }
 
  function setSending(value) {
   sending = value;
-  for (const control of [...fields, ...previews.querySelectorAll('button')]) control.disabled = value;
+  for (const control of [...fields, ...previews.querySelectorAll('button')]) {
+   control.disabled = value && !(resend.active && (control === closeButton || control === cancelButton));
+  }
   form.setAttribute('aria-busy', String(value));
   updateSend();
  }
 
- async function open(trigger, page, key, {kind = 'bug', recipientName = '',
+ function scheduleResend() {
+  resend.active = true;
+  resend.timer = setTimeout(resendNow, Math.min(limits.resendMaxWaitSeconds, 2 ** resend.waits++) * 1000);
+  setSending(true);
+ }
+
+ function resendNow() {
+  if (!resend.timer) return;
+  clearTimeout(resend.timer);
+  resend.timer = 0;
+  void submitDraft();
+ }
+
+ function endResend() {
+  clearTimeout(resend.timer);
+  Object.assign(resend, {active: false, waits: 0, timer: 0, canceled: false});
+ }
+
+ // Send a draft again after its page closed before the server answered.
+ async function resumeSubmittedDraft() {
+  if (sending || dialog.open || source || draftId) return false;
+  launcherPage = pageLauncher().page;
+  opening = new AbortController();
+  resend.active = true;
+  setSending(true);
+  let restored;
+  try {
+   restored = await restoreSubmittedDraft(opening.signal, true);
+   if (restored) showSubmittedDraft(restored);
+  } catch (_) {
+   restored = submittedDraft = submittedStorageKey = draftId = undefined;
+   awaitingEarlierSend = false;
+  }
+  if (!restored) {
+   endResend();
+   setSending(false);
+   if (fresh) removeDialog();
+   return false;
+  }
+  source = 'page:' + ownerPage;
+  void submitDraft();
+  return true;
+ }
+
+ async function open(trigger, page, key, {kind = 'bug', recipientPage = '',
                                         capture = {kind: 'none'}, shownTip = null} = {}) {
   if (dialog.open) {
    (savedItem ? done : words).focus({preventScroll: true});
    return;
   }
   if (sending) return;
+  const initialKind = kind;
   source = key;
   if (!keepDraft) {
    evidence = structuredClone(capture);
@@ -2496,7 +3247,17 @@ function bindDraft(dialog, fresh = false) {
   if (!keepDraft || !submittedDraft) pageContext = ownerPage ? collectPageContext() : null;
   launcher = trigger;
   launcherPage = page;
+  rowRecipientPage = recipientPage;
   token = '';
+  const edit = !draftId && !keepDraft && storedEdit(source);
+  if (edit) {
+   form.reset();
+   setError('');
+   imageKey = edit.imageKey;
+   evidence = edit.evidence || evidence;
+   showEdit({...edit, files: [], pageContext, ownerPage});
+   keepDraft = true;
+  }
   if (!draftId && !keepDraft) {
    const stored = isListPage() ? storedListDraft() : storedReportDraft(source);
    if (stored) {
@@ -2505,7 +3266,7 @@ function bindDraft(dialog, fresh = false) {
     if (stored.kind) kind = stored.kind;
     selectedAssignee = stored.assignee || null;
     // The shipped List dialog stores no Send state.
-    awaitingNativeRecovery = ownerPage === 'list' && isShippedListDraft(stored);
+    awaitingNativeRecovery = isListPage() && isShippedListDraft(stored);
     awaitingEarlierSend = awaitingNativeRecovery || Boolean(stored.kind) || stored.awaitingSend === true;
    }
   }
@@ -2524,7 +3285,7 @@ function bindDraft(dialog, fresh = false) {
     nativeListEdit = undefined;
    }
   }
-  await openDraftForm({focus: keepDraft ? words : heading, newDraft, recipientName, resetScroll: true});
+  await openDraftForm({focus: keepDraft ? words : heading, newDraft, resetScroll: true, initialKind});
  }
 
  function canCapturePage() {
@@ -2532,12 +3293,13 @@ function bindDraft(dialog, fresh = false) {
     isListPage() && ['list', 'studio'].includes(launcherPage));
  }
 
- async function openDraftForm({focus, newDraft = false, recipientName = '', resetScroll = false}) {
+ async function openDraftForm({focus, newDraft = false, resetScroll = false, initialKind = 'bug'}) {
   token = '';
   sendNotice.hidden = true;
   sendNotice.textContent = '';
   recipients = null;
   assignees = null;
+  showAssigneeChoices(false);
   route.hidden = true;
   recipientChips.replaceChildren();
   pageOwner = '';
@@ -2553,23 +3315,52 @@ function bindDraft(dialog, fresh = false) {
   showBugPage();
   showSentDetails();
   updateSend();
-  dialog.showModal();
+  showDialog();
   const initialFocus = focus.disabled ? words : focus;
   initialFocus.focus({preventScroll: true});
   if (resetScroll) body.scrollTop = 0;
   try {
-   const restored = await restoreSubmittedDraft();
+   if (imageKey && !images.length) {
+    const files = await draftTransaction('readonly', store => store.get(imageKey)).catch(() => null);
+    if (signal.aborted) return;
+    if (files) addImagePreviews(files);
+    else setError('Could not restore pasted images.');
+   }
+   let restored = keepDraft ? undefined : await restoreSubmittedDraft(signal);
    if (signal.aborted) return;
-   const original = restored?.payload;
-   if (original) showSubmittedDraft(restored);
+   const id = restored?.payload.request_id || (awaitingEarlierSend ? draftId : undefined);
+   const filed = await draftIsFiled(id, signal);
+   if (signal.aborted) return;
+   if (filed) {
+    discardRecovery(id);
+    restored = undefined;
+    keepDraft = false;
+    newDraft = true;
+    ownerPage = launcherPage;
+    form.reset();
+    form.elements.kind.value = initialKind;
+    replaceImages([]);
+    setError('');
+    showAssigneeChoices(false);
+    pageContext = canCapturePage() ? collectPageContext() : null;
+    if (pageContext && pageCapture.status === 'unavailable') prepareCapture(signal);
+    showEvidence();
+    showBugPage();
+    showSentDetails();
+   }
+   if (restored) showSubmittedDraft(restored);
    const data = await loadOptions(signal);
    if (signal.aborted) return;
-   setOptions(data, newDraft && !original, recipientName);
+   setOptions(data, newDraft && !restored);
    if (focus === send && document.activeElement === initialFocus) send.focus({preventScroll: true});
    if (pageCapture.status === 'preparing') await pageCapture.ready;
    if (signal.aborted) return;
    startCapture();
    showSentDetails();
+   if (restored?.mode === 'retry' && token) {
+    resend.active = true;
+    void submitDraft();
+   }
   } catch (failure) {
    if (!signal.aborted) showActionFailure(recipientStatus, failure.message);
   } finally {
@@ -2578,20 +3369,19 @@ function bindDraft(dialog, fresh = false) {
  }
 
  form.addEventListener('input', editDraft);
- changeAssignee.addEventListener('click', () => showAssigneeChoices(assigneeGroup.hidden));
  bindConsoleDialog(dialog, close);
- dialog.querySelector('[data-cancel]').addEventListener('click', () => close());
+ cancelButton.addEventListener('click', () => close({cancel: true}));
  done.addEventListener('click', () => close({acknowledged: true}));
  async function submissionPayload() {
   const pending = pendingPayload();
   if (pending) return pending;
   const type = form.elements.kind.value, recipient = recipientChips.querySelector('input:checked');
   if (!recipient) throw new Error('Select a recipient.');
-  const kind = type === 'feedback' ? 'investigation' : type;
+  const kind = type;
   const payload = {request_id: ensureDraftId(), kind, recipient_id: recipient.value, words: words.value,
                    ...(ownerPage && {page: ownerPage, page_recipient: assignees ? 'producer' : 'selected'}),
                    ...(assignees && {assignee_id: selectedAssignee}),
-                   ...(type === 'feedback' && {notice: {kind: type}})};
+                   ...(isReportKind(type) && {mockup_first: form.elements.mockup.value !== 'none'})};
   if (kind === 'scheduled') return payload;
   if (includesPageCapture() && hasCaptureSpace() && pageCapture.status === 'preparing') {
    await pageCapture.ready;
@@ -2616,16 +3406,30 @@ function bindDraft(dialog, fresh = false) {
   return item;
  }
 
- form.addEventListener('submit', async event => {
+ // Get the token that a new server start needs.
+ async function renewOptions() {
+  const deadline = AbortSignal.timeout(limits.requestTimeoutSeconds * 1000);
+  setOptions(await loadOptions(AbortSignal.any([opening.signal, deadline])));
+ }
+
+ form.addEventListener('submit', event => {
   event.preventDefault();
-  if (send.disabled) return;
+  if (!send.disabled) void submitDraft();
+ });
+
+ async function submitDraft() {
+  const resending = resend.active;
   const onList = isListPage();
   const hadEarlierSend = awaitingEarlierSend;
-  let saved, usedPreview = false, posted = false;
+  let saved, savedLabel, usedPreview = false, posted = false, unanswered = false;
   setError('');
   setSending(true);
-  if (!isScheduled()) hideDialog();
+  if (!resending) hideDialog();
   try {
+   if (resending && !token) {
+    await renewOptions();
+    if (!token) throw Object.assign(new Error(sendNotice.textContent), {sendDisabled: true});
+   }
    const item = await submissionPayload();
    if (submittedDraft?.payload !== item) {
     const recipientName = recipientChips.querySelector('input:checked')?.nextElementSibling.textContent;
@@ -2638,6 +3442,7 @@ function bindDraft(dialog, fresh = false) {
     await storeSubmittedDraft(draft);
    }
    awaitingEarlierSend = true;
+   liveSends.add(item.request_id);
    storeListDraft();
    usedPreview = Boolean(item.capture_key && !item.defer_capture);
    const sendItem = () => {
@@ -2647,16 +3452,15 @@ function bindDraft(dialog, fresh = false) {
     const capture = pageCapture.status === 'prepared' && item.defer_capture &&
       (captureSession?.requestKey === item.capture_key || submittedDraft?.includeScreenshot &&
        item.defer_capture === pageCapture.request) ? {defer_capture: snapshotUpload()} : {};
-    return post({...item, ...capture, token}, {hold: item.kind !== 'scheduled', receiver: receiver || undefined,
-                holdRequestId: submittedDraft?.holdRequestId});
+    return post({...item, ...capture, token}, {hold: true, receiver: receiver || undefined,
+                holdRequestId: submittedDraft?.holdRequestId, allowUndo: !submittedDraft?.undoEnded});
    };
    let result;
    try {
     result = await sendItem();
    } catch (failure) {
-    if ((onList && item.kind !== 'scheduled') || !failure?.staleToken) throw failure;
-    const fresh = await loadOptions(opening.signal);
-    setOptions(fresh);
+    if (!failure?.staleToken) throw failure;
+    await renewOptions();
     if (!pendingPayload() && selectedRecipient !== item.recipient_id) throw failure;
     if (submittedDraft) await storeSubmittedDraft({...submittedDraft, holdRequestId: heldFetch.newId()});
     result = await sendItem();
@@ -2665,22 +3469,38 @@ function bindDraft(dialog, fresh = false) {
    if (typeof result.id !== 'string' || !expectedId.test(result.id)) {
     throw new Error('The server did not return a saved item ID.');
    }
+   savedLabel = filingLabel(result, item.words);
    saved = result;
   } catch (failure) {
-   if (!dialog.open) dialog.showModal();
-   if (failure instanceof SendUndone) {
-    if (!hadEarlierSend) {
+   if (resending && failure?.filed) {
+    saved = failure.filed;
+    savedLabel = failure.filedLabel;
+    return;
+   }
+   const undone = failure instanceof SendUndone;
+   unanswered = Boolean(submittedDraft) && (posted || resending) && !undone && !failure?.definiteRefusal &&
+     !failure?.sendDisabled;
+   if (!dialog.open && !resend.canceled && !(resending && unanswered)) showDialog();
+   if (undone) {
+    if (!hadEarlierSend || resending && !submittedDraft.undoEnded) {
      clearSubmittedDraft();
      awaitingEarlierSend = false;
+     if (images.length) saveImages();
+     saveEdit();
      if (captureSession) captureSession.sent = false;
      storeListDraft();
     }
     setError(failure.message);
     return;
    }
-   if (posted && !failure?.definiteRefusal && submittedDraft && !isRecovering()) {
-    showSubmittedDraft(submittedDraft);
-    try { await storeSubmittedDraft(submittedDraft); } catch (_) {}
+   if (unanswered) {
+    if (!isRecovering()) showSubmittedDraft(submittedDraft);
+    // A lost reply keeps the request ID, so the server returns the first result. An answer ends that request.
+    const lost = failure instanceof TypeError || failure instanceof DOMException;
+    const next = lost ? submittedDraft : {...submittedDraft, holdRequestId: heldFetch.newId(), undoEnded: true};
+    try { await storeSubmittedDraft(next); } catch (_) { submittedDraft = next; }
+    setError('');
+    return;
    }
    const chooseCapture = failure?.screenshotExpired && isRecovering();
    if (chooseCapture) {
@@ -2689,25 +3509,29 @@ function bindDraft(dialog, fresh = false) {
     discardCapture(!onList);
     showSentDetails();
    } else if (failure?.definiteRefusal) {
+    if (!hadEarlierSend && !failure.filedLabel && captureSession) captureSession.sent = false;
     if (!failure.staleToken || !hadEarlierSend) {
      const recovering = isRecovering();
      clearSubmittedDraft();
      if (recovering) {
-      showLaterDraft();
       showRecipients();
       showBugPage();
       showSentDetails();
      }
     }
     awaitingEarlierSend = awaitingNativeRecovery || (failure.staleToken && hadEarlierSend);
+    if (!failure.filedLabel) {
+     if (images.length) saveImages();
+     saveEdit();
+    }
     storeListDraft();
    }
-   if (failure?.filedId) {
+   if (failure?.filedLabel) {
     releasePageCapture();
     finishDraft();
     void openDraftForm({focus: send});
     const warning = onList && failure.listFilingSkipped ? ' No List row was filed.' : '';
-    setError('This item was already filed as ' + failure.filedId + '. Any change after that Send was not sent.' + warning);
+    setError('This item was already filed as ' + failure.filedLabel + '. Any change after that Send was not sent.' + warning);
    } else {
     setError(chooseCapture ? '' : failure?.message || 'Could not send this item.');
     if (failure?.screenshotExpired && !chooseCapture && includePage.checked) {
@@ -2725,50 +3549,53 @@ function bindDraft(dialog, fresh = false) {
     }
    }
   } finally {
-   setSending(false);
+   if (unanswered && !resend.canceled) scheduleResend();
+   else {
+    const canceled = resend.canceled;
+    if (draftId) liveSends.delete(draftId);
+    endResend();
+    setSending(false);
+    if (saved) finishSend(saved, savedLabel, usedPreview, onList);
+    else if (canceled) close({sent: true});
+    else send.focus();
+   }
   }
-  if (saved?.attachment_warning) {
-   if (!dialog.open) dialog.showModal();
-   showConfirmation(saved);
+ }
+
+ function finishSend(saved, savedLabel, usedPreview, onList) {
+  if (saved.attachment_warning) {
+   if (!dialog.open) showDialog();
+   showConfirmation(saved, savedLabel, {missingListRow: onList && listFilingSkipped(saved)});
    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
-  } else if (saved) {
-   const keepEdits = Boolean(laterDraft);
+  } else {
    releasePageCapture(usedPreview);
    finishDraft();
-   showLaterDraft();
    showSentDetails();
-   if (keepEdits) {
-    const place = onList && listFilingSkipped(saved) ? ' in Review. No List row was filed.' : '.';
-    void openDraftForm({focus: send});
-    setError('Saved ' + saved.id + place + ' Your edits are still in the dialog.');
-    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
-   } else if (onList && listFilingSkipped(saved)) {
+   if (onList && listFilingSkipped(saved)) {
     words.value = '';
     replaceImages([]);
-    if (!dialog.open) dialog.showModal();
-    showConfirmation(saved, {missingListRow: true});
+    if (!dialog.open) showDialog();
+    showConfirmation(saved, savedLabel, {missingListRow: true});
     dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
-   } else if (!saved.id.startsWith('L')) {
+   } else {
     close({sent: true});
     const target = dialog.isConnected ? dialog : document;
     if (!onList) target.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
     target.dispatchEvent(new CustomEvent('review-item-created', {bubbles: true, detail: saved}));
-   } else {
-    showConfirmation(saved);
-    dialog.dispatchEvent(new CustomEvent('review-item-saved', {bubbles: true, detail: saved}));
    }
-  } else {
-   send.focus();
-   return;
   }
- });
+ }
 
  const draft = {
-  dialog, open,
-  get id() { return draftId; },
+  dialog, open, resendNow, resumeSubmittedDraft,
+  get id() { return draftId ?? submittedDraft?.payload.request_id; },
   get source() { return source; },
   get sending() { return sending; },
-  pagehide() { if (!sending) discardCapture(); },
+  pagehide() {
+   if (draftId) liveSends.delete(draftId);
+   if (!sending) discardCapture();
+   if (!sending && dialog.open && (words.value || images.length)) saveEdit();
+  },
   pageshow() { if (dialog.open) startCapture(); },
  };
  return draft;
@@ -2791,8 +3618,26 @@ function bindDraft(dialog, fresh = false) {
   return draft;
  }
  window.addEventListener('pagehide', () => drafts.forEach(draft => draft.pagehide()));
+ function pageLauncher() {
+  const trigger = document.querySelector('[data-page-owner] [data-owner-new]');
+  return {trigger, page: trigger?.closest('[data-page-owner]').dataset.pageOwner ?? ''};
+ }
+ async function resumeSubmittedDrafts() {
+  if (!Object.keys(sessionStorage).some(key => key === submittedKey || key.startsWith(submittedPrefix))) return;
+  for (;;) {
+   const draft = drafts.find(draft => !draft.sending && !draft.source && !draft.id) || newDraft();
+   if (!await draft.resumeSubmittedDraft()) return;
+  }
+ }
+ const resendDrafts = () => drafts.forEach(draft => draft.resendNow());
+ window.addEventListener('online', resendDrafts);
+ document.addEventListener('visibilitychange', () => { if (!document.hidden) resendDrafts(); });
  window.addEventListener('pageshow', event => {
-  if (event.persisted) drafts.forEach(draft => draft.pageshow());
+  if (event.persisted) return drafts.forEach(draft => draft.pageshow());
+  void resumeSubmittedDrafts();
+  if (performance.getEntriesByType('navigation')[0]?.type !== 'reload') return;
+  const {trigger, page} = pageLauncher();
+  if (page && storedEdit('page:' + page)?.open) openDraft(trigger, page, 'page:' + page);
  });
  function openDraft(trigger, page, key, options) {
   const active = drafts.find(draft => draft.dialog.open && draft.dialog.contains(trigger));
@@ -2804,8 +3649,8 @@ function bindDraft(dialog, fresh = false) {
   return draft.dialog;
  }
  window.reviewNewItem = {
-  open: ({trigger, kind = 'question', recipientName, evidence: capture, tipPreview: shownTip}) =>
-   openDraft(trigger, '', 'step:' + capture.step_id, {kind, recipientName, capture, shownTip}),
+  open: ({trigger, kind = 'question', recipientPage, evidence: capture, tipPreview: shownTip}) =>
+   openDraft(trigger, '', 'step:' + capture.step_id, {kind, recipientPage, capture, shownTip}),
   evidenceLimits: Object.freeze(limits.buildEvidence)
  };
  document.addEventListener('click', event => {

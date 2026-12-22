@@ -18,9 +18,15 @@ if [[ "$(uname -s)" == Linux ]]; then
     export MODELS_CONFIG_PUBLISH="${MODELS_CONFIG_PUBLISH:-later}"
 fi
 
+registry=()
 if [[ "${1:-}" == "--check" ]]; then
     CHECK_ONLY=true
-elif [[ $# -ne 0 ]]; then
+    shift
+elif [[ "$#" == 2 && "$1" == "--registry" ]]; then
+    registry=(--registry "$2")
+    shift 2
+fi
+if [[ $# -ne 0 ]]; then
     echo "usage: $0 [--check]" >&2
     exit 2
 fi
@@ -34,10 +40,15 @@ fail() {
 # Use one writer to preserve concurrent registry edits.
 LOCK_DIR="$(dirname "$CODEX_CATALOG_SYNC_STATE_FILE")/sync.lock"
 
-release_lock() {
-    [[ -n "${LOCK_HELD:-}" ]] && rmdir "$LOCK_DIR" 2>/dev/null
-    return 0
+LOCK_HELD=0
+tmp_file=""
+merged_file=""
+cleanup() {
+    [[ -z "$merged_file" ]] || rm -f "$merged_file"
+    [[ -z "$tmp_file" ]] || rm -f "$tmp_file"
+    [[ "$LOCK_HELD" == 0 ]] || rmdir "$LOCK_DIR" 2>/dev/null
 }
+trap cleanup EXIT
 
 # models_registry.py requests sync when a catalog source is newer than this state file.
 # Keep the gate open when some model efforts remain unknown.
@@ -68,7 +79,6 @@ if [[ "$CHECK_ONLY" == false ]]; then
     # and its `if ! sync` warning never fires.
     if lock_error="$(mkdir "$LOCK_DIR" 2>&1)"; then
         LOCK_HELD=1
-        trap release_lock EXIT
     elif [[ -d "$LOCK_DIR" ]]; then
         # Another sync is mid-flight and will refresh both the catalog and the
         # state file. This caller reads a valid conf either way.
@@ -126,8 +136,7 @@ previous_catalog_row() {
 
 warn_missing_claude_aliases() {
     local claude_path help_text aliases alias
-    claude_path="$(command -v claude 2>/dev/null || true)"
-    [[ -n "$claude_path" ]] || return 0
+    claude_path="$(_agents_program claude 2>/dev/null)" || return 0
     help_text="$("$claude_path" --help 2>/dev/null || true)"
     aliases="$(
         awk '
@@ -163,7 +172,7 @@ warn_missing_claude_aliases() {
 }
 
 command -v jq >/dev/null || fail "jq is required"
-_models_registry_parse || exit 1
+_models_registry_parse "${registry[@]}" || exit 1
 [[ -f "$CODEX_CONFIG_FILE" ]] || fail "Codex config not found: $CODEX_CONFIG_FILE"
 # Every query below uses the same complete snapshot, even if Codex rewrites the
 # live file between queries. Only the shared reader opens/parses that file.
@@ -306,17 +315,11 @@ families_text="$(
 )" || fail "invalid Codex model cache: $CODEX_MODELS_CACHE_FILE"
 
 assigned_rows="$(
-    for index in "${!_models_table_sections[@]}"; do
-        section="${_models_table_sections[index]}"
-        [[ "$section" == *.codex && -n "${_models_table_keys[index]}" ]] || continue
-        function="${section%.codex}"
-        task="$function.${_models_table_keys[index]}"
-        family="$(_agents_active_family_from_table "$function" "${_models_table_keys[index]}")"
-        [[ "$family" != codex ]] || printf '%s\t%s\n' "$task" "${_models_table_values[index]}"
-    done
-)"
+    MODELS_LAUNCH_CONFIGURATION="$MODELS_LAUNCH_CONFIGURATION" \
+        "$cache_reader/py" "$cache_reader/models_registry.py" codex-pins
+)" || fail "cannot read configured Codex models"
 
-while IFS=$'\t' read -r task pair; do
+while IFS=$'\t' read -r task pair correction; do
     [[ -n "$task" ]] || continue
     assigned_agent="${pair%%:*}"
     # A model-family word follows the cache rather than pinning an old slug.
@@ -335,7 +338,11 @@ while IFS=$'\t' read -r task pair; do
         continue
     fi
 
-    echo "WARNING: $task is assigned to '$assigned_agent', which is gone from the codex catalog — re-point it: /default_models $task <agent>[:<effort>], or switch the family: /default_models ${task%%.*} <family>" >&2
+    if [[ -z "$correction" ]]; then
+        role="$(_agents_display_task "$task")"
+        correction="/default_models $role <agent>[:<effort>], or switch the family: /default_models $role <family>"
+    fi
+    echo "WARNING: $task is assigned to '$assigned_agent', which is gone from the codex catalog — re-point it: $correction" >&2
     if ! old_row="$(previous_catalog_row "$assigned_agent")"; then
         fail "cannot preserve assigned Codex agent '$assigned_agent': no previous [codex.agents] row exists"
     fi
@@ -344,12 +351,7 @@ done <<< "$assigned_rows"
 
 warn_missing_claude_aliases
 
-tmp_file="$(mktemp "${MODELS_CONFIG_FILE}.XXXXXX")"
-cleanup() {
-    rm -f "$tmp_file"
-    release_lock
-}
-trap cleanup EXIT
+tmp_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
 
 in_generated_section=false
 saw_codex_agents=false
@@ -385,16 +387,16 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     printf '%s\n' "$line" >> "$tmp_file"
 done < <(printf '%s' "$MODELS_REGISTRY_BASE")
 
-[[ "$saw_codex_agents" == true ]] || fail "[codex.agents] section not found in $MODELS_CONFIG_FILE"
+[[ "$saw_codex_agents" == true ]] || fail "[codex.agents] section not found in $MODELS_REGISTRY_PATH"
 
 # Keep models/efforts seen on another machine and never downgrade a family.
-merged_file="$(mktemp "${MODELS_CONFIG_FILE}.XXXXXX")"
+merged_file="$(mktemp "${MODELS_REGISTRY_PATH}.XXXXXX")"
 if ! "$MODELS_CONFIG_DIR/../lib/py" "$MODELS_CONFIG_DIR/../lib/models_registry.py" catalog \
     --before <(printf '%s' "$MODELS_REGISTRY_BASE") --after "$tmp_file" > "$merged_file"; then
-    rm -f "$merged_file"
     fail "cannot merge Codex catalog additions"
 fi
 mv "$merged_file" "$tmp_file"
+merged_file=""
 
 # Compare catalog data rather than generated whitespace.
 catalog_current="$(
@@ -420,11 +422,10 @@ if [[ "$catalog_current" == true ]]; then
 fi
 
 if [[ "$CHECK_ONLY" == true ]]; then
-    echo "Codex agent catalog is stale: $MODELS_CONFIG_FILE" >&2
+    echo "Codex agent catalog is stale: $MODELS_REGISTRY_PATH" >&2
     exit 1
 fi
 
 models_registry_store "$tmp_file" "add Codex catalog models and efforts" additive-catalog
-trap release_lock EXIT
 checkpoint_sync_state
-echo "Updated Codex agent catalog: $MODELS_CONFIG_FILE"
+echo "Updated Codex agent catalog: $MODELS_REGISTRY_PATH"

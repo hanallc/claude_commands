@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process
+
 import argparse
 from datetime import datetime, timezone
 from dataclasses import replace
-from contextlib import redirect_stderr
+from contextlib import ExitStack, redirect_stderr
 import io
 import json
 import os
@@ -32,12 +34,11 @@ from scripts.direct import step_record
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.lib import test_hang_guard
 from scripts.build_queue.admission_test_support import caller_admission, private_provider_evidence
-from scripts.build_queue import admission_service, placement, admission_protocol as wire
+from scripts.build_queue import admission_records, admission_service, placement, admission_protocol as wire
 from scripts.build_hold.owning_session import NoOwningSession
 from scripts.build_queue.placement_test_support import placement_request
 from scripts.mac_test import claim_state, mac_test
 from scripts.direct.verify_mac_offload_test_support import ASSIGNED_RUNNER_SETUP
-from scripts.lib.process_group import send_process_group
 from scripts.lib.python_startup.sitecustomize import startup_environment
 
 
@@ -346,6 +347,67 @@ class StopTests(unittest.TestCase):
 
 
 class StoppedCopyReleaseTests(unittest.TestCase):
+    def test_a_copy_stopped_by_a_new_test_releases_once(self) -> None:
+        for unlink_fails in (False, True):
+            with self.subTest(unlink_fails=unlink_fails), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                request = copy_watch.WatchRequest(
+                    info=root / "info", result=root / "result", runner=root / "runner.py",
+                    settings=root / "mac.conf", repo_root=root, package="sample", call_id="v-call",
+                    call_started=1.0, filter_run=False, nextest_words=(),
+                )
+                repository = eligibility.KnownRepository("repo")
+                watch = copy_watch.Watch(request, repository, root)
+                process = subprocess.Popen([sys.executable, "-c", "raise SystemExit(143)"])
+                _ = process.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                copy = copy_watch.RunningCopy(process, root / "copy.result", time.monotonic(), root / "assignment.json")
+                watch.copy = copy
+                with mock.patch.object(copy_watch, "release_stopped_copy") as release, ExitStack() as result_file:
+                    if unlink_fails:
+                        _ = result_file.enter_context(
+                            mock.patch.object(Path, "unlink", side_effect=PermissionError("result fixture")))
+                        _ = result_file.enter_context(self.assertRaisesRegex(PermissionError, "result fixture"))
+                    try:
+                        self.assertIsNone(watch.finish_copy(copy))
+                    finally:
+                        watch.close()
+                release.assert_called_once_with(copy, request, repository)
+                if not unlink_fails:
+                    self.assertEqual(watch.outcome, "gave_way")
+
+    def test_watcher_stop_releases_once_when_result_removal_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            request = copy_watch.WatchRequest(
+                info=root / "info", result=root / "result", runner=root / "runner.py",
+                settings=root / "mac.conf", repo_root=root, package="sample", call_id="v-call",
+                call_started=1.0, filter_run=False, nextest_words=(),
+            )
+            repository = eligibility.KnownRepository("repo")
+            watch = copy_watch.Watch(request, repository, root)
+            process = mock.Mock(spec=subprocess.Popen)
+            copy = copy_watch.RunningCopy(cast(subprocess.Popen[bytes], process), root / "copy.result",
+                                          time.monotonic(), root / "assignment.json")
+            watch.copy = copy
+            with mock.patch.object(process, "poll", side_effect=[None, None, 143]), \
+                 mock.patch.object(copy_watch, "release_stopped_copy") as release, \
+                 mock.patch.object(Path, "unlink", side_effect=PermissionError("result fixture")):
+                with self.assertRaisesRegex(PermissionError, "result fixture"):
+                    try:
+                        _ = watch.stop()
+                    finally:
+                        watch.close()
+            release.assert_called_once_with(copy, request, repository)
+
+    @staticmethod
+    def reap_copy_process(process: subprocess.Popen[bytes]) -> None:
+        try:
+            process.kill()
+            _ = process.wait(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+        finally:
+            if process.stdin is not None:
+                process.stdin.close()
+
     def test_a_stopped_copy_releases_its_kept_claim_and_settles_its_assignment(self) -> None:
         from scripts.build_queue import admission_client
 
@@ -371,7 +433,11 @@ class StoppedCopyReleaseTests(unittest.TestCase):
             admission_client.write_assignment(assignment_file, wire.Assignment(assignment))
             for name, (released, reports) in cases.items():
                 with self.subTest(name):
-                    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+                    # The pipe closes if the test process exits.
+                    process = subprocess.Popen(
+                        [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"], stdin=subprocess.PIPE,
+                    )
+                    self.addCleanup(self.reap_copy_process, process)
                     copy = copy_watch.RunningCopy(process, root / "copy.result", time.monotonic(), assignment_file)
                     with mock.patch.object(mac_test, "release_exact_claims", return_value=released) as release, \
                          mock.patch.object(admission_client, "report_execution") as report, \
@@ -404,8 +470,7 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.result = Path()
         self.runner = Path()
         self.environment: dict[str, str] = {}
-        self.step: subprocess.Popen[bytes] | None = None
-        self.watcher: subprocess.Popen[str] | None = None
+        self.watcher: ManagedProcess[str] | None = None
 
     @override
     def setUp(self) -> None:
@@ -425,7 +490,8 @@ class CopyWatchProcessTests(unittest.TestCase):
         self.runner = self.root / "runner.py"
         _ = self.runner.write_text(RUNNER_STUB)
         _ = (self.root / "step.py").write_text(STEP_STUB)
-        _ = write_config_fixture(self.root / "mac_test.conf", "offload=on\nlinux_only.repo=\n")
+        _ = write_config_fixture(self.root / "mac_test.conf", "linux_only.repo=\n")
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=on\nlanes.mac.repo=1\n")
         busy: ClaimRecord = {
             "claim_id": "busy-claim", "episode": "busy-episode", "attempt": "busy-attempt", "submitting_session": "",
             "pid": os.getpid(),
@@ -435,8 +501,11 @@ class CopyWatchProcessTests(unittest.TestCase):
             "since": datetime.now(timezone.utc).isoformat(),
         }
         # The startup hook gives the watcher, step and runner starts the dataclass code cache, as scripts/lib/py does.
+        # The fixture queue knows no live staff row, so the watcher names a fixture owner, not the caller's.
+        caller = {name: value for name, value in os.environ.items() if name not in admission_records.OWNER_VARIABLES}
         self.environment = startup_environment({
-            **os.environ,
+            **caller,
+            "CLAUDE_SESSION_NAME": "copy-watch-fixture",
             "TEST_ROOT": str(self.root),
             "MAC_TEST_STATE_DIR": str(self.state),
             "MAC_TEST_CONFIG": str(self.root / "mac_test.conf"), **config_environment(self.root),
@@ -456,32 +525,27 @@ class CopyWatchProcessTests(unittest.TestCase):
             return private_provider_evidence(admission, key, paths, allowed)
 
         admission.server.host_probe = provider
-        self.step = None
         self.watcher = None
 
-    @override
-    def tearDown(self) -> None:
-        _ = (self.root / "release-runner").write_text("go\n")
-        for process in (self.watcher, self.step):
-            if process is not None and process.poll() is None:
-                if os.getpgid(process.pid) == process.pid:
-                    send_process_group(process.pid, signal.SIGKILL)
-                else:
-                    process.kill()
-                _ = process.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
-
-    def start_step(self) -> subprocess.Popen[bytes]:
+    def start_step(self) -> ManagedProcess[bytes]:
         log = self.root / "step.log"
-        self.step = subprocess.Popen([sys.executable, str(self.root / "step.py"), str(self.root), str(log)],
-                                     env=self.environment, start_new_session=True)
-        _ = self.info.write_text(f"pgid={self.step.pid}\nlog={log}\n")
-        return self.step
+        step = self.enterContext(launch_process(
+            [sys.executable, str(self.root / "step.py"), str(self.root), str(log)], env=self.environment,
+        ))
+        _ = self.info.write_text(f"pgid={step.pid}\nlog={log}\n")
+        return step
 
     def start_watcher(self, modes: str, *, filter_run: bool = False, call_started: str = "1000.5") -> None:
         arguments = self.watcher_arguments(filter_run=filter_run, call_started=call_started)
-        self.watcher = subprocess.Popen(arguments, env={**self.environment, "TEST_COPY_MODES": modes},
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                        start_new_session=True)
+        # Read the guardian's PID in the child before it executes the watcher.
+        self.watcher = self.enterContext(launch_process([
+            sys.executable, "-c",
+            "import os, sys\n"
+            + "python, script, *args = sys.argv[1:]\n"
+            + "os.execv(python, [python, script, '--parent-pid', str(os.getppid()), *args])\n",
+            *arguments,
+        ], env={**self.environment, "TEST_COPY_MODES": modes},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True))
 
     def watcher_arguments(self, *, filter_run: bool = False, call_started: str = "1000.5") -> list[str]:
         arguments = [
@@ -489,7 +553,6 @@ class CopyWatchProcessTests(unittest.TestCase):
             "--info", str(self.info), "--result", str(self.result), "--runner", str(self.runner),
             "--settings", str(self.root / "mac_test.conf"), "--repo-root", str(self.repository),
             "--package", "sample", "--call-id", "v-call", "--call-started", call_started,
-            "--parent-pid", str(os.getpid()),
         ]
         if filter_run:
             arguments.append("--filter-run")
@@ -742,8 +805,7 @@ class CopyWatchProcessTests(unittest.TestCase):
                 self.wait_until((self.root / "runner-ready").exists, "the copy to run")
                 values = self.finish_watcher(terminate=True)
                 self.assertEqual(values["copy"], "natedev_won")
-                send_process_group(step.pid, signal.SIGKILL)
-                _ = step.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
+                step.close()
 
     def test_a_running_copy_blocks_copies_of_other_calls(self) -> None:
         # A copy claim holds the Mac against other copies: free-now --copy says busy.
@@ -789,14 +851,14 @@ class CopyWatchProcessTests(unittest.TestCase):
         if before_start:
             self.result.parent.rmdir()
         # The watcher and its runner inherit this parent's output pipe.
-        # EOF proves both processes closed the pipe. Cleanup owns only this new process group.
+        # EOF shows that both processes closed the pipe.
         # The delayed wrapper starts the watcher after its parent exits.
-        parent: subprocess.Popen[str] = subprocess.Popen([
+        with launch_process([
             sys.executable, "-c",
             "import os, signal\n"
             + 'signal.alarm(int(os.environ["TEST_HANG_GUARD_SECS"]))\n'
             + "import subprocess, sys\n"
-            + "sys.argv[sys.argv.index('--parent-pid') + 1] = str(os.getpid())\n"
+            + "sys.argv[3:3] = ['--parent-pid', str(os.getpid())]\n"
             + ("child = subprocess.Popen([sys.executable, '-c', "
                + repr("import os, signal\n"
                       + 'signal.alarm(int(os.environ["TEST_HANG_GUARD_SECS"]))\n'
@@ -810,8 +872,7 @@ class CopyWatchProcessTests(unittest.TestCase):
             + ("" if before_start else "signal.pause()\n"),
             *self.watcher_arguments(),
         ], env={**self.environment, "TEST_COPY_MODES": "hold"},
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
-        try:
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as parent:
             assert parent.stdout is not None
             watcher_pid = int(cast(str, parent.stdout.readline()))
             if not before_start:
@@ -831,12 +892,6 @@ class CopyWatchProcessTests(unittest.TestCase):
             self.assertFalse(self.candidate_active(), f"watcher {watcher_pid} left its candidate")
             if running_copy:
                 self.assertTrue((self.root / "runner-stopped").exists())
-        finally:
-            try:
-                send_process_group(parent.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            _ = parent.communicate(timeout=test_hang_guard.TEST_HANG_GUARD_SECS)
 
     def test_parent_killed_ends_the_watcher_at_once(self) -> None:
         self.assert_parent_loss_stops_watcher(running_copy=False)
@@ -849,8 +904,6 @@ class CopyWatchProcessTests(unittest.TestCase):
 
     def test_missing_parent_pid_is_an_argument_error(self) -> None:
         arguments = self.watcher_arguments()
-        index = arguments.index("--parent-pid")
-        del arguments[index:index + 2]
         errors = io.StringIO()
         with mock.patch("sys.stderr", errors), self.assertRaises(SystemExit) as failure:
             _ = copy_watch.parser().parse_args(arguments[2:])

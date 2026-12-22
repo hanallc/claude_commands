@@ -13,6 +13,7 @@ from io import StringIO
 from typing import cast, override
 from unittest.mock import patch
 
+from scripts.direct.verify_doc_test_support import use_private_lint_verify
 from scripts.direct import tree_watch, verify_lint_scope_test_support as support
 from scripts.lib.shell_test_support import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -111,6 +112,39 @@ class VerifyBuildKeyTests(support.VerifyLintScopeFixture):
                 self.assertNotEqual(verdict, changed_verdict)
                 self.assertEqual(build, same_build)
 
+    def test_gpu_test_selection_has_separate_saved_result_keys(self) -> None:
+        use_private_lint_verify(self)
+        config = self.config.with_name("build_targets.conf")
+        with config.open("a") as settings:
+            _ = settings.write("gpu_test_filter=group(=gpu) | group(/^gpu-/)\ngpu_test_targets=mac natedev hana-gpu\n")
+        examples = self.root / "examples"
+        examples.mkdir()
+        for name in ("plain", "featured"):
+            _ = (examples / f"{name}.rs").write_text("fn main() {}\n")
+        cargo = self.root / "bin/cargo-stub"
+        _ = cargo.write_text(cargo.read_text().replace(
+            'elif arguments[:1] not in (["mend"],', 'elif arguments[:1] not in (["nextest"], ["check"], ["mend"],'))
+        metadata = cast(dict[str, object], json.loads(self.environment["TEST_METADATA"]))
+        packages = cast(list[dict[str, object]], metadata["packages"])
+        packages[0]["dependencies"] = []
+        self.environment["TEST_METADATA"] = json.dumps(metadata)
+        self.environment["NEXTEST_TEST_THREADS"] = "2"
+        self.environment["VERIFY_STATE_DIR"] = str(self.root / "verify-state")
+        for arguments in (("--gpu-tests", "none"), ("--gpu-tests", "only"), ()):
+            with self.subTest(arguments=arguments):
+                first = self.verify("test", "sample", "--local", "requires Linux kernel", *arguments)
+                self.assertNotIn("PASS (recorded)", first.stdout)
+                repeat = self.verify("test", "sample", "--local", "requires Linux kernel", *arguments)
+                self.assertIn("PASS (recorded)", repeat.stdout, repeat.stdout + repeat.stderr)
+        final = self.verify("final", "--gpu-tests", "none")
+        self.assertIn("final pass recorded", final.stdout)
+        saved = self.verify("final", "--saved", "--gpu-tests", "none")
+        self.assertEqual(json.loads(saved.stdout)["status"], 0)
+        for arguments in ((), ("--gpu-tests", "only")):
+            result = self.invoke_verify("final", "--saved", *arguments, cwd=self.root)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("no final pass record", result.stderr)
+
     def test_result_environment_changes_verdicts_without_rebuilding(self) -> None:
         _ = self.environment.pop("NO_COLOR", None)
         verdict, build, _ = self.calculate_build_keys()
@@ -206,7 +240,7 @@ Path('admission.json').write_text(json.dumps({{'fresh': fresh,
             r'''CMD=test
 HOLD_WAIT_DIR="$PWD/tmp"
 tree_key() {
-  VERIFY_TEST_BUILD_INPUTS_FILE="$HOLD_WAIT_DIR/test-build-inputs" "$PY" "$TREE_WATCH_SCRIPT" --key "$@" --package sample "$VERIFY" "$HOME/.claude/scripts/lint/invoke.sh" "$LINT_CONFIG_FILE" -- test sample --filter native_rate <<< "$TEST_METADATA"
+  VERIFY_TEST_BUILD_INPUTS_FILE="$HOLD_WAIT_DIR/test-build-inputs" "$PY" "$TREE_WATCH_SCRIPT" --key "$@" --package sample "$VERIFY" "$HOME/.claude/scripts/lint/invoke.sh" "$CONF_DIR/lint.conf" -- test sample --filter native_rate <<< "$TEST_METADATA"
 }
 build_hold_wait_local() {
   printf "// edited during hold\n" >> src/lib.rs

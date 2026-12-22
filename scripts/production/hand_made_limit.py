@@ -40,8 +40,6 @@ TOOLS_REFUSAL = ("the run writes {bind}, which holds or is in the tools that che
 # a git source, a registry resolve, and a crate download.
 OFFLINE_TEXTS = (b"you are in the offline mode (--offline)", b"offline mode (via `--offline`)",
                  b"--offline was specified")
-# The bytes at the end of the program output that the offline check reads.
-TAIL_BYTES = 64 * 1024
 # An ANSI colour or style code, which cargo puts in its output when the terminal takes colour.
 ANSI_CODE = re.compile(rb"\x1b\[[0-9;]*[A-Za-z]")
 NO_NETWORK = ("a hand made run has no network, so cargo cannot fetch a dependency; a normal run of this line "
@@ -213,14 +211,14 @@ def limit_argv(bwrap: str, program: Program, temp: Path, environment: Mapping[st
 
 @dataclass
 class OutputTail:
-    """The program output, which passes at once and unchanged; the last TAIL_BYTES bytes stay for the offline
-    check."""
+    """Pass all output at once. Keep only the configured tail for the offline check."""
     output: Output
+    max_bytes: int
     tail: bytes = b""
 
     def write(self, chunk: bytes) -> None:
         self.output.write(chunk)
-        self.tail = (self.tail + chunk)[-TAIL_BYTES:]
+        self.tail = (self.tail + chunk)[-self.max_bytes:]
 
 
 def offline_failure(argv: Sequence[str], status: int, tail: bytes) -> bool:

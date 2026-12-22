@@ -18,12 +18,15 @@ from typing import TypedDict, cast, override
 import unittest
 from unittest import mock
 
+from scripts.mac_test import command_capture
+from scripts.copies.copies_test_support import activate_fixture_receive
 from scripts.lib import process_stat
 from scripts.lib.helper_tree_test_support import COPY_HELPERS, copy_helpers
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.mac_test import eligibility, linux_runner, offload
+from scripts.build_targets import target_config
+from scripts.mac_test import eligibility, linux_runner, offload, slot_processes
 from scripts.mac_test.offload_test_commands import WORKSPACE_SWEEP_SETTINGS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE, write_config_fixture
 
@@ -170,8 +173,9 @@ class LinuxShellTests(unittest.TestCase):
         self.source.mkdir(parents=True)
         self.settings = self.root / "linux.conf"
         _ = write_config_fixture(self.root / "mac_test.conf", template="mac_test")
+        _ = write_config_fixture(self.root / "user_zone.conf")
         _ = write_config_fixture(self.settings,
-            "offload=on\nhost=fake-linux\nkinds=test,check,doc\n"
+            "host=fake-linux\nkinds=test,check,doc\n"
             + "free_floor_gib=10\nbuild_budget_gib=32\ntarget_budget_gib=24\n"
             + "target_budget_gib.hana=31\ntarget_budget_gib.phase-copy=2\n"
             + "devshell.hana=ci\ndevshell.phase-copy=wrong\nskip.hana=test(gpu)\n"
@@ -184,11 +188,11 @@ class LinuxShellTests(unittest.TestCase):
             "targets=linux,mac\nkind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
             + "kind.mac=ssh\nplatform.mac=macos\nsettings.mac=mac.conf\n" + UNREACHABLE_WAIT_FIXTURE
         )
-        _ = (self.root / "mac.conf").write_text("offload=on\nhost=fake-mac\nlinux_only.phase-copy=\n")
+        _ = (self.root / "mac.conf").write_text("host=fake-mac\nlinux_only.phase-copy=\n")
         _ = (self.root / "lint.conf").write_text(WORKSPACE_SWEEP_SETTINGS)
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
             "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / ".config"),
-            "BUILD_TARGETS_CONFIG": str(registry), "CONF_DIR": str(self.root),
+            "CONF_DIR": str(self.root),
         })))
         _ = self.enterContext(mock.patch.object(Path, "home", return_value=self.root))
         self.mirror = self.root / offload.remote_mirror(self.identity, "linux", 2)
@@ -215,7 +219,7 @@ class LinuxShellTests(unittest.TestCase):
             "HOME": str(self.root), "XDG_CONFIG_HOME": str(self.root / ".config"),
             "PATH": f"{tools}:/run/current-system/sw/bin:/usr/bin:/bin",
             "TEST_REAL_RM": real_rm,
-            "TOOL_EVENTS": str(self.event_path), "BUILD_TARGETS_CONFIG": str(registry),
+            "TOOL_EVENTS": str(self.event_path),
             "CONF_DIR": str(self.root),
             "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "lib/python_startup"),
             "BUILDLOG_DIR": str(self.root / "buildlog"),
@@ -332,9 +336,55 @@ class LinuxProcessTests(unittest.TestCase):
 
     def marker(self) -> Path:
         path = self.mirror / ".linux-run.json"
-        lease: linux_runner.SlotRun = {"pid": 100, "start_time": 123, "process_group": 100, "token": "selected-run", "boot_id": "fixture-boot"}
+        lease: slot_processes.SlotRun = {"pid": 100, "start_time": 123, "process_group": 100, "token": "selected-run", "boot_id": "fixture-boot"}
         _ = path.write_text(json.dumps(lease))
         return path
+
+    def test_stale_scan_refuses_an_open_file_without_cwd_or_token(self) -> None:
+        self.process(200, cwd=self.root)
+        marker = self.marker()
+        descriptors = self.proc / "200/fd"
+        descriptors.mkdir()
+        handle = descriptors / "4"
+        handle.symlink_to(self.mirror / "artifact (deleted)")
+        with mock.patch.object(slot_processes, "PROC_ROOT", self.proc):
+            self.assertEqual(slot_processes.print_slot_processes(self.mirror, include_open_files=True),
+                             slot_processes.SLOT_PROCESSES_UNRESOLVED)
+        self.assertTrue(marker.is_file())
+        handle.unlink()
+        handle.symlink_to(self.mirror.with_name("10") / "artifact")
+        _ = slot_processes.check_open_checkout_files(self.mirror, self.proc, set())
+        with mock.patch.object(slot_processes, "PROC_ROOT", self.proc):
+            self.assertEqual(slot_processes.print_slot_processes(self.mirror, include_open_files=True), 0)
+        self.assertFalse(marker.exists())
+
+    def test_stale_scan_reads_a_process_name_with_invalid_utf8(self) -> None:
+        self.process(200, cwd=self.root)
+        process = self.proc / "200"
+        (process / "fd").mkdir()
+        _ = (process / "stat").write_bytes(b"200 (name\xff) S 1 100 " + b"0 " * 16 + b"123")
+        _ = (process / "status").write_bytes(b"Name:\tname\xff\nUid:\t" + str(os.getuid()).encode() + b"\n")
+        marker = self.marker()
+        with mock.patch.object(slot_processes, "PROC_ROOT", self.proc):
+            self.assertEqual(slot_processes.print_slot_processes(self.mirror, include_open_files=True), 0)
+        self.assertFalse(marker.exists())
+
+    def test_stale_scan_refuses_an_incomplete_live_process_inventory(self) -> None:
+        with mock.patch.object(slot_processes, "PROC_ROOT", self.proc):
+            for pid, missing in ((201, "fd"), (202, "status"), (203, "stat")):
+                with self.subTest(missing=missing):
+                    self.process(pid, cwd=self.root)
+                    process = self.proc / str(pid)
+                    if missing != "fd":
+                        (process / "fd").mkdir()
+                        (process / missing).unlink()
+                    marker = self.marker()
+                    self.assertEqual(slot_processes.print_slot_processes(self.mirror, include_open_files=True),
+                                     slot_processes.SLOT_PROCESSES_UNRESOLVED)
+                    self.assertTrue(marker.is_file())
+                    shutil.rmtree(process)
+            self.assertEqual(slot_processes.print_slot_processes(self.mirror, include_open_files=True), 0)
+            self.assertFalse((self.mirror / ".linux-run.json").exists())
 
     def deny_reads(self, *, environ: tuple[int, ...] = (), cwd: tuple[int, ...] = (),
                    cmdline: tuple[int, ...] = ()) -> None:
@@ -359,19 +409,21 @@ class LinuxProcessTests(unittest.TestCase):
 
     def use_private_processes(self) -> None:
         fields = process_stat.process_fields
-        processes = linux_runner.slot_processes
+        processes = slot_processes.slot_processes
 
-        def private_fields(pid: int, proc_root: Path = linux_runner.PROC_ROOT) -> list[str]:
+        def private_fields(pid: int, proc_root: Path = slot_processes.PROC_ROOT) -> list[str]:
             _ = proc_root
             return fields(pid, self.proc)
 
-        def private_processes(mirror: Path, proc_root: Path = linux_runner.PROC_ROOT, *,
-                              require_boot_identity: bool = False) -> tuple[int, ...]:
+        def private_processes(mirror: Path, proc_root: Path = slot_processes.PROC_ROOT, *,
+                              require_boot_identity: bool = False,
+                              include_open_files: bool = False) -> tuple[int, ...]:
             _ = proc_root
-            return processes(mirror, self.proc, require_boot_identity=require_boot_identity)
+            return processes(mirror, self.proc, require_boot_identity=require_boot_identity,
+                             include_open_files=include_open_files)
 
         _ = self.enterContext(mock.patch.object(process_stat, "process_fields", side_effect=private_fields))
-        _ = self.enterContext(mock.patch.object(linux_runner, "slot_processes", side_effect=private_processes))
+        _ = self.enterContext(mock.patch.object(slot_processes, "slot_processes", side_effect=private_processes))
 
     def selector_output(self) -> subprocess.CompletedProcess[str]:
         script = linux_runner.mirror_selector_script(str(self.mirror))
@@ -393,11 +445,11 @@ class LinuxProcessTests(unittest.TestCase):
         _ = (self.proc / "102/status").write_text(f"Uid:\t{os.getuid() + 1}\t{os.getuid()}\t{os.getuid()}\t{os.getuid()}\n")
         self.deny_reads(environ=(102,), cwd=(102,), cmdline=(102,))
 
-        selected = linux_runner.select_slot_processes(self.mirror, self.proc)
+        selected = slot_processes.select_slot_processes(self.mirror, self.proc)
 
         self.assertEqual(selected.pids, ())
         self.assertFalse(selected.unresolved)
-        self.assertEqual(linux_runner.slot_processes(self.mirror, self.proc), ())
+        self.assertEqual(slot_processes.slot_processes(self.mirror, self.proc), ())
         self.assertFalse(marker.exists())
 
     def test_same_real_uid_keeps_unreadable_process_ownership_unresolved(self) -> None:
@@ -415,19 +467,19 @@ class LinuxProcessTests(unittest.TestCase):
             return result
 
         with mock.patch.object(Path, "stat", different_proc_owner):
-            selected = linux_runner.select_slot_processes(self.mirror, self.proc)
+            selected = slot_processes.select_slot_processes(self.mirror, self.proc)
             self.assertEqual(selected.pids, ())
             self.assertTrue(selected.unresolved)
-            with self.assertRaises(linux_runner.SlotProcessesUnresolved):
-                _ = linux_runner.slot_processes(self.mirror, self.proc)
+            with self.assertRaises(slot_processes.SlotProcessesUnresolved):
+                _ = slot_processes.slot_processes(self.mirror, self.proc)
         self.assertTrue(marker.exists())
 
     def test_unmarked_slot_ignores_an_unreadable_same_uid_process(self) -> None:
         self.process(102, cwd=self.root)
         self.deny_reads(environ=(102,), cwd=(102,), cmdline=(102,))
 
-        self.assertEqual(linux_runner.select_slot_processes(self.mirror, self.proc),
-                         linux_runner.SlotProcessSelection((), False))
+        self.assertEqual(slot_processes.select_slot_processes(self.mirror, self.proc),
+                         slot_processes.SlotProcessSelection((), False))
 
     def test_unmarked_slot_keeps_positive_runner_and_directory_evidence(self) -> None:
         self.process(101, cwd=self.mirror)
@@ -435,20 +487,24 @@ class LinuxProcessTests(unittest.TestCase):
                      cwd=self.root)
         self.deny_reads(cwd=(102,), cmdline=(101,))
 
-        self.assertEqual(linux_runner.select_slot_processes(self.mirror, self.proc),
-                         linux_runner.SlotProcessSelection((101, 102), False))
+        self.assertEqual(slot_processes.select_slot_processes(self.mirror, self.proc),
+                         slot_processes.SlotProcessSelection((101, 102), False))
 
     def test_leftover_selectors_resolve_after_removing_a_previous_boot_marker(self) -> None:
         marker = self.marker()
-        lease = cast(linux_runner.SlotRun, json.loads(marker.read_text()))
+        lease = cast(slot_processes.SlotRun, json.loads(marker.read_text()))
         lease['boot_id'] = 'previous-boot'
         _ = marker.write_text(json.dumps(lease))
         self.process(102, cwd=self.root)
         self.deny_reads(environ=(102,), cwd=(102,), cmdline=(102,))
         self.use_private_processes()
+        linux = target_config.SshTarget("linux", "linux", Path("linux.conf"))
         with mock.patch.object(offload, "mirror_selector_script",
-                               return_value=linux_runner.mirror_selector_script(str(self.mirror))):
-            script = offload.leftover_check_script(eligibility.KnownRepository("hana", "https://example.invalid/hana"), "linux")
+                               return_value=linux_runner.mirror_selector_script(str(self.mirror))), \
+                mock.patch.object(eligibility, "configured_ssh_target", return_value=linux):
+            script = offload.leftover_check_script(
+                eligibility.KnownRepository("hana", "https://example.invalid/hana"), "linux",
+                mode=offload.LeftoverCheckMode.SIGNAL_MIRROR_PROCESSES)
         selections = script.count('leftover_pids=$(select_leftovers)')
         self.assertEqual(selections, 3)
         for index in range(selections):
@@ -464,11 +520,11 @@ class LinuxProcessTests(unittest.TestCase):
         self.deny_reads(environ=(102,), cwd=(102,), cmdline=(102,))
         self.use_private_processes()
 
-        selected = linux_runner.select_slot_processes(self.mirror, self.proc)
+        selected = slot_processes.select_slot_processes(self.mirror, self.proc)
 
         self.assertEqual(selected.pids, ())
         self.assertFalse(selected.unresolved)
-        self.assertEqual(linux_runner.slot_processes(self.mirror, self.proc), ())
+        self.assertEqual(slot_processes.slot_processes(self.mirror, self.proc), ())
         self.assertFalse(marker.exists())
         _ = self.marker()
         selector = self.selector_output()
@@ -493,10 +549,10 @@ class LinuxProcessTests(unittest.TestCase):
         self.process(900, parent=201, start=152, group=900, cwd=self.root)
         self.deny_reads(environ=(200, 201), cwd=(200, 201), cmdline=(200, 201))
 
-        selected = linux_runner.select_slot_processes(self.mirror, self.proc)
+        selected = slot_processes.select_slot_processes(self.mirror, self.proc)
 
-        self.assertEqual(selected, linux_runner.SlotProcessSelection((), False))
-        self.assertEqual(linux_runner.slot_processes(self.mirror, self.proc), ())
+        self.assertEqual(selected, slot_processes.SlotProcessSelection((), False))
+        self.assertEqual(slot_processes.slot_processes(self.mirror, self.proc), ())
         self.assertFalse(marker.exists())
 
     def test_concurrent_ssh_session_with_a_root_parent_does_not_block_cleanup(self) -> None:
@@ -509,9 +565,9 @@ class LinuxProcessTests(unittest.TestCase):
         self.process(201, parent=200, start=151, group=200, cwd=other, token="another-run")
         self.deny_reads(environ=(200,), cwd=(200,), cmdline=(200,))
 
-        self.assertEqual(linux_runner.select_slot_processes(self.mirror, self.proc),
-                         linux_runner.SlotProcessSelection((), False))
-        self.assertEqual(linux_runner.slot_processes(self.mirror, self.proc), ())
+        self.assertEqual(slot_processes.select_slot_processes(self.mirror, self.proc),
+                         slot_processes.SlotProcessSelection((), False))
+        self.assertEqual(slot_processes.slot_processes(self.mirror, self.proc), ())
         self.assertFalse(marker.exists())
 
     def test_unreadable_reparented_leftover_after_the_lease_stays_unresolved(self) -> None:
@@ -521,10 +577,10 @@ class LinuxProcessTests(unittest.TestCase):
         self.process(102, parent=1, start=150, group=102, cwd=self.root)
         self.deny_reads(environ=(102,), cwd=(102,), cmdline=(102,))
 
-        self.assertEqual(linux_runner.select_slot_processes(self.mirror, self.proc),
-                         linux_runner.SlotProcessSelection((), True))
-        with self.assertRaises(linux_runner.SlotProcessesUnresolved):
-            _ = linux_runner.slot_processes(self.mirror, self.proc)
+        self.assertEqual(slot_processes.select_slot_processes(self.mirror, self.proc),
+                         slot_processes.SlotProcessSelection((), True))
+        with self.assertRaises(slot_processes.SlotProcessesUnresolved):
+            _ = slot_processes.slot_processes(self.mirror, self.proc)
         self.assertTrue(marker.exists())
 
     def test_unreadable_leased_process_and_parent_chain_keep_confirmed_ownership(self) -> None:
@@ -535,7 +591,7 @@ class LinuxProcessTests(unittest.TestCase):
         self.deny_reads(environ=(100, 101, 102), cwd=(100, 101, 102), cmdline=(100, 101, 102))
         self.use_private_processes()
 
-        selected = linux_runner.select_slot_processes(self.mirror, self.proc)
+        selected = slot_processes.select_slot_processes(self.mirror, self.proc)
 
         self.assertEqual(set(selected.pids), {100, 101, 102})
         self.assertFalse(selected.unresolved)
@@ -551,7 +607,7 @@ class LinuxProcessTests(unittest.TestCase):
         self.deny_reads(environ=(101,))
         self.use_private_processes()
 
-        selected = linux_runner.select_slot_processes(self.mirror, self.proc)
+        selected = slot_processes.select_slot_processes(self.mirror, self.proc)
 
         self.assertEqual(selected.pids, (101,))
         self.assertFalse(selected.unresolved)
@@ -567,7 +623,7 @@ class LinuxProcessTests(unittest.TestCase):
         self.deny_reads(cwd=(101,))
         self.use_private_processes()
 
-        selected = linux_runner.select_slot_processes(self.mirror, self.proc)
+        selected = slot_processes.select_slot_processes(self.mirror, self.proc)
 
         self.assertEqual(selected.pids, (101,))
         self.assertFalse(selected.unresolved)
@@ -608,7 +664,7 @@ class LinuxProcessTests(unittest.TestCase):
         other_slot.mkdir()
         self.process(104, group=104, cwd=other_slot)
 
-        selected = linux_runner.slot_processes(self.mirror, proc_root=self.proc)
+        selected = slot_processes.slot_processes(self.mirror, proc_root=self.proc)
 
         self.assertEqual(set(selected), {100, 101, 103})
         self.assertTrue(marker.exists())
@@ -619,13 +675,13 @@ class LinuxProcessTests(unittest.TestCase):
         self.process(100, command=("python3", ".claude/scripts/mac_test/linux_runner.py", "run", "--mirror", "mirror/1"), cwd=self.root)
         self.process(101, command=("python3", ".claude/scripts/mac_test/linux_runner.py", "run", "--mirror", "mirror/2"), cwd=self.root)
 
-        self.assertEqual(linux_runner.slot_processes(self.mirror, proc_root=self.proc), (100,))
+        self.assertEqual(slot_processes.slot_processes(self.mirror, proc_root=self.proc), (100,))
 
     def test_detached_child_keeps_ownership_after_the_original_runner_ends(self) -> None:
         marker = self.marker()
         self.process(101, token="selected-run", cwd=self.root)
 
-        self.assertEqual(linux_runner.slot_processes(self.mirror, proc_root=self.proc), (101,))
+        self.assertEqual(slot_processes.slot_processes(self.mirror, proc_root=self.proc), (101,))
         self.assertTrue(marker.exists())
 
     def test_reused_runner_pid_cannot_confirm_cleanup(self) -> None:
@@ -633,7 +689,7 @@ class LinuxProcessTests(unittest.TestCase):
         self.process(100, start=456, cwd=self.root)
 
         with self.assertRaisesRegex(ValueError, "identity changed"):
-            _ = linux_runner.slot_processes(self.mirror, proc_root=self.proc)
+            _ = slot_processes.slot_processes(self.mirror, proc_root=self.proc)
         self.assertTrue(marker.exists())
 
     def test_zombies_without_cwd_do_not_block_live_slot_selection(self) -> None:
@@ -641,28 +697,28 @@ class LinuxProcessTests(unittest.TestCase):
         self.process(101, state="X")
         self.process(102, cwd=self.mirror)
 
-        self.assertEqual(linux_runner.slot_processes(self.mirror, proc_root=self.proc), (102,))
+        self.assertEqual(slot_processes.slot_processes(self.mirror, proc_root=self.proc), (102,))
 
     def test_unreadable_live_process_cannot_confirm_cleanup(self) -> None:
         marker = self.marker()
         self.process(102, group=102)
 
-        with self.assertRaises(linux_runner.SlotProcessesUnresolved):
-            _ = linux_runner.slot_processes(self.mirror, proc_root=self.proc)
+        with self.assertRaises(slot_processes.SlotProcessesUnresolved):
+            _ = slot_processes.slot_processes(self.mirror, proc_root=self.proc)
         self.assertTrue(marker.exists())
 
     def test_ended_processes_remove_the_marker_before_a_fresh_run(self) -> None:
         marker = self.marker()
         self.process(100, state="Z")
 
-        self.assertEqual(linux_runner.slot_processes(self.mirror, proc_root=self.proc), ())
+        self.assertEqual(slot_processes.slot_processes(self.mirror, proc_root=self.proc), ())
         self.assertFalse(marker.exists())
 
     def test_detached_children_keep_the_marker_and_emit_uncertain_cleanup(self) -> None:
         fields = ["S", "1", "900", *(["0"] * 16), "123"]
         output = io.StringIO()
         with mock.patch.object(process_stat, "process_fields", return_value=fields), \
-                mock.patch.object(linux_runner, "slot_processes", return_value=(101,)), redirect_stdout(output):
+                mock.patch.object(slot_processes, "slot_processes", return_value=(101,)), redirect_stdout(output):
             with linux_runner.slot_run(self.mirror):
                 self.assertTrue((self.mirror / ".linux-run.json").exists())
 
@@ -692,9 +748,9 @@ class LinuxCopyTests(unittest.TestCase):
         _ = registry.write_text("targets=linux\nkind.linux=ssh\nplatform.linux=linux\nsettings.linux=linux.conf\n"
                                 + UNREACHABLE_WAIT_FIXTURE)
         _ = write_config_fixture(self.root / "mac_test.conf", template="mac_test")
-        _ = write_config_fixture(self.root / "linux.conf", "host=fake-linux\noffload=on\n", template="mac_test")
+        _ = write_config_fixture(self.root / "linux.conf", "host=fake-linux\n", template="mac_test")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            "BUILD_TARGETS_CONFIG": str(registry), "CONF_DIR": str(self.root),
+            "CONF_DIR": str(self.root),
         })))
 
     def git(self, *words: str) -> str:
@@ -710,7 +766,7 @@ class LinuxCopyTests(unittest.TestCase):
         return path
 
     def capture(self, arguments: Sequence[str],
-                _deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                _deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
         argv = list(arguments)
         self.commands.append(argv)
         if argv[0] == "git":
@@ -725,7 +781,7 @@ class LinuxCopyTests(unittest.TestCase):
             )
         elif argv[0] == "ssh":
             self.stamps.append(argv[-1])
-            return offload.CommandOutput(0, "", "")
+            return offload.CommandOutput(0, "rc=0\n", "")
         else:
             self.fail(f"Unexpected external command: {argv}")
         return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
@@ -738,10 +794,12 @@ class LinuxCopyTests(unittest.TestCase):
         remote_home = self.root / "remote-home"
         remote_home.mkdir()
         _ = copy_helpers(remote_home, *COPY_HELPERS, "config")
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(remote_home / ".claude/config")}):
+            _ = activate_fixture_receive(remote_home)
         ssh = self.root / "ssh"
         _ = ssh.write_text('#!/bin/bash\nwhile [[ $1 == -o ]]; do shift 2; done\n'
                            + '[[ $1 == natedev ]] && exit 255\n'
-                           + 'shift\ncd "$TEST_REMOTE_HOME" || exit 1\nexec bash -c "$*"\n')
+                           + 'shift\ncd "$TEST_REMOTE_HOME" || exit 1\nexport CONF_DIR="$HOME/.claude/config"\nexec bash -c "$*"\n')
         ssh.chmod(0o755)
         controller = offload.ProcessController()
         request = offload.OffloadRequest(self.source, "hana", "copy", offload.NO_RESULT_FILE, (), owner="verify", target="linux", holder_session="fixture-session")
@@ -834,7 +892,7 @@ class LinuxCopyTests(unittest.TestCase):
                 self.stamps.clear()
 
                 def capture(arguments: Sequence[str],
-                            deadline: offload.CommandDeadline = offload.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
+                            deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT) -> offload.CommandOutput:
                     result = self.capture(arguments, deadline)
                     if arguments[0] == "rsync":
                         if change == "worktree":

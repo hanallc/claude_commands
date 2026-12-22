@@ -122,6 +122,15 @@ def notification_message(action: UserAction, body: str, session: NotificationSes
     return f"{lines}\n{body}" if body else lines
 
 
+def phone_message(action: UserAction, body: str, session: NotificationSession = NO_SESSION_LINE) -> str:
+    """Put one empty line between the header and the body, as the phone shows them."""
+    body = notification_body(action, body)
+    lines = notification_header(action, session)
+    if not lines:
+        return body
+    return f"{lines}\n\n{body}" if body else lines
+
+
 def read_notification(message: str, header: str | None) -> tuple[UserAction, str, NotificationSession]:
     """Read the saved header or parse the first lines of a legacy message."""
     if header is not None:
@@ -129,7 +138,8 @@ def read_notification(message: str, header: str | None) -> tuple[UserAction, str
             return NoActionRequired(), message, NO_SESSION_LINE
         session, action_line = split_session(header)
         action = ActionRequired(action_line.removeprefix("Action: ")) if action_line.startswith("Action: ") else NoActionRequired()
-        body = "" if message == header else message.removeprefix(header + "\n")
+        # A phone post and its log line have one empty line after the header.
+        body = "" if message == header else message.removeprefix(header + "\n").removeprefix("\n")
         return action, body, session
     session, text = split_session(message)
     line, _, body = text.partition("\n")

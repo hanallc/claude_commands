@@ -31,6 +31,22 @@ class MainPushLockRecordTests(unittest.TestCase):
     def lines(self) -> list[dict[str, object]]:
         return [cast(dict[str, object], json.loads(line)) for line in self.record.read_text().splitlines()]
 
+    def test_merge_running_is_true_only_while_a_merge_lock_is_held(self) -> None:
+        with main_push_lock.merge_lock(self.checkout, "earlier.test"):
+            self.assertEqual(main_push_lock.running_merge(self.checkout), "earlier.test")
+        self.assertIsNone(main_push_lock.running_merge(self.checkout))
+        self.assertFalse(main_push_lock.merge_running(self.checkout))
+        with main_push_lock.merge_lock(self.checkout, "linus"):
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(self.checkout / ".git")}):
+                self.assertEqual(main_push_lock.running_merge(self.checkout.parent), "linus")
+            self.assertEqual(main_push_lock.running_merge(self.checkout / ".git"), "linus")
+            self.assertTrue(main_push_lock.merge_running(self.checkout / ".git"))
+            self.assertTrue(main_push_lock.merge_running(self.checkout))
+        self.assertFalse(main_push_lock.merge_running(self.checkout))
+        with (self.checkout / ".git/main-push.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertFalse(main_push_lock.merge_running(self.checkout))
+
     def test_each_hold_appends_holder_wait_and_hold_seconds(self) -> None:
         with main_push_lock.main_push_lock(self.checkout, "first"):
             time.sleep(0.05)
@@ -44,6 +60,10 @@ class MainPushLockRecordTests(unittest.TestCase):
 
     def test_a_nested_hold_writes_one_line(self) -> None:
         with main_push_lock.main_push_lock(self.checkout, "outer"):
+            subfolder = self.checkout / "subfolder"
+            subfolder.mkdir()
+            self.assertEqual(main_push_lock.held_environment(subfolder)["MAIN_PUSH_LOCK_HELD"],
+                             str((self.checkout / ".git/main-push.lock").resolve()))
             with main_push_lock.main_push_lock(self.checkout, "inner"):
                 pass
         self.assertEqual([line["holder"] for line in self.lines()], ["outer"])

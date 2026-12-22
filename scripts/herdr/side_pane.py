@@ -15,9 +15,9 @@ from threading import Event
 from time import monotonic
 from typing import Literal, cast, final, get_args
 
-from scripts.herdr import herdr, pane_launch, worker_panes
+from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.herdr import herdr_types
-from scripts.lib import conf, nix_env
+from scripts.lib import conf, limit_stops, nix_env
 from scripts.production import staff
 from scripts.agents import stop_resume
 
@@ -78,7 +78,7 @@ def _note(client: herdr.Herdr, pane: str, reason: str) -> UnknownSidePane:
     return UnknownSidePane()
 
 
-def _caller(panes: list[herdr.PaneIdentity]) -> CallerPane:
+def _caller(panes: list[pane_reader.PaneIdentity]) -> CallerPane:
     identity = staff.runtime_id()
     kind = "codex" if os.environ.get("CODEX_THREAD_ID") else "claude"
     pane = next((pane for pane in panes if pane["pane_id"] == os.environ.get("HERDR_PANE_ID", "")), None)
@@ -88,21 +88,21 @@ def _caller(panes: list[herdr.PaneIdentity]) -> CallerPane:
     return CallerPane(identity, kind, pane["pane_id"], tab)
 
 
-def _helper_process(client: herdr.Herdr, pane: herdr.PaneIdentity) -> bool:
+def _helper_process(client: herdr.Herdr, pane: pane_reader.PaneIdentity) -> bool:
     """Exclude another launch or a staffed native owner from name recovery."""
     identity = pane["pane_id"]
     entries = pane_launch.read(pane_launch.record_directory() / f"{client.session}.json")
     entry = entries.get(identity)
-    info = herdr.json_object(client.result("pane", "process-info", "--pane", identity).get("process_info"),
+    info = pane_reader.json_object(client.result("pane", "process-info", "--pane", identity).get("process_info"),
                              "consultation process info")
-    owner = herdr.foreground_pane_owner(info)
-    if isinstance(owner, herdr.UnprovedForegroundOwner):
+    owner = pane_reader.foreground_pane_owner(info)
+    if isinstance(owner, pane_reader.UnprovedForegroundOwner):
         raise herdr_types.HerdrFailure(owner.reason)
-    if isinstance(owner, herdr.NoForegroundAgent):
+    if isinstance(owner, pane_reader.NoForegroundAgent):
         return entry is None
     try:
-        native = herdr.read_foreground_pane_owner(owner, pane)
-    except (herdr.CodexPaneStarting, herdr.CodexSessionPending):
+        native = pane_reader.read_foreground_pane_owner(owner, pane)
+    except (pane_reader.CodexPaneStarting, pane_reader.CodexSessionPending):
         # A pending consultation restart can replace its previous native launch.
         return entry is None or "staff_id" not in entry and bool(entry.get("name"))
     if entry is not None and "staff_id" not in entry and (
@@ -116,8 +116,8 @@ def _helper_process(client: herdr.Herdr, pane: herdr.PaneIdentity) -> bool:
                                       native.current_identity) is not None
 
 
-def _find(client: herdr.Herdr, panes: list[herdr.PaneIdentity], caller: CallerPane, label: str) -> SidePane:
-    candidates: list[herdr.PaneIdentity] = []
+def _find(client: herdr.Herdr, panes: list[pane_reader.PaneIdentity], caller: CallerPane, label: str) -> SidePane:
+    candidates: list[pane_reader.PaneIdentity] = []
     activities: dict[str, herdr.PaneAtShell | herdr.PaneRunning] = {}
     entries = pane_launch.read(pane_launch.record_directory() / f"{client.session}.json")
     for pane in panes:
@@ -146,7 +146,7 @@ def _find(client: herdr.Herdr, panes: list[herdr.PaneIdentity], caller: CallerPa
         pane = worker_panes.selected_pane(panes, candidates, label)
     except ValueError as error:
         raise SidePaneRefused(str(error)) from error
-    if isinstance(pane, herdr.NoPane):
+    if isinstance(pane, pane_reader.NoPane):
         return AbsentSidePane()
     identity = str(pane["pane_id"])
     terminal = str(pane["terminal_id"])
@@ -155,7 +155,7 @@ def _find(client: herdr.Herdr, panes: list[herdr.PaneIdentity], caller: CallerPa
     return OpenSidePane(identity, terminal)
 
 
-def _context() -> tuple[herdr.Herdr, list[herdr.PaneIdentity], CallerPane]:
+def _context() -> tuple[herdr.Herdr, list[pane_reader.PaneIdentity], CallerPane]:
     client = herdr.Herdr(herdr.shared_session())
     panes = client.panes()
     return client, panes, _caller(panes)
@@ -199,7 +199,7 @@ def open(label: str, policy: worker_panes.LaunchPolicy, *, question: str = "", c
                 try:
                     _ = client.native_pane_process(result.pane, "codex", max(0, deadline - monotonic()))
                     entry = client.codex_launch(result.pane)
-                except (herdr.CodexPaneStarting, herdr.CodexSessionPending) as error:
+                except (pane_reader.CodexPaneStarting, pane_reader.CodexSessionPending) as error:
                     remaining = deadline - monotonic()
                     if remaining <= 0:
                         return _note(client, result.pane, str(error))
@@ -247,10 +247,13 @@ def close(label: str) -> ClosedSidePane | SidePaneCloseUnavailable:
         if not herdr.check_target(process, action="signal"):
             return _close_unavailable(client, current.pane, "agent process is unproved")
         os.kill(process.pid, signal.SIGTERM)
-        deadline = monotonic() + stop_resume.stop_grace_seconds()
+        grace = stop_resume.stop_grace_seconds()
+        deadline = monotonic() + grace
         while not isinstance(client.pane_activity(current.pane), herdr.PaneAtShell):
             remaining = deadline - monotonic()
             if remaining <= 0:
+                limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), grace,
+                                   f"side pane {current.pane} close: agent pid {process.pid} still ran after SIGTERM")
                 return _close_unavailable(client, current.pane, "agent has not ended")
             _ = Event().wait(min(0.1, remaining))
     fresh = [pane for pane in client.panes() if pane.get("terminal_id") == current.terminal]

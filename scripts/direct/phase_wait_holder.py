@@ -81,7 +81,7 @@ def hold_owner(hold_name: str) -> tuple[str, str]:
     from scripts.build_targets import build_targets
 
     directory = Path(hold_name)
-    holder = build_targets.hold_waited_on(build_hold.natedev_holds(directory), owning_session.owning_session(),
+    holder = build_targets.hold_waited_on(build_hold.home_holds(directory), owning_session.owning_session(),
                                           directory, build_targets.current_caller_lineage())
     if not isinstance(holder, build_hold.Holder):
         return "--holder-session", ""

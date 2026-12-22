@@ -6,6 +6,7 @@ from scripts.production.cli_fixture import process_boundary
 import json
 import unittest
 from datetime import datetime
+from pathlib import Path
 from typing import cast, final
 from unittest import mock
 from scripts.production import staff
@@ -232,12 +233,17 @@ class CliTests(CliFixture):
                 self.assertFalse((self.root / "fetch-calls").exists())
 
 
-    def test_a_refused_production_doc_prints_one_error(self) -> None:
-        _ = self.doc.write_text("# Missing context\n", encoding="utf-8")
+    def test_a_missing_staff_log_prints_one_error(self) -> None:
+        path = Path(self.env["STAFF_FILE"])
+        fields = cast(dict[str, object], json.loads(path.read_text()))
+        rows = cast(list[dict[str, object]], fields["rows"])
+        owner = next(row for row in rows if row["id"] == OWNER_ID)
+        _ = owner.pop("showrunner_log")
+        _ = path.write_text(json.dumps(fields))
         result = self.run_cli("start", "0.20")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
-        self.assertEqual(result.stderr, "bevy_upgrade: production doc lacks Merge branch\n")
+        self.assertEqual(result.stderr, f"bevy_upgrade: {self.doc}: the staff row has no showrunner_log\n")
 
 
     def test_start_checks_from_fixtures_before_its_single_save(self) -> None:

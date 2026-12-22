@@ -1,6 +1,7 @@
 """Quota alerts: delivery."""
 
 from __future__ import annotations
+from scripts.lib import conf
 from scripts.lint.memory_test_support import write_config_fixture
 
 import io
@@ -38,15 +39,6 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         super().setUp()
         _ = self.enterContext(mock.patch("socket.gethostname", return_value="worker.example"))
 
-    def test_internal_switch_failure_details_do_not_leak_into_the_phone_push(self) -> None:
-        note = self.note("codex1.md", "active", "0")
-        push = quota_alert.refusal_push(note, quota_alert.NoCodexQuotaFallback(),
-                                        "Could not read /private/account/registry " + "unavailable " * 100, False)
-        self.assertIsInstance(push, quota_alert.UserPush)
-        self.assertNotIn("/private", push.text)
-        self.assertNotIn("registry", push.text)
-        self.assertIn("the work is paused", push.text)
-
     def test_actionable_quota_pushes_fit_phone_body_and_name_where_to_act(self) -> None:
         notes: Notes = [self.note("claude2.md", "active", "0", limit_reset_count="0"),
                         self.note("codex1.md", "active", "0", credit_balance="60498")]
@@ -59,7 +51,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             self.assertLessEqual(text.count("recommended"), 1)
 
     def test_every_user_push_states_its_action_as_send_py_requires(self) -> None:
-        _ = write_registry(quota_alert.REGISTRY, {"direct.claude": {"impl": "opus:ultra"}}, base_text=REGISTRY)
+        _ = write_registry(conf.path("models"), {"roles": {"worker.implement": "codex:gpt-6-sol:high, claude:opus:ultra"}}, base_text=REGISTRY)
         claude = self.note("claude2.md", "active", "0", limit_reset_count="3")
         codex = self.note("codex1.md", "active", "0")
         spare = self.note("claude1.md", "inactive", "80", login="spare@example.invalid")
@@ -77,7 +69,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         })
 
     def test_user_delivery_names_success_process_failure_and_launch_failure(self) -> None:
-        push = render("quota.claude_next_move", account="claude2", remaining="0%")
+        push = render("quota.claude_next_move", account="claude2", roles="units", remaining="0%")
         for code, line, expected in ((0, "SENT: to the user", quota_alert.PushSent()),
                                      (6, "RETRY: active", quota_alert.PushFailed("RETRY: active")),
                                      (3, "FAILED: channel unavailable", quota_alert.PushFailed("stdout: FAILED: channel unavailable"))):
@@ -89,12 +81,10 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
     def test_user_send_uses_configured_review_limit_without_shortening_agent_relays(self) -> None:
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = write_config_fixture(settings, "quota_relay_timeout_seconds=40\n")
-        config = self.root / "notify.conf"
-        _ = config.write_text("review_timeout_seconds=90\n")
+        _ = write_config_fixture(settings.with_name("notify.conf"), "review_timeout_seconds=90\n")
         done = subprocess.CompletedProcess(["send.py"], 0, "SENT: to the user", "")
-        with (mock.patch.object(review, "NOTIFY_CONFIG", config),
-              mock.patch.object(subprocess, "run", return_value=done) as run):
-            self.assertIsInstance(REAL_TELL_USER(render("quota.claude_next_move", account="claude2", remaining="0%")), quota_alert.PushSent)
+        with mock.patch.object(subprocess, "run", return_value=done) as run:
+            self.assertIsInstance(REAL_TELL_USER(render("quota.claude_next_move", account="claude2", roles="units", remaining="0%")), quota_alert.PushSent)
             command = cast(list[str], run.call_args.args[0])
             self.assertEqual(float(command[command.index("--timeout") + 1]), review.user_send_seconds())
             self.assertEqual(run.call_args.kwargs["timeout"], send_budget.user_seconds(review.user_send_seconds()))
@@ -118,7 +108,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                 self.assertEqual(run.call_args.kwargs["timeout"], send_budget.seconds(limit - quota_alert.KILL_GRACE))
 
     def test_failed_codex_reminder_retries_phone_delivery_without_session_alerts(self) -> None:
-        _ = quota_alert.CONFIG.write_text(quota_alert.CONFIG.read_text().replace("threshold_percent=1", "threshold_percent=2"))
+        _ = conf.path("showrunners").write_text(conf.path("showrunners").read_text().replace("threshold_percent=1", "threshold_percent=2"))
         note = self.note("codex1.md", "active", "2")
         self.push_errors.append(quota_alert.PushFailed("fixture offline"))
         log = self.alert([note], self.now)
@@ -134,7 +124,6 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         notes = [self.note("codex1.md", "active", "0", credit_balance="0")]
         _ = self.block(notes, self.now)
         with quota_alert.state_file() as state:
-            self.assertIsInstance(state["fallback"], quota_alert.AccountCodexQuotaFallback)
             self.assertEqual(state["episodes"]["codex1"].get("refusal_push"), self.now.isoformat(timespec="seconds"))
             # Only the episode's delivery marker may suppress this retry.
             _ = state.get("refusal_notices", {})[str(self.root / ".codex")].pop("push", None)
@@ -175,17 +164,14 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
             self.assertIn("codex1", state["episodes"])
             self.assertNotIn("codex 1", state["episodes"])
 
-    def test_legacy_fallback_owner_and_refusal_notice_load_canonically(self) -> None:
+    def test_legacy_refusal_notice_loads_canonically(self) -> None:
         notes: Notes = [self.note("codex1.md", "active", "0")]
         _ = self.alert(notes, self.now)
-        _ = self.refuse()
+        _ = self.block(notes, self.now)
         original = quota_alert.STATE.read_text()
         self.assertIn('"label": "codex1"', original)
         _ = quota_alert.STATE.write_text(original.replace('"label": "codex1"', '"label": "codex 1"'))
         with quota_alert.state_file() as state:
-            fallback = state["fallback"]
-            assert isinstance(fallback, quota_alert.AccountCodexQuotaFallback)
-            self.assertEqual(fallback.owner.label, "codex1")
             notices = state.get("refusal_notices", {})
             self.assertTrue(notices)
             for notice in notices.values():
@@ -195,7 +181,7 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
 
 class RelayOutcomeTests(unittest.TestCase):
     def test_user_delivery_requires_a_confirmed_success_outcome(self) -> None:
-        push = render("quota.claude_next_move", account="claude2", remaining="0%")
+        push = render("quota.claude_next_move", account="claude2", roles="units", remaining="0%")
         cases = ((0, "SENT: fixture", True), (0, "SKIPPED: repeated", True),
                  (0, "KEPT: silence", True), (0, "REPLACED: revision", True),
                  (1, "QUEUED: offline", False), (3, "FAILED: unavailable", False),

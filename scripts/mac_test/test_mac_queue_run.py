@@ -1,7 +1,8 @@
 """Exercise placement return and SSH routing with executable stand-ins."""
 from __future__ import annotations
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
+from scripts.lib.process_supervisor import ManagedProcess, launch as launch_process, run as managed_run
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta
 import io
 import json
@@ -19,10 +20,16 @@ import time
 from typing import BinaryIO, TextIO, cast
 import unittest
 from unittest import mock
+from uuid import uuid4
 
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib import build_folders, conf, removal_guard, scratch
+from scripts.lib import build_copies, build_folders, conf, removal_guard, scratch, folder_publication
+from scripts.lib.build_copies_test_support import (FixedRegistrationKillPoint, fixed_registration_snapshot,
+                                                   kill_fixed_registration, private_copy_config)
 from scripts.lib.checkout_test_support import write_stdlib_tool
+from scripts.lib.fork_test_support import ForkChildren, forked_main
+from scripts.lib.git_test_support import commit_repository
+from scripts.lib.in_process_test_support import call_main
 from scripts.lib.process_group import send_process_group, signal_descendant
 from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -30,7 +37,7 @@ from scripts.build_hold import override_guard
 from scripts.build_hold.test_override_guard import installed_script
 from scripts.lint import tmp_sweep
 from scripts.lint import sweep
-from scripts.mac_test import floor_claims, mac_queue_run, mac_test, mac_transport
+from scripts.mac_test import eligibility, floor_claims, mac_queue_run, mac_queue_worker, mac_test, mac_transport
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id
@@ -196,53 +203,26 @@ with os.fdopen(os.dup(int(sys.argv[sys.argv.index("--caller-fd") + 1])), "rb") a
     return script
 
 
+def run_in_child(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Give the queue a separate process so its ownership ends with the command."""
+    return forked_main(mac_queue_run.main, [mac_queue_run.__file__, *command[3:]], environment,
+                       Path.cwd(), timeout=TEST_HANG_GUARD_SECS)
+
+
 def run_in_process(command: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    """Run the queue command in this process; the results match a child run of the same command.
-
-    Descriptors 1 and 2 go to private files for the run, so the output of each child process is kept too.
-    """
-    with ExitStack() as stack:
-        files = [stack.enter_context(tempfile.TemporaryFile()) for _ in range(2)]
-        streams = [stack.enter_context(open(file.fileno(), "w", encoding="utf-8", buffering=1, closefd=False))
-                   for file in files]
-        _ = sys.stdout.flush()
-        _ = sys.stderr.flush()
-        saved = [os.dup(1), os.dup(2)]
-        try:
-            _ = os.dup2(files[0].fileno(), 1)
-            _ = os.dup2(files[1].fileno(), 2)
-            with (mock.patch.dict(os.environ, environment, clear=True), redirect_stdout(streams[0]),
-                  redirect_stderr(streams[1])):
-                try:
-                    status = mac_queue_run.main(command[3:])
-                except SystemExit as error:
-                    if isinstance(error.code, str):
-                        print(error.code, file=sys.stderr)
-                    status = error.code if isinstance(error.code, int) else 1 if error.code is not None else 0
-                streams[0].flush()
-                streams[1].flush()
-        finally:
-            _ = os.dup2(saved[0], 1)
-            _ = os.dup2(saved[1], 2)
-            os.close(saved[0])
-            os.close(saved[1])
-        output: list[str] = []
-        for file in files:
-            _ = file.seek(0)
-            output.append(file.read().decode())
-    return subprocess.CompletedProcess(command, status, output[0], output[1])
+    """Run the `python -m scripts.mac_test.mac_queue_run` command in this process, with the result of a child run."""
+    return call_main(mac_queue_run.main, [mac_queue_run.__file__, *command[3:]], env=environment)
 
 
-def end_queue_fixture(process: subprocess.Popen[str] | subprocess.Popen[bytes], caller: BinaryIO,
-                      *, queue_group: bool = False) -> None:
-    """Close the caller pipe so the queue can stop and reap its watcher."""
+def end_queue_fixture(process: ManagedProcess[str] | ManagedProcess[bytes] | subprocess.Popen[str] | subprocess.Popen[bytes],
+                      caller: BinaryIO) -> None:
+    """Close the caller pipe so the queue can stop and reap its watcher; a managed queue loses its whole group."""
     caller.close()
     try:
         _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
     except subprocess.TimeoutExpired:
-        if queue_group:
-            with suppress(ProcessLookupError):
-                send_process_group(process.pid, signal.SIGKILL)
+        if isinstance(process, ManagedProcess):
+            process.send_group_signal(signal.SIGKILL)
         else:
             process.kill()
         _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
@@ -250,13 +230,421 @@ def end_queue_fixture(process: subprocess.Popen[str] | subprocess.Popen[bytes], 
 
 
 class QueueRunTests(unittest.TestCase):
+    def test_run_directory_holds_the_start_and_final_names_before_the_run_lock(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        env = queue_fixture(root)
+        state = root / ".local/state/mac-queue"
+        _ = write_config_fixture(root / "config/build_folders.conf",
+                                 f"roots.build={state}\nroots.build.natedev={state}\n")
+        names = tuple(build_folders.PublicationName(state, root / mac_queue_run.RUNS / name)
+                      for name in ("episode", "episode.new"))
+        open_file = os.open
+        observed: list[Path] = []
+
+        def check_open(path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
+            if path == names[1].path / "lock":
+                observed.append(Path(path))
+                for name in names:
+                    with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                            (name,), borrow=False):
+                        self.fail(f"{name.path} was available")
+            return open_file(path, flags, mode, dir_fd=dir_fd)
+
+        with (mock.patch.dict(os.environ, env, clear=True),
+              mock.patch.object(os, "open", check_open),
+              mac_queue_run.run_directory("episode") as folder):
+            self.assertEqual(folder, names[0].path)
+            self.assertTrue(folder.is_dir())
+        self.assertEqual(observed, [names[1].path / "lock"])
+        self.assertFalse(names[0].path.exists())
+
+    def test_smoke_status_holds_its_stage_before_publishing(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = queue_fixture(root)
+        scratch_root = root / "scratch"
+        environment.update(SCRATCH_ROOT=str(scratch_root), TMPDIR=str(root))
+        episode = uuid4().hex
+        folder = scratch_root / f"mac-smoke-{episode}"
+        folder.mkdir(parents=True)
+        _ = (folder / "status").write_text("0\n")
+        stage = scratch_root / ".removing-1-0123456789abcdef"
+        with (mock.patch.dict(os.environ, environment, clear=True),
+              mock.patch.object(build_folders, "removal_stage_path", return_value=stage),
+              mock.patch.object(mac_queue_worker, "_publish_smoke_status") as publish):
+            def checked_publish(status: bytes) -> None:
+                names = build_folders.path_change_names((folder, stage))
+                self.assertEqual(len(names), 2)
+                for name in names:
+                    with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                            (name,), borrow=False):
+                        self.fail(f"{name.path} was available")
+                self.assertEqual(status, b"0\n")
+            publish.side_effect = checked_publish
+            self.assertEqual(mac_queue_worker.take_smoke_status(episode), 0)
+        publish.assert_called_once()
+        self.assertFalse(folder.exists())
+
+    def test_stop_remote_fails_when_ssh_stalls(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stalled_stop = SSH.replace("    echo mac_stopped=4567\n", "    exec sleep 2\n")
+            environment = queue_fixture(root, stalled_stop)
+            _ = write_config_fixture(root / "config/mac_gate.conf", "terminate_grace_seconds=0.2\n")
+            _ = write_config_fixture(root / "config/mac_test.conf", "probe_timeout_s=0.3\n")
+            placement = mac_transport.MacPlacement("fake-mac", "episode", "attempt")
+            remote = mac_transport.RemoteRun(mac_transport.RemoteState.LIVE, 4567)
+            with mock.patch.dict(os.environ, environment, clear=True):
+                self.assertFalse(mac_transport.stop_remote(placement, remote))
+            self.assertIn("signal_group TERM", (root / "stop").read_text())
+
+    def test_remote_run_exits_when_the_mac_stops_answering(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lost_link = SSH.replace(SSH_REMOTE_LINE + "echo mac_group=4567\n", SSH_REMOTE_LINE
+                + 'case " $* " in *" ServerAliveInterval=15 "*) exit 255;; esac\n' + "echo mac_group=4567\n")
+            environment = queue_fixture(root, lost_link)
+            result = run_in_child(self.command(root), environment)
+            self.assertEqual(result.returncode, 255, result.stdout + result.stderr)
+            self.assertIn("the Mac returned no exit status", result.stderr)
+            self.assertIn("the queue ends it when this run ends", result.stderr)
+            self.assertEqual([event[0] for event in self.events(root)], ["place-step"])
+
     def command(self, root: Path, kind: str = "shot") -> list[str]:
         return [sys.executable, "-m", "scripts.mac_test.mac_queue_run", "--what", "camera shot", "--kind", kind,
                 "--package", "hana", "--worktree", str(root), "--cwd", "/Mac scratch/checkout", "--",
                 "/bin/zsh", "-c", "cargo build -p hana; printf '%s' 'quoted value'"]
 
+    def command_with_caller_pipe(self, root: Path) -> list[str]:
+        """Move the input pipe to the descriptor the queue passes to its watcher."""
+        command = self.command(root)
+        command[3:3] = ["--caller-fd", "3"]
+        return ["sh", "-c", 'exec 3<&0 0</dev/null; exec "$@"', "queue-fixture", *command]
+
     def events(self, root: Path) -> list[list[str]]:
         return [line.split("\x1f")[:-1] for line in (root / "events").read_text().splitlines()]
+
+    def test_a_command_with_no_worktree_sends_the_absolute_working_directory(self) -> None:
+        # L3116: the class default of Arguments kept argparse from its default, so the queue read the repository ".".
+        with mock.patch.object(mac_queue_run, "run", return_value=0) as run:
+            self.assertEqual(mac_queue_run.main(["--what", "install", "--kind", "install", "--package", "hana", "--",
+                                                 "/bin/zsh", "-c", "true"]), 0)
+        args = cast(mac_queue_run.Arguments, run.call_args.args[0])
+        self.assertEqual(args.worktree, Path.cwd())
+        self.assertTrue(args.worktree.is_absolute())
+
+    def test_clear_smoke_bundle_keeps_a_directory_with_a_nested_mount(self) -> None:
+        native_platform = sys.platform
+        open_directory_path = build_folders._open_directory_path  # pyright: ignore[reportPrivateUsage]
+        rename = build_folders._rename_without_replacing  # pyright: ignore[reportPrivateUsage]
+
+        def check_nested_mount(platform: str) -> None:
+            with tempfile.TemporaryDirectory() as temporary, ExitStack() as patches:
+                root = Path(temporary).resolve()
+                episode = uuid4().hex
+                directory = root / f"upload.{episode}"
+                mounted = directory / "mounted"
+                mounted.mkdir(parents=True)
+                bundle = directory / "upload"
+                _ = bundle.write_text("bundle")
+                canary = mounted / "keep"
+                _ = canary.write_text("keep")
+                identity = mounted.stat()
+                root_status = root.stat()
+                home = root / "home"
+                home.mkdir()
+                mount_id = removal_guard.mount_id
+                check_mount = build_folders._check_removal_mount  # pyright: ignore[reportPrivateUsage]
+                refused: list[Path] = []
+
+                def mounted_id(descriptor: int) -> str:
+                    if os.path.samestat(identity, os.fstat(descriptor)):
+                        return "nested mount"
+                    # Read the guest mount ID on the native platform.
+                    with mock.patch.object(sys, "platform", native_platform):
+                        return mount_id(descriptor)
+
+                def rename_fixture(parent: int, source: str, destination: str) -> None:
+                    with mock.patch.object(sys, "platform", native_platform):
+                        rename(parent, source, destination)
+
+                def open_directory_path_fixture(descriptor: int, requested: Path) -> Path:
+                    with mock.patch.object(sys, "platform", native_platform):
+                        return open_directory_path(descriptor, requested)
+
+                def record_refusal(path: Path, descriptor: int, mount: str,
+                                   snapshot: build_folders.RemovalMountSnapshot | None = None) -> None:
+                    try:
+                        check_mount(path, descriptor, mount, snapshot)
+                    except build_folders.RemovalTreeChanged:
+                        if os.path.samestat(identity, os.fstat(descriptor)):
+                            refused.append(mounted)
+                        raise
+
+                _ = cast(object, patches.enter_context(mock.patch.dict(os.environ, {
+                    **private_copy_config(root).environment, "HOME": str(home),
+                })))
+                _ = patches.enter_context(build_folders.verified_guest_removal_root(
+                    root, (root_status.st_dev, root_status.st_ino)))
+                _ = patches.enter_context(mock.patch.object(sys, "platform", platform))
+                _ = patches.enter_context(mock.patch.object(removal_guard, "mount_id", side_effect=mounted_id))
+                _ = patches.enter_context(mock.patch.object(build_folders, "_check_removal_mount", record_refusal))
+                if platform == "darwin":
+                    _ = patches.enter_context(mock.patch.object(folder_publication, "mac_mount_points",
+                                                                return_value=(Path("/"), mounted)))
+                if platform != native_platform:
+                    _ = patches.enter_context(mock.patch.object(build_folders, "_open_directory_path",
+                                                                open_directory_path_fixture))
+                    _ = patches.enter_context(mock.patch.object(build_folders, "_rename_without_replacing", rename_fixture))
+                with self.assertRaisesRegex(OSError, "removal crosses a mount|guarded smoke bundle removal refused"):
+                    mac_queue_worker.clear_smoke_bundle(bundle, episode)
+                self.assertIn(mounted, refused)
+                self.assertEqual(canary.read_text(), "keep")
+                self.assertEqual(bundle.read_text(), "bundle")
+
+        for platform in (("linux", "darwin") if native_platform == "linux" else ("darwin",)):
+            with self.subTest(platform=platform):
+                check_nested_mount(platform)
+
+    def test_clear_smoke_bundle_recovers_an_upload_after_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            uploads = root / "scratch"
+            episode = uuid4().hex
+            directory = uploads / f"upload.{episode}"
+            directory.mkdir(parents=True)
+            bundle = directory / "upload"
+            _ = bundle.write_text("bundle")
+
+            def kill_before_delete(*, repair_access: bool) -> None:
+                self.assertFalse(repair_access)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            def interrupted_cleanup() -> int:
+                with mock.patch.object(build_folders.CheckedRemovalTree, "remove", side_effect=kill_before_delete):
+                    mac_queue_worker.clear_smoke_bundle(bundle, episode)
+                return 0
+
+            with mock.patch.dict(os.environ, private_copy_config(root).environment):
+                with ForkChildren() as children:
+                    result = children.start(interrupted_cleanup).result()
+                self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+                self.assertFalse(directory.exists())
+                lock = directory.with_name(directory.name + ".lock")
+                self.assertTrue(lock.is_file())
+                [staged] = [path for path in uploads.glob(".removing-*") if path.is_dir()]
+                self.assertEqual((staged / bundle.name).read_text(), "bundle")
+                mac_queue_worker.clear_smoke_bundle(bundle, episode)
+            self.assertFalse(staged.exists())
+            self.assertFalse(lock.exists())
+            self.assertFalse(any(uploads.glob(".removing-*")))
+            self.assertFalse(any(uploads.glob("*.smoke-removal.json")))
+
+    def test_smoke_status_recovers_a_result_after_sigkill(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = {**private_copy_config(root).environment, "SCRATCH_ROOT": str(root / "scratch")}
+
+        def check_recovery(unlinked_status: bool) -> None:
+            episode = uuid4().hex
+            status = mac_queue_worker.smoke_status_path(episode)
+            status.parent.mkdir(parents=True)
+            _ = status.write_text("4\nretained\n")
+
+            def stop_during_removal(tree: build_folders.CheckedRemovalTree, *, repair_access: bool = False) -> None:
+                self.assertFalse(repair_access)
+                if unlinked_status:
+                    with tree.authority.open_child(tree.path.name, tree.info) as staged:
+                        staged.unlink(status.name)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            def interrupted_status() -> int:
+                with mock.patch.object(build_folders.CheckedRemovalTree, "remove", stop_during_removal):
+                    return mac_queue_worker.take_smoke_status(episode)
+
+            with ForkChildren() as children:
+                result = children.start(interrupted_status).result()
+                self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+                self.assertFalse(status.parent.exists())
+                [staged] = [path for path in status.parent.parent.glob(".removing-*") if path.is_dir()]
+                self.assertEqual((staged / status.name).exists(), not unlinked_status)
+                recovered = children.start(lambda: mac_queue_worker.take_smoke_status(episode)).result()
+                self.assertEqual((recovered.returncode, recovered.stdout), (0, "mac_smoke_status=4\nretained\n"),
+                                 recovered.stderr)
+
+            self.assertEqual(list(status.parent.parent.iterdir()), [])
+            self.assertEqual(mac_queue_worker.take_smoke_status(episode), 1)
+
+        for unlinked_status in (False, True):
+            with self.subTest(unlinked_status=unlinked_status), mock.patch.dict(os.environ, environment):
+                check_recovery(unlinked_status)
+
+    def test_smoke_status_flushes_the_result_before_removing_its_intent(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        environment = {**private_copy_config(root).environment, "SCRATCH_ROOT": str(root / "scratch")}
+        unlink = build_folders.AuthorizedRemovalParent.unlink
+
+        def check_output(recovery: bool) -> None:
+            episode = uuid4().hex
+            status = mac_queue_worker.smoke_status_path(episode)
+            status.parent.mkdir(parents=True)
+            _ = status.write_text("4\nretained\n")
+            intent = f".{status.parent.name}.smoke-status-removal.json"
+
+            def stop_after_staging(*, repair_access: bool) -> None:
+                self.assertFalse(repair_access)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            def stop_after_unlink(parent: build_folders.AuthorizedRemovalParent, name: str) -> None:
+                unlink(parent, name)
+                if name == intent:
+                    os.kill(os.getpid(), signal.SIGKILL)
+
+            def start_recovery() -> int:
+                with mock.patch.object(build_folders.CheckedRemovalTree, "remove", side_effect=stop_after_staging):
+                    return mac_queue_worker.take_smoke_status(episode)
+
+            def remove_intent() -> int:
+                with mock.patch.object(build_folders.AuthorizedRemovalParent, "unlink", stop_after_unlink):
+                    return mac_queue_worker.take_smoke_status(episode)
+
+            with ForkChildren() as children:
+                if recovery:
+                    staged = children.start(start_recovery).result()
+                    self.assertEqual(staged.returncode, -signal.SIGKILL, staged.stderr)
+                    self.assertTrue((status.parent.parent / intent).is_file())
+                stopped = children.start(remove_intent).result()
+
+            self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
+            self.assertEqual(list(status.parent.parent.iterdir()), [])
+            self.assertEqual(stopped.stdout, "mac_smoke_status=4\nretained\n")
+
+        for recovery in (False, True):
+            with self.subTest(recovery=recovery), mock.patch.dict(os.environ, environment):
+                check_output(recovery)
+
+    def test_smoke_uses_a_fixed_registration_staging_name(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private = private_copy_config(root)
+        source = root / "source"
+        source.mkdir()
+        placement = f"{uuid4().hex}/{uuid4().hex}"
+        with mock.patch.dict(os.environ, {**private.environment, "HOME": str(root), "MAC_PLACEMENT": placement}):
+            _ = subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
+            _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", "https://example.test/widget.git"],
+                               check=True, capture_output=True)
+            _ = (source / "tracked").write_text("source")
+            revision = commit_repository(source, "source")
+            with build_folders.fixed_repository_build_folder("widget", machine="mac", unit="verify") as folder:
+                (folder / "target").mkdir()
+                _ = (folder / "target/cache").write_text("Cargo output")
+            with (mock.patch("scripts.agents.remote.this_machine", return_value="mac"),
+                  mock.patch.object(sys, "stdin", io.StringIO("+")),
+                  mock.patch.object(build_folders, "linked_build_checkout",
+                                    wraps=build_folders.linked_build_checkout) as verify,
+                  redirect_stdout(io.StringIO())):
+                command = [sys.executable, "-c", "pass"]
+                result = mac_queue_worker.run_smoke_folder(source, "verify", revision, "", "", "fixture", command)
+            self.assertEqual(result, 4)
+            stage = source / ".git/mac-smoke-worktree"
+            verify.assert_any_call(stage / "checkout", source)
+            self.assertFalse(stage.exists())
+            self.assertEqual((folder / "target/cache").read_text(), "Cargo output")
+
+    def test_smoke_refuses_current_and_legacy_staging_before_writing_records(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private = private_copy_config(root)
+        source = root / "source"
+        source.mkdir()
+        episode = uuid4().hex
+        placement = f"{episode}/{uuid4().hex}"
+        with mock.patch.dict(os.environ, {**private.environment, "HOME": str(root), "MAC_PLACEMENT": placement}):
+            _ = subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
+            _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", "https://example.test/widget.git"],
+                               check=True, capture_output=True)
+            _ = (source / "tracked").write_text("source")
+            revision = commit_repository(source, "source")
+            folder = root / "build/widget/mac"
+            (folder / "target").mkdir(parents=True)
+            _ = (folder / "target/cache").write_text("Cargo output")
+            _ = (folder / "local-work").write_text("fixed folder work")
+            stage = source / ".git/mac-smoke-worktree"
+            legacy = folder.parent / ".smoke-git-previous"
+            for path in (stage, legacy):
+                path.mkdir()
+                _ = (path / "data").write_bytes(b"saved work")
+            record_dir = mac_queue_worker.smoke_folder_record(episode).parent
+            record_dir.mkdir(parents=True)
+            _ = (record_dir / f"{uuid4().hex}.json").write_bytes(b"previous run")
+            before = fixed_registration_snapshot(root / "build", source, record_dir)
+            output = io.StringIO()
+            with (mock.patch("scripts.agents.remote.this_machine", return_value="mac"),
+                  mock.patch.object(sys, "stdin", io.StringIO("+")),
+                  redirect_stdout(output),
+                  self.assertRaises(build_folders.IncompleteFixedRegistration) as refused):
+                _ = mac_queue_worker.run_smoke_folder(source, "retry", revision, "", "", "fixture", [])
+            message = str(refused.exception)
+            self.assertIn(f"  staging folder: {stage}", message)
+            self.assertIn(f"  staging folder: {legacy}", message)
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(fixed_registration_snapshot(root / "build", source, record_dir), before)
+
+    def test_smoke_refuses_a_registration_killed_after_the_start_mark(self) -> None:
+        self.assert_smoke_refuses_killed_registration(FixedRegistrationKillPoint.BEFORE_GIT)
+
+    def test_smoke_refuses_a_registration_killed_during_rescue(self) -> None:
+        self.assert_smoke_refuses_killed_registration(FixedRegistrationKillPoint.DURING_RESCUE)
+
+    def assert_smoke_refuses_killed_registration(self, point: FixedRegistrationKillPoint) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private = private_copy_config(root)
+        source = root / "source"
+        source.mkdir()
+        episode = uuid4().hex
+        placement = f"{episode}/{uuid4().hex}"
+        with mock.patch.dict(os.environ, {**private.environment, "HOME": str(root), "MAC_PLACEMENT": placement}):
+            _ = subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
+            _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", "https://example.test/widget.git"],
+                               check=True, capture_output=True)
+            _ = (source / "tracked").write_bytes(b"source")
+            revision = commit_repository(source, "source")
+            folder = root / "build/widget/mac"
+            kill_fixed_registration(source, folder, revision, os.environ, point)
+            record = mac_queue_worker.smoke_folder_record(episode)
+            attempt = source / ".git/mac-linux-folder.retry"
+            before = fixed_registration_snapshot(root / "build", source, record.parent, attempt)
+            output = io.StringIO()
+            with (mock.patch("scripts.agents.remote.this_machine", return_value="mac"), redirect_stdout(output),
+                  self.assertRaises(build_folders.IncompleteFixedRegistration) as refused):
+                _ = mac_queue_worker.run_smoke_folder(source, "retry", revision, "", "", "fixture", [])
+            self.assertIn(f"  registration start mark: {build_folders.lease_path(folder)}", str(refused.exception))
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(fixed_registration_snapshot(root / "build", source, record.parent, attempt), before)
+
+    def test_rows_81_82_smoke_refuses_untracked_directories_before_checkout(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private = private_copy_config(root)
+        source = root / "source"
+        source.mkdir()
+        placement = f"{uuid4().hex}/{uuid4().hex}"
+        with mock.patch.dict(os.environ, {**private.environment, "HOME": str(root), "MAC_PLACEMENT": placement}):
+            _ = subprocess.run(["git", "init", "-q", str(source)], check=True, capture_output=True)
+            _ = subprocess.run(["git", "-C", str(source), "remote", "add", "origin", "https://example.test/widget.git"],
+                               check=True, capture_output=True)
+            _ = (source / "tracked").write_text("source")
+            revision = commit_repository(source, "source")
+            with build_folders.fixed_repository_build_folder("widget", machine="mac", unit="verify") as folder:
+                build_copies.prepare_fixed_checkout(source, folder, revision, reserved=("target",))
+                tracked = folder / "tracked"
+                _ = tracked.write_text("local edits")
+                notes = folder / "notes"
+                notes.mkdir()
+                _ = (notes / "proof").write_text("working data")
+            with (mock.patch("scripts.agents.remote.this_machine", return_value="mac"),
+                  mock.patch.object(sys, "stdin", io.StringIO("+")),
+                  redirect_stdout(io.StringIO()),
+                  self.assertRaisesRegex(ValueError, "untracked folders")):
+                _ = mac_queue_worker.run_smoke_folder(source, "verify", revision, "", "", "fixture", ["/usr/bin/true"])
+            self.assertEqual(tracked.read_text(), "local edits")
+            self.assertEqual((notes / "proof").read_text(), "working data")
 
     def write_block(self, path: Path, *, expired: bool = False, ci: mac_test.CiSwitch = "not_configured",
                     session: str = "holder-session") -> None:
@@ -657,8 +1045,8 @@ with Path(sys.argv[2]).open() as lock:
         command.extend((sys.executable, "-c", work, str(started), str(group), str(workdir)))
         with ExitStack() as floor:
             self.assertTrue(floor.enter_context(sweep.mac_floor_mirror_leases({mirror})))
-            with subprocess.Popen(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                  bufsize=0, start_new_session=True) as process:
+            with launch_process(command, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                bufsize=0) as process:
                 try:
                     assert process.stdout is not None
                     stdout = cast(BinaryIO, process.stdout)
@@ -672,7 +1060,7 @@ with Path(sys.argv[2]).open() as lock:
                     self.assertEqual(process.returncode, 0, output.decode())
                 finally:
                     if process.poll() is None:
-                        send_process_group(process.pid, signal.SIGKILL)
+                        process.send_group_signal(signal.SIGKILL)
         self.assertTrue(started.is_file())
 
     def test_a_cwd_outside_the_mirror_does_not_wait_for_the_worktrees_lease(self) -> None:
@@ -692,6 +1080,7 @@ with Path(sys.argv[2]).open() as lock:
         command.append("pwd")
         with sweep.mac_floor_mirror_leases({root / "mirrors/source"}) as acquired:
             self.assertTrue(acquired)
+            # A fork would inherit the publication hold for the mirror.
             result = subprocess.run(command, env=environment, capture_output=True, text=True,
                                     timeout=TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -722,7 +1111,9 @@ with Path(sys.argv[2]).open() as lock:
         placed, released = events
         self.assertIn("--once", placed)
         self.assertIn("--wait-events", placed)
-        self.assertEqual(placed[placed.index("--target") + 1], "mac")
+        # The step needs macOS and names no machine; the queue picks the macOS target (List 2602).
+        self.assertEqual(placed[placed.index("--needs") + 1], "macos")
+        self.assertNotIn("--target", placed)
         self.assertEqual(placed[placed.index("--kind") + 1], kind)
         self.assertEqual(released[released.index("--episode") + 1], placed[placed.index("--episode") + 1])
         self.assertEqual(released[released.index("--pid") + 1], placed[placed.index("--pid") + 1])
@@ -782,14 +1173,13 @@ with Path(sys.argv[2]).open() as lock:
             reader, writer = os.pipe()
             os.close(writer)
             try:
-                command = self.command(root)
-                command[3:3] = ["--caller-fd", str(reader)]
-                result = subprocess.run(command, env=environment, start_new_session=True, pass_fds=(reader,),
-                                        capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                with launch_process(self.command_with_caller_pipe(root), env=environment, stdin=reader, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True) as queue:
+                    output, errors = queue.communicate(timeout=TEST_HANG_GUARD_SECS)
             finally:
                 os.close(reader)
-            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-            self.assertIn("caller watch did not start", result.stderr)
+            self.assertEqual(queue.returncode, 2, output + errors)
+            self.assertIn("caller watch did not start", errors)
             self.assertFalse((root / "events").exists())
 
     def test_caller_watch_ends_a_watcher_without_a_complete_ready_line(self) -> None:
@@ -811,8 +1201,7 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                     command = [sys.executable, "-c", queue_program, str(watcher), "--caller-fd", str(reader),
                                *self.command(root)[3:]]
                     # The watcher holds stderr open until it ends. Keep its caller pipe open.
-                    result = subprocess.run(command, env=environment, start_new_session=True, pass_fds=(reader,),
-                                            capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+                    result = managed_run(command, env=environment, pass_fds=(reader,), timeout=TEST_HANG_GUARD_SECS)
                 finally:
                     os.close(reader)
                     os.close(writer)
@@ -829,8 +1218,8 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                 with os.fdopen(writer, "wb") as caller:
                     command = [sys.executable, str(queue_with_ready_event(root)), "--caller-fd", str(reader),
                                *self.command(root)[3:]]
-                    queue = subprocess.Popen(command, env=environment, start_new_session=True, pass_fds=(reader,),
-                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                    queue = self.enterContext(launch_process(command, env=environment, pass_fds=(reader,),
+                                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
                     assert queue.stdout is not None and queue.stderr is not None
                     queue_output = cast(TextIO, queue.stdout)
                     try:
@@ -851,7 +1240,7 @@ raise SystemExit(mac_queue_run.main(sys.argv[2:]))
                                 os.kill(watchers[0], signal.SIGKILL)
                             output, errors = queue.communicate(timeout=10)
                     finally:
-                        end_queue_fixture(queue, caller, queue_group=True)
+                        end_queue_fixture(queue, caller)
                 self.assertEqual(queue.returncode, -signal.SIGTERM, output + errors)
                 self.assertIn("caller watch ended unexpectedly", errors)
                 self.assertEqual([event[0] for event in self.events(root)], ["place-step", "cancel-placement"])
@@ -882,9 +1271,9 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
 """
             reader, writer = os.pipe()
             try:
-                with subprocess.Popen([sys.executable, "-c", queue_program, str(watcher), str(reader)],
-                                      env=environment, start_new_session=True, pass_fds=(reader,),
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as queue:
+                with launch_process([sys.executable, "-c", queue_program, str(watcher), str(reader)],
+                                    env=environment, pass_fds=(reader,),
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as queue:
                     try:
                         assert queue.stderr is not None
                         self.assertTrue(select.select([queue.stderr], [], [], TEST_HANG_GUARD_SECS)[0])
@@ -902,7 +1291,7 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
                 os.close(reader)
                 os.close(writer)
 
-    def test_ended_gate_uses_the_installed_script_with_an_old_or_missing_callback(self) -> None:
+    def test_ended_run_uses_the_installed_script_with_an_old_or_missing_callback(self) -> None:
         for old_exists in (False, True):
             with self.subTest(old_exists=old_exists), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -913,20 +1302,19 @@ with mac_queue_run.caller_watch(int(sys.argv[2])):
                 receipt = root / mac_queue_run.RECEIPTS / "stale.json"
                 receipt.parent.mkdir(parents=True)
                 _ = receipt.write_text("{}")
-                old = root / "old worktree/mac_gate.py"
+                old = root / "old worktree/mac_run.sh"
                 if old_exists:
                     old.parent.mkdir()
                     write_stdlib_tool(old, "raise SystemExit('The queue used the old callback')\n")
-                installed = root / ".claude/scripts/mac_test/mac_gate.py"
+                installed = root / ".claude" / mac_queue_run.MAC_RUN_SCRIPT
                 installed.parent.mkdir(parents=True)
                 write_stdlib_tool(installed, "import os, sys\nprint(os.environ['MAC_QUEUE_HOST'], *sys.argv[1:])\n")
-                attempt = root / "mac-gate-fixture"
+                attempt = root / "mac-run-fixture"
                 _ = (stale / "run.json").write_text(json.dumps({"lifecycle_script": str(old),
                     "arguments": [str(attempt), "1"], "host": "saved-mac"}))
-                result = subprocess.run(self.command(root, "run"), env=environment, capture_output=True,
-                                        text=True, timeout=TEST_HANG_GUARD_SECS)
+                result = run_in_child(self.command(root, "run"), environment)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn(f"saved-mac cleanup-ended {stale / 'argv.json'} {attempt} 1", result.stdout)
+                self.assertIn(f"saved-mac cleanup {stale / 'argv.json'} {attempt} 1", result.stdout)
                 self.assertNotIn("cleanup of an ended run failed", result.stderr)
                 self.assertFalse(stale.exists())
                 self.assertFalse(receipt.exists())
@@ -947,23 +1335,18 @@ else:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             environment = queue_fixture(root)
-            callback = root / "mac_gate.py"
-            installed = root / ".claude/scripts/mac_test/mac_gate.py"
-            installed.parent.mkdir(parents=True)
-            for script in (callback, installed):
-                write_stdlib_tool(script, lifecycle)
+            callback = root / "lifecycle_callback"
+            write_stdlib_tool(callback, lifecycle)
             command = self.command(root, "run")
             command[command.index("--"):command.index("--")] = ["--lifecycle-script", str(callback)]
-            result = subprocess.run(command, env={**environment, "FAKE_CLEANUP_STATUS": "19"},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(command, {**environment, "FAKE_CLEANUP_STATUS": "19"})
             self.assertEqual(result.returncode, 19, result.stdout + result.stderr)
             (saved,) = (root / mac_queue_run.RUNS).glob("*/run.json")
-            recovered = subprocess.run(self.command(root, "run"), env=environment,
-                                       capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            recovered = run_in_child(self.command(root, "run"), environment)
             self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
             called = str(saved.with_name("argv.json"))
             self.assertEqual((root / "cleanup_calls").read_text().splitlines(),
-                             [f"{callback} cleanup {called}", f"{installed} cleanup-ended {called}"])
+                             [f"{callback} cleanup {called}", f"{callback} cleanup {called}"])
             self.assertFalse(saved.exists())
 
     def test_each_worker_action_starts_through_the_script_without_the_queue_client(self) -> None:
@@ -975,7 +1358,8 @@ else:
             root = Path(temporary)
             (root / "checkout").mkdir()
             episode = "0" * 31 + "1"
-            environment = {**os.environ, "SCRATCH_ROOT": str(root / "scratch"), "HOME": str(root),
+            environment = {**os.environ, **private_copy_config(root).environment,
+                           "SCRATCH_ROOT": str(root / "scratch"), "HOME": str(root),
                            "MAC_PLACEMENT": f"{episode}/fixture", build_folders.COPY_KEEP_ENV: str(root / "copy.keep"),
                            "COPIES_COMMAND_LEASE_FDS": ""}
             imports: dict[str, str] = {}
@@ -1132,7 +1516,9 @@ else:
             self.assertIn("mac_exit=0", result.stdout.splitlines())
             self.assertTrue((root / "status-read").exists())
             ssh_arguments = cast(list[str], json.loads((root / "smoke-ssh.json").read_text()))
-            self.assertEqual(ssh_arguments[:-1], ["-o", "BatchMode=yes", "fake-mac"])
+            with mock.patch.dict(os.environ, environment, clear=True):
+                options = eligibility.mac_ssh_options()
+            self.assertEqual(ssh_arguments[:-1], [*options, "fake-mac"])
             remote_command = shlex.split(ssh_arguments[-1])
             self.assertEqual(remote_command[:-1], ["/bin/zsh", "-f", "-c"])
             self.assertIn("smoke-copy", shlex.split(remote_command[-1]))
@@ -1300,6 +1686,10 @@ esac
             write_stdlib_tool(py, """
 import json, os, sys
 from pathlib import Path
+if sys.argv[1] == "-c":
+    # The SSH option loader of mac_run.sh.
+    print("-o\\nBatchMode=yes")
+    sys.exit(0)
 root = Path(os.environ["FAKE_QUEUE_STATE"])
 with (root / "legacy-actions").open("a") as stream:
     print(json.dumps([Path(sys.argv[1]).name, *sys.argv[2:]]), file=stream)
@@ -1307,9 +1697,7 @@ if sys.argv[2] == "stop-checkout":
     print("hana-instances: checkout clear")
     sys.exit(int(os.environ["FAKE_STOP_CHECKOUT_STATUS"]))
 """)
-            result = subprocess.run(self.command(root),
-                                    env={**environment, "FAKE_STOP_CHECKOUT_STATUS": str(int(not clear))},
-                                    capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(self.command(root), {**environment, "FAKE_STOP_CHECKOUT_STATUS": str(int(not clear))})
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(record.exists(), not clear, result.stdout + result.stderr)
             self.assertEqual(receipt.exists(), not clear)
@@ -1397,6 +1785,36 @@ if sys.argv[2] == "stop-checkout":
                     self.assertFalse(keep.exists())
                     self.assertEqual(status_file.read_text(), f"{int(disconnected)}\n")
 
+    def test_ended_run_recovery_waits_for_slow_cleanup_and_retains_stalled_records(self) -> None:
+        for link_lost in (True, False):
+            with self.subTest(link_lost=link_lost), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                environment = {**queue_fixture(root), "MAC_LINK_LOST": str(int(link_lost))}
+                _ = write_config_fixture(root / "config/mac_gate.conf", "terminate_grace_seconds=0.2\n")
+                _ = write_config_fixture(root / "config/mac_test.conf", "probe_timeout_s=0.25\n")
+                stale = root / mac_queue_run.RUNS / "stale"
+                stale.mkdir(parents=True)
+                (stale / "lock").touch()
+                record = stale / "run.json"
+                _ = record.write_text(json.dumps({"lifecycle_script": "mac_run.sh", "host": "fake-mac",
+                                                  "arguments": [str(root / 'mac-run-fixture'), '1']}))
+                installed = root / ".claude" / mac_queue_run.MAC_RUN_SCRIPT
+                installed.parent.mkdir(parents=True)
+                write_stdlib_tool(installed, """\
+import os, select
+
+if os.environ['MAC_LINK_LOST'] == '1':
+    select.select([], [], [], 0.1)
+    raise SystemExit(1)
+select.select([], [], [], 0.9)
+""")
+                with (mock.patch.dict(os.environ, environment, clear=True),
+                      redirect_stderr(io.StringIO()) as errors):
+                    mac_queue_run.clean_ended_runs(environment)
+                self.assertEqual(record.exists(), link_lost)
+                if link_lost:
+                    self.assertIn("cleanup of an ended run failed (1)", errors.getvalue())
+
     def test_ended_custom_callback_uses_its_saved_path(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -1408,8 +1826,7 @@ if sys.argv[2] == "stop-checkout":
             write_stdlib_tool(callback, "import sys\nprint(*sys.argv[1:])\n")
             _ = (directory / "run.json").write_text(json.dumps({"lifecycle_script": str(callback),
                 "arguments": ["fixture-argument"], "host": "fake-mac"}))
-            result = subprocess.run(self.command(root, "run"), env=environment, capture_output=True,
-                                    text=True, timeout=TEST_HANG_GUARD_SECS)
+            result = run_in_child(self.command(root, "run"), environment)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(f"cleanup {directory / 'argv.json'} fixture-argument", result.stdout)
             self.assertFalse(directory.exists())
@@ -1420,8 +1837,8 @@ if sys.argv[2] == "stop-checkout":
             with self.subTest(waiting=waiting, signum=signum), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 environment = {**queue_fixture(root), "FAKE_QUEUE_WAIT": "1" if waiting else "0", "FAKE_SSH_HOLD": "1"}
-                with subprocess.Popen(self.command(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      text=True, env=environment, start_new_session=True) as process:
+                with launch_process(self.command(root), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=environment) as process:
                     try:
                         if waiting:
                             wait_until((root / "waiting").exists, root, processes=(process,))
@@ -1439,7 +1856,7 @@ if sys.argv[2] == "stop-checkout":
                         output, errors = process.communicate(timeout=TEST_HANG_GUARD_SECS)
                     finally:
                         if process.poll() is None:
-                            send_process_group(process.pid, signal.SIGKILL)
+                            process.send_group_signal(signal.SIGKILL)
                             _ = process.communicate()
                 self.assertEqual(process.returncode, -signum, output + errors)
                 events = [event[0] for event in self.events(root)]
@@ -1458,9 +1875,7 @@ if sys.argv[2] == "stop-checkout":
                     runs = root / mac_queue_run.RUNS
                     self.assertEqual(len(list(runs.iterdir())), 1)
                     self.assertEqual(len(list((root / mac_queue_run.RECEIPTS).iterdir())), 1)
-                    after = subprocess.run(self.command(root), capture_output=True, text=True,
-                                           env={**environment, "FAKE_SSH_HOLD": "0", "FAKE_QUEUE_WAIT": "0"},
-                                           timeout=TEST_HANG_GUARD_SECS)
+                    after = run_in_child(self.command(root), {**environment, "FAKE_SSH_HOLD": "0", "FAKE_QUEUE_WAIT": "0"})
                     self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
                     self.assertEqual(list(runs.iterdir()), [])
                     self.assertEqual(list((root / mac_queue_run.RECEIPTS).iterdir()), [])
@@ -1484,8 +1899,8 @@ if sys.argv[2] == "stop-checkout":
                             + f" || print ended > {root}/order; kill -TERM $(<{root}/app)")
                 wrapper = mac_transport.remote_wrapper(work, on_close, 20).replace("/bin/zsh", zsh)
                 # Its own session stands in for the SSH session on the Mac.
-                with subprocess.Popen([zsh, "-c", wrapper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      text=True, start_new_session=True) as process:
+                with launch_process([zsh, "-c", wrapper], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      text=True) as process:
                     try:
                         assert process.stdout is not None and process.stdin is not None
                         self.assertEqual(process.stdout.readline(), f"mac_group={process.pid}\n")
@@ -1512,7 +1927,7 @@ if sys.argv[2] == "stop-checkout":
                             self.assertFalse(select.select([app_end], [], [], 0)[0])
                     finally:
                         if process.poll() is None:
-                            send_process_group(process.pid, signal.SIGKILL)
+                            process.send_group_signal(signal.SIGKILL)
                             _ = process.wait()
 
     def test_callers_have_no_plain_ssh_build_path(self) -> None:

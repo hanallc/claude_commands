@@ -17,6 +17,7 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.lib import origin_deletion
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
+from scripts.lib.source_scan_test_support import module_nodes
 from scripts.production import production_doc, staff
 from scripts.production.staff_test_support import fixture_member
 
@@ -126,7 +127,7 @@ def python_mutations(source: str) -> Iterator[tuple[int, list[str]]]:
 
 
 def python_tree_mutations(tree: ast.AST) -> Iterator[tuple[int, list[str]]]:
-    for node in ast.walk(tree):
+    for node in module_nodes(tree):
         if isinstance(node, ast.Call):
             items = node.args
         elif isinstance(node, (ast.List, ast.Tuple)):
@@ -207,13 +208,7 @@ def scans_origin_mutations(path: Path, relative: Path) -> bool:
 
 def origin_faults(relative: Path, mutations: Iterable[tuple[int, list[str]]]) -> list[str]:
     """Name each origin branch change outside the operation."""
-    faults: list[str] = []
-    for line, words in mutations:
-        # This caller lists only refs/simplify/claim/* before deleting a claim.
-        if relative == Path("scripts/direct/simplify_daily.py") and words[-1:] in ([":?"], ["?:?"]):
-            continue
-        faults.append(f"{relative}:{line}: {' '.join(words)}")
-    return faults
+    return [f"{relative}:{line}: {' '.join(words)}" for line, words in mutations]
 
 
 class OriginDeletionGuardTests(unittest.TestCase):
@@ -234,9 +229,9 @@ class OriginDeletionGuardTests(unittest.TestCase):
         for source, form, expected in (
             ('git push origin --delete topic', "shell", (1,)),
             ('/usr/bin/git -C /tmp/checkout push origin :refs/heads/topic', "shell", (1,)),
-            ('git push origin --delete refs/simplify/claim/day', "shell", ()),
+            ('git push origin --delete refs/tags/draft', "shell", ()),
             ('git push origin :refs/heads/topic', "shell", (1,)),
-            ('git push origin :refs/simplify/claim/day', "shell", ()),
+            ('git push origin :refs/tags/draft', "shell", ()),
             ('git push origin +HEAD:refs/heads/topic', "shell", (1,)),
             ('git push origin HEAD:refs/heads/topic', "shell", ()),
             ('OUT="$(gh pr merge 12 --delete-branch 2>&1)"', "shell", (1,)),
@@ -245,7 +240,7 @@ class OriginDeletionGuardTests(unittest.TestCase):
             ('git(path, "push", "origin", f":refs/heads/{branch}")', "python", (1,)),
             ('git(path, "push", "origin", f"+{tip}:refs/heads/{branch}")', "python", (1,)),
             ('git(path, "push", "origin", "--force", f"{tip}:refs/heads/{branch}")', "python", (1,)),
-            ('git(path, "push", "origin", "+HEAD:refs/simplify/last")', "python", ()),
+            ('git(path, "push", "origin", "+HEAD:refs/tags/draft")', "python", ()),
             ('subprocess.run(["gh", "pr", "merge", "--delete-branch"])', "python", (1,)),
             ('# git push origin --delete topic', "shell", ()),
             ('printf "%s" "git push origin --delete topic"', "shell", ()),
@@ -302,10 +297,13 @@ class OriginDeletionGuardTests(unittest.TestCase):
                         if scenario.startswith(("registered", "unresolved", "detached", "remote")):
                             if scenario == "detached registration":
                                 _ = git(repository, "switch", "--detach", later)
-                                text = f"- **Showrunner checkout:** `{repository}`\n"
-                            else:
-                                text = f"- **Merge branch:** {ref.removeprefix('refs/heads/')}\n" if scenario.startswith("registered") else ""
-                            _ = document.write_text(text)
+                                document = repository / document.name
+                            elif scenario == "registered after preview":
+                                checkout = root / "registered"
+                                _ = git(repository, "worktree", "add", "-qb", ref.removeprefix("refs/heads/"),
+                                        str(checkout), base)
+                                document = checkout / document.name
+                            _ = document.write_text("# Fixture production\n")
                             if scenario.startswith("remote"):
                                 machine = "fixture-remote"
                             row = fixture_member("showrunner", name="fixture", doc=staff.LiveDoc(machine, document))

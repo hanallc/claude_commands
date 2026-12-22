@@ -21,6 +21,8 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from scripts.list_stop.admission import admitted
+from scripts.production import list_destination
 from scripts.lib import atomic_file  # noqa: E402
 from scripts.production import investigation, log_backup, record_store, showrunners, staff, unit_lookup  # noqa: E402
 from scripts.build_queue import admission_records  # noqa: E402
@@ -49,6 +51,10 @@ def owned_paths(owner: staff.StaffRow) -> tuple[Path, ...]:
             STATE_DIR / "outstanding" / f"{identity}.lock",
             STATE_DIR / "outstanding" / f"{identity}.json", STATE_DIR / "counts" / identity,
             STATE_DIR / "reports" / f"{identity}.json", STATE_DIR / identity)
+
+
+def wrap_unit_records(owner: staff.StaffId) -> Path:
+    return showrunners.SHOWRUNNER_STATE_DIR / owner / "wrap_units"
 
 
 def can_hold_questions(document: Path) -> bool:
@@ -191,12 +197,14 @@ class ReviewRecordMove:
             raise hint.error
         original = self.source
         browser_token_digest = ""
+        draft_delivery_replay = review_submissions.DraftDeliveryReplay.LEGACY_RECEIPT
         if isinstance(hint, review_submissions.NativeSubmissionDestination):
             if (hint.address != address or hint.id != self.identity
                     or hint.payload_hash != self.submission.request_digest):
                 raise TidyRefused(f"{self.identity}: the Review receipt disagrees with {self.source}")
             original = hint.original_path
             browser_token_digest = hint.browser_token_digest
+            draft_delivery_replay = hint.draft_delivery_replay
         elif (isinstance(hint, review_submissions.PendingFiling)
               and hint.payload_hash != self.submission.request_digest):
             raise TidyRefused(f"{self.identity}: the pending Review request disagrees with {self.source}")
@@ -204,7 +212,7 @@ class ReviewRecordMove:
             self.identity, self.kind, recipient, request_id, self.submission.request_digest,
             self.target, original, self.owner, self.source, self.source_owner,
             review_submissions.MoveContentDigests(self.source_digest, sha256(self.note.content).hexdigest()),
-            browser_token_digest=browser_token_digest,
+            browser_token_digest=browser_token_digest, draft_delivery_replay=draft_delivery_replay,
             has_capture_intent=isinstance(self.submission.capture_intent, new_item_dialog.DeferredCaptureIntent))
 
     def apply(self, numbers: record_store.LockedRecordNumbers, later: Path, journal: Path,
@@ -294,11 +302,11 @@ def recover_review_moves(root: Path) -> None:
                            else investigation.investigation_numbers())
                 with numbers as locked:
                     plan.apply(locked, later, journal, move, run)
-        except (TidyRefused, OSError, ValueError, investigation.InvestigationError, questions.RegistrationFailure) as error:
+        except (TidyRefused, OSError, ValueError, list_destination.InvestigationError, questions.RegistrationFailure) as error:
             print(f"Review move {journal}: {error}", file=sys.stderr)
 
 
-def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffRow, ...], document: Path,
+def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffId, ...], document: Path,
                            identities: QuestionStaff) -> None:
     """Move the open user filings before closing records or clearing state."""
     from scripts.production import update_registration as questions
@@ -311,20 +319,20 @@ def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffRow, .
     if parent is None and not units:
         return
     target = owner if parent is None else parent
-    sources = (*(() if parent is None else (owner,)), *units)
+    sources = (*(() if parent is None else (owner.id,)), *units)
     assert isinstance(target.doc, (staff.LiveDoc, staff.WrappedDoc))
     with (review_later.locked() as later,
-          investigation.recipient_locks(target.id, *(row.id for row in sources)),
-          questions.wrap_question_locks(target.id, *(row.id for row in sources))):
+          investigation.recipient_locks(target.id, *sources),
+          questions.wrap_question_locks(target.id, *sources)):
         moves: list[ReviewRecordMove] = []
-        for row in sources:
-            for path, item in investigation.open_review_investigations(row.id):
+        for source in sources:
+            for path, item in investigation.open_review_investigations(source):
                 assert isinstance(item.submission, new_item_dialog.ReviewSubmission)
                 moves.append(ReviewRecordMove.plan(path, investigation.folder(target.id) / f"{item.id}.md",
-                                                   row.id, target.id, item.id, new_item_dialog.SubmissionKind(item.kind.value),
+                                                   source, target.id, item.id, new_item_dialog.SubmissionKind(item.kind.value),
                                                    item.submission))
-            records = (questions.question_records_for_document(document, identities, strict=True) if row.id == owner.id
-                       else questions.question_records_for_owner(row.id, statuses=("open",), strict=True))
+            records = (questions.question_records_for_document(document, identities, strict=True) if source == owner.id
+                       else questions.question_records_for_owner(source, statuses=("open",), strict=True))
             for record in records:
                 if not questions.pending_review_reply(record):
                     continue
@@ -336,7 +344,7 @@ def keep_open_review_items(owner: staff.StaffRow, units: tuple[staff.StaffRow, .
                 if re.fullmatch(r"Q[1-9][0-9]*", identity) is None:
                     raise TidyRefused(f"{record.path}: the sent Question has no stored ID")
                 moves.append(ReviewRecordMove.plan(record.path, questions.review_question_path(folder, details.request_id),
-                                                   row.id, target.id, identity, new_item_dialog.SubmissionKind.QUESTION, details))
+                                                   source, target.id, identity, new_item_dialog.SubmissionKind.QUESTION, details))
         if not moves:
             return
         apply_review_moves(moves, target.doc.path, identities, later)
@@ -384,11 +392,15 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
     except OSError as error:
         raise TidyRefused(f"cannot preserve legacy LOG backups: {error}") from error
     paths = owned_paths(row)
-    units = () if document is None else tuple(identities.record.find(kind="unit", parent=row.id))
+    units: set[staff.StaffId] = set()
     if document is not None:
+        units.update(unit.id for unit in identities.record.find(kind="unit", parent=row.id))
+        # The saved branch records also name units that wrap already removed.
+        units.update(identity for path in wrap_unit_records(row.id).glob("*.json")
+                     if identities.record.by_id(identity := staff.StaffId(path.stem)) is None)
         try:
-            keep_open_review_items(row, units, document, identities)
-        except (investigation.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
+            keep_open_review_items(row, tuple(sorted(units)), document, identities)
+        except (list_destination.InvestigationError, RegistrationFailure, record_store.SubmissionError) as error:
             raise TidyRefused(str(error)) from error
     if document is not None and can_hold_questions(document):
         try:
@@ -400,7 +412,7 @@ def tidy(production_name: str, document: Path | None = None, *, identities: Ques
                     paths = (*paths[:-1], *(path for path in directory.iterdir() if path != folder.path))
         except staff.StaffRefused as error:
             raise TidyRefused(str(error)) from error
-    owners = {str(member.id) for member in (row, *units)}
+    owners = {row.id, *units}
     try:
         for owner in sorted(owners):
             copies.remove_trees(owner)
@@ -445,6 +457,7 @@ def wrapped_owner(doc: Path, record: staff.StaffSnapshot) -> staff.StaffRow:
     return owner
 
 
+@admitted
 def main(argv: list[str]) -> int:
     if not argv:
         print("usage: tidy_wrapped.py <production doc>...", file=sys.stderr)

@@ -8,7 +8,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from functools import partial
 from importlib import import_module
 import os
 from pathlib import Path
@@ -16,8 +15,11 @@ import pickle
 import subprocess
 import sys
 import threading
+import time
 from typing import IO, TYPE_CHECKING, Protocol, cast
 
+from scripts.aws_target.daily_limit import COUNTED_IN_DAILY_LIMIT, DailyLimitScope
+from scripts.aws_target.gate_pin import NO_PIN, GatePin
 from scripts.build_queue import placement
 from scripts.production.gate_routes import SuiteMode
 
@@ -25,27 +27,31 @@ if TYPE_CHECKING:
     from scripts.aws_target.gate_dispatch import GateDispatchBinding
     from scripts.aws_target.ledger import GateSpendingReader
 
-PROVIDER_MODULE = "scripts.aws_target.cloud_gate"
+PROVIDER_MODULE = "scripts.aws_target.gate_availability"
 UNAVAILABLE_PROVIDER = "AWS availability is unavailable"
 SPENDING_UNAVAILABLE = "AWS spending evidence is unavailable."
 _PYTHON = Path(__file__).resolve().parents[1] / "lib" / "py"
 
-type Eligibility = placement.AllowedHost | placement.TemporaryExclusion
+type Eligibility = placement.AllowedHost | placement.TemporaryExclusion | placement.EvidenceNeeded
 
 
 class _Provider(Protocol):
-    def availability(self, *, mode: SuiteMode) -> placement.Available | placement.Unavailable: ...
+    def availability(self, *, mode: SuiteMode, daily_limit: DailyLimitScope, pin: GatePin
+                     ) -> placement.Available | placement.Unavailable | placement.EvidenceNeeded: ...
 
 
 @dataclass(frozen=True)
 class _AvailabilityRequest:
     mode: SuiteMode
+    daily_limit: DailyLimitScope
+    pin: GatePin
 
 
 @dataclass(frozen=True)
 class _SpendingRequest:
     bindings: tuple[GateDispatchBinding, ...]
     now: int
+    daily_limit: DailyLimitScope
 
 
 @dataclass(frozen=True)
@@ -58,48 +64,75 @@ class ScalerReadingFailed(Exception):
     """The child process gave no answer."""
 
 
+def no_answer_in(seconds: float) -> str:
+    """Name the time limit that ended a child without an answer."""
+    return f"the AWS child process gave no answer in {seconds:g} s"
+
+
 def aws_gate_spending(bindings: tuple[GateDispatchBinding, ...], now: int, *,
+                      daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
                       spending_reader: GateSpendingReader | None = None) -> Eligibility:
-    """Check one more AWS gate against the open bookings and the granted gates that their workers have yet to book."""
+    """Check one more AWS gate against the open bookings and the granted gates that their workers have yet to book.
+
+    The granted gates count toward the daily limit; the one more gate has the daily limit scope of its run.
+
+    A cost file that changes during the check gives no answer: the service starts a new check after one waiting pass.
+    """
     from scripts.aws_target import gate_dispatch, ledger as aws_ledger
     from scripts.aws_target.config import account_settings_path
     from scripts.build_targets import target_config
     from scripts.lib import conf
 
     try:
-        if spending_reader is None:
-            book = aws_ledger.CostLedger(target_config.ssh_target_state_directory("aws").resolve())
-            evidence = book.read_snapshot()
-            decide = partial(book.gate_booking_refusal, evidence)
-        else:
-            snapshot = spending_reader.read_snapshot()
+        reader = spending_reader or aws_ledger.GateSpendingReader(target_config.ssh_target_state_directory("aws").resolve())
+        with reader.locked_snapshot() as snapshot:
             evidence = snapshot.evidence
-            decide = partial(spending_reader.gate_booking_refusal, snapshot)
-        booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
-        values = conf.read_or_repository("cloud_gate")
-        offered = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
-        for binding in bindings:
-            try:
-                record = gate_dispatch.GateDispatchJournal(binding.journal).read()
-            except FileNotFoundError:
-                pass
-            else:
-                if record.binding != binding:
-                    raise ValueError("The AWS journal names a different binding")
-                if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
-                    continue
-            evidence.gate_reservations.append(replace(offered, attempt=binding.claim.claim_id))
-        reason = decide(account_settings_path(), offered)
+            booked = {row.attempt for row in evidence.gate_reservations if aws_ledger.gate_is_open(row)}
+            values = conf.read_or_repository("cloud_gate")
+            granted = aws_ledger.gate_booking(values, "placement-preview", now, now + values.whole("lifetime_minutes") * 60)
+            added: list[aws_ledger.GateReservation] = []
+            for binding in bindings:
+                try:
+                    record = gate_dispatch.GateDispatchJournal(binding.journal).read()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if record.binding != binding:
+                        raise ValueError("The AWS journal names a different binding")
+                    if record.state != "prelaunch" or any(folder.name in booked for folder in record.folders):
+                        continue
+                added.append(replace(granted, attempt=binding.claim.claim_id))
+            evidence.gate_reservations.extend(added)
+            reason = reader.gate_booking_refusal(snapshot, account_settings_path(),
+                                                replace(granted, daily_limit=daily_limit), ledger_locked=True,
+                                                added=tuple(added))
+    except aws_ledger.SpendingInputsChanged as error:
+        return placement.EvidenceNeeded(str(error))
     except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
         return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {error}")
     return placement.TemporaryExclusion(reason) if reason else placement.AllowedHost()
 
 
-class _Child:
-    """Keep one child process that answers one request at a time."""
+def start_limit_notice_delivery(answer: Eligibility, now: float) -> None:
+    """Start delivery for a saved refusal after the spending check returns."""
+    if not isinstance(answer, placement.TemporaryExclusion):
+        return
+    from scripts.aws_target.ledger import LIMIT_REASONS, CostLedger
 
-    def __init__(self, provider_module: str) -> None:
+    if answer.reason in LIMIT_REASONS:
+        from scripts.aws_target.config import account_settings_path
+        from scripts.build_targets import target_config
+
+        book = CostLedger(target_config.ssh_target_state_directory("aws"))
+        book.start_limit_notice_delivery(account_settings_path(), now)
+
+
+class _Child:
+    """Keep one child process that answers one request at a time, each within the time limit of one AWS call."""
+
+    def __init__(self, provider_module: str, answer_limit: Callable[[], float]) -> None:
         self.provider_module: str = provider_module
+        self.answer_limit: Callable[[], float] = answer_limit
         self.lock: threading.Lock = threading.Lock()
         self.process: subprocess.Popen[bytes] | None = None
         self.closed: threading.Event = threading.Event()
@@ -119,14 +152,30 @@ class _Child:
                     # close() ran while this request started the child.
                     _end(self.process)
             process = self.process
+            limit = self.answer_limit()
+            # A child without an answer in the limit ends, so its pipe read returns and the next request starts a new child.
+            expired = threading.Event()
+
+            def expire() -> None:
+                expired.set()
+                _ = process.kill()
+
+            late = threading.Timer(limit, expire)
+            late.daemon = True
+            late.start()
             try:
                 pickle.dump(request, cast(IO[bytes], process.stdin))
                 cast(IO[bytes], process.stdin).flush()
                 answer = cast(Eligibility | _Failure, pickle.load(cast(IO[bytes], process.stdout)))
             except Exception as error:
                 # After any fault the pipe can hold a part of a request, so the child ends.
+                late.cancel()
+                late.join()
                 _end(process)
+                if expired.is_set():
+                    raise ScalerReadingFailed(no_answer_in(limit)) from error
                 raise ScalerReadingFailed(str(error) or "the AWS process ended") from error
+            late.cancel()
         if isinstance(answer, _Failure):
             raise ScalerReadingFailed(answer.error)
         return answer
@@ -141,26 +190,36 @@ class _Child:
 class ScalerChild:
     """Read AWS availability in one child process and check AWS spending in a second one."""
 
-    def __init__(self, provider_module: str = PROVIDER_MODULE) -> None:
-        self.availability: _Child = _Child(provider_module)
+    def __init__(self, provider_module: str = PROVIDER_MODULE, *, answer_limit: Callable[[], float]) -> None:
+        self.availability: _Child = _Child(provider_module, answer_limit)
         # A spending check never waits for an availability reading of an evidence worker.
-        self.spending_child: _Child = _Child(provider_module)
+        self.spending_child: _Child = _Child(provider_module, answer_limit)
         self.spending_thread: ThreadPoolExecutor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aws-spending")
 
-    def read(self, mode: SuiteMode) -> Eligibility:
+    def read(self, mode: SuiteMode, daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+             pin: GatePin = NO_PIN) -> Eligibility:
         """Read AWS availability on the calling evidence worker."""
-        return self.availability.ask(_AvailabilityRequest(mode))
+        answer = self.availability.ask(_AvailabilityRequest(mode, daily_limit, pin))
+        start_limit_notice_delivery(answer, time.time())
+        return answer
 
     def spending(self, bindings: tuple[GateDispatchBinding, ...], now: int,
-                 wake: Callable[[], None]) -> Future[Eligibility]:
+                 wake: Callable[[], None], daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[Eligibility]:
         """Start one spending check and return at once; wake runs when the answer is ready."""
-        future = self.spending_thread.submit(self._spending, bindings, now)
-        future.add_done_callback(lambda _done: wake())
+        started = time.monotonic()
+
+        def answer_ready(done: Future[Eligibility]) -> None:
+            wake()
+            if not done.cancelled():
+                start_limit_notice_delivery(done.result(), now + (time.monotonic() - started))
+
+        future = self.spending_thread.submit(self._spending, bindings, now, daily_limit)
+        future.add_done_callback(answer_ready)
         return future
 
-    def _spending(self, bindings: tuple[GateDispatchBinding, ...], now: int) -> Eligibility:
+    def _spending(self, bindings: tuple[GateDispatchBinding, ...], now: int, daily_limit: DailyLimitScope) -> Eligibility:
         try:
-            return self.spending_child.ask(_SpendingRequest(bindings, now))
+            return self.spending_child.ask(_SpendingRequest(bindings, now, daily_limit))
         except Exception as error:
             # Each fault refuses the AWS gate, so the loop thread never gets an exception from the answer.
             return placement.TemporaryExclusion(f"{SPENDING_UNAVAILABLE} {str(error) or type(error).__name__}")
@@ -185,15 +244,18 @@ def _answer(provider: _Provider, request: _AvailabilityRequest | _SpendingReques
             spending_reader: GateSpendingReader | None) -> Eligibility | _Failure:
     try:
         if isinstance(request, _SpendingRequest):
-            return aws_gate_spending(request.bindings, request.now, spending_reader=spending_reader)
+            return aws_gate_spending(request.bindings, request.now, daily_limit=request.daily_limit,
+                                     spending_reader=spending_reader)
         try:
-            result = provider.availability(mode=request.mode)
+            result = provider.availability(mode=request.mode, daily_limit=request.daily_limit, pin=request.pin)
         except AttributeError:
             return placement.TemporaryExclusion(UNAVAILABLE_PROVIDER)
     except Exception as error:
         return _Failure(str(error) or type(error).__name__)
     if isinstance(result, placement.Available):
         return placement.AllowedHost()
+    if isinstance(result, placement.EvidenceNeeded):
+        return result
     return placement.TemporaryExclusion(result.reason)
 
 

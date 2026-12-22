@@ -38,7 +38,7 @@ def run_affected_gate_fixture(status: int | None, detail: str, *, folder_cleanup
         assignment, placement.CurrentAssignment(), placement.NoProviderClaim()))
 
     @contextmanager
-    def run_folder() -> Generator[Path]:
+    def run_folder(_parent: Path) -> Generator[Path]:
         try:
             yield source
         finally:

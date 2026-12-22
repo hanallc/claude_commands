@@ -12,7 +12,7 @@ from urllib.parse import quote
 
 from scripts.for_you.action import SERVICE_REQUESTER_KEYS
 from scripts.lib import conf
-from scripts.review_links import page_frame
+from scripts.review_links import fuzzy_search, page_frame
 
 
 DELIVERY_WINDOW_SECONDS = 30
@@ -94,11 +94,16 @@ OWNER_QUERY_KEYS = ("owner", "showrunner")
 LIST_QUERY_FIELDS = ("show", *OWNER_QUERY_KEYS, "producer", "q", "key", "item", "reveal", "state", "tag")
 
 
-def identity_attribute(value: str) -> str:
-    """Preserve identity characters that the HTML parser changes."""
+def identity_value(value: str) -> str:
+    """Encode the identity characters that the HTML parser changes."""
     if "%" in value or "\r" in value or "\0" in value:
         value = value.replace("%", "%25").replace("\r", "%0D").replace("\0", "%00")
-    return html.escape(value, quote=True)
+    return value
+
+
+def identity_attribute(value: str) -> str:
+    """Preserve identity characters that the HTML parser changes."""
+    return html.escape(identity_value(value), quote=True)
 
 
 def chip_row(name: str, chips: Iterable[Chip], selected: str, *, encode_values: bool = False,
@@ -141,7 +146,7 @@ def words_box(element_id: str, placeholder: str, *, value: str = '') -> str:
     identity = html.escape(element_id, quote=True)
     words = html.escape(placeholder, quote=True)
     initial = f' value="{html.escape(value, quote=True)}"' if value else ''
-    return (f'<div class="record-filter-words"><input type="search" id="{identity}" data-filter-words'
+    return (f'<div class="record-filter-words"><input type="search" id="{identity}" data-filter-words data-reload-safe'
             + f' autocomplete="off" aria-label="{words}" placeholder="{words}"{initial}>'
             + f'<button type="button" id="{identity}-clear" data-clear-filter-words aria-label="Clear filter">×</button></div>')
 
@@ -252,6 +257,12 @@ function updateEmptyResult(table,{empty,noun='item',search='',labels=[],clearSea
 '''
 
 
+
+def with_empty_result(source: str) -> str:
+    """Include the shared empty row in a published page."""
+    return source.replace('</head>', EMPTY_RESULT_STYLE + '<script>' + EMPTY_RESULT_SCRIPT + '</script></head>', 1)
+
+
 STYLE = EMPTY_RESULT_STYLE + '''<style>
 [hidden]{display:none!important}body{background:var(--bg);color:var(--ink)}
 main{font-size:15px;line-height:1.5}
@@ -301,7 +312,6 @@ font:inherit;font-variant-numeric:tabular-nums;margin:0;min-height:24px}
 .list-chevron{font-size:22px;line-height:1;transition:transform .12s}.list-toggle[aria-expanded=true] .list-chevron{transform:rotate(90deg)}
 .list-state{display:inline-block;border:1px solid currentColor;border-radius:999px;padding:2px 8px;font-size:12px;font-weight:600}
 .warning{color:var(--warning)}.error{color:var(--error)}.accent{color:var(--accent)}.room{color:var(--room)}.muted{color:var(--ink-3)}
-.list-dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:var(--accent)}
 .list-table td:last-child{text-align:center}[data-detail]>td{padding:0;background:var(--hover)}
 .list-panel{display:grid;grid-template-columns:1fr 1fr;gap:32px;padding:4px 24px 24px;border-left:3px solid var(--accent);text-align:left}
 .list-panel h3{font-size:12px;letter-spacing:.03em;text-transform:uppercase;color:var(--ink-3);margin:16px 0 5px}
@@ -370,7 +380,7 @@ border:1px solid var(--ink-3);border-radius:8px;background:var(--card);color:var
 
 DATE_TIME_STYLE = '''<style>
 .later-menu{position:relative}
-[data-later-menu]{position:absolute;right:0;bottom:calc(100% + 6px);z-index:5;width:280px;max-width:calc(100vw - 32px);padding:5px;box-sizing:border-box;
+[data-later-menu]{position:absolute;right:0;bottom:calc(100% + 6px);z-index:5;width:max-content;max-width:calc(100vw - 32px);padding:5px;box-sizing:border-box;
 background:var(--card);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 28px rgba(0,0,0,.35)}
 [data-later-menu] [hidden]{display:none!important}
 [data-later-menu] button{margin:0;font:inherit;min-height:40px;padding:6px 14px;border:1px solid var(--ink-3);border-radius:8px;
@@ -410,8 +420,50 @@ min-height:32px;padding:5px 10px;border:0;border-radius:6px;background:none;colo
 </style>'''
 
 
+ITEM_VIEW_STYLE = '''@media(min-width:961px){
+.list-table .list-row>td{padding:13px 8px 14px}
+.list-table .list-row>td:first-child{padding-left:20px}
+.list-table .list-row>td:last-child,.list-table thead th:last-child{padding-right:20px}
+.list-table th[data-list-eta],.list-table th[data-list-eta]>button,.list-table td[data-label="ETA"]{text-align:center}
+.list-table td[data-label="Item"] strong{font-size:15px;font-weight:600;line-height:22px;text-wrap:balance}
+.list-table td[data-label="State"] [data-new-answer]:not([data-item-mark]){
+ display:block;margin-top:6px;font-weight:600;color:var(--working,#5aa8ff)}
+.list-table tbody[data-list-item]:has(>.list-row.open){background:var(--hover)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>tr>td{border-bottom:0}
+.list-table .list-row.open>td:first-child{box-shadow:inset 3px 0 0 var(--accent)}
+.list-table tbody[data-list-item]:has(>.list-row.open)>[data-detail]>td{padding:4px 20px 0;border-bottom:1px solid var(--line);
+ box-shadow:inset 3px 0 0 var(--accent)}
+.list-table [data-detail] .list-panel.list-panel-column{padding:0;border-left:0}
+}
+.list-panel.list-panel-column{display:block}
+.list-panel-column h3{font-size:13px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--ink-2);margin:16px 0 3px}
+.list-panel-column :is(p,li){text-wrap:pretty}
+'''
+
+
 DETAIL_SCRIPT = r'''
+function recordInlineView(){
+ return document.getElementById('record-inline-view')?.content.firstElementChild.cloneNode(true);
+}
+function openRecordOverlay(item,close){
+ const cell=item.querySelector('[data-detail]>td');
+ const view=recordInlineView();
+ item.openDetails=view.querySelector('[data-record-inline-detail]');
+ item.openDetails.replaceChildren(...cell.childNodes);
+ cell.append(view);
+ item.querySelector('[data-detail]').hidden=false;
+ item.querySelector('.list-row').classList.add('open');
+ const toggle=item.querySelector('.list-toggle');
+ toggle.setAttribute('aria-expanded','true');
+ toggle.setAttribute('aria-label','Hide item '+item.dataset.number);
+ toggle.addEventListener('click',close);
+}
 function recordDetails(item){return item?.openDetails ?? item?.querySelector('[data-detail]>td');}
+function actionNoticeStatus(item,questionKey){
+ const selector=questionKey===undefined ? '[data-send-status]:not([data-studio-question-card] *)' :
+  '[data-studio-question-card="'+CSS.escape(questionKey)+'"] [data-send-status]';
+ return recordDetails(item)?.querySelector(selector);
+}
 function recordIsOpen(item){return item?.querySelector('.list-toggle')?.getAttribute('aria-expanded')==='true';}
 function recordFromDetail(element){
  return element?.closest('[data-list-item]');
@@ -433,7 +485,12 @@ function recordPlaceParams({expandFilters}={}, {search,hash}=location){
 }
 '''
 
-SCRIPT = (DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+MIN_WINDOW_ROWS = 18
+MAX_WINDOW_ROWS = 90
+DESKTOP_ROW_HEIGHT = 84
+
+SCRIPT = (fuzzy_search.SCRIPT + DETAIL_SCRIPT + PLACE_SCRIPT + EMPTY_RESULT_SCRIPT + page_frame.ACTION_STATUS_SCRIPT
+          + f'const minWindowRows={MIN_WINDOW_ROWS},maxWindowRows={MAX_WINDOW_ROWS},desktopRowHeight={DESKTOP_ROW_HEIGHT};'
           + 'const ownerQueryKeys=' + json.dumps(OWNER_QUERY_KEYS)
           + ';const serviceRequesterKeys=new Set(' + json.dumps(sorted(SERVICE_REQUESTER_KEYS)) + r''');
 const staffChipPrefix='staff:';
@@ -442,7 +499,8 @@ const encodeIdentity=value=>value.replace(/[%\r\0]/g,character=>encodeURICompone
 const staffChipId=value=>decodeURIComponent(value.slice(staffChipPrefix.length));
 const staffChipValue=id=>staffChipPrefix+encodeIdentity(id);
 let recordSpaceAbove,recordSpaceBelow,recordScrollTop,trackedRecordRow;
-const recordScrollInputs=['wheel','touchmove','keydown'];
+let userScrollPending=false,cancelRecordRestore;
+const recordScrollInputs=['wheel','touchmove','keydown','pointerdown'];
 const recordScrollKeys=new Set(['ArrowUp','ArrowDown','PageUp','PageDown','Home','End',' ']);
 function recordSpaceHeight(space){return space?.getBoundingClientRect().height ?? 0;}
 function setRecordSpace(space,height){
@@ -457,12 +515,15 @@ function createRecordSpace(frame,above){
  return space;
 }
 function bindRecordScroll(){
- if(recordSpaceAbove || recordSpaceBelow || trackedRecordRow)
-  addEventListener('scroll',recordScrolled,{passive:true});
- else removeEventListener('scroll',recordScrolled);
+ const watching=recordSpaceAbove || recordSpaceBelow || trackedRecordRow || cancelRecordRestore;
+ if(watching) addEventListener('scroll',recordScrolled,{passive:true});
+ else{
+  removeEventListener('scroll',recordScrolled);
+  userScrollPending=false;
+ }
  for(const type of recordScrollInputs){
-  if(recordSpaceAbove) addEventListener(type,recordScrollAtLimit,{passive:true});
-  else removeEventListener(type,recordScrollAtLimit);
+  if(watching) addEventListener(type,recordScrollInput,{passive:true});
+  else removeEventListener(type,recordScrollInput);
  }
 }
 function stopTrackingRecordRow(){
@@ -481,14 +542,18 @@ function releaseRecordPosition(current){
  const target=Math.max(0,current-height);
  if(height && target!==window.scrollY) window.scrollTo({top:target,behavior:'instant'});
 }
-function recordScrolled(){
+function recordScrolled(event){
  const current=window.scrollY;
- if(current!==recordScrollTop) releaseRecordPosition(current);
+ // Motion checks also call this function. Only a scroll event consumes the input.
+ const userScroll=event && userScrollPending;
+ if(event) userScrollPending=false;
+ if(userScroll || current!==recordScrollTop){
+  if(event) cancelRecordRestore?.();
+  if(recordSpaceAbove || recordSpaceBelow || trackedRecordRow) releaseRecordPosition(current);
+ }
 }
-function recordScrollAtLimit(event){
- // Input at a scroll limit can leave the scroll position unchanged.
- const {scrollHeight,clientHeight}=document.scrollingElement;
- if(window.scrollY>0 && window.scrollY<scrollHeight-clientHeight) return;
+function recordScrollInput(event){
+ if(event.type==='pointerdown' && event.clientX<document.documentElement.clientWidth) return;
  if(event.defaultPrevented || (event.type==='wheel' && (!event.deltaY || event.ctrlKey))) return;
  if(event.type==='keydown'){
   if(!recordScrollKeys.has(event.key) || event.altKey || event.metaKey) return;
@@ -496,11 +561,20 @@ function recordScrollAtLimit(event){
   if(target?.closest('input,textarea,select,[contenteditable]:not([contenteditable="false"])') ||
      (event.key===' ' && target?.closest('button,summary,[role="button"]'))) return;
  }
- releaseRecordPosition(window.scrollY);
+ userScrollPending=true;
+ cancelRecordRestore?.();
+ // Input at a scroll limit can leave the scroll position unchanged.
+ if(!recordSpaceAbove) return;
+ const {scrollHeight,clientHeight}=document.scrollingElement;
+ if(window.scrollY<=0 || window.scrollY>=scrollHeight-clientHeight) releaseRecordPosition(window.scrollY);
 }
 function alignRecordRowTop(row,top,remainingShrink){
  const difference=row.getBoundingClientRect().top-top;
- if(!difference && !remainingShrink && !recordSpaceBelow) return;
+ if(!difference && !remainingShrink && !recordSpaceBelow){
+  // The browser can anchor the row before it reports a user scroll.
+  if(!userScrollPending) recordScrollTop=window.scrollY;
+  return;
+ }
  const frame=row.closest('main');
  if(!frame){
   window.scrollBy({top:difference,behavior:'instant'});
@@ -547,7 +621,7 @@ function trackRecordRowDuringMotion(row,top,motions){
  });
  trackedRecordRow={row,top,observer};
  for(const {clip} of motions.values()) observer.observe(clip);
- recordScrollTop=window.scrollY;
+ if(!userScrollPending) recordScrollTop=window.scrollY;
  bindRecordScroll();
 }
 function activeChipLabels(content,selector){
@@ -678,9 +752,9 @@ const contentProxy=()=>options.content();
 const defaultShow=options.defaultShow ?? 'open';
 let content=contentProxy(),owner='',show=defaultShow,query='',sort='',direction='asc',type='',sourceOwner='',keys=new Set();
 const pendingFilterIds=new Set();
-let linkedItem='',revealedLinkedItem='',pendingItem=false;
+let linkedItem='',revealedLinkedItem='',pendingItem=false,awaitedJump='',awaitedReveal='';
 let placeHash=location.hash;
-let highlightedRow,highlightTimer;
+let clearHighlight;
 const opened=new Set(),filterNames=options.filters || [],filters={};
 const columns=[...content.querySelectorAll('[data-sort]')].map(button=>button.textContent);
 const rowMotion=new Map(),actionNotices=new Map();
@@ -689,7 +763,7 @@ let latestSubmission=0,latestActionFailure=null;
 const boundRoots=new WeakSet();
 const collator=new Intl.Collator(undefined,{numeric:true,sensitivity:'base'});
 let windowEntries=[],pendingFrame=0,revealKey='';
-const inlineView=document.getElementById('record-inline-view')?.content.firstElementChild.cloneNode(true);
+const inlineView=recordInlineView();
 const viewDetail=inlineView?.querySelector('[data-record-inline-detail]');
 const detailFocus=()=>openItem?.querySelector('.list-toggle');
 const detailMissing=inlineView?.querySelector('[data-record-missing]');
@@ -699,6 +773,7 @@ let openItem=null,openNeedsRecord=false,focusShowOnClose=false;
 // Changes when a row opens or closes; never on a remount, a snapshot or a link to the open row.
 let openSession=0;
 let shownRevision,statusError='',savedDisplayFailed=false;
+let linkedReadError='',missingLinkNotice='';
 let itemRequest=null;
 const measured=new Map(),mounted=new Map(),windowGaps=[];
 const resize=typeof ResizeObserver==='function' ? new ResizeObserver(()=>scheduleWindow()) : null;
@@ -722,18 +797,19 @@ const openLog=()=>recordDetails(openItem)?.querySelector('.list-log-scroll');
 // Moving or replacing the open row resets its log scroll, so hold the first visible entry for this task.
 function holdLog(){
  const log=openLog();
- if(heldLog || !log?.clientHeight || !log.scrollTop) return;
+ if(heldLog || !log?.clientHeight || !log.scrollTop) return heldLog;
  const top=log.getBoundingClientRect().top;
  const entry=[...log.querySelector('.list-log').children].find(entry=>entry.getBoundingClientRect().bottom>top);
- if(!entry) return;
+ if(!entry) return null;
  heldLog={key:openItem.dataset.key,index:entry.dataset.logIndex,offset:entry.getBoundingClientRect().top-top};
  queueMicrotask(()=>{heldLog=null;});
+ return heldLog;
 }
-function restoreLog(){
+function restoreLog(position=heldLog){
  const log=openLog();
- if(!heldLog || openItem?.dataset.key!==heldLog.key) return;
- const entry=log?.querySelector('[data-log-index="'+CSS.escape(heldLog.index)+'"]');
- if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-heldLog.offset;
+ if(!position || openItem?.dataset.key!==position.key) return;
+ const entry=log?.querySelector('[data-log-index="'+CSS.escape(position.index)+'"]');
+ if(entry) log.scrollTop+=entry.getBoundingClientRect().top-log.getBoundingClientRect().top-position.offset;
 }
 function scheduleWindow(){
  if(!options.mount || pendingFrame) return;
@@ -769,7 +845,7 @@ function drawWindow(){
  for(const [key,node] of mounted){const height=node.getBoundingClientRect().height;if(height>0) measured.set(key,height);}
  const motions=motionsByKey();
  const entries=windowEntries.filter(({data,visible})=>visible || motions.has(data.key));
- const prefix=[0],motionRanges=[],estimate=innerWidth<=960 ? 230 : 84;
+ const prefix=[0],motionRanges=[],estimate=innerWidth<=960 ? 230 : desktopRowHeight;
  for(const [at,{data}] of entries.entries()){
   const motion=motions.get(data.key);
   if(motion) motionRanges.push([at,at+1]);
@@ -788,7 +864,7 @@ function drawWindow(){
   if(outsideView(y-scrollY)) windowTop=Math.max(0,y-inset-16);
  }
  const start=Math.max(0,locate(prefix,windowTop-origin)-8);
- const end=Math.min(entries.length,start+90,Math.max(start+18,locate(prefix,windowTop-origin+innerHeight)+9));
+ const end=Math.min(entries.length,start+maxWindowRows,Math.max(start+minWindowRows,locate(prefix,windowTop-origin+innerHeight)+9));
  const focusedRow=document.activeElement?.closest('[data-list-item]');
  const focused=focusedRow?.dataset.key || options.focusKey?.();
  const ranges=[[start,end],...motionRanges];
@@ -870,6 +946,10 @@ function drawDetailStatus(){
  detailError.textContent=error;
 }
 function itemError(message){statusError=message;drawDetailStatus();}
+function itemLinkError(message){
+ linkedReadError=message;
+ if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
+}
 function queueItemUpdate(item,update){
  if(item!==openItem){update?.(item,recordDetails(item));return;}
  if(update){
@@ -941,6 +1021,8 @@ function returnItemDetail(){
  itemRequest=null;
  savedDisplayFailed=false;
  statusError='';
+ linkedReadError='';
+ missingLinkNotice='';
  delete openItem.openDetails;
  recordDetails(openItem).replaceChildren(...viewDetail.childNodes);
  inlineView.remove();
@@ -1022,7 +1104,7 @@ function keepOpenRow(){
  const children=[...recordDetails(next).childNodes],wasMissing=!detailMissing.hidden;
  next.replaceWith(item);
  detailMissing.hidden=true;
- presentNewDetail(item,children,wasMissing);
+ if(children.length || !options.retainEmptyDetail) presentNewDetail(item,children,wasMissing);
 }
 function mount(data){
  const key=data.key;
@@ -1050,8 +1132,11 @@ if(options.mount){
 
 const sortValues=data=>options.sortValues?.(data) ?? JSON.parse(data.sortValues);
 const words=()=>content.querySelector('[data-filter-words]') ?? content.querySelector('#list-search');
+const wordsOf=control=>control.hasAttribute?.('data-filter-words') ? filterControl.getWords(control) : control.value;
 const sharedWords=()=>words().hasAttribute?.('data-filter-words');
-const currentWords=()=>sharedWords() ? filterControl.getWords(words()) : words().value;
+const currentWords=()=>wordsOf(words());
+// A page can move its words box out of the old root before replace, so replace reads the box that bind used.
+let boundWords=null;
 if(sharedWords()) addEventListener('pageshow',()=>setTimeout(()=>filterControl.setWords(words(),currentWords()),0));
 const chipRow=name=>filterControl.row(content,name);
 const isStaffChipFilter=name=>options.staffChipFilters?.includes(name);
@@ -1063,7 +1148,7 @@ function filterSelection(name){
   return {
    set(value,fallback='all'){
     const stored=isStaffChipFilter(name) ? encodeIdentity(value) : value;
-    const allowHidden=name!=='show' || Boolean(options.selectShow);
+    const allowHidden=name!=='show' || Boolean(options.selectShow) || Boolean(options.keepHiddenShow?.(value,type));
     return filterValue(filterControl.select(row,filterChipValue(name,stored),{allowHidden,fallback}));
    },
    bind(change){filterControl.bind(row,value=>change(filterValue(value)));},
@@ -1115,7 +1200,11 @@ function readFilterKeys(params,saved){
   }
  }
 }
-function place(){return readPlace(placeParams());}
+function place({revealOnLoad=false}={}){
+ const top=readPlace(placeParams());
+ if(revealOnLoad && !history.state?.recordTable) revealKey=linkedItem;
+ return top;
+}
 function itemWithKey(key){
  if(options.hasKey && !options.hasKey(key)) return;
  return options.entries ? options.entries().map(dataset=>({dataset})).find(item=>item.dataset.key===key) :
@@ -1143,7 +1232,7 @@ function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
   if(!['owner','showrunner','show','q','sort','dir','type','source-owner',...filterNames].some(key=>params.has(key))){
    owner='';show='all';
    query='';type='';for(const name of filterNames) filters[name]='';}
-  if(itemWithKey(item)){openCard(item);revealKey=item;}
+  if(itemWithKey(item)){openCard(item);if(options.mount) revealKey=item;}
   else if(inlineView && !options.keepItemOnMissingLink) opened.clear();
  }else if(inlineView && !followingItemLink) opened.clear();
  linkedItem=options.missingItem ? saved?.linkedItem ?? (
@@ -1156,16 +1245,17 @@ function readPlace(params,{followingItemLink=false,keepKeys=false}={}){
  if(sharedWords()) filterControl.setWords(words(),query);
  return saved?.top;
 }
-function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}){
+function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump,revealInView=false}={}){
  if(unappliedOnly && location.hash===placeHash) return false;
  const params=placeParams();
  const {key,pending}=recordItemLink(params,linkLookup);
  if(!key) return false;
+ const focusTarget=Boolean(params.get('jump')) || resolveStoredItem(key)===awaitedJump;
  const motion=rowMotion.size ? motionsByKey().get(key) : undefined;
  if(motion){
   const hash=location.hash;
   void motion.finished.then(()=>{
-   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump});
+   if(location.hash===hash) followItemLink({inheritFilters,unappliedOnly:true,beforeJump,revealInView});
   });
   return true;
  }
@@ -1176,7 +1266,8 @@ function followItemLink({inheritFilters=false,unappliedOnly=false,beforeJump}={}
  }
  const hasKeyParams=['key','filter-key','filter-id'].some(name=>params.has(name));
  readPlace(params,{followingItemLink:true,keepKeys:inheritFilters && !hasKeyParams});
- jump(key,{pushPlace:false,focusTarget:Boolean(params.get('jump')),keepMatchingFilters:true,unresolved:pending});
+ jump(key,{pushPlace:false,focusTarget,keepMatchingFilters:true,unresolved:pending,
+  revealInView:revealInView || resolveStoredItem(key)===awaitedReveal});
  return true;
 }
 function retryLinks(){
@@ -1257,26 +1348,28 @@ function animateRow(table,item,showRow,previousItem=item){
  rowMotion.set(item,{spacer,clip,copy,animation,finished,leaving:!showRow,sortValues:showRow ? sortValues(item.dataset) :
   previous?.sortValues ?? sortValues(item.dataset)});
 }
+const actionNoticeKey=(key,questionKey)=>questionKey===undefined ? key : JSON.stringify([key,questionKey]);
 function showHiddenActionResults(items){
  const status=content.querySelector('[data-hidden-action-status]');
  if(!status) return;
- const hidden=key=>{
-  const item=items.find(item=>item.dataset.key===key);
-  return !item || item.hidden || openItem!==item ||
-   !recordDetails(item)?.querySelector('[data-send-status]');
+ const hidden=(key,questionKey)=>{
+  const item=items ? items.find(item=>item.dataset.key===key) :
+   content.querySelector('[data-list-item][data-key="'+CSS.escape(key)+'"]');
+  return !item || item.hidden || openItem!==item || !actionNoticeStatus(item,questionKey);
  };
  const messages=[];
- for(const [key,{hiddenMessage}] of actionNotices)
-  if(hiddenMessage && hidden(key)) messages.push(hiddenMessage);
- if(latestActionFailure && hidden(latestActionFailure.key)) messages.push(latestActionFailure.message);
+ for(const {key,questionKey,hiddenMessage} of actionNotices.values())
+  if(hiddenMessage && hidden(key,questionKey)) messages.push(hiddenMessage);
+ if(latestActionFailure && hidden(latestActionFailure.key,latestActionFailure.questionKey))
+  messages.push(latestActionFailure.message);
  showActionFailure(status,messages.join(' '));
 }
-/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string}} result */
-function showActionResult(item,submission,label,{kind,message,hiddenMessage}){
+/** @param {{kind:'success' | 'failure' | 'undone', message:string, hiddenMessage?:string, questionKey?:string}} result */
+function showActionResult(item,submission,label,{kind,message,hiddenMessage,questionKey}){
  const key=item.dataset.key;
- actionNotices.set(key,{message,hiddenMessage});
- if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,message:label+': '+message};
- const status=recordDetails(item)?.querySelector('[data-send-status]');
+ actionNotices.set(actionNoticeKey(key,questionKey),{key,questionKey,message,hiddenMessage});
+ if(kind==='failure' && submission===latestSubmission) latestActionFailure={key,questionKey,message:label+': '+message};
+ const status=actionNoticeStatus(item,questionKey);
  if(status) showActionFailure(status,message);
  apply(false,{animate:true});
  const restored=mounted.get(key);
@@ -1322,10 +1415,13 @@ function apply(write=true,layout={}){
  applyRows(write,layout);
 }
 function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=false,pushPlace=false,top}={}){
+ const textSelection=options.readTextSelection?.(query);
  const previousReveal=revealedLinkedItem;
  const motion=animate && !matchMedia('(prefers-reduced-motion: reduce)').matches;
  if(!motion) for(const item of rowMotion.keys()) stopMotion(item);
  const rows=options.entries ? options.entries().map(dataset=>({dataset})) : [...content.querySelectorAll('[data-list-item]')];
+ const pending=options.pendingRows?.();
+ if(pending?.size) rows.push(...pending.values());
  const hasKey=options.hasKey ?? (key=>rows.some(item=>item.dataset.key===key));
  const missingLinkedItem=linkedItem!=='' && !hasKey(linkedItem);
  if(missingLinkedItem){
@@ -1346,13 +1442,15 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  if(normalizeOwner) owner=options.selectOwner?.(rows,currentSelection({now})) ?? owner;
  owner=filterSelection('owner').set(owner);
  if(previousOwner && !owner) sourceOwner='';
- if(chipRow('type')) filterSelection('type').set(type,null);
+ if(chipRow('type')) type=filterSelection('type').set(type,null) ?? '';
  show=options.selectShow?.(show,type) ?? show;
  show=filterSelection('show').set(show);
  if(!sharedWords()) words().value=query;
  for(const name of filterNames)
   filters[name]=filterSelection(name).set(filters[name]);
+ options.filtersSelected?.(filters);
  const active=currentSelection({now});
+ fuzzyPairsFor(active.query);
  const counts=options.filterFacets && Object.fromEntries(options.filterFacets.map(([name])=>[name,Object.create(null)]));
  const column=columns.indexOf(sort);
  const windowMotions=options.mount && rowMotion.size ? motionsByKey() : null;
@@ -1388,7 +1486,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
  }else{
   const linkedSection=content.querySelector('[data-linked-item]');
   const linkedTable=linkedSection?.querySelector('table');
-  const linked=linkedTable && opened.has(linkedItem) && items.find(item=>
+  const linked=linkedTable && opened.has(linkedItem) && items.find(item=>!item.anchor &&
    item.dataset.key===linkedItem && canRevealLinked(item,active) && !matches(item,active));
   if(linked){
    // Keep the link when a refresh changes the item's filter values.
@@ -1402,24 +1500,41 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
    (!item.hidden || rowMotion.has(item)) && !matches(item,active));
   const results=linked || leavingLinked ? items.filter(item=>item!==linked && item!==leavingLinked) : items;
   const tableRows=linkedTable ? rows.filter(item=>item.parentElement===table) : rows;
-  if(results.some((item,index)=>item!==tableRows[index])) for(const item of results){
-   if(linkedTable && item.parentElement===linkedTable) stopMotion(item);
-   table.append(item);
-   const spacer=rowMotion.get(item)?.spacer;
-   if(spacer) table.append(spacer);
+  if(pending?.size) options.orderRows(results);
+  else if(results.some((item,index)=>item!==tableRows[index])){
+   const focused=document.activeElement;
+   // A sort value can move one row past many others. Start at the end nearest the moved row.
+   const first=results.findIndex((item,index)=>item!==tableRows[index]);
+   const backward=tableRows[first+1]===results[first];
+   let adjacent=backward ? null : table.tHead;
+   for(let i=0;i<results.length;i++){
+    const item=results[backward ? results.length-1-i : i];
+    if(linkedTable && item.parentElement===linkedTable) stopMotion(item);
+    const spacer=rowMotion.get(item)?.spacer;
+    const before=backward ? adjacent : adjacent.nextElementSibling;
+    if(backward ? (spacer ?? item).nextElementSibling!==before || item.parentNode!==table : item!==before){
+     table.insertBefore(item,before);
+     if(spacer) table.insertBefore(spacer,before);
+    }
+    adjacent=backward ? item : spacer ?? item;
+   }
+   if(focused?.isConnected && document.activeElement!==focused && table.contains(focused))
+    focused.focus({preventScroll:true});
   }
   if(linkedSection) linkedSection.hidden=!linked && !leavingLinked;
   items.forEach(item=>{
    const matched=matches(item,active,counts);
+   if(item.anchor){item.hidden=!matched;if(matched) count++;return;}
    const showRow=matched || item===linked,wasShown=!item.hidden;
    if(!showRow && opened.has(item.dataset.key) && options.closeHiddenItem?.(dismissMissingItem)){
     closeCard(item.dataset.key,{write:false});
     closedHiddenItem=true;
    }
    if(motion && wasShown && !showRow) animateRow(item.parentElement,item,false);
-   item.hidden=!showRow;if(matched) count++;
+   if(wasShown!==showRow) item.hidden=!showRow;
+   if(matched) count++;
    const expanded=opened.has(item.dataset.key);
-   const expansionChanged=setExpanded(item,expanded);
+   const expansionChanged=(expanded || item===openItem || recordIsOpen(item)) && setExpanded(item,expanded);
    const transition=rowMotion.get(item);
    if(motion && showRow && (!wasShown || (expansionChanged && transition))) animateRow(item.parentElement,item,true);
    else if(expansionChanged && transition) setExpanded(transition.copy,expanded);
@@ -1431,7 +1546,7 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   button.querySelector('[data-sort-mark]').textContent=active ? direction==='desc' ? ' ↓' : ' ↑' : '';
  });
  const empty=content.querySelector('[data-empty]');
- const missing=[...active.keys].filter(key=>!hasKey(key));
+ const missing=[...active.keys].filter(key=>!hasKey(key) && !pending?.has(key));
  let notice=content.querySelector('[data-missing-keys]');
  if(missing.length || notice || options.missingItem){
   if(!notice){
@@ -1447,17 +1562,20 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   const message=linkedItem && missingLinkedItem && openItem?.dataset.key!==linkedItem ? options.missingItem(linkedItem) : '';
   const inside=openItem && message;
   showActionFailure(missingItem,inside ? '' : message);
-  if(detailLinkNotice) showActionFailure(detailLinkNotice,inside || '');
+  missingLinkNotice=inside || '';
+  if(detailLinkNotice) showActionFailure(detailLinkNotice,missingLinkNotice || linkedReadError);
  }
  const group=content.querySelector('[data-clear-linked-reviews]');
  if(group) group.hidden=!hasFilterKeys();
  const selection=items.filter(item=>!active.keys.size || active.keys.has(item.dataset.key));
+ // A page can count rows that it has not read yet; they show when they arrive.
+ if(counts) for(const entry of options.pendingEntries?.() ?? []) matches(entry,active,counts);
  if(counts) for(const [name,values] of Object.entries(counts)) filterSelection(name).setCounts?.(values);
  const countLine=content.querySelector('[data-list-count]');
  if(countLine) countLine.textContent=options.counts(selection,count,{show,keys:active.keys,counts});
  if(!options.mount) showHiddenActionResults(items);
  restoreLog();
- options.applied?.(selection,active,{rows,matches,count});
+ options.applied?.(selection,active,{rows,matches,count,textSelection});
  const reset=options.emptyFilters && noResults ? resetSelection(active.now) : null;
  const canResetToResults=reset!==null && rows.some(item=>matches(item,reset));
  const filteredEmpty=options.emptyFilters && updateEmptyResult(table,{
@@ -1470,6 +1588,16 @@ function applyRows(write,{animate=false,dismissMissingItem=false,normalizeOwner=
   (closedHiddenItem || revealedLinkedItem!==previousReveal || owner!==previousOwner || show!==previousShow ||
    filterNames.some(name=>filters[name]!==previousFilters[name])))
   writePlace(pushPlace,top);
+ if(!options.mount && revealKey){
+  if(revealKey!==linkedItem) revealKey='';
+  else if(openItem?.dataset.key===revealKey && !openItem.hidden){
+   revealKey='';
+   const row=openItem.querySelector('.list-row');
+   const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+   const bounds=row.getBoundingClientRect();
+   if(bounds.top<inset || bounds.bottom>innerHeight) scrollRecordRow(row);
+  }
+ }
  if(inlineView && (rowMotion.size || trackedRecordRow)){
   const row=visibleRecordRow(openItem);
   if(row && rowMotion.size){
@@ -1501,6 +1629,7 @@ function writePlace(push=false,top){
 function restorePlace(event){
  // A changed fragment sends hashchange after popstate.
  if(event?.type==='popstate' && location.hash!==placeHash) return;
+ if(!options.mount) revealKey='';
  const top=place();
  if(retryLinks()) return;
  const newPlace=!history.state?.recordTable;
@@ -1515,11 +1644,39 @@ function saveDeparturePlace(){
   writePlace(false,scrollY);
  }else history.replaceState(placeState(scrollY),'');
 }
+function scrollRecordRow(row){
+ row.style.scrollMarginTop='16px';
+ if(typeof measurePageActions==='function') measurePageActions();
+ row.scrollIntoView({block:'start',behavior:'instant'});
+}
+function highlightRecordRow(row){
+ row.dataset.recordHighlight='';
+ const isAnimating=()=>row.getAnimations().some(animation=>
+  animation.animationName==='record-highlight' && animation.playState!=='finished');
+ const clear=()=>{
+  clearHighlight=undefined;
+  clearTimeout(timer);
+  row.removeEventListener('animationend',onEnd);
+  row.removeEventListener('animationcancel',onEnd);
+  row.removeAttribute('data-record-highlight');
+ };
+ const onEnd=event=>{
+  // A row that moves can cancel its animation and start another one.
+  if(event.target===row && event.animationName==='record-highlight' && !isAnimating()) clear();
+ };
+ const timer=isAnimating() ? undefined : setTimeout(clear,1200);
+ clearHighlight=clear;
+ row.addEventListener('animationend',onEnd);
+ row.addEventListener('animationcancel',onEnd);
+}
 function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,preserveFilters=false,unresolved=false,
- keepItemOnMissing=options.keepItemOnMissingLink}={}){
+ keepItemOnMissing=options.keepItemOnMissingLink,revealInView=false}={}){
  key=resolveStoredItem(key);
  if(pushPlace) saveDeparturePlace();
  const target=itemWithKey(key);
+ // A clicked link to a row that loads later goes to that row when it arrives.
+ awaitedJump=!target && focusTarget ? key : '';
+ awaitedReveal=!target && revealInView ? key : '';
  linkedItem=options.missingItem ? key : '';
  pendingItem=unresolved;
  if(target){
@@ -1549,21 +1706,31 @@ function jump(key,{pushPlace=true,focusTarget=true,keepMatchingFilters=false,pre
   notice?.scrollIntoView({block:'nearest',behavior:'instant'});
   return;
  }
- const row=mountedTarget.querySelector('.list-row');
  if(mountedTarget.hidden) return;
- if(!focusTarget) return;
- highlightedRow?.removeAttribute('data-record-highlight');
- clearTimeout(highlightTimer);
- row.style.scrollMarginTop='16px';
+ if(!focusTarget){
+  if(revealInView && !options.mount){
+   const session=openSession;
+   // The Console shows Studio after it sends the destination.
+   requestAnimationFrame(()=>{
+    if(openSession!==session || openItem?.dataset.key!==key) return;
+    // A refresh can replace the row before this frame.
+    const row=visibleRecordRow(openItem);
+    if(!row) return;
+    const inset=typeof stuckPageActionsBottom==='function' ? stuckPageActionsBottom() : 0;
+    const box=row.getBoundingClientRect();
+    if(box.height>0 && (box.top<inset || box.bottom>innerHeight))
+     scrollTo({top:scrollY+box.top-inset-16,behavior:'instant'});
+   });
+  }
+  return;
+ }
+ const row=mountedTarget.querySelector('.list-row');
+ clearHighlight?.();
  // The frozen top can change size after its last measure, so measure it before the scroll.
  if(typeof measurePageActions==='function') measurePageActions();
  row.querySelector('.list-toggle').focus({preventScroll:true});
- // A header resize can precede its observer callback.
- if(typeof measurePageActions==='function') measurePageActions();
- row.scrollIntoView({block:'start',behavior:'instant'});
- row.dataset.recordHighlight='';
- highlightedRow=row;
- highlightTimer=setTimeout(()=>row.removeAttribute('data-record-highlight'),1200);
+ scrollRecordRow(row);
+ highlightRecordRow(row);
 }
 function openCard(key){
  if(!opened.has(key)) openSession++;
@@ -1607,10 +1774,10 @@ function resetFilters(){
  Object.assign(filters,reset.filters);
  if(sharedWords()) filterControl.setWords(words(),query);
  apply(true);
- options.firstFilter(content).focus({preventScroll:true});
+ if(options.focusFirstFilter) options.focusFirstFilter(content);
+ else options.firstFilter(content).focus({preventScroll:true});
 }
 function bind(){
- if(boundRoots.has(content)) return;boundRoots.add(content);
  const changePlace=(normalizeOwner=false)=>{
    apply(true,{dismissMissingItem:true,normalizeOwner});
  };
@@ -1618,7 +1785,6 @@ function bind(){
  content.querySelector('[data-clear-linked-reviews]')?.addEventListener('click',()=>{
   keys.clear();pendingFilterIds.clear();changeFilter();words().focus({preventScroll:true});
  });
- content.addEventListener('click',followRecordLink);
  filterSelection('owner').bind(value=>{
   const current=currentSelection(),next=ownerChipSelection(current,value);
   if(next===current) return;
@@ -1628,15 +1794,27 @@ function bind(){
  if(chipRow('type')) filterSelection('type').bind(value=>{if(value===type) return;type=value;changeFilter();});
  for(const name of filterNames)
   filterSelection(name).bind(value=>{if(value===filters[name]) return;filters[name]=value;changeFilter();});
+ boundWords=words();
  if(sharedWords()) filterControl.bind(words(),value=>{if(value!==query){query=value;changePlace();}});
  else words().addEventListener('input',event=>{query=event.target.value;changePlace();});
  content.querySelectorAll('[data-sort]').forEach(button=>button.addEventListener('click',()=>{
   const selected=columns[Number(button.dataset.sort)];direction=sort===selected && direction==='asc' ? 'desc' : 'asc';
   sort=selected;changePlace();
  }));
+ if(boundRoots.has(content)) return;
+ boundRoots.add(content);
+ content.addEventListener('click',followRecordLink);
+ // A drag that starts in a text field and ends on the row selects text; the release does not toggle the row.
+ let pressedInField=false;
+ content.addEventListener('pointerdown',event=>{
+  pressedInField=event.target instanceof Element && Boolean(event.target.closest('input,textarea,[contenteditable]'));
+ },true);
  content.addEventListener('click',event=>{
-  const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item) return;
-  if(event.target.closest('a') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
+  // A keyboard click (detail 0) has no press of its own.
+  const fromField=pressedInField && event.detail>0;pressedInField=false;
+  const item=event.target.closest('.list-row')?.closest('[data-list-item]');if(!item || fromField) return;
+  // A click in a field of the row, such as the tag field, edits; it does not toggle the row.
+  if(event.target.closest('a,input,select,textarea') || (event.target.closest('button') && !event.target.closest('.list-toggle'))) return;
   const key=item.dataset.key,expanded=!opened.has(key);
   if(expanded) openCard(key);else closeCard(key,{write:false});
   apply(true,{animate:true});
@@ -1644,7 +1822,7 @@ function bind(){
 }
 return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updateItemDetail,presentItemRevision,
  preserveRecordRowTop,holdLog,restoreLog,
- startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
+ startItemRequest,currentItemRequest,startDeliveryWindow,deliveryRequest,finishDeliveryWindow,installOwnItemResult,savedItemError,itemError,itemLinkError,showDraftCopy,get openItem(){return openItem;},get openSession(){return openSession;},followItemLink,retryLinks,itemLinkKey,saveDeparturePlace,get linkedItem(){return linkedItem;},
  canSubmit(form,key){
   return openItem && !openItem.hidden && location.hash===placeHash && openItem.dataset.key===key &&
    opened.has(key) && detailMissing.hidden && viewDetail.contains(form);
@@ -1669,24 +1847,25 @@ return {place,apply,bind,opened,openCard,closeCard,restorePlace,drawWindow,updat
    writePlace();
   };
  },
- startAction(item){
+ startAction(item,{redraw=true,questionKey}={}){
   const submission=++latestSubmission;
   latestActionFailure=null;
-  actionNotices.delete(item.dataset.key);
-  const status=recordDetails(item)?.querySelector('[data-send-status]');
+  actionNotices.delete(actionNoticeKey(item.dataset.key,questionKey));
+  const status=actionNoticeStatus(item,questionKey);
   if(status) showActionFailure(status);
-  apply(false,{animate:true});
+  if(redraw) apply(false,{animate:true});
+  else showHiddenActionResults();
   return submission;
  },
  showActionResult,
- actionNotice(item){return actionNotices.get(item.dataset.key)?.message ?? '';},
+ actionNotice(item,questionKey){return actionNotices.get(actionNoticeKey(item.dataset.key,questionKey))?.message ?? '';},
  applyAction(){apply(false,{animate:true});},
  rowFading(key){return [...rowMotion.keys()].some(item=>item.dataset.key===key);},
  async rowSettled(item){while(rowMotion.has(item)) await rowMotion.get(item).finished;},
  get hasActiveRowAnimations(){return rowMotion.size>0;},
  settled(){return Promise.all([...rowMotion.values()].map(motion=>motion.finished));},
  replace(draw=true){
-  const previous=currentWords(),previousQuery=query;
+  const previous=boundWords ? wordsOf(boundWords) : currentWords(),previousQuery=query;
   holdLog();
   openNeedsRecord=Boolean(openItem && options.mount);
   for(const gap of windowGaps.splice(0)) gap.remove();

@@ -150,7 +150,7 @@ The external rule is a real input to the global catalog. Its frontmatter at `~/r
 - `scripts/style/test_style_ledger_tickets.py` — use a neutral rule with the same scope in the stale-judgment test at lines 2104–2106. Keep the generic `pre_filter` fixture at lines 1229–1231.
 - `scripts/style/test_style_ledger.py` — keep the generic `pre_filter` test at lines 1850–1859.
 - `docs/style_production.md` — update the live family and ordering guidance at lines 27 and 131. Keep the measured history at lines 172–173.
-- `docs/plans/natedev-verify-next.md` — remove the obsolete exemption marker at line 5. Keep the quoted words.
+- `docs/plans/verify.md` — remove the obsolete exemption marker at line 5. Keep the quoted words.
 
 **Workers:** 2 writers. One owns instruction text and the other owns ordering and fixtures.
 

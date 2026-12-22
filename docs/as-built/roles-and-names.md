@@ -24,7 +24,11 @@ An addressed reviewer's lens comes from dispatch evidence.
 
 **Reviewers.** A code reviewer is an ordinary read-only unit worker. `docs/as-built/long-lived-workers.md` describes them.
 
-**Held design roles.** The Astra designer and reviewer per design are held design roles, in `scripts/astra/design_roles.py` and `scripts/astra/astra_work.py`. `docs/as-built/long-lived-workers.md` describes them.
+**Document jobs.** Each designer or reviewer request starts a fresh job.
+The caller uses the same request ID to recover its result.
+`docs/as-built/long-lived-workers.md` describes the job lifecycle.
+
+The retired-name check applies to role terms. `agents retire NAME` removes an individual staff record.
 
 **The retired-name check.** `scripts/production/roles_audit.py check` exits non-zero and names the file and line of each retired name outside a kept context. It also fails on a printed fixed-display label. On a clean tree it prints nothing and exits 0. `check --prose` also prints `role words in sentences: N` and the list.
 

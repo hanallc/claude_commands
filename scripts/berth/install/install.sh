@@ -111,3 +111,16 @@ fi
 
 installed=1
 printf 'Installed cargo-berth from %s\n' "$repository_path"
+
+# The installed-hook check is the last step. A failure keeps the new engine and fails the install.
+step='installed hook check'
+# The check module loads only by its full name from the checkout root; "berth" alone is not a package.
+checkout_directory=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P) || {
+    printf 'cargo-berth install failed during %s: checkout folder is inaccessible\n' "$step" >&2
+    exit 1
+}
+printf 'Checking the installed hooks\n'
+if ! (cd -- "$checkout_directory" && ./scripts/lib/py -m unittest scripts.berth.tests.check_installed_hooks); then
+    printf 'cargo-berth install failed during %s: the new engine stays installed\n' "$step" >&2
+    exit 1
+fi

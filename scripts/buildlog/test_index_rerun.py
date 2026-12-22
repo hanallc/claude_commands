@@ -47,12 +47,13 @@ class IndexRerunTests(unittest.TestCase):
         # A concurrent append's unfinished line must survive the interrupted read too.
         unfinished = encode(step("pending", seat="next", delegate_session="next-unit"))[:40]
         original = b"".join(encode(record) for record in records) + unfinished
+        # The index exists, so the interrupted read is an update of it, not a first build.
+        self.assertEqual(index.update(), 0)
         _ = self.source.write_bytes(original)
         inserted: list[object] = []
-        add_step = index.ADDERS["step"]
 
         def stop_after_first_record(connection: sqlite3.Connection, record: Record, src: str) -> None:
-            add_step(connection, record, src)
+            index.add_step(connection, record, src)
             inserted.append(record["id"])
             self.assertEqual(connection.execute("SELECT count(*) FROM steps").fetchone(), (1,))
             raise InterruptedError("stop after the first indexed record")

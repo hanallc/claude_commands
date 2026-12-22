@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import unittest
+from typing import override
 from unittest import mock
 
 from scripts.lib.fixture_test_support import clean_up_fixture, set_up_fixture
@@ -12,6 +13,11 @@ from scripts.direct import test_verify_untested_examples as example_workspace
 
 
 class FinalTargetTests(example_workspace.ExampleWorkspaceFixture):
+    @override
+    def setUp(self) -> None:
+        super().setUp()
+        self.environment.update({"BUILDLOG_ITEM": "L2467", "BUILDLOG_ITEM_SOURCE": "STANDING"})
+
     def test_cleanup_stops_admission_before_removing_configuration(self) -> None:
         case = set_up_fixture(self.addCleanup, example_workspace.ExampleWorkspaceFixture())
         fixture = caller_admission(case, case.root, case.environment)

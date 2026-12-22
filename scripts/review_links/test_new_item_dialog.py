@@ -16,8 +16,11 @@ from typing import cast, override
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+from scripts.agents.remote import local_machine
 from scripts.console_text.test_support import accepting_console_text
-from scripts.production import investigation, record_store, staff
+from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lib import conf
+from scripts.production import investigation, producer_map, record_store, staff
 from scripts.review_links import (console_theme, new_item_dialog, page_frame, reply_proofs, reply_tokens, review_page,
                                   review_submissions)
 from scripts.review_links.browser_test_support import firefox_probe_results, firefox_until_complete
@@ -125,30 +128,6 @@ function untilError() {
   observer.observe(dialog, {attributes:true, subtree:true});
  });
 }
-function stageLaterEdit(edit) {
- const later = dialog.querySelector('[data-later-draft]');
- later.click();
- check(!textarea.readOnly && send.disabled && later.textContent === 'Return to Retry',
-       'The separate draft is editable and waits for Retry.');
- edit();
- later.click();
-}
-async function confirmEarlierSend() {
- const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
- send.click();
- return await saved;
-}
-function whenSendReady() {
- if (!send.disabled) return Promise.resolve();
- return new Promise(resolve => {
-  const observer = new MutationObserver(() => {
-   if (send.disabled) return;
-   observer.disconnect();
-   resolve();
-  });
-  observer.observe(send, {attributes:true,attributeFilter:['disabled']});
- });
-}
 async function sendSaved() {
  const created = new Promise((resolve, reject) => {
   const onCreated = event => { observer.disconnect(); resolve(event); };
@@ -166,6 +145,24 @@ async function sendSaved() {
  check(closeToLauncher(), 'Send closes the dialog and returns focus.');
  return event;
 }
+// Send, then wait until the window shows again without an error. It sends the same draft again by itself.
+async function sendWithoutAnswer() {
+ const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+ const cancel = dialog.querySelector('[data-cancel]');
+ const waits = () => dialog.open && send.disabled && send.textContent === 'Sending…' && !cancel.disabled;
+ const shown = new Promise(resolve => {
+  const observer = new MutationObserver(() => { if (waits()) { observer.disconnect(); resolve(); } });
+  observer.observe(dialog, {attributes:true, childList:true, subtree:true});
+ });
+ send.click();
+ await shown;
+ check(error.hidden && textarea.readOnly, 'A Send without an answer keeps the words and shows no error.');
+ return {async saved() {
+  const event = await saved;
+  check(closeToLauncher(), 'The repeated Send closes the dialog and returns focus.');
+  return event;
+ }};
+}
 (async () => {
  try {
   if (__PHOTO__) {
@@ -174,13 +171,13 @@ async function sendSaved() {
    type(__DISPLAY_WORDS__);
    document.querySelector('#new-item-title').tabIndex = -1;
    document.querySelector('#new-item-title').focus();
-   check(dialog.open && dialog.offsetWidth === Math.min(560, innerWidth - 32), 'Screenshot dialog width');
+   check(dialog.open && dialog.offsetWidth === Math.min(700, innerWidth - 32), 'Screenshot dialog width');
   } else {
    await open();
    check(dialog.open && dialog.matches(':modal'), 'The dialog opens as a native modal.');
    check(document.activeElement.id === 'new-item-title' &&
          dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug is selected when the dialog opens.');
-   check(dialog.querySelectorAll('[name="kind"]').length === 7, 'Seven keyboard-selectable types are present.');
+   check(dialog.querySelectorAll('[name="kind"]').length === 8, 'Eight keyboard-selectable types are present.');
    check(!!recipient() && recipient().tabIndex === 0, 'To uses native keyboard-selectable radios.');
    check(send.disabled, 'Send needs words and a recipient.');
    dialog.querySelector('[name="include_page"]').click();
@@ -189,9 +186,25 @@ async function sendSaved() {
 
    const bounds = dialog.getBoundingClientRect();
    check(innerWidth === __WIDTH__, 'Firefox uses the requested viewport width.');
-   check(bounds.width === Math.min(560, innerWidth - 32), 'The dialog fits the viewport.');
+   check(bounds.width === Math.min(700, innerWidth - 32), 'The dialog fits the viewport.');
    check(Math.abs(bounds.left - (innerWidth - bounds.right)) < 1 &&
          Math.abs(bounds.top - (innerHeight - bounds.bottom)) < 1, 'The dialog is centered on both axes.');
+   const chips = [...dialog.querySelectorAll('.new-item-chip[data-kind]')];
+   const group = chips[0].parentElement.getBoundingClientRect();
+   const boxes = chips.map(chip => chip.getBoundingClientRect());
+   check(boxes[0].left === group.left && boxes.every(box => box.right <= group.right),
+         'The type icons fit and align at the left.');
+   check(boxes.every((box, index) => index === 0 || box.top !== boxes[index - 1].top ||
+         box.left - boxes[index - 1].right === 8), 'The type icons use 8 px gaps.');
+   check(innerWidth < 700 || boxes.every(box => box.top === boxes[0].top),
+         'The desktop dialog shows the type icons on one row.');
+   const typeTip = chip => getComputedStyle(chip, '::after').content;
+   const bug = chips[0].querySelector('input');
+   bug.focus();
+   check(bug.matches(':focus-visible') && typeTip(chips[0]).startsWith('"Bug"'),
+         'Keyboard focus shows the type name.');
+   textarea.focus();
+   check(typeTip(chips[0]) === 'none', 'The type name hides when focus moves away.');
    const details = dialog.querySelector('[data-sent-details]');
    check(details.getBoundingClientRect().top > textarea.getBoundingClientRect().bottom,
          'The page details follow the words.');
@@ -208,21 +221,13 @@ async function sendSaved() {
    dialog.querySelector('[data-previews] button').click();
    check(dialog.querySelectorAll('[data-previews] img').length === 1, 'Remove deletes one preview.');
    await fetch('/restart', {method:'POST'});
-   const failed = untilError();
+   const firstSend = sendWithoutAnswer();
    send.click();
-   send.click();
-   await failed;
-   check(dialog.open && error.textContent === 'Fixture rejected the first send.', 'A failed send displays its reason.');
+   const unanswered = await firstSend;
    check(textarea.value === 'Check <index>\nAgain' && dialog.querySelectorAll('[data-previews] img').length === 1,
          'A failed send keeps words and images.');
-   check(document.activeElement === send, 'Focus returns to Send on failure.');
-   dialog.requestClose();
-   await open();
-   check(textarea.value === 'Check <index>\nAgain' && !details.hidden && recipient().checked &&
-         dialog.querySelectorAll('[data-previews] img').length === 1 &&
-         error.textContent === 'Fixture rejected the first send.' && !send.disabled,
-         'Reopen keeps the failed draft and its error.');
-   check((await sendSaved()).detail.id === 'I1', 'The event reports the saved item ID.');
+   check(dialog.querySelector('[data-later-draft]').hidden, 'The failed send hides separate editing.');
+   check((await unanswered.saved()).detail.id === 'I1', 'The event reports the saved item ID.');
    check(error.hidden && !error.textContent, 'A successful Send shows no failure.');
 
    await open({kind:'question'});
@@ -305,7 +310,7 @@ async function sendSaved() {
     const hold = new Headers(options.headers).get('X-Undo-Request');
     if (lostHold && hold === lostHold && !options.keepalive) {
      lostHold = null;
-     return Promise.reject(new Error('The Send response was lost.'));
+     return Promise.reject(new TypeError('The Send response was lost.'));
     }
     const payload = JSON.parse(options.body);
     if (payload.discard_capture) {
@@ -342,7 +347,7 @@ async function sendSaved() {
       if (!saved.ok) return saved;
       dropPageReply = false;
       if (options.keepalive) lostHold = hold;
-      throw new Error('The Send response was lost.');
+      throw new TypeError('The Send response was lost.');
      }) : response;
     }
     return json({id:'I2', key:'saved'});
@@ -383,11 +388,12 @@ async function sendSaved() {
     check(to().length === 9 && to()[0].checked && to()[0].value === 'builds-staff', 'The page owner is selected.');
     check(morty() && !morty().checked, 'The page dialog also offers morty.');
     check(to()[0].nextElementSibling.hasAttribute('data-button-face'), 'The owner chip uses the shared button style.');
-    const shown = [...dialog.querySelectorAll('[data-kind]:not([hidden])')].map(chip=>chip.textContent.trim());
-    check(shown.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Scheduled', 'The dialog has all seven types.');
+    const shown = [...dialog.querySelectorAll('.new-item-chip[data-kind]:not([hidden])')].map(chip => chip.title);
+    check(shown.join(',') === 'Bug,Enhancement,Feature,Investigation,Proposal,Question,Scheduled,Task',
+          'The dialog shows all eight types in alphabetical order.');
    }
    async function sendOwner() {
-    selectType('feedback');
+    selectType('investigation');
     if (checkbox.checked) await whenShown(pngAvailable ? shot : dialog.querySelector('[data-fallback]'));
     type('Show the queue state.');
     return sendSaved();
@@ -529,52 +535,35 @@ async function sendSaved() {
    type('Keep this draft and its image.');
    paste();
    await whenShown(noScreenshot);
-   await trySend();
-   check(error.textContent === 'The Send response was lost.', 'The page Send files before the response is lost.');
+   const lostReply = await sendWithoutAnswer();
    const ownerRequest = ownerPosts.findLast(post => post.request_id);
-   stageLaterEdit(() => type('Keep this draft and its image after editing.'));
-   dialog.querySelector('[data-cancel]').click();
-   await open();
-   await whenShown(noScreenshot);
-   const preview = dialog.querySelector('[data-previews] img');
-   const previewReply = await originalFetch(preview.src).catch(() => null);
-   check(textarea.value === ownerRequest.words && textarea.readOnly && previewReply?.ok &&
-         send.textContent === 'Retry', 'Reopen locks the submitted words and preserves the pasted image.');
-   check((await confirmEarlierSend()).detail.id === 'I2' && dialog.open &&
-         textarea.value === 'Keep this draft and its image after editing.',
-         'Retry confirms the original item and restores the edited draft.');
+   check(dialog.querySelector('[data-later-draft]').hidden, 'The repeated Send hides separate editing.');
+   check((await lostReply.saved()).detail.id === 'I2', 'The repeated Send confirms the original item.');
    const retried = ownerPosts.findLast(post => post.request_id);
    check(JSON.stringify(retried) === JSON.stringify(ownerRequest),
-         'Retry sends the original ID, page, and pasted image.');
-   await whenSendReady();
+         'The repeated Send uses the original ID, page, and pasted image.');
+   await openOwner();
+   dialog.querySelector('[name="kind"][value="investigation"]').click();
+   type('Keep this draft and its image after editing.');
+   paste();
    check((await sendSaved()).detail.id === 'I3' &&
          ownerPosts.findLast(post => post.request_id).request_id !== ownerRequest.request_id &&
          ownerPosts.findLast(post => post.request_id).images[0].base64_data === png,
-         'The next Send uses a new ID and files the retained words and image.');
+         'A fresh Send uses a new ID for the new words and image.');
    await openOwner();
    dialog.querySelector('[name="kind"][value="investigation"]').click();
    type('The first item before replacement.');
    dropPageReply = true;
    await whenShown(noScreenshot);
-   await trySend();
-   check(error.textContent === 'The Send response was lost.', 'The first item files before the response is lost.');
+   const lostFirst = await sendWithoutAnswer();
    const firstDraft = ownerPosts.findLast(post => post.request_id);
-   stageLaterEdit(() => {
-    type('The replacement item.');
-    to()[1].click();
-   });
-   dialog.querySelector('[data-cancel]').click();
-   await open();
-   check(textarea.value === firstDraft.words && textarea.readOnly && send.textContent === 'Retry' &&
-         to().find(input => input.checked).value === firstDraft.recipient_id,
-         'Reopen locks the submitted recipient and words.');
-   check((await confirmEarlierSend()).detail.id === 'I4' && dialog.open &&
-         textarea.value === 'The replacement item.',
-         'Retry confirms the saved ID and restores the changed recipient and words.');
+   check((await lostFirst.saved()).detail.id === 'I4', 'The repeated Send confirms the first item.');
    check(JSON.stringify(ownerPosts.findLast(post => post.request_id)) === JSON.stringify(firstDraft),
-         'Retry uses the original payload.');
-   await whenSendReady();
-   check(to()[1].checked, 'The replacement retains the selected recipient.');
+         'The repeated Send uses the original payload.');
+   await openOwner();
+   dialog.querySelector('[name="kind"][value="investigation"]').click();
+   type('The replacement item.');
+   to()[1].click();
    const replacement = (await sendSaved()).detail;
    check(replacement.id === 'I5' && ownerPosts.at(-1).request_id !== firstDraft.request_id,
          'The next Send files the changed words for the selected recipient.');
@@ -583,13 +572,8 @@ async function sendSaved() {
    const undoWords = 'Restore these words after the edit.';
    type(undoWords);
    dropPageReply = true;
-   await trySend();
-   check(error.textContent === 'The Send response was lost.', 'F013 files before the response is lost.');
-   stageLaterEdit(() => {
-    type('Edit the draft.');
-    type(undoWords);
-   });
-   check((await sendSaved()).detail.id === 'I6', 'F013 returns the first item after undo.');
+   const lostUndo = await sendWithoutAnswer();
+   check((await lostUndo.saved()).detail.id === 'I6', 'The repeated Send confirms the first item after the lost reply.');
 
    const pageTitle = main.querySelector('h1');
    pageTitle.textContent = 'First queue state';
@@ -617,49 +601,37 @@ async function sendSaved() {
     if (!checked) checkbox.click();
     type('Change the screenshot choice after a failed Send.');
     failNextSend = true;
-    await trySend();
+    const uncertain = await sendWithoutAnswer();
     const first = ownerPosts.at(-1);
-    check(checkbox.disabled && textarea.readOnly && send.textContent === 'Retry',
-          'An uncertain Send locks the submitted screenshot choice.');
-    stageLaterEdit(() => {
-     checkbox.click();
-     dialog.querySelector('[name="kind"][value="bug"]').click();
-    });
-    await confirmEarlierSend();
+    check(checkbox.disabled, 'An uncertain Send locks the submitted screenshot choice.');
+    await uncertain.saved();
     const retry = ownerPosts.findLast(post => post.request_id);
-    check(JSON.stringify(retry) === JSON.stringify(first), 'Retry sends the submitted screenshot choice and kind.');
-    if (!checked) await whenShown(shot);
-    await whenSendReady();
+    check(JSON.stringify(retry) === JSON.stringify(first),
+          'The repeated Send uses the submitted screenshot choice and kind.');
+    await openOwner();
+    await whenShown(shot);
+    if (checked) checkbox.click();
+    dialog.querySelector('[name="kind"][value="bug"]').click();
+    type('Use a different screenshot choice in a new draft.');
     await sendSaved();
     const next = ownerPosts.findLast(post => post.request_id);
     check(next.request_id !== first.request_id && Boolean(next.capture_key) === !checked &&
           next.kind === 'bug' && next.evidence.kind === 'page-data',
-          'The separate draft sends the changed kind and evidence under a new ID.');
+          'The new draft sends the changed kind and evidence under a new ID.');
    }
    restartScenario = true;
-   const alreadyFiled = 'This item was already filed as I9. Any change after that Send was not sent.';
-   for (const changed of [false, true]) {
+   {
     await openOwner();
     await whenShown(shot);
     type('Keep these words after a restart.');
     failNextSend = true;
-    await trySend();
+    const uncertain = await sendWithoutAnswer();
     const first = ownerPosts.at(-1);
-    const wordsBeforeRetry = changed ? 'Keep these edited words after a restart.' : textarea.value;
-    if (changed) stageLaterEdit(() => type(wordsBeforeRetry));
     filedReply = true;
-    await trySend();
+    check((await uncertain.saved()).detail.id === 'I9', 'An item that the server filed before counts as saved.');
     const retry = ownerPosts.findLast(post => post.request_id);
     check(retry.request_id === first.request_id && retry.capture_key === first.capture_key,
-          'The retry uses the same draft ID and capture key.');
-    check(dialog.open && textarea.value === wordsBeforeRetry &&
-          error.textContent === alreadyFiled, 'The notice keeps the draft open with its words.');
-    await whenShown(shot);
-    const renewedKey = captureKey;
-    await sendSaved();
-    const next = ownerPosts.findLast(post => post.request_id);
-    check(renewedKey !== retry.capture_key && next.capture_key === renewedKey &&
-          next.request_id !== retry.request_id, 'The next Send uses a new capture and draft ID.');
+          'The repeated Send uses the same draft ID and capture key.');
    }
    const listPosts = [];
    let listToken = 'list-token-before-restart';
@@ -685,20 +657,6 @@ async function sendSaved() {
    await whenShown(dialog.querySelector('[data-fallback]'));
    type('Keep these List words.');
    listToken = attempted[0].token;
-   await trySend();
-   check(dialog.open && textarea.value === 'Keep these List words.' && listPosts.length === 1 && !error.hidden,
-         'The List keeps the words and shows the refusal after a restart.');
-   const listForm = send.form;
-   if (listForm.getAttribute('aria-busy') === 'true') await new Promise(resolve => {
-    const observer = new MutationObserver(() => {
-     if (listForm.getAttribute('aria-busy') === 'false') { observer.disconnect(); resolve(); }
-    });
-    observer.observe(listForm, {attributes:true, attributeFilter:['aria-busy']});
-   });
-   await whenShown(dialog.querySelector('[data-fallback]'));
-   check(to().find(input => input.checked)?.value === 'fixture-list-producer' &&
-         !to().find(input => input.value === 'builds-staff')?.matches(':disabled') && !textarea.disabled,
-         'The List keeps the recipient and lets the user edit the draft.');
    const listCreated = new Promise(resolve =>
     document.addEventListener('review-item-created', resolve, {once:true}));
    send.click();
@@ -706,7 +664,7 @@ async function sendSaved() {
    check(!dialog.open && listPosts.length === 2 && listPosts[0].request_id.startsWith('r6-') &&
          listPosts[1].request_id === listPosts[0].request_id && listPosts[1].words === listPosts[0].words &&
          listPosts[1].recipient_id === listPosts[0].recipient_id && listPosts[1].token === listToken,
-         'The retry sends the same List draft and recipient with the current token.');
+         'After a restart, one press sends the same List draft and recipient with the current token.');
 
    window.fetch = (url, options) => {
     if (url === '/console/review/new-item?page=list') {
@@ -743,6 +701,11 @@ async function sendSaved() {
    check(dialog.querySelector('[data-recipients-loading]').hidden && send.disabled,
          'A failed request clears loading and leaves Send disabled.');
    dialog.querySelector('[data-cancel]').click();
+   // Both viewport tests use the same tab. Clear the practice draft before the next test.
+   await open({page:'list'});
+   check(textarea.value === 'A practice item.', 'Cancel keeps the practice draft.');
+   type('');
+   dialog.querySelector('[data-cancel]').click();
    window.fetch = originalFetch;
   }
  } catch (failure) {
@@ -772,8 +735,14 @@ OWNER_OPTIONS_PROBE = r"""
   buttons[0].click();
   if (!dialog.open) throw new Error('The owner button must open the dialog.');
   await loaded;
-  const types = [...dialog.querySelectorAll('[data-kind-label]')].map(label => label.textContent);
-  check(types.join(',') === 'Bug,Question,Feedback,Proposal,Investigation,Enhancement,Scheduled', 'All seven types appear in order.');
+  const types = [...dialog.querySelectorAll('input[name="kind"]')];
+  check(types.map(input => input.getAttribute('aria-label')).join(',') ===
+        'Bug,Enhancement,Feature,Investigation,Proposal,Question,Scheduled,Task', 'The types are in alphabetical order.');
+  check(types.every(input => {
+   const chip = input.closest('label');
+   return chip.title === input.getAttribute('aria-label') && !chip.textContent.trim() &&
+          chip.querySelector('svg[aria-hidden="true"]');
+  }), 'Each type has an icon, a tooltip, and a matching accessible name.');
   check(dialog.querySelector('[name="kind"]:checked').value === 'bug', 'Bug starts selected.');
   const inputs = () => [...recipients.querySelectorAll('input')];
   check(inputs().map(input => input.value).join() === __RECIPIENTS__.map(row => row.id).join(),
@@ -831,33 +800,48 @@ OWNER_OPTIONS_PROBE = r"""
    words.value = 'Check the queue. Start Fri Jan 15 2027 13:00. Repeat Daily.';
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const sendResponse = window.fetch;
-   let posted;
+   let posted, release, started;
+   const originalWords = words.value;
    window.fetch = (path, options) => {
     if (path === '/console/review/new-item' && options?.body) {
      const payload = JSON.parse(options.body);
      if (payload.kind === 'scheduled') {
       posted = payload;
-      return Promise.resolve(Response.json({id:'L12', receipt:'Scheduled → cargo-liner. Producer: morty. List item 12.', readback:[
-       'Starts: Fri Jan 15 2027 13:00 PST (16:00 EST)', 'Repeats: Daily'
-      ]}));
+      started();
+      return new Promise(resolve => { release = resolve; });
      }
     }
     return sendResponse(path, options);
    };
-   const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
-   send.click();
+   async function press(label) {
+    const request = new Promise(resolve => { started = resolve; });
+    check(send.textContent === label && !send.disabled, label + ' is available.');
+    send.click();
+    check(!dialog.open, label + ' closes Scheduled at the press.');
+    await request;
+    check(!dialog.open, 'Scheduled stays closed until the reply.');
+   }
+   const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+   await press('Send');
+   for (let failed = 0; failed < 2; failed++) {
+    const again = new Promise(resolve => { started = resolve; });
+    release(Response.json({error:'The Send failed.'}, {status:503}));
+    await again;
+    check(dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').hidden &&
+          send.disabled && send.textContent === 'Sending…', 'A failed Send keeps the words and goes again by itself.');
+   }
+   const receipt = 'Scheduled → cargo-liner. Producer: morty. List item 12.';
+   const readback = ['Starts: Fri Jan 15 2027 13:00 PST', 'Repeats: Daily'];
+   release(Response.json({id:'L12', receipt, readback}));
    await saved;
+   const toast = window.top.document.querySelector('[data-report-receipt]');
+   check(!dialog.open && toast?.textContent === [receipt, ...readback].join('\n') && !toast.querySelector('button'),
+         'The repeated Send shows the receipt without a button when Undo is off.');
    check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
          'Scheduled Send has exactly the fields for a selected recipient.');
-   check(posted?.recipient_id === alternate.value && posted.words === words.value &&
+   check(posted?.recipient_id === alternate.value && posted.words === originalWords &&
          posted.page_recipient === 'selected', 'Scheduled sends the selected recipient and words.');
    check(/^s1-[0-9a-f]{32}$/.test(posted?.request_id), 'Changing the kind to Scheduled creates a Scheduled draft ID.');
-   check(!hidden(dialog.querySelector('[data-saved-controls]')) && scheduledInput.checked &&
-         dialog.querySelector('#new-item-saved').textContent.includes('Saved List item 12.') &&
-         dialog.querySelector('#new-item-saved').textContent.includes('Repeats: Daily'),
-         'The confirmation shows the saved List number, repeat, and selected type.');
-   check(dialog.querySelector('#new-item-saved').textContent.includes('Producer: morty.'),
-         'The confirmation names the mapped producer.');
   } else {
    dialog.querySelector('[data-kind="enhancement"] input').click();
    words.value = 'Show the next check in the row.';
@@ -890,6 +874,8 @@ RESTORED_SEND_PROBE = r"""
  const kind = '__KIND__', scenario = '__SCENARIO__';
  const selectedKind = dialog.querySelector('[name="kind"][value="' + kind + '"]');
  const recipient = id => dialog.querySelector('[name="recipient_id"][value="' + id + '"]');
+ const cancel = dialog.querySelector('[data-cancel]');
+ const sendsAgain = () => dialog.open && send.disabled && send.textContent === 'Sending…' && !cancel.disabled;
  let original = JSON.parse(sessionStorage.getItem('test-restored-send') || 'null');
  const http = window.fetch;
  let posted, expired = false;
@@ -935,13 +921,26 @@ RESTORED_SEND_PROBE = r"""
   words.value = value;
   words.dispatchEvent(new InputEvent('input', {bubbles:true}));
  }
+ const saved = new Promise(resolve => document.addEventListener(
+  warning ? 'review-item-saved' : 'review-item-created', resolve, {once:true}));
  try {
-  button.closest('[data-page-owner]').dataset.pageOwner = original && !captureChoice ? 'review' : '__FIRST_PAGE__';
-  button.click();
+  if (original && !captureChoice) {
+   // The page load sends the stored draft again.
+   await saved;
+   check(!dialog.open && JSON.stringify(posted) === JSON.stringify(original),
+         'After a reload, the page sends the original fields without the window.');
+   check(!sessionStorage.getItem('console.new-item.submitted'), 'The receipt clears the submitted draft.');
+   sessionStorage.removeItem('test-restored-send');
+   await http('/results', {method:'POST', body:JSON.stringify(failures)});
+   parent.postMessage('finished', location.origin);
+   return;
+  }
+  button.closest('[data-page-owner]').dataset.pageOwner = '__FIRST_PAGE__';
+  if (!original) button.click();
   const include = dialog.querySelector('[name="include_page"]');
   const withCapture = captureChoice || deferred;
   if (!original && !withCapture && include.checked) include.click();
-  await ready(() => !!recipient('cargo-liner') && (!original || !send.disabled));
+  await ready(() => !!recipient('cargo-liner') && (!original || dialog.open));
   if (!original) {
    selectedKind.click();
    recipient('cargo-liner').click();
@@ -956,31 +955,23 @@ RESTORED_SEND_PROBE = r"""
    if (captureChoice) await ready(() => !dialog.querySelector('[data-shot]').hidden);
    if (deferred) await ready(() => !dialog.querySelector('[data-capture-slot]').hidden);
    send.click();
-   await ready(() => posted && send.form.getAttribute('aria-busy') === 'false');
+   await ready(() => posted && sendsAgain());
    const namespace = kind === 'scheduled' ? /^s1-/ : /^r6-/;
    check(namespace.test(posted.request_id), 'The first Send uses the namespace for its kind.');
-   check(send.textContent === 'Retry' && !send.disabled && words.readOnly &&
-         recipient('cargo-liner').matches(':disabled'), 'An uncertain Send locks the submitted fields immediately.');
+   check(words.readOnly && dialog.querySelector('.new-item-error').hidden &&
+         recipient('cargo-liner').matches(':disabled'), 'An uncertain Send locks the submitted fields and shows no error.');
    if (deferred) {
     check(Boolean(posted.defer_capture), 'The uncertain Bug Send includes a deferred screenshot.');
     original = posted;
-    const later = dialog.querySelector('[data-later-draft]');
-    later.click();
-    check(!words.readOnly && send.disabled, 'The separate draft cannot send before Retry.');
-    if (scenario === 'open') {
-     const scheduled = dialog.querySelector('[name="kind"][value="scheduled"]');
-     scheduled.click();
-     check(scheduled.checked && send.disabled, 'The separate draft can select Scheduled before Retry.');
-     selectedKind.click();
-    }
-    enter('Keep my later edit.');
-    recipient('builds-staff').click();
+    check(dialog.querySelector('[data-later-draft]').hidden, 'A failed send hides separate editing.');
     if (scenario === 'reopen') {
-     dialog.querySelector('[data-cancel]').click();
+     cancel.click();
      button.click();
-     await ready(() => !!recipient('cargo-liner') && !send.disabled);
-    } else {
-     later.click();
+     await ready(() => !!recipient('cargo-liner') && send.textContent === 'Send');
+     check(!words.value, 'Cancel opens a fresh draft.');
+     await http('/results', {method:'POST', body:JSON.stringify(failures)});
+     parent.postMessage('finished', location.origin);
+     return;
     }
    } else if (!failures.length) {
     if (kind === 'scheduled') {
@@ -999,8 +990,8 @@ RESTORED_SEND_PROBE = r"""
    check(selectedKind.checked && recipient('cargo-liner').checked && words.value === original.words,
          'New item restores the kind, recipient, and words.');
    check(words.readOnly && selectedKind.matches(':disabled') && recipient('cargo-liner').matches(':disabled') &&
-         include.disabled && include.checked === withCapture && send.textContent === 'Retry',
-         'The restored draft locks the submitted fields and displays Retry.');
+         include.disabled && include.checked === withCapture,
+         'The restored draft locks the submitted fields.');
    if (kind === 'bug') {
     const attachment = dialog.querySelector('[data-previews] button');
     check(attachment?.disabled, 'The restored Bug keeps its pasted image and locks its remove button.');
@@ -1008,17 +999,15 @@ RESTORED_SEND_PROBE = r"""
    recipient('builds-staff').click();
    check(recipient('cargo-liner').checked, 'The submitted recipient cannot change during recovery.');
    if (captureChoice) {
-    send.click();
     const choices = dialog.querySelector('[data-replace-capture]');
     await ready(() => !choices.hidden && send.form.getAttribute('aria-busy') === 'false');
-    check(JSON.stringify(posted) === JSON.stringify(original), 'Retry first sends the original payload.');
+    check(JSON.stringify(posted) === JSON.stringify(original), 'The page load first sends the original payload.');
     check(send.disabled && words.readOnly && dialog.querySelector('[data-bug-page-state]').textContent.includes(original.page_state.url),
-          'An expired screenshot pauses Retry and keeps the submitted Bug data.');
+          'An expired screenshot pauses the Send and keeps the submitted Bug data.');
     choices.querySelector('[data-' + scenario + '-capture]').click();
     await ready(() => choices.hidden && !send.disabled);
+    send.click();
    }
-   const saved = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
-   send.click();
    await saved;
    if (captureChoice) {
     const {capture_key, defer_capture, page_state, ...sent} = posted;
@@ -1037,17 +1026,16 @@ RESTORED_SEND_PROBE = r"""
      return {...payload, defer_capture:request};
     };
     check(JSON.stringify(requestFields(posted)) === JSON.stringify(requestFields(original)),
-          'Retry sends the original fields and capture key.');
+          'The repeated Send uses the original fields and capture key.');
     if (original.defer_capture) {
-     check(scenario === 'reopen' ? !posted.defer_capture.document_gzip
-         : posted.defer_capture.document_gzip === original.defer_capture.document_gzip,
-           'Retry keeps the snapshot bytes only until the dialog closes.');
+     check(posted.defer_capture.document_gzip === original.defer_capture.document_gzip,
+           'The repeated Send keeps the snapshot bytes.');
     }
    }
    if (warning) {
     const done = dialog.querySelector('[data-done]');
     const confirmation = dialog.querySelector('#new-item-saved');
-    check(confirmation.textContent === 'Saved I1.\nThe saved screenshot is missing or damaged.' &&
+    check(confirmation.textContent === 'Saved “Check the queue. Start Mon Nov 30 09:00.”.\nThe saved screenshot is missing or damaged.' &&
           !confirmation.hidden && document.activeElement === done && send.disabled,
           'A saved item with a missing screenshot displays a warning and asks for acknowledgment.');
     const stored = sessionStorage.getItem('console.new-item.submitted');
@@ -1055,17 +1043,6 @@ RESTORED_SEND_PROBE = r"""
     check(dialog.open && stored && sessionStorage.getItem('console.new-item.submitted') === stored,
           'The submitted draft stays until acknowledgment.');
     done.click();
-   }
-   if (deferred) {
-    await ready(() => !!recipient('builds-staff') && !send.disabled);
-    check(dialog.open && !words.readOnly && words.value === 'Keep my later edit.' && recipient('builds-staff').checked,
-          'The later edits return in a separate draft after the receipt.');
-    const next = new Promise(resolve => dialog.addEventListener('review-item-saved', resolve, {once:true}));
-    send.click();
-    await next;
-    check(posted.request_id !== original.request_id && posted.words === 'Keep my later edit.',
-          'The later edits use a new draft ID.');
-    check(/^r6-/.test(posted.request_id), 'The separate Bug draft uses the native namespace.');
    }
    check(!sessionStorage.getItem('console.new-item.submitted'), 'The receipt clears the submitted draft.');
   }
@@ -1117,8 +1094,10 @@ ROW_EVIDENCE_PROBE = r"""
    observer.observe(dialog, {attributes: true, childList: true, subtree: true, characterData: true});
   });
   const selected = () => dialog.querySelector('[name="recipient_id"]:checked')?.value;
+  const reason = () => field('[data-owner-reason]');
+  const hasProducer = __HAS_PRODUCER__;
   async function openRow(trigger, data) {
-   dialog = window.reviewNewItem.open({trigger, recipientName: 'builds', evidence: data});
+   dialog = window.reviewNewItem.open({trigger, recipientPage: 'builds', evidence: data});
    await until(() => loading().hidden);
   }
   async function save(id, trigger) {
@@ -1134,7 +1113,14 @@ ROW_EVIDENCE_PROBE = r"""
   check(window.reviewNewItem.evidenceLimits.tipEntries === 64, 'The launcher API exposes the evidence limits.');
   await openRow(first, capture);
   check(dialog.querySelector('[name="kind"]:checked').value === 'question', 'A row opens a Question.');
-  check(selected() === 'builds-staff', 'A row selects builds by name.');
+  check(selected() === (hasProducer ? 'bob-staff' : undefined), 'The row selects the page owner’s producer when present.');
+  check(hasProducer
+    ? !reason().hidden && reason().firstElementChild.textContent ===
+      '(why bob? because bob is the producer of builds, and builds owns the Builds page)'
+    : reason().hidden, 'The reason appears above the choices when the page owner has a producer.');
+  field('[name="recipient_id"][value="cargo-liner"]').click();
+  check(selected() === 'cargo-liner' && reason().hidden, 'The user can select another producer.');
+  field('[name="recipient_id"][value="bob-staff"]').click();
   check(!evidence().hidden && evidence().querySelector('h4').textContent === 'hana nextest', 'The row evidence shows.');
   const memory = evidence().querySelector('.new-item-memory');
   check(memory.querySelector('strong').textContent === '17.9 GiB' &&
@@ -1153,11 +1139,12 @@ ROW_EVIDENCE_PROBE = r"""
   check(words().value === 'Why does this step wait?' && evidence().querySelector('h4').textContent === 'hana nextest',
         'Reopen keeps the row draft and its evidence.');
   dialog.querySelector('[name="kind"][value="investigation"]').click();
-  send().click();
-  await until(() => !error().hidden);
-  check(error().textContent === 'Fixture rejected the first send.' && words().value, 'A failed send keeps the draft.');
-  await save('I1', first);
+  const saved = save('I1', first);
+  await until(() => dialog.open && send().disabled);
+  check(error().hidden && words().value, 'A failed Send keeps the draft and goes again.');
+  await saved;
   await openRow(second, other);
+  if (!hasProducer) field('[name="recipient_id"][value="bob-staff"]').click();
   type('What does this step run?');
   await save('Q1', second);
   document.querySelector('[data-owner-new]').click();
@@ -1173,7 +1160,7 @@ ROW_EVIDENCE_PROBE = r"""
 """
 
 
-def row_evidence_page() -> bytes:
+def row_evidence_page(*, has_producer: bool) -> bytes:
     captured = asdict(EVIDENCE)
     captured["memory"] = {
         "free_for_next_gib": EVIDENCE.memory.free_for_next_gib, "queue_cap_gib": EVIDENCE.memory.queue_cap_gib,
@@ -1181,7 +1168,9 @@ def row_evidence_page() -> bytes:
         "segments": [{**asdict(segment), "text": text} for segment, text in zip(
             EVIDENCE.memory.segments, ("9.9 GiB", "30.0 GiB", "2.0 GiB", "8.0 GiB", "29.0 GiB"), strict=True)],
     }
-    return fixture_page(1440, photo=False, script=ROW_EVIDENCE_PROBE.replace("__CAPTURE__", json.dumps(captured)))
+    script = (ROW_EVIDENCE_PROBE.replace("__CAPTURE__", json.dumps(captured))
+              .replace("__HAS_PRODUCER__", json.dumps(has_producer)))
+    return fixture_page(1440, photo=False, script=script)
 
 
 CAPTURE_TEXT = r"""
@@ -1199,6 +1188,7 @@ const check = (value, description) => { if (!value) failures.push(description); 
 const wire = [], fetchHTTP = window.fetch;
 let holdCapture = __PHOTO__;
 let releaseCapture, loseSend = false, lostHold, previewPending = false, previewRequests = 0;
+let resendGate = Promise.resolve(), releaseResend;
 const saved = {id:'I1',key:'bug/owner/I1'};
 window.fetch = async (path, options) => {
  if (!String(path).startsWith('/console/review/new-item')) return fetchHTTP(path, options);
@@ -1228,8 +1218,10 @@ window.fetch = async (path, options) => {
  if (loseSend) {
   loseSend = false;
   if (options.keepalive) lostHold = hold;
+  resendGate = new Promise(resolve => { releaseResend = resolve; });
   throw new TypeError('The Send response was lost.');
  }
+ await resendGate;
  return Response.json(saved);
 };
 const dialog = document.querySelector('dialog');
@@ -1259,6 +1251,25 @@ const whenVisible = element => {
   observer.observe(element, {attributes:true, attributeFilter:['hidden']});
  });
 };
+// The window shows again after a lost reply. The next Send of the same draft waits for finishResend.
+const sendWithoutAnswer = () => new Promise(resolve => {
+ const submit = dialog.querySelector('[type="submit"]'), cancel = dialog.querySelector('[data-cancel]');
+ const observer = new MutationObserver(() => {
+  if (!dialog.open || !submit.disabled || submit.textContent !== 'Sending…' || cancel.disabled) return;
+  observer.disconnect();
+  check(dialog.querySelector('.new-item-error').hidden, 'A lost reply shows no error.');
+  resolve();
+ });
+ observer.observe(dialog, {attributes:true, childList:true, subtree:true});
+ loseSend = true;
+ submit.click();
+});
+const finishResend = async () => {
+ const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+ releaseResend();
+ await created;
+ check(!dialog.open, 'The repeated Send closes the dialog.');
+};
 const send = async () => {
  const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
  dialog.querySelector('[type="submit"]').click();
@@ -1267,7 +1278,11 @@ const send = async () => {
 };
 (async () => {
  try {
-  history.replaceState(null, '', location.pathname + location.search + '&view=queue#show=open&owner=builds');
+  const url = new URL(location.href);
+  url.searchParams.set('view', 'queue');
+  url.searchParams.set('detail', 'long-address-'.repeat(48));
+  url.hash = 'show=open&owner=builds';
+  history.replaceState(null, '', url);
   if (!__PHOTO__) {
    for (let index=0; index<21; index++) dispatchEvent(new ErrorEvent('error', {
     message:'Error '+index,filename:location.origin+'/review.js',lineno:9,colno:3}));
@@ -1286,8 +1301,13 @@ const send = async () => {
   check(dialog.querySelector('[data-kind="proposal"]').getClientRects().length > 0,
         'The owner dialog displays Proposal.');
   check(state.textContent.includes('Type All · Show Open · Owner builds'), 'The dialog shows the selected filters.');
-  const address = term('Address');
-  check(address?.nextElementSibling.textContent === location.href, 'The Address row shows the full address.');
+  const address = term('Address').nextElementSibling;
+  const addressStyle = getComputedStyle(address);
+  check(address.textContent === location.href && address.title === location.href,
+        'The Address cell keeps the full address in its text and title.');
+  check(addressStyle.whiteSpace === 'nowrap' && addressStyle.overflowX === 'hidden' &&
+        addressStyle.textOverflow === 'ellipsis' && address.scrollWidth > address.clientWidth,
+        'The long Address stays on one line with an ellipsis.');
   check(state.querySelector('[data-visible-text]').textContent === 'Page data and visible text',
         'The Bug block lists page data and visible text.');
   check(state.textContent.includes('2.40 s') && state.textContent.includes('Could not load …/brain.'),
@@ -1346,10 +1366,8 @@ const send = async () => {
    check(!dialog.open && wire.length === 4, 'The page leaves without making an attachment request.');
 
    await open();
-   type('Retry the same Bug after the Send response is lost.');
-   loseSend = true;
-   dialog.querySelector('[type="submit"]').click();
-   await whenVisible(dialog.querySelector('.new-item-error'));
+   type('Send the same Bug again after the Send response is lost.');
+   await sendWithoutAnswer();
    const first = wire.at(-1);
    const scheduled = dialog.querySelector('[data-kind="scheduled"] input');
    scheduled.click();
@@ -1361,7 +1379,7 @@ const send = async () => {
    releaseCapture();
    await whenVisible(dialog.querySelector('[data-shot]'));
    check(previewRequests === beforePreview + 2, 'The dialog requests the preview again after a pending response.');
-   await send();
+   await finishResend();
    const retry = wire.at(-1);
    check(JSON.stringify(retry) === JSON.stringify(first),
          'A preview that arrives after a lost response leaves the retry unchanged.');
@@ -1371,37 +1389,14 @@ const send = async () => {
    check(!scheduled.disabled, 'Recovering the earlier Bug enables Scheduled.');
    dialog.querySelector('[name="kind"][value="investigation"]').click();
    type('Keep the pending screenshot after a lost List response.');
-   loseSend = true;
-   dialog.querySelector('[type="submit"]').click();
-   await whenVisible(dialog.querySelector('.new-item-error'));
-   const listSend = dialog.querySelector('[type="submit"]');
-   if (listSend.disabled) await new Promise(resolve => {
-    const observer = new MutationObserver(() => {
-     if (!listSend.disabled) { observer.disconnect(); resolve(); }
-    });
-    observer.observe(listSend, {attributes:true, attributeFilter:['disabled']});
-   });
+   await sendWithoutAnswer();
    const listFirst = wire.at(-1);
-   const started = wire.length;
-   const later = dialog.querySelector('[data-later-draft]');
-   check(words.readOnly && listSend.textContent === 'Retry', 'A lost List response locks the submitted fields.');
-   later.click();
-   type('Keep these edits for a new Send.');
-   later.click();
-   const listSaved = new Promise(resolve =>
-    document.addEventListener('review-item-saved', resolve, {once:true}));
-   listSend.click();
-   await listSaved;
+   check(words.readOnly && dialog.querySelector('[data-later-draft]').hidden,
+         'A lost List response locks the submitted fields.');
+   await finishResend();
    check(listFirst.request_id.startsWith('r6-') && listFirst.capture_key &&
-         JSON.stringify(wire[started]) === JSON.stringify(listFirst),
-         'The List retries with the original capture key and draft ID.');
-   const editNotice = dialog.querySelector('.new-item-error');
-   check(dialog.open && words.value === 'Keep these edits for a new Send.' && !editNotice.hidden &&
-         editNotice.textContent === 'Saved I1. Your edits are still in the dialog.',
-         'The dialog keeps the edits after it confirms the original Send.');
-
-   words.value = '';
-   dialog.querySelector('[data-close]').click();
+         JSON.stringify(wire.at(-1)) === JSON.stringify(listFirst),
+         'The List sends again with the original capture key and draft ID.');
    trigger.closest('[data-page-owner]').dataset.pageOwner = 'review';
    document.querySelector('.notice').remove();
    window.consoleScriptErrors.length = 0;
@@ -1442,234 +1437,6 @@ def bug_fixture_page(*, photo: bool = False, script: str = BUG_PROBE) -> bytes:
     if script in (BUG_PROBE, LIVE_VIEW_PROBE):
         page = page.replace(b" return draft;", SNAPSHOT_READY_HOOK, 1)
     return page
-
-
-NEW_ITEM_HOLD_PROBE = r"""
-const nativeFetch = window.fetch;
-const dialog = document.querySelector('#review-new-item');
-const send = dialog.querySelector('[type=submit]'), words = dialog.querySelector('textarea');
-const launch = document.querySelector('[data-owner-new]');
-launch.closest('[data-page-owner]').dataset.pageOwner = __PAGE__;
-const posts = [], results = [];
-const scenario = __SCENARIO__, page = __PAGE__;
-const endpoint = __ENDPOINT__;
-let loseReply = false, attempts = 0;
-const check = (condition, message) => { if (!condition) throw new Error(message); };
-async function until(condition, message) {
- const limit = performance.now() + 5000;
- while (!condition()) {
-  check(performance.now() < limit, message);
-  await new Promise(resolve => setTimeout(resolve, 10));
- }
-}
-const toast = () => document.querySelector('[data-send-undo] button')?.parentElement;
-const busy = () => send.form.getAttribute('aria-busy') !== 'false';
-const errorText = () => dialog.querySelector('.new-item-error').textContent;
-const lastPost = () => posts.at(-1);
-const lastResult = () => results.at(-1);
-const resultPath = id => '/send-hold/' + id;
-
-async function release(id) {
- const response = await nativeFetch(resultPath(id) + '/send', {method:'POST'});
- check(response.ok, 'The server did not release the hold.');
- const limit = performance.now() + 5000;
- while (performance.now() < limit) {
-  const result = await nativeFetch(resultPath(id), {cache:'no-store'});
-  if (result.headers.get('X-Send-Hold') !== 'pending') return result;
-  await new Promise(resolve => setTimeout(resolve, 10));
- }
- throw new Error('The server did not complete the hold.');
-}
-
-window.fetch = async (path, options = {}) => {
- const payload = options.body && JSON.parse(options.body);
- if (payload?.page_capture) return new Promise(() => {});
- if (payload?.discard_capture) return Response.json({});
- const requestId = new Headers(options.headers).get('X-Undo-Request');
- if (requestId) attempts++;
- const response = await nativeFetch(path, options);
- if (requestId) {
-  const hold = await response.clone().json();
-  check(response.status === 202 && hold.hold === requestId, 'The server must retain the hold.');
-  posts.push({requestId, payload, seconds: hold.seconds});
-  if (loseReply && scenario === 'lost-refusal' && posts.length === 1) {
-   const refused = await release(requestId);
-   check(refused.status === 403 && (await refused.json()).code === 'stale_token',
-         'The server did not save the refusal after the lost reply.');
-  }
-  if (loseReply) throw new TypeError('The held Send response was lost.');
- } else if (String(path).startsWith('/send-hold/') && !options.method) {
-  if (response.headers.get('X-Send-Hold') !== 'pending') {
-   results.push({status:response.status, body:await response.clone().json()});
-  }
- }
- return response;
-};
-
-async function openDraft(capture) {
- launch.click();
- words.value = 'Check the Undo period for this Send.';
- words.dispatchEvent(new Event('input', {bubbles:true}));
- if (page === 'list') {
-  const recipient = () => dialog.querySelector('[name=recipient_id]');
-  await until(recipient, 'The List producer did not load.');
-  recipient().click();
- }
- const include = send.form.elements.include_page;
- if (include.checked !== capture) include.click();
- await until(() => !send.disabled, 'The first Send is unavailable.');
-}
-
-async function afterLostReply() {
- await until(() => posts.length === 2 && dialog.open && !send.disabled && send.textContent === 'Retry',
-             'The lost reply did not restore Retry.');
- check(posts.every(post => post.requestId === posts[0].requestId),
-       'The automatic network retry changed the Undo ID.');
-}
-
-async function finishUndoPeriod(id) {
- await until(toast, 'Send did not show Undo.');
- const response = await release(id);
- toast().getAnimations()[0].finish();
- return response;
-}
-
-const restart = async () => {
- const response = await nativeFetch('/probe-restart', {method:'POST'});
- check(response.ok, 'The server did not restart its hold store.');
-};
-
-function advanceBrowserClock() {
- const now = Date.now.bind(Date);
- Date.now = () => now() + 121_000;
-}
-
-async function checkRetainedHold() {
- await openDraft(true);
- loseReply = true;
- send.click();
- await afterLostReply();
- const first = posts[0];
- check(first.payload.defer_capture?.document_gzip, 'The original hold must contain the screenshot.');
- dialog.querySelector('[data-cancel]').click();
- await restart();
- loseReply = false;
- launch.click();
- await until(() => !send.disabled && send.textContent === 'Retry', 'Retry is unavailable after restart.');
- send.click();
- await until(() => posts.length === 3, 'Retry did not reach the server.');
- const retry = lastPost();
- check(retry.requestId === first.requestId && retry.seconds === first.seconds - 17,
-       'Retry must keep the Undo ID and the original remaining Undo time.');
- check(retry.payload.token !== first.payload.token && !retry.payload.defer_capture?.document_gzip,
-       'Retry must send the new token without retaining the screenshot bytes.');
- await finishUndoPeriod(retry.requestId);
- await until(() => !busy(), 'Retry did not finish.');
- check(lastResult()?.status === 200, 'Retry did not file the item.');
-}
-
-async function checkLostRefusal() {
- await openDraft(false);
- await restart();
- loseReply = true;
- send.click();
- await afterLostReply();
- loseReply = false;
- const first = posts[0];
- send.click();
- await until(() => !busy() && posts.length === 3, 'Retry of the lost refusal did not finish.');
- check(lastPost().requestId === first.requestId && lastPost().payload.token !== first.payload.token,
-       'Retry must send the new token with the original Undo ID.');
- check(lastResult()?.status === 200, 'Retry did not file the item.');
-}
-
-async function checkReceivedRefusal() {
- await openDraft(false);
- await restart();
- send.click();
- await until(() => posts.length === 1, 'The first Send did not reach the server.');
- await finishUndoPeriod(lastPost().requestId);
- await until(() => dialog.open && !busy() && !send.disabled, 'The refusal did not restore Send.');
- const first = lastPost();
- check(lastResult()?.status === 403 && lastResult().body.code === 'stale_token' && send.textContent === 'Send',
-       'The browser did not receive and finish the refused Send.');
- if (scenario === 'received-refusal-after-limit') advanceBrowserClock();
- send.click();
- await until(() => posts.length === 2, 'The next Send did not reach the server. ' + errorText());
- const next = lastPost();
- check(next.requestId !== first.requestId && next.seconds === 60,
-       'The next Send must have a new Undo ID and the full Undo time.');
- const {token:oldToken, ...oldDraft} = first.payload;
- const {token:newToken, ...newDraft} = next.payload;
- check(newToken !== oldToken && !newDraft.capture_key && JSON.stringify(newDraft) === JSON.stringify(oldDraft),
-       'The next Send must keep the same draft with screenshots disabled.');
- await until(toast, 'The next Send did not show Undo.');
- toast().querySelector('button').click();
- await until(() => dialog.open && !busy(), 'The next Send did not finish Undo.');
-}
-
-async function checkCompletedResults() {
- const options = await nativeFetch(endpoint + '?page=list', {headers:{'X-New-Item-Route':'producer'}});
- const {token, recipients} = await options.json();
- const draft = {request_id:'r6-' + crypto.randomUUID().replaceAll('-', ''),
-                kind:'investigation', recipient_id:recipients[0].id,
-                words:'Check that a result ends the Undo period.', page:'list', page_recipient:'producer',
-                evidence:{kind:'none'}, images:[]};
- const key = JSON.stringify(draft);
- for (const outcome of ['success', 'already_filed', 'undone', 'undone']) {
-  const previous = lastPost();
-  const payload = {...draft, token};
-  if (outcome !== 'success') payload.words += ' Edit after filing.';
-  const pending = heldFetch(endpoint, {method:'POST', headers:{'Content-Type':'application/json'},
-                            body:JSON.stringify(payload), retryBody:key}).catch(error => error);
-  await until(() => lastPost() !== previous, 'The next Send did not reach the server.');
-  const current = lastPost();
-  check(current.requestId !== previous?.requestId && current.seconds === 60,
-        'A completed Send must give the next Send a new Undo ID and the full Undo time.');
-  if (outcome === 'undone') {
-   await until(toast, 'Send did not show Undo.');
-   toast().querySelector('button').click();
-   check(await pending instanceof SendUndone, 'The browser did not receive successful Undo.');
-  } else {
-   await finishUndoPeriod(current.requestId);
-   const response = await pending;
-   const body = await response.json();
-   const expected = outcome === 'success' ? response.status === 200 : response.status === 409 && body.code === outcome;
-   check(expected && /^I[1-9][0-9]*$/.test(body.id),
-         'Expected ' + outcome + '. Received ' + response.status + ' ' + JSON.stringify(body));
-  }
- }
-}
-
-async function checkUnknownResult() {
- await openDraft(false);
- loseReply = true;
- send.click();
- await afterLostReply();
- loseReply = false;
- advanceBrowserClock();
- send.click();
- await until(() => dialog.open && !busy() && errorText().includes('The retry time ended'),
-             'Retry did not report the time limit.');
- check(attempts === 2 && results.length === 0 && send.textContent === 'Retry',
-       'The expired Retry must keep the unknown result without another POST.');
-}
-
-(async () => {
- const failures = [];
- try {
-  if (scenario === 'retained') await checkRetainedHold();
-  else if (scenario === 'lost-refusal') await checkLostRefusal();
-  else if (scenario === 'completed-results') await checkCompletedResults();
-  else if (scenario === 'unknown-result') await checkUnknownResult();
-  else await checkReceivedRefusal();
- } catch (error) {
-  failures.push(String(error));
- } finally {
-  await nativeFetch('/results', {method:'POST',body:JSON.stringify(failures)});
- }
-})();
-"""
 
 
 LIVE_VIEW_PROBE = CAPTURE_TEXT + r"""
@@ -1734,7 +1501,7 @@ const open = async () => {
 
   const large = document.createElement('div');
   large.hidden = true;
-  large.textContent = 'A'.repeat(32 * 1024 * 1024);
+  large.textContent = 'A'.repeat(__CAPTURE_DOCUMENT_LIMIT__ + 1);
   main.append(large);
   await open();
   const fallback = dialog.querySelector('[data-fallback]');
@@ -1761,10 +1528,17 @@ const outcome = __OUTCOME__, kind = __KIND__;
 const linked = kind === 'question';
 const held = '/send-hold/' + 'a'.repeat(24);
 const saved = linked ? {id:'Q1',key:'question/owner/Q1'} : {id:'I1',key:'bug/owner/I1'};
+const scheduled = kind === 'scheduled';
 const report = outcome.startsWith('report-');
 const builds = report || outcome === 'skipped-list';
-if (report) saved.list_number = 17;
-if (outcome === 'report-receipt') Object.assign(saved, {list_owner:'builds', list_producer:'sdlc'});
+if (scheduled) Object.assign(saved, {
+ id:'L17', receipt:'Scheduled → builds. Producer: sdlc. List item 17.',
+ readback:['Starts: Fri Jan 15 2027 13:00 PST', 'Repeats: Daily'], notice_warning:'The notice failed.'
+});
+else if (report) saved.list_number = 17;
+if (outcome === 'report-receipt') Object.assign(saved, {
+ list_owner:'builds', list_producer:'sdlc', list_url:'/console/studio.html#item=keeper%2FL17'
+});
 const filing = Promise.withResolvers(), confirmFiling = Promise.withResolvers();
 let realSends = 0;
 window.fetch = async (path, options = {}) => {
@@ -1867,14 +1641,19 @@ const type = text => {
    }
   }
   if (undo || outcome === 'failure') {
-   await until(() => dialog.open && !error.hidden && !send.disabled, 'The dialog did not reopen for editing.');
-   check(error.textContent === (undo ? 'Undone. Edit and send again.' : 'The test send failed.'),
-         'The dialog shows the result above the draft.');
+   if (undo) {
+    await until(() => dialog.open && !error.hidden && !send.disabled, 'The dialog did not reopen for editing.');
+    check(error.textContent === 'Undone. Edit and send again.', 'The dialog shows the result above the draft.');
+   } else {
+    await until(() => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled,
+                'The dialog did not show again after the failed Send.');
+    check(error.hidden && words.readOnly, 'The failed Send shows no error and keeps the submitted words.');
+   }
    check(words.value === 'The first words.' && dialog.querySelector('[name="kind"]:checked')?.value === kind &&
          dialog.querySelector('[name="recipient_id"]:checked')?.value === 'chosen',
          'The dialog restores the type, recipient and words.');
-   check(image && dialog.querySelector('[data-previews] img')?.src === image, 'The dialog restores the pasted image.');
-   check(dialog.querySelector('[name="include_page"]').checked && !dialog.querySelector('[data-capture-slot]').hidden,
+   if (!scheduled) check(image && dialog.querySelector('[data-previews] img')?.src === image, 'The dialog restores the pasted image.');
+   if (!scheduled) check(dialog.querySelector('[name="include_page"]').checked && !dialog.querySelector('[data-capture-slot]').hidden,
          'The dialog restores the pending page capture.');
    check(!toast() && events.length === 0 && realSends === (undo ? 0 : 1),
          'The page sends no success event after Undo or failure.');
@@ -1883,6 +1662,13 @@ const type = text => {
     launch.click();
     check(document.querySelector('dialog[open] textarea')?.value === 'Keep a separate second draft.',
           'Undo restores the first draft and keeps the second draft separate.');
+   }
+   if (outcome === 'failure') {
+    await until(() => events.length === 2, 'The failed Send did not go again by itself.');
+    check(!dialog.open && wire.length === 2 && wire[1][0].request_id === wire[0][0].request_id &&
+          wire[1][0].words === wire[0][0].words && wire[1][1] === null,
+          'The page sends the same draft again without a second Undo.');
+    return;
    }
    if (outcome !== 'undo-resend') return;
    type('The edited words.');
@@ -1898,11 +1684,19 @@ const type = text => {
                      'The Question uses the producer route and the Builds assignee.');
   }
   if (report) {
-   const receipt = outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
+   const receipt = scheduled ? [saved.receipt, ...saved.readback, saved.notice_warning].join('\n')
+    : outcome === 'report-receipt' ? 'List item 17. Owner builds. Producer sdlc.' : 'List item 17.';
    check(toastVisible() && !undoToast.querySelector('button') && undoToast.querySelector('span').textContent === receipt,
          'The same toast shows the List receipt at full opacity.');
+   const link = undoToast.querySelector('a');
+   const destination = link && new URL(link.href);
+   check(!scheduled && saved.list_url ? destination?.pathname === '/console/' &&
+          destination.searchParams.get('page') === 'studio' &&
+          destination.searchParams.get('at.studio') === saved.list_url && link.target === '_top' &&
+          link.textContent === 'List item 17.' : !link, 'The verified receipt links to its Studio item.');
    const [fade] = undoToast.getAnimations();
-   check(fade.effect.getTiming().duration === 3000, 'The List receipt starts a new three-second fade.');
+   check(getComputedStyle(undoToast.querySelector('span')).whiteSpace === 'pre-line', 'The receipt keeps line breaks.');
+   check(fade.effect.getTiming().duration === (scheduled ? 12000 : 3000), 'Each receipt line gets three seconds.');
    fade.finish();
    await until(() => !toast(), 'The List receipt did not fade.');
   } else check(!toast(), 'The Undo toast disappears.');
@@ -1967,7 +1761,10 @@ window.fetch = async (path, options) => {
   if (item.request_id) {
    posts.push(item);
    if (shippedUnsent && item.kind === 'scheduled') {
-    if (!restored.scheduled) throw new TypeError('The Scheduled reply was lost.');
+    if (!restored.scheduled) {
+     lostHold = hold;
+     throw new TypeError('The Scheduled reply was lost.');
+    }
     return Response.json({id:'L1'});
    }
    if (!restored && posts.length === 1) {
@@ -1999,6 +1796,10 @@ function waitFor(test) {
  });
 }
 const sendFinished = () => send.form.getAttribute('aria-busy') === 'false' && !error.hidden;
+const sendsAgain = () => dialog.open && error.hidden && words.readOnly && send.textContent === 'Sending…' &&
+ !dialog.querySelector('[data-cancel]').disabled;
+// The page load sends a stored draft again by itself.
+const sentByPageLoad = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
 function editable() {
  return dialog.open && !words.disabled && !type.matches(':disabled') && !include.disabled &&
         !dialog.querySelector('[name="recipient_id"]:checked').matches(':disabled');
@@ -2027,6 +1828,7 @@ async function checkSeparateScheduledDraft() {
  const scheduleWords = 'Check the List. Start 2099-11-30T09:00Z.';
  if (!restored) {
   await waitForStep(recipientsReady, 'The first List form did not load its recipient.');
+  type.click();
   dialog.querySelector('[name="recipient_id"]:checked').dispatchEvent(new Event('input', {bubbles:true}));
   const {id, recipient} = pending();
   check(/^r6-/.test(id) && !posts.length, 'Recipient selection stores a native draft before Send.');
@@ -2049,24 +1851,20 @@ async function checkSeparateScheduledDraft() {
   later.click();
   check(scheduled.checked && words.value === scheduleWords && !send.disabled, 'The separate draft keeps its words.');
   send.click();
-  await waitForStep(sendFinished, 'The Scheduled Send did not return the lost reply.');
+  await waitForStep(sendsAgain, 'The Scheduled Send did not wait to go again.');
   check(posts.length === 1 && /^s1-/.test(posts[0].request_id) && posts[0].words === scheduleWords,
         'The first Scheduled Send uses a fresh ID.');
-  check(pending().id === restored.id, 'The Scheduled Send keeps the shipped pointer.');
+  check(pending()?.id === restored.id, 'The Scheduled Send keeps the shipped pointer.');
   sessionStorage.setItem(probeKey, JSON.stringify({...restored, scheduled:posts[0]}));
  } else {
-  await waitForStep(() => send.textContent === 'Retry' && !send.disabled, 'The Scheduled Retry did not recover on reload.');
-  send.click();
-  await waitForStep(() => !dialog.querySelector('#new-item-saved').hidden, 'The Scheduled Retry did not show confirmation.');
-  check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored.scheduled) &&
-        dialog.querySelector('#new-item-saved').textContent.startsWith('Saved List item 1.'),
-        'Scheduled Retry uses the same Send and confirms the saved item.');
-  check(pending().id === restored.id, 'Scheduled confirmation keeps the shipped pointer.');
-  dialog.querySelector('[data-done]').click();
+  await sentByPageLoad;
+  check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored.scheduled) && !dialog.open,
+        'The page load sends the same Scheduled draft and keeps the dialog closed.');
+  check(pending()?.id === restored.id, 'The Scheduled Send after the reload keeps the shipped pointer.');
   launch.click();
-  await waitForStep(recipientsReady, 'The native draft did not open after Scheduled confirmation.');
+  await waitForStep(recipientsReady, 'The native draft did not open after the Scheduled Send.');
   check(type.checked && words.value === 'Keep the first List Send.' &&
-        dialog.querySelectorAll('[data-previews] img').length === 1, 'Scheduled Retry preserves the native words and image.');
+        dialog.querySelectorAll('[data-previews] img').length === 1, 'The Scheduled Send preserves the native words and image.');
   if (send.disabled) throw new Error('The native Send is disabled.');
   const saved = new Promise(resolve => dialog.addEventListener('review-item-created', resolve, {once:true}));
   send.click();
@@ -2087,49 +1885,28 @@ async function checkListRetry() {
    if (shippedPointer) pasteListImage();
    const evidence = reloadAfterSend ? dialog.querySelector('[data-fallback]') : shot;
    await waitFor(() => !send.disabled && !evidence.hidden);
-  } else if (shippedPointer) {
-   await waitFor(() => !!dialog.querySelector('[name="recipient_id"]'));
-   check(scheduled.disabled && !words.readOnly, 'A shipped draft permits native recovery only.');
-   scheduled.click();
-   check(send.form.elements.kind.value === 'bug', 'Scheduled cannot replace the shipped draft.');
-   type.click();
-   check(scheduled.disabled && type.checked, 'The restored draft permits changing the native kind.');
-   if (shippedPointer === 'id') dialog.querySelector('[name="recipient_id"][value="' + restored.recipient_id + '"]').click();
-   enterWords(restored.words);
+  } else if (!shippedPointer) {
+   await sentByPageLoad;
+   check(!dialog.open && posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored),
+         'The page load sends the stored draft again without the window.');
+   check(sessionStorage.getItem(draftPrefix + restored.request_id) === null &&
+         sessionStorage.getItem('console.new-item.submitted') === null, 'The receipt clears the stored draft.');
+   return true;
   } else {
-   await waitFor(() => !send.disabled);
-   check(words.value === restored.words && words.readOnly && type.matches(':disabled') && send.textContent === 'Retry',
-         'Reload locks the submitted List draft and displays Retry.');
-  }
-  if (send.disabled) throw new Error('Send is disabled.');
-  if (restored && !shippedPointer) {
-   const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
-   send.click();
-   const result = await Promise.race([
-    created, waitFor(sendFinished).then(() => { throw new Error(error.textContent); })
-   ]);
-   check(posts.length === 1 && JSON.stringify(posts[0]) === JSON.stringify(restored),
-         'Reload keeps the draft ID and sends the original payload.');
-   check(result.detail.id === 'I1' && !dialog.open, 'The original Send returns the saved item and closes the dialog.');
-   check(sessionStorage.getItem(draftPrefix + posts[0].request_id) === null,
-         'The saved response clears the draft slot.');
+   const loading = dialog.querySelector('[data-recipients-loading]');
+   await waitFor(() => loading.hidden);
+   check(send.textContent === 'Send' && send.disabled && !words.value && !words.readOnly && !scheduled.disabled,
+         'The filed draft opens as a fresh New item.');
+   check(!posts.length && !sessionStorage.getItem(draftKey) &&
+         sessionStorage.getItem(draftPrefix + restored.request_id) === null &&
+         sessionStorage.getItem('console.new-item.submitted') === null,
+         'The filed check clears the saved draft and makes no Send.');
    return true;
   }
+  if (send.disabled) throw new Error('Send is disabled.');
   send.click();
-  await waitFor(sendFinished);
-  if (restored) {
-   if (dialog.open) await waitFor(() => dialog.querySelector('[name="recipient_id"]:checked'));
-   check(editable() && !words.readOnly, 'A saved item response unlocks the draft.');
-   check(posts.length === 1 && posts[0].request_id === restored.request_id && posts[0].kind === restored.kind &&
-         posts[0].recipient_id === restored.recipient_id && posts[0].words === restored.words && !posts[0].images.length,
-         'Native recovery uses the shipped ID, kind, recipient, and words.');
-   check(!scheduled.disabled, 'Scheduled is available after native recovery.');
-   check(error.textContent === 'This item was already filed as I1. Any change after that Send was not sent.',
-         'The retry shows the first saved item ID.');
-   check(!sessionStorage.getItem(draftKey) && sessionStorage.getItem(draftPrefix + posts[0].request_id) === null,
-         'An already filed response clears the draft slot and the migrated pointer.');
-  } else if (reloadAfterSend && !failures.length) {
-   check(words.readOnly && send.textContent === 'Retry', 'The lost reply locks Retry before reload.');
+  await waitFor(sendsAgain);
+  if (reloadAfterSend && !failures.length) {
    sessionStorage.setItem(probeKey, JSON.stringify(posts[0]));
    if (shippedPointer) {
     check(posts[0].images.length === 1, 'The first Send includes the pasted image.');
@@ -2141,11 +1918,9 @@ async function checkListRetry() {
    location.reload();
    return false;
   } else if (!reloadAfterSend && !failures.length) {
-   check(words.readOnly && send.textContent === 'Retry', 'The lost reply locks Retry before renewal.');
-   send.click();
    const renew = dialog.querySelector('[data-renew-capture]');
    await waitFor(() => !renew.closest('[data-replace-capture]').hidden && !renew.disabled);
-   check(words.readOnly && send.disabled, 'Retry pauses until the user chooses how to handle the expired screenshot.');
+   check(words.readOnly && send.disabled, 'The Send pauses until the user chooses how to handle the expired screenshot.');
    renew.click();
    await waitFor(() => !send.disabled);
    const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
@@ -2158,7 +1933,7 @@ async function checkListRetry() {
          'Each Send uses the same draft ID.');
    check(posts[0].capture_key === firstKey && posts[1].capture_key === firstKey &&
          posts[2].capture_key.startsWith(posts[0].request_id) && posts[2].capture_key !== firstKey &&
-         posts[2].defer_capture, 'Retry requests a new capture after the first one expires.');
+         posts[2].defer_capture, 'The Send requests a new capture after the first one expires.');
    check(!sessionStorage.getItem(draftKey), 'A successful Send clears the draft ID.');
    check(sessionStorage.getItem(draftPrefix + posts[0].request_id) === null,
          'A successful Send clears the draft slot.');
@@ -2167,7 +1942,7 @@ async function checkListRetry() {
 }
 (async () => {
  try {
-  launch.click();
+  if (!(shippedUnsent ? restored?.scheduled : restored && !shippedPointer)) launch.click();
   if (!await (shippedUnsent ? checkSeparateScheduledDraft() : checkListRetry())) return;
  } catch (error) {
   failures.push(String(error));
@@ -2241,24 +2016,24 @@ async function send(words = '', select = '') {
     return;
    }
   } else {
+   let created = 0;
+   document.addEventListener('review-item-created', () => { created++; });
    const pending = new Map(earlier.map(item => [item.request_id, item]));
-   for (const _ of earlier) {
-    const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
-    const {item, shown, toast} = await send();
-    const original = pending.get(item.request_id);
-    check(original?.recipient_id === shown, 'Reload restores the draft ID and its recipient.');
-    check(JSON.stringify(original) === JSON.stringify(item), 'Retry sends the original payload.');
-    check(toast.querySelector('span').textContent === 'Sending.', 'A retry that can recover a filing shows Sending.');
-    toast.getAnimations()[0].finish();
-    await Promise.race([created,
-     new Promise((resolve, reject) => setTimeout(() => reject(new Error('Retry did not report a saved item.')), 8000))
-    ]);
+   const toasts = () => [...window.top.document.querySelectorAll('[data-send-undo]')]
+    .filter(toast => toast.querySelector('button') && toast.getAnimations().length);
+   await waitFor(() => posts.length === earlier.length && toasts().length === earlier.length);
+   check(!document.querySelector('dialog[open]'), 'The page load sends the drafts without the window.');
+   for (const item of posts) {
+    check(JSON.stringify(pending.get(item.request_id)) === JSON.stringify(item), 'The page load sends the original payload.');
     pending.delete(item.request_id);
-    check(sessionStorage.getItem(prefix + item.request_id) === null, 'A save removes its own recovery slot.');
-    check([...pending.keys()].every(id => sessionStorage.getItem(prefix + id) !== null),
-          'A save keeps the other recovery slot.');
    }
-   check(!pending.size, 'The dialog recovers both drafts.');
+   check(!pending.size, 'The page load sends both drafts.');
+   check(toasts().every(toast => toast.querySelector('span').textContent === 'Sending.'),
+         'A repeated Send that can recover a filing shows Sending.');
+   for (const toast of toasts()) toast.getAnimations()[0].finish();
+   await waitFor(() => created === earlier.length);
+   check(earlier.every(item => sessionStorage.getItem(prefix + item.request_id) === null),
+         'Each save removes its own recovery slot.');
   }
  } catch (error) { failures.push(String(error)); }
  sessionStorage.removeItem(probeKey);
@@ -2293,7 +2068,7 @@ if (scenario === 'reload') {
      return Promise.reject(new TypeError('Send did not reach the server.'));
     }
     check(earlier.cleared ? item.request_id !== earlier.requestId : item.request_id === earlier.requestId,
-          'Retry keeps the ID after reload. A kind change creates a new ID.');
+          'The Send after a reload keeps the ID. A kind change creates a new ID.');
     if (!earlier.cleared) return Promise.resolve(Response.json({error:'The server refused this Send.'}, {status:409}));
    }
   }
@@ -2312,6 +2087,7 @@ async function open() {
  await waitFor(() => loading.hidden);
  if (include.checked) include.click();
 }
+const sendsAgain = () => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled;
 function checkEmpty() {
  check(!selected() && send.disabled && !status.hidden &&
        status.textContent === 'The recipient you chose is not available. Choose a recipient.',
@@ -2319,10 +2095,12 @@ function checkEmpty() {
 }
 (async () => {
  try {
-  await open();
-  selectType('investigation');
-  words.value = 'Keep the recipient for this draft.';
-  words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+  if (!earlier || earlier.cleared) {
+   await open();
+   selectType('investigation');
+   words.value = 'Keep the recipient for this draft.';
+   words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+  }
   if (earlier?.cleared) {
    checkEmpty();
    check(!!alternate(), 'The recipient is available again after the reload.');
@@ -2336,10 +2114,10 @@ function checkEmpty() {
     }
    }
   } else if (earlier) {
-   check(selected() === 'cargo-liner' && !send.disabled, 'Reload restores the selected recipient.');
-   check(words.readOnly && send.textContent === 'Retry', 'Reload requires Retry for the submitted draft.');
-   send.click();
-   await waitFor(() => !words.readOnly && send.form.getAttribute('aria-busy') === 'false');
+   // The page load sends the draft again. The refusal shows the window.
+   await waitFor(() => dialog.open && !words.readOnly && send.form.getAttribute('aria-busy') === 'false');
+   check(selected() === 'cargo-liner' && words.value === 'Keep the recipient for this draft.',
+         'A refusal after the reload restores the selected recipient and the words.');
    selectType('proposal');
    checkEmpty();
    selectType('investigation');
@@ -2363,7 +2141,7 @@ function checkEmpty() {
    } else {
     if (scenario === 'refresh') await fetch('/restart', {method:'POST'});
     send.click();
-    await waitFor(() => send.form.getAttribute('aria-busy') === 'false');
+    await waitFor(() => scenario === 'reload' ? sendsAgain() : send.form.getAttribute('aria-busy') === 'false');
     if (scenario === 'refresh') {
      check(!alternate(), 'The refreshed options exclude the retired recipient.');
      checkEmpty();
@@ -2392,6 +2170,7 @@ class DialogFixture:
     posts: list[review_submissions.NewItemRequest] = field(default_factory=list)
     wire_posts: list[dict[str, object]] = field(default_factory=list)
     token: str = FORM_TOKEN
+    filed_drafts: set[str] = field(default_factory=set)
     recipient_reads: int = 0
     completed: bool = False
     screenshot: new_item_dialog.PageScreenshot | new_item_dialog.NoPageScreenshot = new_item_dialog.NO_PAGE_SCREENSHOT
@@ -2399,6 +2178,7 @@ class DialogFixture:
     retire_recipient_on_restart: bool = False
     owner_reason: str = ""
     list_row_saved: bool = True
+    route_from_staff: bool = False
 
     def __post_init__(self) -> None:
         self.root.mkdir(parents=True, exist_ok=True)
@@ -2411,6 +2191,9 @@ class DialogFixture:
 
 
 def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, bytes] | None = None) -> None:
+    for fixture in fixtures.values():
+        for name in ("review_links.conf", "user_zone.conf"):
+            _ = write_config_fixture(fixture.root / "config" / name)
     if pages is None:
         pages = {width: fixture_page(width, photo=False) for width in fixtures}
     documents = pages
@@ -2461,12 +2244,23 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
             address = urlsplit(self.path)
             if address.path == ENDPOINT:
                 fixture = self.fixture()
-                if parse_qs(address.query).get("capture_key") == [CAPTURE_KEY]:
+                fields = parse_qs(address.query)
+                if "request_id" in fields:
+                    self.send_json(200, {"filed": fields["request_id"][0] in fixture.filed_drafts})
+                    return
+                if fields.get("capture_key") == [CAPTURE_KEY]:
                     image = fixture.screenshot
                     if isinstance(image, new_item_dialog.PageScreenshot):
                         self.response(200, "image/png", image.png)
                         return
                 fixture.recipient_reads += 1
+                if fixture.route_from_staff:
+                    with patch.dict(os.environ, fixture.environment()):
+                        page = fields.get("page", [""])[0]
+                        routing = review_submissions.new_item_routing(
+                            page, conf.read(fixture.root / "config" / "console.conf"), staff.snapshot())
+                    self.send_json(200, {"token": fixture.token, **routing})
+                    return
                 recipients = RECIPIENTS
                 if fixture.retire_recipient_on_restart and fixture.token == RESTARTED_TOKEN:
                     recipients = [row for row in RECIPIENTS if row["id"] != OTHER_RECIPIENT]
@@ -2531,9 +2325,10 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
                 if "defer_capture" in fields:
                     key = new_item_dialog.read_capture_key(fields["capture_key"])
                     value = fields["defer_capture"]
-                    capture = (new_item_dialog.read_live_page_capture(cast(object, value)).request
+                    capture_limits = new_item_dialog.LivePageCaptureLimits(1_000_000, 4_000_000, 4096, 2160)
+                    capture = (new_item_dialog.read_live_page_capture(cast(object, value), limits=capture_limits).request
                                if isinstance(value, dict) and "document_gzip" in value
-                               else new_item_dialog.read_page_capture(cast(object, value)))
+                               else new_item_dialog.read_page_capture(cast(object, value), limits=capture_limits))
                     intent = new_item_dialog.DeferredCaptureIntent(key, request.request_id, capture)
                 with (patch.dict(os.environ, fixture.environment()),
                       patch.object(Path, "home", return_value=fixture.root),
@@ -2555,6 +2350,7 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
             except (OSError, ValueError) as error:
                 self.send_json(400, {"reason": str(error)})
                 return
+            fixture.filed_drafts.add(request.request_id)
             if fixture.reject_first_send and len(fixture.posts) == 1:
                 self.send_json(503, {"error": "Fixture rejected the first send."})
                 return
@@ -2584,6 +2380,94 @@ def capture_dialogs(fixtures: dict[int, DialogFixture], *, pages: dict[int, byte
 
 
 class NewItemDialogTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = write_config_fixture(configuration / "review_links.conf")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
+
+    def test_saved_item_and_image_limits_use_the_machine_key(self) -> None:
+        _ = write_config_fixture(
+            conf.path("review_links"),
+            "# whole: 1..2\nnew_item.max_images=2\n"
+            + "# whole: 1..\nnew_item.max_images.testhost=3\n"
+            + "# whole: 1..101\nnew_item.max_image_bytes=101\n"
+            + "# whole: 1..202\nnew_item.max_image_bytes.testhost=199\n"
+            + "# whole: 1..2\nnew_item.max_page_rows=2\n"
+            + "# whole: 1..\nnew_item.max_page_rows.testhost=3\n")
+        evidence = new_item_dialog.PageDataEvidence("Fixture page", (("One",), ("Two",), ("Three",)))
+        fields = new_item_dialog.evidence_fields(evidence)
+        with patch.object(conf, "local_host_key_name", return_value="testhost"):
+            live = new_item_dialog.read_new_item_limits()
+            self.assertEqual((live.images, live.image_bytes), (3, 199))
+            saved = new_item_dialog.read_saved_item_limits()
+            self.assertEqual((saved.images, saved.image_bytes), (3, 202))
+            self.assertEqual(new_item_dialog.read_stored_image_byte_limit(), 202)
+            self.assertEqual(new_item_dialog.read_evidence(fields), evidence)
+        with patch.object(conf, "local_host_key_name", return_value="otherhost"):
+            self.assertEqual(new_item_dialog.read_saved_item_limits().images, 2)
+            self.assertEqual(new_item_dialog.read_stored_image_byte_limit(), 101)
+            with self.assertRaises(record_store.SubmissionError):
+                _ = new_item_dialog.read_evidence(fields)
+
+    def test_new_item_uses_a_machine_value_without_a_limit_line(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "# whole: 1..20\nnew_item.max_images=10\nnew_item.max_images.natedev=50\n")
+        with patch.object(conf, "local_host_key_name", return_value="natedev"):
+            self.assertEqual(new_item_dialog.read_new_item_limits().images, 50)
+            self.assertEqual(new_item_dialog.read_saved_item_limits().images, 50)
+        with patch.object(conf, "local_host_key_name", return_value="otherhost"):
+            self.assertEqual(new_item_dialog.read_new_item_limits().images, 10)
+            self.assertEqual(new_item_dialog.read_saved_item_limits().images, 20)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_change_opens_one_assignee_menu_with_none_first(self) -> None:
+        self.check_assignee_choice("menu")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_other_studio_personnel_is_the_last_menu_choice(self) -> None:
+        self.check_assignee_choice("other-menu")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_other_studio_personnel_lists_chips_in_name_order(self) -> None:
+        self.check_assignee_choice("other-chips")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_other_studio_personnel_selects_an_assignee_in_one_click(self) -> None:
+        self.check_assignee_choice("other-selection")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_enter_applies_the_focused_assignee(self) -> None:
+        self.check_assignee_choice("other-enter")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_personnel_keeps_the_selected_chip_visible_after_resize(self) -> None:
+        self.check_assignee_choice("other-resize")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_personnel_keeps_the_focused_chip_visible_after_resize(self) -> None:
+        self.check_assignee_choice("other-focus-resize")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_assignee_menu_closes_when_focus_leaves(self) -> None:
+        self.check_assignee_choice("menu-focus")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_assignee_menu_fits_a_short_viewport(self) -> None:
+        self.check_assignee_choice("menu-fit")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_assignee_menu_follows_the_dialog_when_width_changes(self) -> None:
+        self.check_assignee_choice("menu-width")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_closing_assignee_menu_with_change_returns_focus(self) -> None:
+        self.check_assignee_choice("menu-toggle")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_assignee_menu_fits_when_the_route_row_grows(self) -> None:
+        self.check_assignee_choice("menu-grow")
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_none_assignee_is_first_and_sends_null(self) -> None:
         self.check_assignee_choice("none")
@@ -2597,8 +2481,92 @@ class NewItemDialogTests(unittest.TestCase):
         self.check_assignee_choice("producer")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_none_assignee_survives_separate_edits_reload_and_retry(self) -> None:
+    def test_reload_restores_unsent_fields_and_send_clears_them(self) -> None:
+        self.check_assignee_choice("edit-send")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_cancel_keeps_an_unsent_draft_across_reload(self) -> None:
+        self.check_assignee_choice("edit-cancel")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_none_assignee_survives_a_reload_during_the_repeated_send(self) -> None:
         self.check_assignee_choice("retry")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_unfiled_submitted_draft_goes_again_until_cancel(self) -> None:
+        probe = r"""
+const actualFetch = window.fetch;
+const dialog = document.querySelector('#review-new-item');
+const launch = document.querySelector('[data-owner-new]');
+const draftKey = 'console.new-item.submitted', requestId = 'r6-' + 'a'.repeat(32);
+const pointer = 'console.list.pending-send.' + requestId;
+const button = dialog.querySelector('[type="submit"]');
+const words = dialog.querySelector('textarea');
+const loading = dialog.querySelector('[data-recipients-loading]');
+const failures = [];
+let lookups = 0, posts = 0;
+window.fetch = (url, options) => {
+ const id = new URL(url, location.href).searchParams.get('request_id');
+ if (url.startsWith('/console/review/new-item') && id === requestId) {
+  lookups++;
+  return Promise.resolve(Response.json({filed:false}));
+ }
+ if (url.startsWith('/console/review/new-item') && options?.method === 'POST') {
+  if (JSON.parse(options.body).request_id) posts++;
+  return Promise.resolve(Response.json({}, {status:503}));
+ }
+ if (url.startsWith('/console/review/new-item')) return Promise.resolve(Response.json({
+  token:'fixture', recipients:[{id:'morty',name:'morty',proposal:true}], page_owner:'morty'
+ }));
+ return actualFetch(url, options);
+};
+async function open() {
+ launch.click();
+ if (loading.hidden) return;
+ await new Promise(resolve => {
+  const observer = new MutationObserver(() => {
+   if (loading.hidden) { observer.disconnect(); resolve(); }
+  });
+  observer.observe(loading, {attributes:true});
+ });
+}
+(async () => {
+ try {
+  sessionStorage.setItem(pointer, 'morty');
+  sessionStorage.setItem('console.list.pending-send.state.' + requestId, 'true');
+  sessionStorage.setItem(draftKey, JSON.stringify({mode:'live', payload:{
+   request_id:requestId, kind:'question', recipient_id:'morty', page:'list', words:'Keep these words.'
+  }}));
+  await open();
+  const cancel = dialog.querySelector('[data-cancel]');
+  while (posts < 2) await new Promise(resolve => setTimeout(resolve, 20));
+  if (lookups !== 1 || button.textContent !== 'Sending…' || !button.disabled || !dialog.open ||
+      !words.readOnly || words.value !== 'Keep these words.')
+   throw new Error('The unfiled draft must go again by itself with the submitted words.');
+  if (!dialog.querySelector('.new-item-error').hidden || !dialog.querySelector('[data-later-draft]').hidden ||
+      cancel.disabled || !cancel.getClientRects().length)
+   throw new Error('The window must offer Cancel and show no error.');
+  cancel.click();
+  const sent = posts;
+  await new Promise(resolve => setTimeout(resolve, 2500));
+  if (posts !== sent) throw new Error('Cancel must end the repeated sends.');
+  if (dialog.open || sessionStorage.getItem(draftKey) !== null || sessionStorage.getItem(pointer) !== null)
+   throw new Error('Cancel must clear both saved draft entries.');
+  await open();
+  if (button.textContent !== 'Send' || words.value || lookups !== 1 || posts !== sent)
+   throw new Error('Reopening after Cancel must show a fresh draft without sending.');
+ } catch (error) {
+  failures.push(String(error));
+ }
+ await actualFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})();
+"""
+        page = bug_fixture_page(script=probe).replace(b'data-page-owner="review"', b'data-page-owner="list"')
+        self.assertEqual(firefox_probe_results(page), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_undo_keeps_none_selected(self) -> None:
+        self.check_assignee_choice("undo")
 
     def check_assignee_choice(self, scenario: str) -> None:
         probe = r"""
@@ -2606,20 +2574,33 @@ const scenario = __SCENARIO__, nativeFetch = window.fetch;
 const draftKey = 'console.new-item.submitted';
 const submitted = JSON.parse(sessionStorage.getItem(draftKey));
 const recovering = scenario === 'retry' && Boolean(submitted);
+frameElement.width = 1440;
+frameElement.height = 900;
 const dialog = document.querySelector('#review-new-item');
 const trigger = document.querySelector('[data-owner-new]');
 const route = dialog.querySelector('[data-route]');
 const change = route.querySelector('[data-route-change]');
+const menu = route.querySelector('[data-assignees]');
+const other = menu.querySelector('[data-other-assignees]');
+const personnel = menu.querySelector('[data-assignee-personnel]');
 const send = dialog.querySelector('[type="submit"]');
 const words = dialog.querySelector('textarea');
 const separate = dialog.querySelector('[data-later-draft]');
-const assignees = () => [...route.querySelectorAll('[name="assignee_id"]')];
+const assignees = () => [...menu.querySelectorAll('[name="assignee_id"]')];
 const checked = () => assignees().find(input => input.checked);
-const copy = () => route.querySelector('[data-route-copy]').textContent;
 const routeEnd = () => route.querySelector('[data-route-assignee]').textContent;
 const posts = [];
+const hold = 'a'.repeat(24), toast = () => window.top.document.querySelector('[data-send-undo] button');
 const check = (ok, message) => { if (!ok) throw new Error(message); };
-const observe = (test, message) => new Promise((resolve, reject) => {
+const focusResize = scenario === 'other-focus-resize';
+const longRoster = focusResize || scenario === 'other-resize';
+const buildName = scenario === 'menu-grow' ? 'Release package owners'
+                : longRoster ? 'studio builds' : 'builds';
+const crew = longRoster ? Array.from({length:42}, (_, index) => {
+ const id = (index < 36 ? 'crew-' : 'visual-') + String(index + 1).padStart(2, '0');
+ return {id, name:id};
+}) : [];
+const observe = (test, message, root = dialog) => new Promise((resolve, reject) => {
  const ready = () => {
   if (!test()) return;
   clearTimeout(deadline);
@@ -2631,52 +2612,369 @@ const observe = (test, message) => new Promise((resolve, reject) => {
   observer.disconnect();
   reject(new Error(message));
  }, 8000);
- observer.observe(dialog, {attributes:true, childList:true, subtree:true});
+ observer.observe(root, {attributes:true, childList:true, subtree:true});
  ready();
 });
 window.fetch = (path, options) => {
+ if (path === '/send-hold/' + hold + '/undo') return Promise.resolve(Response.json({outcome:'undone'}));
  if (String(path).startsWith('/send-hold/')) return Promise.resolve(Response.json({}));
  if (!String(path).startsWith('/console/review/new-item')) return nativeFetch(path, options);
  if (!options.body) return Promise.resolve(Response.json({
   token:recovering ? 'fresh' : 'first', page_owner:'dwight', page_assignee:recovering ? 'tests' : 'builds',
-  recipients:[{id:'dwight',name:'dwight',proposal:true},{id:'release',name:'release',proposal:true}],
-  assignees:[{id:'builds',name:'builds'},{id:'tests',name:'tests'}],
+  recipients:[{id:'dwight',name:scenario === 'menu-grow' ? 'Bo' : 'dwight',proposal:true},
+   {id:'release',name:'release',proposal:true}],
+  assignees:[{id:'builds',name:buildName}, {id:'tests',name:'tests'},
+   ...(scenario.startsWith('other-') ? [{id:'accounts',name:'Accounts'}] : []), ...crew],
  }));
  const payload = JSON.parse(options.body);
  if (payload.page_capture) return Promise.resolve(Response.json({}, {status:503}));
  if (payload.discard_capture) return Promise.resolve(Response.json({}));
  posts.push(payload);
+ if (scenario === 'undo' && posts.length === 1) {
+  return Promise.resolve(Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}}));
+ }
  if (scenario === 'retry' && !recovering) {
   return Promise.resolve(Response.json({error:'The reply was lost.'}, {status:503}));
  }
  return Promise.resolve(Response.json({id:'I1',key:'investigation/dwight/I1'}));
 };
+const choose = input => {
+ if (menu.hidden) change.click();
+ check(!menu.hidden && input.getClientRects().length, 'Change must show the assignee option.');
+ input.click();
+ check(menu.hidden && change.getAttribute('aria-expanded') === 'false', 'Selection must close the menu.');
+};
+const chooseChip = id => {
+ if (menu.hidden) change.click();
+ other.click();
+ const chip = personnel.querySelector(`button[value="${id}"]`);
+ check(chip && !personnel.hidden, 'The chip list must show the assignee.');
+ chip.click();
+ check(menu.hidden && routeEnd() === chip.textContent, 'The chip must set the assignee and close the list.');
+};
 (async () => {
  const failures = [];
  try {
-  trigger.click();
-  await observe(() => !route.hidden, 'The route did not open.');
-  const [none, builds, tests] = assignees();
   if (recovering) {
-   check(send.textContent === 'Retry' && words.readOnly, 'The submitted draft did not recover.');
-   check(checked() === none && none.value === '', 'Recovery must select None even if the page default changes.');
-   check(copy() === 'dwight tracks this bug and assigns it.', 'Recovery must show the saved route.');
-  } else {
+   // The page load sends the stored draft again.
+   await new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+   check(!dialog.open && posts.length === 1 && posts[0].assignee_id === null && posts[0].recipient_id === 'dwight',
+         'The repeated Send must keep None and the producer.');
+   check(posts[0].request_id === submitted.payload.request_id && posts[0].token === 'fresh',
+         'The repeated Send must keep the draft ID and use the current token.');
+   await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+   return;
+  }
+  const editing = scenario.startsWith('edit-');
+  const reloaded = editing && sessionStorage.getItem('reload-edit');
+  if (!reloaded || scenario === 'edit-cancel') trigger.click();
+  await observe(() => !route.hidden, 'The route did not open.');
+  const [none, builds] = assignees();
+  if (editing) {
+   const fields = send.form.elements;
+   const text = '  Keep my draft.\nSecond line.  ';
+   if (!reloaded) {
+    dialog.querySelector('[name="kind"][value="enhancement"]').click();
+    dialog.querySelector('[name="recipient_id"][value="release"]').click();
+    choose(none);
+    dialog.querySelector('[name="mockup"][value="none"]').click();
+    if (fields.include_page.checked) fields.include_page.click();
+    words.value = text;
+    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+    if (scenario === 'edit-cancel') {
+     dialog.querySelector('[data-cancel]').click();
+     check(!dialog.open && !posts.length, 'Cancel must close the dialog without sending.');
+    }
+    sessionStorage.setItem('reload-edit', 'yes');
+    location.reload();
+    return;
+   }
+   check(dialog.open && !words.readOnly && words.value === text && !send.disabled, 'Restore the editable words.');
+   check(fields.kind.value === 'enhancement' && fields.mockup.value === 'none' && !fields.include_page.checked,
+         'Restore the type, mockup and screenshot choices.');
+   check(checked() === none && fields.recipient_id.value === 'release', 'Restore the producer and assignee.');
+   if (scenario === 'edit-send') {
+    const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+    send.click();
+    await created;
+    check(posts.length === 1 && posts[0].words === text, 'Send the restored words once.');
+   } else {
+    words.value = '';
+    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
+    dialog.querySelector('[data-cancel]').click();
+    check(!posts.length, 'Cancel must send nothing.');
+   }
+   trigger.click();
+   await observe(() => !route.hidden, 'The fresh dialog did not open.');
+   check(!words.value && fields.kind.value === 'bug' && checked()?.value === 'builds', 'Open a fresh draft.');
+   await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+   return;
+  }
+  {
+   check(menu.hidden && assignees().every(input => !input.getClientRects().length),
+         'The assignee options must start hidden.');
    change.click();
-   check(!none.closest('fieldset').hidden, 'Change must open the assignee choices.');
+   check(!menu.hidden && change.getAttribute('aria-expanded') === 'true', 'Change must open the assignee menu.');
    check(none.value === '' && none.labels[0].textContent === 'None',
-         'The first assignee chip must offer None.');
+         'The first menu choice must offer None.');
    check(checked() === builds && builds.value === 'builds', 'Builds must stay selected at open.');
-   check(copy() === 'dwight tracks this bug and gives it to builds.', 'The route must show the page default.');
-   if (scenario !== 'default') {
-    tests.click();
-    none.click();
-    check(checked() === none && copy() === 'dwight tracks this bug and assigns it.' && routeEnd() === 'dwight assigns it',
+   check(routeEnd() === builds.labels[0].textContent,
+         'The route must show the page default.');
+   if (scenario === 'other-menu') {
+    const labels = [...menu.querySelectorAll('label,button')].filter(row => row.getClientRects().length);
+    check(labels.map(row => row.textContent).join(',') === 'None,builds,Other studio personnel',
+          'The menu must show None, builds, and Other studio personnel in that order.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'other-enter') {
+    chooseChip('accounts');
+    change.click();
+    none.focus({preventScroll:true});
+    check(document.activeElement === none && !checked() && routeEnd() === 'Accounts',
+          'Focus must move to None before it applies.');
+    const enter = new KeyboardEvent('keydown', {key:'Enter',bubbles:true,cancelable:true});
+    none.dispatchEvent(enter);
+    check(enter.defaultPrevented && menu.hidden && dialog.open && document.activeElement === change,
+          'Enter must close the menu and return focus to Change.');
+    check(checked() === none && routeEnd() === 'dwight assigns it', 'Enter must apply the focused choice.');
+   }
+   if (longRoster) {
+    other.click();
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const chips = [...personnel.querySelectorAll('button')];
+    const selected = personnel.querySelector('[aria-pressed="true"]');
+    const fullyVisible = (chip, margin = 1) => {
+     const row = chip.getBoundingClientRect(), box = menu.getBoundingClientRect();
+     const top = box.top + menu.clientTop;
+     return row.top >= top - margin && row.bottom <= top + menu.clientHeight + margin &&
+            document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2) === chip;
+    };
+    check(chips.length === 47 && chips.indexOf(selected) >= 36 && selected.value === 'builds',
+          'The long list must select the page role near the end.');
+    check(menu.scrollHeight > menu.clientHeight && menu.scrollTop > 0 && fullyVisible(selected, 2),
+          'The long list must scroll the selected chip into view on open.');
+    const focused = focusResize ? chips[0] : selected;
+    if (focusResize) {
+     focused.focus();
+     check(document.activeElement === focused && fullyVisible(focused) && !fullyVisible(selected),
+           'Focus must move to a chip near the start of the list.');
+    }
+    const resize = async height => {
+     const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+     frameElement.height = height;
+     await resized;
+     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    };
+    const oldHeight = menu.clientHeight;
+    await resize(480);
+    check(menu.clientHeight < oldHeight, 'The shorter viewport must reduce the chip box height.');
+    check(!menu.hidden && document.activeElement === focused && fullyVisible(focused),
+          'The focused chip must stay fully visible after the resize.');
+    if (focusResize) {
+     menu.focus({preventScroll:true});
+     check(document.activeElement === menu && !fullyVisible(selected),
+           'Focus must move to the box while the selected chip is out of view.');
+     await resize(550);
+     check(!menu.hidden && document.activeElement === menu && fullyVisible(selected),
+           'The resize must reveal the selected chip when no chip has focus.');
+    }
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'other-chips' || scenario === 'other-selection') {
+    check(other && personnel?.hidden, 'Other studio personnel must open a separate chip list.');
+    if (scenario === 'other-chips') choose(none);
+    if (menu.hidden) change.click();
+    other.click();
+    const chips = [...personnel.querySelectorAll('button')];
+    check(!personnel.hidden && !other.getClientRects().length &&
+          chips.map(chip => chip.textContent).join(',') === 'Accounts,builds,dwight,release,tests',
+          'The chip list must show all the staff in alphabetical order.');
+    const pageRole = chips[1];
+    check(chips.filter(chip => chip.getAttribute('aria-pressed') === 'true').length === 1 &&
+          pageRole.getAttribute('aria-pressed') === 'true' && document.activeElement === pageRole,
+          'The page role must start selected and focused.');
+    if (scenario === 'other-chips') {
+     const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+     frameElement.height = 480;
+     await resized;
+     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+     const body = dialog.querySelector('.new-item-body').getBoundingClientRect();
+     const box = menu.getBoundingClientRect();
+     check(!menu.hidden && box.top >= body.top && box.bottom <= body.bottom && chips.every(chip => {
+      const row = chip.getBoundingClientRect();
+      const hit = document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2);
+      return row.top >= box.top && row.bottom <= box.bottom && chip.contains(hit);
+     }), 'The chip list must keep every choice reachable at 480 px.');
+     const escape = new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true});
+     pageRole.dispatchEvent(escape);
+     check(escape.defaultPrevented && menu.hidden && dialog.open && document.activeElement === change &&
+           routeEnd() === 'dwight assigns it', 'Escape must close the chip list without selecting the page role.');
+     change.click();
+     other.click();
+     const focused = document.activeElement;
+     words.focus();
+     if (!document.hasFocus())
+      focused.dispatchEvent(new FocusEvent('focusout', {bubbles:true,relatedTarget:words}));
+     check(menu.hidden && document.activeElement === words, 'The chip list must close when focus leaves it.');
+     await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+     return;
+    }
+    chips[3].click();
+    check(personnel.hidden && menu.hidden && dialog.open && document.activeElement === change &&
+          routeEnd() === 'release',
+          'One click must select release and return to the New item dialog.');
+    change.click();
+    check(!menu.hidden && !checked() && document.activeElement === other,
+          'Change must focus Other studio personnel when the assignee has no menu radio.');
+    other.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
+   }
+   if (scenario === 'menu-focus') {
+    const moveFocus = target => {
+     const previous = document.activeElement;
+     target.focus();
+     // Firefox screenshot mode moves focus without sending focus events.
+     if (!document.hasFocus())
+      previous.dispatchEvent(new FocusEvent('focusout', {bubbles:true,relatedTarget:target}));
+    };
+    moveFocus(words);
+    check(menu.hidden && change.getAttribute('aria-expanded') === 'false' && document.activeElement === words,
+          'Leaving the menu must close it and keep focus on the words field.');
+    change.click();
+    moveFocus(change);
+    check(menu.hidden && document.activeElement === change, 'Moving focus back to Change must close the menu.');
+    change.click();
+    const escape = new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true});
+    checked().dispatchEvent(escape);
+    check(escape.defaultPrevented && menu.hidden && dialog.open && document.activeElement === change,
+          'Escape must close only the open menu and return focus to Change.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu-toggle') {
+    check(document.activeElement === builds, 'Opening the menu must focus the selected radio.');
+    change.dispatchEvent(new MouseEvent('mousedown', {bubbles:true,cancelable:true,button:0}));
+    change.click();
+    check(menu.hidden && dialog.open && document.activeElement === change,
+          'Closing the menu with Change must return focus to Change.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu-grow') {
+    const body = dialog.querySelector('.new-item-body'), assignment = change.parentElement;
+    assignment.style.maxWidth = '180px';
+    choose(none);
+    change.click();
+    const menuHeight = menu.getBoundingClientRect().height;
+    change.click();
+    const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+    frameElement.height = 480;
+    await resized;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const bounds = body.getBoundingClientRect();
+    body.scrollTop += assignment.getBoundingClientRect().bottom + 18 + menuHeight - bounds.bottom;
+    change.click();
+    const before = assignment.getBoundingClientRect();
+    const initialMenu = menu.getBoundingClientRect();
+    check(!menu.hidden && initialMenu.top >= before.bottom && initialMenu.bottom <= bounds.bottom,
+          `The menu must fit below Change before the route grows. Room below: ${bounds.bottom - before.bottom}.`);
+    const oldBodyHeight = body.clientHeight, oldScroll = body.scrollTop;
+    // Apply the radio change that an arrow key makes.
+    builds.checked = true;
+    builds.focus({preventScroll:true});
+    builds.dispatchEvent(new Event('input', {bubbles:true}));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const after = assignment.getBoundingClientRect(), box = menu.getBoundingClientRect();
+    check(after.height > before.height && checked() === builds && document.activeElement === builds &&
+          body.clientHeight === oldBodyHeight && body.scrollTop === oldScroll,
+          `The assignment row must wrap without moving the dialog body. Row: ${before.height} to ${after.height}. ` +
+          `Body: ${oldBodyHeight} to ${body.clientHeight}. Scroll: ${oldScroll} to ${body.scrollTop}. ` +
+          `Selected: ${checked()?.value}. Focus: ${document.activeElement.value}.`);
+    check(!menu.hidden && box.top >= bounds.top && box.bottom <= bounds.bottom,
+          'The open menu must fit after the route row grows.');
+    const clipped = [...assignees().map(input => input.labels[0]), other].filter(choice => {
+     const row = choice.getBoundingClientRect();
+     const target = document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2);
+     return row.top < box.top || row.bottom > box.bottom || !choice.contains(target);
+    }).map(choice => choice.textContent);
+    check(!clipped.length, `The menu clips ${clipped.join(', ')} after the route row grows.` +
+          ` Menu height: ${box.height}/${menuHeight}. Room above: ${after.top - bounds.top}.`);
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu-fit') {
+    choose(none);
+    change.click();
+    const body = dialog.querySelector('.new-item-body'), originalScroll = body.scrollTop;
+    const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+    frameElement.height = 480;
+    await resized;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const bounds = body.getBoundingClientRect(), box = menu.getBoundingClientRect();
+    check(innerHeight === 480 && body.scrollTop === originalScroll && !menu.hidden,
+          'The open menu must stay open at 480 px without scrolling the dialog.');
+    check(box.height > 0 && box.top >= bounds.top && box.bottom <= bounds.bottom,
+          'The whole menu must fit inside the dialog body.');
+    check([...assignees().map(input => input.labels[0]), other].every(choice => {
+     const row = choice.getBoundingClientRect();
+     const target = document.elementFromPoint(row.left + row.width / 2, row.top + row.height / 2);
+     return row.top >= box.top && row.bottom <= box.bottom && choice.contains(target);
+    }), 'All three choices must be visible and reachable.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu-width') {
+    choose(none);
+    change.click();
+    const body = dialog.querySelector('.new-item-body');
+    const bodyWidth = body.offsetWidth, dialogLeft = dialog.getBoundingClientRect().left;
+    const menuOffset = () => change.getBoundingClientRect().right - menu.getBoundingClientRect().right;
+    const originalOffset = menuOffset();
+    const resized = new Promise(resolve => addEventListener('resize', resolve, {once:true}));
+    frameElement.width = 1120;
+    await resized;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    check(innerWidth === 1120 && innerHeight === 900 && body.offsetWidth === bodyWidth &&
+          dialog.getBoundingClientRect().left < dialogLeft, 'The dialog must move without changing width.');
+    const checkMenuPosition = () => {
+     check(!menu.hidden && Math.abs(menuOffset() - originalOffset) < 1 &&
+           menu.getBoundingClientRect().right <= dialog.getBoundingClientRect().right,
+           'The open menu must follow Change and stay within the dialog.');
+    };
+    checkMenuPosition();
+    const resizedLeft = dialog.getBoundingClientRect().left;
+    dialog.style.insetInlineStart = '48px';
+    check(dialog.getBoundingClientRect().left !== resizedLeft, 'The dialog must move again at the same window size.');
+    checkMenuPosition();
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'menu') {
+    check(change.getAttribute('aria-controls') === menu.id && menu.closest('.route-assignment') === change.parentElement,
+          'Change must control the menu beside the route end.');
+    check(assignees().map(input => input.labels[0].textContent).join() === 'None,builds',
+          'None must come before the page role.');
+    check(dialog.querySelectorAll('[name="assignee_id"]').length === assignees().length &&
+          !menu.querySelector('.new-item-chip'), 'All assignee choices must be in one menu.');
+    check(document.activeElement === builds, 'Change must focus the selected assignee.');
+    check(menu.getBoundingClientRect().top >= change.getBoundingClientRect().bottom,
+          'The menu must open below Change.');
+    builds.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
+    check(menu.hidden && dialog.open && document.activeElement === change,
+          'Escape must close the menu and return focus to Change.');
+    await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+    return;
+   }
+   if (scenario === 'none') chooseChip('tests');
+   if (!['default', 'other-selection', 'other-enter'].includes(scenario)) {
+    choose(none);
+    check(checked() === none && routeEnd() === 'dwight assigns it',
           'None must clear the assignee and show the producer route.');
    }
    if (scenario === 'producer') {
     dialog.querySelector('[name="recipient_id"][value="release"]').click();
-    check(checked() === none && copy() === 'release tracks this bug and assigns it.' && routeEnd() === 'release assigns it',
+    check(checked() === none && routeEnd() === 'release assigns it',
           'The new producer must keep None.');
    }
    const include = dialog.querySelector('[name="include_page"]');
@@ -2687,27 +2985,33 @@ window.fetch = (path, options) => {
   const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
   check(!send.disabled, 'Send must be available.');
   send.click();
-  if (scenario === 'retry' && !recovering) {
-   await observe(() => send.textContent === 'Retry' && !send.disabled, 'The lost reply did not offer Retry.');
+  if (scenario === 'retry') {
+   await observe(() => dialog.open && send.textContent === 'Sending…' && !dialog.querySelector('[data-cancel]').disabled,
+                 'The failed Send did not wait to go again.');
    const stored = JSON.parse(sessionStorage.getItem(draftKey));
    check(stored.payload.assignee_id === null && posts[0].assignee_id === null,
          'The saved draft and first Send must use null.');
-   separate.click();
-   tests.click();
-   check(checked() === tests, 'The separate draft must accept a different assignee.');
-   separate.click();
-   check(checked() === none && send.textContent === 'Retry', 'Return to Retry must restore None.');
+   check(separate.hidden && checked() === none, 'The repeated Send must keep None and hide separate editing.');
    location.reload();
    return;
   }
+  if (scenario === 'undo') {
+   await observe(toast, 'The Undo button did not appear.', window.top.document.body);
+   check(!dialog.open && posts.length === 1 && posts[0].assignee_id === null,
+         'The held Send must carry None.');
+   toast().click();
+   await observe(() => dialog.open && !send.disabled, 'Undo did not restore the draft.');
+   change.click();
+   check(!menu.hidden && checked() === none && routeEnd() === 'dwight assigns it',
+         'Undo must restore None in the assignee menu and route.');
+   change.click();
+   send.click();
+  }
   await created;
-  check(posts.length === 1 && posts[0].assignee_id === (scenario === 'default' ? 'builds' : null),
+  check(posts.length === (scenario === 'undo' ? 2 : 1) &&
+        posts.every(post => post.assignee_id === ({default:'builds', 'other-selection':'release'}[scenario] ?? null)),
         'Send must use the assignee shown in the route.');
   check(posts[0].recipient_id === (scenario === 'producer' ? 'release' : 'dwight'), 'Send must use the selected producer.');
-  if (recovering) {
-   check(posts[0].request_id === submitted.payload.request_id && posts[0].token === 'fresh',
-         'Retry must keep the draft ID and use the current token.');
-  }
  } catch (error) {
   failures.push(String(error));
  }
@@ -2716,7 +3020,7 @@ window.fetch = (path, options) => {
 """
         page = bug_fixture_page(script=probe.replace("__SCENARIO__", json.dumps(scenario))).replace(
             b'data-page-owner="review"', b'data-page-owner="builds"')
-        self.assertEqual(firefox_probe_results(page), [[]])
+        self.assertEqual(firefox_probe_results(page, window_size=(1480, 940)), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_producer_route_and_assignee_change_in_the_browser(self) -> None:
@@ -2761,22 +3065,47 @@ window.fetch = (path, options) => {
   words.dispatchEvent(new Event('input', {bubbles:true}));
   check([...dialog.querySelectorAll('[data-recipients] input')].map(input => input.value).join() === 'bob,dwight',
         'To shows only producers.');
+  const steps = route.querySelector('.route-steps');
+  check(!steps.querySelector('[data-route-producer]') && !steps.textContent.includes('tracks it'),
+        'The route omits the producer step and its label.');
+  check(steps.children.length === 3 && steps.firstElementChild.textContent === 'You' &&
+        steps.children[1].matches('svg') && steps.lastElementChild.contains(change),
+        'The route has one arrow from You to the assignee and Change.');
   if (list) {
    dialog.querySelector('[data-kind="investigation"] input').click();
-   check(text('producer') === 'a producer' && text('assignee') === 'The producer assigns it', 'The List has no default route.');
+   check(text('assignee') === 'The producer assigns it', 'The List has no default route.');
    check(send.disabled && !hint.hidden && hint.textContent === 'Pick a producer', 'The List requires a producer.');
    send.click();
    check(posts.length === 0, 'A disabled Send makes no request.');
    dialog.querySelector('[name="recipient_id"][value="dwight"]').click();
    check(!send.disabled && hint.hidden, 'The producer enables Send.');
-  } else {
-   check(text('copy') === 'dwight tracks this bug and gives it to spacetime.', 'The page sets the producer and assignee.');
-   check(!dialog.querySelector('[data-kind="enhancement"]').hidden, 'The dialog still shows Enhancement.');
-   check(dialog.querySelector('[data-assignees]').closest('fieldset').hidden, 'The assignees start collapsed.');
    change.click();
-   check(change.getAttribute('aria-expanded') === 'true', 'Change opens the assignee choices.');
-   dialog.querySelector('[name="assignee_id"][value="fps"]').click();
-   check(text('copy') === 'dwight tracks this bug and gives it to fps.', 'The new assignee appears in the route.');
+   const menu = route.querySelector('[data-assignees]');
+   check([...menu.querySelectorAll('label')].map(label => label.textContent).join() === 'None',
+         'The List has no page role in the menu.');
+   menu.querySelector('[data-other-assignees]').click();
+   const personnel = menu.querySelector('[data-assignee-personnel]');
+   check(!personnel.hidden && !personnel.querySelector('[aria-pressed="true"]'),
+         'The List opens the chip list without a selected page role.');
+   document.activeElement.dispatchEvent(new KeyboardEvent('keydown', {key:'Escape',bubbles:true,cancelable:true}));
+   check(menu.hidden && text('assignee') === 'dwight assigns it', 'Escape keeps the List assignee empty.');
+  } else {
+   check(dialog.querySelector('[name="recipient_id"]:checked').value === 'dwight' && text('assignee') === 'spacetime',
+         'The page sets the producer and assignee.');
+   check(!route.querySelector('p'), 'Where it goes shows no sentence below the route.');
+   const mockup = dialog.querySelector('[data-mockup]'), hint = mockup.querySelector('p');
+   check(!mockup.hidden && dialog.querySelector('[name="mockup"]:checked').value === 'first' &&
+         getComputedStyle(hint).display !== 'none', 'A Bug shows Mockup first and its hint.');
+   dialog.querySelector('[name="mockup"][value="none"]').click();
+   check(getComputedStyle(hint).display === 'none', 'No mockup hides the hint.');
+   check(!dialog.querySelector('[data-kind="enhancement"]').hidden, 'The dialog still shows Enhancement.');
+   const menu = route.querySelector('[data-assignees]');
+   check(menu.hidden, 'The assignee menu starts closed.');
+   change.click();
+   check(!menu.hidden && change.getAttribute('aria-expanded') === 'true', 'Change opens the assignee menu.');
+   menu.querySelector('[data-other-assignees]').click();
+   menu.querySelector('[data-assignee-personnel] button[value="fps"]').click();
+   check(menu.hidden && text('assignee') === 'fps', 'The new assignee appears in the route.');
    check(dialog.querySelector('[name="recipient_id"]:checked').value === 'dwight', 'The producer stays selected.');
   }
   const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
@@ -2784,6 +3113,8 @@ window.fetch = (path, options) => {
   await saved;
   check(posts.length === 1 && posts[0].page_recipient === 'producer' && posts[0].recipient_id === 'dwight' &&
         posts[0].assignee_id === (list ? null : 'fps'), 'Send carries the producer and assignee.');
+  check(list ? dialog.querySelector('[data-mockup]').hidden && !('mockup_first' in posts[0])
+             : posts[0].mockup_first === false, 'Send carries the mockup choice of a Bug only.');
  } catch (error) {
   failures.push(String(error));
  }
@@ -2829,15 +3160,28 @@ window.fetch = (path, options) => {
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_send_reports_when_only_the_review_item_is_saved(self) -> None:
+        self.check_list_send_without_row()
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_list_send_shows_the_studio_receipt_with_or_without_an_attachment_warning(self) -> None:
+        self.check_list_send_without_row(studio=True)
+
+    def check_list_send_without_row(self, *, studio: bool = False) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        fixture = DialogFixture(temporary, reject_first_send=False, list_row_saved=False)
-        configuration = temporary / "config"
-        configuration.mkdir()
-        _ = (configuration / "console.conf").write_text(f"page.list.owner={OWNER}\n")
         owner = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
         probe = r"""
 (async () => {
  const failures = [];
+ const destination = __STUDIO__ ? '/console/studio.html?report=investigation%2Fowner%2FI1' : '';
+ const warning = __WARNING__ ? 'The saved screenshot is missing or damaged.' : '';
+ const fetchHTTP = window.fetch;
+ if (destination) window.fetch = async (path, options) => {
+  const response = await fetchHTTP(path, options);
+  if (response.status !== 201 || !String(path).startsWith('/console/review/new-item')) return response;
+  const receipt = {...await response.json(), studio_report:destination};
+  if (warning) receipt.attachment_warning = warning;
+  return Response.json(receipt, {status:201});
+ };
  try {
   const dialog = document.querySelector('#review-new-item');
   const words = dialog.querySelector('textarea');
@@ -2869,10 +3213,21 @@ window.fetch = (path, options) => {
   send.click();
   await waitFor(() => send.form.getAttribute('aria-busy') === 'false');
   if (!dialog.open) failures.push('The dialog closed without showing the missing List row.');
-  if (!dialog.textContent.includes('Saved I1 in Review. No List row was filed.')) {
+  const confirmation = dialog.querySelector('[data-saved-confirmation]');
+  const place = destination ? 'Studio' : 'Review';
+  if (!confirmation.textContent.includes('Saved “Check the missing List row.” in '+place+'. No List row was filed.')) {
    failures.push('The result does not name the missing List row.');
   }
-  if (words.value || !send.disabled) failures.push('The dialog can send the saved words again.');
+  if (destination) {
+   const link = confirmation.querySelector('a');
+   const route = link && new URL(link.href);
+   if (route?.pathname !== '/console/' || route.searchParams.get('page') !== 'studio' ||
+       route.searchParams.get('at.studio') !== destination || link.textContent !== 'Open “Check the missing List row.” on Studio' ||
+       link.target !== '_top') failures.push('The confirmation lacks the Studio link.');
+  }
+  if (warning && (!confirmation.textContent.includes(warning) || !dialog.querySelector('[data-close]').hidden))
+   failures.push('The dialog does not require acknowledgment of the attachment warning.');
+  if ((!warning && words.value) || !send.disabled) failures.push('The dialog can send the saved words again.');
  } catch (error) {
   failures.push(String(error));
  }
@@ -2880,12 +3235,23 @@ window.fetch = (path, options) => {
  parent.postMessage('finished', location.origin);
 })();
 """
-        page = fixture_page(1440, photo=False, script=probe).replace(
-            b'data-page-owner="builds"', b'data-page-owner="list"')
+        fixtures: dict[int, DialogFixture] = {}
+        pages: dict[int, bytes] = {}
+        for width, warning in ((1440, False), (1280, True)) if studio else ((1440, False),):
+            fixture = fixtures[width] = DialogFixture(temporary / str(width), reject_first_send=False,
+                                                       list_row_saved=False)
+            configuration = fixture.root / "config"
+            configuration.mkdir()
+            _ = (configuration / "console.conf").write_text(f"page.list.owner={OWNER}\n")
+            script = probe.replace("__STUDIO__", json.dumps(studio)).replace("__WARNING__", json.dumps(warning))
+            pages[width] = fixture_page(width, photo=False, script=script).replace(
+                b'data-page-owner="builds"', b'data-page-owner="list"')
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
-            capture_dialogs({1440: fixture}, pages={1440: page})
-        self.assertEqual(fixture.results, [])
-        self.assertEqual(len(fixture.posts), 1)
+            capture_dialogs(fixtures, pages=pages)
+        for width, fixture in fixtures.items():
+            with self.subTest(width=width):
+                self.assertEqual(fixture.results, [])
+                self.assertEqual(len(fixture.posts), 1)
 
     def test_a_submission_with_a_lost_proof_reads_and_matches_no_token(self) -> None:
         fields: dict[str, object] = {"request_id": "fixture", "request_digest": "b" * 64,
@@ -2956,7 +3322,7 @@ window.fetch = (path, options) => {
         self.check_list_retry(reload_after_send=False)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_list_send_after_reload_returns_the_item_from_the_lost_reply(self) -> None:
+    def test_list_open_after_reload_clears_the_draft_for_a_filed_item(self) -> None:
         for shipped_pointer, shipped_unsent in (("", False), ("id", False), ("id and recipient", False),
                                                 ("id and recipient", True)):
             with self.subTest(shipped_pointer=shipped_pointer, shipped_unsent=shipped_unsent):
@@ -2981,10 +3347,8 @@ window.fetch = (path, options) => {
         with patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))):
             capture_dialogs({1440: fixture}, pages={1440: page})
         self.assertEqual(fixture.results, [])
-        if shipped_unsent:
-            self.assertEqual(len(fixture.posts), 1)
-        else:
-            self.assertEqual(len(fixture.posts), 2)
+        self.assertEqual(len(fixture.posts), 1 if shipped_pointer else 2)
+        if not shipped_pointer:
             self.assertEqual(fixture.posts[0].request_id, fixture.posts[1].request_id)
         with patch.dict(os.environ, fixture.environment()):
             record, = investigation.records(owner.id)
@@ -3011,7 +3375,10 @@ window.fetch = (path, options) => {
     def test_capture_keeps_the_live_view_and_falls_back_over_the_limit(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         fixture = DialogFixture(temporary)
-        page = bug_fixture_page(script=LIVE_VIEW_PROBE)
+        document_limit = 256 * 1024
+        _ = write_config_fixture(conf.path("review_links"), f"new_item.max_capture_document_bytes={document_limit}\n")
+        page = bug_fixture_page(script=LIVE_VIEW_PROBE).replace(
+            b"__CAPTURE_DOCUMENT_LIMIT__", str(document_limit).encode())
         capture_dialogs({1440: fixture}, pages={1440: page})
         self.assertEqual(fixture.results, [])
 
@@ -3019,13 +3386,17 @@ window.fetch = (path, options) => {
     def test_draft_end_paths_release_the_live_page_capture(self) -> None:
         self._check_capture_lifecycle(
             "cancel-preparation", "cancel-post", "cancel-poll", "undo-send", "undo-cancel",
-            "lost", "already-filed", "retained", "list-row", "list-no-row", "cancel-reopen", "error-close",
+            "lost", "already-filed", "list-row", "list-no-row", "cancel-reopen", "error-close",
             "continuation-compression", "continuation-token",
         )
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for live page capture.")
-    def test_a_continued_draft_does_not_capture_another_page(self) -> None:
-        self._check_capture_lifecycle("continuation-other-page")
+    def test_a_retry_does_not_capture_another_page(self) -> None:
+        self._check_capture_lifecycle("retry-other-page")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for live page capture.")
+    def test_cancel_after_a_refused_send_releases_the_capture(self) -> None:
+        self._check_capture_lifecycle("refused-cancel")
 
     def _check_capture_lifecycle(self, *outcomes: str) -> None:
         probe = r"""
@@ -3130,10 +3501,13 @@ window.fetch = async (path, options = {}) => {
  }
  sends.push({payload, signal:options.signal, holdId:new Headers(options.headers).get('X-Undo-Request')});
  if (sends.length === 1) {
+  if (outcome === 'refused-cancel') {
+   return Response.json({reason:'The title is too long.'},{status:400});
+  }
   if (outcome.startsWith('undo-')) {
    return Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   }
-  if (['lost','retained','error-close'].includes(outcome)) {
+  if (['lost','error-close'].includes(outcome)) {
    if (options.keepalive) lostHold = new Headers(options.headers).get('X-Undo-Request');
    throw new TypeError('The Send response was lost.');
   }
@@ -3143,7 +3517,7 @@ window.fetch = async (path, options = {}) => {
    return Response.json({...saved,code:'already_filed'},{status:409});
   }
  }
- if (outcome === 'list-no-row' || outcome === 'retained') return Response.json(saved);
+ if (outcome === 'list-no-row') return Response.json(saved);
  return Response.json({...saved,list_number:17});
 };
 const type = text => {
@@ -3155,7 +3529,12 @@ async function sendWords() {
  const count = sends.length;
  send.click();
  await until(() => sends.length > count, 'Send did not reach the server.');
- await until(() => send.form.getAttribute('aria-busy') === 'false', 'Send did not settle.');
+ await until(() => send.form.getAttribute('aria-busy') === 'false' || sendsAgain(), 'Send did not settle.');
+}
+const sendsAgain = () => dialog.open && send.textContent === 'Sending…' && !close.disabled;
+async function finishResend(count) {
+ await until(() => sends.length === count && send.form.getAttribute('aria-busy') === 'false',
+             'The Send did not go again by itself.');
 }
 function checkReleased() {
  const {owners, activePreview, pendingBytes} = dialog.captureStateForTest();
@@ -3183,28 +3562,20 @@ async function checkOtherPage() {
  launch.closest('[data-page-owner]').dataset.pageOwner = 'images';
  heading.textContent = 'Images';
  launch.click();
- await until(() => send.textContent === 'Retry' && !send.disabled, 'Retry did not restore the Builds draft.');
- const later = dialog.querySelector('[data-later-draft]');
- later.click();
- type('Keep these Builds edits.');
- later.click();
- await sendWords();
- await until(() => send.textContent === 'Send' && !send.disabled, 'The continued draft did not open.');
- check(words.value === 'Keep these Builds edits.', 'The continued draft keeps the edits.');
- await sendWords();
- const [first, second] = sends.map(request => request.payload);
- check(first.request_id === earlier.request_id && second.request_id !== first.request_id &&
-       second.page === 'builds', 'Retry preserves the Builds route for the continued draft.');
- check(!uploads.length && !second.capture_key && !second.defer_capture && !second.page_state,
-       'The Builds draft does not capture Images.');
+ await finishResend(1);
+ const [first] = sends.map(request => request.payload);
+ check(first.request_id === earlier.request_id && first.page === 'builds' && first.words === earlier.words,
+       'The repeated Send preserves the Builds route and the submitted words.');
+ check(!uploads.length && !first.capture_key && !first.defer_capture && !first.page_state,
+       'The repeated Builds Send does not capture Images.');
 }
 (async () => {
  try {
-  if (outcome === 'continuation-other-page') {
+  if (outcome === 'retry-other-page') {
    await checkOtherPage();
    return;
   }
-  if (['list-row','list-no-row','retained'].includes(outcome)) {
+  if (['list-row','list-no-row'].includes(outcome)) {
    launch.closest('[data-page-owner]').dataset.pageOwner = 'list';
   }
   launch.click();
@@ -3259,7 +3630,8 @@ async function checkOtherPage() {
    send.click();
    const undo = () => window.top.document.querySelector('[data-send-undo] button');
    await until(undo, 'The Undo action did not appear.');
-   check(!sends[0].signal && !upload.signal?.aborted, 'The held Send uses a separate request lifetime.');
+   check(sends[0].signal && sends[0].signal !== upload.signal && !upload.signal?.aborted,
+         'The held Send uses a separate request lifetime.');
    undo().click();
    await until(() => dialog.open && notice.textContent.startsWith('Undone.') && !send.disabled,
                'Undo did not restore the draft.');
@@ -3282,38 +3654,35 @@ async function checkOtherPage() {
   await sendWords();
   const first = sends[0].payload;
   if (outcome !== 'list-row') {
-   check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip && !sends[0].signal,
+   check(first.defer_capture?.document_gzip === upload.payload.page_capture.document_gzip &&
+         sends[0].signal && sends[0].signal !== upload.signal,
          'A pending capture is sent with the held request.');
   }
-  if (['lost','retained','error-close'].includes(outcome)) {
-   check(dialog.open && !notice.hidden && words.readOnly && !upload.signal?.aborted,
-         'A lost response locks Retry and keeps the capture.');
+  if (outcome === 'refused-cancel') {
+   check(dialog.open && notice.textContent.includes('The title is too long.') && !words.readOnly,
+         'A fresh refusal restores the editable draft.');
+   close.click();
+   check(upload.aborted && discarded.includes(key), 'Cancel after a refusal discards the capture.');
+   checkReleased();
+   return;
+  }
+  if (['lost','error-close'].includes(outcome)) {
+   check(dialog.open && notice.hidden && words.readOnly && !upload.signal?.aborted,
+         'A lost response locks the words, shows no error and keeps the capture.');
    if (outcome === 'error-close') {
     close.click();
-    check(upload.aborted && !discarded.includes(key), 'Closing a failed Send keeps the capture eligible for recovery.');
+    check(upload.aborted, 'Cancel after a failed Send aborts the capture.');
     checkReleased();
     launch.click();
-    await until(() => !send.disabled, 'Reopen did not restore the failed Send.');
-    await sendWords();
-    const retry = sends[1].payload;
-    check(retry.token === serverToken, 'Retry uses the current token.');
-    check(!retry.defer_capture?.document_gzip && retry.defer_capture?.place === first.defer_capture.place &&
-          retry.capture_key === key && retry.request_id === first.request_id,
-          'Retry after close keeps the draft and viewport without retaining the bytes.');
-    check(sends[0].holdId && sends[1].holdId === sends[0].holdId,
-          'Retry after close uses the original Undo request ID.');
+    await until(() => dialog.querySelector('[data-recipients-loading]').hidden, 'The new dialog did not load.');
+    check(dialog.open && send.textContent === 'Send' && send.disabled && !words.value,
+          'Reopen shows a fresh draft after Cancel.');
+    check(sends.length === 1, 'Reopen does not send the canceled draft.');
+    close.click();
     return;
    }
-   if (outcome === 'retained') {
-    const later = dialog.querySelector('[data-later-draft]');
-    later.click();
-    check(!words.readOnly && send.disabled, 'A separate draft allows editing before Retry.');
-    type('Keep this edit for a new Send.');
-    heading.textContent = 'Fresh page evidence';
-    later.click();
-   }
-   await sendWords();
-   check(JSON.stringify(sends[1].payload) === JSON.stringify(first), 'Retry sends the original request.');
+   await finishResend(2);
+   check(JSON.stringify(sends[1].payload) === JSON.stringify(first), 'The repeated Send uses the original request.');
   }
   if (outcome === 'continuation-compression') {
    await until(() => preparationReady && !send.disabled, 'Send did not become available during compression.');
@@ -3339,9 +3708,9 @@ async function checkOtherPage() {
          second.capture_key.startsWith(second.request_id) && second.request_id !== first.request_id &&
          second.evidence.kind === 'page-data' && second.page_state?.title === 'Fresh page evidence',
          'The next Send uses the replacement preview and token.');
-  } else if (outcome === 'already-filed' || outcome === 'retained') {
+  } else if (outcome === 'already-filed') {
    check(dialog.open &&
-         words.value === (outcome === 'already-filed' ? first.words : 'Keep this edit for a new Send.'),
+         words.value === first.words,
          'Continuation keeps the edited dialog.');
    const option = dialog.querySelector('[name="include_page"]').closest('label');
    await until(() => uploads.length === 2 || option.hidden, 'Continuation did not start a fresh preview.');
@@ -3426,7 +3795,7 @@ window.fetch = (path, options = {}) => {
         self.assertEqual(fixture.results, [])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_owner_button_opens_seven_types_and_selects_the_owner_from_all_recipients(self) -> None:
+    def test_owner_button_opens_eight_types_and_selects_the_owner_from_all_recipients(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         owner_probe = OWNER_OPTIONS_PROBE.replace("__SEND_SCHEDULED__", "true")
         probes = {1440: owner_probe, 390: owner_probe}
@@ -3455,6 +3824,13 @@ window.fetch = (path, options = {}) => {
         self.assert_held_send("success")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_scheduled_send_offers_undo_and_fades_after_each_receipt_line(self) -> None:
+        for outcome in ("undo", "report-receipt"):
+            with self.subTest(outcome=outcome):
+                probe = UNDO_PROBE.replace("__OUTCOME__", json.dumps(outcome)).replace("__KIND__", '"scheduled"')
+                self.assertEqual(firefox_probe_results(fixture_page(1440, photo=False, script=probe)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_builds_send_shows_the_list_receipt_in_the_undo_message(self) -> None:
         for kind, outcome in (("bug", "report-receipt"), ("bug", "report-number"),
                               ("enhancement", "report-receipt"), ("question", "report-receipt")):
@@ -3476,13 +3852,64 @@ window.fetch = (path, options = {}) => {
         self.assert_held_send("second-draft")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_send_goes_again_after_the_window_closes(self) -> None:
+        probe = r"""
+const failures = [], posts = [], nativeFetch = window.fetch;
+const dialog = document.querySelector('#review-new-item'), words = dialog.querySelector('textarea');
+const send = dialog.querySelector('[type="submit"]'), close = dialog.querySelector('[data-close]');
+const check = (ok, message) => { if (!ok) failures.push(message); };
+const until = async (test, message) => {
+ const end = performance.now() + 8000;
+ while (!test()) {
+  if (performance.now() > end) throw new Error(message);
+  await new Promise(resolve => setTimeout(resolve, 10));
+ }
+};
+window.fetch = async (path, options = {}) => {
+ if (!String(path).startsWith('/console/review/new-item')) return nativeFetch(path, options);
+ if (!options.body) return Response.json({token:'fixture',page_owner:'owner',recipients:[{id:'owner',name:'sdlc'}]});
+ const item = JSON.parse(options.body);
+ if (!item.request_id || item.page_capture) return Response.json({}, {status:503});
+ posts.push(item);
+ return posts.length < 3 ? Response.json({error:'The server starts.'}, {status:503})
+                         : Response.json({id:'I1',key:'investigation/owner/I1'});
+};
+(async () => {
+ try {
+  const created = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
+  document.querySelector('[data-owner-new]').click();
+  await until(() => dialog.querySelector('[name="recipient_id"]:checked'), 'The recipient did not load.');
+  dialog.querySelector('[name="kind"][value="investigation"]').click();
+  dialog.querySelector('[name="include_page"]').click();
+  words.value = 'Keep these words until the server confirms.';
+  words.dispatchEvent(new Event('input', {bubbles:true}));
+  send.click();
+  await until(() => dialog.open && send.textContent === 'Sending…' && !close.disabled, 'The window did not show again.');
+  check(posts.length === 1 && words.readOnly && dialog.querySelector('.new-item-error').hidden,
+        'The window keeps the words and shows no error.');
+  close.click();
+  check(!dialog.open, 'The window closes while the draft waits.');
+  await until(() => posts.length === 2, 'The closed draft did not go again.');
+  await new Promise(resolve => setTimeout(resolve, 100));
+  check(!dialog.open, 'A further failure keeps the window closed.');
+  const event = await created;
+  check(event.detail.id === 'I1' && posts.length === 3 && !dialog.open &&
+        posts.every(post => JSON.stringify(post) === JSON.stringify(posts[0])), 'Each Send uses the same draft.');
+  check(sessionStorage.getItem('console.new-item.submitted') === null, 'The save clears the stored draft.');
+ } catch (error) { failures.push(String(error)); }
+ await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})();
+"""
+        self.assertEqual(firefox_probe_results(bug_fixture_page(script=probe)), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_list_recovers_two_unresolved_drafts_after_reload(self) -> None:
         page = bug_fixture_page(script=TWO_LIST_DRAFTS_PROBE).replace(
             b'data-page-owner="review"', b'data-page-owner="list"')
         self.assertEqual(firefox_probe_results(page), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_failed_held_send_reopens_the_new_item_with_the_error(self) -> None:
+    def test_failed_held_send_goes_again_by_itself(self) -> None:
         self.assert_held_send("failure")
 
     def assert_held_send(self, outcome: str) -> None:
@@ -3509,25 +3936,44 @@ window.fetch = (path, options = {}) => {
             with self.subTest(width=width), patch.dict(os.environ, fixture.environment()):
                 self.assertEqual(fixture.results, [])
                 post, = fixture.wire_posts
-                self.assertEqual((post["kind"], post["recipient_id"], post["words"]),
-                                 ("enhancement", OTHER_RECIPIENT, "Show the next check in the row."))
+                self.assertEqual((post["kind"], post["recipient_id"], post["words"], post["mockup_first"]),
+                                 ("enhancement", OTHER_RECIPIENT, "Show the next check in the row.", True))
                 record, = investigation.records(OTHER_RECIPIENT)
                 self.assertEqual(record.title, "Enhancement: Show the next check in the row.")
+                self.assertIn(new_item_dialog.MOCKUP_FIRST, record.question)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
-    def test_builds_row_sends_its_evidence_to_builds_without_the_page(self) -> None:
+    def test_builds_row_selects_its_page_producer_and_sends_only_row_evidence(self) -> None:
         temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        recipient = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
-        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((recipient,))))
-        fixture = DialogFixture(temporary / "row")
-        (fixture.root / "config").mkdir(parents=True)
-        capture_dialogs({1440: fixture}, pages={1440: row_evidence_page()})
+        document = temporary / "builds.md"
+        _ = document.write_text("> **Status: PRODUCTION — running.**\n")
+        owner = staff.StaffRow(OWNER, "showrunner", "builds", staff.StaffRoot(), current_session=OWNER,
+                               doc=staff.LiveDoc(local_machine(), document))
+        producer_id = staff.StaffId("bob-staff")
+        producer = staff.StaffRow(producer_id, "producer", "bob", staff.StaffRoot(), current_session=producer_id)
+        alternate = replace(producer, id=OTHER_RECIPIENT, name="cargo-liner", current_session=OTHER_RECIPIENT)
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner, producer, alternate))))
+        cases = {1440: True, 900: False}
+        fixtures = {width: DialogFixture(temporary / str(width), route_from_staff=True) for width in cases}
+        for width, has_producer in cases.items():
+            configuration = fixtures[width].root / "config"
+            configuration.mkdir()
+            _ = (configuration / "console.conf").write_text(f"page.builds.owner={OWNER}\npage.builds.label=Builds\n")
+            mapping = f"{OWNER}={producer_id}\n" if has_producer else ""
+            _ = (configuration / f"{producer_map.STEM}.conf").write_text(mapping)
+        capture_dialogs(fixtures, pages={width: row_evidence_page(has_producer=value) for width, value in cases.items()})
+        for width, fixture in fixtures.items():
+            with self.subTest(has_producer=cases[width]):
+                self.check_row_evidence(fixture, producer_id)
+
+    def check_row_evidence(self, fixture: DialogFixture, producer_id: staff.StaffId) -> None:
         self.assertEqual(fixture.results, [])
         rejected, request, other = fixture.posts
         self.assertEqual(rejected, request)
         self.assertEqual((request.kind, request.recipient_id, request.page), (
-            review_submissions.SubmissionKind.INVESTIGATION, OWNER, ""))
-        self.assertEqual((other.kind, other.recipient_id, other.page), (review_submissions.SubmissionKind.QUESTION, OWNER, ""))
+            review_submissions.SubmissionKind.INVESTIGATION, producer_id, ""))
+        self.assertEqual((other.kind, other.recipient_id, other.page),
+                         (review_submissions.SubmissionKind.QUESTION, producer_id, ""))
         self.assertNotEqual(other.request_id, request.request_id)
         assert isinstance(other.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual(other.evidence.step_id, "other-step")
@@ -3537,7 +3983,7 @@ window.fetch = (path, options = {}) => {
         assert isinstance(request.evidence, new_item_dialog.BuildStepEvidence)
         self.assertEqual((request.evidence.step_id, request.evidence.memory.free_text), ("build-step-50", "17.9 GiB"))
         with patch.dict(os.environ, fixture.environment()):
-            saved, = investigation.records(OWNER)
+            saved, = investigation.records(producer_id)
         assert isinstance(saved.submission, new_item_dialog.ReviewSubmission)
         card = review_page.submission_assets("investigation/fixture/I1", saved.submission)
         self.assertIn("17.9 GiB free for the next step · Queue cap 27.9 GiB", card)
@@ -3546,16 +3992,20 @@ window.fetch = (path, options = {}) => {
         self.assertIn("18 GiB free for the next step · Queue cap 28 GiB", legacy)
         self.assertIn("Builds 10 GiB · Free RAM 30 GiB", legacy)
 
-    def test_render_mounts_one_dialog_with_seven_types(self) -> None:
+    def test_render_mounts_one_dialog_with_eight_types(self) -> None:
         markup = new_item_dialog.render()
         self.assertEqual(markup.count('<dialog id="review-new-item"'), 1)
         self.assertIn('name="words" rows="4"', markup)
-        self.assertEqual(markup.count('type="radio" name="kind"'), 7)
-        self.assertEqual(markup.count('<span data-button-face>'), 7)
+        self.assertEqual(markup.count('type="radio" name="kind"'), 8)
+        self.assertEqual(markup.count('type="radio" name="mockup"'), 2)
+        self.assertEqual(markup.count('<span data-button-face>'), 10)
+        self.assertNotIn('data-kind="feedback"', markup)
         self.assertIn('data-kind="bug"', markup)
         self.assertIn('data-kind="scheduled"', markup)
         self.assertIn('data-kind="enhancement"', markup)
         self.assertIn('class="lucide lucide-sparkles"', markup)
+        self.assertIn('data-kind="task"', markup)
+        self.assertIn('class="lucide lucide-list-checks"', markup)
         self.assertIn('<svg aria-hidden="true"', markup)
         self.assertIn('name="include_page" checked', markup)
         self.assertIn('data-sent-details aria-labelledby="sent-details-title"', markup)
@@ -3564,6 +4014,7 @@ window.fetch = (path, options = {}) => {
     def test_build_step_retry_uses_a_receipt_from_before_display_text(self) -> None:
         fixture = DialogFixture(Path(self.enterContext(tempfile.TemporaryDirectory())))
         (fixture.root / "config").mkdir()
+        _ = write_config_fixture(fixture.root / "config/review_links.conf")
         recipient = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
         members = staff.StaffSnapshot((recipient,))
         memory = replace(EVIDENCE.memory, queue_cap_gib=None)
@@ -3576,10 +4027,11 @@ window.fetch = (path, options = {}) => {
             "request_id": f"r1-{'a' * 32}-bug-{OWNER}", "kind": "bug", "recipient_id": OWNER,
             "words": DISPLAY_WORDS, "evidence": evidence, "images": [],
         })
-        legacy_hash = hashlib.sha256(json.dumps(["bug", DISPLAY_WORDS, evidence, []], sort_keys=True).encode()).hexdigest()
+        legacy_hash = hashlib.sha256(json.dumps(["bug", f"{DISPLAY_WORDS}\n\n{new_item_dialog.MOCKUP_FIRST}", evidence, []], sort_keys=True).encode()).hexdigest()
         with (patch.dict(os.environ, fixture.environment()), patch.object(Path, "home", return_value=fixture.root),
               patch.object(staff, "snapshot", return_value=members)):
-            with patch.object(review_submissions, "_submission_fingerprint", return_value=legacy_hash):
+            with patch.object(review_submissions, "_submission_fingerprints",
+                              return_value=review_submissions.SubmissionFingerprints(current=legacy_hash)):
                 saved = review_submissions.submit(request, members=members)
             receipt_path = review_submissions.image_folder(saved).parent / "receipt.json"
             receipt = receipt_path.read_bytes()
@@ -3588,6 +4040,90 @@ window.fetch = (path, options = {}) => {
             self.assertEqual(review_submissions.submit(request, members=members), saved)
             self.assertEqual(receipt_path.read_bytes(), receipt)
             self.assertEqual([item.id for item in investigation.records(OWNER)], [saved.id])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
+    def test_enhancement_text_box_keeps_its_place_when_the_body_scrolls(self) -> None:
+        probe = r"""
+const nativeFetch = window.fetch;
+const dialog = document.querySelector('#review-new-item');
+window.fetch = (path, options) => {
+ if (String(path).startsWith('/send-hold/')) return Promise.resolve(Response.json({}));
+ if (!String(path).startsWith('/console/review/new-item')) return nativeFetch(path, options);
+ if (!options?.body) return Promise.resolve(Response.json({
+  token:'first', page_owner:'morty', page_assignee:'sdlc',
+  recipients:[{id:'morty',name:'morty'}], assignees:[{id:'sdlc',name:'sdlc'}]}));
+ return new Promise(() => {});
+};
+(async () => {
+ const failures = [];
+ document.querySelector('[data-owner-new]').click();
+ const route = dialog.querySelector('[data-route]');
+ for (let wait = 0; wait < 100 && route.hidden; wait++) await new Promise(resolve => setTimeout(resolve, 50));
+ dialog.querySelector('[data-kind="enhancement"] input').click();
+ await Promise.all(document.getAnimations().map(animation => animation.finished));
+ await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+ const words = dialog.querySelector('textarea'), body = dialog.querySelector('.new-item-body');
+ const mockup = dialog.querySelector('[data-mockup]');
+ const box = words.getBoundingClientRect();
+ const style = getComputedStyle(words), line = parseFloat(style.lineHeight);
+ const insets = parseFloat(style.paddingTop) + parseFloat(style.paddingBottom)
+   + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+ const short = __SHORT__, overflow = body.scrollHeight - body.clientHeight;
+ if (mockup.hidden) failures.push('An Enhancement shows the Mockup line.');
+ if (short) {
+  if (overflow <= 0) failures.push('The body scrolls in a short window.');
+  if (box.height - insets + 0.5 < 3 * line) failures.push('The text box has room for three lines.');
+  if (style.position !== 'static') failures.push('The text box has a static position.');
+  body.scrollTop = body.scrollHeight;
+  await new Promise(resolve => requestAnimationFrame(resolve));
+  if (body.scrollTop <= 0 || Math.abs(body.scrollTop - overflow) > 1)
+   failures.push('The body scrolls to its end.');
+  const scrolled = words.getBoundingClientRect();
+  if (mockup.getBoundingClientRect().bottom > scrolled.top)
+   failures.push('The text box stays below the Mockup line.');
+  for (let section = words.nextElementSibling; section; section = section.nextElementSibling) {
+   const bounds = section.getBoundingClientRect();
+   if (bounds.height > 0 && bounds.top < scrolled.bottom)
+    failures.push('The text box stays above ' + section.tagName + '.');
+  }
+  const windowBounds = dialog.getBoundingClientRect();
+  const bodyEnd = body.getBoundingClientRect().bottom;
+  for (const button of dialog.querySelectorAll('[data-cancel], button[type="submit"]')) {
+   const bounds = button.getBoundingClientRect();
+   if (bounds.height <= 0 || bounds.top < bodyEnd || bounds.bottom > windowBounds.bottom
+       || bounds.left < windowBounds.left || bounds.right > windowBounds.right)
+    failures.push(button.textContent + ' stays at the bottom of the window.');
+  }
+ } else {
+  const view = body.getBoundingClientRect();
+  const shown = Math.min(box.bottom, view.bottom) - Math.max(box.top, view.top) - insets;
+  if (overflow > 0) failures.push('The body scrolls by ' + overflow + ' px at ' + innerWidth + ' by ' + innerHeight + '.');
+  if (shown + 0.5 < 3 * line) failures.push('The text box shows ' + (shown / line).toFixed(2) + ' lines.');
+ }
+ await nativeFetch('/results', {method:'POST', body:JSON.stringify(failures)});
+})();
+"""
+        # The screenshot path makes the probe frame fill the window.
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for height in (900, 520):
+            with self.subTest(height=height):
+                page = bug_fixture_page(script=probe.replace("__SHORT__", json.dumps(height < 900)))
+                self.assertEqual(firefox_probe_results(page, window_size=(1440, height), dark=True,
+                                                       screenshot=folder / f"{height}.png"), [[]])
+
+    def test_bug_and_enhancement_words_carry_the_mockup_choice(self) -> None:
+        fields: dict[str, object] = {"request_id": "r6-" + "a" * 32, "recipient_id": OWNER, "words": "Fix the row.",
+                                     "evidence": {"kind": "none"}, "images": []}
+        cases = (({"kind": "bug"}, "Fix the row.\n\n" + new_item_dialog.MOCKUP_FIRST),
+                 ({"kind": "enhancement", "mockup_first": False}, "Enhancement: Fix the row.\n\n" + new_item_dialog.NO_MOCKUP),
+                 ({"kind": "question", "mockup_first": False}, "Fix the row."),
+                 ({"kind": "task", "mockup_first": True}, "Fix the row."))
+        for extra, words in cases:
+            with self.subTest(extra=extra):
+                request = new_item_dialog.read_request({**fields, **extra})
+                self.assertEqual(new_item_dialog.request_words(request, 100), words)
+        with self.assertRaisesRegex(record_store.SubmissionError, "Invalid mockup choice"):
+            _ = new_item_dialog.read_request({**fields, "kind": "bug", "mockup_first": "no"})
 
     def test_page_data_and_capture_size_are_checked(self) -> None:
         fields = {"kind": "page-data", "title": "The List", "rows": [["Item", "State"], ["Console", "Open"]]}
@@ -3600,12 +4136,18 @@ window.fetch = (path, options = {}) => {
             (new_item_dialog.PageDataSection("Items", ("Item", "State"), (("Console", "Open"),)),)))
         self.assertEqual(new_item_dialog.evidence_fields(new_item_dialog.read_evidence(fields))["rows"],
                          (("Item", "State"), ("Console", "Open")))
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "new_item.max_capture_width=1137\nnew_item.max_capture_height=688\n")
+        limits = new_item_dialog.read_new_item_limits().capture
         capture = {"place": "/console/list.html#show=open", "width": 1137, "height": 688, "dark": True}
-        self.assertEqual(new_item_dialog.read_page_capture(capture),
+        self.assertEqual(new_item_dialog.read_page_capture(capture, limits=limits),
                          new_item_dialog.PageCaptureRequest("/console/list.html#show=open", 1137, 688, True))
-        for bad in ({"width": True}, {"height": 2161}, {"place": "//other.invalid/"}, {"dark": "true"}):
+        for bad in ({"width": True}, {"width": 1138}, {"height": 689}, {"place": "//other.invalid/"}, {"dark": "true"}):
             with self.subTest(bad=bad), self.assertRaises(record_store.SubmissionError):
-                _ = new_item_dialog.read_page_capture({**capture, **bad})
+                _ = new_item_dialog.read_page_capture({**capture, **bad}, limits=limits)
+        larger = {**capture, "width": 1440, "height": 900}
+        self.assertEqual(new_item_dialog.read_page_capture(larger, limits=new_item_dialog.read_saved_item_limits().capture),
+                         new_item_dialog.PageCaptureRequest("/console/list.html#show=open", 1440, 900, True))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_desktop_and_phone_dialogs(self) -> None:
@@ -3635,7 +4177,7 @@ window.fetch = (path, options = {}) => {
                 for report, title in zip(records[-2:], ("First queue state", "Second queue state"), strict=True):
                     self.assertEqual(report.question, "Show the queue state.")
                     assert isinstance(report.submission, new_item_dialog.ReviewSubmission)
-                    self.assertEqual(report.submission.notice, new_item_dialog.SubmissionNotice("feedback"))
+                    self.assertEqual(report.submission.notice, new_item_dialog.DefaultSubmissionNotice.FILED_KIND_FROM_REVIEW)
                     evidence = report.submission.evidence
                     assert isinstance(evidence, new_item_dialog.PageDataEvidence)
                     self.assertEqual(evidence.title, title)
@@ -3645,7 +4187,7 @@ window.fetch = (path, options = {}) => {
                 self.assertEqual((for_morty.owner, for_morty.question), (morty.id, "Check the queue for morty."))
                 self.assertEqual((list_retry.owner, list_retry.question), (morty.id, "Keep these List words."))
                 self.assertEqual(original.question, "The first item before replacement.")
-                self.assertGreaterEqual(fixture.recipient_reads, 8)
+                self.assertGreaterEqual(fixture.recipient_reads, 7)
                 expired, refreshed, reopened, *owner_sends, list_expired, list_sent = fixture.wire_posts
                 self.assertEqual(expired["token"], FORM_TOKEN)
                 self.assertEqual(refreshed, {**expired, "token": RESTARTED_TOKEN})

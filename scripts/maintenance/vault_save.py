@@ -14,16 +14,21 @@ import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import TypedDict, cast
 
-from scripts.lib import land_main
+from scripts.alerts import switch
+from scripts.lib import conf, land_main
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.main_push_lock import main_push_lock
+from scripts.lib.user_zone import shown_time
 from scripts.maintenance.vault_commit import VAULT_FSYNC, git_bytes
+from scripts.production import duty_alert, staff
+from scripts.production.unrouted_alert import send_message
 
 
-TEXT_SUFFIXES = frozenset(".base .html .js .json .jsonl .md .py .rs .sh .toml .txt .yaml".split())
+TEXT_SUFFIXES = frozenset(".base .css .html .js .json .jsonl .md .patch .py .rs .sh .toml .tsv .txt .yaml".split())
 TEXT_NAMES = frozenset((".gitignore", ".gitattributes", "Cargo.lock"))
 NOTE_BACKUP = re.compile(r".*[.]md[.]backup-[0-9]{8}T[0-9]{12}", re.DOTALL)
 OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
@@ -31,7 +36,6 @@ MEDIA_SUFFIXES = (
     "avif bmp gif heic heif ico jpeg jpg png svg tif tiff webp "
     "aac aiff flac m4a m4v mkv mov mp3 mp4 ogg opus wav webm"
 ).split()
-EXISTING_PRODUCERS = ("bob", "brain", "dwight", "morty")
 OPERATIONS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer",
               "BISECT_START")
 ORIGIN_MAIN = "refs/remotes/origin/main"
@@ -40,6 +44,12 @@ SUBJECT = "vault: Save text files"
 SCAN_FINDINGS_EXIT = 10
 SCAN_REPORT_ERROR = "Cannot read the Gitleaks JSON report. Vault save stopped."
 SCAN_REPORT_TEMPLATE = Path(__file__).with_name("vault_save_report.tmpl").resolve()
+# Each Git call stops at vault_git_seconds. A clean filter starts one process for each path,
+# so a Git call that names every selected path can pass that limit.
+PATH_BATCH = 100
+# The Vault save stopped row on the Alerts page (scripts/alerts/registry.py).
+VAULT_SAVE_ALERT = 78
+STOP_STATE = "vault-save-stop.json"
 
 
 class SaveError(ValueError):
@@ -128,6 +138,129 @@ def with_paths(vault: Path, paths: list[str], *args: str, env: dict[str, str] | 
                       input_data=b"\0".join(map(os.fsencode, paths)) + b"\0", env=env)
 
 
+def path_batches(paths: list[str]) -> list[list[str]]:
+    return [paths[start:start + PATH_BATCH] for start in range(0, len(paths), PATH_BATCH)]
+
+
+def add_paths(vault: Path, paths: list[str], *args: str, env: dict[str, str] | None = None) -> None:
+    for batch in path_batches(paths):
+        with_paths(vault, batch, "add", *args, env=env)
+
+
+def mark_new(vault: Path, paths: list[str]) -> list[str]:
+    """Mark new files with intent to add. Return the marked ones; a file deleted since the selection is left out."""
+    marked: list[str] = []
+    for batch in path_batches(paths):
+        while batch:
+            try:
+                with_paths(vault, batch, "add", "--intent-to-add")
+            except SaveError:
+                present = [name for name in batch if text_path(vault, name, tracked=False)]
+                if len(present) == len(batch):
+                    raise
+                batch = present
+            else:
+                marked += batch
+                break
+    return marked
+
+
+def commit_batch(vault: Path, batch: list[str]) -> bool:
+    """Commit the paths. False when none of them differs from HEAD any more, which git commit refuses."""
+    try:
+        with_paths(vault, batch, "commit", "--only", "-m", SUBJECT)
+    except SaveError:
+        if set(batch) & set(git_paths(vault, "diff", "--name-only", "--no-renames", "-z", "HEAD")):
+            raise
+        return False
+    return True
+
+
+def clear_intent(vault: Path, names: set[str]) -> None:
+    """Remove the intent-to-add entries of these names; an entry with staged content stays."""
+    intent = set(staged_paths(vault, ignore_intent=False)) - set(staged_paths(vault))
+    for batch in path_batches(sorted(names & intent)):
+        with_paths(vault, batch, "reset", "-q")
+
+
+@dataclass(frozen=True)
+class Stop:
+    """Changed text that a run leaves uncommitted, and why."""
+    reason: str
+    count: int
+    # The paths that a person must clear; empty when the reason is not a path.
+    held: tuple[str, ...] = ()
+
+    @property
+    def key(self) -> str:
+        return hashlib.sha256(json.dumps([self.reason, self.held]).encode()).hexdigest()
+
+
+class StopState(TypedDict):
+    since: str
+    alerted: str
+
+
+def read_stop(path: Path) -> StopState | None:
+    try:
+        record = cast(object, json.loads(path.read_bytes()))
+    except FileNotFoundError:
+        return None
+    except ValueError:
+        # A damaged record starts a new stop.
+        return None
+    if not isinstance(record, dict):
+        return None
+    fields = cast(dict[str, object], record)
+    since, alerted = fields.get("since"), fields.get("alerted")
+    if not isinstance(since, str) or not isinstance(alerted, str):
+        return None
+    return StopState(since=since, alerted=alerted)
+
+
+def write_stop(path: Path, state: StopState) -> None:
+    write_bytes_atomic(path, (json.dumps(state) + "\n").encode(), mode=0o600)
+
+
+def stop_message(vault: Path, stop: Stop, since: str) -> str:
+    lines = [f"Vault save stopped: {stop.count} changed text files in {vault} stay uncommitted.",
+             f"Reason: {stop.reason}.",
+             f"First stopped run: {shown_time(datetime.fromisoformat(since), labeled=True)}."]
+    if stop.held:
+        lines.append("Each path below has a staged change. Unstage it with "
+                     + f"git -C {vault} restore --staged -- <path>; the file bytes stay. The next run saves it.")
+        lines.extend(stop.held)
+    return "\n".join(lines)
+
+
+def alert_stop(vault: Path, stop: Stop, since: str) -> bool:
+    """Send the stop to the vault-save-alerts duty holder. A fault is printed, never raised."""
+    if not switch.allowed(VAULT_SAVE_ALERT):
+        return False
+    try:
+        with conf.diagnostics(report=False):
+            recipient = duty_alert.recipient(staff.Duty.VAULT_SAVE_ALERTS)
+        send_message(recipient.address, Path(__file__).stem, recipient.message(stop_message(vault, stop, since)))
+    except (OSError, RuntimeError, subprocess.SubprocessError, conf.Unusable, staff.StaffRefused) as error:
+        print("Vault save alert failed: " + " ".join(str(error).splitlines()), file=sys.stderr)
+        return False
+    return True
+
+
+def stopped(vault: Path, stop: Stop) -> int:
+    """Fail the run. The second stopped run in a row alerts the duty holder, once for each reason and held set."""
+    print(f"Vault save stopped: {stop.reason}. {stop.count} changed text files stay uncommitted.", file=sys.stderr)
+    for name in stop.held:
+        print(f"Staged: {name}", file=sys.stderr)
+    path = git_path(vault, STOP_STATE)
+    state = read_stop(path)
+    if state is None:
+        write_stop(path, StopState(since=datetime.now(timezone.utc).isoformat(), alerted=""))
+    elif state["alerted"] != stop.key and alert_stop(vault, stop, state["since"]):
+        write_stop(path, StopState(since=state["since"], alerted=stop.key))
+    return 1
+
+
 def save(vault: Path) -> int:
     with main_push_lock(vault, "vault-save", wait=False):
         ref = git(vault, "show-ref", "--verify", "--quiet", FIRST_SAVE_REF)
@@ -136,21 +269,44 @@ def save(vault: Path) -> int:
             return 0
         if ref.returncode:
             raise SaveError("Git could not verify the reviewed first-save ref.")
+        changed, new = selected_paths(vault)
         if not writable(vault):
+            if changed or new:
+                return stopped(vault, Stop("main is unavailable", len(changed) + len(new)))
             print("Vault save deferred while main is unavailable.")
             return 0
-        if staged_paths(vault):
-            print("Vault save deferred because the index has staged changes.")
-            return 0
-        changed, new = selected_paths(vault)
-        paths = changed + new
-        if paths:
-            if new:
-                with_paths(vault, new, "add", "--intent-to-add")
-            with_paths(vault, paths, "commit", "--only", "-m", SUBJECT)
-            print(f"Saved {len(paths)} paths in {checked(vault, 'rev-parse', 'HEAD').strip()}.")
-        else:
+        # List 2584: a staged path stays staged and stops only itself; the other changed text is saved.
+        staged = set(staged_paths(vault))
+        held = tuple(name for name in changed if name in staged)
+        base = checked(vault, "rev-parse", "HEAD").strip()
+        # List 5918: a file can be deleted at any time. A new file is marked in the index only until its commit.
+        unsaved = set(new)
+        commits = 0
+        try:
+            paths = [name for name in changed if name not in staged] + mark_new(vault, new)
+            for batch in path_batches(paths):
+                if commit_batch(vault, batch):
+                    commits += 1
+                    unsaved.difference_update(batch)
+        finally:
+            if unsaved:
+                clear_intent(vault, unsaved)
+        if commits:
+            # List 2584: commit --only hashes each path twice, once for the real index and once for the commit.
+            # A write between the two leaves the real index older than HEAD. None of these paths was staged before.
+            committed = set(paths)
+            raced = [name for name in staged_paths(vault) if name in committed]
+            for batch in path_batches(raced):
+                with_paths(vault, batch, "reset", "-q")
+            head = checked(vault, "rev-parse", "HEAD").strip()
+            saved = git_paths(vault, "diff", "--name-only", "--no-renames", "-z", base, head)
+            ending = "" if commits == 1 else f" {commits} commits ending at"
+            print(f"Saved {len(saved)} paths in{ending} {head}.")
+        elif not held:
             print("The vault has no text changes.")
+        if held:
+            return stopped(vault, Stop("the index has staged changes", len(held), held))
+        git_path(vault, STOP_STATE).unlink(missing_ok=True)
     return 0
 
 
@@ -347,7 +503,7 @@ def scan_findings(report: bytes) -> list[GitleaksFindingLocation]:
 
 
 def scan_refusal(findings: list[GitleaksFindingLocation]) -> str:
-    lines = ["Gitleaks found a potential secret. Tell sdlc the redacted finding."]
+    lines = [f"Gitleaks found a potential secret. Tell the {staff.Duty.VAULT_SAVE_ALERTS} duty holder the redacted finding."]
     for finding in findings:
         file = finding.file if finding.file.isprintable() else repr(finding.file)
         rule = finding.rule_id if finding.rule_id.isprintable() else repr(finding.rule_id)
@@ -371,7 +527,15 @@ def scan(vault: Path, *args: str) -> None:
         raise SaveError(scan_refusal(findings))
 
 
-def scan_first_save(vault: Path, manifest: Path) -> None:
+def producer_folders(vault: Path, record: staff.StaffSnapshot) -> tuple[Path, ...]:
+    """Name each producer document folder that staff places at the top of the vault."""
+    root = vault.resolve()
+    return tuple(sorted(row.doc.path for row in record.find(kind="producer")
+                        if isinstance(row.doc, (staff.LiveDoc, staff.WrappedDoc))
+                        and row.doc.path.parent.resolve() == root))
+
+
+def scan_first_save(vault: Path, manifest: Path, producers: tuple[Path, ...]) -> None:
     with first_save_folder(vault) as folder:
         if staged_paths(vault, ignore_intent=False):
             raise SaveError("The index has staged changes. Clear them before scanning the first save.")
@@ -381,8 +545,7 @@ def scan_first_save(vault: Path, manifest: Path) -> None:
         head = checked(vault, "rev-parse", "HEAD").strip()
         if not ancestor(vault, base, head):
             raise SaveError("Reconcile local main with origin/main before scanning the first save.")
-        for name in EXISTING_PRODUCERS:
-            producer = vault / name
+        for producer in producers:
             if producer.is_dir() and not producer.is_symlink():
                 install_producer_media_rules(producer)
         changed, new = selected_paths(vault)
@@ -391,7 +554,7 @@ def scan_first_save(vault: Path, manifest: Path) -> None:
             raise SaveError("The vault has no text changes to scan.")
         env = temporary_git_environment(vault, folder)
         _ = checked(vault, "read-tree", head, env=env)
-        with_paths(vault, paths, "add", "-A", env=env)
+        add_paths(vault, paths, "-A", env=env)
         blobs = diff_blobs(vault, "--cached", head, env=env)
         if set(blobs) != set(paths):
             raise SaveError("The selected paths changed during staging. Scan again.")
@@ -444,8 +607,8 @@ def create_reviewed_commit(vault: Path, review: Review) -> str:
         env = temporary_git_environment(vault, folder)
         _ = checked(vault, "read-tree", review.head, env=env)
         verify_sources(vault, review, env)
-        # One add filters every path in one Git process. The blob check proves it staged the reviewed bytes.
-        with_paths(vault, [entry.name for entry in review.files], "add", "-A", env=env)
+        # The blob check proves that the batched adds staged the reviewed bytes.
+        add_paths(vault, [entry.name for entry in review.files], "-A", env=env)
         staged = diff_blobs(vault, "--cached", review.head, env=env)
         reviewed = review.staged_blobs()
         for name in sorted(staged.keys() | reviewed.keys()):
@@ -554,7 +717,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise SaveError("Use the first save on main with no Git operation in progress.")
             manifest = git_path(vault, "vault-save-manifest.json")
             if args.action == "scan":
-                scan_first_save(vault, manifest)
+                scan_first_save(vault, manifest, producer_folders(vault, staff.snapshot()))
             else:
                 commit_first_save(vault, manifest, args.manifest_hash)
         return 0

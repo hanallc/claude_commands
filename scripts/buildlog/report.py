@@ -10,11 +10,13 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from decimal import Decimal
+from functools import cached_property
 import time
 from typing import Literal, NamedTuple, cast
 from zoneinfo import ZoneInfo
@@ -86,15 +88,10 @@ TESTS_PER_EDIT_TARGET = 0.5
 EDIT_BINS = ("0", "1", "2–3", "4–7", "8+")
 NO_REBUILD_CRATES = 0
 EDITED_CRATE_MIN_CRATES = NO_REBUILD_CRATES + 1
-EDITED_CRATE_MAX_CRATES = 3
-CASCADE_MIN_CRATES = EDITED_CRATE_MAX_CRATES + 1
 CASCADE_MAX_CRATES = COLD_BUILD_MIN_CRATES - 1
 NO_REBUILD_LABEL = "none"
-EDITED_CRATE_LABEL = f"edited crate ({EDITED_CRATE_MIN_CRATES}–{EDITED_CRATE_MAX_CRATES} crates)"
-CASCADE_LABEL = f"cascade ({CASCADE_MIN_CRATES}–{CASCADE_MAX_CRATES} crates)"
 FIRST_BUILD_LABEL = f"first build here ({EDITED_CRATE_MIN_CRATES}–{CASCADE_MAX_CRATES} crates)"
 COLD_BUILD_LABEL = f"cold ({COLD_BUILD_MIN_CRATES}+ crates)"
-REBUILD_LABELS = (NO_REBUILD_LABEL, EDITED_CRATE_LABEL, CASCADE_LABEL, FIRST_BUILD_LABEL, COLD_BUILD_LABEL)
 PACKAGE_PATTERN = re.compile(r"package\(([^)&|\s]+)\)")
 COPY_WON = "won"
 COPY_NATEDEV_WON = "natedev_won"
@@ -493,8 +490,8 @@ def local_time(at: str) -> str:
 
 def token_holders(rows: list[Row]) -> list[TokenHolder]:
     holders: list[TokenHolder] = []
-    for call_id, started_at, wait_s, ended_at, worker, unit_session in rows:
-        starts_at = call_time(started_at) + timedelta(seconds=wait_seconds(wait_s))
+    for call_id, started_at, wait_before_first_step_s, ended_at, worker, unit_session in rows:
+        starts_at = call_time(started_at) + timedelta(seconds=wait_seconds(wait_before_first_step_s))
         ends_at = call_time(ended_at)
         if starts_at < ends_at:
             holders.append(TokenHolder(str(call_id), str(unit_session), str(worker), starts_at, ends_at))
@@ -506,11 +503,11 @@ def attribute_token_wait(
     unit_session: str,
     worker: str,
     starts_at: datetime,
-    wait_s: float,
+    wait_before_first_step_s: float,
     token_wait_s: float,
     holders: Sequence[TokenHolder],
 ) -> TokenWaitAttribution:
-    wait_ends_at = starts_at + timedelta(seconds=wait_s)
+    wait_ends_at = starts_at + timedelta(seconds=wait_before_first_step_s)
     wait_starts_at = wait_ends_at - timedelta(seconds=token_wait_s)
     overlapping = [
         holder for holder in holders
@@ -546,7 +543,8 @@ def build_folder_waits(connection: sqlite3.Connection, day: str) -> tuple[WaitMe
     )
     holder_rows = fetch(
         connection,
-        "SELECT id, started_at, coalesce(wait_s, 0), ended_at, coalesce(worker, '(unknown worker)'), unit_session"
+        "SELECT id, started_at, coalesce(wait_s, 0), ended_at,"
+        + " coalesce(worker, '(unknown worker)'), unit_session"
         + " FROM calls WHERE tool = 'verify.sh' AND ended_at IS NOT NULL AND unit_session IS NOT NULL"
         + " AND ended_at >= ?"
         + f" AND {natedev_call_predicate()}",
@@ -557,10 +555,10 @@ def build_folder_waits(connection: sqlite3.Connection, day: str) -> tuple[WaitMe
         holders_by_session.setdefault(holder.unit_session, []).append(holder)
     another_waits: list[ReportedWait] = []
     own_waits: list[ReportedWait] = []
-    for call_id, duration, tree, started_at, wait_s, worker, unit_session in calls:
+    for call_id, duration, tree, started_at, wait_before_first_step_s, worker, unit_session in calls:
         token_wait_s = wait_seconds(duration)
         attribution = TokenWaitAttribution(token_wait_s, 0.0) if token_wait_s <= 0 or not isinstance(unit_session, str) else attribute_token_wait(
-            str(call_id), unit_session, str(worker), call_time(started_at), wait_seconds(wait_s), token_wait_s,
+            str(call_id), unit_session, str(worker), call_time(started_at), wait_seconds(wait_before_first_step_s), token_wait_s,
             holders_by_session.get(unit_session, []),
         )
         identity = (str(tree), str(tree), str(started_at))
@@ -667,16 +665,34 @@ def warm_step_clause() -> str:
     )
 
 
-def rebuild_bin(crates_compiled: int, warm: bool) -> str:
-    if crates_compiled == NO_REBUILD_CRATES:
-        return NO_REBUILD_LABEL
-    if crates_compiled < COLD_BUILD_MIN_CRATES and not warm:
-        return FIRST_BUILD_LABEL
-    if crates_compiled <= EDITED_CRATE_MAX_CRATES:
-        return EDITED_CRATE_LABEL
-    if crates_compiled < COLD_BUILD_MIN_CRATES:
-        return CASCADE_LABEL
-    return COLD_BUILD_LABEL
+class RebuildClasses:
+    """Keep one edited-crate limit for the sections of a report."""
+
+    @cached_property
+    def edited_crate_max(self) -> int:
+        return conf.read("buildlog").whole("report.max_edited_crates")
+
+    @cached_property
+    def edited_label(self) -> str:
+        return f"edited crate ({EDITED_CRATE_MIN_CRATES}–{self.edited_crate_max} crates)"
+
+    @cached_property
+    def cascade_label(self) -> str:
+        return f"cascade ({self.edited_crate_max + 1}–{CASCADE_MAX_CRATES} crates)"
+
+    def labels(self) -> tuple[str, ...]:
+        return (NO_REBUILD_LABEL, self.edited_label, self.cascade_label, FIRST_BUILD_LABEL, COLD_BUILD_LABEL)
+
+    def label(self, crates_compiled: int, warm: bool) -> str:
+        if crates_compiled == NO_REBUILD_CRATES:
+            return NO_REBUILD_LABEL
+        if crates_compiled >= COLD_BUILD_MIN_CRATES:
+            return COLD_BUILD_LABEL
+        if not warm:
+            return FIRST_BUILD_LABEL
+        if crates_compiled <= self.edited_crate_max:
+            return self.edited_label
+        return self.cascade_label
 
 
 def known_crate_steps(connection: sqlite3.Connection, day: str) -> list[KnownCrateStep]:
@@ -704,10 +720,10 @@ def known_crate_steps(connection: sqlite3.Connection, day: str) -> list[KnownCra
     return steps
 
 
-def rebuild_timings(steps: Sequence[KnownCrateStep]) -> dict[str, RebuildTiming]:
-    timings = {label: RebuildTiming() for label in REBUILD_LABELS}
+def rebuild_timings(steps: Sequence[KnownCrateStep], classes: RebuildClasses) -> dict[str, RebuildTiming]:
+    timings = {label: RebuildTiming() for label in classes.labels()}
     for step in steps:
-        timings[rebuild_bin(step.crates_compiled, step.is_warm)].add(step)
+        timings[classes.label(step.crates_compiled, step.is_warm)].add(step)
     return timings
 
 
@@ -719,8 +735,7 @@ def rebuild_rows(timings: dict[str, RebuildTiming]) -> list[list[str]]:
     all_compile = sum(timing.compile_s for timing in timings.values())
     all_time = sum(timing.total_s for timing in timings.values())
     rows: list[list[str]] = []
-    for label in REBUILD_LABELS:
-        timing = timings[label]
+    for label, timing in timings.items():
         if not timing.steps:
             rows.append([label, "0", "—", "—", "—", "—", "—"])
             continue
@@ -754,13 +769,13 @@ def nextest_rebuild_lines(steps: Sequence[KnownCrateStep]) -> list[str]:
 
 def rebuild_package(argv: str) -> str:
     matched = PACKAGE_PATTERN.search(argv)
-    return matched.group(1) if matched else "(unknown)"
+    return matched.group(1).removeprefix("=") if matched else "(unknown)"
 
 
-def package_rebuild_rows(steps: Sequence[KnownCrateStep]) -> list[list[str]]:
+def package_rebuild_rows(steps: Sequence[KnownCrateStep], classes: RebuildClasses) -> list[list[str]]:
     packages: dict[str, PackageRebuilds] = {}
     for step in steps:
-        if step.kind != "nextest" or rebuild_bin(step.crates_compiled, step.is_warm) != EDITED_CRATE_LABEL:
+        if step.kind != "nextest" or classes.label(step.crates_compiled, step.is_warm) != classes.edited_label:
             continue
         packages.setdefault(rebuild_package(step.argv), PackageRebuilds()).add(step)
     ranked = sorted(packages.items(), key=lambda item: (-item[1].compile_s, item[0]))[:5]
@@ -776,10 +791,10 @@ def package_rebuild_rows(steps: Sequence[KnownCrateStep]) -> list[list[str]]:
     ]
 
 
-def rebuilds_section(connection: sqlite3.Connection, day: str) -> list[str]:
+def rebuilds_section(connection: sqlite3.Connection, day: str, classes: RebuildClasses) -> list[str]:
     steps = known_crate_steps(connection, day)
-    timings = rebuild_timings(steps)
-    packages = package_rebuild_rows(steps)
+    timings = rebuild_timings(steps, classes)
+    packages = package_rebuild_rows(steps, classes)
     section = ["### Rebuilds", ""]
     nextest = nextest_rebuild_lines(steps)
     if nextest:
@@ -795,7 +810,7 @@ def rebuilds_section(connection: sqlite3.Connection, day: str) -> list[str]:
             "Edited-crate rebuilds by package (nextest):",
             "",
             *table(["Package", "Steps", "p50", "p95", "Compile"], packages),
-            f"Source: warm nextest steps that compiled {EDITED_CRATE_MIN_CRATES}–{EDITED_CRATE_MAX_CRATES} crates (the edited-crate row), by the first package(…) in the test filter; p50 and p95 are of compile time.",
+            f"Source: warm nextest steps that compiled {EDITED_CRATE_MIN_CRATES}–{classes.edited_crate_max} crates (the edited-crate row), by the first package(…) in the test filter; p50 and p95 are of compile time.",
             "",
         ]
     return section
@@ -935,6 +950,8 @@ def sample_counter_reading(row: dict[str, object], column: str) -> CounterReadin
         if metric.startswith("cpu_"):
             value = json_object(reading.get("cpu")).get(metric.removeprefix("cpu_"))
             return CounterReading(recorded_number(value), (boot, inode))
+        if metric.startswith("io_stall_"):
+            return CounterReading(recorded_number(reading.get(metric)), (boot, inode))
         filesystem = json_object(row.get("filesystem"))
         device = filesystem.get("device")
         traffic = json_object(reading.get("io")).get("devices")
@@ -980,7 +997,7 @@ def sample_counter_deltas(
 
     A daily total owns an interval by its end; an explicit usage window takes
     overlapping intervals for hourly splitting. Include the baseline before
-    the window. Slice IO selects the filesystem's own device, never its layers.
+    the window. Slice traffic uses only the filesystem's own device.
     """
     bounds = window if window is not None else UsageWindow(
         datetime.combine(date.fromisoformat(day), datetime.min.time(), user_zone()).astimezone(UTC),
@@ -1011,37 +1028,39 @@ def sample_counter_deltas(
 
 def cpu_disk_pressure_section(connection: sqlite3.Connection, day: str) -> list[str]:
     """CPU and IO stall shares and CPU tick shares for each sampled host."""
-    psi_columns = ("cpu_stall_some_us", "cpu_stall_full_us", "io_stall_some_us", "io_stall_full_us")
-    tick_columns = ("cpu_idle_ticks", "cpu_iowait_ticks")
-    intervals = sample_counter_deltas(connection, day, (*psi_columns, *tick_columns, "cpu_total_ticks"))
+    psi_columns = ("cpu_stall_some_us", "cpu_stall_full_us", "builds_io_stall_some_us", "builds_io_stall_full_us")
+    intervals = sample_counter_deltas(connection, day, (*psi_columns, "cpu_idle_ticks", "cpu_iowait_ticks", "cpu_total_ticks"))
     by_host: dict[str, list[SampleCounterInterval]] = {}
     for interval in intervals:
         if any(isinstance(delta, int) for delta in interval.deltas.values()):
             by_host.setdefault(interval.host, []).append(interval)
     section = ["### CPU and disk pressure", "",
-               "Source: 60 s machine samples (/proc/pressure/cpu, /proc/pressure/io, /proc/stat).", ""]
+               "Source: 60 s samples. CPU: the machine (/proc/pressure/cpu, /proc/stat). "
+               + "IO: io.pressure of builds.slice; disk waits outside builds.slice are not counted.", ""]
     for host, counted in by_host.items():
         shares: dict[str, str] = {}
-        for column in (*psi_columns, *tick_columns):
+        for column in psi_columns:
             numerator = denominator = 0.0
             for interval in counted:
                 delta = interval.deltas[column]
-                total = interval.deltas["cpu_total_ticks"]
-                if not isinstance(delta, int):
-                    continue
-                if column in psi_columns:
+                if isinstance(delta, int):
                     numerator += delta
                     denominator += interval.elapsed_s * 1_000_000
-                elif isinstance(total, int):
-                    numerator += delta
-                    denominator += total
             shares[column] = f"{100 * numerator / denominator:.1f}%" if denominator > 0 else "—"
+        idle_ticks = total_ticks = 0
+        for interval in counted:
+            idle = interval.deltas["cpu_idle_ticks"]
+            iowait = interval.deltas["cpu_iowait_ticks"]
+            total = interval.deltas["cpu_total_ticks"]
+            if isinstance(idle, int) and isinstance(iowait, int) and isinstance(total, int):
+                idle_ticks += idle + iowait
+                total_ticks += total
+        idle_share = f"{100 * idle_ticks / total_ticks:.1f}%" if total_ticks else "—"
         sampled_s = sum(interval.elapsed_s for interval in counted
                         if any(isinstance(interval.deltas[column], int) for column in psi_columns))
         section += [f"{host}: CPU some {shares['cpu_stall_some_us']}, full {shares['cpu_stall_full_us']}; "
-                    + f"IO some {shares['io_stall_some_us']}, full {shares['io_stall_full_us']}; "
-                    + f"CPU idle {shares['cpu_idle_ticks']}, iowait {shares['cpu_iowait_ticks']} "
-                    + f"(of {seconds(sampled_s)} sampled)", ""]
+                    + f"builds.slice IO some {shares['builds_io_stall_some_us']}, full {shares['builds_io_stall_full_us']}; "
+                    + f"CPU idle {idle_share} (of {seconds(sampled_s)} sampled)", ""]
     if not by_host:
         section += ["CPU and IO samples: none.", ""]
     return section
@@ -1237,16 +1256,64 @@ def outcomes(connection: sqlite3.Connection, day: str, tool: str) -> list[Row]:
     return rows
 
 
+@dataclass
+class CallOutcomeTotals:
+    calls: int = 0
+    wall_s: float = 0.0
+    saved_s: float = 0.0
+
+
 def calls_section(connection: sqlite3.Connection, day: str) -> tuple[list[str], str]:
-    rows = outcomes(connection, day, "verify.sh")
-    if not rows:
+    rows = fetch(
+        connection,
+        "SELECT started_at, id, command, worktree_name, call_s, linked_step_s, outcome, wall_s, saved_s,"
+        + f" {natedev_call_predicate('call_times')} FROM call_times"
+        + " WHERE tool = 'verify.sh' AND started_at >= ? AND started_at < ?",
+        *day_range(day),
+    )
+    rows.sort(key=lambda row: (str(row[0]), str(row[1])))
+    zone = user_zone()
+    times: list[list[str]] = []
+    totals: defaultdict[str, CallOutcomeTotals] = defaultdict(CallOutcomeTotals)
+    for started_at, _, command, worktree, call_s, linked_step_s, outcome, wall, saved, local in rows:
+        try:
+            started = call_time(started_at).astimezone(zone)
+        except ValueError:
+            continue
+        wait, run = index.call_wait_and_run(call_s, linked_step_s)
+        times.append([
+            " ".join(str(command or "").splitlines()).replace("|", r"\|"),
+            " ".join(str(worktree or "").splitlines()).replace("|", r"\|"),
+            started.strftime("%Y-%m-%d %H:%M:%S %Z"),
+            seconds(call_s) or "unknown",
+            seconds(wait) or "unknown",
+            seconds(run) or "unknown",
+        ])
+        if local:
+            group = totals[str(outcome)]
+            group.calls += 1
+            group.wall_s += wall if isinstance(wall, int | float) else 0.0
+            group.saved_s += saved if isinstance(saved, int | float) else 0.0
+
+    if not times:
         return [], "Agent calls: none."
-    body = [[str(row[0]), count(row[1]), some_seconds(row[2]), some_seconds(row[3])] for row in rows]
-    total = sum(cast(int, row[1]) for row in rows)
-    saved = sum(cast(int, row[3] or 0) for row in rows)
-    parts = ", ".join(f"{count(row[1])} {row[0]}" for row in rows)
-    section = ["### Agent calls (verify.sh)", "", *table(["Outcome", "Calls", "Wall", "Saved"], body), ""]
-    return section, f"Agent calls: {total} ({parts}), {seconds(saved)} saved by pass records."
+    outcomes_in_order = [outcome for outcome in OUTCOME_ORDER if outcome in totals]
+    outcomes_in_order += sorted(totals.keys() - OUTCOME_ORDER)
+    section = ["### Agent calls (verify.sh)", ""]
+    if totals:
+        body: list[list[str]] = []
+        for outcome in outcomes_in_order:
+            group = totals[outcome]
+            body.append([outcome, str(group.calls), some_seconds(group.wall_s), some_seconds(group.saved_s)])
+        section += [*table(["Outcome", "Calls", "Wall", "Saved"], body), ""]
+    section += ["#### Call times across all targets", "",
+                *table(["Command", "Worktree", "Start", "Wall", "Wait", "Run"], times), ""]
+    if not totals:
+        return section, "Agent calls: none."
+    total = sum(group.calls for group in totals.values())
+    saved_total = sum(group.saved_s for group in totals.values())
+    parts = ", ".join(f"{totals[outcome].calls} {outcome}" for outcome in outcomes_in_order)
+    return section, f"Agent calls: {total} ({parts}), {seconds(saved_total)} saved by pass records."
 
 
 def test_builds_section(connection: sqlite3.Connection, day: str) -> list[str]:
@@ -1305,7 +1372,8 @@ def profile_changes(connection: sqlite3.Connection) -> list[ProfileChange]:
 
 
 def profile_step_durations(
-    connection: sqlite3.Connection, start: datetime, end: datetime, *, hana_only: bool = False,
+    connection: sqlite3.Connection, start: datetime, end: datetime, classes: RebuildClasses, *,
+    hana_only: bool = False,
 ) -> dict[tuple[str, str, str], list[float]]:
     """Group passing steps by the kind, caller and rebuild class we compare."""
     groups: dict[tuple[str, str, str], list[float]] = {}
@@ -1322,7 +1390,7 @@ def profile_step_durations(
     ):
         if hana_only and str(step_id) not in hana_ids:
             continue
-        rebuild = rebuild_bin(cast(int, crates), bool(warm)) if crates is not None else "—"
+        rebuild = classes.label(cast(int, crates), bool(warm)) if crates is not None else "—"
         key = (str(kind), str(caller), rebuild)
         groups.setdefault(key, []).append(cast(float, duration))
     return groups
@@ -1338,16 +1406,16 @@ def rate_text(value: float | moments.RateUnavailable, row: moments.RateRow) -> s
 
 
 def rate_with_baseline(value: float | moments.RateUnavailable, row: moments.RateRow,
-                       baseline: moments.SdlcBaseline | moments.NoSdlcBaseline,
+                       baseline: moments.QuotedBaseline | moments.NoQuotedBaseline,
                        side: moments.ComparisonSide, days: float) -> str:
     text = rate_text(value, row)
-    if isinstance(value, moments.RateUnavailable) or isinstance(baseline, moments.NoSdlcBaseline):
+    if isinstance(value, moments.RateUnavailable) or isinstance(baseline, moments.NoQuotedBaseline):
         return text
     for figure in baseline.figures:
         if figure.key != row.key or figure.side != side:
             continue
         divisor = days if figure.basis == "total" else 1.0
-        if isinstance(figure.value, moments.SdlcRange):
+        if isinstance(figure.value, moments.QuotedRange):
             low, high = figure.value.low / divisor, figure.value.high / divisor
             different = value < low * 0.95 or value > high * 1.05
             quoted = f"{low:.1f}–{high:.1f}"
@@ -1356,7 +1424,7 @@ def rate_with_baseline(value: float | moments.RateUnavailable, row: moments.Rate
             different = abs(value - expected) > abs(expected) * 0.05
             quoted = f"{expected:.1f}"
         if different:
-            return f"{text} (sdlc {quoted})"
+            return f"{text} (baseline {quoted})"
     return text
 
 
@@ -1376,7 +1444,7 @@ def moment_rate_table(before: moments.WindowRates, after: moments.WindowRates,
                       moment: moments.BuildMoment) -> list[str]:
     body: list[list[str]] = []
     # Compare Moment 1's quoted baseline with the full week below.
-    baseline = (moments.NoSdlcBaseline() if isinstance(moment.baseline, moments.SdlcBaseline)
+    baseline = (moments.NoQuotedBaseline() if isinstance(moment.baseline, moments.QuotedBaseline)
                 and moment.baseline.window == "week" else moment.baseline)
     for row in moments.RATE_ROWS:
         if moment.scope == "hana" and row.scope != "hana":
@@ -1516,7 +1584,7 @@ def memory_overlap_lines(window: moments.ComparisonWindow, events: Sequence[mome
     return lines
 
 
-def moments_section(connection: sqlite3.Connection, day: str) -> list[str]:
+def moments_section(connection: sqlite3.Connection, day: str, classes: RebuildClasses) -> list[str]:
     """One comparison window rule for build interventions and observed profiles."""
     end = report_end(day, datetime.now(UTC))
     profiles = [change for change in profile_changes(connection) if call_time(change.at) < end]
@@ -1567,7 +1635,7 @@ def moments_section(connection: sqlite3.Connection, day: str) -> list[str]:
     def grouped(start: datetime, finish: datetime, hana_only: bool) -> dict[tuple[str, str, str], list[float]]:
         key = start, finish, hana_only
         if key not in p50_groups:
-            p50_groups[key] = profile_step_durations(connection, start, finish, hana_only=hana_only)
+            p50_groups[key] = profile_step_durations(connection, start, finish, classes, hana_only=hana_only)
         return p50_groups[key]
 
     ascending = sorted((event for event in events if not isinstance(event, moments.PendingMemoryMoment)
@@ -1593,7 +1661,7 @@ def moments_section(connection: sqlite3.Connection, day: str) -> list[str]:
                                   grouped(moment.at, window.after_end, moment.scope == "hana"))
         before, after = measured(window.before_start, moment.at), measured(moment.at, window.after_end)
         lines += moment_rate_table(before, after, moment)
-        if isinstance(moment.baseline, moments.SdlcBaseline):
+        if isinstance(moment.baseline, moments.QuotedBaseline):
             if moment.baseline.window == "week":
                 week = measured(moment.at - timedelta(days=7), moment.at)
                 body = [[row.label, rate_with_baseline(
@@ -1607,7 +1675,7 @@ def moments_section(connection: sqlite3.Connection, day: str) -> list[str]:
 
 def power_profile_section(connection: sqlite3.Connection, day: str) -> list[str]:
     """Compatibility entry point for the generalized comparison section."""
-    return moments_section(connection, day)
+    return moments_section(connection, day, RebuildClasses())
 
 
 def day_range(day: str) -> tuple[str, str]:
@@ -2307,7 +2375,8 @@ def disk_section() -> list[str]:
             rows.append([f"{label} used", gib(capacity["used"])])
             rows.append([f"{label} free", gib(capacity["free"])])
     else:
-        rows.append(["other", gib(max(0, snapshot["used"] - sum(row["bytes"] for row in snapshot["rows"])))])
+        named_bytes = sum(row["bytes"] for row in snapshot["rows"] if "within" not in row)
+        rows.append(["other", gib(max(0, snapshot["used"] - named_bytes))])
         floor = snapshot["floor"]
         free_label = f"free (floor {gib(floor)})" if floor is not None else "free"
         rows.append([free_label, gib(snapshot["free"])])
@@ -2363,7 +2432,8 @@ def spend_analysis(spends: Sequence[ledger.DailySpend], monthly_limit: Decimal, 
     if month is None:
         return []
     return [f'**Month to date (UTC {today:%Y-%m}): ${month.to_date:.2f} of the ${monthly_limit:.2f} monthly limit. '
-            + f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of the last {month.billed_days} billed days.**',
+            + f'Month forecast: ${month.forecast:.2f} at ${month.pace:.2f} a day, the average of the last '
+            + ('day' if month.billed_days == 1 else f'{month.billed_days} days') + ' with a bill.**',
             '', f'32-CPU gate compute is {month.gate_share:.0%} of the spend on those days.', '']
 
 
@@ -2571,6 +2641,7 @@ def linked_steps_section(connection: sqlite3.Connection, day: str) -> list[str]:
 @target_predicate_scope()
 def report(connection: sqlite3.Connection, day: str, *,
            day_selection: ReportDaySelection = ReportDaySelection.EXPLICIT_DATE) -> str:
+    classes = RebuildClasses()
     found = kinds(connection, day)
     hosts = cast(
         int,
@@ -2588,7 +2659,7 @@ def report(connection: sqlite3.Connection, day: str, *,
     copies = daily_mac_copies(connection, day, test_calls)
     lines += lead_block(connection, day, test_calls, waits, copies)
     lines += waiting_lines(waits)
-    lines += rebuilds_section(connection, day)
+    lines += rebuilds_section(connection, day, classes)
     lines += linked_steps_section(connection, day)
     lines += launches_section(connection, day)
     for kind in found:
@@ -2602,7 +2673,7 @@ def report(connection: sqlite3.Connection, day: str, *,
     lines += (
         calls
         + test_builds_section(connection, day)
-        + moments_section(connection, day)
+        + moments_section(connection, day, classes)
         + tests_by_target_lines(test_calls)
         + mac_section(connection, day)
         + aws_section(connection, day, day_selection=day_selection)

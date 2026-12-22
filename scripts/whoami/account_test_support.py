@@ -11,6 +11,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from scripts.whoami.usage_store import StoredUsage
 
+# The Fable entry of the Claude usage `limits` list, as the service sends it.
+FABLE_LIMIT: dict[str, object] = {
+    "kind": "weekly_scoped", "group": "weekly", "percent": 0, "severity": "normal",
+    "resets_at": "2026-12-07T05:59:59+00:00", "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None},
+    "is_active": False,
+}
+
 
 def write_codex_auth(home: Path, login: str) -> None:
     """Write a fake ID token identifying the login in an existing Codex home."""

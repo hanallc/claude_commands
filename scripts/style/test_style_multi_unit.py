@@ -11,7 +11,7 @@ from scripts.production.staff_test_support import fixture_unit_location, recorde
 from scripts.style import rules, style_ledger, style_plan
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, add_saved_reservation_path, ticket_owner_id, write_style_units
 from scripts.style.style_config import StyleUnitAssignment
-from scripts.style.style_plan_test_support import StylePlanFixture
+from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector
 
 
 FAMILIES: tuple[rules.Family, ...] = ("names", "values", "types", "modules")
@@ -44,6 +44,7 @@ class StyleMultiUnitTests(StylePlanFixture):
         return ticket
 
     def test_combined_unit_completes_ranked_refills_and_waits_at_capacity_one(self) -> None:
+        require_installed_selector()
         self.style_units((StyleUnitAssignment("names", FAMILIES),))
         definitions: dict[rules.Family, str] = {family: self.rule(f"integration-{family}",
                        f"tier: {'D' if family == 'modules' else 'C'}\nfamily: {family}\ninput_scope: file\n")

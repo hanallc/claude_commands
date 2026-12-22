@@ -4,10 +4,8 @@ from __future__ import annotations
 import fcntl
 import os
 import re
-import secrets
 import sys
-import tempfile
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from enum import Enum, auto
 from pathlib import Path
@@ -38,6 +36,11 @@ def temporary_target(name: str) -> str | None:
     """Return the destination name of an atomic temporary file."""
     match = TEMPORARY_NAME.fullmatch(name)
     return match.group("target") if match is not None else None
+
+
+def is_staging_file_name(name: str) -> bool:
+    """Match unique staging names and the writer-locked name."""
+    return TEMPORARY_NAME.fullmatch(name) is not None
 
 
 def sync_folder(folder: Path) -> None:
@@ -91,6 +94,7 @@ def _flushed_temporary_file(path: Path, content: str | bytes, *, mode: int = 0o6
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     else:
         remove_dead_temporary_files(path)
+        import tempfile  # Loaded here: short commands that only read pay no tempfile import (L643).
         descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.{os.getpid()}.", suffix=".tmp", dir=path.parent)
         temporary = Path(name)
     try:
@@ -129,9 +133,10 @@ def prepared_replacement(path: Path, content: str | bytes, *, mode: int) -> Gene
         yield temporary
 
 
-def write_text_atomic(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+def write_text_atomic(path: Path, text: str, *, new_file_mode: int | None = None,
+                      before_replace: Callable[[], None] | None = None) -> None:
     """Publish complete text; preserve existing permissions or use the supplied mode for a new file."""
-    _write_atomic(path, text, new_file_mode=new_file_mode)
+    _write_atomic(path, text, new_file_mode=new_file_mode, before_replace=before_replace)
 
 
 def write_bytes_atomic(path: Path, data: bytes, *, mode: int | None = None) -> None:
@@ -146,6 +151,7 @@ def write_locked_atomic(path: Path, content: str | bytes, *, mode: int | None = 
 
 def _default_permissions(path: Path) -> int:
     """Read kernel-selected permissions from an empty sibling without changing the process umask."""
+    import secrets  # Loaded here for the same reason as tempfile above (L643).
     while True:
         probe = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
         try:
@@ -161,7 +167,8 @@ def _default_permissions(path: Path) -> int:
 
 
 def _write_atomic(path: Path, content: str | bytes, *, mode: int | None = None,
-                  new_file_mode: int | None = None, staging: StagingFile = StagingFile.UNIQUE) -> None:
+                  new_file_mode: int | None = None, staging: StagingFile = StagingFile.UNIQUE,
+                  before_replace: Callable[[], None] | None = None) -> None:
     """Own the single replacement boundary for text and binary evidence."""
     replaced = False
     try:
@@ -174,6 +181,8 @@ def _write_atomic(path: Path, content: str | bytes, *, mode: int | None = None,
                 temporary.chmod(new_file_mode)
             else:
                 temporary.chmod(_default_permissions(path))
+            if before_replace is not None:
+                before_replace()
             os.replace(temporary, path)
             replaced = True
             sync_folder(path.parent)

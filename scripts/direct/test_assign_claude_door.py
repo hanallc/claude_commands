@@ -24,11 +24,7 @@ class AssignClaudeDoorTests(AssignLauncherFixture):
     def setUp(self) -> None:
         super().setUp()
         self.commit_project()
-        _ = write_registry(self.registry, {
-            "assignments": {"direct": "claude"},
-            "direct.claude": {"impl": "opus:high", "test": "opus:high",
-                              "fix": "opus:high", "review": "opus:xhigh"},
-        }, update=True)
+        _ = write_registry(self.registry, {'roles': {'worker.implement': 'claude:opus:high', 'worker.test': 'claude:opus:high', 'worker.fix': 'claude:opus:high', 'worker.review': 'claude:opus:xhigh'}}, update=True)
         self.backend_log = self.session_dir.parent / "worker-argv.jsonl"
         boundary = self.session_dir.parent / "worker-python"
         _ = boundary.write_text(f"#!{sys.executable}\n" + "\n".join((

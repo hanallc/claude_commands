@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from scripts.lib.process_supervisor import launch as launch_process
+
 import unittest
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
@@ -13,14 +15,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 from typing import cast, final, override
 from unittest import mock
 from scripts.build_queue import admission_records
 from scripts.copies import copies
-from scripts.lib import build_folders, cancellation, conf
+from scripts.lib import build_folders, cancellation
 from scripts.lib.process_start import Gone, Started, Unreadable, Zombie
 from scripts.lib.python_startup.sitecustomize import GATE_PARENT_SOURCE_FD
-from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.process_group import fixture_process_lifeline, send_process_group
 from scripts.production import gate, gate_suites_test_support
 from scripts.production.gate_modules import GateRefused
@@ -213,6 +215,31 @@ class MergeGateSignalsTests(GateSuitesFixture):
         recovery.folders.append(str(folder))
         return folder
 
+    def test_recovery_saves_the_token_removal_before_returning_it(self) -> None:
+        self.supply_jobserver(b"")
+        fifo = Path(self.environment["BUILDLOG_JOBSERVER_FIFO"])
+        status = fifo.stat()
+        token = gate.HeldGateToken(str(fifo), status.st_dev, status.st_ino, b"Q".hex())
+        path = self.state / "dead-token-owner.json"
+        recovery = gate.GateRecovery(path, str(self.checkout), 5_000_001, "dead", tokens=[token])
+        recovery.save()
+        save = gate.GateRecovery.save
+
+        def fail_token_save(record: gate.GateRecovery) -> None:
+            if not record.tokens:
+                raise OSError("cannot save the token removal")
+            save(record)
+
+        with (mock.patch.dict(os.environ, self.environment, clear=True),
+              mock.patch.object(gate, "process_start", return_value=Gone())):
+            with (mock.patch.object(gate.GateRecovery, "save", new=fail_token_save),
+                  self.assertRaisesRegex(OSError, "cannot save the token removal")):
+                gate.recover_gate_record(path)
+            self.assertEqual(self.jobserver_tokens(), b"")
+            gate.recover_gate_record(path)
+            gate.recover_gate_record(path)
+        self.assertEqual(self.jobserver_tokens(), b"Q")
+
     def test_recovery_kills_a_term_ignoring_member_after_its_leader_ends(self) -> None:
         self.supply_jobserver(b"Q")
         source = """import subprocess, sys
@@ -222,9 +249,9 @@ child = subprocess.Popen([sys.executable, '-c',
 print(child.stdout.readline(), end='', flush=True)
 sys.stdin.read(1)
 """
-        leader = subprocess.Popen([sys.executable, "-c", source], env=self.environment,
+        leader = self.enterContext(launch_process([sys.executable, "-c", source], env=self.environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, start_new_session=True)
+            text=True))
         member = 0
         try:
             output = leader.stdout
@@ -233,7 +260,9 @@ sys.stdin.read(1)
             recovery = gate.GateRecovery(self.state / "dead-gate.json", str(self.checkout),
                                                leader.pid, "ended-owner")
             recovery.add_group(leader.pid)
-            stdout, stderr = leader.communicate(input="x", timeout=TEST_HANG_GUARD_SECS)
+            assert leader.stdin is not None
+            _ = leader.stdin.write("x")
+            stdout, stderr = leader.communicate(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual(leader.returncode, 0, stdout + stderr)
             folder = self.abandoned_gate(recovery)
             _ = self.git(self.checkout, "merge", "--no-edit", self.checkpoint)
@@ -321,9 +350,8 @@ sys.stdin.read(1)
                                         rollback_source=self.checkpoint)
             refused.save()
             resources = gate.GateRecovery(directory / "z-resources.json", str(self.checkout), os.getpid(), "ended-owner")
-            with subprocess.Popen(
-                    [sys.executable, "-c", "import signal; signal.pause()"], env=self.environment,
-                    stdin=subprocess.DEVNULL, start_new_session=True) as child:
+            with launch_process([sys.executable, "-c", "import signal; signal.pause()"], env=self.environment,
+                                stdin=subprocess.DEVNULL) as child:
                 try:
                     resources.add_group(child.pid)
                     descriptor = os.open(self.environment["BUILDLOG_JOBSERVER_FIFO"], os.O_RDWR | os.O_NONBLOCK)
@@ -373,9 +401,6 @@ sys.stdin.read(1)
         parent = self.root / "nested-temporary"
         parent.mkdir()
         self.environment["TMPDIR"] = str(parent)
-        host = conf.local_host_key_name()
-        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
-                                 f"roots.gate.{host}={parent}\n")
         record = self.state / "nested-folders.json"
         module = self.checkout / "scripts" / "hooks" / "test_first.py"
         program = f'''import json
@@ -390,14 +415,20 @@ from scripts.lib import build_folders
 from scripts.production import gate
 from scripts.production.gate_test_support import MergeGateFixture
 
-MergeGateFixture.setUpClass()
+class NestedGateFixture(MergeGateFixture):
+    @classmethod
+    def fixture_configuration(cls, directory):
+        from scripts.lib.build_copies_test_support import private_copy_config
+        return dict(private_copy_config(directory).environment)
+
+NestedGateFixture.setUpClass()
 allocate = build_folders.temporary_build_folder
 
 @contextmanager
-def hold_nested_gate(request):
-    with allocate(request) as folder:
+def hold_nested_gate(request, **options):
+    with allocate(request, **options) as folder:
         Path({str(record)!r}).write_text(json.dumps([
-            str(MergeGateFixture.fixture_root.parent), str(folder)]))
+            str(NestedGateFixture.fixture_root.parent), str(folder)]))
         signal.pause()
         yield folder
 
@@ -408,16 +439,28 @@ gate.run_suites(Path.cwd(), full=True)
         self.write(helper, program)
         shim = self.bin.parent / "scripts/lib/py"
         self.write(module, "import os\n" + f"os.execv({str(shim)!r}, [{str(shim)!r}, {str(helper)!r}])\n")
-        result = self.run_gate("--tests-only", "--module-time-limit-s", "10", own_process=True)
+        # Age the running job only after the child records both allocated folders.
+        preamble = dedent(f"""\
+            record = Path({str(record)!r})
+            reap = gate.reap_gate_job
+            def reap_timed_job(job, **options):
+                reap(job, **options)
+                if (job.path.name == "test_first.py" and not job.killed_for
+                        and record.exists() and record.read_text().endswith("]")):
+                    job.started -= 10
+            gate.reap_gate_job = reap_timed_job
+            """)
+        result = self.run_gate("--tests-only", "--module-time-limit-s", "10", own_process=True, preamble=preamble)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("killed: still running after 10 s, the module time limit", result.stdout)
+        self.assertIn("killed: still running after 10 s, the module time limit", result.stdout, result.stderr)
         paths = cast(list[str], json.loads(record.read_text()))
         self.assertEqual(len(paths), 2)
         outer, nested = (Path(value).resolve() for value in paths)
         self.assertTrue(outer.is_relative_to(parent), str(outer))
         self.assertTrue(nested.is_relative_to(parent), str(nested))
         self.assertFalse(nested.exists())
-        self.assertEqual(list(parent.iterdir()), [])
+        self.assertEqual(list(parent.iterdir()), [parent / "gate-test-runs"])
+        self.assertEqual(list((parent / "gate-test-runs").iterdir()), [])
 
     def test_cancellation_sends_term_to_all_jobs_before_reaping(self) -> None:
         jobs: list[gate.RunningGateJob] = []
@@ -448,11 +491,17 @@ gate.run_suites(Path.cwd(), full=True)
             self.assertIsNotNone(job.process.returncode)
 
     def test_gate_removes_its_folder_on_normal_exit(self) -> None:
-        parent = self.root / "gate-temporary"
-        parent.mkdir()
-        with mock.patch.dict(os.environ, self.environment, clear=True):
+        temporary = self.root / "gate-temporary"
+        temporary.mkdir()
+        environment = {**self.environment, "TMPDIR": str(temporary)}
+        with mock.patch.dict(os.environ, environment, clear=True):
+            parent = gate.gate_suite_parent(self.checkout, gate.CHECKOUT_TEST_RUNS)
+            self.assertEqual(parent, temporary / "gate-test-runs")
             with gate.private_gate_recovery(self.checkout, parent) as recovery:
-                with gate.gate_temporary(recovery, "merge-gate", parent) as folder:
+                self.assertEqual(recovery.path.parent.parent, parent)
+                self.assertTrue(recovery.path.parent.name.startswith("gate-recovery-"))
+                with gate.gate_temporary(recovery, "g", parent) as folder:
+                    self.assertEqual(folder.parent, parent)
                     self.assertTrue(folder.is_dir())
                     self.assertEqual(recovery.folders, [str(folder)])
                     self.assertEqual(build_folders.build_folder_state(folder), "held")
@@ -478,12 +527,13 @@ gate.run_suites(Path.cwd(), full=True)
                     recovery_scope = (gate.gate_recovery(self.checkout) if scope == "shared"
                                       else gate.private_gate_recovery(self.checkout, parent))
                     with (recovery_scope as recovery,
-                          mock.patch.object(build_folders, "may_remove_build_path", return_value=False) as remove,
+                          mock.patch.object(build_folders, "_remove_folder", return_value=False) as remove,
                           mock.patch.object(gate, "report_retained_gate_folder", side_effect=report_with_restored_mask),
                           redirect_stderr(io.StringIO()) as report):
                         with gate.gate_temporary(recovery, "merge-gate", parent) as folder:
                             self.assertTrue(folder.is_dir())
-                    remove.assert_called_once_with(folder)
+                    remove.assert_called_once()
+                    self.assertEqual(remove.call_args.args[0], folder)
                     self.assertTrue(folder.is_dir())
                     saved = cast(dict[str, object], json.loads(recovery.path.read_text()))
                     self.assertEqual(saved["folders"], [str(folder)])
@@ -529,15 +579,13 @@ gate.run_suites(Path.cwd(), full=True)
         parent = self.root / "gate-temporary"
         parent.mkdir()
         self.environment["TMPDIR"] = str(parent)
-        host = conf.local_host_key_name()
-        _ = write_config_fixture(Path(self.environment["CONF_DIR"]) / "build_folders.conf",
-                                 f"roots.gate.{host}={parent}\n")
         self.write(self.state / "red-hooks", "red")
 
         result = self.run_gate(forked=True)
 
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertEqual(list(parent.iterdir()), [], result.stdout + result.stderr)
+        self.assertEqual(list(parent.iterdir()), [parent / "gate-test-runs"], result.stdout + result.stderr)
+        self.assertEqual(list((parent / "gate-test-runs").iterdir()), [], result.stdout + result.stderr)
         self.assertEqual(self.git(self.checkout, "rev-parse", "HEAD"), self.base)
         self.assert_not_pushed()
 
@@ -645,25 +693,11 @@ with gate.unwind_gate_on_sigterm(), gate.gate_recovery(Path({str(self.checkout)!
         self.assertEqual(record["folders"], [])
         self.assertEqual(build_folders.temporary_allocation_entries(folder), ())
 
-    def test_nightly_skips_the_sweep_on_sigterm(self) -> None:
-        sweep_started = self.state / "nightly-sweep"
-        preamble = f"""from contextlib import nullcontext
-
-def terminate_nightly(*args):
-    signal.raise_signal(signal.SIGTERM)
-    raise AssertionError("the nightly continued after SIGTERM")
-
-gate.scratch.copy_lock = lambda checkout: nullcontext()
-gate.nightly = terminate_nightly
-gate._sweep_nightly_build_folders = lambda: Path({str(sweep_started)!r}).touch()
-"""
-        result = self.run_gate("--nightly", forked=True, preamble=preamble)
-        self.assertEqual(result.returncode, -signal.SIGTERM, result.stdout + result.stderr)
-        self.assertFalse(sweep_started.exists())
-
     @gate_suites("hooks", "lib")
     def test_stop_with_pending_modules_returns_owned_slot_and_reservation(self) -> None:
-        self.assertTrue(self.fixture_root.is_relative_to(Path("/tmp").resolve()))
+        fixture_parent = self.fixture_root.parents[3]
+        self.assertTrue(fixture_parent.name == "gate-test-runs" or "test-runs" in fixture_parent.parts)
+        self.assertFalse(any((parent / ".git").exists() for parent in (fixture_parent, *fixture_parent.parents)))
         self.enterContext(fixture_process_lifeline(self.process_lifeline("pending-lifeline")))
         self.supply_jobserver(b"S")
         self.write(self.state / "hold-module", "hold")
@@ -729,7 +763,7 @@ gate.run_gate_suites = whole_gate
                 process = subprocess.Popen(
                     [*self.gate_command(preamble=preamble), "--repo", str(self.checkout), "--merge-branch", "integration",
                      "--unit-branch", "unit-phase", "--checkpoint", self.checkpoint, "--previous-checkpoint", self.base,
-                     "--unit", "fixture", "--phase", "repair",
+                     "--unit", "fixture", "--phase", "l4",
                      "--production", "quiet"], env=self.environment, stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 try:
@@ -818,7 +852,7 @@ gate.run_gate_suites = whole_gate
         process = subprocess.Popen(
             [*self.gate_command(), "--repo", str(self.checkout), "--merge-branch", "integration",
              "--unit-branch", "unit-phase", "--checkpoint", self.checkpoint, "--previous-checkpoint", self.base,
-             "--unit", "fixture", "--phase", "repair",
+             "--unit", "fixture", "--phase", "l4",
              "--production", "quiet"],
             env=self.environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:

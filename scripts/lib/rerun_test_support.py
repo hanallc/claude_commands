@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from collections.abc import Mapping
 from typing import override
+from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
@@ -78,7 +79,7 @@ class ScriptRepositoryTestCase(unittest.TestCase):
         self.environment.update(
             HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config"),
             XDG_CACHE_HOME=str(self.home / ".cache"),
-            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", **NO_DETACHED_MAINTENANCE,
             GIT_AUTHOR_NAME="rerun test", GIT_AUTHOR_EMAIL="rerun@example.invalid",
             GIT_COMMITTER_NAME="rerun test", GIT_COMMITTER_EMAIL="rerun@example.invalid",
             PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",

@@ -13,8 +13,8 @@ import time
 import unittest
 from pathlib import Path
 from dataclasses import replace
-from collections.abc import Iterator
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Callable, Generator, Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from typing import cast, override
 from unittest import mock
 
@@ -35,6 +35,20 @@ SCRIPT = Path(__file__).with_name("sessions.py")
 STAT_WITH_TRUNCATED_PROCESS_NAME = b"4242 (with ) spaces \xc3) " + b" ".join(
     [b"S", *[b"0"] * 18, b"8675309", b"unused"]
 )
+
+
+@contextmanager
+def patch_registry_read(record: Path, read_record: Callable[[], str]) -> Generator[None]:
+    """Replace reads of one registry record."""
+    original = Path.read_text
+
+    def read(path: Path, encoding: str | None = None, errors: str | None = None) -> str:
+        if path == record:
+            return read_record()
+        return original(path, encoding=encoding, errors=errors)
+
+    with mock.patch.object(Path, "read_text", read):
+        yield
 
 
 class SessionLookupTests(ShutdownTestCase):
@@ -502,14 +516,14 @@ class SessionLookupTests(ShutdownTestCase):
 
     def test_registry_file_removed_after_listing_is_absent_not_unreadable(self) -> None:
         self.record("vanished.json")
-        original = Path.read_text
-        def read(path: Path) -> str:
-            if path == self.sessions / "vanished.json":
-                path.unlink(missing_ok=True)
-                raise FileNotFoundError(path)
-            return original(path)
+        path = self.sessions / "vanished.json"
+
+        def vanish() -> str:
+            path.unlink(missing_ok=True)
+            raise FileNotFoundError(path)
+
         with (mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}),
-              mock.patch.object(Path, "read_text", read)):
+              patch_registry_read(path, vanish)):
             registry = sessions.read_registry()
             self.assertEqual(registry, sessions.RegistryRead((), ()))
             self.record("vanished.json")
@@ -522,7 +536,8 @@ class SessionLookupTests(ShutdownTestCase):
         path = self.sessions / "rewriting.json"
         valid = path.read_text()
         for direct in (True, False):
-            with self.subTest(direct=direct), mock.patch.object(Path, "read_text", side_effect=["{", valid]) as read:
+            read = mock.Mock(side_effect=["{", valid])
+            with self.subTest(direct=direct), patch_registry_read(path, read):
                 with mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}):
                     if direct:
                         result = sessions.read_session(path)
@@ -535,9 +550,10 @@ class SessionLookupTests(ShutdownTestCase):
 
     def test_persistently_unreadable_registry_read_uses_the_configured_rereads(self) -> None:
         policy = sessions.retry_policy()
-        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")) as read, \
-             mock.patch.object(time, "sleep") as sleep:
-            self.assertEqual(sessions.read_session(self.sessions / "bad.json"), sessions.UnreadableSessionRecord.FOUND)
+        path = self.sessions / "bad.json"
+        read = mock.Mock(side_effect=PermissionError("denied"))
+        with patch_registry_read(path, read), mock.patch.object(time, "sleep") as sleep:
+            self.assertEqual(sessions.read_session(path), sessions.UnreadableSessionRecord.FOUND)
         self.assertEqual(read.call_count, policy.registry_reads)
         self.assertEqual(sleep.call_args_list, [mock.call(policy.registry_delay_seconds)] * (policy.registry_reads - 1))
 
@@ -555,8 +571,9 @@ class SessionLookupTests(ShutdownTestCase):
     def test_record_removed_between_unreadable_read_and_reread_is_dropped(self) -> None:
         path = self.sessions / "4242.json"
         _ = path.write_text("{")
+        read = mock.Mock(side_effect=["{", FileNotFoundError(path)])
         with (mock.patch.dict(os.environ, {"NOTIFIER_SESSIONS_DIR": str(self.sessions)}),
-              mock.patch.object(Path, "read_text", side_effect=["{", FileNotFoundError(path)])):
+              patch_registry_read(path, read)):
             self.assertEqual(sessions.read_registry(), sessions.RegistryRead((), ()))
 
     def test_registry_read_keeps_good_records_and_names_each_bad_record(self) -> None:

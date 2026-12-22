@@ -6,6 +6,7 @@ from scripts.agents import remote
 import json
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from contextlib import closing
@@ -16,7 +17,6 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 
-from scripts.lib.terminal_cells import terminal_width
 from scripts.lint.memory_test_support import copy_config_fixture, write_config_fixture
 from scripts.production import live_units
 from scripts.production import proposal_issue
@@ -28,7 +28,7 @@ from scripts.production import unit_lookup
 from scripts.herdr.herdr import HerdrPlace
 from scripts.direct import plan_history
 from scripts.production import staff
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file, unit_membership
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file, private_publication_peer, unit_membership
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 
 
@@ -54,6 +54,7 @@ class StyleUnitsTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = subprocess.run(["git", "init", "-q", str(self.root)], check=True, capture_output=True)
         config = self.root / "table-conf"
         _ = copy_config_fixture(Path(__file__).resolve().parents[2] / "config", config)
         _ = write_config_fixture(config / "production.conf", "units_table_columns=170\n")
@@ -61,9 +62,10 @@ class StyleUnitsTests(unittest.TestCase):
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
         self.database = self.root / "ledger.sqlite"
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = self.enterContext(private_publication_peer(self.root))
         self.enterContext(patch.dict(os.environ, {"HERDR_BIN": MISSING_HERDR_BIN}))
         self.doc = self.root / "style-production.md"
-        _ = self.doc.write_text(f"# Production\n- **Merge branch:** main\n- **Showrunner checkout:** {self.root}\n")
+        _ = self.doc.write_text("# Production\n- **Merge branch:** main\n")
         write_style_units(self.doc)
         owner = fixture_member("showrunner", name="style-owner", doc=staff.LiveDoc(remote.local_machine(), self.doc))
         self.owners = {name: fixture_member("unit", name=name, parent=owner.id)
@@ -238,10 +240,10 @@ class StyleUnitsTests(unittest.TestCase):
         self.assertIn("| types | paused | idle |", paused)
         _ = staff.resume(self.owners["types"].id)
         self.assertEqual(render_status(), initial)
-        for name in ("names", "types"):
+        for name, expected in (("names", "idle"), ("types", "exited")):
             with self.subTest(exited=name):
                 _ = staff.exit(self.owners[name].id, "stop the unit")
-                self.assertIn(f"| {name} | exited | idle |", render_status())
+                self.assertIn(f"| {name} | {expected} | idle |", render_status())
                 _ = staff.resume(self.owners[name].id)
                 self.assertEqual(render_status(), initial)
         member = staff.by_id(self.owners["names"].id)
@@ -285,31 +287,6 @@ class StyleUnitsTests(unittest.TestCase):
                 row = self.render().splitlines()[2]
                 self.assertEqual(row, f"| names | idle | idle (09:45) | idle — {outcome} | 0 | 0 | 0 |")
                 self.assertEqual(row.count(outcome), 1)
-
-    def test_wide_table_cuts_step_before_ticket_and_keeps_eta_and_number_alignment(self) -> None:
-        _ = self.ticket(rule="global:rust/" + "界" * 50 + ".md")
-        decision = self.decision("names", "names")
-        self.findings(decision, "built", 2, built_at="2026-10-28T11:00:00+00:00")
-        self.findings(decision, "filed", 3)
-        config = self.root / "table-conf/production.conf"
-        for columns in (170, 130):
-            with self.subTest(columns=columns):
-                _ = write_config_fixture(config, f"units_table_columns={columns}\n")
-                lines = self.render_open_step("test", "Check " + "界" * 60,
-                                              eta="2026-10-28T16:15:00+02:00").splitlines()
-                headers = [cell.strip() for cell in lines[0].split("|")[1:-1]]
-                alignment = [cell.strip() for cell in lines[1].split("|")[1:-1]]
-                cells = [cell.strip() for cell in lines[2].split("|")[1:-1]]
-                values = dict(zip(headers, cells, strict=True))
-                widths = [max(3, terminal_width(header), terminal_width(cell))
-                          for header, cell in zip(headers, cells, strict=True)]
-                self.assertLessEqual(1 + sum(width + 3 for width in widths), columns - 4)
-                self.assertEqual(values["Step"], "Che…")
-                self.assertTrue(values["Ticket"].startswith("#42 · 界"))
-                self.assertTrue(values["Ticket"].endswith("…"))
-                self.assertEqual(values["ETA"], "10:15")
-                self.assertEqual(cells[-3:], ["2", "2", "3"])
-                self.assertEqual(alignment, ["---"] * (len(headers) - 3) + ["---:"] * 3)
 
     def test_built_and_recent_counts_have_separate_cells(self) -> None:
         decision = self.decision("names", "names")

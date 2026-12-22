@@ -9,7 +9,7 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import conf
+from scripts.lib import conf, tailscale
 from scripts.review_links import for_you
 
 
@@ -30,7 +30,7 @@ def console_action_count() -> str:
         if not host:
             peer = conf.read_or_repository("console").text("for_you.host")
             address = subprocess.check_output(
-                ["tailscale", "ip", "-4", peer], text=True, stderr=subprocess.DEVNULL, timeout=2)
+                tailscale.argv("ip", "-4", peer), text=True, stderr=subprocess.DEVNULL, timeout=2)
             host = str(IPv4Address(address.strip()))
         port = conf.read_or_repository("review_links").whole("server_port")
         connection = HTTPConnection(host, port, timeout=2)

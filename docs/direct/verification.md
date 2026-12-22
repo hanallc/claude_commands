@@ -10,11 +10,13 @@ Use `test`, `lint`, and `doc` at most once each in a comma list.
 | Intent | Command |
 | --- | --- |
 | compile feedback | `bash ~/.claude/scripts/direct/verify.sh check [<package>] [--keep-going]` |
-| package or workspace tests | `bash ~/.claude/scripts/direct/verify.sh test [<package>]` |
-| one integration target alone | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --test <test>` |
-| only the tests whose name contains `<name>`, while iterating | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --filter <name> [--filter <name> …]` |
-| only ignored tests, with optional name filters | `bash ~/.claude/scripts/direct/verify.sh test [<package>] [--filter <name> …] --run-ignored only` |
-| a test that cannot pass on macOS | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --local "<why it cannot pass on macOS>"` |
+| package or workspace tests | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]]` |
+| Hana GPU tests only | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]] --gpu-tests only` |
+| tests outside the Hana GPU groups | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]] --gpu-tests none` |
+| one integration target alone | `bash ~/.claude/scripts/direct/verify.sh test [<package>] --test <name>` |
+| only the tests whose name contains `<name>`, while iterating | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]] --filter <name> [--filter <name> …]` |
+| only ignored tests, with optional name filters | `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]] [--filter <name> …] --run-ignored only` |
+| a test that cannot pass on macOS | ask the producer for a natedev pin, then `bash ~/.claude/scripts/direct/verify.sh test [<package>[,<package>...]]` |
 | phase lint checks under <PhaseChecks/> | `bash ~/.claude/scripts/direct/verify.sh lint [<package>] [--check]` |
 | staged workspace rustdoc | `bash ~/.claude/scripts/direct/verify.sh doc [<package>]` |
 | example checks | `bash ~/.claude/scripts/direct/verify.sh example [<package>] [--name <name>]` |
@@ -22,9 +24,21 @@ Use `test`, `lint`, and `doc` at most once each in a comma list.
 | final gate | `bash ~/.claude/scripts/direct/verify.sh final [<package>]` |
 | read a saved workspace gate pass | `bash ~/.claude/scripts/direct/verify.sh final --saved [--tree <tree>]` |
 
+Use `verify.sh test tui_pane,cargo-tile,cargo-port` to run three packages in one nextest call.
+The nextest `Summary` line gives the total for all selected packages.
+Each name must identify a different workspace member. Use commas without spaces or empty names.
+For several packages, use `--features package/feature` and omit `--test`.
+
 `--run-ignored only` runs only ignored tests. It accepts `--filter` and `--features`, but refuses `--test`.
 The call must match a test. It never supplies a full package pass.
-Omit the package to select named tests across two packages in one call.
+Separate package names with commas. Omit the package list to select the workspace.
+
+`--gpu-tests only` limits nextest to Hana's GPU groups and to GPU targets.
+`--gpu-tests none` selects the other tests and keeps the usual target order.
+Both modes combine with the current test selection and have separate saved results.
+On `final`, the flag applies only to nextest.
+Use the same flag with `final --saved` to read its saved pass.
+On a comma list that includes `test`, the flag applies to that step.
 
 `check` and `build` keep Cargo's workspace selection, also with a named package.
 A named package owns feature names without a slash. Without a package, feature
@@ -37,8 +51,10 @@ With `--name` and no package, the example's member supplies its required feature
 prevents a saved pass. `--tree` requires `--saved`.
 
 Builds can run on any eligible target. A remote build prints `binary: <target>:<path>`.
-Use `--local "<why>"` for a Linux-only test or a binary that must run on natedev.
-Name the Linux requirement or the local launch. The command refuses a reservation reason.
+A build under `copies.py run` compiles in a numbered copy and prints the copy's binary.
+The next build in that copy can replace the file.
+No flag names a machine. For a Linux-only test or a binary that must run on natedev, ask the producer for a natedev pin.
+The producer runs `admission_client.py allow-machine <member> natedev --until <HH:MM> "<reason>"` with the Linux requirement or the local launch as the reason.
 Use `/build:mac block <why>` for a Mac hold only on Nate's explicit request.
 Before CI, either machine can run tests, including gate jobs.
 

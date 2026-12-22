@@ -1,7 +1,9 @@
 """Fixture tests for retired names and source coverage."""
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from io import StringIO
 from pathlib import Path
 import subprocess
@@ -64,7 +66,7 @@ class NameTests(unittest.TestCase):
 
     def test_retired_candidates_keep_boundaries_and_spaces_created_by_masking(self) -> None:
         terms = (term("worker", "seat", kept=("x",), retired=("seat",)),
-                 term("held design role", "guild head", kept=("x",), retired=("guild head",)))
+                 term("document job", "guild head", kept=("x",), retired=("guild head",)))
         files = (audit.LiveFile("docs/a.md", "Ready.\nxseat\nguildxhead\nguild/head\n"),)
         self.assertEqual([(use.line, use.name) for use in audit.check_retired(terms, files)],
                          [(2, "seat"), (3, "guild head")])
@@ -882,7 +884,9 @@ reason = "The protocol keeps this term."
 
     def test_repository_sources_have_no_unkept_retired_names(self) -> None:
         root = Path(__file__).resolve().parents[2]
-        issues = audit.check_sources(root)
+        # The full scan checks every source. The parallel test checks source order and errors.
+        with patch.object(audit, "ProcessPoolExecutor", partial(ProcessPoolExecutor, max_workers=4)):
+            issues = audit.check_sources(root)
         self.assertEqual(issues, (), "\n".join(issues))
 
     def test_retired_design_role_names_fail_the_live_source_check(self) -> None:
@@ -898,7 +902,7 @@ reason = "The protocol keeps this term."
             _ = terms.write_text(data, encoding="utf-8")
             document = root / "docs/roles.md"
             document.parent.mkdir()
-            _ = document.write_text("A held design role keeps its thread.\n", encoding="utf-8")
+            _ = document.write_text("A document job starts a new thread.\n", encoding="utf-8")
             with patch.object(Path, "home", side_effect=AssertionError("source checks must not read home")):
                 with redirect_stdout(StringIO()):
                     self.assertEqual(audit.main(["check", "--root", str(root)]), 0)
@@ -909,7 +913,7 @@ reason = "The protocol keeps this term."
                         with redirect_stdout(output):
                             self.assertEqual(audit.main(["check", "--root", str(root)]), 1)
                         self.assertEqual(output.getvalue().splitlines(), [
-                            f"docs/roles.md:1: retired {name!r}; use 'held design role'",
+                            f"docs/roles.md:1: retired {name!r}; use 'document job'",
                         ])
 
 

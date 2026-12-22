@@ -15,8 +15,10 @@ import unittest
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from typing import TextIO, cast, final, override
+from unittest import mock
 
-from scripts.lint.memory_test_support import config_environment
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.production import staff
 
 
 CHECKOUT = Path(__file__).resolve().parents[2]
@@ -26,13 +28,13 @@ OWNER_CLOSE_OBSERVE_SECONDS = 1
 OWNER_PARENT = '''
 import os
 import socket
-import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
+from scripts.lib.process_supervisor import ManagedProcess
 from scripts.production.staff_test_support import SharedStaffOwner
 
-wait_for_owner = subprocess.Popen.wait
+wait_for_owner = ManagedProcess.wait
 
 def report_close(process, *args, **kwargs):
     if kwargs.get("timeout") is not None:
@@ -58,7 +60,7 @@ try:
     print(port, owner.pid, keeper_pid, flush=True)
     sys.stdin.readline()
 finally:
-    with patch.object(subprocess.Popen, "wait", report_close):
+    with patch.object(ManagedProcess, "wait", report_close):
         owner.close()
 if keeper_control is not None:
     with keeper_control:
@@ -110,7 +112,6 @@ class SharedStaffOwnerTests(unittest.TestCase):
             **config_environment(self.root / "config"),
             "HOME": str(self.root),
             "PATH": os.defpath,
-            "STAFF_CONFIG": str(self.root / "config/staff.conf"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "STAFF_TEST_CHECKOUT": str(CHECKOUT),
             "STAFF_TEST_OWNER_FILE": str(self.root / "staff.json"),
@@ -286,6 +287,22 @@ parent = fixtures.unit_membership("fixture-showrunner", "fixture-unit")
 
 
 class FixtureAccountTests(unittest.TestCase):
+    def test_staff_settings_select_the_fixture_or_the_live_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        configuration = root / "fixture"
+        _ = write_config_fixture(configuration / "staff.conf", "remote_seconds=5\n")
+        _ = write_config_fixture(root / ".claude/config/staff.conf", "remote_seconds=7\n")
+        with (mock.patch.dict(os.environ, {"HOME": str(root), "CONF_DIR": str(configuration)}),
+              mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 255, "", "")) as run):
+            with self.assertRaises(staff.StaffUnreadable):
+                _ = staff.authority_snapshot()
+            self.assertEqual(run.call_args.kwargs["timeout"], 5)
+            del os.environ["CONF_DIR"]
+            with self.assertRaises(staff.StaffUnreadable):
+                _ = staff.authority_snapshot()
+            self.assertEqual(run.call_args.kwargs["timeout"], 7)
+
     def run_fixture(self, body: str, family: str, selection: str = "real") -> None:
         with tempfile.TemporaryDirectory() as temporary:
             environment = {key: value for key, value in os.environ.items()

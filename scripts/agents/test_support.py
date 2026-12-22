@@ -20,7 +20,8 @@ from unittest.mock import patch
 from scripts.agents import remote
 from scripts.agents import remote_control
 from scripts.agents import restart
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader
+from scripts.lib.fsync_test_support import fsync_skipped
 from scripts.agents import restart_support
 from scripts.message import sessions
 from scripts.agents.unit_staff_test_support import isolated_parents
@@ -77,7 +78,7 @@ def empty_session_registry(test: unittest.TestCase, directory: Path) -> None:
 def linux_process_fixture(test: unittest.TestCase) -> None:
     """Select the platform modeled by proc trees and systemd stand-ins."""
     _ = cast(object, test.enterContext(patch.object(sys, "platform", "linux")))
-    _ = cast(object, test.enterContext(patch.object(herdr, "_PLATFORM", "linux")))
+    _ = cast(object, test.enterContext(patch.object(pane_reader, "_PLATFORM", "linux")))
 
 
 # One test past this prints every thread's stack and ends the run. A conductor loop that never
@@ -96,6 +97,8 @@ class ShutdownTestCase(unittest.TestCase):
         _ = self.enterContext(redirect_stdout(io.StringIO()))
         _ = self.enterContext(redirect_stderr(io.StringIO()))
         _ = self.enterContext(isolated_parents())
+        # Fixture files live in temporary folders, so a disk sync only spends time under the time limit.
+        _ = self.enterContext(fsync_skipped())
         faulthandler.dump_traceback_later(TEST_TIME_LIMIT_SECONDS, exit=True, file=2)
         self.addCleanup(faulthandler.cancel_dump_traceback_later)
         registry = Path(self.enterContext(tempfile.TemporaryDirectory())) / "sessions"

@@ -55,10 +55,12 @@ class PrunePhaseNotesTests(unittest.TestCase):
         write_text_atomic(alpha / ".unit.toml", 'plan = "docs/alpha.md"\nresponsibilities = []\n')
         doc = checkout / f"docs/{name}-production.md"
         doc.parent.mkdir(parents=True)
+        _ = subprocess.run(["git", "-C", str(checkout), "init", "--quiet", "-b", "production"],
+                           capture_output=True, check=True)
         _ = doc.write_text("\n".join((
             f"# Production — {name}", "", "## Production Context", "",
-            "- **Merge branch:** `production`", f"- **Showrunner checkout:** `{checkout}`",
-            "- **Log:** `production.log`", "",
+            "- **Merge branch:** `production`",
+            "",
         )), encoding="utf-8")
         self.timer(name, doc)
         unit = unit_membership(name, "alpha")
@@ -102,6 +104,23 @@ class PrunePhaseNotesTests(unittest.TestCase):
         self.assertFalse(retired.exists())
         self.assertTrue((self.root / "vault/archive/natedev/example/beta.md").exists())
         self.assertTrue(other.exists())
+
+    def test_test_showrunner_timer_keeps_the_active_note_and_archives_the_retired_note(self) -> None:
+        name = "i1716-pilot-showrunner"
+        doc = self.production(name)
+        owner = staff.snapshot().by_doc(remote.local_machine(), doc)
+        self.assertEqual(owner and owner.kind, "test_showrunner")
+        self.assertEqual(unit_membership(name, "alpha").kind, "test_unit")
+        self.assertEqual(unit_membership(name, "beta").kind, "test_unit")
+        active = self.planted("alpha", name)
+        retired = self.planted("beta", name)
+
+        result = self.run_script()
+
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertTrue(active.exists())
+        self.assertFalse(retired.exists())
+        self.assertTrue((self.root / "vault/archive/natedev" / name / "beta.md").exists())
 
     def test_a_production_that_fails_is_reported_and_the_next_is_still_pruned(self) -> None:
         self.timer("aaa-broken", self.root / "missing/aaa-broken-production.md")

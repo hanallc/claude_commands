@@ -8,6 +8,7 @@ import re
 import signal
 import stat
 import subprocess
+import sys
 import tomllib
 import urllib.request
 from collections.abc import Callable
@@ -15,20 +16,22 @@ from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO, Literal, TypedDict, cast
 
+from scripts.alerts import switch
 from scripts.buildlog import store
 from scripts.message import send_budget
 from scripts.lib import process_group
 
 from scripts.build_hold import override_guard
 from scripts.copies import copies
-from scripts.lib import cargo_output, conf, conf_reads, scratch
+from scripts.lib import cargo_output, conf, scratch
 from scripts.notify import review
 from scripts.notify.push_texts import RenderedPush
+from scripts.production import session_staff
+from scripts.production.production_doc import Refusal
 
 CHANNEL_URL = "https://static.rust-lang.org/dist/channel-rust-stable.toml"
 HANA = Path.home() / "rust/hana"
 HOLD_DIR = Path.home() / ".local/state/build-hold"
-LINT_CONFIG = Path(__file__).resolve().parents[2] / "config/lint.conf"
 TRIAL_HEADROOM_GIB = 50
 GIB = 2**30
 
@@ -100,8 +103,13 @@ def fetch_channel_file() -> bytes:
 
 
 def pinned_version() -> str | None:
+    try:
+        hana = session_staff.showrunner_git(session_staff.local_showrunner_document("hana"))
+    except Refusal as error:
+        print(f"rust release: {error}", file=sys.stderr)
+        return None
     result = subprocess.run(
-        ["git", "-C", str(HANA), "show", "origin/init/catalyst:rust-toolchain.toml"],
+        ["git", "-C", str(hana.folder), "show", f"refs/remotes/origin/{hana.branch}:rust-toolchain.toml"],
         capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL,
     )
     if result.returncode != 0:
@@ -170,9 +178,16 @@ def cargo_building() -> bool:
     return bool(result.stdout.strip()) or result.returncode not in (0, 1)
 
 
+# The Rust release row on the Alerts page (scripts/alerts/registry.py).
+RUST_RELEASE_ALERT = 19
+
+
 def send_release_text(push: RenderedPush) -> bool:
+    """Push the release check result. A switched-off alert counts as sent."""
     from scripts.notify.push_texts import user_send_argv
 
+    if not switch.allowed(RUST_RELEASE_ALERT):
+        return True
     command = user_send_argv(push)
     result = subprocess.run(command, capture_output=True, text=True,
                             timeout=send_budget.user_seconds(review.user_send_seconds()), stdin=subprocess.DEVNULL)
@@ -202,24 +217,12 @@ def mapping(value: object) -> dict[str, object]:
 
 
 def free_floor_gib() -> float:
-    values: dict[str, str] = {}
     try:
-        contents = conf_reads.read_text(LINT_CONFIG)
-        for raw in contents.splitlines():
-            line = raw.split("#", 1)[0].strip()
-            if line and not (line.startswith("[") and line.endswith("]")) and "=" in line:
-                key, _, value = line.partition("=")
-                _ = values.setdefault(key.strip(), value.strip())
-    except OSError:
-        return 0
-    selected = f"sweep_free_floor_gib.{conf.local_host_key_name()}"
-    if selected not in values:
-        selected = "sweep_free_floor_gib"
-    raw = conf_reads.trace_values(LINT_CONFIG, contents, values).get(selected, "0")
-    try:
-        return max(0.0, float(raw))
+        key = "sweep_free_floor_gib"
+        floor = conf.read("lint").values(key).get(key)
+        return 0.0 if floor is None else max(0.0, float(conf.decimal(floor)))
     except ValueError:
-        return 0
+        return 0.0
 
 
 def waiting_reason(held: Callable[[], bool], building: Callable[[], bool], free_gib: Callable[[], float]) -> str:
@@ -365,14 +368,17 @@ def trial_release(version: str, run_command: RunCommand, held: Callable[[], bool
                                       "--component", "clippy", "--component", "rustc-dev"], None, env, 1800)
         if toolchain.returncode:
             return failed(first_error(toolchain))
-        revision = run("revision", ["git", "-C", str(HANA), "rev-parse", "origin/init/catalyst"], None, env, 30)
+        step = "revision"
+        hana = session_staff.showrunner_git(session_staff.local_showrunner_document("hana"))
+        revision = run("revision", ["git", "-C", str(hana.folder), "rev-parse",
+                                    f"refs/remotes/origin/{hana.branch}"], None, env, 30)
         if revision.returncode:
             return failed(first_error(revision))
         step = "checkout"
         if held():
             raise TrialDeferred("build hold active")
         # The raw Cargo commands are OtherCommand and have no first queue step.
-        with copies.standing("toolchain-trial", HANA, copies.CommittedSource(revision.stdout.strip()), step="toolchain-trial") as checkout:
+        with copies.standing("toolchain-trial", hana.repository, copies.CommittedSource(revision.stdout.strip()), step="toolchain-trial") as checkout:
             _ = scratch.save_cargo_outputs(checkout)
             clippy_env = env | {
                 "CARGO_INCREMENTAL": "0", "CARGO_TARGET_DIR": str(checkout / "target"),
@@ -394,7 +400,7 @@ def trial_release(version: str, run_command: RunCommand, held: Callable[[], bool
                     "mend_builds": mend.returncode == 0, "target_gib": target_gib, "mend_target_gib": mend_target_gib}
     except TrialDeferred as error:
         return {"status": "waiting", "version": version, "reason": str(error)}
-    except (copies.CopyError, OSError, subprocess.SubprocessError) as error:
+    except (copies.CopyError, OSError, Refusal, subprocess.SubprocessError) as error:
         return failed(str(error).splitlines()[0])
 
 

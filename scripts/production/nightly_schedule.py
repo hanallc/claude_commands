@@ -7,13 +7,16 @@ import subprocess
 
 from scripts.lib.user_zone import user_zone
 
+# The nixos module claude-nightly.nix defines this timer and its service.
+NIGHTLY_UNIT = "claude-nightly"
+
 
 def nightly_next_run() -> str:
     """Read the next timer start and show it in the user's time zone."""
     environment = {key: value for key, value in os.environ.items() if key != "TZ"} | {"LC_ALL": "C"}
     try:
         timer = subprocess.run(["systemctl", "--user", "--timestamp=unix", "show",
-            "--property=NextElapseUSecRealtime,TimersCalendar", "claude-nightly.timer"],
+            "--property=NextElapseUSecRealtime,TimersCalendar", f"{NIGHTLY_UNIT}.timer"],
             capture_output=True, text=True, check=True, timeout=5, env=environment)
         properties = dict(line.split("=", 1) for line in timer.stdout.splitlines() if "=" in line)
         now = datetime.now(UTC)

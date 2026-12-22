@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import select
 import shutil
 import sqlite3
 import subprocess
 import sys
 import unittest
 from unittest import mock
-from contextlib import AbstractContextManager, closing
+from collections.abc import Generator
+from contextlib import AbstractContextManager, closing, contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import cast, final, override
+from uuid import uuid4
 
 from scripts.usage.collect_test_support import (
     CODEX_ACTIVITIES,
@@ -24,20 +30,18 @@ from scripts.usage.collect_test_support import (
     CHILD,
     COLLISION,
     CollectorFixture as CollectorFixture,
-    FAILING_WATCH as FAILING_WATCH,
     FIXTURES as FIXTURES,
-    MacRun as MacRun,
-    MacStreamReport as MacStreamReport,
     READABLE_SESSION,
     REPOSITORY as REPOSITORY,
     SESSION,
-    SNAPSHOT_COMMIT_SCRIPT as SNAPSHOT_COMMIT_SCRIPT,
-    SshBehavior as SshBehavior,
     THREAD,
 )
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
+from scripts.production import staff
 from scripts.production.staff_test_support import isolated_source_readers, isolated_staff_file, source_environment
+from scripts.usage import collect, outcomes, usage_report
 
 
 @final
@@ -51,11 +55,389 @@ class CollectTests(CollectorFixture):
         _ = self.enterContext(isolated_source_readers())
         _ = (self.root / "staff.json").write_text('{"schema": 2, "rows": []}\n')
 
+    def test_no_arguments_leave_the_store_absent_and_explain_collection_on_request(self) -> None:
+        self.install_ssh_guard()
+        command, environment = self.collector_invocation(db=self.db_path)
+        result = subprocess.run(command[:2], cwd=REPOSITORY, env=environment, capture_output=True,
+                                text=True, check=False, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "usage collect: the usage reports collect on request; this start does nothing\n")
+        self.assertEqual(result.stderr, "")
+        self.assertFalse(self.db_path.exists())
+        self.assertFalse((self.root / "ssh-called").exists())
+
+    @contextmanager
+    def default_sources(self) -> Generator[None]:
+        environment = self.default_store_environment()
+        home = Path(environment["HOME"])
+        for name, source in ((".claude/projects", self.claude_root), (".codex/sessions", self.codex_root)):
+            target = home / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(source)
+        (self.state / "agents.jsonl").symlink_to(self.agents_path)
+        paths = outcomes.LocalOutcomeSources(self.root / "readings.jsonl", self.root / "baseline-readings.jsonl",
+                                            self.root / "account-roles.jsonl", self.root / "fixture-repository",
+                                            self.root / "production-docs")
+        with (mock.patch.dict(os.environ, environment), mock.patch.object(outcomes, "default_paths", return_value=paths)):
+            self.assertEqual(collect.store_path().resolve(), self.db_path.resolve())
+            yield
+
+    def test_collect_now_writes_default_turns_and_keeps_source_lines_off_stdout(self) -> None:
+        with self.default_sources(), redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            collect.collect_now()
+        self.assertEqual(errors.getvalue(), "usage: collecting new usage data first\n")
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(self.all_values(self.rows("SELECT kind, COUNT(*) FROM turns GROUP BY kind ORDER BY kind")),
+                         [("session", 4), ("subagent", 2), ("thread", 4)])
+
+    def test_report_waits_for_the_pass_lock_then_reads_the_new_turn(self) -> None:
+        with self.default_sources(), ForkChildren() as children:
+            reader, writer = children.pipe()
+
+            def report() -> int:
+                with os.fdopen(writer, "w", buffering=1) as messages, redirect_stderr(messages):
+                    return usage_report.main(("output_tokens", "--by", "family", "--zone", "UTC",
+                                              "--since", "2026-10-10T21:37:42Z", "--until", "2026-10-10T21:37:43Z",
+                                              "--production-docs", str(self.root / "production-docs")))
+
+            with self.held_pass_lock() as release_fd:
+                child = children.start(report, pass_fds=(writer,), close_fds=(release_fd,))
+                ready, _, _ = select.select([reader], [], [], TEST_HANG_GUARD_SECS)
+                self.assertTrue(ready, "The report did not start collection")
+                self.assertEqual(os.read(reader, 4096), b"usage: collecting new usage data first\n")
+                with self.assertRaises(TimeoutError):
+                    _ = child.result(timeout=0.2)
+                self.assertFalse(self.db_path.exists())
+                self.append_bytes(self.source_path("claude"), self.claude_line("while-locked", 42))
+            result = child.result()
+            self.assertEqual(result.returncode, 0, result.stderr + os.read(reader, 4096).decode())
+            self.assertIn("| claude | 43 | 1 | 43 |", result.stdout)
+
     def test_collector_cli_keeps_durable_commits_by_default(self) -> None:
         self.assert_cli_durability([], "PRAGMA synchronous=FULL")
 
     def test_collector_cli_can_disable_sync_for_disposable_ledgers(self) -> None:
         self.assert_cli_durability(["--durability", "off"], "PRAGMA synchronous=OFF")
+
+    def test_local_job_receipt_seals_overlapping_native_turns_and_rebuilds_after_cleanup(self) -> None:
+        native = str(uuid4())
+        job_id = f"i1716-{native[:8]}-4-designer"
+        start = datetime.fromisoformat("2026-10-10T21:36:00+00:00")
+        job = collect.DocumentUsageJob(job_id, "natedev", "designer", "claude", native, start)
+        source = self.claude_root / "project" / f"{native}.jsonl"
+        usage: dict[str, object] = {"input_tokens": 11, "output_tokens": 13, "cache_read_input_tokens": 17,
+                                   "cache_creation_input_tokens": 12, "cache_creation": {
+                                       "ephemeral_5m_input_tokens": 5, "ephemeral_1h_input_tokens": 7}}
+        records = [{"type": "assistant", "timestamp": f"2026-10-10T21:37:0{count}Z", "requestId": f"q-{count}",
+                    "message": {"id": f"{native}-{count}", "model": "claude-opus-4-6", "usage": usage,
+                                "content": [{"type": "text", "text": "private fixture prompt or reply"}]}}
+                   for count in range(2)]
+        _ = source.write_text("".join(json.dumps(record) + "\n" for record in records))
+        turns = tuple(turn for turn in collect.read_file("natedev", source, "claude", 0) if isinstance(turn, collect.Turn))
+        self.assertEqual(len(turns), 2)
+        folder = self.state / "document-usage"
+        complete = collect.CompleteJobUsage()
+        gap = collect.UnmeasuredJobInterval(turns[0].at, turns[1].at)
+        first = collect.write_job_usage(job, collect.JobUsageOutcome.PENDING, gap, turns[:1], folder=folder)
+        self.assertEqual(first.capture, gap)
+        filename = folder / collect.job_receipt_name(job_id)
+        stale = filename.read_bytes()
+        self.assertNotIn(b"private fixture prompt or reply", stale)
+        _ = self.collect()
+        self.assertEqual(self.values(self.turns("claude", native), "role"), [("designer",), (None,)])
+        self.assertEqual(self.values(self.rows("SELECT capture, outcome FROM document_usage_jobs"), "capture", "outcome"),
+                         [("unmeasured", "pending")])
+        with mock.patch("scripts.lib.atomic_file.write_text_atomic", side_effect=OSError("fixture write interrupted")):
+            with self.assertRaisesRegex(OSError, "fixture write interrupted"):
+                _ = collect.write_job_usage(job, collect.JobUsageOutcome.COMPLETED, complete, turns, folder=folder)
+        self.assertEqual(collect.read_job_usage(job_id, folder=folder), first)
+        sealed = collect.write_job_usage(job, collect.JobUsageOutcome.COMPLETED, complete, (*turns, *turns), folder=folder)
+        self.assertEqual(sealed.capture, complete)
+        self.assertEqual(len(sealed.turns), 2)
+        self.assertEqual(collect.write_job_usage(job, collect.JobUsageOutcome.PENDING, gap, (), folder=folder), sealed)
+        contents = filename.read_bytes()
+        _ = self.collect()
+        _ = filename.write_bytes(stale)
+        _ = self.collect()
+        self.assertEqual(self.values(self.rows("SELECT capture, outcome FROM document_usage_jobs"), "capture", "outcome"),
+                         [("complete", "completed")])
+        _ = filename.write_bytes(contents)
+        columns = "input", "cache_write_5m", "cache_write_1h", "cache_read", "output", "role", "attribution"
+        expected = [(11, 5, 7, 17, 13, "designer", "recorded")] * 2
+        self.assertEqual(self.values(self.turns("claude", native), *columns), expected)
+        source.unlink()
+        self.db_path.unlink()
+        _ = self.collect()
+        self.assertEqual(self.values(self.turns("claude", native), *columns), expected)
+        self.assertEqual(self.rows("SELECT count(*) FROM document_usage_turns WHERE job_id = ?", (job_id,))[0][0], 2)
+        sessions = self.rows("SELECT agent_id FROM attribution_inputs WHERE machine = 'natedev' " +
+                             "AND family = 'claude' AND parent_id = '' AND agent_id = ?", (native,))
+        self.assertEqual(self.values(sessions, "agent_id"), [(native,)])
+
+    def test_delayed_producer_receipt_changes_only_turns_at_or_after_the_start(self) -> None:
+        producer = staff.StaffId(str(uuid4()))
+        native = staff.StaffId(str(uuid4()))
+        live_id = staff.StaffId(str(uuid4()))
+        live_native = staff.StaffId(str(uuid4()))
+        source = self.claude_root / "project" / f"{native}.jsonl"
+        _ = source.write_bytes(self.claude_line(f"{native}-before", 0) + self.claude_line(f"{native}-after", 2)
+                               + self.claude_line(f"{native}-after-reassignment", 4))
+        live_source = source.with_name(f"{live_native}.jsonl")
+        _ = live_source.write_bytes(self.claude_line(f"{live_native}-after", 2))
+        start = datetime.fromisoformat("2026-10-10T21:37:01+00:00")
+        ledger = {"id": native, "role": "interactive", "at": "2026-10-10T21:36:00+00:00"}
+        with self.agents_path.open("a", encoding="utf-8") as output:
+            _ = output.write(json.dumps(ledger) + "\n")
+            _ = output.write(json.dumps({**ledger, "at": "2026-10-10T21:37:03+00:00"}) + "\n")
+            _ = output.write(json.dumps({**ledger, "id": live_native}) + "\n")
+        _ = self.collect()
+        self.assertEqual(self.values(self.turns("claude", native), "role"), [("interactive",)] * 3)
+        receipt = staff.OwnerReceipt(producer, native, "claude", "natedev", start)
+        row = staff.StaffRow(producer, "test_producer", f"i1716-{producer[:8]}-4-producer", staff.StaffRoot(),
+                             current_session=native, owner_receipts=(receipt,),
+                             ownership=staff.RecordedOwnership(1, "claude", "natedev"))
+        live = staff.StaffRow(live_id, "producer", "live-legacy-producer", staff.StaffRoot(), current_session=live_native,
+                              owner_receipts=(staff.OwnerReceipt(live_id, live_native, "claude", "natedev", start),),
+                              ownership=staff.RecordedOwnership(1, "claude", "natedev"))
+        _ = (self.root / "staff.json").write_text(staff.StaffSnapshot((row, live)).encode())
+        for _ in range(2):
+            _ = self.collect()
+            self.assertEqual(self.values(self.turns("claude", native), "role", "attribution"),
+                             [("interactive", "recorded"), ("producer", "recorded"), ("interactive", "recorded")])
+            self.assertEqual(self.values(self.turns("claude", live_native), "role", "attribution"),
+                             [("interactive", "recorded")])
+            self.assertEqual(self.values(self.rows("SELECT at FROM producer_usage_starts"), "at"), [(start.isoformat(),)])
+
+    def record_codex_test_sessions(self, *native_ids: str) -> None:
+        rows: list[staff.StaffRow] = []
+        for native in native_ids:
+            member = staff.StaffId(str(uuid4()))
+            rows.append(staff.StaffRow(member, "test_producer", f"i1716-{member[:8]}-4-producer", staff.StaffRoot(),
+                                       current_session=staff.StaffId(native),
+                                       ownership=staff.RecordedOwnership(1, "codex", "natedev")))
+        _ = (self.root / "staff.json").write_text(staff.StaffSnapshot(tuple(rows)).encode())
+
+    def test_live_codex_collects_each_hard_link_and_keeps_the_main_cursor(self) -> None:
+        native = staff.StaffId(str(uuid4()))
+        row = staff.StaffRow(native, "producer", "live-producer", staff.StaffRoot(), current_session=native,
+                             ownership=staff.RecordedOwnership(1, "codex", "natedev"))
+        _ = (self.root / "staff.json").write_text(staff.StaffSnapshot((row,)).encode())
+        source = self.source_path("codex").with_name("rollout-live.jsonl")
+        offset, _ = self.write_codex_session(source, native)
+        alias = source.with_name("rollout-live-link.jsonl")
+        alias.hardlink_to(source)
+
+        _ = self.collect()
+
+        turns = self.rows("SELECT turn_key FROM turns WHERE agent_id = ? ORDER BY turn_key", (native,))
+        self.assertEqual(self.all_values(turns), [(f"{path.name}:{offset}",) for path in sorted((source, alias))])
+        contexts = self.rows("SELECT context FROM cursors WHERE path IN (?, ?)", (str(source), str(alias)))
+        self.assertEqual(len(contexts), 2)
+        for context in contexts:
+            self.assertNotIn("codex_opening_digest", cast(str, context[0]))
+        _ = self.collect()
+        self.assertEqual(self.all_values(self.rows("SELECT context FROM cursors WHERE path IN (?, ?)",
+                                                   (str(source), str(alias)))), self.all_values(contexts))
+
+    def test_live_claude_keeps_both_paths_to_the_same_file(self) -> None:
+        native, alias_id = (str(uuid4()) for _ in range(2))
+        source = self.claude_root / "project" / f"{native}.jsonl"
+        _ = source.write_bytes(self.claude_line(native, 2))
+        alias = source.with_name(f"{alias_id}.jsonl")
+        alias.hardlink_to(source)
+
+        _ = self.collect()
+
+        cursor_paths = self.rows("SELECT path FROM cursors WHERE path IN (?, ?) ORDER BY path", (str(source), str(alias)))
+        self.assertEqual(self.all_values(cursor_paths), [(str(path),) for path in sorted((source, alias))])
+        turns = self.rows("SELECT agent_id FROM turns WHERE agent_id IN (?, ?)", (native, alias_id))
+        self.assertEqual(len(turns), 1)
+
+    def test_codex_hard_link_keeps_the_saved_turn_key_after_path_replacement(self) -> None:
+        shutil.rmtree(self.codex_root)
+        replacement = str(uuid4())
+        self.record_codex_test_sessions(THREAD, replacement)
+        source = self.codex_root / "2026/10/10/rollout-first.jsonl"
+        offset, _ = self.write_codex_session(source)
+        self.assert_source_additions(self.collect(), "codex", 1)
+        alias = source.with_name("rollout-earlier.jsonl")
+        alias.hardlink_to(source)
+        self.assert_source_additions(self.collect(), "codex", 0)
+        self.assertEqual(self.values(self.turns("codex", THREAD), "turn_key"), [(f"{source.name}:{offset}",)])
+        held_alias = alias.rename(alias.with_suffix(".held"))
+        source.unlink()
+        replacement_offset, _ = self.write_codex_session(source, replacement)
+        self.assert_source_additions(self.collect(), "codex", 1)
+        self.assertEqual(self.values(self.turns("codex", THREAD), "turn_key"), [(f"{source.name}:{offset}",)])
+        self.assertEqual(self.values(self.turns("codex", replacement), "turn_key"),
+                         [(f"{source.name}:{replacement_offset}",)])
+        _ = held_alias.rename(alias)
+        second_offset = alias.stat().st_size
+        token_line = alias.read_bytes().splitlines(keepends=True)[2]
+        self.append_bytes(alias, token_line.replace(b"21:34:59Z", b"21:35:05Z"))
+        self.assert_source_additions(self.collect(), "codex", 1)
+        self.assertEqual(self.values(self.turns("codex", THREAD), "turn_key"),
+                         [(f"{source.name}:{offset}",), (f"{source.name}:{second_offset}",)])
+
+    def test_codex_inode_reuse_keeps_the_new_rollout_key_and_job_link(self) -> None:
+        # Put the different thread IDs after the former digest limit.
+        padding = b" " * 4096
+        native = str(uuid4())
+        self.record_codex_test_sessions(THREAD, native)
+        source = self.source_path("codex").with_name("rollout-deleted.jsonl")
+        _ = self.write_codex_session(source)
+        _ = source.write_bytes(padding + source.read_bytes())
+        _ = self.collect()
+        source.unlink()
+        replacement = source.with_name("rollout-new-job.jsonl")
+        offset, _ = self.write_codex_session(replacement, native)
+        _ = replacement.write_bytes(padding + replacement.read_bytes())
+        stat = replacement.stat()
+        with closing(sqlite3.connect(self.db_path)) as database, database:
+            # Simulate inode reuse without depending on the file system allocator.
+            _ = database.execute("UPDATE cursors SET context = json_set(context, '$.identity', json_array(?, ?)) " +
+                                 "WHERE machine = 'natedev' AND path = ?", (stat.st_dev, stat.st_ino, str(source)))
+        start = datetime.fromisoformat("2026-10-10T21:34:57+00:00")
+        job = collect.DocumentUsageJob(f"i1716-{native[:8]}-4-reviewer", "natedev", "reviewer", "codex", native, start)
+        turns = tuple(turn for turn in collect.read_file(job.host, replacement, job.family, 0)
+                      if isinstance(turn, collect.Turn))
+        _ = collect.write_job_usage(job, collect.JobUsageOutcome.COMPLETED, collect.CompleteJobUsage(),
+                                    turns, folder=self.state / "document-usage")
+        self.assertIn("document_jobs: 0 turns added; ready", self.collect())
+        key = f"{replacement.name}:{offset + len(padding)}"
+        self.assertEqual(self.values(self.turns("codex", native), "turn_key", "role"), [(key, "reviewer")])
+        linked = self.rows("SELECT turn_key FROM document_usage_turns WHERE job_id = ?", (job.job_id,))
+        self.assertEqual(self.all_values(linked), [(key,)])
+
+    def test_job_gap_survives_narrow_and_overlapping_replays_and_a_rebuild(self) -> None:
+        native = str(uuid4())
+        start = datetime.fromisoformat("2026-10-10T21:00:00+00:00")
+        job = collect.DocumentUsageJob(f"i1716-{native[:8]}-4-designer", "natedev", "designer", "claude", native, start)
+        wide = collect.UnmeasuredJobInterval(start + timedelta(minutes=15), start + timedelta(hours=2))
+        narrow = collect.UnmeasuredJobInterval(wide.since + timedelta(minutes=15), wide.until - timedelta(minutes=15))
+        earlier = collect.UnmeasuredJobInterval(start, start + timedelta(minutes=45))
+        outcome = collect.JobUsageOutcome.INTERRUPTED
+        folder = self.state / "document-usage"
+        saved = collect.write_job_usage(job, outcome, wide, (), folder=folder)
+        self.assertEqual(collect.write_job_usage(job, outcome, narrow, (), folder=folder).capture, wide)
+        self.assertEqual(collect.write_job_usage(job, outcome, collect.CompleteJobUsage(), (), folder=folder).capture,
+                         wide)
+        _ = self.collect()
+        receipt_path = folder / collect.job_receipt_name(job.job_id)
+        for incoming in (narrow, earlier):
+            record = collect.encode_job_usage(replace(saved, capture=incoming))
+            _ = receipt_path.write_text(json.dumps(record))
+            _ = self.collect()
+        gap_query = "SELECT unmeasured_since, unmeasured_until FROM document_usage_jobs WHERE job_id = ?"
+        bounds = [(start.isoformat(), wide.until.isoformat())]
+        self.assertEqual(self.all_values(self.rows(gap_query, (job.job_id,))), bounds)
+
+        def report_gap() -> str:
+            with redirect_stdout(io.StringIO()) as output, mock.patch.object(
+                    staff, "snapshot", return_value=staff.StaffSnapshot(())):
+                self.assertEqual(usage_report.main(("input_tokens", "--by", "job", "--zone", "UTC",
+                                                    "--db", str(self.db_path), "--production-docs",
+                                                    str(self.root / "production-docs"))), 0)
+            return next(line for line in output.getvalue().splitlines() if line.startswith(f"| {job.job_id} |"))
+
+        existing_report = report_gap()
+        self.assertEqual(collect.write_job_usage(job, outcome, wide, (), folder=folder).capture,
+                         collect.UnmeasuredJobInterval(start, wide.until))
+        self.db_path.unlink()
+        _ = self.collect()
+        self.assertEqual(self.all_values(self.rows(gap_query, (job.job_id,))), bounds)
+        self.assertEqual(report_gap(), existing_report)
+
+    def test_claude_job_links_to_a_shared_native_turn(self) -> None:
+        job_native, scanned_native = str(uuid4()), str(uuid4())
+        start = datetime.fromisoformat("2026-10-10T21:36:00+00:00")
+        job = collect.DocumentUsageJob(f"i1716-{job_native[:8]}-4-designer", "natedev", "designer",
+                                       "claude", job_native, start)
+        log = self.claude_line(job_native, 2)
+        scanned_source = self.claude_root / "project" / f"{scanned_native}.jsonl"
+        _ = scanned_source.write_bytes(log)
+        job_source = scanned_source.with_name(f"{job_native}.jsonl")
+        _ = job_source.write_bytes(log)
+        turns = tuple(turn for turn in collect.read_file(job.host, job_source, job.family, 0)
+                      if isinstance(turn, collect.Turn))
+        job_source.unlink()
+        _ = self.collect()
+        _ = collect.write_job_usage(job, collect.JobUsageOutcome.COMPLETED, collect.CompleteJobUsage(),
+                                    turns, folder=self.state / "document-usage")
+        self.assertIn("document_jobs: 0 turns added; ready", self.collect())
+        linked = self.rows("SELECT agent_id, turn_key FROM document_usage_turns WHERE job_id = ?", (job.job_id,))
+        self.assertEqual(self.all_values(linked), [(scanned_native, turns[0].key)])
+        counted = self.rows("SELECT agent_id, role, input, output FROM turns WHERE turn_key = ?", (turns[0].key,))
+        self.assertEqual(self.all_values(counted), [(scanned_native, "designer", 1, 3)])
+
+    def test_codex_job_report_by_model_matches_in_both_import_orders(self) -> None:
+        native = str(uuid4())
+        start = datetime.fromisoformat("2026-10-10T21:34:57+00:00")
+        job = collect.DocumentUsageJob(f"i1716-{native[:8]}-4-reviewer", "natedev", "reviewer", "codex", native, start)
+        source = self.source_path("codex").with_name("rollout-job.jsonl")
+        _ = self.write_codex_session(source, native)
+        opening, context, token_count, edit = source.read_bytes().splitlines(keepends=True)
+        log = opening + context + edit.replace(b"21:35:01Z", b"21:34:58Z") + token_count
+        _ = source.write_bytes(log)
+        counts = collect.RawTokens(21, 0, 0, 15, 7)
+        turns = tuple(replace(turn, tokens=counts, model=collect.ModelNotReported(), effort=collect.EffortNotReported())
+                      for turn in collect.read_file(job.host, source, job.family, 0)
+                      if isinstance(turn, collect.Turn))
+        folder = self.state / "document-usage"
+        receipt_path = folder / collect.job_receipt_name(job.job_id)
+        for first in ("transcript", "receipt"):
+            with self.subTest(first=first):
+                if first == "transcript":
+                    _ = self.collect()
+                else:
+                    source.unlink()
+                _ = collect.write_job_usage(job, collect.JobUsageOutcome.COMPLETED, collect.CompleteJobUsage(),
+                                            turns, folder=folder)
+                self.assertIn("document_jobs:", self.collect())
+                if first == "receipt":
+                    _ = source.write_bytes(log)
+                self.assertIn("document_jobs: 0 turns added; ready", self.collect())
+                self.assertEqual(self.values(self.turns("codex", native), *collect.TOKEN_FIELDS, "role",
+                                             "model", "effort", "before_first_edit"),
+                                 [(*collect.token_values(counts), "reviewer", "gpt-5.6-sol", "medium", 0)])
+                self.assertEqual(self.rows("SELECT count(*) FROM document_usage_turns WHERE job_id = ?",
+                                           (job.job_id,))[0][0], 1)
+                with redirect_stdout(io.StringIO()) as output, mock.patch.object(
+                        staff, "snapshot", return_value=staff.StaffSnapshot(())):
+                    self.assertEqual(usage_report.main(("input_tokens", "--by", "model,job", "--exact",
+                                                        "--db", str(self.db_path), "--production-docs",
+                                                        str(self.root / "production-docs"))), 0)
+                job_rows = [line for line in output.getvalue().splitlines() if f"| {job.job_id} |" in line]
+                self.assertEqual(job_rows, [f"| gpt-5.6-sol | {job.job_id} | 21 | 1 | 21 |"])
+                self.db_path.unlink()
+                receipt_path.unlink()
+
+    def test_codex_receipt_uses_a_correction_from_before_the_job_import(self) -> None:
+        native = str(uuid4())
+        start = datetime.fromisoformat("2026-10-10T21:34:57+00:00")
+        job = collect.DocumentUsageJob(f"i1716-{native[:8]}-4-reviewer", "natedev", "reviewer", "codex", native, start)
+        source = self.source_path("codex").with_name("rollout-corrected-job.jsonl")
+        _ = self.write_codex_session(source, native)
+        opening, context, token_count, edit = source.read_bytes().splitlines(keepends=True)
+        edit = edit.replace(b"21:35:01Z", b"21:34:58Z")
+        original = opening + context + edit.replace(b"apply_patch", b"read_blocks") + token_count
+        reported = b'"gpt-5.6-sol"'
+        corrected_context = context.replace(reported, b"null".ljust(len(reported)))
+        corrected = opening + corrected_context + edit + token_count
+        self.assertEqual(len(original), len(corrected))
+        _ = source.write_bytes(original)
+        _ = self.collect()
+        before = "model", "before_first_edit"
+        self.assertEqual(self.values(self.turns("codex", native), *before), [("gpt-5.6-sol", 1)])
+        _ = source.write_bytes(corrected)
+        self.assert_source_additions(self.collect(), "codex", 0)
+        self.assertEqual(self.values(self.turns("codex", native), *before), [("gpt-5.6-sol", 1)])
+        turns = tuple(turn for turn in collect.read_file(job.host, source, job.family, 0)
+                      if isinstance(turn, collect.Turn))
+        _ = collect.write_job_usage(job, collect.JobUsageOutcome.COMPLETED, collect.CompleteJobUsage(),
+                                    turns, folder=self.state / "document-usage")
+        self.assertIn("document_jobs: 0 turns added; ready", self.collect())
+        self.assertEqual(self.values(self.turns("codex", native), *before, "role"), [("unreported", 0, "reviewer")])
 
     def test_compressed_sources_keep_turns_and_offsets(self) -> None:
         _ = self.collect()
@@ -174,9 +556,9 @@ class CollectTests(CollectorFixture):
         for table, before_rows in rows.items():
             self.assertEqual(self.all_values(self.rows('SELECT * FROM "' + table + '"')), before_rows, table)
 
-    def test_new_store_is_stamped_with_the_request_activity_version(self) -> None:
+    def test_new_store_is_stamped_with_the_attribution_inputs_version(self) -> None:
         _ = self.collect()
-        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 10)
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 11)
 
     def test_codex_requests_record_wait_status_and_work(self) -> None:
         self.write_activity_rollout(self.codex_root / "2026/10/10/rollout-activity.jsonl")
@@ -229,7 +611,7 @@ class CollectTests(CollectorFixture):
         output = self.collect()
         self.assert_source_additions(output, "claude", 0)
         self.assert_source_additions(output, "codex", 0)
-        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 10)
+        self.assertEqual(self.rows("PRAGMA user_version")[0][0], 11)
         self.assertEqual([cast(str, row["name"]) for row in self.rows("PRAGMA table_info(turns)")][-2:],
                          ["activity", "wait_action"])
         after = self.rows("SELECT machine, family, agent_id, turn_key, input, output FROM turns "
@@ -243,21 +625,14 @@ class CollectTests(CollectorFixture):
         for family in ("claude", "codex"):
             self.assertEqual(self.cursor(self.source_path(family)), self.source_path(family).stat().st_size)
 
-    def test_waste_watch_failure_leaves_the_pass_successful(self) -> None:
-        result = self.cli_with_watch(FAILING_WATCH)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(result.stderr, "waste_watch: exit 1: fixture watch failure second line\n")
-        self.assertEqual(len(self.rows("SELECT * FROM turns")), 10)
-
     def test_claude_request_keys_keep_the_message_and_request_identity(self) -> None:
         _ = self.collect()
         self.assertEqual([json.loads(cast(str, row["turn_key"])) for row in self.turns("claude", SESSION)],
                          [["message-one", "request-one"], ["message-two", "request-two"],
                           ["message-three", "request-two"], ["message-one", "request-four"]])
 
-    def test_held_pass_lock_exits_without_opening_or_changing_the_store(self) -> None:
-        _ = self.collect()
-        before = self.db_path.read_bytes()
+    @contextmanager
+    def held_pass_lock(self) -> Generator[int]:
         holder = """
 import fcntl
 import sys
@@ -274,25 +649,31 @@ with open(sys.argv[1], 'a') as lock:
             try:
                 assert process.stdout is not None
                 self.assertEqual(process.stdout.readline(), "locked\n")
-                result = self.cli(db=self.db_path)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, "usage collect: another pass is running\n")
-                self.assertEqual(result.stderr, "")
-                self.assertEqual(self.db_path.read_bytes(), before)
-                _ = self.db_path.write_bytes(b"fixture store must not be opened")
-                result = self.cli(db=self.db_path)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, "usage collect: another pass is running\n")
-                self.assertEqual(result.stderr, "")
-                self.assertEqual(self.db_path.read_bytes(), b"fixture store must not be opened")
-                _ = self.db_path.write_bytes(before)
                 assert process.stdin is not None
+                yield process.stdin.fileno()
                 process.stdin.close()
                 self.assertEqual(process.wait(timeout=TEST_HANG_GUARD_SECS), 0)
             finally:
                 if process.poll() is None:
                     process.terminate()
                     _ = process.wait(timeout=TEST_HANG_GUARD_SECS)
+
+    def test_held_pass_lock_exits_without_opening_or_changing_the_store(self) -> None:
+        _ = self.collect()
+        before = self.db_path.read_bytes()
+        with self.held_pass_lock():
+            result = self.cli(db=self.db_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "usage collect: another pass is running\n")
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(self.db_path.read_bytes(), before)
+            _ = self.db_path.write_bytes(b"fixture store must not be opened")
+            result = self.cli(db=self.db_path)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "usage collect: another pass is running\n")
+            self.assertEqual(result.stderr, "")
+            self.assertEqual(self.db_path.read_bytes(), b"fixture store must not be opened")
+            _ = self.db_path.write_bytes(before)
         _ = self.collect()
 
     def test_pass_uses_wal_and_finishes_while_a_reader_holds_its_snapshot(self) -> None:
@@ -916,23 +1297,26 @@ with open(sys.argv[1], 'a') as lock:
         self.assertTrue(result.stderr)
         self.assertEqual(len(self.rows("SELECT * FROM turns")), 10)
 
-    def test_no_mac_never_starts_ssh(self) -> None:
+    def install_ssh_guard(self) -> None:
         binary_directory = self.root / "bin"
         binary_directory.mkdir()
         ssh = binary_directory / "ssh"
         _ = ssh.write_text('#!/bin/sh\n: > "$HOME/ssh-called"\nexit 99\n', encoding="utf-8")
         ssh.chmod(0o700)
+
+    def test_collect_never_starts_ssh(self) -> None:
+        self.install_ssh_guard()
         output = self.collect()
         self.assertFalse((self.root / "ssh-called").exists())
         self.assertEqual({cast(str, row["machine"]) for row in self.rows("SELECT machine FROM turns")}, {"natedev"})
         sources = self.rows("SELECT machine, family, state, last_complete_at FROM turn_sources "
                             + "WHERE family IN ('claude', 'codex') ORDER BY machine, family")
         self.assertEqual(self.values(sources, "machine", "family", "state"), [
-            ("mac", "claude", "skipped"), ("mac", "codex", "skipped"),
             ("natedev", "claude", "ready"), ("natedev", "codex", "ready"),
         ])
-        self.assertEqual(self.values(sources[:2], "last_complete_at"), [(None,), (None,)])
-        self.assertTrue(all(line.endswith("skipped") for line in output.splitlines() if line.startswith("mac ")))
+
+        self.assertTrue(all(row["last_complete_at"] for row in sources))
+        self.assertFalse(any(line.startswith("mac ") for line in output.splitlines()))
 
     def test_weights_apply_on_read_per_model_without_changing_raw_rows(self) -> None:
         _ = self.collect()

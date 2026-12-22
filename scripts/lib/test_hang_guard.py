@@ -15,6 +15,7 @@ import sys
 import threading
 from time import monotonic
 from types import FrameType
+from typing import Never
 
 
 # A real hang must fail well before the gate's 1800-second module limit.
@@ -43,13 +44,15 @@ class ProcessRow:
     process: ProcessStat
     age_seconds: float
     cpu_seconds: float
+    wait_channel: str
+    signals: str
     write_calls: str
     command: str
 
     def line(self) -> str:
         process = self.process
         return (f"{process.pid} {process.parent} {process.group} {process.state} {self.age_seconds:.0f} "
-                f"{self.cpu_seconds:.2f} {self.write_calls} {self.command[:300]}")
+                f"{self.cpu_seconds:.2f} {self.wait_channel} {self.signals} {self.write_calls} {self.command[:300]}")
 
 
 def _read_process_stat(entry: Path) -> ProcessStat:
@@ -89,16 +92,34 @@ def _open_process(entry: Path, owner: ProcessStat) -> Generator[Path]:
         os.close(descriptor)
 
 
+def _signal_masks(entry: Path) -> str:
+    """Name the pending, blocked, ignored and caught signal masks, so a lost signal shows in the tree."""
+    try:
+        status = (entry / "status").read_text(encoding="ascii")
+    except OSError:
+        return "-"
+    masks = {line.split(":")[0]: line.split()[1].lstrip("0") or "0" for line in status.splitlines()
+             if line.startswith(("SigPnd:", "ShdPnd:", "SigBlk:", "SigIgn:", "SigCgt:"))}
+    names = (("pnd", "SigPnd"), ("shd", "ShdPnd"), ("blk", "SigBlk"), ("ign", "SigIgn"), ("cgt", "SigCgt"))
+    return ",".join(f"{short}={masks.get(field, '-')}" for short, field in names)
+
+
 def _process_row(proc: Path, owner: ProcessStat, uptime: float, ticks: int) -> ProcessRow:
     with _open_process(proc / str(owner.pid), owner) as entry:
         command = (entry / "cmdline").read_bytes()
+        try:
+            wait_channel = (entry / "wchan").read_text(encoding="ascii").strip() or "-"
+        except OSError:
+            wait_channel = "-"
+        signals = _signal_masks(entry)
         try:
             io = (entry / "io").read_text(encoding="ascii")
             writes = next((line.split()[1] for line in io.splitlines() if line.startswith("syscw:")), "-")
         except OSError:
             writes = "-"
     text = command.replace(b"\0", b" ").decode(errors="replace").strip()
-    return ProcessRow(owner, uptime - owner.started_ticks / ticks, owner.cpu_ticks / ticks, writes, text or owner.name)
+    return ProcessRow(owner, uptime - owner.started_ticks / ticks, owner.cpu_ticks / ticks, wait_channel, signals,
+                      writes, text or owner.name)
 
 
 def _tree_depths(processes: dict[int, ProcessStat], root: int) -> dict[int, int]:
@@ -116,7 +137,8 @@ def _tree_depths(processes: dict[int, ProcessStat], root: int) -> dict[int, int]
     return tree
 
 
-def _process_tree(name: str) -> str:
+def process_tree(name: str) -> str:
+    """Return process details for the test tree and the groups its descendants lead."""
     proc = PROC_ROOT
     if not (proc / "uptime").is_file():
         return f"{name}: no /proc on this machine, so no process tree"
@@ -125,7 +147,7 @@ def _process_tree(name: str) -> str:
     processes = _process_stats(proc)
     root = os.getpid()
     tree = _tree_depths(processes, root)
-    lines = [f"{name}: process tree at the hang (pid parent pgid state age_s cpu_s syscw command)"]
+    lines = [f"{name}: process tree at the hang (pid parent pgid state age_s cpu_s wchan signals syscw command)"]
     verified: set[int] = set()
     for pid, depth in tree.items():
         owner = processes[pid]
@@ -159,11 +181,26 @@ def _process_tree(name: str) -> str:
 
 def write_process_tree(name: str) -> None:
     """Write process details for the test tree and the groups its descendants lead."""
-    print(_process_tree(name), file=sys.stderr, flush=True)
+    print(process_tree(name), file=sys.stderr, flush=True)
 
 
 class FixtureHang(BaseException):
     """Escape product recovery handlers when synchronous fixture work hangs."""
+
+
+@dataclass(frozen=True)
+class _HangGuardAlarm:
+    name: str
+
+    def __call__(self, _signum: int, frame: FrameType | None) -> Never:
+        site = (f" at {frame.f_code.co_filename}:{frame.f_lineno} ({frame.f_code.co_name})"
+                if frame is not None else "")
+        failure = FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}")
+        # Add the process tree to the exception so a full stderr pipe cannot block the handler.
+        try:
+            failure.add_note(process_tree(self.name))
+        finally:
+            raise failure from None
 
 
 @dataclass
@@ -202,25 +239,27 @@ class LauncherHangGuard:
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("synchronous hang protection requires the main test thread")
 
-        def expired(_signum: int, _frame: FrameType | None) -> None:
-            # Product recovery also catches Exception. The one-shot alarm must
-            # escape that boundary so recovery cannot silently consume it.
-            site = (f" at {_frame.f_code.co_filename}:{_frame.f_lineno} ({_frame.f_code.co_name})"
-                    if _frame is not None else "")
-            failure = FixtureHang(f"{self.name}: synchronous fixture hang guard expired{site}")
-            # The traceback reports the diagnostic. The handler does not write to stderr.
-            try:
-                failure.add_note(_process_tree(self.name))
-            finally:
-                raise failure from None
+        remaining = self.remaining()
+        outer_remaining, _ = signal.getitimer(signal.ITIMER_REAL)
+        if 0 < outer_remaining <= remaining and isinstance(signal.getsignal(signal.SIGALRM), _HangGuardAlarm):
+            yield
+            return
 
-        handler = signal.signal(signal.SIGALRM, expired)
-        previous = signal.setitimer(signal.ITIMER_REAL, self.remaining())
+        replaced_timer: tuple[float, tuple[float, float]] | None = None
+        handler = signal.signal(signal.SIGALRM, _HangGuardAlarm(self.name))
         try:
+            remaining = self.remaining()
+            replaced_timer = monotonic(), signal.setitimer(signal.ITIMER_REAL, remaining)
             yield
         finally:
-            _ = signal.setitimer(signal.ITIMER_REAL, *previous)
+            if replaced_timer is not None:
+                _ = signal.setitimer(signal.ITIMER_REAL, 0)
             _ = signal.signal(signal.SIGALRM, handler)
+            if replaced_timer is not None:
+                replaced_at, (first, interval) = replaced_timer
+                if first > 0:
+                    remaining = first - (monotonic() - replaced_at)
+                    _ = signal.setitimer(signal.ITIMER_REAL, max(1e-6, remaining), interval)
 
     def callback[**P, T](self, callback: Callable[P, T]) -> Callable[P, T]:
         @functools.wraps(callback)

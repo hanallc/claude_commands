@@ -19,17 +19,18 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Thread, current_thread
 from typing import cast, final, override
 from collections.abc import Generator
-from zoneinfo import ZoneInfo
 from unittest.mock import patch
 
 from scripts.agents.test_support import ShutdownSendLeaf, ShutdownTestCase
 from scripts.production.staff_test_support import fixture_member, fixture_worker
 from scripts.agents import shutdown, restart, shutdown_record, stop_resume, inventory, remote, status_entry
 from scripts.accounts import role_map
+from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.herdr import herdr, worker_panes
-from scripts.production import staff, session_staff, completion_receipt, unit_config, worker
-from scripts.production.production_doc import Production
-from scripts.whoami.account import UnreadableAccount
+from scripts.production import staff, session_staff
+from scripts.whoami.account import Account, UnreadableAccount
+from scripts.whoami import agent_accounts
+from scripts.herdr import pane_reader
 from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState
 
@@ -197,34 +198,6 @@ class ShutdownStatusTests(ShutdownTestCase):
         self.assertEqual(stopped_again, [str(row.id)])
         self.assertEqual(shutdown_record.read(), [str(row.id)])
 
-    def test_retired_resume_clears_only_a_proven_native_session(self) -> None:
-        owner = fixture_member("showrunner", name="recovery-owner")
-        row = fixture_member("unit", name="recovery", parent=owner.id,
-                             worktree=staff.PresentWorktree("natedev", self.root / "unit"))
-        production = Production(self.root / "production.md", owner.name, "production", self.root,
-                                self.root / "log.md", ZoneInfo("UTC"), owner)
-        unit = shutdown.RetiredUnitRecovery(production, row.name, self.root / "unit", row.name,
-                                            unit_config.StandbyPlan(), row.current_session)
-        receipt = completion_receipt.OwnedReceipt(row, {"session_id": row.current_session,
-                                                       "doc": str(production.doc), "unit": row.name})
-        for already, proven in ((False, False), (False, True), (True, True)):
-            with self.subTest(already=already, proven=proven):
-                shutdown_record.save(["earlier", str(row.id)])
-                with (patch.object(shutdown, "recovery_find_unit", return_value=
-                                   shutdown.NoRecoveryRequired(production, row.name) if already else unit),
-                      patch.object(shutdown, "recovery_resume_record", return_value=self.root / "resume"),
-                      patch.object(completion_receipt, "read_receipt", return_value=receipt),
-                      patch.object(shutdown, "recovery_refusals", return_value=[]),
-                      patch.object(shutdown, "recovery_make_worktree"),
-                      patch.object(unit_config, "restore"), patch.object(unit_config, "discard_parked"),
-                      patch.object(staff, "restore_unit", return_value=row),
-                      patch.object(shutdown, "recovery_launch"),
-                      patch.object(shutdown, "recovery_resumed_session_proven", return_value=proven),
-                      patch.object(completion_receipt, "write_receipt"),
-                      patch.object(worker, "restore", return_value=worker.ExitCode.OK)):
-                    self.assertEqual(shutdown.main(["resume", str(row.id), "--retired"]), 0 if proven else 1)
-                self.assertEqual(shutdown_record.read(), ["earlier"] if proven else ["earlier", str(row.id)])
-
     def test_paused_resume_removes_the_row_only_after_a_delivered_continuation(self) -> None:
         from scripts.whoami import quota_state
 
@@ -351,6 +324,56 @@ else:
         self.assertEqual(result, 0)
         self.assertIn("natedev:\n  no sessions on claude2\n", standard_output.getvalue())
 
+    def test_status_shows_the_recorded_test_kind(self) -> None:
+        session = complete_session(host={"kind": "terminal"})
+        session.update(kind="test_producer", name="fixture-test-producer")
+        report = inventory.parse_inventory(json.dumps({**empty_inventory(), "sessions": [session]}))
+        with (patch.object(status_entry, "inventory", return_value=report),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--here"]), 0)
+        self.assertIn("\n  test_producer fixture-test-producer ", output.getvalue())
+        self.assertNotIn("\n  producer fixture-test-producer ", output.getvalue())
+
+    def test_peer_status_omits_the_test_route(self) -> None:
+        route = role_map.RoleMap({}, "codex1", test=role_map.TestAccounts("claude2", "codex3"))
+        payload = status_entry.PeerStatusAuthority(staff.StaffSnapshot(()), route).encode()
+        self.assertNotIn('"test"', payload)
+        self.assertIn('"test"', role_map.encode_role_map(route))
+        received = status_entry.decode_peer_status_authority(payload)
+        assert isinstance(received, status_entry.PeerStatusAuthority)
+        self.assertEqual(received.accounts.workers, "codex1")
+
+    def test_status_preserves_live_routes_without_a_test_key(self) -> None:
+        groups = fixture_groups_file(self.root)
+        groups.parent.mkdir(parents=True)
+        _ = groups.write_text('{"units":"claude2"}\n')
+        _ = groups.with_name("accounts.json").write_text('{"workers":"codex1"}\n')
+        session = complete_session(host={"kind": "terminal"})
+        session.update(kind="unit", name="live-director")
+        local = inventory.parse_inventory(json.dumps({**empty_inventory(), "sessions": [session]}))
+        peer = empty_inventory("Mac")
+
+        def read_local(login: str) -> Inventory:
+            self.assertEqual(login, LOGIN)
+            self.assertEqual(role_map.read_role_map(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+            return local
+
+        def read_peer(arguments: list[str], *, stdin: str,
+                      cancellation: remote.RemoteCallCancellation | None = None) -> tuple[int, str]:
+            del cancellation
+            self.assertEqual(arguments, ["status", LOGIN, "--json", "--here"])
+            payload = cast(dict[str, str], json.loads(stdin))
+            self.assertEqual(cast(object, json.loads(payload["role_map"])),
+                             {"groups": {"units": "claude2"}, "workers": "codex1"})
+            return 0, json.dumps(peer)
+
+        with (patch.object(staff, "provides_peer_authority", return_value=True),
+              patch.object(status_entry, "inventory", side_effect=read_local),
+              patch.object(remote, "run_remote", side_effect=read_peer),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--json"]), 0)
+        self.assertEqual(cast(object, json.loads(output.getvalue())), [local, peer])
+
     def test_status_names_the_workers_kept_by_the_director_pause(self) -> None:
         owner = fixture_member("showrunner", name="production")
         director = fixture_member("unit", name="selected", parent=owner.id)
@@ -412,7 +435,7 @@ else:
         self.assertEqual([line.split(" · ")[-1] for line in lines], ["paused (workers kept: impl)", "paused (workers kept)"])
 
     def test_status_starts_the_peer_before_finishing_the_local_report(self) -> None:
-        authority = staff.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
+        authority = status_entry.PeerStatusAuthority(staff.snapshot(), role_map.RoleMap({"units": "claude2"}, "codex1"))
         self.allow_leaf(ShutdownSendLeaf.RUN_REMOTE)
         run_remote = remote.run_remote
         popen = subprocess.Popen[str]
@@ -439,7 +462,7 @@ else:
                     cancellation: remote.RemoteCallCancellation | None = None,
                 ) -> tuple[int, str]:
                     self.assertEqual(arguments, ["status", LOGIN, "--json", "--here"])
-                    self.assertEqual(staff.decode_peer_status_authority(stdin), authority)
+                    self.assertEqual(status_entry.decode_peer_status_authority(stdin), authority)
                     peer_threads.append(current_thread())
                     with patch.object(subprocess, "Popen", new=start_child):
                         result = run_remote(arguments, stdin=stdin, cancellation=cancellation)
@@ -459,7 +482,7 @@ else:
                     report["login"] = login
                     return report
 
-                with (patch.object(staff, "peer_status_authority", side_effect=lambda: authority),
+                with (patch.object(status_entry, "peer_status_authority", side_effect=lambda: authority),
                       patch.object(status_entry, "inventory", side_effect=local),
                       patch.object(remote, "run_remote", side_effect=peer),
                       patch.object(remote, "other_machine", return_value="Mac"),
@@ -496,7 +519,7 @@ else:
                         if started.is_set() and not peer_finished.wait(timeout=5):
                             self.fail("the peer did not finish after release")
 
-    def test_account_label_resolution_accepts_only_claude_notes(self) -> None:
+    def test_account_label_resolution_selects_the_requested_family(self) -> None:
         self.write_note("claude2", LOGIN)
         self.write_note("codex2", "codex@example.com")
 
@@ -511,18 +534,92 @@ else:
             result = shutdown.main(["status", "claude2", "--json", "--here"])
         self.assertEqual(result, 0)
 
-        errors = io.StringIO()
-        with (
-            redirect_stderr(errors),
-            patch.object(
-                status_entry,
-                "inventory",
-                side_effect=AssertionError("inventory must not run"),
-            ),
-        ):
-            result = shutdown.main(["status", "codex2", "--here"])
-        self.assertEqual(result, 2)
-        self.assertIn("unknown account codex2", errors.getvalue())
+        with (self.codex_roles(), patch.object(remote, "run_remote") as peer,
+              patch.object(status_entry, "inventory") as claude, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", "codex2"]), 0)
+            self.assertIn("codex2 · codex@example.com", output.getvalue())
+            self.assertIn("showrunner north · herdr agents · idle · not a checkout · codex2", output.getvalue())
+            self.assertIn("producer west · herdr agents · idle · not a checkout · codex2", output.getvalue())
+            self.assertNotIn("producer east", output.getvalue())
+            peer.assert_not_called()
+            claude.assert_not_called()
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(shutdown.main(["status", "codex9", "--here"]), 2)
+        self.assertIn("unknown account codex9", errors.getvalue())
+
+    @contextmanager
+    def codex_roles(self) -> Generator[None]:
+        owner = fixture_member("showrunner", name="north")
+        rows = (owner, fixture_member("unit", name="south", parent=owner.id), fixture_member("producer", name="west"),
+                fixture_member("producer", name="east"))
+        agents = [{"pane_id": f"w1:p{i}", "agent": "codex", "agent_status": "idle",
+                   "agent_session": herdr.ReportedAgentSession(row.current_session)}
+                  for i, row in enumerate(rows)]
+        def native(_owner: object, pane: dict[str, str]) -> pane_reader.NativeAgentProcess:
+            identity = pane["session_id"]
+            home = self.root / (".codex1" if identity == rows[-1].current_session else ".codex2")
+            return pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "start", {"CODEX_HOME": str(home)})
+
+        def account(home: Path) -> agent_accounts.KnownCodexAccount:
+            return agent_accounts.KnownCodexAccount(home, "fixture@example.com", home.name.removeprefix("."))
+
+        with (patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]),
+              patch.object(worker_panes, "agent_inventory", return_value=agents),
+              patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {}}),
+              patch.object(pane_reader, "foreground_pane_owner", return_value=pane_reader.ProvedCodexForeground(
+                  1234, ["codex"], str(self.root), ())),
+              patch.object(pane_reader, "read_foreground_pane_owner", side_effect=native),
+              patch.object(agent_accounts, "codex_account", side_effect=account)):
+            yield
+
+    def test_status_reports_local_labels_and_peer_homes_in_one_call(self) -> None:
+        with (self.codex_roles(), patch.object(status_entry, "inventory", return_value=empty_inventory("Mac")),
+              patch.object(agent_accounts, "codex_account", side_effect=AssertionError("Mac read a Codex account")),
+              redirect_stdout(io.StringIO()) as mac):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--json", "--here", "--codex-homes"]), 0)
+            self.assertIn("~/.codex2", mac.getvalue())
+        with (self.codex_roles(), patch.object(status_entry, "inventory", return_value=empty_inventory()),
+              patch.object(status_entry, "own_claude_account", return_value=Account("claude", LOGIN, "claude2")),
+              patch.object(remote, "run_remote", return_value=(0, mac.getvalue())) as peer,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status"]), 0)
+            peer.assert_called_once()
+            self.assertEqual(peer.call_args.args[0], ["status", LOGIN, "--json", "--here", "--codex-homes"])
+            local, other = output.getvalue().split("Mac:")
+            for role in ("showrunner north", "producer west"):
+                self.assertIn(f"{role} · herdr agents · idle · not a checkout · codex2", local)
+                self.assertIn(f"{role} · herdr agents · idle · not a checkout · ~/.codex2", other)
+
+    def test_codex_unit_reports_its_showrunner_as_the_production(self) -> None:
+        with (self.codex_roles(), patch.object(status_entry, "inventory", return_value=empty_inventory("Mac")),
+              redirect_stdout(io.StringIO()) as peer):
+            self.assertEqual(shutdown.main(["status", LOGIN, "--json", "--here", "--codex-homes"]), 0)
+        with (self.codex_roles(), patch.object(status_entry, "inventory", return_value=empty_inventory()),
+              patch.object(status_entry, "own_claude_account", return_value=Account("claude", LOGIN, "claude2")),
+              patch.object(remote, "run_remote", return_value=(0, peer.getvalue())),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", "--json"]), 0)
+        reports = cast(list[Inventory], json.loads(output.getvalue()))
+        self.assertEqual(len(reports), 2)
+        for report in reports:
+            rows = {row["name"]: row for row in report["sessions"]}
+            self.assertEqual(rows["south"].get("production"), "north")
+            self.assertEqual(rows["north"].get("production"), "north")
+            self.assertNotIn("production", rows["west"])
+
+    def test_status_without_codex_preserves_claude_lines(self) -> None:
+        report = empty_inventory()
+        for name in ("west", "east"):
+            row = complete_session(host={"kind": "terminal"})
+            row.update(kind="producer", name=name, session_id=name)
+            report["sessions"].append(inventory.parse_session(row, name))
+        with (patch.object(herdr, "live_sessions", return_value=[]),
+              patch.object(status_entry, "own_claude_account", return_value=Account("claude", LOGIN, "claude2")),
+              patch.object(status_entry, "inventory", return_value=report), redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["status", "--here"]), 0)
+        self.assertEqual(output.getvalue(), f"claude2 · {LOGIN}\nnatedev:\n"
+                         + "  producer west · terminal · idle · main ahead 0, 0 dirty\n"
+                         + "  producer east · terminal · idle · main ahead 0, 0 dirty\n")
 
     def test_login_argument_is_accepted_without_a_note(self) -> None:
         def inventory_for(login: str) -> Inventory:

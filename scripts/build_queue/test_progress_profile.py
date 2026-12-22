@@ -474,7 +474,10 @@ class ProfileHistoryTests(unittest.TestCase):
             counter = progress.ProgressCounter("build:1", 5, 100)
             progress.ProfileHistory(root).observe("episode", "build", counter, 2 * GIB, 100)
             restarted = progress.ProfileHistory(root)
-            restarted.finish("episode", 101, 90)
+            # finish runs in the service loop, so it finds the saved samples with no read of each key folder.
+            with patch.object(Path, "glob", side_effect=AssertionError("finish read the key folders")):
+                restarted.finish("episode", 101, 90)
+            self.assertEqual(restarted.leftover_active, {})
             peak = progress.window_peak(restarted.matching("build", 90), counter, 1)
             assert isinstance(peak, progress.WindowPeak)
             self.assertEqual(peak.bytes, 2 * GIB)

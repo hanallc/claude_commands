@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Give each Claude session its own folder and point its Bash commands' TMPDIR at it.
-
-Test runs, mktemp and tempfile left their folders loose in /tmp, and nothing named their maker
-(user, 2026-10-27). Each session gets its session folder at start (and again at resume, clear and
-compact, should it be gone): /session/<shown name> (scripts/lib/session_folder.py), or
-/tmp/claude/session/<session id> until the session root exists. Claude Code reads the
-`export TMPDIR=...` line this hook writes to $CLAUDE_ENV_FILE before each Bash command. The path
-stays short, so a Unix socket made in TMPDIR fits the 104-byte limit on the Mac.
-"""
+"""Record the prepared Claude folder or export a fallback TMPDIR for Bash."""
 
 from __future__ import annotations
 try:
@@ -45,13 +37,21 @@ def main() -> int:
     except (ValueError, UnicodeDecodeError):
         return 0
     fields = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
-    session_id, cwd = fields.get("session_id"), fields.get("cwd")
+    session_id = fields.get("session_id")
     env_file = os.environ.get("CLAUDE_ENV_FILE")
-    if not isinstance(session_id, str) or not session_folder.SESSION_ID.fullmatch(session_id) or not env_file:
+    if not isinstance(session_id, str) or not session_folder.SESSION_ID.fullmatch(session_id):
         return 0
     try:
-        # The session uses this TMPDIR after the startup hook exits.
-        path = session_folder.session_folder(session_id, cwd if isinstance(cwd, str) else "") or build_folders.create_build_folder(
+        if session_folder.session_root() is None:
+            return 0
+        if os.environ.get(session_folder.FOLDER_ENV):
+            session_folder.record_session_start(session_id)
+            return 0
+        if fields.get("source", "startup") in ("startup", "resume"):
+            print("session temp root: Claude started without a session folder in TMPDIR", file=sys.stderr)
+        if not env_file:
+            return 0
+        path = build_folders.create_build_folder(
             build_folders.StableOwnerFolder(
                 session_id, build_folders.ExplicitBuildParent(session_folder.former_root()), mode=0o700))
         line = export_line(path)
@@ -59,7 +59,7 @@ def main() -> int:
         if line not in (env.read_text(encoding="utf-8") if env.exists() else ""):
             with env.open("a", encoding="utf-8") as handle:
                 _ = handle.write(line)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         print(f"session temp root: {error}", file=sys.stderr)
     return 0
 

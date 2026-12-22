@@ -23,4 +23,7 @@ Show the script's output and any refusal.
 A pending demotion keeps the stopped showrunner notifier for restoration.
 A completed demotion removes that notifier, its generated prompt and its counts cache.
 The command keeps reminders and history records.
-It marks the old production document ended and commits only that document on the unit branch.
+It changes the child's staff row to a unit under the parent.
+It keeps the parent document unchanged.
+It marks the old production document ended.
+For a legacy production, it commits that document on the unit branch.

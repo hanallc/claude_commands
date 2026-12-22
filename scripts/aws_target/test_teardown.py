@@ -1,19 +1,73 @@
-"""Test gate bucket removal with a local AWS transport."""
+"""Test target removal with a local AWS transport."""
 from collections.abc import Sequence
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
+from contextlib import redirect_stdout
+from io import StringIO
 from unittest import mock
 from typing import cast
 
-from scripts.aws_target import admin_secrets, ledger, teardown
+from scripts.aws_target import admin_secrets, box, ledger, remote, teardown
 from scripts.aws_target.aws_cli import AwsCli, AwsUnavailable
 from scripts.aws_target.ledger_test_support import CostFixture
 from scripts.lib import conf
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.mac_test import mac_test
 
 
 FIXTURE_ACCOUNT = '0' * 12
+
+
+class ImageRemovalTests(CostFixture):
+    def test_cpu_replacement_keeps_images_in_regions_without_a_ready_copy(self) -> None:
+        home, unavailable = 'us-east-2', 'us-west-2'
+        saved: dict[str, dict[str, object]] = {
+            region: {'region': region, 'cpu_gate': True, 'image': 'ami-' + region, 'name': 'old-' + region, 'snapshots': []}
+            for region in (home, unavailable)}
+        path = self.state / 'regional-images.json'
+        write_text_atomic(path, json.dumps(saved))
+
+        def execute(arguments: Sequence[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            self.assertEqual(list(arguments[3:9]), ['--region', home, 'ec2', 'deregister-image', '--image-id',
+                                                    'ami-' + home])
+            return subprocess.CompletedProcess(arguments, 0, '{}', '')
+
+        api = AwsCli('fixture', home, 1, execute=execute)
+        self.assertFalse(teardown.remove_regional_images(api, self.state, teardown.SupersededCpuImages(frozenset())))
+        self.assertEqual(remote.read_record(path), saved)
+        scope = teardown.SupersededCpuImages(frozenset({(home, 'ami-new')}))
+        with redirect_stdout(StringIO()) as output:
+            self.assertFalse(teardown.remove_regional_images(api, self.state, scope))
+        self.assertEqual(output.getvalue(), '')
+        self.assertEqual(remote.read_record(path), saved)
+        approval = teardown.ImageRemovalList(frozenset('old-' + region for region in saved))
+        self.assertTrue(teardown.remove_regional_images(api, self.state, scope, approval))
+        self.assertEqual(json.loads(path.read_text()), {unavailable: saved[unavailable]})
+
+
+class RoutingRemovalTests(CostFixture):
+    def test_routing_supplies_the_user_runtime_directory(self) -> None:
+        execute = mock.Mock(side_effect=[subprocess.CompletedProcess([], 0, output, '')
+                                         for output in ('enabled\n', 'active\n', '')])
+        admin = cast(admin_secrets.AdminSecretSession, mock.create_autospec(admin_secrets.AdminSecretSession, instance=True))
+        api = AwsCli('fixture', conf.read(self.settings).text('region'), 1, execute=execute)
+        removal = teardown.TargetRemoval(self.settings, self.state, Path(), admin, api, execute)
+        paths = mac_test.StatePaths(self.state, 'aws', platform='linux')
+        with (mock.patch.dict(os.environ), mock.patch.object(box, 'builder_state_paths', return_value=paths)):
+            _ = os.environ.pop('XDG_RUNTIME_DIR', None)
+            self.assertTrue(removal.routing())
+        for call in execute.call_args_list:
+            environment = cast(dict[str, str], call.kwargs.get('env', {}))
+            self.assertEqual(environment.get('XDG_RUNTIME_DIR'), f'/run/user/{os.getuid()}')
+        timeout = conf.read(self.settings).whole('deployment_timeout_s')
+        self.assertEqual(execute.call_args_list, [
+            mock.call(['systemctl', '--user', *arguments, 'aws-target.service'],
+                      capture_output=True, text=True, timeout=timeout, check=False, env=mock.ANY)
+            for arguments in (['is-enabled'], ['is-active'], ['disable', '--now'])
+        ])
 
 
 class GateBucketRemovalTests(CostFixture):
