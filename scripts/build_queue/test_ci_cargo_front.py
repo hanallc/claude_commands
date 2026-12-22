@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 from scripts.lib.process_supervisor import ManagedProcess, launch
+from scripts.lib.python_startup.sitecustomize import startup_pythonpath
 from scripts.build_queue import admission_client, admission_protocol as wire
 from scripts.build_queue import queue_place
 from scripts.build_targets import target_config
@@ -258,7 +259,7 @@ class CargoLifetimeTests(unittest.TestCase):
                 expected_folders = (cargo_dir, devshell_dir) if explicit else (devshell_dir, cargo_dir)
                 self.assertEqual(paths.split(os.pathsep),
                     [*(str(folder) for folder in expected_folders), *os.environ["PATH"].split(os.pathsep)])
-                self.assertEqual((temporary, module_path), (str(job_temporary), "job-module-path"))
+                self.assertEqual((temporary, module_path), (str(job_temporary), startup_pythonpath("job-module-path")))
                 self.assertEqual(list(shared.iterdir()), expected_shared)
                 self.assertEqual(list(job_temporary.iterdir()), [])
                 self.assertEqual(len(fixture.history()), 1)

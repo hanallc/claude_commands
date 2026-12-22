@@ -15,7 +15,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.production import list_records
 from scripts.agents import cast as producer_cast
@@ -508,6 +508,7 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         write_staff_launch_accounts(self.root)
         self.config = self.root / "configuration"
+        _ = write_config_fixture(self.config / "shutdown.conf", "stop_grace_seconds=2\nkill_grace_seconds=1\n")
         _ = write_config_fixture(self.config / "staff.conf", f"producer_folder_root={self.root / 'documents'}\n")
         self.registry = self.config / "models.conf"
         _ = write_registry(self.registry, {'roles': {'producer': 'claude:sonnet:high'}})
@@ -817,17 +818,19 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertFalse(producer_lifecycle.pending_rename(old.name))
         detach.assert_called_once()
 
-    def test_rename_lists_the_vault_files_that_link_to_the_old_folder(self) -> None:
+    def test_rename_changes_the_full_old_path_and_lists_the_other_links(self) -> None:
         _ = fixture_list_producer()
         old = self.producer("dwight")
         documents = self.root / "documents"
         files = {"index.md": "See dwight/README.md.\n", "full.md": f"Open {documents}/dwight/notes.md\n",
-                 "other.md": "See subdwight/x and dwight.md\n"}
+                 "other.md": "See subdwight/x, documents/dwight-2/x and dwight.md\n"}
         for name, text in files.items():
             _ = (documents / name).write_text(text)
         environment = fixture_git_environment(self.root)
         _ = subprocess.run(["git", "init", "-q"], cwd=documents, check=True, env=environment)
         _ = subprocess.run(["git", "add", "."], cwd=documents, check=True, env=environment)
+        added = documents / "added.txt"
+        _ = added.write_bytes(b"dwight wrote ~/documents/dwight/a and documents/dwight/b.\r\n\xff documents/dwight/\r\ndwight")
         sent: list[str] = []
 
         def send(_recipient: str, _summary: str, text: str, *, key: str, repeat_minutes: int) -> dict[str, str]:
@@ -837,12 +840,23 @@ class ProducerLifecycleTests(unittest.TestCase):
 
         with (patch.object(restart_support, "send_message", side_effect=send),
               patch.object(shutdown, "rename_repair_displays", return_value=True)):
-            self.assertEqual(command("rename", old.name, "new")[0], 0)
-        self.assertEqual(sent, ["\n".join((f"dwight is now new. These tracked vault files link to {documents}/dwight/:",
-                                           str(documents / "full.md"), str(documents / "index.md"),
-                                           "Correct them in your own commit."))])
-        for name, text in files.items():
-            self.assertEqual((documents / name).read_text(), text)
+            with patch.object(producer_lifecycle, "_rewrite_file", side_effect=PermissionError("fixture")):
+                code, _, errors = command("rename", old.name, "new")
+            self.assertEqual(code, 2)
+            self.assertIn(f"still have documents/dwight/:\n{added}\n{documents / 'full.md'}\nRun agents rename dwight new again.",
+                          errors)
+            self.assertTrue(producer_lifecycle.pending_rename(old.name))
+            self.assertEqual(sent, ["\n".join((f"dwight is now new. These tracked vault files link to {documents}/dwight/:",
+                                               str(documents / "full.md"), str(documents / "index.md"), "Correct them in your own commit."))])
+            sent.clear()
+            code, output, errors = command("rename", old.name, "new")
+        self.assertEqual((code, sent), (0, []), errors)
+        self.assertIn("new: 3 vault lines have the new folder path", output)
+        self.assertEqual(added.read_bytes(),
+                         b"dwight wrote ~/documents/new/a and documents/new/b.\r\n\xff documents/new/\r\ndwight")
+        self.assertEqual((documents / "full.md").read_text(), f"Open {documents}/new/notes.md\n")
+        for name in ("index.md", "other.md"):
+            self.assertEqual((documents / name).read_text(), files[name])
 
     def test_retirement_records_a_kept_handoff_request(self) -> None:
         row = self.producer("dwight")
@@ -970,6 +984,7 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(pane_reader.HerdrReader, "panes", return_value=[pane]) as panes,
               patch.object(herdr.Herdr, "scan_row_panes", return_value=herdr.RowPaneScan({row.id: [pane]}, [])) as scan,
               patch.object(herdr, "shared_session", return_value="fixture"),
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneAtShell()),
               patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close_tab,
               patch.object(shutdown_record, "remove_started") as forget,
               patch.object(staff, "require_stopped")):
@@ -1108,15 +1123,12 @@ class ProducerLifecycleTests(unittest.TestCase):
         retain_producer_pane(row)
         creation = producer_creation.record_path(row.name)
         producer_creation.write_record(creation, {"staff": row.id, "opening_confirmed": row.current_session})
-        cache = self.root / "state/counts/statusline-render-v2" / f"s-{row.id}"
-        cache.parent.mkdir(parents=True)
-        _ = cache.write_text("fixture render\n", encoding="utf-8")
         locks = staff.record_path().parent / "rows"
         keys = (row.id, f"producer-first-{row.name}", f"producer-marker-{row.name.casefold()}")
         for key in keys:
             with staff.slot_operation(key, row.name):
                 pass
-        paths = (creation, cache, *(locks / f"{key}.lock" for key in keys))
+        paths = (creation, *(locks / f"{key}.lock" for key in keys))
         self.assertTrue(all(path.is_file() for path in paths))
         self.assertIn("producer-pane", pane_record.read_strict("fixture"))
 
@@ -1125,6 +1137,7 @@ class ProducerLifecycleTests(unittest.TestCase):
               patch.object(restart, "stop_row", return_value=True) as stop,
               patch.object(herdr, "shared_session", return_value="fixture"),
               patch.object(pane_reader.HerdrReader, "pane_row", return_value=pane),
+              patch.object(herdr.Herdr, "pane_activity", return_value=herdr.PaneAtShell()),
               patch.object(herdr.Herdr, "close_tab_confirmed", return_value=True) as close_tab,
               patch.object(staff, "require_stopped"),
               patch.object(restart_support, "send_message", return_value={"kind": "sent"}) as send):
@@ -1138,6 +1151,46 @@ class ProducerLifecycleTests(unittest.TestCase):
         self.assertNotIn("producer-pane", pane_record.read_strict("fixture"))
         for path in paths:
             self.assertFalse(path.exists(), str(path))
+
+    def test_retirement_waits_for_the_wrapper_to_leave_the_foreground(self) -> None:
+        source = self.list_producer()
+        assert isinstance(source.worktree, staff.PresentWorktree)
+        pane = {"pane_id": "producer-pane", "terminal_id": "terminal"}
+        wrapper = {"process_info": {"shell_pid": 10, "foreground_process_group_id": 20,
+                   "foreground_processes": [{"pid": 20, "name": "python3", "argv": ["python3", "relaunch.py"]}]}}
+        shell: dict[str, object] = {"process_info": {"shell_pid": 10, "foreground_process_group_id": 10, "foreground_processes": []}}
+        for name, delayed in (("dwight", True), ("jim", False)):
+            row = producer_creation.admit_clone(name, fixture_runtime_id(name),
+                staff.ProducerClone(source.id), source.worktree, staff.SessionHome(self.root / ".claude3"))
+            elapsed = 0.0
+
+            def advance(seconds: float) -> None:
+                nonlocal elapsed
+                elapsed += seconds
+
+            with (patch.object(restart, "read_row_panes", return_value=[(row, "producer-pane")]),
+                  patch.object(restart, "stop_row", return_value=True),
+                  patch.object(herdr, "shared_session", return_value="fixture"),
+                  patch.object(herdr.Herdr, "pane_row", return_value=pane),
+                  patch.object(herdr.Herdr, "result", return_value=wrapper) as info,
+                  patch.object(herdr, "_startup_processes", return_value=herdr.PaneAtShell()),
+                  patch.object(herdr.Herdr, "_close_pane", return_value=True) as close,
+                  patch.object(herdr.Herdr, "panes", return_value=[]),
+                  patch.object(herdr, "time", Mock(monotonic=lambda: elapsed, sleep=advance)),
+                  patch.object(staff, "require_stopped")):
+                if delayed:
+                    code, _, errors = command("retire", row.name)
+                    self.assertEqual(code, 2, errors)
+                    self.assertIn("producer-pane", errors)
+                    self.assertIn("python3", errors)
+                    self.assertEqual(elapsed, 3.0)
+                    close.assert_not_called()
+                    self.assertEqual(staff.snapshot().by_id(row.id), row)
+                info.side_effect = [wrapper, wrapper, shell, shell] if delayed else [shell, shell]
+                self.assertEqual(command("retire", row.name), (0, f"{name}: retired\n", ""))
+                close.assert_called_once_with("producer-pane")
+                if not delayed:
+                    self.assertEqual(elapsed, 0.0)
 
     def test_producer_retirement_cleans_up_a_clone_without_a_handoff(self) -> None:
         source = self.list_producer()

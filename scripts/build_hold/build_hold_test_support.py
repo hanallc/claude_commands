@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextvars import ContextVar
-from contextlib import AbstractContextManager, redirect_stdout, redirect_stderr
+from contextlib import redirect_stdout, redirect_stderr
 from datetime import UTC, datetime
 import io
 import json
@@ -47,37 +47,6 @@ FIXTURE_SAID_AT = datetime(2026, 10, 1, 15, 30, tzinfo=UTC)
 
 def fixture_hold_words() -> hold_words.HoldWords:
     return hold_words.HoldWords(FIXTURE_QUOTE, Path("/fixture/session.jsonl"), FIXTURE_SAID_AT)
-
-
-def hold_cli_arguments(arguments: list[str]) -> list[str]:
-    if arguments[0] != "block" or "--quote" in arguments or "--source" in arguments:
-        return arguments
-    words = fixture_hold_words()
-    return [*arguments, "--quote", words.quote, "--source", str(words.source)]
-
-
-def fixture_words_patch() -> AbstractContextManager[object]:
-    def verify(source: Path, quote: str, now: datetime) -> hold_words.HoldWords:
-        return hold_words.HoldWords(quote, source, min(now, FIXTURE_SAID_AT))
-
-    return mock.patch.object(hold_words, "typed_hold_words", side_effect=verify)
-
-
-FIXTURE_HOLD_CLI = """import runpy
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(sys.argv[1]).resolve().parents[2]))
-from scripts.build_hold.build_hold_test_support import fixture_words_patch
-
-sys.argv = sys.argv[1:]
-with fixture_words_patch():
-    runpy.run_path(sys.argv[0], run_name="__main__")
-"""
-
-
-def fixture_hold_main(arguments: list[str]) -> int:
-    return build_hold.main(arguments)
 
 
 def invoke_hold(arguments: list[str], environment: dict[str, str]) -> subprocess.CompletedProcess[str]:

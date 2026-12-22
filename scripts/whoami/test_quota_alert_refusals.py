@@ -281,14 +281,14 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
         self.assertFalse(any(line.endswith("-> user: sent") for line in third))
         self.assertEqual(len(self.pushed), 2)
 
-    def test_unmarked_refusal_remains_pending_when_the_phone_push_fails(self) -> None:
+    def test_failed_phone_push_keeps_the_refusal_pending_and_tells_the_director(self) -> None:
         _ = write_registry(conf.path("models"), {"roles": {"worker.implement": "codex:gpt-6-sol:high, claude:opus:ultra"}}, base_text=REGISTRY)
         notes: Notes = [self.note("codex1.md", "active", "0")]
         _ = self.alert(notes, self.now)
         self.pushed.clear()
-        self.sent.clear()
         for index, worker in enumerate(("live-worker", support.manual_role_name("worker")), start=1):
             with self.subTest(worker=worker), mock.patch.dict(os.environ, {"QUOTA_TEST_ROLE": ""}):
+                self.sent.clear()
                 at = self.now + timedelta(minutes=index)
                 readings = self.alert_readings(notes, at)
                 owner = readings.selected_account
@@ -298,7 +298,8 @@ class QuotaAlertTests(support.SeededQuotaReminderFixture):
                     stopped=quota_alert.StoppedWorker("fixture-director", worker))
                 self.assertIn("quota refusal codex1 -> user: not delivered: phone offline", result.lines)
                 self.assertIsInstance(result, quota_alert.RefusalNotHandled)
-                self.assertEqual(self.sent, [])
+                expected = quota_alert.stopped_worker_relay(worker, quota_alert.REFUSAL_OUTCOME_UNKNOWN)
+                self.assertEqual(self.sent, [("session:fixture-director", expected)])
                 self.assertIn("The affected work is waiting.", self.pushed[-1][1])
         self.assertEqual(len(self.pushed), 2)
 

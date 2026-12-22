@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import os
 import tempfile
+import time
 import unittest
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -229,7 +230,13 @@ class ProducerTransferTests(unittest.TestCase):
                     row = staff.transfer_producer(fixture.producer(world.identity).id, OLD_SESSION,
                         staff.SessionHome(world.case.root / ".claude9"),
                         staff.PresentWorktree(remote.local_machine(), world.case.root))
-                output = fixture.transfer()
+                with (patch.object(world.case.client, "pane_activity",
+                                   side_effect=[herdr.PaneRunning(("python3",)), herdr.PaneAtShell()]) as activity,
+                      patch.object(herdr, "time", Mock(wraps=time, monotonic=lambda: world.case.clock.elapsed,
+                                                       sleep=world.case.advance))):
+                    output = fixture.transfer()
+                    self.assertEqual(activity.call_count, 2)
+                    activity.assert_called_with(OLD_PANE)
                 moved = replace(row, current_session=staff.native_id(world.identity), home=staff.SessionHome(world.home),
                                 worktree=staff.PresentWorktree(remote.local_machine(), world.folder))
                 self.assertEqual(staff.initial_snapshot().by_id(row.id), moved)

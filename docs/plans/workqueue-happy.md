@@ -39,60 +39,21 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/happy.md and do its ste
 
 ### Phase 1 — Step events (step 21A)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
+`scripts/production/step_events.py` has three pure functions on `ListItem`. It reads no file and takes no lock. No page and no command uses it.
 
-**Goal:** one module records a step event once and calculates the Working count of an item. No page and no command uses it.
-
-**Spec:**
-Make `scripts/production/step_events.py`. It has pure functions on `ListItem`. It reads no file and takes no lock.
-
-1. `record(item: ListItem, event: StepStarted, *, source: str, moment: datetime) -> ListItem` is the log adapter.
-   - When the log has a `StepStarted` with the same `event_id`, return the same `item` object.
-   - Else return the item with one more `ItemChange(moment, event, source)` at the end of its log.
-   - An event with an older count, or with an earlier start time, also goes into the log. It is not refused.
-   - Do not change `updated` or `unread_since`. A step is no news for nate.
-2. `working_count(before: ListItem, after: ListItem) -> int` gives the count to store in `after`. The first row that matches gives the result:
-
-   | Case | Count |
-   | --- | --- |
-   | `after` is not Working | `before.working_count` |
-   | `before` is not Working | `before.working_count + 1` |
-   | The type that `list_records.item_type` gives changed | `before.working_count + 1` |
-   | Any other change | `after.working_count` |
-
-3. `begin_again(item: ListItem) -> ListItem` adds one to the count of a Working item. It returns an item that is not Working with no change. Found work that returns the item to an earlier step uses it.
-
-   The last row of the table keeps this increase when the common write stores the count. All other code leaves the count of `after` as it was in `before`. A type change together with `begin_again` adds one, not two.
-
-The shown step has one calculation: `list_records.shown_step`. It is on main. Do not copy it and do not move it. Its rule: the event with the latest start time in the current Working count gives the step. With equal start times, the event that the log wrote last gives the step. An item that is not Working has no step.
-
-Write `scripts/production/test_step_events.py`. Use in-memory items, as `scripts/production/test_readiness.py` does. Test each case through `record` and then `shown_step`:
-
-- a repeated event id, with the same step and with a different step;
-- a late event: it is written last and has an earlier start time;
-- two events with equal start times;
-- an event with an old count;
-- each row of the count table;
-- `begin_again` on a Working item and on an item that is not Working;
-- `working_count(item, begin_again(item))` gives one more than the count of `item`;
-- a close and a reopen: the step of the old count is not shown;
-- a restart: save the item in the test List of `test_the_list.TheListTests`, load it, and send the same event again. The log keeps one event.
+- `record(item, event, *, source, moment) -> ListItem` adds a `StepStarted` to the end of the log. When the log already has the event id, it returns the same `item` object. It accepts an event with an old count or an earlier start time. It does not change `updated` or `unread_since`.
+- `working_count(before, after) -> int` gives the count to store. An `after` that is not Working keeps the count of `before`. An entry into Working, or a change of the type, gives the count of `before` plus one. Each other change keeps the count of `after`.
+- `begin_again(item) -> ListItem` adds one to the count of a Working item. It does not change another item.
 
 **Files:**
-- `scripts/production/step_events.py` — new module
-- `scripts/production/test_step_events.py` — its tests
+- `scripts/production/step_events.py` — the three functions
+- `scripts/production/test_step_events.py` — repeated, late, equal-time and old-count events, each count rule, a close and a reopen, and a restart
 
-**Workers:** 1 writer + 1 tester — split by file. The Spec gives each signature.
-- `impl` — `scripts/production/step_events.py`
-- `test` — `scripts/production/test_step_events.py`, from the Spec alone
+**Binds later work:** `list_records.shown_step` is the only calculation of the shown step. `working_count` is the only rule for the count. A type change together with `begin_again` adds one, not two.
 
-**State:** none
-
-**Constraints from prior phases:** none
-
-**Acceptance gate:** `scripts.production.test_step_events` and `scripts.production.test_list_format` pass, and the affected gate of the Delegation Context passes. A search finds no import of `step_events` outside its test.
+**Gotchas:** compare the type with `list_records.item_type`, not with the field `item_type`. A report and a question give their own type.
 
 ### Phase 2 — The page words come from the definition (step 6B)  · status: todo
 
@@ -107,7 +68,7 @@ Write `scripts/production/test_step_events.py`. Use in-memory items, as `scripts
 2. Replace the word of `ItemState`, `ItemMark` and `ItemType` only where a page shows it as text. In `list_page.py` these are the state badge, the mark pills, the type icon with its label, the type filter, the state note and the Turn into menu.
 3. Keep the fixed `.value` in each stored record, `data-` attribute, form value, search key, script map and command argument.
 4. The key of a member is its name in lowercase: `ItemMark.NEEDS_ME` gives `needs_me`.
-5. This unit alone changes the shared record reader and save in this phase. Change them only when a page word needs it.
+5. This unit alone changes the shared record reader and save in this phase. Change them only when a page word needs it. In that case, add the file and its test file to **Files** and to the worker `impl` before the dispatch.
 6. `/session/unit-board/L1103/6b_start.diff` shows an early idea. It calls `workflow.words`, which main does not have. Do not apply it.
 
 **Files:**
@@ -129,7 +90,7 @@ Write `scripts/production/test_step_events.py`. Use in-memory items, as `scripts
 
 ### Phase 3 — The List writes the count and the steps (step 21B, records)  · status: todo
 
-**Depends on:** Phase 1. Outside this plan: step 20 on main.
+**Depends on:** Phase 1. Outside this plan: step 20 and the List functions of step 22A on main.
 
 #### Work Order
 
@@ -141,6 +102,7 @@ Write `scripts/production/test_step_events.py`. Use in-memory items, as `scripts
 3. Commit `70c25a9e62` of step 22A adds one to the count in `_start_item`, also with the switch off. The count has one source, `step_events`. If that line is on main, remove it in this phase.
 4. The start of the work records the first step in the same write. The first step comes from `list_workflows.workflow(kind)`: code gives `WRITING`, study gives `INVESTIGATING`, task gives `TASK_WORKING`. Question and plan give no step.
 5. The found-work answer "Add it to this item" calls `begin_again` and records the return step. A code item returns to `WRITING`. A Task with code work returns to `WRITING`, and a Task with no code work returns to `TASK_WORKING`. A study item returns to `INVESTIGATING`. The log shows why.
+   Call `begin_again` only when the shown step is after the return step. When the item already shows the return step, the count stays and the log shows the reason.
 6. `the_list.record_step(keeper, identity, event: StepStarted, *, source) -> ListItem` is the one write path for a tool. It is one write under the List write lock. The tool makes the event id and the start time once and uses them again for a retry. The agent tools of step 26 call it. This phase adds no command.
 7. A step write does not set the unread mark, and it does not send a message.
 
@@ -153,13 +115,13 @@ Write `scripts/production/test_step_events.py`. Use in-memory items, as `scripts
 
 **Workers:** 1 writer + 1 tester — the connection is in one file.
 - `impl` — `scripts/production/the_list.py`, `scripts/production/step_events.py`, `docs/as-built/the-list.md`
-- `test` — `scripts/production/test_step_events.py`, `scripts/production/test_the_list.py`: each entry into Working with the switch on and off, a repeated event after a restart, and each found-work return through the common write, which adds exactly one
+- `test` — `scripts/production/test_step_events.py`, `scripts/production/test_the_list.py`: each entry into Working with the switch on and off, a repeated event after a restart, each found-work return through the common write, which adds exactly one, and an answer for an item that already shows the return step, which adds nothing
 
 **State:** List records: the `working_count` field and `Step started` log entries, only with the model switch on.
 
 **Constraints from prior phases:** `step_events.record` gives the same object for a repeated event id. `step_events.working_count` is the only rule for the count. `list_records.shown_step` is the only calculation of the shown step.
 
-**Acceptance gate:** `scripts.production.test_step_events` and `scripts.production.test_the_list` pass, and the affected gate of the Delegation Context passes. On a sealed copy with real histories, 20 units record steps at the same time; the report gives the lock time. With the switch off, a start, a close and a reopen write the same record as before.
+**Acceptance gate:** `scripts.production.test_step_events` and `scripts.production.test_the_list` pass, and the affected gate of the Delegation Context passes. On a sealed copy with real histories, 20 units record steps at the same time; the report gives the lock time. The same run sends a repeated event, a late event and an event with an old count, and it repeats an event after a restart. The shown step stays correct in each case. With the switch off, a start, a close and a reopen write the same record as before.
 
 ### Phase 4 — The List page shows the step (step 21B, page)  · status: todo
 
@@ -171,9 +133,9 @@ Write `scripts/production/test_step_events.py`. Use in-memory items, as `scripts
 
 **Spec:**
 1. First look for an approved picture that shows the same control, and use the same control. Before the code, make one dark desktop picture and send its path to workqueue. simone looks at it. The code follows the approved picture.
-2. The page calls `list_records.shown_step`. An item with no step shows only its state.
+2. The List projection calls `list_records.shown_step` and stores the result in `ListSummary`. The page reads the summary and calculates no step. An item with no step shows only its state.
 3. The word comes from `steps.<step>.shown` in `config/workflow.conf`, through the reader of `workflow.py`.
-4. The list row reads `ListSummary`, not the full log. Add the shown step to the summary in the List projection, so that a page build reads no item log.
+4. A page build reads no item log.
 5. With `Model.OLD`, the HTML does not change.
 
 **Files:**
@@ -187,7 +149,7 @@ Write `scripts/production/test_step_events.py`. Use in-memory items, as `scripts
 
 **Workers:** 1 writer + 1 tester — the summary and the page change together.
 - `impl` — `scripts/production/workflow.py`, `scripts/production/list_records.py`, `scripts/production/the_list.py`, `scripts/review_links/list_page.py`, `docs/as-built/the-list.md`
-- `test` — `scripts/production/test_workflow.py`, `scripts/review_links/test_list_page.py`: each step word, an item with no step, and the switch off
+- `test` — `scripts/production/test_workflow.py`, `scripts/review_links/test_list_page.py`: each step word, an item with no step, a new step after the page read the older summary, and the switch off
 
 **State:** the List projection cache
 
@@ -195,58 +157,34 @@ Write `scripts/production/test_step_events.py`. Use in-memory items, as `scripts
 
 **Acceptance gate:** `scripts.production.test_workflow` and `scripts.review_links.test_list_page` pass, and the affected gate of the Delegation Context passes. A browser picture from a sealed copy with the switch on agrees with the approved picture. With the switch off, the page HTML is the same as before.
 
-### Phase 5 — The counted state of a Plan (step 22A)  · status: todo
+### Phase 5 — The counted state of a Plan (step 22A)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
+`scripts/production/plan_state.py` calculates what the List shows for a Plan. It is pure and has no write. No page and no command uses it.
 
-**Goal:** one calculation gives the state, the mark and the count of an approved Plan from its items.
+- `counted(plan: ListItem, items: Iterable[ListItem]) -> PlanCount` counts only the items whose `part_of` is the number of the plan.
+- `PlanCount` is frozen and has `state`, `needs_me`, `closed` and `total`. Its property `text` gives "7 of 19 closed", or "0 of 0" for a plan with no items.
+- A plan is approved when its log has a `PlanApproved` entry, or when its stored state is not New. A New plan, and a Closed plan, keep their stored state.
+- An item is open when it is not Delivered and not Closed. The old state Answered is open.
 
-**Spec:**
-Make `scripts/production/plan_state.py`. It has pure functions and no write.
-
-- `counted(plan: ListItem, items: Iterable[ListItem]) -> PlanCount` is the one public function. It keeps only the items whose `part_of` is the number of the plan.
-- `PlanCount` is a frozen dataclass with four fields: `state: ItemState`, `needs_me: bool`, `closed: int` and `total: int`. `closed` counts only the items with the state Closed.
-- Its property `text` gives `<closed> of <total> closed`, for example "7 of 19 closed". A plan with no items gives "0 of 0".
-- `needs_me` is true only for the row "One or more items, no open item, and no item was delivered".
-- An item with the stored state Delivered was delivered, also when its log has no such entry.
-- A New plan, and a plan that nate closed, keep their stored state.
-- A plan is approved when its log has a `PlanApproved` entry, or when its stored state is not New.
-- Nothing stores the counted state. Nothing closes a plan by itself.
-- "Was delivered" comes from the log: a `FieldChange` whose `state` is Delivered.
-
-The table of plan version 7, section 4:
-
-The counted state after approval. An item is "open" when it is New, Queued, Working or Scheduled. Delivered and Closed items are "finished". "Was delivered" is read from the item's log, so a later Close does not erase it.
-
-| Items of the plan | Plan shows |
+| Items of an approved plan | State |
 | --- | --- |
 | One or more items Working | Working |
-| No item Working, one or more open | Queued (a Scheduled item counts as open) |
-| No open item, and one or more items was delivered | Delivered; nate closes it |
-| One or more items, no open item, and no item was delivered (each was closed without delivery) | Queued, with the mark Needs me. nate closes the plan. Nothing closes it automatically (decision 5). |
-| No items yet | Queued, with "0 of 0" and no mark, until its producer adds an item (decision 5). |
-| A new item is added to a Delivered plan | The plan counts again from its items |
-| nate closes the plan | Closed; its items stay as they are |
+| No item Working, one or more open | Queued |
+| No open item, one or more was delivered | Delivered |
+| One or more items, no open item, none was delivered | Queued, with `needs_me` |
+| No items | Queued, with no mark |
 
 **Files:**
-- `scripts/production/plan_state.py` — new module
-- `scripts/production/test_plan_state.py` — one test for each row of the table
+- `scripts/production/plan_state.py` — the calculation
+- `scripts/production/test_plan_state.py` — each row of the table, and a New plan with no approval
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `scripts/production/plan_state.py`
-- `test` — `scripts/production/test_plan_state.py`, from the table alone
-
-**State:** none
-
-**Constraints from prior phases:** none
-
-**Acceptance gate:** `scripts.production.test_plan_state` passes with each row of the table, and the affected gate of the Delegation Context passes.
+**Binds later work:** nothing stores the counted state, and nothing closes a plan by itself. "Was delivered" comes from the item log or from the stored state Delivered, so a later Close does not erase it.
 
 ### Phase 6 — The approval of a Plan (step 22B, service)  · status: todo
 
-**Depends on:** Phase 5. Outside this plan: the List functions of step 22A, and `scripts/direct/plan_sequence.py` of step 26A, on main.
+**Depends on:** Phase 3, Phase 5. Outside this plan: the List functions of step 22A, and `scripts/direct/plan_sequence.py` of step 26A with the owner of each line, on main.
 
 #### Work Order
 
@@ -255,9 +193,14 @@ The counted state after approval. An item is "open" when it is New, Queued, Work
 **Spec:**
 Make `scripts/production/plan_approval.py` with `approve(keeper, identity, text, button, request) -> PlanApprovalResult`. `button` is "Work on now" or "Add to queue".
 
-1. `plan_sequence.read(text)` gives the lines, the numbers, the lines with no number, the repeated numbers and the revision. The revision is the SHA-256 of the text.
-2. Save a copy of the text first, under the revision. Then write `PlanApproved(revision, button)` in the log of the Plan. Then process each line in order.
-3. Make a missing item with `the_list.add(..., number=ReservedNumber(N))`: Queued, `part_of` the Plan, with the "after item N" links of its line.
+1. `plan_sequence.read(text)` gives the lines, the numbers, the lines with no number, the repeated numbers, the owner of each line and the revision. The revision is the SHA-256 of the text.
+2. Use this order:
+   1. Save a copy of the text under the revision.
+   2. Make each missing item. Its first log entry names the revision, so a second run knows the items that this approval made.
+   3. Write the "after item N" links. A line can follow a later line, so each item exists before the first link.
+   4. Do the button on each line, in the order of the lines.
+   5. Write `PlanApproved(revision, button)` in the log of the Plan. A stop before this write leaves the revision not approved, so the buttons stay.
+3. Make a missing item with `the_list.add(..., number=ReservedNumber(N))`: Queued, and `part_of` the Plan. Its owner is the owner that its line names. A line with no owner makes an item with `UnassignedOwner`.
 4. Start an item with `the_list.start_item`. Change a queue place with `queue_order` under the lock of its owner. Lock order: the queue file, the List admission, one record.
 5. The result has one entry for each line: made, started, moved, no change with the reason, or the error. It lists the lines of cases 9 and 10 for the producer.
 6. The operation never removes a mark and never takes back started work. A second run gives the same result.
@@ -282,7 +225,7 @@ The approval buttons. After case 5, nate's button acts on the item of each line 
 
 | Item of a line at the approval | "Work on now" (decision 7, choice A) | "Add to queue" |
 | --- | --- | --- |
-| Working, Scheduled, Delivered or Closed | No change | No change |
+| Working, Scheduled, Delivered, Closed or Answered | No change | No change |
 | New | No change. It waits for nate's button on the item, as each New item does. | No change |
 | Queued, with no owner | No change. It shows the reason "No owner". | No change |
 | Queued and ready | The item action "Work on now" (section 2, rules of the take, point 5): its owner starts it at once. | Made by this approval: after the other Queued items of its owner, in the order of the lines. Else no change. |
@@ -298,7 +241,7 @@ The contract of the approval:
 
 **Files:**
 - `scripts/production/plan_approval.py` — new module
-- `scripts/production/test_plan_approval.py` — the 11 cases, each button row with both buttons, and a stop after each write
+- `scripts/production/test_plan_approval.py` — the 11 cases, each button row with both buttons, a line that follows a later line, a line with no owner, and a stop after each write
 - `scripts/production/queue_order.py` — one operation that puts several items on top in their order
 
 **Workers:** 1 writer + 1 tester — split by file.
@@ -331,20 +274,18 @@ The contract of the approval:
 
 **Files:**
 - `scripts/production/the_list.py` — the Plan target of the conversion
-- `scripts/production/plan_state.py` — a Plan that came from a sequence
-- `scripts/production/test_plan_state.py` — its tests
 - `scripts/production/test_the_list.py` — tests of the conversion
 - `docs/as-built/the-list.md` — the conversion
 
 **Workers:** 1 writer + 1 tester — the conversion is one operation.
-- `impl` — `scripts/production/the_list.py`, `scripts/production/plan_state.py`, `docs/as-built/the-list.md`
-- `test` — `scripts/production/test_plan_state.py`, `scripts/production/test_the_list.py`: each source type, with a sequence and without one, and a second run
+- `impl` — `scripts/production/the_list.py`, `docs/as-built/the-list.md`
+- `test` — `scripts/production/test_the_list.py`: each source type, with a sequence and without one, a stop in the middle, and a second run
 
 **State:** List records: the type, the owner and `part_of`.
 
-**Constraints from prior phases:** `plan_state.counted` is the only calculation of the Plan state. Phase 6 makes items with `part_of`.
+**Constraints from prior phases:** `plan_state.counted` is the only calculation of the Plan state. It counts a Queued Plan from its items, so this phase does not change it. Phase 6 makes items with `part_of`.
 
-**Acceptance gate:** `scripts.production.test_plan_state` and `scripts.production.test_the_list` pass, and the affected gate of the Delegation Context passes. On a sealed copy, the conversion of a real container changes no state, owner or place of its items.
+**Acceptance gate:** `scripts.production.test_the_list` passes, and the affected gate of the Delegation Context passes. On a sealed copy, the conversion of a real container changes no state, owner or place of its items.
 
 ### Phase 8 — The Plan on the List page (step 22B, page)  · status: todo
 
@@ -356,13 +297,22 @@ The contract of the approval:
 
 **Spec:**
 1. First look for an approved picture that shows the same control, and use the same control. Before the code, make one dark desktop picture: a New Plan with its buttons, an approved Plan with its count, and the result of each line. Send its path to workqueue.
-2. A New Plan has the buttons "Work on now", "Add to queue" and "Close". Each word comes from the definition.
+2. A New Plan has the buttons "Work on now", "Add to queue" and "Close". Each word comes from the `buttons` section of `config/workflow.conf`, through the reader of `workflow.py`.
+   "Work on now" and "Add to queue" show while the revision of the document is not the last approved revision of the Plan. So they stay after a stop, after a page load, and for a later revision.
 3. An approved Plan shows the state, the mark and the count of `plan_state.counted`.
+   Add `part_of`, "was delivered" and "approved" to `ListSummary` in the List projection. Then `counted` calculates from the summaries at each page build, and a page build reads no item log. A changed item needs no write to its Plan.
 4. The press shows at once that the approval runs. The page then shows the result of each line. On a failure, it shows the lines that are done and the error. nate presses the button again.
 5. `serve.py` gets one route. The route calls `plan_approval.approve` with the text of the revision that the page showed, and it uses the request id of the page for a repeat. The route follows the List stop, as each other List action does.
-6. The page never decides a state or a result.
+6. The page never decides a state or a result. An item with no owner shows the reason "No owner".
+7. The producer of the Plan gets one message that lists the lines with no number and the repeated numbers of the approval. Use the List delivery that exists. A repeated request sends no second message.
 
 **Files:**
+- `scripts/production/workflow.py` — the `buttons` section
+- `scripts/production/test_workflow.py` — its tests
+- `scripts/production/list_records.py` — the Plan facts in `ListSummary`
+- `scripts/production/plan_state.py` — `counted` on summaries
+- `scripts/production/test_plan_state.py` — its tests
+- `scripts/production/the_list.py` — the Plan facts in the List projection, and the message to the producer
 - `scripts/review_links/list_page.py` — the buttons, the count and the results
 - `scripts/review_links/serve.py` — the approval route
 - `scripts/review_links/test_list_page.py` — tests of the page
@@ -370,14 +320,14 @@ The contract of the approval:
 - `docs/as-built/the-list.md` — the Plan on the page
 
 **Workers:** 1 writer + 1 tester — the page and its route change together.
-- `impl` — `scripts/review_links/list_page.py`, `scripts/review_links/serve.py`, `docs/as-built/the-list.md`
-- `test` — `scripts/review_links/test_list_page.py`, `scripts/review_links/test_serve_plan_approval.py`: both buttons, a repeated request, a failure in the middle, and the switch off
+- `impl` — `scripts/production/workflow.py`, `scripts/production/plan_state.py`, `scripts/production/list_records.py`, `scripts/production/the_list.py`, `scripts/review_links/list_page.py`, `scripts/review_links/serve.py`, `docs/as-built/the-list.md`
+- `test` — `scripts/production/test_workflow.py`, `scripts/production/test_plan_state.py`, `scripts/review_links/test_list_page.py`, `scripts/review_links/test_serve_plan_approval.py`: both buttons, a repeated request, a failure in the middle and then a page load, a later revision, a renamed button that keeps its stored value, the message to the producer, a member that closes or moves to another Plan, and the switch off
 
-**State:** the held List requests of the server, through the List stop of 5B.
+**State:** the List projection cache, and the held List requests of the server, through the List stop of 5B.
 
 **Constraints from prior phases:** `plan_approval.approve` is safe to repeat and gives one result for each line. `plan_state.counted` gives the state, the mark and the count. The words come from the page word reader.
 
-**Acceptance gate:** `scripts.review_links.test_list_page` and `scripts.review_links.test_serve_plan_approval` pass, and the affected gate of the Delegation Context passes. In the browser of a sealed copy, both buttons work, and a press during a List stop applies one time after the release. With the switch off, the page HTML is the same as before.
+**Acceptance gate:** `scripts.production.test_workflow`, `scripts.production.test_plan_state`, `scripts.review_links.test_list_page` and `scripts.review_links.test_serve_plan_approval` pass, and the affected gate of the Delegation Context passes. In the browser of a sealed copy, the page shows each row of the counted state table, with "0 of 0" and with all items closed without delivery. Both buttons work, and a press during a List stop applies one time after the release. With the switch off, the page HTML is the same as before.
 
 ### Phase 9 — The owner alone (step 25, page and work read)  · status: todo
 
@@ -404,6 +354,7 @@ The contract of the approval:
 **Workers:** 2 writers — split by module. `test` opens as `impl` because the two parts are independent.
 - `impl` — `scripts/review_links/list_page.py`, `scripts/review_links/test_list_page.py`, `docs/as-built/the-list.md`
 - `test` — opens as `impl`: `scripts/production/the_list.py`, `scripts/production/test_the_list.py`
+- Each writer tests an item whose Unit value names another unit, a Unit value that names no row, and an empty Unit value, with the switch on and off.
 
 **State:** none
 
@@ -411,45 +362,22 @@ The contract of the approval:
 
 **Acceptance gate:** `scripts.review_links.test_list_page` and `scripts.production.test_the_list` pass, and the affected gate of the Delegation Context passes. On a sealed copy with the switch on, no page shows a Unit value and each drag is saved.
 
-### Phase 10 — The owner report (step 25, report)  · status: todo
+### Phase 10 — The owner report (step 25, report)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
+`scripts/production/owner_report.py` reports what the Unit value of each open item means. It writes no record, changes no owner and proposes none.
 
-**Goal:** a read only report gives each producer the open items whose Unit value names another unit than the owner.
-
-**Spec:**
-Make `scripts/production/owner_report.py`. It reads the List and the staff file and writes no record.
-
-1. `UnitMeaning` is a `StrEnum` with one member for each result: `EMPTY`, `OWNER`, `OWN_PRODUCTION`, `OTHER_UNIT` and `NOT_RESOLVED`. They are rows 1 to 5 of the table. Row 6 is no result: a name that a unit and a worker have resolves to the unit.
-2. `resolve(value: str, owner: ItemOwner, record: staff.StaffSnapshot) -> UnitMatch` gives the meaning and the staff row. Try the staff ID first, then the owner's current name, then the current name of a unit. When two units have the name, the unit whose parent is the owner is correct. With no such unit, the value is not resolved.
-3. `OWN_PRODUCTION`: the parent of the unit is the owner. `OTHER_UNIT`: each other staff row. The report does not read the meaning of the Next step. The producer reads it and decides.
-4. `owner_report(items: Iterable[ListItem], record: staff.StaffSnapshot) -> OwnerReport` is a pure function. `OwnerReport.counts` has the count of each `UnitMeaning`. `OwnerReport.entries` has one entry for each item of rows 3 to 5, in the order of the producer and then of the item number. Each entry has the item number, the title, the producer, the owner, the Unit value, the `UnitMatch` and the Next step.
-5. An open item is an item that is not Delivered and not Closed.
-6. The command `~/.claude/scripts/lib/py scripts/production/owner_report.py` reads the records with `list_records.scan_list_records()` and the staff file with `staff.snapshot()`. It prints the counts, then the entries under the name of each producer.
-7. The report changes no owner and proposes none.
-
-| # | Unit value of an open item | Count on Dec 19 | In the owner report | What the cutover does |
-| --- | --- | --- | --- | --- |
-| 1 | Empty | 1,057 | No | Nothing |
-| 2 | Names the owner, by staff ID or by current name | 769 | No | Nothing |
-| 3 | Names a unit of the owner's production; the owner is the showrunner (item 1154) | 70 | Yes, with the Next step | Nothing. The showrunner keeps the item and gives the work to its unit, as today (section 4, "What changes in the tools", point 5). |
-| 4 | Names a unit outside the owner's production (item 1142), or a unit that the Next step does not name as the next worker (item 2576) | 4 | Yes, with the Next step | Nothing |
-| 5 | Names no row of the staff file: an old name or free text | 10 | Yes, as "not resolved" | Nothing |
-| 6 | A name that two rows have (a unit and a worker) | In rows 3 and 4 | As its unit row; the writer stores only unit names (`the_list.py:2848-2850`) | Nothing |
+- `UnitMeaning` is a `StrEnum`: `EMPTY`, `OWNER`, `OWN_PRODUCTION`, `OTHER_UNIT` and `NOT_RESOLVED`.
+- `resolve(value, owner, record) -> UnitMatch` tries the staff ID, then the current name of the owner, then the current name of a unit. When two units have the name, the unit whose parent is the owner is correct. Else the value is not resolved. A former name does not resolve.
+- `owner_report(items, record) -> OwnerReport` gives `counts` for each meaning. It gives `entries` for the last three meanings, by producer and then by item number.
+- The command `~/.claude/scripts/lib/py scripts/production/owner_report.py` prints the counts, then the entries of each producer with the Next step.
 
 **Files:**
-- `scripts/production/owner_report.py` — new module and its command
-- `scripts/production/test_owner_report.py` — one test for each row, and the cases of items 1142, 1154 and 2576 as in-memory items
-- `docs/as-built/the-list.md` — the report
+- `scripts/production/owner_report.py` — the module and its command
+- `scripts/production/test_owner_report.py` — each meaning, the order of the entries, and items 1142, 1154 and 2576
+- `docs/as-built/the-list.md` — the section "Owner report"
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `scripts/production/owner_report.py`, `docs/as-built/the-list.md`
-- `test` — `scripts/production/test_owner_report.py`, from the table
+**Binds later work:** an item is open when it is not Delivered and not Closed. The producer reads the report and decides the owner. No owner changes by itself.
 
-**State:** none
-
-**Constraints from prior phases:** none
-
-**Acceptance gate:** `scripts.production.test_owner_report` passes, and the affected gate of the Delegation Context passes. On a sealed copy of the real records, the counts of the five meanings add up to the number of open items, and items 1142, 1154 and 2576 are in the report when they are open. On Dec 22 the unit of each of the three is in the production of its owner, so the meaning is `OWN_PRODUCTION`. The owner of each item is the same before and after the run.
+**Ruled out:** a report that reads the meaning of the Next step. The Next step is free text.

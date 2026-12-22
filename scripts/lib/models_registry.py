@@ -356,6 +356,23 @@ _WORKER_TASKS = {
 }
 
 
+def recorded_role_name(name: str) -> str:
+    """The ledger contains bare kinds and task IDs for the same role. Keep unknown names intact."""
+    prefix, dot, kind = name.partition(".")
+    if not dot:
+        kind = name
+    if not dot or prefix in ("delegate", "direct", "worker"):
+        if kind in _WORKER_TASKS:
+            return f"worker.{_WORKER_TASKS[kind]}"
+        if kind in ("astra-designer", "astra-reviewer"):
+            role, _ = _role_task(kind, "")
+            return registry_rows.role_write_address(registry_rows.parse_role_key(f"{role}.model"))[1]
+    for key, task in ROLE_LAUNCH_TASKS.items():
+        if name == task:
+            return registry_rows.role_write_address(registry_rows.parse_role_key(key))[1]
+    return name
+
+
 class NativeDefaultEffort(NamedTuple):
     """Let the native client select its effort."""
 

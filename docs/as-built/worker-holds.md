@@ -70,7 +70,5 @@ The start refusal shows Nate's words and the end time.
 
 ## Build holds
 
-A build hold with `clear` or `drain` needs the request of nate. The reason in `--for` quotes his words. The tool does not verify them.
-The Mac `block` command verifies the typed words of nate.
-It accepts only a session record from a natedev account.
-`quote_max_age_hours` in `config/holds.conf` is the maximum age of that request in hours. An older request permits no Mac block.
+Only nate's explicit request permits a build hold with `clear` or `drain` or a Mac block with `block`.
+The reason in `--for` quotes his words. These commands do not verify them.

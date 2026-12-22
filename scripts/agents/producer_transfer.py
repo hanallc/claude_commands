@@ -77,6 +77,7 @@ def _take(name: str, caller: str, client: herdr.Herdr, expected: staff.StaffRow,
         print(f"{name}: the old conversation stopped; read it with: "
               + f"~/.claude/scripts/lib/py ~/.claude/scripts/agents/catch_up.py {row.current_session}")
         for old in old_panes:
+            client.wait_for_shell_after_stop(old)
             if not client.close_retained_pane(old):
                 raise ValueError(f"{name}: the old pane {old} did not close")
     row = staff.transfer_producer(row.id, native, home, folder,

@@ -392,8 +392,13 @@ def mac_work(paths: MacIdlePaths, now: float, *, waiting_for_mac: bool = False
         return MacStateUnreadable(str(error))
 
 
+def with_disk_note(detail: str) -> str:
+    """Add the Mac disk note to the saved detail."""
+    return (detail + "; " if detail else "") + "Mac disk exclusion"
+
+
 def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
-    """Compare the saved state, cause, and block words with the live Mac state.
+    """Compare the saved state, cause, block reason and block words with the live Mac state.
 
     The saved reading can be one sample old. In that time a block can end or a claim can start work.
     The live read uses only local files and never contacts the Mac.
@@ -410,7 +415,9 @@ def live_state_agrees(saved: mac_idle_alert.SavedAlert, now: float) -> bool:
     if saved["cause"] in ("blocked", "claim_idle"):
         if not isinstance(live, IdleReservation) or live.cause != saved["cause"]:
             return False
-        return live.cause != "blocked" or live.words == hold_words.read_words(saved)
+        return live.cause != "blocked" or (
+            saved["detail"] in (live.detail, with_disk_note(live.detail))
+            and live.words == hold_words.read_words(saved))
     return isinstance(live, FreeMac)
 
 
@@ -591,7 +598,7 @@ def watch_once(paths: MacIdlePaths, now: float) -> None:
             # Disk is the cause only when no other step waits for the free Mac.
             if saved["cause"] == "free" and all(call.local_reason == "disk" for call in calls):
                 saved["cause"] = "disk"
-            saved["detail"] = (saved["detail"] + "; " if saved["detail"] else "") + "Mac disk exclusion"
+            saved["detail"] = with_disk_note(saved["detail"])
         saved["changed"] = saved["since"]
         if kept is not None:
             saved["changed"] = (kept["changed"]

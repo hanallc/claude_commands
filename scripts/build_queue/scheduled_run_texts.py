@@ -1,7 +1,7 @@
 """Display names and descriptions for user timers on natedev."""
 
 TIMER_TEXT = {
-    "claude-nightly.timer": ("Nightly check", "Checks Python types and runs the full test suite on origin/main."),
+    "claude-nightly.timer": ("Nightly check", "Checks Python types on origin/main."),
     "claude-sync.timer": ("Claude sync", "Fast-forwards ~/.claude to origin/main when it can keep all local work."),
     "usage-collect.timer": ("Usage collect", "Usage reports collect local data on {linux_host} when you request them."),
     "codex-update.timer": ("Codex update", "Updates Codex when a newer release is available."),
