@@ -79,20 +79,33 @@ A rename never stops or restarts the director, its workers, or their commands.
 The Claude project and session temp folders that the live director uses keep their old paths.
 The next resume moves its conversation to the new checkout's project folder.
 The idle shell of the director's saved pane does not delay the move.
-Restart the live director once after the move because its start folder is gone.
+Before the move, the pending rename record saves whether the director runs.
+If the director still runs after the move, the command prints this line.
+
+```text
+<name>: the folder moved while its session runs; run agents restart --only <staff id>
+```
+
+A retry uses the saved state and the current session state to print the line.
+A completed rename prints no restart line on a retry.
 If both paths have real project or temp folders, a unit rename keeps both folders in place.
-It sends the director and each worker one message with the new director name.
+After the move attempt, the command sends the director and each worker one message with the new director name.
+If the folder moved while the director ran, the message gives both paths.
+It says the old path is gone and the director session needs one restart.
+Use the new path for each command and each file.
+If the command defers or refuses a move before the checkout moves, the message tells each recipient to continue the current work.
+If a retry defers after the checkout moves, each pending recipient gets the saved move message.
 The command uses the shared send path and stable staff IDs.
 The sender is `agents rename`.
 A separate notice file keeps a delivery key and pending recipient IDs.
-Messages use the current staff name at delivery.
+The notice file keeps the same move message for each retry.
 A second name change prepares all members again with a new delivery key.
 Each member receives the final name, including members that received an earlier name.
 The command removes this file when no message or folder move remains.
 Document moves use current staff, files, and Git evidence.
 The command ignores legacy rename journals.
 One message timeout prints one anomaly line and keeps that recipient pending.
-Other recipients and the folder move still run.
+The command still sends the message to the other recipients.
 The send path can queue a message for a stopped member.
 A message key prevents duplicate delivery if the command stops before it saves the delivery result.
 
@@ -108,7 +121,8 @@ The folder and branch move while copies run or wait in the build queue.
 A copies run releases the source checkout after it saves its snapshot.
 The rename uses the release record for detached copies.
 The command keeps the folder and branch while a copy takes its snapshot.
-Other live processes and detached runs still defer the move.
+The live director and its child processes do not delay the move.
+Other active processes and detached runs still defer the move.
 The command verifies the supervisor for each detached run that it checks.
 It prints one line when it defers the move.
 The pending move remains saved.

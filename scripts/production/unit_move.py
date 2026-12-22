@@ -379,6 +379,7 @@ class PendingRename(NamedTuple):
     branch: str
     name: str
     branch_change: bool = False
+    director_live_at_move: bool = False
 
 
 def rename_move_path(unit: staff.StaffId) -> Path:
@@ -403,7 +404,10 @@ def pending_rename(unit: staff.StaffId) -> PendingRename | None:
     if (not isinstance(branch_change, bool) or branch_change != (source_branch != branch)
             or branch_change and not branch):
         raise RenameRefused(f"{path}: the pending rename branch intent is invalid")
-    return PendingRename(Path(source), Path(destination), source_branch, branch, name, branch_change)
+    live = fields.get("director_live_at_move", False)
+    if not isinstance(live, bool):
+        raise RenameRefused(f"{path}: the director state is invalid")
+    return PendingRename(Path(source), Path(destination), source_branch, branch, name, branch_change, live)
 
 
 def prepare_rename(row: staff.StaffRow, destination: Path, branch: str | KeepBranch, name: str) -> PendingRename:
@@ -431,7 +435,8 @@ def prepare_rename(row: staff.StaffRow, destination: Path, branch: str | KeepBra
 def save_rename(unit: staff.StaffId, pending: PendingRename) -> None:
     write_json(rename_move_path(unit), {
         "kind": "rename", "name": pending.name, "source": str(pending.source), "destination": str(pending.destination),
-        "source_branch": pending.source_branch, "branch": pending.branch, "branch_change": pending.branch_change})
+        "source_branch": pending.source_branch, "branch": pending.branch, "branch_change": pending.branch_change,
+        "director_live_at_move": pending.director_live_at_move})
 
 
 def current_rename(row: staff.StaffRow, pending: PendingRename) -> PendingRename:
@@ -492,6 +497,34 @@ def rename_complete(record: staff.StaffSnapshot, row: staff.StaffRow, pending: P
     return not move_locked(row.id, checkout)
 
 
+def rename_notice_path(identity: staff.StaffId) -> Path:
+    """Select the delivery state for one unit."""
+    root = Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local/state/showrunner")
+    return root / identity / "rename-notices.json"
+
+
+def record_live_move(row: staff.StaffRow, pending: PendingRename) -> bool:
+    """Keep the moved notice until each recipient gets it."""
+    if (not pending.director_live_at_move or pending.source == pending.destination
+            or (pending.source / ".git").exists() or not pending.destination.is_dir()):
+        return False
+    from scripts.agents import restart
+
+    if not _director_move_processes(row).roots and not restart.live_members([row], staff.snapshot()):
+        return False
+    path = rename_notice_path(row.id)
+    if path.exists():
+        fields = json_object(read_json(path))
+        if fields.get("pending") and "moved_text" not in fields:
+            fields["moved_text"] = (
+                f"The unit director is now named {row.name}. "
+                f"The unit folder moved from {pending.source} to {pending.destination}. "
+                "The old path is gone. Use the new path for each command and each file. "
+                "The director session needs one restart.")
+            write_json(path, fields)
+    return True
+
+
 def finish_rename(row: staff.StaffRow, pending: PendingRename) -> bool:
     """Clear recovery after the recorded move and any required push."""
     record = staff.snapshot()
@@ -504,6 +537,8 @@ def finish_rename(row: staff.StaffRow, pending: PendingRename) -> bool:
                               expected=row.worktree)
     if pending.destination.is_dir():
         _sync_worktree_branch(pending.destination, pending.branch)
+    if record_live_move(row, pending):
+        print(f"{row.name}: the folder moved while its session runs; run agents restart --only {row.id}")
     rename_move_path(row.id).unlink()
     return True
 
@@ -530,7 +565,7 @@ def continue_rename(row: staff.StaffRow, pending: PendingRename) -> bool:
                                    allocation_locks=allocation_locks)
         if (current := staff.snapshot().by_id(row.id)) is None:
             raise RenameRefused(f"{row.id}: the staff row is unavailable after the rename")
-        return finish_rename(current, pending) or changed
+        return finish_rename(current, pending_rename(row.id) or pending) or changed
 
 
 def _finish_rename_push(record: staff.StaffSnapshot, row: staff.StaffRow,
@@ -1146,7 +1181,26 @@ def move_idle_folder(
                 or any(worktree_busy(row, record, path, director) for path in use_paths)):
             print(f"{row.name}: folder and branch kept while work runs in the worktree; rerun rename when idle")
             return False
+
+        def scan_members() -> set[staff.StaffId]:
+            from scripts.agents import restart
+
+            live = {member.id for member in restart.live_members(members, record)}
+            if director.roots:
+                live.add(row.id)
+            return live
+
         original_folder = folder
+        members = [row, *record.children(row.id, "worker")]
+        moving_checkout = source != destination and folder == source and folder.is_dir()
+        before_move = scan_members() if moving_checkout else None
+        if (pending is not None and before_move is not None
+                and pending.director_live_at_move != (row.id in before_move)):
+            # Keep the output identities that the managed move adds to this record.
+            journal = rename_move_path(unit)
+            fields = json_object(read_json(journal))
+            fields["director_live_at_move"] = row.id in before_move
+            write_json(journal, fields)
         if not isinstance(transaction, NoUnitFolderRename):
             with transaction.hold_outputs(journal=rename_move_path(unit) if pending is not None else None):
                 if folder.exists():
@@ -1187,12 +1241,7 @@ def move_idle_folder(
             elif isinstance(branch, str):
                 _sync_and_push_moved_branch(folder, branch)
             return False
-        restart = import_module("scripts.agents.restart")
-        live_members = cast(Callable[[Iterable[staff.StaffRow], staff.StaffSnapshot], list[staff.StaffRow]], restart.live_members)
-        members = [row, *record.children(row.id, "worker")]
-        live = {member.id for member in live_members(members, record)}
-        if director.roots:
-            live.add(row.id)
+        live = before_move if before_move is not None else scan_members()
         _report_stopped_members(members, live)
         changed = rename_unit
         push_finished = False
@@ -1206,7 +1255,7 @@ def move_idle_folder(
                 folder = apply_move()
                 moved_source = True
                 changed = True
-            if folder != original_folder and row.id in live:
+            if pending is None and folder != original_folder and row.id in live:
                 print(f"{row.name}: the folder moved while its session runs; run agents restart --only {row.id}")
             current_branch = checked_out_branch(folder)
             if pending is not None and current_branch not in (pending.source_branch, pending.branch):
