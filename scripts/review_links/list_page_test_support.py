@@ -3320,11 +3320,15 @@ function until(condition,message,handled){
   let firstDeliveryToken,firstDeliveryStatus;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
-  if(mode==='early' || beforePost) frame.contentDocument.querySelector('[data-list]').dataset.requestTimeoutSeconds='1';
+  const {dataset}=frame.contentDocument.querySelector('[data-list]');
+  const requestTimeout=dataset.requestTimeoutSeconds;
+  if(mode==='early' || beforePost) dataset.requestTimeoutSeconds='1';
   const intercept=async(path,options={})=>{
    const url=new URL(path,win.location.href),data=options.body;
    if(data?.get?.('action')==='top'){
     topRequests.push(data.get('request'));
+    // Only the first priority POST uses the short timeout. Its timer runs now.
+    dataset.requestTimeoutSeconds=requestTimeout;
     firstTop ??= new URLSearchParams(data);
     reportProgress();
     if(beforePost && topRequests.length===1){
