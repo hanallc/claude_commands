@@ -1983,6 +1983,9 @@ def _studio_display_fields(item: ListItem) -> dict[str, str]:
         "unit": "", "requested_by": item.requested_by, "opened": time_text(item.opened), "updated": time_text(item.updated),
         "closed": time_text(item.closed), "closing_words": "", "needs_me_sentence": item.needs_me_sentence,
     }
+    # Studio needs only the old keys for search. The detail reads the history from the item.
+    if item.record_details and (keys := tuple(investigation.moved_keys(item))):
+        fields["record_details"] = json.dumps({key: {} for key in keys})
     if isinstance(item.design, list_records.Design):
         fields["design"] = json.dumps(list_records.design_fields(item.design), ensure_ascii=False)
     if item.schedule is not NoSchedule.UNSET:

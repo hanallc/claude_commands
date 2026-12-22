@@ -540,7 +540,15 @@ def moved_destination(key: str) -> ListDestination | NoListDestination:
     return lookup(key)
 
 
-def item_record(item: list_records.ListItem, destination: ListDestination, key: str) -> Investigation:
+def moved_keys(item: list_records.ListItem) -> Iterator[str]:
+    """Only old I numbers have a source owner and number from the move."""
+    for key in item.record_details:
+        if key.startswith("investigation/") and key.rpartition("/")[2].startswith("I"):
+            yield key
+
+
+def item_record(item: list_records.ListItem, destination: ListDestination, key: str, *,
+                read_proof: bool = True) -> Investigation:
     """Read one investigation even when several reports share the same item."""
     _, owner, identity = key.split("/")
     report = investigation_report(item, key)
@@ -549,7 +557,9 @@ def item_record(item: list_records.ListItem, destination: ListDestination, key: 
     origin: new_item_dialog.SubmissionOrigin = new_item_dialog.NoReviewSubmission()
     if "review_submission" in details:
         submission = new_item_dialog.read_submission(details["review_submission"])
-        origin = submission.with_reply_proof(reply_proofs.read(submission.proof_identity(identity)).reply)
+        origin = submission
+        if read_proof:
+            origin = submission.with_reply_proof(reply_proofs.read(submission.proof_identity(identity)).reply)
     log = review_events.from_rows(cast(list[review_events.StoredReviewLog], details["review_log"]))
     state = InvestigationState.ANSWER_READY if fields["answered"] else InvestigationState.OPEN
     if fields["read"] or item.state is list_records.ItemState.CLOSED:

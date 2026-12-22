@@ -1153,8 +1153,10 @@ For a Question, this check includes all Git history even when the checkout has a
 The List dialog opens the source shown in the detail.
 The dialog preserves a source selector from a generated or pasted link.
 For a pasted Review key, the dialog uses the same publication as List detail.
-Report answers use the Investigation selected for the List item.
-Report attachments carry the selector for that Investigation.
+Before the move, report answers and attachments use the Investigation that the resolver selects.
+After the move, Studio reads the reports, original questions, answers and attachment references from the item.
+The item log includes the original owner, replies and verdicts for each investigation or bug.
+The item supplies the study or code actions, status and attention mark.
 Linked Change cards pass all matching rows to the resolver.
 The dialog and attachments use the resolver to read that source, including edits before publication.
 An edit to that source keeps actions and refresh on the current card.
@@ -2734,6 +2736,9 @@ Closing an item clears its unread mark.
 An older address with `show=done` or `state=Closed` opens Closed.
 An older address with `show=unread` or `unread=1` opens All and ignores the retired Unread only filter.
 The search field matches the item number, owner name, title, state words, or original request text.
+For a moved investigation or bug, search also matches the source owner and the old number.
+Use `morty/I82` or `morty I82` to select one owner when several owners have an I82.
+The type and owner filters use the current item type and owner.
 The search skips a file path pasted into the request text (List 754): a path in quotes, a path with `\ ` spaces, or a bare path of two or more parts. A bare path with plain spaces, such as a macOS `Application Support` screenshot path, ends at its file name (List 908).
 A single part such as `/new_item` stays searchable.
 Numbers can include `L` or `#`.

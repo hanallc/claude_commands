@@ -893,6 +893,7 @@ Each source has its own `record_details` entry under `investigation/<owner>/I<n>
 A later edit keeps the original details under `at_move`.
 The item has no question registration for this move.
 After release, the old file reads as closed. Use `investigation.list_evidence_record(key)` for the current report.
+The Studio row keeps the old investigation keys for search. The detail reads the history from the full item.
 
 Run `family_move_proof.py investigations` only inside a fresh sealed copy.
 The proof tests a missing bug destination before it prepares any missing links from step 14 rule 1.
