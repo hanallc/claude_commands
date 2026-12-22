@@ -957,7 +957,7 @@ The live `cost-ledger.json` uses version 3. It holds open bookings, quota refusa
 `cost-ledger-history.sqlite` stores ended bookings by booking ID and the account evidence for each ledger epoch.
 A new history stores each distinct JSON value once per field and epoch in `account_parts`.
 `account_revision_ids` identifies each revision. `account_revision_parts` records its fields in order.
-The `account_revisions` view rebuilds the exact JSON text directly from those fields.
+The `account_revisions` view preserves the compact JSON that `write_account` writes with distinct, plain field names.
 An insert trigger saves all three sets of rows in one transaction.
 Older histories keep the full `account_revisions` table. Both forms accept the same inserts and reads.
 The spend-day reader uses the saved account evidence and the open bookings in `cost-ledger.json`.
