@@ -458,6 +458,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 ))
                 changed.assert_not_called()
             with (mock.patch("scripts.direct.phase_reservation.phase_claim_holders", return_value={}),
+                  mock.patch("scripts.direct.phase_reservation.release_claim", side_effect=OSError("busy")),
+                  mock.patch("scripts.direct.phase_reservation.lifecycle", return_value="outstanding")):
+                self.assertEqual(copy.retry_merged_berth_releases(), (
+                    f"ticket 1, holder {self.repo.resolve()}: reservation {claim} stays held: busy",
+                ))
+            with (mock.patch("scripts.direct.phase_reservation.phase_claim_holders", return_value={}),
                   mock.patch.object(copy, "_release_berth_claim", side_effect=[
                       style_ledger.HeldReservationRelease("busy", True),
                       style_ledger.HeldReservationRelease("released", False)]) as release):
@@ -468,6 +474,19 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             replies.append(self._held_output(copy))
             self.assertEqual(replies[-1][0], 0)
 
+        def settled(copy: style_ledger.Ledger) -> None:
+            self.assertEqual(copy.ticket_merge("1"), ())
+            with closing(sqlite3.connect(copy.database)) as db, db:
+                _ = db.execute("CREATE TABLE ticket_berth_releases (reservation TEXT PRIMARY KEY, ticket TEXT, worktree TEXT)")
+                _ = db.execute("INSERT INTO ticket_berth_releases VALUES (?, '1', ?)", (claim, str(self.repo.resolve())))
+            with (mock.patch("scripts.direct.phase_reservation.phase_claim_holders", return_value={}),
+                  mock.patch("scripts.direct.phase_reservation.release_claim", side_effect=OSError("lost reply")),
+                  mock.patch("scripts.direct.phase_reservation.lifecycle", return_value="released_after_checkpoint")):
+                self.assertEqual(copy.release_merged_reservations(), (style_ledger.HeldReservationRelease(
+                    f"ticket 1, holder {self.repo.resolve()}: reservation {claim}: already released", False, holder_claim=True),))
+                self.assertEqual(copy.release_merged_reservations(), ())
+
+        self.compare_ticket_writers(seed, ("merge", "berth-finish-release"), settled)
         self.compare_ticket_writers(seed, ("merge", "merge", "berth-finish-release"), exercise)
         self.assertEqual(replies[0], replies[1])
 

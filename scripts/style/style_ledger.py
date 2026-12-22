@@ -6889,7 +6889,7 @@ class Ledger:
         if writer is not None:
             selected, retry = cast(tuple[list[str], tuple[str, str] | None], _decision(
                 writer, "claim-drop-runs", saved, pending_run, pending_phase, list(map(str, runs))))
-            runs = set(map(Path, selected))
+            runs.update(map(Path, selected))
             if retry is not None:
                 self._record_phase_drop(ticket, Path(retry[0]), retry[1])
         else:
@@ -6937,8 +6937,9 @@ class Ledger:
             folder = Path(directory) if directory else None
             if writer is not None and folder is not None:
                 open_ids = recorder_state.read_open_phase_ids(phase_reservation.run_directory(folder))
-                _ = _decision(writer, "claim-drop-open", id, str(folder), phase_reservation.phase_name(folder),
-                              [phase_reservation.phase_directory_name(value) for value in open_ids])
+                if open_ids:
+                    _ = _decision(writer, "claim-drop-open", id, str(folder), phase_reservation.phase_name(folder),
+                                  [phase_reservation.phase_directory_name(value) for value in open_ids])
             elif folder is not None and any(
                     phase_reservation.phase_directory_name(phase_id) == phase_reservation.phase_name(folder)
                     for phase_id in recorder_state.read_open_phase_ids(phase_reservation.run_directory(folder))):
