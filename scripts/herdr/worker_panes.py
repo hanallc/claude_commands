@@ -616,10 +616,14 @@ def _uncertain(row: staff.StaffRow, reason: str) -> UncertainWorker:
     return UncertainWorker(row, reason)
 
 
+class PaneTransition(str):
+    """The scan saw a pane start or change. A fresh scan can resolve its identity."""
+
+
 def _worker_reuse_reason(pane: herdr.UnknownPane) -> str:
-    if pane.codex_identity_pending:
-        return f"{pane.pane}: {pane_reader.PaneSessionsStarting.CODEX_IDENTITY.value}"
-    return pane.reason
+    reason = (f"{pane.pane}: {pane_reader.PaneSessionsStarting.CODEX_IDENTITY.value}"
+              if pane.codex_identity_pending else pane.reason)
+    return PaneTransition(reason) if pane.starting or pane.changing else reason
 
 
 def agent_name(owner: staff.StaffRow, name: str) -> str:
@@ -745,11 +749,11 @@ def _parent_evidence(parent: StaffId, record: staff.StaffSnapshot,
             if incomplete:
                 states.append(_uncertain(row, "pane evidence is incomplete; absence is unproved"))
             elif any(item.changing for item in blocking):
-                states.append(UncertainWorker(row, "a pane is changing; absence is unproved"))
+                states.append(UncertainWorker(row, PaneTransition("a pane is changing; absence is unproved")))
             else:
                 pending_codex = next((item for item in blocking if item.codex_identity_pending), None)
                 cause = "a pane is starting" if pending_codex is None else _worker_reuse_reason(pending_codex)
-                states.append(UncertainWorker(row, f"{cause}; absence is unproved"))
+                states.append(UncertainWorker(row, PaneTransition(f"{cause}; absence is unproved")))
         else:
             states.append(ClosedWorker(row))
     terminals: frozenset[str] = frozenset()
@@ -1084,6 +1088,7 @@ def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnap
 
 def worker_run(member: staff.StaffRow, *,
                record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
+               read: Callable[[Path], dict[str, object]] | None = None,
                scanned: dict[str, list[str]] | None = None) -> Path:
     """Find dispatches by fixed worker id within the current parent's runs."""
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
@@ -1096,7 +1101,8 @@ def worker_run(member: staff.StaffRow, *,
         return unit_runs.staff_run_folder(member.id)
     if scanned is None:
         scanned = parent_run_index(record)
-    read = cache(run_state)
+    if read is None:
+        read = cache(run_state)
     held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
     runs = _parent_runs(parent, held, read=read)
     if base_kind(member.kind) != "worker":

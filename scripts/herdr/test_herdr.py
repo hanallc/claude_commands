@@ -208,7 +208,7 @@ def codex_launch_evidence(root: Path, argv: list[str], *, pane_id: str = "w1:p1"
     def environment(observed_pid: int) -> dict[str, str]:
         if observed_pid != pid:
             raise AssertionError(f"unexpected process: {observed_pid}")
-        return {"CODEX_THREAD_ID": identity, "CODEX_HOME": str(root / ".codex2")}
+        return {"CODEX_THREAD_ID": identity}
 
     with (patch.dict(os.environ, {"HERDR_PROC": str(proc),
                                       "HERDR_PANE_RECORD_DIR": str(root / "codex-launch-records")}),
@@ -436,6 +436,81 @@ class NativePaneSessionTests(StaffTestCase):
                     reply = client.result("pane", "process-info", "--pane", "one")
                     self.assertEqual(reply["process_info"], info)
         request.assert_called_once_with("pane.process_info", pane_id="one")
+
+    @contextmanager
+    def daemon_clients(self, clients: dict[int, list[str]], threads: list[str]) -> Generator[Path]:
+        proc = self.root / "clients"
+        home = self.root / ".codex1"
+        for pid, arguments in {**clients, 101: ["app-server"], 102: ["exec"], 103: ["--no-daemon"]}.items():
+            fake_herdr.write_argv(proc, pid, ["codex", *arguments])
+            process = proc / str(pid)
+            pane = "B" if pid == 42 else "A"
+            _ = (process / "environ").write_bytes(f"CODEX_HOME={home}\0HERDR_PANE_ID={pane}".encode())
+            (process / "cwd").symlink_to(self.root)
+        loaded = [codex_daemon.DaemonSession(thread, str(self.root), "idle", user_thread=True) for thread in threads]
+        with (patch.dict(os.environ, {"HERDR_PROC": str(proc)}),
+              patch.object(pane_reader, "_PLATFORM", "linux"),
+              patch.object(sessions, "process_start", return_value="fixture"),
+              patch.object(codex_daemon, "loaded_sessions", return_value=loaded)):
+            yield home
+
+    def test_first_read_proves_a_hand_session_before_its_first_prompt(self) -> None:
+        thread = fixture_runtime_id("before-first-prompt")
+        with self.daemon_clients({41: []}, [thread]):
+            self.assertEqual(pane_reader.native_process(41, "codex", "").identity, codex_daemon.DaemonThread(thread))
+
+    def test_daemon_claim_is_independent_of_the_wrong_pane_report(self) -> None:
+        first, second = fixture_runtime_id("first"), fixture_runtime_id("second")
+        with self.daemon_clients({41: ["resume", first], 42: []}, [first, second]):
+            self.assertEqual(pane_reader.native_process(42, "codex", "").current_identity, second)
+            self.assertEqual(pane_reader.native_process(41, "codex", "").current_identity, first)
+            self.assertEqual(pane_reader.native_process(41, "codex", second).current_identity, first)
+
+    def test_daemon_refuses_ambiguous_clients_and_stale_claims(self) -> None:
+        first, second, third = (fixture_runtime_id(name) for name in ("first", "second", "third"))
+        for claim, threads in (([], [first, second]), (["resume", first], [first, second, third]),
+                               (["resume", first], [second])):
+            with self.subTest(threads=threads), self.daemon_clients({41: claim, 42: []}, threads) as home:
+                for pid in (41, 42):
+                    with self.assertRaises(ValueError) as error:
+                        _ = pane_reader.native_process(pid, "codex", first)
+                    reason = str(error.exception)
+                    if len(threads) != 2:
+                        self.assertIn("The client and thread counts do not match.", reason)
+                        self.assertIn("-c option", reason)
+                        self.assertIn("codex resume <thread>", reason)
+                    self.assertIn("[41, 42]", reason)
+                    self.assertIn(str(sorted(threads)), reason)
+                    self.assertIn(f"Close the other Codex session of {home}, or wait until it ends, then run the command again.", reason)
+            shutil.rmtree(self.root / "clients")
+
+    def test_daemon_refuses_a_different_folder_or_unreadable_daemon(self) -> None:
+        with self.daemon_clients({41: []}, ["one"]):
+            for response, reason in (([codex_daemon.DaemonSession("one", "/other", "idle", True)], "folders differ"),
+                                     (codex_daemon.DaemonUnreadable("offline"), "offline")):
+                with patch.object(codex_daemon, "loaded_sessions", return_value=response), self.assertRaisesRegex(ValueError, reason):
+                    _ = pane_reader.native_process(41, "codex", "one")
+
+    def test_restart_confirms_a_daemon_client_without_a_pane_report(self) -> None:
+        target = fixture_runtime_id("restarted")
+        client = herdr.Herdr("agents")
+        clock = StartupClock()
+        batch = herdr.RestartStartupBatch(1, lambda _identity, _step, _elapsed: None)
+        row = {"pane_id": "B", "terminal_id": "term"}
+        poll = herdr.RestartPanePoll(0, 1, {"B": dict(row)}, {})
+        info = {"foreground_processes": [{"pid": 41, "argv": ["codex", "resume", target]}],
+                "shell_pid": 40, "foreground_process_group_id": 41}
+        reply = subprocess.CompletedProcess[str]([], 0, json.dumps({"result": {"process_info": info}}), "")
+        with (self.daemon_clients({41: ["resume", target]}, [target]), batch.use(),
+              patch.object(batch, "poll", return_value=poll),
+              patch.object(time, "monotonic", lambda: clock.elapsed), patch.object(time, "sleep", clock.advance),
+              patch.object(pane_reader, "run_program", return_value=reply),
+              patch.object(client, "pane_row", return_value=row), patch.object(client, "command_terminal", return_value="term"),
+              patch.object(client, "prompt_input_state", return_value=herdr.PromptInputReady(idle=True)),
+              patch.object(client, "run")):
+            outcome = client.adopt_restart("B", herdr.RetainedAgentStart("starting", terminal="term"), target,
+                                           "codex", herdr.NoOpeningPrompt(), datetime.now(timezone.utc), 1, name="fixture")
+            self.assertIsInstance(outcome, herdr.PromptSubmissionNotRequired)
 
     def test_codex_native_process_refuses_an_unheld_thread_from_environment(self) -> None:
         identity = fixture_runtime_id("unheld-thread")
@@ -1083,7 +1158,7 @@ class NativePaneSessionTests(StaffTestCase):
         _ = self.enterContext(patch.object(pane_reader, "_PLATFORM", "linux"))
         launch = fixture_runtime_id("native-launch-thread")
         current = fixture_runtime_id("native-replaced-thread")
-        environment = {"CODEX_THREAD_ID": launch, "CODEX_HOME": str(self.root / ".codex2")}
+        environment = {"CODEX_THREAD_ID": launch}
         rows = (
             ("stable", ["codex"], launch, "", pane_reader.PaneSessionReport(current)),
             ("new-foreign-rollout", ["codex"], launch, current, pane_reader.PaneSessionReport(current)),
@@ -1239,7 +1314,7 @@ class NativePaneSessionTests(StaffTestCase):
         proc = self.root / "fallback-proc"
         (proc / "998076" / "fd").mkdir(parents=True)
         foreground_test_support.write_argv(proc, 998076, ["codex", "resume", launch])
-        environment = {"CODEX_THREAD_ID": launch, "CODEX_HOME": str(self.root / ".codex2")}
+        environment = {"CODEX_THREAD_ID": launch}
         payload = {"result": {"process_info": {"foreground_processes": [
             {"pid": 998076, "argv": ["codex", "resume", launch]}]}}}
         completed = subprocess.CompletedProcess[str]([], 0, json.dumps(payload), "")
@@ -4476,6 +4551,7 @@ class LaunchDestinationTests(StaffTestCase):
                 1_000, agent="clone", client=client)
         self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
         start.assert_called_once()
+        self.assertEqual(cast(list[str], start.call_args.args[0])[-3:], ["--no-daemon", "fork", source])
         publish.assert_not_called()
 
     def test_codex_environment_drops_only_a_claude_session_folder(self) -> None:
@@ -8328,7 +8404,7 @@ class HerdrTests(unittest.TestCase):
                                  json.dumps({"result": process_info}))
             _ = self.herdr.start_agent("worker", "pane-1", "codex", ["-m", "fixture-model"], herdr.OpeningPrompt("opening\nprompt"), 10_000)
         self.assertEqual(self.start_commands(), [
-            ["--session", "fixture", "agent", "start", "worker", "--kind", "codex", "--pane", "pane-1", "--timeout", "10000", "--", "-m", "fixture-model"],
+            ["--session", "fixture", "agent", "start", "worker", "--kind", "codex", "--pane", "pane-1", "--timeout", "10000", "--", "--no-daemon", "-m", "fixture-model"],
             ["--session", "fixture", "agent", "prompt", "pane-1", script_prompt("opening\nprompt")],
         ])
 
@@ -9507,7 +9583,7 @@ class HerdrTests(unittest.TestCase):
 
     def start_responses(self, timeout_ms: int, responses: list[CommandResponse]) -> list[str]:
         arguments = ["--session", "fixture", "agent", "start", "worker", "--kind", "codex",
-                     "--pane", "pane-1", "--timeout", str(timeout_ms), "--", "resume", "conversation"]
+                     "--pane", "pane-1", "--timeout", str(timeout_ms), "--", "--no-daemon", "resume", "conversation"]
         self.responses[" ".join(arguments)] = responses
         _ = self.responses_path.write_text(json.dumps(self.responses))
         return arguments

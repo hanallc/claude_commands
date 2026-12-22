@@ -718,13 +718,14 @@ def publication_names(paths: Iterable[Path], *, build: Path | UseConfiguredValue
     for path in paths:
         absolute = path.absolute()
         resolved = absolute.resolve()
+        inside_run = run if run is not None and path_within(absolute, run) else None
         for root in roots:
-            if run is not None and absolute.is_relative_to(run) and run.is_relative_to(root):
+            if inside_run is not None and path_within(inside_run, root):
                 # A live root above the test run is not a root of the test.
                 continue
-            if absolute.is_relative_to(root) and absolute != root:
+            if path_within(absolute, root) and absolute != root:
                 names[PublicationName(root, absolute)] = None
-            if resolved.is_relative_to(root) and resolved != root:
+            if path_within(resolved, root) and resolved != root:
                 names[PublicationName(root, resolved)] = None
     return tuple(names)
 
@@ -741,7 +742,7 @@ def checkout_publication_names(checkout: Path, *outputs: Path,
     if path != source:
         names.extend(protection.recorded_output_names(source, verify_assignments=verify_assignments))
     for location in dict.fromkeys((path, source)):
-        if location.is_relative_to(workspace) and location != workspace:
+        if path_within(location, workspace) and location != workspace:
             names.append(build / location.relative_to(workspace))
     return publication_names(names, build=build, workspace=workspace)
 
@@ -7851,6 +7852,34 @@ def run_build(owner: str, name: str, command: Sequence[str], *, showrunner: str 
                                  publication=command_publication_hold((path,)))
 
 
+def _is_checked_hash_bytecode(path: str) -> bool:
+    with open(path, "rb") as compiled:
+        return compiled.read(8)[4:] == b"\x03\x00\x00\x00"
+
+
+def _link_verify_bytecode(repository: Path, directory: int) -> None:
+    """Reuse the gate cache. Only a source hash proves that a compiled file matches the copied source."""
+    suffix = f".{sys.implementation.cache_tag}.pyc"
+    root = repository.absolute()
+    with suppress(OSError):
+        if not _is_checked_hash_bytecode(f"{root}/scripts/lib/__pycache__/build_folders{suffix}"):
+            return
+        for folder, _, files, parent in os.fwalk("scripts", dir_fd=directory):
+            sources = set(files)
+            with suppress(OSError), os.scandir(root / folder / "__pycache__") as entries, ExitStack() as opened:
+                cache = None
+                for entry in entries:
+                    if not entry.name.endswith(suffix) or entry.name.removesuffix(suffix) + ".py" not in sources:
+                        continue
+                    if cache is None:
+                        os.mkdir("__pycache__", mode=0o700, dir_fd=parent)
+                        cache = os.open("__pycache__", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                        _ = opened.callback(os.close, cache)
+                    with suppress(OSError):
+                        if _is_checked_hash_bytecode(entry.path):
+                            os.symlink(entry.path, entry.name, dir_fd=cache)
+
+
 def create_verify_pin(parent_path: Path, owner: int, repository: Path, commit: str) -> tuple[str, str] | None:
     """Create and fill the script copy under a checked hold."""
     path = parent_path / f"verify-scripts.{_new_suffix(8, folder_publication.folder_settings())}"
@@ -7881,6 +7910,7 @@ def create_verify_pin(parent_path: Path, owner: int, repository: Path, commit: s
                                    0o600, dir_fd=pin.directory)
                     with os.fdopen(mark, "wb") as output:
                         _ = output.write(contents)
+                _link_verify_bytecode(repository, pin.directory)
                 parent.check_current(path)
                 pin.check_linked_parent(parent)
                 return path.name, f"{info.st_dev}:{info.st_ino}"

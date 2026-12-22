@@ -412,6 +412,7 @@ KeyedMessage = TypedDict(
         "delivered_unconfirmed": NotRequired[bool],
         "kept_receipt": NotRequired[str],
         "kept_id": NotRequired[str],
+        "unread_header": NotRequired[str],
         "peer_host": NotRequired[str],
         "broadcast_notice": NotRequired[str],
         "notice_targets": NotRequired[str],
@@ -422,6 +423,8 @@ KeyedMessage = TypedDict(
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
+        "resume_failure": NotRequired[str],
+        "result_details": NotRequired[str],
         "initial_receipt": NotRequired[RelayTranscriptReceipt],
     },
 )
@@ -456,6 +459,7 @@ UnkeyedMessage = TypedDict(
         "delivered_unconfirmed": NotRequired[bool],
         "kept_receipt": NotRequired[str],
         "kept_id": NotRequired[str],
+        "unread_header": NotRequired[str],
         "peer_host": NotRequired[str],
         "broadcast_notice": NotRequired[str],
         "notice_targets": NotRequired[str],
@@ -466,6 +470,8 @@ UnkeyedMessage = TypedDict(
         "result_pass": NotRequired[str | Literal[False]],
         "result_escalated": NotRequired[bool],
         "result_director_accepted": NotRequired[bool],
+        "resume_failure": NotRequired[str],
+        "result_details": NotRequired[str],
         "initial_receipt": NotRequired[RelayTranscriptReceipt],
     },
 )
@@ -1726,7 +1732,8 @@ def _queued_message(value: object) -> QueuedMessage | None:
         return None
     if "shown_sender" in values and not isinstance(values["shown_sender"], str):
         return None
-    if any(field in values and not isinstance(values[field], str) for field in ("stable_recipient", "review_recipient")):
+    if any(field in values and not isinstance(values[field], str)
+           for field in ("stable_recipient", "review_recipient", "resume_failure", "result_details")):
         return None
     if "claude_recipient" in values and not _valid_queued_mailbox(values["claude_recipient"]):
         return None
@@ -1742,7 +1749,7 @@ def _queued_message(value: object) -> QueuedMessage | None:
             _ = read_sender_stamp(values["sender_native_id"])
         except ValueError:
             return None
-    if any(field in values and not as_str(values[field]) for field in ("sender_staff_id", "director_id", "recipient_session", "kept_id", "kept_receipt", "peer_host", "broadcast_notice", "notice_targets")):
+    if any(field in values and not as_str(values[field]) for field in ("sender_staff_id", "director_id", "recipient_session", "kept_id", "unread_header", "kept_receipt", "peer_host", "broadcast_notice", "notice_targets")):
         return None
     if "initial_receipt" in values:
         receipt = as_dict(values["initial_receipt"])
@@ -1885,6 +1892,8 @@ def _queue_entry(message: Message, reason: str, at: datetime) -> QueuedMessage:
             "sender_native_id": sender_native_id(message.stamp),
             "from": message.sender,
         }
+    if message.has_batch_text:
+        entry["review_batch"] = True
     if message.socket_reply:
         entry["socket_reply"] = True
     return entry
@@ -1928,6 +1937,7 @@ def enqueue(message: Message, reason: str, at: datetime, *,
             generation: session_staff.ProvedProcessGeneration | NoQueuedProcessGeneration = NO_QUEUED_PROCESS_GENERATION,
             director_group: bool = False,
             result_pass: LinkedResultPass | ResultWithoutLink = ResultWithoutLink.OUTSIDE_PASS,
+            result_details: str = "",
             kept_after_busy: bool = False,
             after_stop: bool = False,
             attempted: bool = False,
@@ -1978,8 +1988,6 @@ def enqueue(message: Message, reason: str, at: datetime, *,
         entry["claude_recipient"] = saved
     if isinstance(order, QueueOrder):
         entry["send_order"] = order.value
-    if message.has_batch_text:
-        entry["review_batch"] = True
     if message.key and message.review_queue_recipient:
         entry["review_recipient"] = message.review_queue_recipient
     if message.urgent:
@@ -1999,6 +2007,8 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                     and isinstance(target.parent, staff.ReportsTo)):
                 entry["director_id"] = target.parent.id
         entry["kept_id"] = uuid.uuid4().hex
+        if result_details:
+            entry["result_details"] = result_details
         if isinstance(result_pass, LinkedResultPass):
             entry["result_pass"] = result_pass.instance
         elif result_pass is ResultWithoutLink.UNKNOWN:
@@ -2537,7 +2547,10 @@ def log(message: Message, result: Result, at: datetime, route: Route = NO_CLAUDE
         entry["seconds"] = round(route.seconds, 3)
     asks = STATE / review_hold.REVIEW_ASK_LOG
     try:
-        with locked():
+        with ExitStack() as locks:
+            # Keep the first Ask scan in sync when possible. A busy state lock must not discard the message row.
+            with suppress(review_hold.MessageStateBusy):
+                _ = locks.enter_context(locked())
             repeat_guard.append_jsonl(STATE / "log.jsonl", entry,
                                       durable=require_saved or message.key is not None and message.key.startswith("socket-recovery:"))
             # Before its first read, the Ask log does not exist; that read takes this entry from the message log.
@@ -3384,8 +3397,10 @@ def relay_body_received(receipt: RelayTranscriptReceipt, sources: Iterable[Path]
                 envelope = transcript_relay_envelope(entry.removeprefix("user:\n"))
                 if envelope is None:
                     continue
-                if "delivery_id" in receipt and " · Delivery ID: " + receipt["delivery_id"] not in envelope[1]:
-                    continue
+                if "delivery_id" in receipt:
+                    tag = receipt["delivery_id"]
+                    if f" · Delivery ID: {tag}" not in envelope[1] and not envelope[1].endswith(f"\nBatch receipt: {tag}"):
+                        continue
                 if hashlib.sha256(envelope[1].encode()).hexdigest() == body_sha256:
                     return bool(receipt.get("delivery_id")) or unique_old_receipt(receipt, timestamp, body_sha256)
     return False
@@ -5246,7 +5261,7 @@ def queued_text(entries: list[QueuedMessage]) -> str:
             delivery_preview(f"Queued message {index} of {len(entries)}, from {entry['from']} at {entry['time']}:",
                              urgent=entry.get("urgent", False))
             + shown_sender_line(entry["from"], entry.get("shown_sender", entry["from"]))
-            + queued_sent_line(entry["time"]),
+            + (entry["unread_header"] if "unread_header" in entry else queued_sent_line(entry["time"])),
             "\n" + entry["text"].rstrip(), read_sender_stamp(entry.get("sender_native_id", "unavailable")),
             batch_text=entry.get("review_batch", False))
             for index, entry in enumerate(entries, 1))
@@ -8728,7 +8743,8 @@ def agent_text(message: Message, *, via_relay: bool = False) -> str:
     first, separator, rest = text.partition("\n")
     sender = relay_session_name(message.sender) if via_relay else message.sender
     preview = delivery_preview(first, urgent=message.urgent)
-    tag = f" · Delivery ID: {message.delivery_id}" if via_relay and message.delivery_id else ""
+    recovered_group = message.kept_batch_text and text.endswith(f"Batch receipt: {message.delivery_id}")
+    tag = f" · Delivery ID: {message.delivery_id}" if via_relay and message.delivery_id and not recovered_group else ""
     body = stamped_text(preview + shown_sender_line(sender, message.shown_sender) + message.sent_header + tag,
                         separator + rest, message.stamp, batch_text=batch_text)
     claim = message.direct_relay_claim
@@ -11338,6 +11354,7 @@ def batch_can_merge_urgent(batch: review_hold.ReservedMessageBatch) -> bool:
 
 
 def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_stop: bool = False,
+                     result_details: str = "",
                      result_pass: LinkedResultPass | ResultWithoutLink = ResultWithoutLink.OUTSIDE_PASS) -> None:
     """A repeated finish must not replace a queued result or reset its retry budget."""
     address = staff_queue_key(identity)
@@ -11347,8 +11364,55 @@ def queue_run_result(identity: staff.StaffId, run_id: str, text: str, *, after_s
     except staff.StaffUnreadable:
         membership = staff.StaffSnapshot((), completeness=staff.StaffCompleteness.INCOMPLETE)
     enqueue(message, RUN_RESULT, now(), recipient=StableRecipient(address), membership=membership,
-            kept_after_busy=True, result_pass=result_pass, after_stop=after_stop)
+            kept_after_busy=True, result_pass=result_pass, result_details=result_details, after_stop=after_stop)
     review_hold.mark_kept(identity)
+
+
+def report_resume_failure(identity: staff.StaffId, run_id: str, reason: str, details: str) -> bool:
+    """Save the first failure before the director send. Keep the worker copy active."""
+    owner = staff_queue_key(identity)
+    path = queue_path(owner)
+    with locked():
+        rows = _read_queue_rows(path)
+        for index, row in enumerate(rows):
+            if not isinstance(row, ReadableQueueRow):
+                continue
+            entry = row.message
+            if (entry["key"] != "detached-run:" + run_id or entry["reason"] != RUN_RESULT
+                    or entry["to"] != owner or entry.get("after_stop")):
+                continue
+            if entry.get("result_director_accepted"):
+                return True
+            if "resume_failure" not in entry:
+                status, _, log = (details or entry.get("result_details", "")).partition("\n")
+                extra = [line for line in (status, log) if line not in entry["text"]]
+                entry["resume_failure"] = "\n".join([reason, *extra])
+                rows[index] = _new_queue_row(entry)
+                _rewrite_queue(path, rows)
+            break
+        else:
+            return False
+    member = staff.authority_snapshot().by_id(identity)
+    if member is not None:
+        _notify_result_director(member, entry)
+    return bool(entry.get("result_director_accepted"))
+
+
+def _notify_result_director(member: staff.StaffRow, entry: QueuedMessage) -> None:
+    """Use one director receipt even if the worker delivery receipt changes."""
+    assert "kept_id" in entry
+    if hand_off_kept(member, entry, kept_attempt_key(entry), 0) is not DirectorHandoff.ACCEPTED:
+        return
+    entry["result_director_accepted"] = True
+    path = queue_path(staff_queue_key(member.id))
+    with locked():
+        rows = _read_queue_rows(path)
+        for index, row in enumerate(rows):
+            if isinstance(row, ReadableQueueRow) and row.message.get("kept_id") == entry["kept_id"]:
+                row.message["result_director_accepted"] = True
+                rows[index] = _new_queue_row(row.message)
+                _rewrite_queue(path, rows)
+                break
 
 
 def resume_run_results(identity: staff.StaffId) -> None:
@@ -11424,34 +11488,71 @@ class CanceledRunResult(Result):
     """The owner explicitly canceled the matching pass."""
 
 
+class FailedResume(NamedTuple):
+    reason: str
+    details: str = ""
+
+
 def send_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result:
+    from scripts.agents import detached_runs
+
+    start = time.monotonic()
+    while True:
+        result = _try_worker_result(member, entry, receipt)
+        if isinstance(result, Result):
+            return result
+        if not detached_runs.retry_pane_change(result.reason, start):
+            break
+    reason = " ".join(result.reason.splitlines())
+    run_id = (entry["key"] or "").removeprefix("detached-run:")
+    print(f"deliver-kept: {run_id}: {reason}", file=sys.stderr)
+    if not entry.get("result_director_accepted") and not entry.get("resume_failure"):
+        if report_resume_failure(member.id, run_id, reason, result.details):
+            entry["result_director_accepted"] = True
+    return Result("retry", reason)
+
+
+def _try_worker_result(member: staff.StaffRow, entry: QueuedMessage, receipt: str) -> Result | FailedResume:
     from scripts.agents import detached_runs
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
 
     key = entry["key"] or ""
     run_id = key.removeprefix("detached-run:")
-    retry = Result("retry", "The worker pass does not match the detached result.")
-    if not run_id or run_id == key or Path(run_id).name != run_id or not isinstance(member.parent, staff.ReportsTo):
-        return retry
+    if not run_id or run_id == key or Path(run_id).name != run_id:
+        return FailedResume("invalid detached run ID")
+    if not isinstance(member.parent, staff.ReportsTo):
+        return FailedResume("the worker has no parent")
     with worker_panes.worker_lock(member.parent.id, staff.WorkerName.parse(member.name)) as hold:
-        if isinstance(hold, worker_panes.Kept) or not hold.owns(member):
-            return retry
+        if isinstance(hold, worker_panes.Kept):
+            return FailedResume(worker_panes.PaneTransition("worker lock timed out"))
+        if not hold.owns(member):
+            return FailedResume("the worker lock belongs to another worker")
         current = progress_history.recorded_dispatch_run(member.id)
         if current is progress_history.DispatchRunNotRecorded.MISSING and "result_pass" not in entry:
             return send_kept(entry, receipt)
         if not isinstance(current, progress_history.RecordedDispatchRun):
-            return retry
+            return FailedResume("the worker has no recorded dispatch")
         run = current.directory
         passed = worker_panes.worker_pass(member, run)
         instance = passed.get("instance_id")
         if not instance or ("result_pass" in entry and instance != entry["result_pass"]):
-            return retry
+            return FailedResume("the worker pass does not match the detached result")
         record = detached_runs.matching_finished_result(member, run, passed, run_id)
         if record is None:
-            return retry
+            return FailedResume("no finished run matches the worker pass")
         if passed.get("status") == "canceled":
             return CanceledRunResult("skipped", "The director canceled the worker pass.")
+        if progress_history.parked_worker_pass(passed):
+            stage = detached_runs.result_submission_pass(passed)
+            if not isinstance(stage, detached_runs.ResultSubmissionPass):
+                return FailedResume("the parked pass changed", detached_runs.resume_details(record))
+            try:
+                failure = detached_runs.resume_result_worker(member, hold, run, stage)
+            except (Exception, SystemExit) as error:
+                failure = f"cannot restore the parked worker: {error}"
+            if failure:
+                return FailedResume(failure, detached_runs.resume_details(record))
         log = run / detached_runs.DETACHED_RUNS_DIR / (run_id + ".log")
         entry["text"] = entry["text"].replace(f"\nLog: {record['log']}\n", f"\nLog: {log}\n", 1)
         if entry["text"].endswith(f"\nLog: {record['log']}"):
@@ -11769,7 +11870,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
-                if ("initial_receipt" in entry or entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT) or entry.get("socket_reply")
+                if ("unread_header" in entry or "initial_receipt" in entry or entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT) or entry.get("socket_reply")
                         or isinstance(member, RemovedStaffMailbox) or (entry["key"] or "").startswith(("missing-recipient:", "group-delay:"))
                         or states.get(key, {"last": {}}).get("absence_checks")
                         or states.get(key, {"last": {}}).get("socket_failures")):
@@ -11847,7 +11948,10 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
     if parent is None or parent.id == row.id:
         return DirectorHandoff.NO_DIRECTOR
     address = staff_queue_key(parent.id)
-    if sends:
+    if failure := entry.get("resume_failure"):
+        receipt = kept_attempt_key(entry)
+        heading = f"The worker {row.name} could not resume. {failure}"
+    elif sends:
         heading = (f"Possibly delivered: {row.name} may already have this message ({sends} sends, receipt not confirmed). "
                    f"Check with {row.name} before you act; do not do the work twice.")
     elif entry.get("after_stop"):
@@ -12018,6 +12122,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
     # A run after a stop has no pass to resume. Only the director can accept its result.
     worker_result = entry["reason"] == RUN_RESULT and not entry.get("after_stop") and ("result_pass" in entry or
                      isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker")
+    director_attempted = False
     worker_expired = (entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT)
                       and now().timestamp() >= entry.get("kept_notice_at", 0))
     initial = entry.get("initial_receipt")
@@ -12067,6 +12172,9 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             entry["prior_copies"] = copies
             if worker_result:
                 if isinstance(member, staff.StaffRow) and base_kind(member.kind) == "worker":
+                    if entry.get("resume_failure") and not entry.get("result_director_accepted"):
+                        director_attempted = True
+                        _notify_result_director(member, entry)
                     result = send_worker_result(member, entry, receipt)
             else:
                 result = send_kept(entry, receipt)
@@ -12100,13 +12208,16 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
         # After escalation only a resume can trigger another worker attempt.
         park = accepted = True
         event = "parked"
-        # A previous handoff attempt can fail. Only acceptance stops the next handoff.
         if not entry.get("result_director_accepted"):
-            if hand_off_kept(member, entry, receipt, copies) is DirectorHandoff.ACCEPTED:
-                event = "handoff"
-            else:
-                _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
-                                    kept_attempt_key(entry), staff.authority_snapshot())
+            try:
+                if not director_attempted and hand_off_kept(member, entry, receipt, copies) is DirectorHandoff.ACCEPTED:
+                    event = "handoff"
+                else:
+                    _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
+                                        kept_attempt_key(entry), staff.authority_snapshot())
+            except staff.StaffUnreadable as error:
+                print(f"Worker result for {owner} remains queued: {error}", file=sys.stderr)
+                return EXIT["failed"]
     elif not accepted and entry.get("socket_reply"):
         if copies < limit and isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             _ = record_copy(keys, owner)
@@ -13117,6 +13228,10 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                       acceptance=options.acceptance, review_ask=options.review_ask,
                       relay_sender_stamp=resolved.relay_stamp,
                       kept_batch_text=options.kept_batch_text, socket_reply=raw_socket or options.socket_reply)
+    if options.kept_entry and "unread_header" in options.kept_entry:
+        header, _, original_id = options.kept_entry["unread_header"].partition(" · Delivery ID: ")
+        message = replace(message, sent_header=header, delivery_id=original_id,
+                          kept_batch_text=message.text.endswith(f"Batch receipt: {original_id}"))
     if claude_route and fixed:
         assert isinstance(mailbox, StaffClaudeRecipient)
         plan = _claude_delivery_plan(message, mailbox, resolved.registry, resolved.running)
@@ -13755,7 +13870,7 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                 # The claim clock rounds to seconds. Two relay attempts can start in the same second.
                 if not attempt.review_batch and (ordinary_delivery or options.kept_entry is not None
                                                  or (attempt.key or "").startswith("worker-completion:")):
-                    attempt = replace(attempt, delivery_id=entry_id)
+                    attempt = replace(attempt, delivery_id=attempt.delivery_id or entry_id)
                 relay_started = datetime.now(timezone.utc).isoformat()
                 delivered_message, relayed = relay_and_queue(attempt, timeout, relay_started)
                 batch_key = options.kept_entry["key"] if options.kept_entry else attempt.key
@@ -14438,6 +14553,159 @@ def unreadable_release_request(request: Path, version: tuple[int, int] | None, e
         print(f"release request: {request}: {failure}", file=sys.stderr)
 
 
+PEER_HEADER = re.compile(
+    r"([^\n]*)\nSender native id: ([^\n]+?)(?:\nShown sender: ([^\n]+?))?"
+    r"(\nSent: [^\n]*?)?(?: · Delivery ID: ([0-9a-f]{32}))?(?=\n|$)")
+PEER_RECEIPT = re.compile(r"\nBatch receipt: ([0-9a-f]{32})\s*\Z")
+
+
+def transcript_peer(text: str, owner: str) -> Message | None:
+    envelope = transcript_relay_envelope(text)
+    if not envelope:
+        return None
+    body = envelope[1]
+    header = PEER_HEADER.match(body)
+    name = re.search(r' from-name="([^"]+)"', text[:envelope.start(1)])
+    shown = header[3] if header else ""
+    sender = name[1].removeprefix("relay/") if name else shown or "Claude"
+    receipt = PEER_RECEIPT.search(body)
+    delivery = header[5] if header else ""
+    tag = delivery or (receipt[1] if receipt else text_hash(body)[:32])
+    original = header[1] + body[header.end():] if header else body
+    stamp: SenderStamp = UnavailableSender()
+    if header:
+        with suppress(ValueError):
+            stamp = read_sender_stamp(header[2])
+    return Message(owner, sender, original.partition("\n")[0], original, None, shown or sender,
+                   stamp=stamp, sent_header=(header[4] or "") if header else "",
+                   delivery_id=tag, kept_batch_text=bool(receipt and not delivery))
+
+
+class MissingPreviousTranscript(FileNotFoundError):
+    """The search covered every Claude account."""
+
+
+def unread_sources(session: str) -> list[Path]:
+    """Require a complete search before the worker can remove a request."""
+    accounts, error = transcripts.discover_claude_config_dirs()
+    if error:
+        raise OSError(str(error)) from error
+    sources: set[Path] = set()
+    for account in accounts:
+        with suppress(FileNotFoundError):
+            for candidate in transcripts.claude_transcript_candidates(account, session):
+                with suppress(FileNotFoundError, NotADirectoryError):
+                    sources.add(Path(os.path.realpath(transcripts.transcript_source(candidate), strict=True)))
+    return sorted(sources)
+
+
+def unread_peers(previous: str, current: str, owner: str) -> list[Message]:
+    """Only evidence for the same message can confirm receipt."""
+    pending: dict[str, Message] = {}
+    received: set[str] = set()
+    for session in (previous, current):
+        sources = unread_sources(session)
+        if session == previous and not sources:
+            raise MissingPreviousTranscript(f"No transcript for {previous}")
+        for source in sources:
+            for number, line in enumerate(transcripts.transcript_lines(source), 1):
+                if b"cross-session-message" not in line and b'"queue-operation"' not in line:
+                    continue
+                row = transcripts.transcript_fields(line)
+                if row is None:
+                    print(f"{source}:{number}: skipped a damaged transcript record.", file=sys.stderr)
+                    continue
+                match row:
+                    case {"type": "queue-operation", "operation": "enqueue", "content": str(item)}:
+                        if session == previous and (message := transcript_peer(item, owner)):
+                            pending[message.delivery_id] = message
+                        continue
+                    case {"type": "queue-operation", "operation": "remove" | "popAll", "content": content}:
+                        pass
+                    case {"type": "attachment", "attachment": {"type": "queued_command", "prompt": content}}:
+                        pass
+                    case {"type": "user", "message": {"content": content}}:
+                        pass
+                    case _:
+                        continue
+                texts = ([content] if isinstance(content, str) else
+                         [as_str(as_dict(block).get("text")) for block in as_list(content)])
+                for text in texts:
+                    if message := transcript_peer(text, owner):
+                        received.add(message.delivery_id)
+        if not pending.keys() - received:
+            return []
+    return [message for tag, message in pending.items() if tag not in received]
+
+
+class InvalidUnreadRequest(ValueError):
+    """The request cannot identify a previous session or a remaining mailbox."""
+
+
+def keep_unread(identity: staff.StaffId, previous: staff.StaffId) -> None:
+    membership = staff.authority_snapshot()
+    if membership.completeness is staff.StaffCompleteness.INCOMPLETE:
+        raise staff.StaffUnreadable("The staff authority snapshot is incomplete.")
+    member = membership.by_id(identity)
+    if member is None:
+        raise InvalidUnreadRequest(f"Cannot find the current session for {identity}")
+    owner = staff_queue_key(identity)
+    messages = unread_peers(previous, member.current_session, owner)
+    if not messages:
+        return
+    path = queue_path(owner)
+    delay = conf.read("send").number("session_batch_minutes") * 60
+    with locked():
+        rows = _read_queue_rows(path)
+        saved = {row.message.get("unread_header") for row in rows if isinstance(row, ReadableQueueRow)}
+        for message in messages:
+            header = f"{message.sent_header} · Delivery ID: {message.delivery_id}"
+            if header in saved:
+                continue
+            at = now()
+            entry = _queue_entry(message, "Unread in the previous session.", at)
+            entry["stable_recipient"] = owner
+            entry["kept_after_busy"] = True
+            entry["kept_id"] = uuid.uuid4().hex
+            entry["unread_header"] = header
+            entry["kept_notice_at"] = at.timestamp() + delay
+            rows.append(_new_queue_row(entry))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_queue(path, rows)
+    review_hold.request_kept_delivery(identity)
+
+
+def recover_unread(identity: staff.StaffId, args: list[str]) -> bool:
+    """Read once now and once after all processes for the previous session exit."""
+    if len(args) < 4:
+        raise InvalidUnreadRequest("Missing previous session.")
+    try:
+        previous = staff.native_id(args[3])
+    except staff.StaffRefused as error:
+        raise InvalidUnreadRequest(str(error)) from error
+    match args[4:]:
+        case [host] if host != "--after-exit":
+            machine = machine_routes.machine_alias(host)
+            if not isinstance(machine, machine_routes.MachineAlias):
+                raise InvalidUnreadRequest(machine.reason)
+            staff.forward_unread(identity, previous, machine.alias)
+            return True
+        case [] | ["--after-exit"]:
+            ended = isinstance(sessions.session_liveness(previous), sessions.SessionNotLive)
+        case _:
+            raise InvalidUnreadRequest("Invalid unread message request.")
+    if ended or len(args) == 4:
+        try:
+            keep_unread(identity, previous)
+        except MissingPreviousTranscript as error:
+            if ended:
+                if any(next(transcripts.codex_rollouts(home / folder, previous), None)
+                       for home in transcripts.codex_transcript_homes() for folder in ("sessions", "archived_sessions")):
+                    return True
+                raise InvalidUnreadRequest(str(error)) from error
+    return ended
+
+
 def drain_release_requests(folder: Path, owner_unit: str = "",
                            retries: dict[staff.StaffId, float] | None = None, *,
                            failed: dict[Path, tuple[int, int]] | None = None,
@@ -14468,6 +14736,35 @@ def drain_release_requests(folder: Path, owner_unit: str = "",
             except FileNotFoundError:
                 return
             if (current.st_mtime_ns, current.st_ino) != info:
+                return
+            if args[0] == "deliver-kept" and args[2:3] == ["--unread"]:
+                warning = request.with_suffix(".warning")
+                try:
+                    finished = recover_unread(staff.StaffId(key.value), args)
+                    warning.unlink(missing_ok=True)
+                    current = request.stat()
+                    if (current.st_mtime_ns, current.st_ino) != info:
+                        return
+                    if finished:
+                        request.unlink()
+                        return
+                    if len(args) == 4:
+                        write_atomic(request, json.dumps([*args, "--after-exit"]))
+                except InvalidUnreadRequest as error:
+                    warning.unlink(missing_ok=True)
+                    unreadable_release_request(request, info, OSError(str(error)), deferred, interval)
+                    return
+                except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused) as error:
+                    detail = " ".join(str(error).split()) or type(error).__name__
+                    previous_warning = ""
+                    with suppress(OSError, UnicodeError):
+                        previous_warning = warning.read_text()
+                    if detail != previous_warning:
+                        print(f"release request: {request}: {detail}", file=sys.stderr)
+                        with suppress(OSError):
+                            write_atomic(warning, detail)
+                saved = request.stat()
+                deferred[request] = DeferredRelease((saved.st_mtime_ns, saved.st_ino), time.monotonic() + interval)
                 return
             request.unlink()
             log_release_wait(key.value, None, f"{args[0]}: {request.name}", None, inbox_ns=info[0])

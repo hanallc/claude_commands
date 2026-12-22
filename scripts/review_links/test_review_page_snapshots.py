@@ -285,8 +285,15 @@ class ReviewPageTests(ReviewPageFixture):
         with patch.object(watch, 'pause', side_effect=wait_for_write):
             cache.start()
             self.assertTrue(waiting.wait(TEST_HANG_GUARD_SECS))
+            published.clear()
             atomic_file.write_bytes_atomic(path, path.read_bytes().replace(b'page-owner/C1', b'page-owner/C2'))
-            self.assertTrue(published.wait(1), 'The List write did not wake the Review worker.')
+            # The temporary file of the atomic write can wake the worker before the rename.
+            # That pass publishes the old List, so wait for the publication that holds the write.
+            deadline = time.monotonic() + 1
+            while review_items.on_list(cache.get().records['page-owner/C1']):
+                remaining = deadline - time.monotonic()
+                self.assertTrue(remaining > 0 and published.wait(remaining), 'The List write did not wake the Review worker.')
+                published.clear()
         updated = cache.get().records
         self.assertFalse(review_items.on_list(updated['page-owner/C1']))
         self.assertTrue(review_items.on_list(updated['page-owner/C2']))

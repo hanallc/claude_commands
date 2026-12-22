@@ -28,6 +28,24 @@ The `/agents` skill uses the `agents` program.
 The public commands include `help`, `status`, `pause`, `exit`, `resume`, `clone`, `restart`, and `stop`.
 `agents status [ACCOUNT] [--json] [--here]` reports live sessions.
 `agents stop SESSION` stops the selected session and its workers.
+A Codex stop requires the client process to exit and a fresh conversation read to return `StoppedConversation`.
+A process with `--no-daemon` gets one read without a wait.
+A daemon client gets a read window from the first signal.
+The window includes `stop_grace_seconds`, `kill_grace_seconds` and the 60 s Codex default for `thread_unload_delay_secs`.
+An earlier operation deadline limits the window.
+The stop checks the conversation at least once and repeats the check every 0.1 s.
+The first read that proves the thread absent ends the wait, even if that read finishes after the deadline.
+The stop prints this line once when it starts to wait for the daemon.
+
+> Codex keeps the conversation for about 60 s after its session ends.
+
+These rules apply to staff and hand sessions for stop, stop --all, restart, restart-one, reboot and cast.
+`restart-one` reserves the extra 60 s until it identifies the process.
+It keeps the extra time only for a daemon client.
+If Codex still lists the thread at the deadline, the stop returns `StopUnproved` with this message.
+
+> Codex still holds the conversation: another Codex session has it open, or a message started a turn. Close the other session if there is one, then run the command again.
+
 SESSION is a staff id, a session id, a unique name, or a staff path.
 A staff path is the full path, such as `hana/assembly/fix2`, or a path under a showrunner, such as `assembly/fix2`.
 A unit path stops the unit and its workers.
@@ -857,8 +875,10 @@ The first-start path uses this order:
 It checks live agents in producer workspace tabs and panes with the producer label.
 An empty labeled shell does not count as a live session.
 `adopt_named_producer` adopts exactly one proved native conversation without a launch.
+Adoption by name checks the launch arguments for a bound profile. Only cast checks the live conversation during adoption.
 It records that session as `current_session` and preserves its account and working folder.
 It records the configured producer folder as the document location.
+It saves the proved account home in the staff row before it publishes the pane binding.
 It publishes a retained binding when the live session has a proved pane.
 Two live sessions cause refusal before any staff write or launch.
 An unproved live session also causes refusal.
@@ -867,6 +887,36 @@ An unreadable Claude registry or daemon registry refuses producer admission.
 Recovery checks live sessions before it resumes a retained conversation.
 Recovery adopts a different proved live session and removes the pending admission record.
 Recovery resumes the retained conversation only when no other live session carries the producer name.
+
+`agents cast SESSION producer NAME` checks the live profile and validates the proposed row before it writes the cast journal.
+The preview also validates an existing row that matches the proposed profile.
+The command resolves the session ID or tab name first. Several matching tabs always cause a refusal.
+Only the same conversation can continue the saved job. The journal records three stages.
+
+1. At `started`, the command reads the same conversation again and uses its current model and effort.
+   It saves the profile, prepares the README, admits the staff row and publishes the pane.
+2. At `admitted`, the command uses the saved profile to stop and resume the same conversation.
+3. At `resumed`, the command sends the List notice for a regular producer. It then removes the journal.
+
+After resume, the cast closes the original pane only if the same terminal has an idle shell with no other process.
+The cast keeps the producer pane. A retry uses the source pane and terminal IDs from the journal.
+
+A test cast tells the producer to contact no session. Test producers skip the List notice during creation and cast.
+At `started`, the journal has no staff ID. Retirement removes it only if the conversation ID matches.
+At `admitted` and `resumed`, the journal includes the producer staff ID.
+Retirement removes that journal by staff ID even after a transfer changes the conversation ID.
+
+To continue after admission, the same staff row must still name the saved conversation.
+If the conversation stopped, give its ID, the original selector, the saved tab name or the producer name.
+Without a matching staff row, only a live conversation can start a new cast at these stages.
+
+A different conversation uses the new job. It replaces the journal at the first write after the checks.
+A refusal before that write leaves the journal intact. A preview never changes the journal.
+If the live conversation already holds the name, the command removes any unrelated journal and reports success without a restart.
+
+If the journal has no valid stage, use the removal command in the error message. Then repeat the cast.
+After an interrupted write, repeat the cast if the error gives that instruction.
+To remove the matching staff row and journal instead, run `agents retire NAME`.
 
 `agents stop NAME` resolves a producer name to its row's `current_session` before tab label selection.
 Several tabs with the producer label therefore do not select a different conversation.
@@ -1356,6 +1406,7 @@ The command reads the active staff row by ID and requires a restart reason.
 It checks that the pane's foreground process belongs to the row's current conversation.
 It checks that the agent is idle before it stops the process.
 It resumes the same conversation in the same pane.
+For a stopped session, the command reports `The session has no unique live process. Run agents resume NAME`.
 A confirmed restart removes the row's entry from the restart record.
 The command prints one result line.
 

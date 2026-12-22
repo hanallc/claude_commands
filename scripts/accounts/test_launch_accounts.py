@@ -423,6 +423,19 @@ class ExecLaunchShellTests(unittest.TestCase):
                 ensure.assert_called_once_with(self.folder, os.environ)
                 self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
 
+    def test_configured_codex_start_disables_the_daemon(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        unit = staff.StaffRow(identity, "unit", "fixture-unit", staff.STAFF_ROOT, current_session=identity)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("codex2", "codex"),
+            member_launch.ModelId("gpt-test"), member_launch.Effort("high"))
+        with (patch.object(member_launch, "launch_member", return_value=unit),
+              patch.object(member_launch, "configured_launch", return_value=configured),
+              patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
+              patch.object(os, "execvpe") as launch):
+            self.assertEqual(self.run_exec("codex2"), (0, "", ""))
+        self.assertEqual(launch.call_args.args[1], ["/fixture/codex", "--no-daemon", "--model", "gpt-test",
+            "-c", 'model_reasoning_effort="high"', "argument with spaces"])
+
     def test_numbered_codex_uses_the_callers_override_before_loading_the_shell(self) -> None:
         default = fixtures.installed_program(self.home, "codex")
         override = fixtures.installed_program(self.root / "overrides", "custom-codex")

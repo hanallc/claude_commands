@@ -712,15 +712,15 @@ The remote claim stays available for recovery until the runner confirms cleanup.
 
 ### `verify.sh test` — `scripts/direct/verify.sh`
 
-`test [<package>] --run-ignored only` runs only ignored tests on the selected target.
+`test [<package>[,<package>...]] --run-ignored only` runs only ignored tests on the selected target.
 It accepts repeated `--filter <name>` flags and `--features <list>`, but refuses `--test <name>`.
 Use `--gpu-tests only` for ignored tests in the Hana GPU groups.
 Use `--gpu-tests none` for ignored tests outside those groups.
-Omit the package to select named tests across two packages in one call.
+Separate package names with commas. Omit the package list to select the workspace.
 The call must match a test. Its filtered result never supplies a full package pass.
 Its saved-result key includes `--run-ignored only`.
 
-A producer's Mac permission makes `test [<package>]` run only on the Mac. The permission's words appear only in the first routing line.
+A producer's Mac permission makes `test [<package>[,<package>...]]` run only on the Mac. The permission's words appear only in the first routing line.
 A busy Mac waits in `waiting_mac`. The wait uses a Bash sleep and the current target reservation checks.
 Each poll reads the runner result again. All other declines refuse the call with exit 2 and name the cause.
 A retry backoff does not refuse at once. `build_targets.py probe-backoff --target mac` probes the Mac one time.

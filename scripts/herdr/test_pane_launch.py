@@ -35,6 +35,19 @@ class LaunchEnvironmentTests(unittest.TestCase):
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HERDR_PROC": str(self.proc)})))
         _ = self.enterContext(isolated_staff_file(Path(directory) / "staff.json", {}))
 
+    def test_producer_profile_check_in_the_environment(self) -> None:
+        member = staff.StaffId("producer")
+        request = pane_launch.ProducerLaunchRequest(member, member, "codex", self.proc, self.proc)
+        fields = cast(dict[str, str], json.loads(request.environment({})[request.environment_key]))
+        self.assertNotIn("profile_check", fields)
+        for check in pane_launch.ProducerProfileCheck:
+            selected = replace(request, profile_check=check)
+            with self.subTest(check=check), pane_launch.producer_launch_request(selected):
+                self.assertEqual(pane_launch.process_producer_launch_request(member), selected)
+        fields["profile_check"] = "unknown"
+        with patch.dict(os.environ, {request.environment_key: json.dumps(fields)}), self.assertRaises(ValueError):
+            _ = pane_launch.process_producer_launch_request(member)
+
     def test_main_home_resume_skips_the_account_question_and_clears_the_numbered_home(self) -> None:
         home = self.proc.parent
         environment = pane_launch.ImplicitClaudeHome(home).environment({
@@ -248,7 +261,9 @@ class LaunchEnvironmentTests(unittest.TestCase):
                                                                root, root / "destination-account")
                     if bound:
                         request = replace(request, home=root / "account", revision="fixture-registry-revision",
-                            settings=models_registry.LaunchSettings(kind, model, "high", ""), live_transfer=live_transfer)
+                            settings=models_registry.LaunchSettings(kind, model, "high", ""), profile_check=(
+                                pane_launch.ProducerProfileCheck.LIVE_TRANSFER if live_transfer
+                                else pane_launch.ProducerProfileCheck.LAUNCH_ARGUMENTS))
                     if case in ("fork", "changed fork source"):
                         request = replace(request, fork=pane_launch.ProducerForkReceipt(other.id, other.current_session,
                             owner.id, owner.current_session, 456, "current", target))

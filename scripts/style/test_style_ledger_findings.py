@@ -1325,12 +1325,12 @@ class StyleLedgerFindingsTests(LedgerTestCase):
     def test_binding_merge_keeps_unapplied_and_unproved_findings_filed(self) -> None:
         source = "fn f() {\n    let old = input;\n    consume(old);\n    let second = input;\n    consume(second);\n}\n"
         ledger, issue, _ = self.binding_ticket(source, ((2, "old", "fresh"), (4, "second", "next")))
-        # One declaration changed without its use; the other rename was never attempted.
+        # The first rename missed a use. The second kept the original declaration.
         self.write(self.sources[0], source.replace("let old", "let fresh"))
         checkpoint = self.commit("Incomplete rename")
         findings = ledger.proposal_findings(issue)
         by_old = {f.before: ledger.applied_check(f, checkpoint) for f in findings}
-        self.assertEqual(by_old, {"old": NoAppliedCheck("rename"), "second": RenameNotApplied(self.sources[0])})
+        self.assertEqual(by_old, {"old": RenameNotApplied(self.sources[0]), "second": RenameNotApplied(self.sources[0])})
         ledger.set_tip(checkpoint, "main")
         ledger.ticket_checkpoint("1", checkpoint)
         not_built = merged_not_built(ledger.ticket_merge("1"))

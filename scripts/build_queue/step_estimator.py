@@ -97,7 +97,7 @@ TEST_EXPRESSION_OPTIONS = {"-E", "--filter-expr", "--filterset"}
 
 TEST_OPTION_VALUES = {"-p", "--package", "--manifest-path", "--target", "--target-dir", "--profile",
               "--features", "--test-threads", "-j", "--jobs", "--config-file", "--cargo-profile",
-              "--bin", "--example", "--test", "--bench", "--status-level", "--final-status-level",
+              "--bin", "--example", "--test", "--bench", "--show-progress", "--status-level", "--final-status-level",
               "--failure-output", "--success-output", "--color", "--message-format", "--retries",
               "--archive-file", "--workspace-remap", "--partition", "-F", "--exclude", "-P",
               "--run-ignored", "-Z", "--no-tests", "--max-fail", "--tool-config-file", "--test-group"}

@@ -539,7 +539,55 @@ def producer_adoption_launch(identity: str, pane: str, client: herdr.Herdr) -> p
     raise ValueError("producer has no proved live native conversation")
 
 
-def _verify_producer_admission_profile(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
+def producer_conversation_profile(client: herdr.Herdr, entry: pane_launch.CurrentLaunch
+                                  ) -> tuple[models_registry.LaunchSettings, Path]:
+    """Read the current profile of the producer conversation."""
+    from scripts.agents import restart
+
+    pane, identity = entry["pane_id"], entry["session_id"]
+    kind = pane_launch.saved_kind(entry)
+    process = client.foreground_launch(pane, kind)
+    if (process.pid != entry.get("pid") or process.process.current_identity != identity
+            or process.process.started != entry.get("proc_start")):
+        raise ValueError("producer process changed before admission")
+    variable = "CODEX_HOME" if kind == "codex" else "CLAUDE_CONFIG_DIR"
+    home = restart.process_account_home(process.process.environment, variable, kind)
+    if kind == "claude":
+        shown = restart.claude_pane_profile(client, pane, client.command_terminal(pane), identity)
+        model = shown.model
+        effort = shown.effort
+    else:
+        started = accounts.session_started_at(process.pid, process.process.started)
+        if not isinstance(started, datetime):
+            raise ValueError(f"{pane}: cannot read the Codex start time")
+        with accounts.live_codex_profile(home, identity, started, retry_rollout=True) as current:
+            if isinstance(current, accounts.CodexBeforeFirstTurn):
+                model, effort = pane_record.codex_profile_arguments(process.arguments)
+                if not model or not effort:
+                    raise ValueError(f"{pane}: send one message in the session first. Then repeat the command.")
+            elif isinstance(current, accounts.ObservedSessionModel):
+                model, effort = current.model, current.effort
+            else:
+                raise ValueError(f"{pane}: cannot read the Codex model and effort")
+    if not model:
+        raise ValueError(f"{pane}: cannot read the Claude model")
+    return models_registry.LaunchSettings(kind, model, effort, ""), home
+
+
+def verify_producer_conversation(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
+                                 settings: models_registry.LaunchSettings, home: Path) -> None:
+    current, actual_home = producer_conversation_profile(client, entry)
+    if actual_home.resolve() != home.resolve():
+        raise ValueError("the native process uses another account home")
+    from scripts.agents import restart
+
+    wanted = restart.claude_account_version(settings.model, home) if settings.kind == "claude" else settings.model
+    if current.kind != settings.kind or current.model != wanted or (settings.effort and current.effort != settings.effort):
+        raise ValueError(f"the conversation uses {current.kind}:{current.model}:{current.effort}. "
+                         + f"Expected {settings.kind}:{settings.model}:{settings.effort}.")
+
+
+def _verify_producer_launch_profile(client: herdr.Herdr, entry: pane_launch.CurrentLaunch,
                                        settings: models_registry.LaunchSettings, home: Path,
                                        configuration: models_registry.LaunchModelConfiguration) -> None:
     """Check the native process against the selected producer profile."""
@@ -551,18 +599,35 @@ def _verify_producer_admission_profile(client: herdr.Herdr, entry: pane_launch.C
                                       configuration.environment(native.process.environment), home)
 
 
+def _producer_adoption_home(entry: pane_launch.CurrentLaunch) -> staff.SessionHome:
+    home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
+    if not isinstance(home, staff.SessionHome):
+        raise ValueError("producer account is unavailable")
+    return home
+
+
+def prove_producer_adoption(identity: str, pane: str, client: herdr.Herdr, settings: models_registry.LaunchSettings,
+                            configured_home: Path) -> tuple[pane_launch.CurrentLaunch, staff.SessionHome]:
+    """Check the live producer before the first cast write."""
+    entry = producer_adoption_launch(identity, pane, client)
+    home = _producer_adoption_home(entry)
+    if not entry["pane_id"] or pane_launch.agent_kind(entry) != settings.kind or home.path.resolve() != configured_home.resolve():
+        raise ValueError("the live producer differs from the selected pane, backend or account")
+    verify_producer_conversation(client, entry, settings, configured_home)
+    return entry, home
+
+
 def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, client: herdr.Herdr, *,
                          settings: models_registry.LaunchSettings, configured_home: Path,
                          configuration: models_registry.LaunchModelConfiguration,
+                         profile_check: pane_launch.ProducerProfileCheck = pane_launch.ProducerProfileCheck.LAUNCH_ARGUMENTS,
                          source_owner: StaffRow | None = None, recover_committed: bool = False,
                          member: StaffRow | SessionWithoutStaffRow = SESSION_WITHOUT_STAFF_ROW) -> ClaudeUp:
     """Admit one proved live conversation without a launch."""
     try:
         entry = producer_adoption_launch(identity, pane, client)
         native = staff.native_id(entry["session_id"])
-        home = pane_launch.config_home(entry, record=staff.StaffSnapshot(()))
-        if not isinstance(home, staff.SessionHome):
-            raise ValueError("producer account is unavailable")
+        home = _producer_adoption_home(entry)
         folder = Path(entry["cwd"])
         kind = pane_launch.agent_kind(entry)
         with build_folders.hold_checkout_publication(folder):
@@ -574,7 +639,10 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
             if bound:
                 if not entry["pane_id"] or kind != settings.kind or home.path.resolve() != configured_home.resolve():
                     raise ValueError("the live producer differs from the selected pane, backend or account")
-                _verify_producer_admission_profile(client, entry, settings, configured_home, configuration)
+                if profile_check is pane_launch.ProducerProfileCheck.LIVE_ADOPTION:
+                    verify_producer_conversation(client, entry, settings, configured_home)
+                else:
+                    _verify_producer_launch_profile(client, entry, settings, configured_home, configuration)
                 producer_start = staff.NativeOwnerStart(kind, machine, datetime.fromisoformat(entry["written_at"]))
             elif entry["pane_id"]:
                 pane_record.write(client.session, entry)
@@ -584,9 +652,13 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                 worktree=staff.PresentWorktree(machine, folder),
                 doc=staff.DOC_UNFILLED if clone else staff.LiveDoc(machine, request.folder),
                 producer_start=producer_start, expected_owner=source_owner, recover_committed=recover_committed)
+            if row.home != home:
+                row = staff.set_home(row.id, home)
             if entry["pane_id"]:
                 expectation = (pane_record.producer_launch_request(row, native, folder, configured_home, settings, configuration)
                                if bound else pane_launch.ProducerLaunchRequest(row.id, native, kind, folder, home.path))
+                if profile_check is pane_launch.ProducerProfileCheck.LIVE_ADOPTION:
+                    expectation = replace(expectation, profile_check=profile_check)
                 with pane_launch.producer_launch_request(expectation):
                     if bound:
                         with pane_launch.producer_publication_configuration(configuration):
@@ -599,11 +671,7 @@ def adopt_named_producer(request: ProducerFirstStart, identity: str, pane: str, 
                             or not publication.get("producer_binding", False)
                             or publication.get("profile_revision", "") != expectation.revision):
                         raise ValueError("producer adoption needs pane publication; retain its native conversation")
-                    if row.home != home:
-                        row = staff.set_home(row.id, home)
                 client.remember_row_tab(str(row.id), entry["pane_id"])
-            else:
-                row = staff.set_home(row.id, home)
             _producer_admission_path(request.name).unlink(missing_ok=True)
             label = accounts.claude_config_label(home.path) if kind == "claude" else agent_accounts.codex_home_role_label(home.path)
             return ClaudeUp(str(row.current_session), entry["pane_id"], label, start_state=ClaudeStartState.ALREADY_RUNNING)
@@ -942,7 +1010,7 @@ def _first_producer_resume(request: ProducerFirstStart, *, opening: PendingProdu
             raise ValueError("producer process differs from its reserved folder or account")
         identity = staff.native_id(entry["session_id"])
         if models_registry.producer_profile_is_bound(request.name, configuration):
-            _verify_producer_admission_profile(client, entry, settings, pending.home, configuration)
+            _verify_producer_launch_profile(client, entry, settings, pending.home, configuration)
         if isinstance(pending.opening, ConfirmedProducerOpening) and identity != pending.opening.identity:
             raise ValueError("the opening prompt was confirmed for another conversation")
         if (isinstance(opening, PendingProducerOpening) and isinstance(member, staff.StaffRow)
@@ -2446,7 +2514,7 @@ def _stop(session: str, kind: str = "", *,
           codex: herdr.CodexConversations | None = None, exact_native: bool = False,
           idle_restart: herdr.IdleRestartSource | StopWithoutIdleCheck = StopWithoutIdleCheck.CURRENT) -> StopResult:
     """Signal only the process that proves the current conversation."""
-    from scripts.message import review_hold, send
+    from scripts.message import codex_daemon, review_hold, send
 
     identity = session
     last_signal = ""
@@ -2464,6 +2532,39 @@ def _stop(session: str, kind: str = "", *,
             attempt.step_times[moves.MoveStep.CONFIRMED_EXIT] = exited - first_signal
             if attempt.triggered_at is not None:
                 attempt.step_times[moves.MoveStep.TRIGGER_TO_EXIT] = exited - attempt.triggered_at
+
+    def after_exit(pid: int, deadline: float) -> Stopped | StopUnproved:
+        nonlocal release_after_stop
+        confirm_exit()
+        if kind == "codex":
+            listed = worker_lifecycle.CODEX_HELD
+            waiting = False
+            reason = listed
+            try:
+                while True:
+                    current = herdr.read_conversation(identity, "codex")
+                    if isinstance(current, herdr.StoppedConversation):
+                        release_after_stop = True
+                        return Stopped(identity, pid)
+                    reason = current.reason if isinstance(current, herdr.UnknownConversation) else listed
+                    remaining = deadline - monotonic()
+                    if not daemon_client or remaining <= 0:
+                        break
+                    if not waiting:
+                        delay = worker_lifecycle.CODEX_UNLOAD_SECONDS
+                        print(f"Codex keeps the conversation for about {delay} s after its session ends.",
+                              file=worker_lifecycle.stop_progress.get(), flush=True)
+                        waiting = True
+                    _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
+                    if monotonic() >= deadline:
+                        break
+            except TimeoutError:
+                pass
+            except (OSError, ValueError, herdr_types.HerdrFailure) as error:
+                reason = str(error)
+            return StopUnproved(identity, reason)
+        release_after_stop = True
+        return Stopped(identity, pid)
 
     try:
         scheduled = attempt.scheduled if isinstance(attempt, MoveStopAttempt) else UnscheduledStop.NONE
@@ -2526,6 +2627,8 @@ def _stop(session: str, kind: str = "", *,
         if proved.current_identity != identity:
             return StopFailed(identity, "process runs another conversation; no signal sent")
         started = proved.started
+        daemon_client = isinstance(proved.identity, codex_daemon.DaemonThread)
+        budget = worker_lifecycle.stop_budget(stop_grace, kill_grace, daemon_client=daemon_client)
         if isinstance(idle_restart, herdr.IdleRestartSource) and (
                 identity != idle_restart.identity or (live.pid, started) != (idle_restart.pid, idle_restart.started)):
             return StopFailed(identity, "The source process changed before the stop")
@@ -2567,8 +2670,9 @@ def _stop(session: str, kind: str = "", *,
                     except herdr.IdleRestartBecameBusy as error:
                         return IdleRestartBusy(identity, str(error))
                 _signal_process(live.pid, signal.SIGTERM)
-                first_signal = monotonic() if stop_started is not None else None
-            if isinstance(attempt, MoveStopAttempt) and stop_started is not None and first_signal is not None:
+                first_signal = monotonic()
+                read_deadline = min(first_signal + budget, worker_lifecycle.effective_deadline())
+            if isinstance(attempt, MoveStopAttempt) and stop_started is not None:
                 attempt.step_times[moves.MoveStep.FIRST_SIGNAL] = first_signal - stop_started
                 if attempt.triggered_at is not None:
                     attempt.step_times[moves.MoveStep.TRIGGER_TO_SIGNAL] = first_signal - attempt.triggered_at
@@ -2583,9 +2687,7 @@ def _stop(session: str, kind: str = "", *,
                 break
             _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
         else:
-            confirm_exit()
-            release_after_stop = True
-            return Stopped(identity, live.pid)
+            return after_exit(live.pid, read_deadline)
         if _same_process(live.pid, started):
             limit_stops.record(limit_stops.ConfigLimit("shutdown", "stop_grace_seconds"), stop_grace,
                                f"session {identity} (pid {live.pid}) still ran after SIGTERM")
@@ -2593,9 +2695,7 @@ def _stop(session: str, kind: str = "", *,
                 if not herdr.check_native_target(live.pid, kind, proved):
                     return StopFailed(identity, "process identity changed; no signal sent")
             except ProcessLookupError:
-                confirm_exit()
-                release_after_stop = True
-                return Stopped(identity, live.pid)
+                return after_exit(live.pid, read_deadline)
             except pane_reader.NativeRegistryUnavailable:
                 pass
             except (OSError, ValueError, herdr_types.HerdrFailure) as error:
@@ -2611,9 +2711,7 @@ def _stop(session: str, kind: str = "", *,
                 if remaining <= 0:
                     return StopFailed(identity, f"pid {live.pid} is still running after {last_signal}")
                 _ = Event().wait(operation_deadline.remaining(min(0.1, remaining)))
-        confirm_exit()
-        release_after_stop = True
-        return Stopped(identity, live.pid)
+        return after_exit(live.pid, read_deadline)
     except moves.GroupAdmissionClosed as error:
         if str(error) == moves.USER_STOP_REASON:
             return moves.MoveStoppedByUser(identity)
@@ -2758,7 +2856,7 @@ def _pane_command(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch, ac
         configuration = models_registry.optional_launch_snapshot()
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
     if kind == "codex":
-        command = member_launch.codex_command(arguments, trust_folder=entry["cwd"], environment=environment,
+        command = member_launch.codex_command(arguments, operation="interactive", trust_folder=entry["cwd"], environment=environment,
             codex_home=environment.get("CODEX_HOME") or _launch_home(entry).path)
         environment, arguments = command.environment, command.arguments
         binary = agent_program.resolve_program(kind, environment={**os.environ, **environment})
@@ -2801,7 +2899,7 @@ def _exec_in_own_pane(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     arguments = resume_arguments(entry, configuration=configuration, mode=mode)
     if configuration is not None:
         arguments = models_registry.claude_arguments(arguments, configuration.environment(environment))
-    command = (member_launch.codex_command(arguments, program=program, trust_folder=entry["cwd"]).argv
+    command = (member_launch.codex_command(arguments, operation="interactive", program=program, trust_folder=entry["cwd"]).argv
                if kind == "codex" else [program, *arguments])
     os.chdir(entry["cwd"])
     record = staff.initial_snapshot()
@@ -5957,6 +6055,7 @@ class MoveHolderWatch:
             self.checked.update(row.session for row in rows)
             checks = {row.session: self.recoveries[row.session] for row in rows}
         proved: dict[lock_holder.ProvedLockHolder, list[RowHeld]] = {}
+        protected: set[lock_holder.HolderRecord] = set()
 
         def still_waiting(row: RowHeld) -> bool:
             current = self.held.get(row.session)
@@ -5972,7 +6071,12 @@ class MoveHolderWatch:
                 try:
                     with accounts.group_member_admission(intent, self.batch.request_id) if isinstance(
                             intent, moves.SelectedGroupMove) else nullcontext():
-                        send()
+                        holder = proof.record
+                        if self.batch.user_command:
+                            send()
+                        elif not moves.signal_stalled_holder(moves.ClaimOwner(holder.pid, holder.start), stuck_seconds, send):
+                            protected.add(holder)
+                            return False
                 except (moves.GroupAdmissionClosed, OSError, subprocess.SubprocessError):
                     return False
                 self.signaled.update(row.session for other, matched in proved.items() if other.record == proof.record
@@ -5989,19 +6093,27 @@ class MoveHolderWatch:
             if proved:
                 stuck_seconds = self.account_config.number("move.stuck_seconds")
 
+                ended: set[moves.ClaimOwner] = set()
+
                 def publish(proof: lock_holder.ProvedLockHolder, outcome: lock_holder.HolderEnd) -> None:
                     if outcome is lock_holder.HolderEnd.ENDED:
                         holder = proof.record
+                        ended.add(moves.ClaimOwner(holder.pid, holder.start))
                         operation = "restart" if holder.restart else _holder_operation(holder.command)
                         names = ", ".join(row.member.name or row.session for row in proved[proof])
                         limit_stops.record(limit_stops.ConfigLimit("accounts", "move.stuck_seconds"), stuck_seconds,
                                            f"account move ended a hung {operation} (pid {holder.pid}) that held {names}")
                     for row in proved[proof]:
-                        checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
+                        if proof.record in protected:
+                            checks[row.session].set_result(NoProvedHolder())
+                        else:
+                            checks[row.session].set_result(HolderRecovery(row, proof.record, outcome, stuck_seconds))
 
                 proofs = {proof: partial(_hung_row_holder, matched[0]) for proof, matched in proved.items()}
                 lock_holder.end_all(proofs, float(self.settings.text("kill_grace_seconds")),
                                     send_if_waiting=send_if_waiting, publish=publish)
+                for owner in ended:
+                    moves.record_ended_moves(owner, _deliver_move_prompt)
         except BaseException as error:
             for check in checks.values():
                 if not check.done():

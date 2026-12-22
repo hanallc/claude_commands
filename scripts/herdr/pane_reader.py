@@ -22,7 +22,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 from collections.abc import Callable, Generator, Iterator, Mapping, Sequence, Set
-from typing import ClassVar, Literal, NamedTuple, NotRequired, TypedDict, cast, final
+from typing import TYPE_CHECKING, ClassVar, Literal, NamedTuple, NotRequired, TypedDict, cast, final
 from scripts.herdr import message_proof as _message_proof
 from scripts.agents import worker_lifecycle
 from scripts.lib import installed_tools, operation_deadline
@@ -35,6 +35,9 @@ from scripts.production import staff
 from scripts.lib.process_failure import failure_detail
 from scripts.herdr.place import HerdrPlace
 from scripts.herdr.herdr_types import HerdrFailure, HerdrMissing
+
+if TYPE_CHECKING:
+    from scripts.message import codex_daemon
 
 
 _PLATFORM = sys.platform
@@ -1106,7 +1109,7 @@ class CodexPaneStarting(BlockingIOError):
 class NativeAgentProcess:
     """Conversation evidence from one process with a stable start time."""
 
-    identity: EnvironmentThread | LaunchArgument | PaneSessionReport | UnreportedResume
+    identity: EnvironmentThread | LaunchArgument | PaneSessionReport | UnreportedResume | codex_daemon.DaemonThread
     started: str
     environment: dict[str, str]
 
@@ -1170,17 +1173,148 @@ def codex_option(argument: str, remaining: Iterator[str], *,
     return argument, ""
 
 
-def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | CodexLaunchIdentityUnknown:
-    """Classify the launch arguments without requiring a conversation identity."""
-    unavailable = f"pid {pid}: Codex launch identity is unavailable"
-    unknown = CodexLaunchIdentityUnknown(f"{unavailable}: arguments unreadable")
+@dataclass(frozen=True)
+class UnreadableCwd:
+    detail: str
+
+
+def darwin_process_cwds(pids: Sequence[int]) -> dict[int, str | UnreadableCwd]:
+    """Read candidate working directories with one lsof call; retain failures for each pid."""
+    if not pids:
+        return {}
+    command = [os.environ.get("HERDR_LSOF", "lsof"), "-a", "-p",
+               ",".join(str(pid) for pid in pids), "-d", "cwd", "-Fpn"]
+    try:
+        result = run_program(command)
+    except (HerdrFailure, subprocess.TimeoutExpired) as error:
+        return {pid: UnreadableCwd(str(error)) for pid in pids}
+    directories: dict[int, list[str]] = {pid: [] for pid in pids}
+    current_pid = 0
+    for field in result.stdout.splitlines():
+        if field.startswith("p"):
+            current_pid = int(field[1:]) if field[1:].isdecimal() else 0
+        elif field.startswith("n/") and current_pid in directories:
+            directories[current_pid].append(field[1:])
+    failure = subprocess.CompletedProcess(command, result.returncode, "", result.stderr)
+    working_directories: dict[int, str | UnreadableCwd] = {}
+    for pid, paths in directories.items():
+        if len(paths) == 1:
+            working_directories[pid] = paths[0]
+            continue
+        try:
+            require_success(failure, f"process {pid} cwd")
+        except HerdrFailure as error:
+            working_directories[pid] = UnreadableCwd(str(error))
+        else:
+            working_directories[pid] = UnreadableCwd(f"process {pid}: expected one cwd, found {len(paths)}")
+    return working_directories
+
+
+@dataclass
+class CodexProcessScan:
+    root: Path
+    candidates: list[tuple[int, list[str]]]
+    paths: list[Path]
+    unknown: list[tuple[int, str] | str]
+    daemons: dict[Path, list[codex_daemon.DaemonSession] | codex_daemon.DaemonUnreadable] = field(default_factory=dict)
+
+    @cached_property
+    def client_claims(self) -> tuple[dict[Path, dict[int, str]], list[str]]:
+        clients: dict[Path, dict[int, str]] = {}
+        problems = [str(problem) for problem in self.unknown]
+        for candidate, arguments in self.candidates:
+            if not _daemon_client(arguments):
+                continue
+            try:
+                location = _client_home(process_environment(candidate))
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except (OSError, HerdrFailure, ValueError) as error:
+                problems.append(str(error))
+                continue
+            if not location:
+                continue
+            launch = _launch_argument(candidate, arguments)
+            clients.setdefault(Path(location), {})[candidate] = launch.id if isinstance(launch, LaunchArgument) else ""
+        return clients, problems
+
+
+def codex_process_scan() -> CodexProcessScan:
+    candidates: list[tuple[int, list[str]]] = []
+    unknown: list[tuple[int, str] | str] = []
+    process_root = proc_root()
+    process_paths: list[Path] = []
+    try:
+        if platform() == "darwin":
+            for process in darwin_processes(complete=True):
+                if isinstance(process.arguments, UnreadableProcessArguments):
+                    unknown.append((process.pid, "Codex argv unknown"))
+                else:
+                    candidates.append((process.pid, list(process.arguments.argv)))
+        else:
+            process_paths = list(process_root.iterdir())
+            for path in process_paths:
+                if not path.name.isdecimal():
+                    continue
+                try:
+                    if path.stat().st_uid == os.getuid():
+                        candidates.append((int(path.name), process_arguments(path)))
+                except FileNotFoundError:
+                    if path.exists():
+                        unknown.append((int(path.name), "process argv unknown"))
+                except OSError:
+                    unknown.append((int(path.name), "process argv unknown"))
+    except (HerdrFailure, OSError, ValueError) as error:
+        unknown.append(f"Codex process list unknown: {error}")
+    return CodexProcessScan(process_root, candidates, process_paths, unknown)
+
+
+_codex_scan: ContextVar[CodexProcessScan | None] = ContextVar("_codex_scan", default=None)
+
+
+@contextmanager
+def use_codex_scan(scan: CodexProcessScan) -> Generator[None]:
+    token = _codex_scan.set(scan)
+    try:
+        yield
+    finally:
+        _codex_scan.reset(token)
+
+
+def _client_cwd(pid: int) -> str:
+    if platform() == "darwin":
+        folder = darwin_process_cwds([pid])[pid]
+        if isinstance(folder, UnreadableCwd):
+            raise ValueError(folder.detail)
+        return folder
+    return os.readlink(proc_root() / str(pid) / "cwd")
+
+
+def _codex_arguments(pid: int) -> list[str]:
     if platform() == "darwin":
         process = next((process for process in darwin_processes() if process.pid == pid), None)
         if process is None or isinstance(process.arguments, UnreadableProcessArguments):
-            return unknown
-        arguments = list(process.arguments.argv)
-    else:
-        arguments = process_arguments(proc_root() / str(pid))
+            return []
+        return list(process.arguments.argv)
+    return process_arguments(proc_root() / str(pid))
+
+
+def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | CodexLaunchIdentityUnknown:
+    """Classify the launch arguments without requiring a conversation identity."""
+    return _launch_argument(pid, _codex_arguments(pid))
+
+
+# This set follows codex --help for Codex 0.179.
+_CODEX_NONINTERACTIVE = {
+    "exec", "e", "review", "login", "logout", "mcp", "mcp-server", "app-server", "app", "completion",
+    "sandbox", "debug", "apply", "a", "cloud", "features", "update", "help", "plugin", "remote-control",
+    "doctor", "queue", "archive", "delete", "migrate-rollouts", "migrate-nfs-db", "unarchive", "exec-server",
+}
+
+
+def _launch_argument(pid: int, arguments: list[str]) -> LaunchArgument | StartingCodexPane | CodexLaunchIdentityUnknown:
+    unavailable = f"pid {pid}: Codex launch identity is unavailable"
+    unknown = CodexLaunchIdentityUnknown(f"{unavailable}: arguments unreadable")
     if is_codex_process(arguments):
         options = iter(arguments[2:] if Path(arguments[0]).name in {"node", "nodejs"} else arguments[1:])
         fresh = True
@@ -1203,9 +1337,7 @@ def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | Cod
                         return CodexLaunchIdentityUnknown(f"{unavailable}: bad resume id")
                 if option == "fork":
                     return StartingCodexPane(pid)
-                if option in {"exec", "e", "review", "login", "logout", "mcp", "mcp-server",
-                              "app-server", "app", "completion", "sandbox", "debug", "apply", "a",
-                              "cloud", "features", "help"}:
+                if option in _CODEX_NONINTERACTIVE:
                     return CodexLaunchIdentityUnknown(f"{unavailable}: unsupported subcommand")
                 return StartingCodexPane(pid) if fresh else unknown
             elif option in {"--no-daemon", "--no-alt-screen", "--full-auto", "--search", "--oss",
@@ -1220,6 +1352,44 @@ def _codex_launch_argument(pid: int) -> LaunchArgument | StartingCodexPane | Cod
     else:
         return CodexWrapperPending(unavailable)
     return unknown
+
+
+def _client_home(environment: Mapping[str, str]) -> str:
+    home = environment.get("HOME", "")
+    return environment.get("CODEX_HOME") or (str(Path(home) / ".codex") if home else "")
+
+
+def _daemon_client(arguments: list[str]) -> bool:
+    if not is_codex_process(arguments) or "--no-daemon" in arguments:
+        return False
+    return interactive_codex(arguments[2:] if Path(arguments[0]).name in {"node", "nodejs"} else arguments[1:])
+
+
+def interactive_codex(arguments: Sequence[str]) -> bool:
+    """Check the Codex subcommand after global options."""
+    options = iter(arguments)
+    for argument in options:
+        option, _ = codex_option(argument, options)
+        if option == "--":
+            break
+        if not option.startswith("-"):
+            return option not in _CODEX_NONINTERACTIVE
+    return True
+
+
+def _daemon_thread(home: Path, pid: int) -> codex_daemon.DaemonThread:
+    from scripts.message import codex_daemon
+
+    scan = _codex_scan.get() or codex_process_scan()
+    by_home, problems = scan.client_claims
+    clients = by_home.get(home, {})
+    if problems:
+        sessions = codex_daemon.DaemonUnreadable(", ".join(problems))
+    else:
+        if home not in scan.daemons:
+            scan.daemons[home] = codex_daemon.loaded_sessions(home / "app-server-control/app-server-control.sock")
+        sessions = scan.daemons[home]
+    return codex_daemon.prove_thread(home, pid, clients, sessions, lambda: _client_cwd(pid))
 
 
 def codex_launch_identity(pid: int, reported: str) -> LaunchArgument | PaneSessionReport | StartingCodexPane | CodexLaunchIdentityUnknown:
@@ -1299,7 +1469,11 @@ def native_process(pid: int, kind: str, reported: str | PaneNotRead = PANE_NOT_R
             raise
         raise ClaudeEnvironmentUnavailable(pid, error) from error
     if kind == "codex":
-        identity = codex_launch_identity(pid, reported if isinstance(reported, str) else "")
+        home = _client_home(environment)
+        if home and _daemon_client(_codex_arguments(pid)):
+            identity = _daemon_thread(Path(home), pid)
+        else:
+            identity = codex_launch_identity(pid, reported if isinstance(reported, str) else "")
     elif kind == "claude":
         try:
             current = _runtime_id(pid, started)

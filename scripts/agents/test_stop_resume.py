@@ -36,7 +36,7 @@ from threading import Barrier, Event, Lock, Thread, local
 from typing import ClassVar, Literal, Never, TextIO, cast, final, override
 from unittest.mock import ANY, Mock, call, patch
 from urllib.parse import parse_qs
-from uuid import uuid4
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import accounts, moves, role_map, worker_names
@@ -64,7 +64,7 @@ from scripts.lib.resume_message import ClaudeChildResume
 from scripts.production.staff_test_support import (
     fixture_list_producer,
     StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_worker, fixture_runtime_id, fixture_session,
-    isolated_staff_file, write_staff_launch_accounts,
+    isolated_staff_file, isolated_unread_requests, write_staff_launch_accounts,
 )
 from scripts.message.codex_test_support import write_codex_account
 from scripts.usage import agents_log
@@ -598,6 +598,11 @@ def profile_switch_configuration() -> FixtureConfiguration:
         return FixtureConfiguration.capture(configuration)
 
 
+STOP_GRACE_SECONDS = 2
+KILL_GRACE_SECONDS = 5
+STOP_BUDGET_SECONDS = STOP_GRACE_SECONDS + KILL_GRACE_SECONDS
+
+
 def write_stop_resume_configuration(configuration: Path) -> None:
     for source in (Path(__file__).resolve().parents[2] / "config").glob("*.conf"):
         _ = write_config_fixture(configuration / source.name)
@@ -605,7 +610,10 @@ def write_stop_resume_configuration(configuration: Path) -> None:
     _ = write_config_fixture(configuration / "send.conf", "release_worker_max_seconds=1\n")
     write_machine_config(configuration)
     _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-    _ = write_config_fixture(configuration / "shutdown.conf", "start_seconds=20\nstop_grace_seconds=2\n")
+    _ = write_config_fixture(configuration / "shutdown.conf", f"""start_seconds=20
+stop_grace_seconds={STOP_GRACE_SECONDS}
+kill_grace_seconds={KILL_GRACE_SECONDS}
+""")
     _ = write_registry(configuration / "models.conf", {'roles': {'producer': 'claude:opus:max'}})
 
 
@@ -1206,6 +1214,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertEqual(row.worktree, staff.PresentWorktree(remote.local_machine(), world.folder))
                 self.assertEqual(row.doc, staff.LiveDoc(remote.local_machine(), world.folder))
                 self.assertEqual(world.case.client.opened[0][1:4], ("producers", "dwight", str(world.folder)))
+                self.assertEqual(world.arguments[0].count("--no-daemon"), int(kind == "codex"))
                 self.assertNotIn("--resume", world.arguments[0])
                 self.assertNotIn("resume", world.arguments[0])
                 self.assertEqual(world.arguments[0][world.arguments[0].index("--model") + 1],
@@ -1662,6 +1671,10 @@ class StopResumeTests(unittest.TestCase):
         self.kill.assert_not_called()
         self.assertEqual(errors.getvalue(), "")
 
+    def codex_until_signal(self, *, wanted: str = "") -> herdr.CodexConversations:
+        del wanted
+        return herdr.CodexConversations({} if self.kill.called else {self.entry["session_id"]: (123,)}, ())
+
     def test_closed_worker_still_signals_its_live_native_conversation(self) -> None:
         identity = self.entry["session_id"]
         row = staff.StaffRow(staff.StaffId("fixed-worker"), "worker", "impl", staff.ReportsTo(staff.StaffId("holder")),
@@ -1672,7 +1685,7 @@ class StopResumeTests(unittest.TestCase):
         self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
         with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
               patch.object(worker_panes, "observe", return_value=[worker_panes.ClosedWorker(row)]),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: (123,)}, ())),
+              patch.object(herdr, "codex_conversations", side_effect=self.codex_until_signal),
               patch.object(stop_resume, "_stop", wraps=stop_resume._stop) as native_stop):  # pyright: ignore[reportPrivateUsage]
             self.assertTrue(restart.stop_row(row, self.client))
         native_stop.assert_called_once_with(identity, "")
@@ -1808,15 +1821,101 @@ class StopResumeTests(unittest.TestCase):
                 read.assert_called_once_with(identity, kind)
         self.kill.assert_not_called()
 
+    def daemon_client(self, identity: str) -> None:
+        process = pane_reader.NativeAgentProcess(codex_daemon.DaemonThread(identity), "generation-1", {})
+        _ = self.enterContext(patch.object(pane_reader, "native_process", return_value=process))
+
+    def test_no_daemon_stop_does_not_wait_for_a_listed_thread(self) -> None:
+        identity = self.entry["session_id"]
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        with patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: ()}, ())):
+            result = stop_resume.stop(identity, "codex", exact_native=True,
+                                      codex=herdr.CodexConversations({identity: (123,)}, ()))
+        self.assertIsInstance(result, stop_resume.StopUnproved)
+        self.wait.assert_not_called()
+
+    def test_daemon_stop_finishes_on_the_first_read_without_its_thread(self) -> None:
+        identity = self.entry["session_id"]
+        self.daemon_client(identity)
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        other = fixture_runtime_id("other-thread")
+        with patch.object(herdr, "codex_conversations", side_effect=[
+                herdr.CodexConversations({identity: (), other: (456,)}, ()),
+                herdr.CodexConversations({other: (456,)}, ())]) as scan:
+            result = stop_resume.stop(identity, "codex", exact_native=True,
+                                      codex=herdr.CodexConversations({identity: (123,)}, ()))
+        self.assertEqual(result, stop_resume.Stopped(identity, 123))
+        self.assertEqual(scan.call_count, 2)
+        self.assertAlmostEqual(self.clock.elapsed, 0.1)
+
+    def test_codex_stop_confirms_the_thread_without_a_delay(self) -> None:
+        identity = self.entry["session_id"]
+        self.daemon_client(identity)
+        self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+        with redirect_stdout(io.StringIO()) as output, patch.object(herdr, "codex_conversations", side_effect=[
+                herdr.CodexConversations({identity: (123,)}, ()), herdr.CodexConversations({}, ())]) as scan:
+            self.assertEqual(stop_resume.stop(identity, "codex", exact_native=True), stop_resume.Stopped(identity, 123))
+        self.assertEqual(scan.call_count, 2)
+        self.assertEqual(output.getvalue(), "")
+        self.wait.assert_not_called()
+
+    def test_codex_stop_accepts_proof_at_the_budget_boundaries(self) -> None:
+        identity = self.entry["session_id"]
+        self.daemon_client(identity)
+        grace = STOP_GRACE_SECONDS
+        budget = STOP_BUDGET_SECONDS + 60
+        for exit_time, drop_time, read_time in ((grace, grace + 60, 0), (0, 0, budget + 1), (budget + 1, 0, 0)):
+            self.clock.elapsed = 0.0
+
+            def process(*_args: object) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+                if self.kill.called:
+                    self.clock.elapsed = exit_time
+                    return sessions.SessionNotLive()
+                return sessions.LiveSessionProcess(123)
+
+            def scan(*, wanted: str) -> herdr.CodexConversations:
+                self.clock.elapsed += read_time
+                return herdr.CodexConversations({wanted: ()} if self.clock.elapsed < drop_time else {}, ())
+
+            self.kill.reset_mock()
+            self.process.side_effect = process
+            with (self.subTest(exit_time=exit_time), patch.object(herdr, "codex_conversations", side_effect=scan)):
+                result = stop_resume.stop(identity, "codex", exact_native=True,
+                                          codex=herdr.CodexConversations({identity: (123,)}, ()))
+                self.assertEqual(result, stop_resume.Stopped(identity, 123))
+                self.assertGreaterEqual(self.clock.elapsed, drop_time)
+
+    def test_codex_stop_uses_the_earlier_deadline_when_the_thread_remains(self) -> None:
+        identity = self.entry["session_id"]
+        self.daemon_client(identity)
+        row = staff.StaffRow(staff.StaffId("stable-row"), "producer", "alpha", staff.STAFF_ROOT,
+                             current_session=staff.StaffId(identity))
+        grace = STOP_GRACE_SECONDS
+        budget = STOP_BUDGET_SECONDS + 60
+        for rows, name, limit in (((row,), "alpha", grace / 2), ((), identity, budget * 2)):
+            self.clock.elapsed = 0.0
+            self.process.side_effect = [sessions.LiveSessionProcess(123), sessions.SessionNotLive()]
+            with (self.subTest(name=name), patch.object(time, "monotonic", lambda: self.clock.elapsed),
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(rows)),
+                  patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: ()}, ()))):
+                result = stop_resume.stop(identity, "codex", exact_native=True, deadline=limit,
+                                          codex=herdr.CodexConversations({identity: (123,)}, ()))
+                assert isinstance(result, stop_resume.StopUnproved), result
+                self.assertEqual(result.reason, "Codex still holds the conversation: another Codex session has it open, "
+                    + "or a message started a turn. Close the other session if there is one, then run the command again.")
+                self.assertAlmostEqual(self.clock.elapsed, min(limit, budget))
+        self.start.assert_not_called()
+
     def test_stop_without_a_publication_still_finds_a_live_codex_session(self) -> None:
         identity = self.entry["session_id"]
         self.process.side_effect = self.alive_until_kill
         with (patch.object(pane_record, "publication_for_session", return_value=None),
               patch.object(runtime_sessions, "session_liveness", return_value=runtime_sessions.SessionNotLive()),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: (123,)}, ("unrelated unknown",))),
+              patch.object(herdr, "codex_conversations", side_effect=[
+                  herdr.CodexConversations({identity: (123,)}, ("unrelated unknown",)), herdr.CodexConversations({}, ())]),
               patch.object(herdr, "read_conversation", wraps=herdr.read_conversation) as read):
             self.assertEqual(stop_resume.stop(identity), stop_resume.Stopped(identity, 123))
-        read.assert_called_once_with(identity, "")
+        self.assertEqual(read.call_args_list, [call(identity, ""), call(identity, "codex")])
 
     def test_launch_read_error_reports_once_and_reads_both_runtimes(self) -> None:
         identity = self.entry["session_id"]
@@ -2820,6 +2919,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(arguments[arguments.index("--model") + 1], "gpt-test")
         self.assertIn('model_reasoning_effort="high"', arguments)
         self.assertEqual(arguments[0], str(self.root / "bin" / "codex"))
+        self.assertEqual(arguments.count("--no-daemon"), 1)
         environment = cast(dict[str, str], execute.call_args.args[2])
         self.assertEqual(environment["CODEX_HOME"], str(workers))
         self.assertNotIn("Continue this conversation.", arguments)
@@ -3577,7 +3677,7 @@ class StopResumeTests(unittest.TestCase):
         with patch.object(agent_program, "resolve_program", return_value=program):
             command = stop_resume._pane_command(  # pyright: ignore[reportPrivateUsage]
                 herdr.TabSession("w1:p2", "test", "w1", "thread"), entry, "workers")
-        self.assertEqual(command[-7:], [program, "-C", folder, "-c", 'projects={' + json.dumps(folder)
+        self.assertEqual(command[-8:], [program, "--no-daemon", "-C", folder, "-c", 'projects={' + json.dumps(folder)
             + '={trust_level="trusted"}}', "resume", "thread"])
 
     def __init__(self, methodName: str = "runTest", *, configuration: FixtureConfiguration | None = None) -> None:
@@ -3650,6 +3750,7 @@ class StopResumeTests(unittest.TestCase):
         install_launch_accounts(self.root)
         sessions.sessions_dir().mkdir(parents=True, exist_ok=True)
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        _ = self.enterContext(isolated_unread_requests(self.root))
         read_local_staff = staff.local_snapshot
 
         def local_staff() -> staff.StaffSnapshot:
@@ -6155,7 +6256,7 @@ class StopResumeTests(unittest.TestCase):
         with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
               patch.object(self.client, "pane_activity", side_effect=pane_activity),
               patch.object(self.client, "result", side_effect=self.client_result),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: (123,)}, ())),
+              patch.object(herdr, "codex_conversations", side_effect=self.codex_until_signal),
               patch.object(pane_reader, "native_process", side_effect=native_process) as native):
             self.assertEqual(stop_resume.stop("stable-row"), stop_resume.Stopped(identity, 123))
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
@@ -6179,7 +6280,7 @@ class StopResumeTests(unittest.TestCase):
         with (patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,))),
               patch.object(self.client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
               patch.object(self.client, "result", side_effect=self.client_result),
-              patch.object(herdr, "codex_conversations", return_value=herdr.CodexConversations({identity: (123,)}, ()))):
+              patch.object(herdr, "codex_conversations", side_effect=self.codex_until_signal)):
             self.assertEqual(stop_resume.stop("stable-row"), stop_resume.Stopped(identity, 123))
         self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM)])
 
@@ -9659,6 +9760,11 @@ class StopResumeTests(unittest.TestCase):
                                  environment={"CODEX_HOME": str(self.root / f".{source}")})
                     pane_record.write("agents", entry)
                 up = stop_resume.ClaudeUp(identity, "w1:p2", target)
+                def conversation(*_args: object, **_kwargs: object) -> herdr.LiveConversation | herdr.StoppedConversation:
+                    if self.kill.called and not resume.called:
+                        return herdr.StoppedConversation()
+                    return herdr.LiveConversation("codex" if family == "codex" else "claude", (456,))
+
                 def process_home(pid: int) -> account.ProcessCodexHome:
                     self.assertEqual(pid, 456)
                     return account.ProcessCodexHome(self.root / f".{target if resume.called else source}")
@@ -9686,8 +9792,7 @@ class StopResumeTests(unittest.TestCase):
                       patch.object(stop_resume, "_confirm_move_start", _REAL_CONFIRM_MOVE_START),
                       patch.object(sessions, "session_liveness", return_value=sessions.LiveSessionProcess(456)
                                    if family == "claude" else sessions.SessionNotLive()),
-                      patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation(
-                          "codex" if family == "codex" else "claude", (456,))),
+                      patch.object(herdr, "read_conversation", side_effect=conversation),
                       patch.object(herdr, "check_native_target", return_value=True),
                       patch.object(account, "process_codex_home", side_effect=process_home),
                       patch.object(stop_resume, "_check_stay", side_effect=check_stay),
@@ -12461,13 +12566,14 @@ class MoveNowTests(unittest.TestCase):
         return result
 
     def moves_at_the_limit(self, *references: str, source_account: str = "",
-                           grace_seconds: float = 0.2) -> list[stop_resume.MoveResult]:
+                           grace_seconds: float = 0.2, stuck_seconds: float = 0.01,
+                           by_hand: bool = True) -> list[stop_resume.MoveResult]:
         clock = [0.0]
         number = conf.ConfigRead.number
         text = conf.ConfigRead.text
 
         def value(settings: conf.ConfigRead, key: str) -> float:
-            return 0.01 if key == "move.stuck_seconds" else number(settings, key)
+            return stuck_seconds if key == "move.stuck_seconds" else number(settings, key)
 
         def text_value(settings: conf.ConfigRead, key: str, *, recover_invalid: bool = True) -> str:
             return f"{grace_seconds:g}" if key == "kill_grace_seconds" else text(settings, key, recover_invalid=recover_invalid)
@@ -12479,8 +12585,66 @@ class MoveNowTests(unittest.TestCase):
               patch.object(conf.ConfigRead, "text", new=text_value),
               patch.object(stop_resume, "monotonic", side_effect=lambda: clock[0]),
               patch.object(time, "sleep", side_effect=advance)):
-            return stop_resume.move_sessions(list(references), "claude3", why="by hand", user_command=True,
+            return stop_resume.move_sessions(list(references), "claude3", why="by hand" if by_hand else "weekly limit",
+                                             user_command=by_hand, cause="by hand" if by_hand else "refusal",
                                              source_accounts=dict.fromkeys(references, source_account))
+
+    def group_holder(self, child: Holder, age: int) -> moves.TrackedMove:
+        start = process_start.process_start(child.pid)
+        assert isinstance(start, process_start.Started)
+        now = datetime.now(timezone.utc)
+        began = now - timedelta(minutes=3)
+        rows = tuple(moves.MoveMemberProgress(moves.MoveMember(name, name),
+                     moves.MemberMoving(began, "claude5", stopped=True),
+                     resume_message=moves.MoveResumeMessage.PENDING,
+                     resume_command=stop_resume._resume_send_command(  # pyright: ignore[reportPrivateUsage]
+                         str(UUID(int=index)), "resume " + name))
+                     for index, name in enumerate(("alpha", "beta"), 1))
+        progress = moves.MoveProgress(uuid4().hex, "units", "claude5", "claude6 at 1%",
+                                      moves.MoveInitiator.AUTOMATIC, began, rows, cause="auto",
+                                      selection_id=uuid4().hex, stop_allowed=True)
+        record = moves.TrackedMove(progress, moves.ClaimOwner(child.pid, start.start), now - timedelta(seconds=age))
+        moves.write_move_progress(record)
+        return record
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_row_deadline_spares_a_group_mover_with_recent_progress(self) -> None:
+        with self.hung_operation("batch") as child:
+            record = self.group_holder(child, age=5)
+            result, = self.moves_at_the_limit("alpha", stuck_seconds=60, by_hand=False)
+            self.assertIsInstance(result, moves.MoveWaitingForRow)
+            self.assertIsNone(child.poll())
+            self.assertEqual(moves.read_tracked_move(record.progress.batch_id), record)
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_takeover_records_the_stopped_member_outside_the_new_batch(self) -> None:
+        with (self.hung_operation("batch") as child,
+              patch.object(stop_resume, "_deliver_move_prompt", return_value=moves.MoveResumeMessage.SENT) as relay):
+            record = self.group_holder(child, age=90)
+            self.assertEqual(self.moves_at_the_limit("alpha", stuck_seconds=60, by_hand=False), [self.up("alpha")])
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
+            self.assertEqual(relay.call_count, 2)
+            moves.record_ended_moves(record.owner, relay)
+            self.assertEqual(relay.call_args_list, [call(str(UUID(int=1)), "resume alpha"),
+                                                    call(str(UUID(int=2)), "resume beta")])
+        saved = moves.read_tracked_move(record.progress.batch_id)
+        self.assertIsInstance(saved.ended, datetime)
+        _, other = saved.progress.members
+        self.assertEqual(other.member.reference, "beta")
+        assert isinstance(other.state, moves.MemberMoveFailed)
+        self.assertTrue(other.state.stopped)
+        self.assertEqual(other.state.failure_kind, moves.MoveFailureKind.MOVE_ENDED)
+        self.assertEqual(other.resume_message, moves.MoveResumeMessage.SENT)
+        self.assertEqual(other.resume_command, "")
+
+    @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
+    def test_hand_move_keeps_priority_over_recent_group_progress(self) -> None:
+        with (self.hung_operation("batch") as child,
+              patch.object(stop_resume, "_deliver_move_prompt", return_value=moves.MoveResumeMessage.SENT),
+              patch.object(moves, "signal_stalled_holder", side_effect=AssertionError("automatic check"))):
+            _ = self.group_holder(child, age=5)
+            self.assertEqual(self.moves_at_the_limit("alpha", stuck_seconds=60), [self.up("alpha")])
+            self.assertEqual(child.wait(timeout=5), -signal.SIGTERM)
 
     @unittest.skipUnless(process_stop.supported(), "requires Linux pidfds")
     def test_scheduled_move_ends_the_proved_holder_at_the_limit_then_moves_the_row(self) -> None:

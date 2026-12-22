@@ -195,6 +195,11 @@ Main synchronization, local promotion, the Mac pull and the registry fast-forwar
 The move takes `checkout-move.lock` beside the journal before it writes the checkout or HEAD.
 It keeps the journal lock first and checks the move before it takes the write lock.
 Recovery also takes the write lock.
+The move holds Git's `index.lock` from before Git writes the files until HEAD moves (List 5889).
+Git writes the new index to the private `waiting-rows.index`, which replaces the index after `update-ref` moves HEAD.
+So another process never reads a new index with an old HEAD, and a Git command or a lock-aware hook waits for the move.
+After a stop, recovery puts the private index in place when HEAD moved, or drops it, then removes the move's own lock.
+The showrunner fast-forward in `merge_checkpoint.py` and the gate rollback in `gate.py` use the same move, `scripts/lib/index_move.py`.
 Outside a merge, publication requests a Mac pull or queues it.
 A merge publishes waiting settings without contacting the Mac or queuing a pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
@@ -390,7 +395,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Gate commands run through `copies.py run --repo <checkout> --commit <tested tip> -- <command>`.
      The gate uses the copy path for `--checkout` and the normal target selection.
      The copy uses the local commit before the push.
-     AWS receives the commit in a Git bundle.
+     AWS receives the commit in a source pack, or in a Git bundle when the gate deployment record has no `source_tool_paths`.
      Admission uses `BUILDLOG_UNIT` or the calling session's unit from the staff record.
      Before publication, check that the detached gate still points to the tested tip.
      A moved gate tip cancels publication with status 77 and keeps the local changes.
@@ -410,7 +415,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   7. *red*: run each failed command once alone.
      A gate rerun uses `copies.py run` with the same commit.
      If every nextest `FAIL` row names a Known flaky test, run only those tests again.
-     Use `verify.sh test [<package>] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
+     Use `verify.sh test [<package>[,<package>...]] --filter <name>` per test, or `-E test(=<name>)` for other nextest commands.
      A pass alone continues with a LOG note in this case, or when Known flakes lists the package.
      For a remaining red, restore the private gate to the tip before the checkpoint merge for the base check.
      A failure names the failed nextest tests or the failed gate modules (`--- <suite>/<module> exit=<rc> ---`).
@@ -453,6 +458,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
+     A group run (`land_queue.py run-group`, and each code reload of it) pins its imports at its start under the shared code lock, so a merge by another run cannot move its code (List 5884).
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
      A merge does nothing for the Mac (nate, Dec 11). The Mac's own 15 minute `claude-sync` job (nixos `modules/common/claude-sync.nix`) pulls main from GitHub.
      A `mac` entry in the Promote line is read and ignored.

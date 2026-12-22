@@ -2766,6 +2766,9 @@ def _retirement_receipts_json(receipts: Mapping[StaffId, RetirementCleanupReceip
             for identity, receipt in receipts.items()}
 
 
+_SESSION_WRITES = ("owner-write", "ensure", "ensure-worker", "transfer-producer", "update-current-session")
+
+
 def _remote(arguments: list[str], *, input_text: str | None = None, machine: str = OWNER_MACHINE) -> object:
     # Direct worker writers run inside the caller's membership lock. Match the
     # local API's row transaction without entering the outer lifecycle operation.
@@ -2828,7 +2831,15 @@ def _remote(arguments: list[str], *, input_text: str | None = None, machine: str
         except ValueError as error:
             raise StaffUnreadable(f"{machine}: {error}") from error
     try:
-        return _decode(reply)
+        result = _decode(reply)
+        if isinstance(result, dict):
+            fields = cast(dict[str, object], result)
+            match fields.pop("unread_session", None):
+                case [str(host), str(previous)]:
+                    identity = fields.get("id")
+                    if isinstance(identity, str) and _valid_id(identity) and _valid_id(previous):
+                        _request_unread(StaffId(identity), StaffId(previous), host)
+        return result
     except StaffUnreadable as error:
         if removes_retired_unit:
             raise RetiredUnitRemovalUnconfirmed() from error
@@ -3244,6 +3255,56 @@ def _require_unreserved_identities(rows: list[StaffRow], cleanup: Mapping[StaffI
 _NO_KEYS: frozenset[str] = frozenset()
 
 
+# Return the old host and session with the row only when the authority cannot read the transcript.
+_unread_sessions: ContextVar[dict[StaffId, tuple[str, StaffId]]] = ContextVar("unread_sessions")
+
+
+def _write_reply(row: StaffRow) -> dict[str, object]:
+    fields = row.to_json()
+    if previous := _unread_sessions.get({}).get(row.id):
+        fields["unread_session"] = previous
+    return fields
+
+
+def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
+    try:
+        from scripts.agents import remote
+
+        if not host:
+            print(f"Cannot request unread messages for {identity}: the previous host is unknown.", file=sys.stderr)
+        elif same_worktree_host(host, remote.local_machine()):
+            _pause_storage().request_unread_delivery(identity, previous)
+        elif is_owner() and (reply := _unread_sessions.get(None)) is not None:
+            reply[identity] = host, previous
+        else:
+            _pause_storage().request_unread_delivery(identity, previous, worktree_host(host))
+    except (Exception, SystemExit) as error:
+        # The staff handoff already committed.
+        print(f"Cannot request unread messages for {identity}: {error}", file=sys.stderr)
+
+
+def forward_unread(identity: StaffId, previous: StaffId, host: str) -> None:
+    if _remote(["request-unread", identity, previous], machine=host) is not True:
+        raise StaffUnreadable(f"{host} did not confirm the unread message request.")
+
+
+def _recover_previous_session(row: StaffRow, membership: StaffSnapshot) -> None:
+    """Use the previous owner even when the new session uses Codex."""
+    owner: RecordedOwnership | LegacyOwnership | OwnerReceipt = row.ownership
+    if isinstance(owner, LegacyOwnership):
+        owner = next((item for item in reversed(row.owner_receipts)
+                      if item.native_session == row.current_session), owner)
+    if isinstance(owner, LegacyOwnership):
+        host = member_machine(row)
+        if not host and base_kind(row.kind) == "worker":
+            parent = membership.parent_of(row)
+            if parent is not None:
+                host = member_machine(parent)
+        _request_unread(row.id, row.current_session, host)
+    elif owner.family == "claude":
+        _request_unread(row.id, row.current_session, owner.host)
+
+
 def _staff_transaction(
         edit: Callable[[list[StaffRow], set[StaffId], dict[StaffId, RetirementCleanupReceipt],
                         dict[PriorityRequestKey, PriorityRequestOutcome]], _Result],
@@ -3322,7 +3383,12 @@ def _staff_transaction(
                 _store(proposed, pending, replace(updated, retirement_cleanup=cleanup, priority_request_proofs=proofs,
                                                   publication_receipts=receipts),
                        before_replace=before_replace)
-            return result
+        # Only a committed replacement of an existing session needs recovery.
+        for member in proposed:
+            prior = original.rows_by_id.get(member.id)
+            if prior is not None and prior.current_session != member.current_session:
+                _recover_previous_session(prior, original)
+        return result
     except worker_lifecycle.OperationDeadlineExpired:
         raise
     except OSError as error:
@@ -6339,6 +6405,7 @@ class _PauseFiles(Protocol):
 
 
 class _PauseStorage(Protocol):
+    def request_unread_delivery(self, identity: StaffId, previous: StaffId, host: str = "") -> None: ...
     PauseFiles: Callable[[StaffId, str], _PauseFiles]
     def pause_lock(self, identity: StaffId) -> AbstractContextManager[None]: ...
     def message_state_directory(self) -> Path: ...
@@ -7698,6 +7765,7 @@ class _Arguments:
     unit_process: str = ""
     under: str | None = None
     target: str = ""
+    previous: str = ""
     destination: str | None = None
     name: str = ""
     parent: str | None = None
@@ -7821,6 +7889,10 @@ def _parser() -> argparse.ArgumentParser:
     _ = worker_parser.add_argument("--parent", required=True)
     _ = worker_parser.add_argument("--json", action="store_true")
     _ = worker_parser.add_argument("--row-write", action="store_true", help=argparse.SUPPRESS)
+    unread = verbs.add_parser("request-unread", help=argparse.SUPPRESS)
+    _ = unread.add_argument("target")
+    _ = unread.add_argument("previous")
+    _ = unread.add_argument("--json", action="store_true")
     session_parser = verbs.add_parser("update-current-session", help=argparse.SUPPRESS)
     _ = session_parser.add_argument("target")
     _ = session_parser.add_argument("new_id")
@@ -8255,6 +8327,12 @@ def _profile_owner_command(action: str, request: object) -> object:
 def _main(arguments: _Arguments) -> int:
     from scripts.lib import ssh_text
 
+    if arguments.verb == "request-unread":
+        if not _valid_id(arguments.target):
+            raise StaffRefused("Invalid staff ID for unread messages.")
+        _pause_storage().request_unread_delivery(StaffId(arguments.target), native_id(arguments.previous))
+        print(json.dumps(True))
+        return 0
     if arguments.verb == "unit-process-proof":
         from scripts.agents import remote
 
@@ -8269,7 +8347,7 @@ def _main(arguments: _Arguments) -> int:
         return 0
     if arguments.verb == "owner-write":
         changed = _owner_write(arguments.value, _decode(sys.stdin.read()))
-        print(json.dumps(changed.to_json() if isinstance(changed, StaffRow) else changed, sort_keys=True))
+        print(json.dumps(_write_reply(changed) if isinstance(changed, StaffRow) else changed, sort_keys=True))
         return 0
     if arguments.verb == "publication-unmanaged":
         from scripts.agents import remote
@@ -8460,7 +8538,7 @@ def _main(arguments: _Arguments) -> int:
                 _print_row(row, paths[row.id])
         return 0
     if arguments.json:
-        print(json.dumps(None if result is None else result.to_json(), sort_keys=True))
+        print(json.dumps(None if result is None else _write_reply(result), sort_keys=True))
     elif result is not None:
         print(f"{result.id}  {result.kind:<10}  {result.name}")
     return 0
@@ -8484,4 +8562,10 @@ def cli_result(action: Callable[[], int]) -> int:
 def main(argv: list[str] | None = None) -> int:
     arguments = _Arguments()
     _ = _parser().parse_args(argv, namespace=arguments)
-    return cli_result(lambda: _main(arguments))
+    if not arguments.json or arguments.verb not in _SESSION_WRITES:
+        return cli_result(lambda: _main(arguments))
+    token = _unread_sessions.set({})
+    try:
+        return cli_result(lambda: _main(arguments))
+    finally:
+        _unread_sessions.reset(token)

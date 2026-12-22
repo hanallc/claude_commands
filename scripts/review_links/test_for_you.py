@@ -19,7 +19,7 @@ from itertools import product
 from pathlib import Path
 from threading import Thread
 from typing import Literal, cast, override
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
 from scripts.production.question_test_support import legacy_question_store
@@ -440,7 +440,10 @@ class ForYouTests(unittest.TestCase):
 
     def test_a_cleared_comparison_card_returns_as_a_new_card_after_rollback(self) -> None:
         self.write_comparison("rebuild mac")
-        before, = for_you.read_for_console().open_rows
+        first = datetime.fromisoformat("2026-11-19T01:00:00+00:00")
+        with patch.object(for_you, "datetime", Mock(wraps=datetime, now=Mock(return_value=first))):
+            before, = for_you.read_for_console().open_rows
+        self.assertEqual(before.created_at, first.isoformat())
         for_you.clear_card(before.clear_id)
 
         self.cache.unlink()
@@ -452,7 +455,10 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(for_you.read_for_console().open_rows, ())
 
         self.write_comparison("rebuild mac")
-        after, = for_you.read_for_console().open_rows
+        later = first + timedelta(days=2)
+        with patch.object(for_you, "datetime", Mock(wraps=datetime, now=Mock(return_value=later))):
+            after, = for_you.read_for_console().open_rows
+        self.assertEqual(after.created_at, later.isoformat())
         self.assertEqual(after.key, before.key)
         self.assertNotEqual(after.clear_id, before.clear_id)
         for_you.clear_card(before.clear_id)
@@ -634,9 +640,28 @@ class ForYouTests(unittest.TestCase):
 
     def test_current_comparison_alone_creates_open_machine_row(self) -> None:
         running = "/nix/store/running-mac"
-        self.write_comparison("rebuild mac", running_paths={"mac": running})
         changes = rebuild_row.changes_path(self.cache)
-        self.assertEqual(self.read().rows[0].reason, rebuild_row.CHANGES_NOT_READ)
+        generation = for_you.comparison_path(self.store.folder, "mac")
+        self.assertEqual(self.read().open_rows, ())
+        self.assertFalse(generation.parent.exists())
+        self.assertFalse(self.store.folder.exists())
+        self.write_comparison("rebuild mac", running_paths={"mac": running})
+        snapshot = for_you.read(self.config, read_only=True, members=staff.snapshot())
+        self.assertFalse(generation.parent.exists())
+        self.assertEqual(snapshot.rows[0].created_at, "")
+        self.assertNotIn("data-stop-at=", for_you_page.card(snapshot.rows[0]))
+        self.assertIn("<dt>Asked at</dt><dd>Not recorded</dd>", self.review_card(snapshot.rows[0]))
+
+        first = datetime.fromisoformat("2026-11-19T01:00:00+00:00")
+        with patch.object(for_you, "datetime", Mock(wraps=datetime, now=Mock(return_value=first))):
+            detected, = self.read().rows
+        self.assertEqual(detected.created_at, first.isoformat())
+        self.assertEqual(detected.reason, rebuild_row.CHANGES_NOT_READ)
+        self.assertFalse(self.store.folder.exists())
+        saved = generation.stat()
+        with patch.object(atomic_file, "write_text_atomic", side_effect=AssertionError("Read-only write")):
+            existing, = for_you.read(self.config, read_only=True, members=staff.snapshot()).rows
+        self.assertEqual(existing.created_at, first.isoformat())
         at = "2026-11-21T12:00:00Z"
         commits = (rebuild_row.Change("a" * 40, at, "Update the editor", ""),
                    rebuild_row.Change("c" * 40, at, "Update the shell", ""))
@@ -647,10 +672,23 @@ class ForYouTests(unittest.TestCase):
         self.assertEqual(snapshot.rows[0].status, "open")
         self.assertEqual(snapshot.rows[0].requests, ())
         self.assertEqual(snapshot.rows[0].reason, "Update the editor · Update the shell")
-        self.assertEqual(snapshot.rows[0].created_at, "")
-        self.assertNotIn("data-stop-at=", for_you_page.card(snapshot.rows[0]))
-        self.assertIn("<dt>Asked at</dt><dd>Not recorded</dd>", self.review_card(snapshot.rows[0]))
+        self.assertEqual(snapshot.rows[0].created_at, first.isoformat())
+        self.assertEqual(generation.stat().st_mtime_ns, saved.st_mtime_ns)
+        markup = for_you_page.card(snapshot.rows[0], today=first + timedelta(hours=25))
+        self.assertIn('data-stop-at="1795050000.0"', markup)
+        self.assertIn('<span class="stop-waits old-request">waits 25 h</span>', markup)
+        stamp = '<time datetime="2026-11-19T01:00:00+00:00">Nov 18, 2026, 17:00 PST</time>'
+        self.assertIn(f"<dt>Asked at</dt><dd>{stamp}</dd>", self.review_card(snapshot.rows[0]))
         self.assertEqual(snapshot.open_count, for_you.KnownOpenCount(1))
+
+        self.write_comparison()
+        self.assertEqual(self.read().open_rows, ())
+        self.write_comparison("rebuild mac", running_paths={"mac": running})
+        later = first + timedelta(days=3)
+        with patch.object(for_you, "datetime", Mock(wraps=datetime, now=Mock(return_value=later))):
+            reopened, = self.read().open_rows
+        self.assertEqual(reopened.created_at, later.isoformat())
+        self.assertNotEqual(reopened.clear_id, detected.clear_id)
 
     def test_completed_needs_leave_for_you_and_do_not_set_the_age(self) -> None:
         _ = self.complete_need()

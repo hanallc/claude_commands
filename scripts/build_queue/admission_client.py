@@ -97,7 +97,7 @@ class PlacementConstraintBuilder(Protocol):
                  kind: placement.CommandKind,
                  command: tuple[str, ...], session: placement.SubmittingSession,
                  source_key: execution_identity.SourceIdentity, routing: target_config.Routing,
-                 selection: step_selection.TargetSelection, *, writes_tree: bool,
+                 selection: step_selection.TargetSelection, *, writes_tree: bool, merge_test: bool,
                  gpu_test_targets: tuple[str, ...] = ()) -> placement.PlacementConstraints: ...
 
 
@@ -2804,7 +2804,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
             cast(placement.CommandKind, kind), placement_argv, session,
             execution_identity.SourceKeyKnown(args.source_key) if args.source_key else execution_identity.SourceKeyUnavailable("source key is unavailable"),
             routing, selection,
-            writes_tree=args.writes_tree, gpu_test_targets=gpu_test_targets)
+            writes_tree=args.writes_tree, gpu_test_targets=gpu_test_targets,
+            merge_test=identity.run_kind == placement.MERGE_TEST_RUN)
         if gpu_test_targets and not constraints.candidates:
             raise ValueError("No configured candidate matches gpu_test_targets")
         constraints = replace(constraints, cargo_folder=cargo_folder)

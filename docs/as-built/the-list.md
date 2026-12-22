@@ -60,7 +60,10 @@ The List keeps any other unit text as written.
 Studio and List show the staff name for a stored unit ID when the staff snapshot has that row.
 An After link sets the Blocked mark and keeps the state.
 When only completed After links hold the item, the List clears Blocked and starts the item.
-The List then sends its owner one message with the done items (List 1114). A failed send keeps the item Working.
+The List saves the owner message with the start and then sends it (Lists 1114 and 5881).
+The message names the completed items.
+A failed send keeps the item Working and the message pending.
+At server start, Studio retries each pending message with its original key to prevent duplicates.
 An item with a start delay (`start_delay_hours`, List 1126) goes to Scheduled instead, the delay after that time.
 The scheduled run does the next step of the item, and the message names the start time.
 `the_list.save_start_delay` sets the delay.
@@ -322,6 +325,16 @@ Studio shows readable List rows when a record fails to load.
 The page names the unavailable source and offers **Retry**.
 A refresh clears a failed action notice when the saved row changes or leaves the List.
 
+## Words of the List
+
+`config/workflow.conf` defines the words for states, marks and types.
+No page or tool uses the reader yet.
+`scripts/production/workflow.py` uses the common config reader once per pass.
+For example, `read().shown("marks", "needs_me")` reads `marks.needs_me.shown`.
+If the live file is missing, the reader uses the repository file.
+If a word is missing or blank, the reader uses the repository word.
+It keeps the other live words.
+
 ## List record format
 
 The reader accepts Plan and Scheduled as item types and Waiting on question as a mark.
@@ -404,6 +417,14 @@ Any staff session can run the queue commands. The item log names the caller.
   The JSON form is fixed: `{"owner": "<staff id>", "items": [{"id", "title", "state", "place", "work_group", "mark", "top"}]}`.
   `state` is Working, Queued or New. `place` counts from 1 in the Queued part and is null in the other parts.
   `work_group` and `mark` are null when empty. `top` is true for the producer's top priority item.
+
+### Readiness
+
+`scripts/production/readiness.py` checks a Queued item from its owner, marks, number and state.
+It takes the item states, After links, earliest start time or `NoTimestamp.UNSET`, current time and user zone.
+It returns `Ready` or `NotReady` with all reasons in order.
+It checks the four marks that hold work in this order — Needs me, Waiting on question, Blocked, and Paused.
+It raises `ListError` for other states. No production code calls it yet.
 
 ### Marks
 

@@ -8847,6 +8847,29 @@ class ReadingAlertTests(unittest.TestCase):
                         self.finish_delivery(fixture)
                         os.close(child)
 
+    def test_close_waits_for_the_running_alert_operation(self) -> None:
+        guard = test_hang_guard.TEST_HANG_GUARD_SECS
+        with AdmissionFixture() as fixture:
+            running, release, finished, closed = (threading.Event() for _ in range(4))
+
+            def operation() -> None:
+                running.set()
+                self.assertTrue(release.wait(guard))
+                finished.set()
+
+            _ = fixture.server.alerts.submit(operation)
+            self.assertTrue(running.wait(guard))
+            closer = close_in_thread(fixture.server, closed)
+            try:
+                closer.start()
+                self.assertFalse(closed.wait(0.2), "Close returned while an alert operation ran.")
+                release.set()
+                self.assertTrue(closed.wait(guard))
+                self.assertTrue(finished.is_set())
+            finally:
+                release.set()
+                closer.join(guard)
+
     def test_close_does_not_wait_for_the_alert_ledger_lock(self) -> None:
         for status in (0, 2):
             with self.subTest(status=status), AdmissionFixture() as fixture:
@@ -16301,14 +16324,14 @@ class VerifyRunSlotTests(unittest.TestCase):
         fixture.configure(next_step_gap_seconds=60)
         _ = write_config_fixture(fixture.root / "build_targets.conf", f"lanes.natedev.fixture={maximum}\n")
 
-    def test_zero_lane_and_disabled_target_hold_exempt_admission(self) -> None:
-        for setting in ("lanes.natedev.fixture=0", "enabled.natedev=off"):
+    def test_zero_lane_refuses_and_disabled_target_holds_exempt_admission(self) -> None:
+        for setting, expected in (("lanes.natedev.fixture=0", wire.Refused), ("enabled.natedev=off", wire.Wait)):
             with self.subTest(setting=setting), exempt_staff(), AdmissionFixture() as fixture:
                 _ = write_config_fixture(fixture.root / "build_targets.conf", setting + "\n" + EXEMPT_LINE)
                 request = fixture.request(step="gate")
                 request = replace(request, identity=replace(request.identity, unit=EXEMPT_NAME))
                 reply, = fixture.server.handle_request(request)
-                self.assertIsInstance(reply, wire.Wait)
+                self.assertIsInstance(reply, expected)
                 self.assertNotIn(request.episode, fixture.server.reservations)
 
     def test_a_bad_exempt_unit_admits_the_waiter_and_warns(self) -> None:
@@ -16346,6 +16369,26 @@ class VerifyRunSlotTests(unittest.TestCase):
                 self.assertNotIn(request.episode, fixture.server.waiters)
                 self.assertNotIn(request.episode, fixture.server.reservations)
 
+    def test_a_zero_local_lane_refuses_a_natedev_only_step_at_once(self) -> None:
+        for already_waiting in (False, True):
+            with self.subTest(already_waiting=already_waiting), AdmissionFixture() as fixture:
+                registry = fixture.root / "build_targets.conf"
+                closed = "enabled.natedev=on\nlanes.natedev.fixture=0\n"
+                request = fixture.request(step="build")
+                fixture.hold_starts()
+                if not already_waiting:
+                    _ = registry.write_text(closed)
+                peer = fixture.connect(request)
+                if already_waiting:
+                    waiting, = peer.replies()
+                    self.assertIsInstance(waiting, wire.Wait)
+                    _ = registry.write_text(closed)
+                _ = fixture.server.run_pass()
+                refused, = peer.replies()
+                self.assertEqual(refused, wire.Refused("the fixture lane on natedev is 0"))
+                self.assertNotIn(request.episode, fixture.server.waiters)
+                self.assertNotIn(request.episode, fixture.server.reservations)
+
     def verify_step(self, fixture: AdmissionFixture, *, unit: str = "", episode: str = "",
                     owner: wire.Owner | None = None) -> wire.PlacementRequest:
         from scripts.build_queue.placement_test_support import local_candidate, placement_request
@@ -16371,17 +16414,16 @@ class VerifyRunSlotTests(unittest.TestCase):
                 "The lane is missing. Set lanes.natedev.fixture in build_targets.conf."))
             self.assertNotIn(request.episode, fixture.server.reservations)
 
-    def test_a_zero_local_lane_with_no_other_place_keeps_the_wait(self) -> None:
+    def test_a_zero_local_lane_with_no_other_place_refuses_at_once(self) -> None:
         with AdmissionFixture() as fixture:
             _ = (fixture.root / "build_targets.conf").write_text(
                 "targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n"
                 + "enabled.natedev=on\nlanes.natedev.fixture=0\n")
             request = self.verify_step(fixture)
             reply, = fixture.connect(request).replies()
-            self.assertIsInstance(reply, wire.PlacementWait)
+            assert isinstance(reply, wire.DispatchStatus), reply
+            self.assertEqual(reply.retry, placement.DoNotRetry("the fixture lane on natedev is 0"))
             self.assertNotIn(request.episode, fixture.server.reservations)
-            local, = fixture.server.placement_eligibility[request.episode]
-            self.assertEqual(local.eligibility, placement.TemporaryExclusion(placement.LANE_CLOSED))
 
     def grant(self, fixture: AdmissionFixture, request: wire.PlacementRequest) -> wire.LocalPlacementGranted:
         fixture.allow_next_start()
