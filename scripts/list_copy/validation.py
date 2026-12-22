@@ -559,7 +559,7 @@ class Validation:
                 try:
                     self.tool(action)
                 except RuntimeError as error:
-                    if str(error) != f"the_list.py {action.arguments[0]} ended with 1: {action.reason}":
+                    if str(error) != f"the_list.py {action.arguments[0]} ended with 1: stderr: {action.reason}":
                         raise
                     refusal = str(self.names.normalize(str(error)))
                 else:

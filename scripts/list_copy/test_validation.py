@@ -420,7 +420,7 @@ class RunTests(unittest.TestCase):
     def test_report_counts_a_missing_row_once_and_keeps_only_the_expected_refusal_as_a_result(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         cause = "the_list: dependencies must not form a cycle"
-        reason = f"the_list.py update ended with 1: {cause}"
+        reason = f"the_list.py update ended with 1: stderr: {cause}"
         outcomes = iter((reason, "store unavailable", "", reason + " and the save failed", reason))
 
         def refuse(*arguments: str) -> subprocess.CompletedProcess[str]:
