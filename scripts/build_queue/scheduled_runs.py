@@ -478,16 +478,7 @@ class ScheduledRuns:
 
 def start_refresh(reader: ScheduledRuns, now: datetime) -> Future[Timeline]:
     """Read journal history without delaying the live memory feed."""
-    result: Future[Timeline] = Future()
-
-    def refresh() -> None:
-        try:
-            result.set_result(reader.refresh(now))
-        except Exception as error:
-            result.set_exception(error)
-
-    Thread(target=refresh, name="scheduled-runs-refresh", daemon=True).start()
-    return result
+    return background_read.start(partial(reader.refresh, now), "scheduled-runs-refresh")
 
 
 def journal_time(microseconds: int) -> str:

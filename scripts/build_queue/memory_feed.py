@@ -6413,6 +6413,23 @@ def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
             admission_state.SourceAlert(source.alert_key("", script.program), message))
 
 
+def check_mac_builds(notified: set[tuple[int, float]]) -> None:
+    """Read the Mac builds and send their alerts. This work needs no open page."""
+    queue_view.refresh_mac_builds()
+    mac_reading = queue_view.read_mac_builds()
+    notify_unplaced_mac_runs(mac_reading, notified)
+    notify_mac_script_sources(mac_reading)
+
+
+def wait_for_viewer(configuration: FeedConfiguration) -> None:
+    """Wait one feed interval, or until a browser reads the page."""
+    waited = 0.0
+    while waited < configuration.interval_seconds and not viewer_present(
+            configuration.output_folder, configuration.interval_seconds):
+        time.sleep(VIEWER_POLL_SECONDS)
+        waited += VIEWER_POLL_SECONDS
+
+
 def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
@@ -6427,6 +6444,7 @@ def main(argv: Sequence[str]) -> int:
 
 
 def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: ReportRefresh) -> int:
+    """Publish the page data while a browser reads it. The Mac check runs at all times."""
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
     outside_cpu = OutsideCpuReadings()
@@ -6443,8 +6461,11 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
     timeline = ""
     timeline_refresh = None
     timeline_due = False
-    body = ""
+    encoded = body = ""
     report_costs: aws_costs.AwsCosts | None = None
+    cost_read: Future[aws_costs.AwsCosts] | None = None
+    costs_due = False
+    costs_at = 0
     feed_names = staff_names.FeedStaffNames()
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
@@ -6459,6 +6480,8 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
         return mac_refresh.current(snapshots, time.monotonic(), once=args.once)
 
     next_mac_at = 0.0
+    mac_check: Future[None] | None = None
+    paused = False
     holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET
     next_tokens_at = 0.0
     notified_mac_runs: set[tuple[int, float]] = set()
@@ -6467,26 +6490,54 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
             return 1
         now = time.monotonic()
+        if now >= next_mac_at and mac_check is None:
+            mac_check = background_read.start(queue_view.refresh_mac_builds if args.once
+                                              else partial(check_mac_builds, notified_mac_runs), "mac-builds-refresh")
+            next_mac_at = now + queue_view.mac_activity_refresh_seconds()
+        if mac_check is not None and (args.once or mac_check.done()):
+            try:
+                mac_check.result()
+            except Exception as error:
+                print(f"Mac builds: {error}", file=sys.stderr)
+            mac_check = None
+        if not args.once and not viewer_present(configuration.output_folder, configuration.interval_seconds):
+            paused = True
+            wait_for_viewer(configuration)
+            continue
+        resumed, paused = paused, False
+        if resumed:
+            # A CPU share or a runner reading from before the pause is not a present number.
+            ci_history, outside_cpu, step_cpu = CIRunnerHistory(), OutsideCpuReadings(), StepCpuReadings()
+            next_tokens_at = now
         try:
             requested = refresh_request.read_text(encoding="utf-8")
         except FileNotFoundError:
             requested = ""
-        refresh_report = now >= next_report_at or requested != last_refresh_request
+        # The first reading after a pause goes out before the report.
+        refresh_report = not resumed and (now >= next_report_at or requested != last_refresh_request)
         if refresh_report:
             encoded, read_again = reports.current(scheduled=now >= next_report_at)
-            instant = int(time.time())
-            try:
-                report_costs = aws_costs.read_saved_costs(instant)
-            except aws_costs.SPEND_READ_ERRORS as error:
-                print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
-                if report_costs is None:
-                    report_costs = aws_costs.empty_costs(instant)
-            body = with_aws_costs(encoded, report_costs)
+            costs_due = True
             last_refresh_request = requested
             if read_again:
                 next_report_at = now + configuration.report_refresh_seconds
-        # Keep the refresh due while the previous read is pending.
+        # Keep each refresh due while its previous read is pending.
         timeline_due |= refresh_report
+        if costs_due and cost_read is None:
+            costs_due = False
+            costs_at = int(time.time())
+            cost_read = background_read.start(partial(aws_costs.read_saved_costs, costs_at), "aws-costs-refresh")
+        if cost_read is not None and (args.once or cost_read.done()):
+            try:
+                report_costs = cost_read.result()
+            except aws_costs.SPEND_READ_ERRORS as error:
+                print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
+                if report_costs is None:
+                    report_costs = aws_costs.empty_costs(costs_at)
+            cost_read = None
+            refresh_report = True
+        if refresh_report and report_costs is not None:
+            body = with_aws_costs(encoded, report_costs)
         completed = None
         if timeline_refresh is not None and timeline_refresh.done():
             completed, timeline_refresh = timeline_refresh, None
@@ -6506,7 +6557,8 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
             print(f"Scheduled runs: {error}", file=sys.stderr)
             timeline = schedule_field({"error": "Scheduled runs are unavailable."})
             refresh_report = True
-        if refresh_report:
+        # The page keeps the last published report until the first cost read ends.
+        if refresh_report and body:
             completed = None
             report = published_report(body, timeline)
             if report.version != report_version:
@@ -6515,14 +6567,6 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                 report_version = report.version
             del report
         try:
-            if now >= next_mac_at:
-                queue_view.refresh_mac_builds()
-                if not args.once:
-                    mac_reading = queue_view.read_mac_builds()
-                    notify_unplaced_mac_runs(mac_reading, notified_mac_runs)
-                    notify_mac_script_sources(mac_reading)
-                    del mac_reading
-                next_mac_at = now + queue_view.mac_activity_refresh_seconds()
             if now >= next_tokens_at:
                 # Read the dump that the previous request wrote, then ask for the next one.
                 holders = newest_token_holders(configuration.token_dump_seconds)
@@ -6530,7 +6574,9 @@ def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: Rep
                 if refused:
                     holders = TokenHoldersUnknown(refused)
                 # Count from after the request, so slow reads before it never shorten the interval.
-                next_tokens_at = time.monotonic() + configuration.token_dump_seconds
+                # After a pause, read the new dump in the next pass.
+                next_tokens_at = time.monotonic() + (configuration.interval_seconds if resumed
+                                                     else configuration.token_dump_seconds)
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
                 staff_source=feed_names.read, program_memory=program_memory, ci_history=ci_history,
                 outside_cpu=outside_cpu, outside_sampled_at=now,
