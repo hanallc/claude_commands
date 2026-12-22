@@ -252,7 +252,7 @@ class StylePlanTests(StylePlanFixture):
         with mock.patch.object(style_proposals, "proposal_command") as command:
             _, output, errors = self.run_next()
         self.assertEqual(errors, "")
-        self.assertIn(f"waiting: {self.sources[0]} has open types work\n", output)
+        self.assertIn(f"waiting names: {self.sources[0]} has open types work\n", output)
         self.assertIn(f"waiting {issue}: {self.sources[1]} changed since it was judged (1 finding)\n", output)
         command.assert_not_called()
 

@@ -1091,7 +1091,7 @@ fn lint_commands_parse() {
             self.assertEqual(frontmatter(issue)["stage"], ["backlog"])
             start.assert_not_called()
             coverage.assert_not_called()
-            select.assert_called_once()
+            self.assertEqual(select.call_count, 2)
             self.assertEqual(output.splitlines().count(f"waiting {issue}: {self.sources[0]} busy"), 2)
         def start_issue(*args: str) -> None:
             with redirect_stdout(io.StringIO()):
