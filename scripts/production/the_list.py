@@ -10059,7 +10059,9 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
     """Place the item once for each page request. A command can change its place."""
     current = list_records.load(keeper, identity)
     _finish_item_answers(keeper, current)
-    if isinstance(page, PageRequest):
+    adds = isinstance(page, PageRequest) and page.action == "add-to-queue"
+    moves = isinstance(page, PageRequest) and not adds
+    if isinstance(page, PageRequest) and adds:
         # The receipt keeps the first owner so a retry cannot change another queue.
         saved = _page_requests(current).get(page.request)
         if isinstance(saved, PageRequest) and saved.action == "add-to-queue":
@@ -10073,7 +10075,7 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
 
     def edit(item: ListItem, _: datetime) -> ListItem:
         _open(item)
-        if isinstance(page, PageRequest):
+        if adds:
             _require_work_buttons(keeper, item)
             if item.state is not ItemState.NEW:
                 raise ListError(f"Only a New item can go to the queue here. {identity} is {item.state}.")
@@ -10081,14 +10083,17 @@ def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
             raise ListError(f"Only a New, Queued or Working item can go to a queue. {item.id} is {item.state}.")
         if _queue_owner(item) != owner:
             raise ListError(f"The owner of {item.id} changed. Try again.")
+        # The List checks the request before this edit. Save the order before the receipt.
+        if moves:
+            _place_in_queue(owner, identity, top=top, repeat=False)
         return replace(item, state=ItemState.QUEUED, work_group="")
 
     with queue_order.locked(owner):
         result = _change(keeper, identity, edit, lambda item: FieldChange("Updated", {"state": item.state}), source,
                          unread=False, page_action=page)
         queued = result.item
-        retry = isinstance(page, PageRequest) and isinstance(result, UnchangedEdit)
-        if not retry or queued.state is ItemState.QUEUED and queued.owner == owner:
+        retry = adds and isinstance(result, UnchangedEdit)
+        if not moves and (not retry or queued.state is ItemState.QUEUED and queued.owner == owner):
             _place_in_queue(owner, identity, top=top, repeat=retry)
     return queued
 
@@ -10136,15 +10141,25 @@ def _remove_queue_place(owner: staff.StaffId, identity: str) -> None:
         queue_order.write(owner, tuple(entry for entry in order if entry != identity))
 
 
-def move_before(keeper: staff.StaffId, identity: str, target: str) -> None:
+def move_before(keeper: staff.StaffId, identity: str, target: str, *,
+                request: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> None:
     """Move a Queued item to just before another Queued item of the same owner."""
-    item, other = list_records.load(keeper, identity), list_records.load(keeper, target)
+    item = list_records.load(keeper, identity)
     owner = _queue_owner(item)
-    for row in (item, other):
-        if row.state is not ItemState.QUEUED or _queue_owner(row) != owner:
-            raise ListError(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
-    with queue_order.locked(owner):
+
+    def move(current: ListItem) -> ListItem:
+        for row in (current, list_records.load(keeper, target)):
+            if row.state is not ItemState.QUEUED or _queue_owner(row) != owner:
+                raise ListError(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
         queue_order.write(owner, queue_order.before(queue_order.read(owner), identity, target))
+        return current
+
+    with queue_order.locked(owner):
+        if isinstance(request, PageRequest):
+            _ = _change(keeper, identity, lambda current, _: move(current), request, PAGE_SOURCE,
+                        unread=False, page_action=request)
+        else:
+            _ = move(item)
 
 
 def _start_item(keeper: staff.StaffId, item: ListItem, fields: ItemChanges, moment: datetime) -> ListItem:

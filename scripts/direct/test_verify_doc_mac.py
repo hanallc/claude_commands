@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import cast
 import unittest
+from uuid import uuid4
 
 from scripts.direct.verify_doc_test_support import DocPassRecord, PrivateVerifyDocFixture
+from scripts.lint.doc_index import MARK_PREFIX
 
 
 class VerifyDocMacTests(PrivateVerifyDocFixture):
     def test_held_mac_doc_judges_staged_snapshot_and_records_pass_without_index_changes(self) -> None:
         self.enable_held_mac_doc()
+        local_doc = Path(self.environment["CARGO_TARGET_DIR"]) / "doc"
+        local_doc.mkdir()
+        prior = local_doc / (MARK_PREFIX + uuid4().hex)
+        _ = prior.write_text("previous local run")
         source = self.repo / "alpha/src/lib.rs"
         _ = source.write_text("pub fn staged() {}\n")
         _ = self.git("add", "alpha/src/lib.rs")
@@ -21,6 +28,8 @@ class VerifyDocMacTests(PrivateVerifyDocFixture):
         index = (self.repo / ".git/index").read_bytes()
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(list(local_doc.iterdir()), [prior])
+        self.assertEqual(prior.read_text(), "previous local run")
         call, = self.cargo_calls()
         self.assertEqual(call["sources"]["alpha/src/lib.rs"], "pub fn staged() {}\n")
         self.assertFalse(call["notes_present"])

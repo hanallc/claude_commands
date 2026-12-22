@@ -529,7 +529,12 @@ A Task and a Scheduled item have no mockup or work buttons.
   At server start, Studio retries pending notices with the same key to prevent duplicate messages.
 - A Task with a start time keeps its type and enters Scheduled.
 
-The Scheduled choice creates a Scheduled item with a start time and instructions.
+Select **Scheduled** in **New item** to create a Scheduled item.
+Enter the instruction in the words box.
+Use the date, time, and repeat controls for the schedule.
+The browser sends the local start, the IANA time zone, and the repeat rule with the instruction.
+An empty rule gives one run.
+**Edit schedule** uses the same controls.
 The type filter shows the clock icon. **Start now** remains available.
 The scheduled job starts the work and sends the owner a message.
 Confirmation keeps the item Working. Delivery needs proof.
@@ -640,7 +645,38 @@ Any staff session can run the queue commands. The item log names the caller.
 It takes the item states, After links, earliest start time or `NoTimestamp.UNSET`, current time and user zone.
 It returns `Ready` or `NotReady` with all reasons in order.
 It checks the four marks that hold work in this order — Needs me, Waiting on question, Blocked, and Paused.
-It raises `ListError` for other states. No production code calls it yet.
+It raises `ListError` for other states. The work read calls it for Queued items.
+
+### Work read
+
+`scripts/production/work_read.py` calculates the work that one owner sees.
+The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
+The function reads no file or clock and takes no lock. No page or command calls it yet.
+
+Each `WorkRow` gives the item, state, case, action, queue place, reasons and step from `shown_step`.
+The result excludes Questions and old Answered items.
+It uses the counted state for approved Plans and omits Delivered and Closed items.
+Plan counts and After links include items of other owners and Closed items.
+An After link to a Plan uses its counted state.
+
+The rows follow this order.
+
+1. Working items appear by number.
+2. Queued items take consecutive places from 1 in queue order. Items outside that order follow by number.
+   Queued Plans come last by number and have no place.
+3. Scheduled items appear by number.
+4. New items appear by number.
+
+Approved Plans and Scheduled items have no action.
+A holding mark takes priority over style work and other actions. New answer does not hold work.
+Held Queued items keep all readiness reasons. Other held items show only their holding marks.
+Style items without a hold allow the owner to take style tickets.
+The owner can continue other Working items.
+
+Held items and items that are not ready keep their places.
+The first READY item has the TAKE action. Each ready Task with an After link also has TAKE at any place.
+New items can require design, allow design to continue, or wait for a button.
+New Plans without approval follow the hold and design rules.
 
 ### Marks
 

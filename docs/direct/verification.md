@@ -55,7 +55,7 @@ A build under `copies.py run` compiles in a numbered copy and prints the copy's 
 The next build in that copy can replace the file.
 No flag names a machine. For a Linux-only test or a binary that must run on natedev, ask the producer for a natedev pin.
 The producer runs `admission_client.py allow-machine <member> natedev --until <HH:MM> "<reason>"` with the Linux requirement or the local launch as the reason.
-Use `/build:mac block <why>` for a Mac hold only on Nate's explicit request.
+Use `/build:mac block <why> hours N` for a Mac hold only on Nate's explicit request.
 Before CI, either machine can run tests, including gate jobs.
 
 Rules:

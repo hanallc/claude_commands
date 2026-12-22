@@ -778,7 +778,7 @@ OWNER_OPTIONS_PROBE = r"""
   check(!send.disabled, 'The alternate recipient enables Send.');
   const scheduledInput = dialog.querySelector('[data-kind="scheduled"] input');
   scheduledInput.click();
-  const scheduled = dialog.querySelector('[data-scheduled-help]');
+  const scheduled = dialog.querySelector('[data-schedule]');
   const hidden = element => getComputedStyle(element).display === 'none';
   check(!hidden(send) && !send.disabled && !hidden(scheduled) && hidden(dialog.querySelector('[data-sent-details]')) &&
         hidden(dialog.querySelector('[data-saved-controls]')),
@@ -797,12 +797,21 @@ OWNER_OPTIONS_PROBE = r"""
         'An explicit selection enables Send and hides the notice.');
   if (__SEND_SCHEDULED__) {
    scheduledInput.click();
-   words.value = 'Check the queue. Start Fri Jan 15 2027 13:00. Repeat Daily.';
+   check(words.placeholder === 'Type the instruction.', 'Scheduled asks only for the instruction.');
+   words.value = 'Check the queue.';
+   const repeat = scheduled.querySelector('[data-repeat]');
+   repeat.value = 'daily';
+   repeat.dispatchEvent(new Event('change'));
    words.dispatchEvent(new InputEvent('input', {bubbles:true}));
    const sendResponse = window.fetch;
-   let posted, release, started;
+   let posted, release, started, presentZone;
    const originalWords = words.value;
-   window.fetch = (path, options) => {
+   window.fetch = async (path, options) => {
+    if (presentZone && String(path).startsWith('/console/review/new-item') && !options?.body) {
+     const response = await sendResponse(path, options);
+     const data = await response.json();
+     return Response.json({...data, zone:presentZone}, {status:response.status});
+    }
     if (path === '/console/review/new-item' && options?.body) {
      const payload = JSON.parse(options.body);
      if (payload.kind === 'scheduled') {
@@ -823,6 +832,26 @@ OWNER_OPTIONS_PROBE = r"""
    }
    const saved = new Promise(resolve => document.addEventListener('review-item-created', resolve, {once:true}));
    await press('Send');
+   const start = posted.start, offset = scheduled.querySelector('[data-schedule-zone]');
+   const oldOffset = offset.textContent;
+   presentZone = 'Asia/Kathmandu';
+   release(Response.json({error:'The time zone is now Asia/Kathmandu.'}, {status:400}));
+   await new Promise((resolve, reject) => {
+    const observer = new MutationObserver(done);
+    const deadline = setTimeout(() => { observer.disconnect(); reject(new Error('The new zone did not appear.')); }, 8000);
+    function done() {
+     if (offset.textContent === oldOffset || send.disabled || send.textContent !== 'Send') return;
+     clearTimeout(deadline); observer.disconnect(); resolve();
+    }
+    observer.observe(dialog, {attributes:true, childList:true, subtree:true, characterData:true});
+    done();
+   });
+   check(dialog.open && offset.textContent === 'GMT+05:45' && !words.readOnly && words.value === originalWords &&
+         scheduled.querySelector('[data-start]').value === start &&
+         dialog.querySelector('.new-item-error').textContent === 'The time zone is now Asia/Kathmandu.',
+         'A zone refusal keeps the draft and shows the new offset.');
+   await press('Send');
+   check(posted.zone === presentZone && posted.start === start, 'The next Send uses the new zone.');
    for (let failed = 0; failed < 2; failed++) {
     const again = new Promise(resolve => { started = resolve; });
     release(Response.json({error:'The Send failed.'}, {status:503}));
@@ -837,8 +866,10 @@ OWNER_OPTIONS_PROBE = r"""
    const toast = window.top.document.querySelector('[data-report-receipt]');
    check(!dialog.open && toast?.textContent === [receipt, ...readback].join('\n') && !toast.querySelector('button'),
          'The repeated Send shows the receipt without a button when Undo is off.');
-   check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,request_id,token,words',
+   check(Object.keys(posted ?? {}).sort().join() === 'kind,page,page_recipient,recipient_id,repeat,request_id,start,token,words,zone',
          'Scheduled Send has exactly the fields for a selected recipient.');
+   check(posted?.repeat === 'FREQ=DAILY' && posted.start === scheduled.querySelector('[data-start]').value,
+         'Scheduled sends the selected start and daily rule.');
    check(posted?.recipient_id === alternate.value && posted.words === originalWords &&
          posted.page_recipient === 'selected', 'Scheduled sends the selected recipient and words.');
    check(/^s1-[0-9a-f]{32}$/.test(posted?.request_id), 'Changing the kind to Scheduled creates a Scheduled draft ID.');
@@ -954,6 +985,11 @@ RESTORED_SEND_PROBE = r"""
    }
    if (captureChoice) await ready(() => !dialog.querySelector('[data-shot]').hidden);
    if (deferred) await ready(() => !dialog.querySelector('[data-capture-slot]').hidden);
+   if (kind === 'scheduled') {
+    const repeat = dialog.querySelector('[data-repeat]');
+    repeat.value = 'daily';
+    repeat.dispatchEvent(new Event('change'));
+   }
    send.click();
    await ready(() => posted && sendsAgain());
    const namespace = kind === 'scheduled' ? /^s1-/ : /^r6-/;
@@ -992,6 +1028,15 @@ RESTORED_SEND_PROBE = r"""
    check(words.readOnly && selectedKind.matches(':disabled') && recipient('cargo-liner').matches(':disabled') &&
          include.disabled && include.checked === withCapture,
          'The restored draft locks the submitted fields.');
+   if (kind === 'scheduled') {
+    const panel = dialog.querySelector('[data-schedule]');
+    check(panel.querySelector('[data-start]').value === original.start &&
+          panel.querySelector('[data-later-time]').value === original.start.slice(11) &&
+          panel.querySelector('[data-repeat]').value === 'daily' &&
+          panel.querySelector('[data-schedule-date]').matches(':disabled') &&
+          panel.querySelector('[data-later-time]').matches(':disabled') &&
+          panel.querySelector('[data-repeat]').matches(':disabled'), 'Recovery restores and locks the schedule.');
+   }
    if (kind === 'bug') {
     const attachment = dialog.querySelector('[data-previews] button');
     check(attachment?.disabled, 'The restored Bug keeps its pasted image and locks its remove button.');
@@ -2386,6 +2431,7 @@ class NewItemDialogTests(unittest.TestCase):
     def setUp(self) -> None:
         configuration = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = write_config_fixture(configuration / "review_links.conf")
+        _ = write_config_fixture(configuration / "user_zone.conf")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(configuration)})))
 
     def test_saved_item_and_image_limits_use_the_machine_key(self) -> None:
@@ -2723,6 +2769,9 @@ const chooseChip = id => {
    check(routeEnd() === builds.labels[0].textContent,
          'The route must show the page default.');
    if (scenario === 'other-menu') {
+    const style = getComputedStyle(menu);
+    check(style.borderTopWidth === '1px' && style.borderTopStyle === 'solid' && style.paddingTop === '4px',
+          'The assignee menu must have a border and padding.');
     const labels = [...menu.querySelectorAll('label,button')].filter(row => row.getClientRects().length);
     check(labels.map(row => row.textContent).join(',') === 'None,builds,Other studio personnel',
           'The menu must show None, builds, and Other studio personnel in that order.');
