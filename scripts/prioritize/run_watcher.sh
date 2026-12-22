@@ -151,9 +151,10 @@ refresh_stale_vault_paths() (
     done < "$temp_dir/stale" > "$pathspec" || return 1
     [[ -z "$path" ]] || return 1
     if (( stale_count == 0 )); then
-        printf '0\n'
+        printf '0 0\n'
         return 0
     fi
+    cp -- "$pathspec" "$temp_dir/stale_pathspec" || return 1
 
     # Git diff takes pathspec arguments. Limit the size of each batch.
     # Read the edits only after all batches succeed.
@@ -164,8 +165,30 @@ refresh_stale_vault_paths() (
         printf ':(exclude,literal)%s\0' "$path" || return 1
     done < "$temp_dir/edited" >> "$pathspec" || return 1
     [[ -z "$path" ]] || return 1
+
+    # A writer can edit a note after the diff reads it, and the add then stages that edit.
+    # Record the index entries first, and put back each entry whose content the add changed.
+    xargs -0 -n 64 git --no-optional-locks -C "$vault" ls-files --stage -z -- \
+        < "$temp_dir/stale_pathspec" > "$temp_dir/before" || return 1
     git -C "$vault" add --renormalize --pathspec-from-file="$pathspec" --pathspec-file-nul >&2 || return 1
-    printf '%s\n' "$stale_count"
+    xargs -0 -n 64 git --no-optional-locks -C "$vault" ls-files --stage -z -- \
+        < "$temp_dir/stale_pathspec" > "$temp_dir/after" || return 1
+    local -A before_entries=()
+    local entry restored_count=0
+    while IFS= read -r -d '' entry; do
+        before_entries[${entry#*$'\t'}]=$entry
+    done < "$temp_dir/before" || return 1
+    while IFS= read -r -d '' entry; do
+        path=${entry#*$'\t'}
+        [[ -n "${before_entries[$path]-}" ]] || return 1
+        [[ "${before_entries[$path]}" != "$entry" ]] || continue
+        printf '%s\0' "${before_entries[$path]}" || return 1
+        restored_count=$(( restored_count + 1 ))
+    done < "$temp_dir/after" > "$temp_dir/restore" || return 1
+    if (( restored_count > 0 )); then
+        git -C "$vault" update-index -z --index-info < "$temp_dir/restore" || return 1
+    fi
+    printf '%s %s\n' "$stale_count" "$restored_count"
 )
 
 # The clean filter removes the generated ranking fields from issue notes.
@@ -176,7 +199,7 @@ refresh_stale_vault_paths() (
 # `git add --renormalize` updates the remaining entries with the current stat data.
 # Literal pathspecs protect filenames that contain glob characters.
 refresh_vault_git_index() {
-    local configured stale_bytes stale_count
+    local configured stale_bytes stale_count restored_count refresh
     local refresh_warning="warning: vault git index refresh failed; status may report ranking churn"
 
     [[ -d "$VAULT_DIR/.git" ]] || return 0
@@ -200,18 +223,21 @@ refresh_vault_git_index() {
         return 0
     fi
 
-    if stale_count=$(
+    if refresh=$(
         export -f list_stale_vault_paths refresh_stale_vault_paths
         # Expand the variables in the shell that runs under the lock.
         # shellcheck disable=SC2016
         "$PY" -m scripts.lib.main_push_lock --checkout "$VAULT_DIR" -- \
             bash -c 'refresh_stale_vault_paths "$@"' bash "$VAULT_DIR" "$VAULT_ISSUES_PATHSPEC" "$STATE_DIR" \
             2>> "$EVENT_LOG"
-    ); then
+    ) && read -r stale_count restored_count <<< "$refresh"; then
         if (( stale_count == 0 )); then
             log "vault git index already current; no refresh needed"
         else
             log "refreshed vault git index after ranking writes; stale entries=$stale_count"
+        fi
+        if (( restored_count > 0 )); then
+            log "unstaged real edits that arrived during the index refresh=$restored_count"
         fi
     else
         log "$refresh_warning"

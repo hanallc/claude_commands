@@ -66,6 +66,12 @@ def _read(path: Path) -> ActiveAlert | None:
         return None
 
 
+def current(number: int, now: float) -> ActiveAlert | None:
+    """Read one active alert without scanning the alert folder."""
+    alert = _read(_path(number))
+    return alert if alert is not None and (alert.until is None or now < alert.until) else None
+
+
 def active(now: float | None = None) -> dict[int, ActiveAlert]:
     """The alerts active now, by number. An unreadable or ended record does not count."""
     at = time.time() if now is None else now

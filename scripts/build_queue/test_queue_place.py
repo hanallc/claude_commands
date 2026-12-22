@@ -6,6 +6,7 @@ from scripts.lib import atomic_file, build_folders, cancellation
 from contextlib import ExitStack, redirect_stderr, redirect_stdout, suppress
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime
 import fcntl
 import functools
@@ -481,6 +482,74 @@ class QueuePlaceTests(unittest.TestCase):
                 queue.cleanup_queue_place_folders()
             self.assertFalse(place.exists())
 
+    def test_busy_target_and_excluded_target_keep_the_resource_wait(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            local = placement.CandidateEligibility(local_candidate(fixture).destination,
+                                                   placement.FixedExclusion("command"))
+            for reason in ("busy", placement.PLACEMENT_REASON_TEXT["busy"], "starting",
+                           placement.HANA_GPU_RUN_LIMIT_WAIT, "Hana GPU region us-east-1 is busy",
+                           "1 of 1 fixture runs on mac", "GPU test slot: fixture", "cloud slots full"):
+                with self.subTest(reason=reason):
+                    target = placement.CandidateEligibility(request.constraints.candidates[0].destination,
+                                                            placement.TemporaryExclusion(reason))
+                    self.assertIsNone(placement.all_targets_excluded((local, target)))
+            busy = wire.PlacementWait(request.episode, request.since, 1, (local, placement.CandidateEligibility(
+                request.constraints.candidates[0].destination, placement.TemporaryExclusion("busy"))),
+                wire.PlacementResourceWait("mac", "busy"))
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.dict(os.environ, {"BUILD_QUEUE_LOCAL_REASON": ""}),
+                  mock.patch.object(client, "acquire_placement", side_effect=[busy, busy, client.LeftQueue()]),
+                  mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+            self.assertEqual(log.getvalue().splitlines(), ["waiting for mac: busy"])
+
+    def test_placement_logs_exclusions_once_per_change(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            mac = placement.CandidateEligibility(request.constraints.candidates[0].destination,
+                                                 placement.TemporaryExclusion(placement.LANE_CLOSED))
+            local = placement.CandidateEligibility(local_candidate(fixture).destination,
+                                                   placement.FixedExclusion("the fixture lane on natedev is 0"))
+            wait = wire.PlacementWait(request.episode, request.since, 1, (mac, local))
+            changed = replace(wait, eligibility=(replace(mac, eligibility=placement.TemporaryExclusion("off")), local))
+            pending = replace(wait, eligibility=(replace(mac, eligibility=placement.EvidenceNeeded("reading")), local))
+            answers = [wait, replace(wait, position=2), changed, changed, pending, wait, client.LeftQueue()]
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.object(client, "acquire_placement", side_effect=answers),
+                  mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+            first = "queue: all targets excluded · mac: repository lane is closed · natedev: the fixture lane on natedev is 0"
+            self.assertEqual(log.getvalue().splitlines(), [first, first.replace(placement.LANE_CLOSED, "the target is off"), first])
+
+    def test_placement_log_ends_with_full_cloud_slots_and_not_with_the_spending_check(self) -> None:
+        from scripts.build_queue import placement
+        from scripts.build_queue.placement_test_support import local_candidate, placement_request
+
+        with AdmissionFixture() as fixture:
+            request = placement_request(fixture)
+            destination = replace(request.constraints.candidates[0].destination, provider="scaler", target="claude-aws")
+            aws = placement.CandidateEligibility(destination, placement.TemporaryExclusion(placement.AWS_SPENDING_CHECK_WAIT))
+            local = placement.CandidateEligibility(local_candidate(fixture).destination,
+                                                   placement.TemporaryExclusion("AWS is on"))
+            check = wire.PlacementWait(request.episode, request.since, 1, (aws, local))
+            slots_full = replace(aws, eligibility=placement.TemporaryExclusion(placement.CLOUD_SLOTS_FULL_REASON))
+            full = replace(check, eligibility=(slots_full, local))
+            free_natedev = replace(check, eligibility=(slots_full, replace(local, eligibility=placement.AllowedHost())))
+            answers = [check, full, check, full, free_natedev, client.LeftQueue()]
+            with (mock.patch.object(queue, "time", fixture.clock),
+                  mock.patch.object(client, "acquire_placement", side_effect=answers),
+                  mock.patch.object(client, "cancel_placement"), redirect_stderr(io.StringIO()) as log):
+                self.assertIsInstance(queue.wait_for_placement(request, "caller left"), client.LeftQueue)
+            self.assertEqual(log.getvalue().splitlines(),
+                             ["queue: all targets excluded · claude-aws: cloud slots full · natedev: AWS is on"])
+
     def test_wait_for_placement_uses_the_timer_after_queue_json_changes(self) -> None:
         from scripts.build_queue.placement_test_support import placement_request
 
@@ -514,6 +583,27 @@ class QueuePlaceTests(unittest.TestCase):
                 answer = queue.wait_for_placement(request, "caller left")
             self.assertIsInstance(answer, client.LeftQueue)
             self.assertEqual(poll_times, [0, 1])
+            cancel.assert_called_once()
+
+    def test_wait_for_placement_leaves_when_its_caller_asks(self) -> None:
+        from scripts.build_queue.placement_test_support import placement_request
+
+        with AdmissionFixture() as fixture:
+            fixture.configure(waiting_pass_seconds=1)
+            request = placement_request(fixture)
+            clock = FakeClock()
+            polls: list[float] = []
+
+            def poll(_request: wire.PlacementRequest) -> wire.PlacementWait:
+                polls.append(clock.monotonic())
+                return wire.PlacementWait(request.episode, request.since, 1, ())
+
+            with mock.patch.object(queue, "time", clock), \
+                    mock.patch.object(client, "acquire_placement", side_effect=poll), \
+                    mock.patch.object(client, "cancel_placement") as cancel:
+                answer = queue.wait_for_placement(request, "caller left", leave=lambda: bool(polls))
+            self.assertIsInstance(answer, client.LeftQueue)
+            self.assertEqual(polls, [0])
             cancel.assert_called_once()
 
     def test_leaving_placement_closes_the_mac_busy_terminal_line(self) -> None:
@@ -804,6 +894,22 @@ with queue_place('rust-analyzer', Path(sys.argv[1])) as place:
                                          (repository, "build", str(source.resolve()), 4 * GIB))
                         self.assertEqual(record.queue_waiter.get("repository_name"), repository)
                         self.assertEqual("verify" in record.queue_waiter, verified)
+
+    def test_admitted_step_sizes_a_new_step_as_a_cargo_build_in_its_repository_row(self) -> None:
+        with QueuePlaceFixture() as fixture:
+            source = fixture.root / "hana"
+            source.mkdir()
+            argv = [sys.executable, "-c", "pass"]
+            first = step_estimator.memory_config().program_first_peaks["cargo"]
+            with queue.admitted_step(source, argv):
+                record, = fixture.admission.server.reservations.values()
+                self.assertEqual((record.repo, record.worktree, record.need), ("hana", str(source.resolve()), first))
+                self.assertNotIn("verify", record.queue_waiter)
+            config = step_estimator.memory_config()
+            with (mock.patch.object(step_estimator, "memory_config", return_value=replace(config, program_first_peaks={})),
+                  self.assertRaisesRegex(queue.QueuePlaceRefused, "program_first_peak_gib.cargo")):
+                with queue.admitted_step(source, argv):
+                    self.fail("a step with no cargo first peak was admitted")
 
     def test_cargo_command_sizes_from_its_step_history(self) -> None:
         with QueuePlaceFixture() as fixture:

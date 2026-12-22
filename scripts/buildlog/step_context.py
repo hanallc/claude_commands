@@ -16,8 +16,6 @@ from typing import TYPE_CHECKING, cast
 if TYPE_CHECKING:
     from scripts.lib.cargo_output import CargoOutputRoots, CargoOutputUnavailable, cargo_metadata_output_roots, read_cargo_output_roots
 
-from scripts.buildlog import parse
-
 
 @dataclass(frozen=True)
 class CargoTargetFolder:
@@ -61,6 +59,7 @@ def metadata_target_folder(metadata: str, argv: list[str], cwd: str) -> StepTarg
     if not metadata.strip():
         return UnresolvedTargetFolder()
     import json
+    from scripts.buildlog import parse
 
     try:
         decoded = cast(object, json.loads(metadata))
@@ -91,6 +90,8 @@ def metadata_target_folder(metadata: str, argv: list[str], cwd: str) -> StepTarg
 def cargo_command_context(argv: list[str], cwd: str, environment: Mapping[str, str]
                           ) -> tuple[list[str], list[str], str, Mapping[str, str]]:
     """Split Cargo inputs for start capture and output discovery."""
+    from scripts.buildlog import parse
+
     words, directory, effective = parse.command_context(argv, cwd, environment)
     program = words[:2] if parse.toolchain(words) else words[:1]
     if not program or Path(program[0]).name != "cargo":
@@ -102,6 +103,8 @@ def cargo_command_context(argv: list[str], cwd: str, environment: Mapping[str, s
 
 def resolve_target_folder(argv: list[str], cwd: str, environment: Mapping[str, str], metadata: str = "") -> StepTargetFolder:
     """Resolve the folder from the command's environment, config, and manifests."""
+    from scripts.buildlog import parse
+
     program, arguments, directory, effective = cargo_command_context(argv, cwd, environment)
     if not program or parse.step_name([*program, *arguments]) == "fmt":
         return NoTargetFolder()
@@ -235,6 +238,8 @@ def step_context(argv: list[str], metadata: str) -> None:
 
 def git_directory(argv: list[str], cwd: str) -> str:
     """Find the manifest folder for steps that run outside the repository."""
+    from scripts.buildlog import parse
+
     manifest = parse.manifest_path(argv) or os.environ.get("MANIFEST_PATH")
     if manifest:
         folder = (Path(cwd) / manifest).parent

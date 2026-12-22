@@ -25,6 +25,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from scripts.build_queue import admission_state
 from scripts.build_queue import execution_identity
 from scripts.accounts import outage_alerts
 from scripts.message import send_result
@@ -35,7 +36,8 @@ from scripts.message.codex_test_support import FakeDaemon, receive_frame, reply,
 from scripts.lib.socket_test_support import OUTAGE_DAEMON_SOCKET_LEAF, short_socket_directory, socket_address
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
-from scripts.production import staff
+from scripts.production import land_runs, staff
+from scripts.build_queue.admission_test_support import BUILD_QUEUE_ADDRESS
 from scripts.production.staff_test_support import fixture_member, fixture_worker, fixture_runtime_id, isolated_staff_file
 from typing import cast, override
 from scripts.lib import conf, limit_stops
@@ -91,6 +93,39 @@ def await_private_socket(fixture: AdmissionFixture, reader: socket.socket, timeo
 
 def setUpModule() -> None:
     forbid_real_sender()
+
+
+def pin_caller_to_mac(fixture: AdmissionFixture) -> None:
+    """A producer pins the caller's run to the Mac; no caller word names a machine (L2602 part a)."""
+    from scripts.build_queue import named_machines
+
+    fixture.caller_role = lambda pid: named_machines.NotProducer("a unit", member_id="pinned-unit")
+    fixture.server.machine_permissions["pinned-unit"] = wire.MachinePermission(
+        "pinned-unit", "pinned unit", "fixture producer", "mac", "the step needs the Mac", fixture.clock.now() + 3600)
+
+
+def placement_process_environment(root: Path) -> dict[str, str]:
+    """Write a place-step fixture under root and return the environment of its process."""
+    write_memory_config(root / "build_admission.conf")
+    _ = write_config_fixture(root / "build_targets.conf",
+        "targets=mac-linux,natedev\nkind.mac-linux=ssh\nplatform.mac-linux=linux\n"
+        + "settings.mac-linux=mac_linux.conf\nkind.natedev=local\nplatform.natedev=linux\n"
+        + UNREACHABLE_WAIT_FIXTURE)
+    staff_file = root / "staff.json"
+    _ = staff_file.write_text('{"rows": []}')
+    environment = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("BUILDLOG_", "CLAUDE_", "CODEX_", "GIT_", "PYTHON"))}
+    environment.update(HOME=str(root), XDG_STATE_HOME=str(root / "state"), BUILDLOG_DIR=str(root / "log"),
+                       CONF_DIR=str(root), ADMISSION_SOCKET=str(root / "unused.sock"),
+                       CLAUDE_SESSION_NAME="fixture placement", USER_ZONE="UTC", STAFF_FILE=str(staff_file),
+                       PYTHONPATH=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    return environment
+
+
+def placement_command(root: Path, *arguments: str) -> list[str]:
+    return [sys.executable, "-B", str(Path(client.__file__).resolve()), "place-step", "--once",
+            "--pid", str(os.getpid()), "--since", "1", "--repo-root", str(root),
+            "--assignment-file", str(root / "assignment.json"), *arguments]
 
 
 class ClientTests(unittest.TestCase):
@@ -247,24 +282,9 @@ class ObserveImports:
 sys.meta_path.insert(0, ObserveImports())
 print("placement image", flush=True)
 """)
-        write_memory_config(root / "build_admission.conf")
-        _ = write_config_fixture(root / "build_targets.conf",
-            "targets=mac-linux,natedev\nkind.mac-linux=ssh\nplatform.mac-linux=linux\n"
-            + "settings.mac-linux=mac_linux.conf\nkind.natedev=local\nplatform.natedev=linux\n"
-            + UNREACHABLE_WAIT_FIXTURE)
-        staff_file = root / "staff.json"
-        _ = staff_file.write_text('{"rows": []}')
-        environment = {key: value for key, value in os.environ.items()
-                       if not key.startswith(("BUILDLOG_", "CLAUDE_", "CODEX_", "GIT_", "PYTHON"))}
-        environment.update(HOME=str(root), XDG_STATE_HOME=str(state), BUILDLOG_DIR=str(root / "log"),
-                           CONF_DIR=str(root), ADMISSION_SOCKET=str(root / "unused.sock"),
-                           CLAUDE_SESSION_NAME="fixture placement", USER_ZONE="UTC", STAFF_FILE=str(staff_file),
-                           PYTHONPATH=str(root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        environment = placement_process_environment(root)
         request_file = root / "request.json"
-        command = [sys.executable, "-B", str(Path(client.__file__).resolve()), "place-step", "--once",
-                   "--pid", str(os.getpid()), "--since", "1", "--repo-root", str(root),
-                   "--assignment-file", str(root / "assignment.json"), "--request-file", str(request_file),
-                   "--", "cargo", "check"]
+        command = placement_command(root, "--request-file", str(request_file), "--", "cargo", "check")
         with lock_path.open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _ = (root / "early").write_text("new")
@@ -285,6 +305,24 @@ print("placement image", flush=True)
         self.assertEqual(lines[:1], [b"placement image"])
         self.assertCountEqual(lines[1:], [b"early new", b"late new"])
         self.assertIsInstance(wire.parse_request(request_file.read_bytes()), wire.PlacementRequest)
+
+    def test_a_waiting_place_step_does_not_block_a_checkout_move(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        lock_path = root / "state" / "live-settings" / "checkout-move.lock"
+        lock_path.parent.mkdir(parents=True)
+        # A build asks the absent service for its history generation, so the step waits before its request.
+        command = placement_command(root, "--", "cargo", "build")
+        with subprocess.Popen(command, cwd=root, env=placement_process_environment(root),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0) as process:
+            try:
+                assert process.stderr is not None
+                self.assertTrue(select.select([process.stderr], [], [], TEST_HANG_GUARD_SECS)[0])
+                self.assertIn(b"build queue not reachable", os.read(process.stderr.fileno(), 4096))
+                with lock_path.open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertIsNone(process.poll())
+            finally:
+                process.kill()
 
     def test_stale_outer_markers_do_not_refuse_admission(self) -> None:
         for case in ("other-queue", "dead-holder", "released", "reused-pid"):
@@ -367,10 +405,38 @@ print("placement image", flush=True)
                 fixture.fault.stage = "after_state_write"
                 with self.assertRaisesRegex(InjectedCrash, "after_state_write"):
                     fixture.release(grant)
-                self.assertIsInstance(fixture.server.reservations[outer.episode].ending, service.ReleaseStatus)
+                self.assertIsInstance(fixture.server.reservations[outer.episode].ending, admission_state.ReleaseStatus)
                 self.assertIsInstance(client.outer_reservation(match_cpu_pool=True), client.NoOuterReservation)
                 self.assertEqual(client.admit(nested, lambda _wait: None, lambda: nested), wire.Refused("fixture admission"))
             acquire.assert_called_once()
+
+    def test_in_reservation_needs_the_scope_that_the_sidecar_names(self) -> None:
+        with AdmissionFixture() as fixture:
+            pid = os.getppid()
+            start = records.process_start_time(pid)
+            assert start is not None
+            outer = replace(fixture.request(owner=wire.Owner(pid, start)), sidecar=str(fixture.root / "step.cgroup"))
+            with fixture.loop_turn():
+                grant = only_admitted(fixture.server.handle_request(outer))
+            scope = "/sys/fs/cgroup/builds.slice/fixture-step.scope"
+            detached = "/sys/fs/cgroup/builds.slice/builds-detached.slice/builds-detached-1.slice/fixture-step.scope"
+            cgroup = fixture.root / "cgroup"
+            marker = f"{grant.reservation}\t{pid}\t{fixture.state_dir}\t{fixture.socket_path}"
+            cases: tuple[tuple[str, str, str, dict[str, str], str, bool], ...] = (
+                ("own scope", scope, scope, {}, grant.reservation, True),
+                ("other reservation", scope, scope, {}, "other-reservation", False),
+                ("other scope", scope, "/sys/fs/cgroup/builds.slice/other.scope", {}, grant.reservation, False),
+                ("detached scope", detached, detached, {}, grant.reservation, False),
+                ("named detached scope", detached, detached, {"BUILDLOG_STEP_SCOPE": detached}, grant.reservation, True))
+            for name, named, own, extra, reservation, expected in cases:
+                with self.subTest(case=name):
+                    _ = Path(outer.sidecar).write_text(named + "\n")
+                    _ = cgroup.write_text(f"0::{own.removeprefix('/sys/fs/cgroup')}\n")
+                    with (mock.patch.dict(os.environ, {"BUILDLOG_RESERVED_STEP": marker, "BUILDLOG_STEP_SCOPE": "", **extra}),
+                          mock.patch.object(client, "SELF_CGROUP", cgroup)):
+                        self.assertEqual(client.in_reservation(reservation), expected)
+            with mock.patch.dict(os.environ, {"BUILDLOG_RESERVED_STEP": ""}), mock.patch.object(client, "SELF_CGROUP", cgroup):
+                self.assertFalse(client.in_reservation(grant.reservation))
 
     def test_placement_status_cli_reads_current_closed_and_unknown_over_the_socket(self) -> None:
         from scripts.build_queue import admission_wire as status_wire, placement
@@ -460,7 +526,7 @@ print("placement image", flush=True)
             destination = placement.PlacementDestination("local", "natedev", fixture.server.host, WHOLE_MAC)
             constraints = placement.PlacementConstraints(execution_identity.SourceKeyKnown("private-source"),
                 ("cargo", "check"), str(fixture.root), "sample", NoOwningSession(),
-                (placement.PlacementCandidate(destination),))
+                (placement.PlacementCandidate(destination),), command_kind="check")
             request = wire.PlacementRequest(local.episode, owner, local.since, local.profile, constraints,
                 identity=local.identity,
                 local=wire.LocalAdmissionContext(local.argv, local.cwd, local.sidecar, local.call,
@@ -527,7 +593,7 @@ print("placement image", flush=True)
                     waiting = replace(WAIT, position=2, text="behind #1", snapshot=snapshot)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(waiting)
-                    expected = (f"reason: behind {name}, which waits for free memory"
+                    expected = (f"reason: behind {name}, which waits for memory on natedev"
                                 if isinstance(order, records.HeldBehindHead) else f"reason: behind {name}")
                     self.assertIn(expected, output.getvalue().split("; "))
             with self.subTest(head_label=label):
@@ -558,7 +624,7 @@ print("placement image", flush=True)
                     with redirect_stderr(io.StringIO()) as output:
                         client.WaitOutput()(decoded)
                     reason, = [part for part in output.getvalue().split("; ") if part.startswith("reason: ")]
-                    self.assertEqual(reason, f"reason: behind {label}, which waits for free memory")
+                    self.assertEqual(reason, f"reason: behind {label}, which waits for memory on natedev")
 
     def test_wait_lines_name_the_head_and_identify_the_current_build(self) -> None:
         for position, label, expected, reason in (
@@ -743,7 +809,8 @@ print("placement image", flush=True)
                 "AGENT_NOTES_DIR": str(notes), "ROSTER_CODEX_SOCKET": str(address),
                 "NOTIFIER_SESSIONS_DIR": str(sessions), "NOTIFIER_STATE_DIR": str(root / "notifier"),
                 "ROSTER_RUN_ROOT": str(root / "runs"), "HERDR_PROC": str(root / "proc"),
-                "DESIGN_ROLES_STATE": str(root / "roles"), "XDG_STATE_HOME": str(root / "state"),
+                "XDG_STATE_HOME": str(root / "state"),
+                "DEVTOOLS_TEST_LIVE_STATE": os.environ["DEVTOOLS_TEST_LIVE_STATE"],
                 **config_environment(root / "config")}
             direct_config = root / "config/direct.conf"
             _ = direct_config.write_text(direct_config.read_text())
@@ -780,8 +847,9 @@ print("placement image", flush=True)
                 parent = fixture_member("unit", name="pane-parent", parent=runner.id,
                     worktree=staff.PresentWorktree(roster.remote.local_machine(), root))
                 _ = fixture_worker("reader", parent.id)
-                command = session_send_argv(client.BUILDS_SESSION, sender="build-admission",
-                    lint_settings=conf.read("lint"))
+                _ = staff.move_duty(staff.Duty.BUILD_QUEUE_ALERTS, runner.id)
+                command = session_send_argv(f"staff:{runner.id}", sender="build-admission",
+                    lint_settings=conf.read("lint"), urgent=False)
                 child_environment = dict(os.environ)
                 _ = child_environment.pop("TEST_SENDER_GUARD", None)
                 _ = child_environment.pop("HERDR_BIN", None)
@@ -971,7 +1039,7 @@ print("placement image", flush=True)
 
                 fixture.server.host_probe = provider
                 assignment_file = fixture.root / "assignment.json"
-                arguments = ["place-step", "--once", "--wait-events", *(["--local-only"] if execution_target == "local" else []),
+                arguments = ["place-step", "--once", "--wait-events", *(["--needs", "linux-only"] if execution_target == "local" else []),
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root),
                     "--assignment-file", str(assignment_file), "--", "cargo", "check"]
@@ -1146,17 +1214,19 @@ print("placement image", flush=True)
                         finish_probe.set()
 
         cases = (
-            (("--mac-only",), placement.TemporaryExclusion("busy"), 78),
-            (("--mac-only",), placement.TemporaryExclusion("blocked"), 2),
-            (("--mac-only",), placement.TemporaryExclusion("disk"), 2),
-            (("--mac-only",), placement.TemporaryExclusion("unreachable"), 2),
-            (("--mac-only",), placement.TemporaryExclusion("backoff"), 2),
-            (("--mac-only",), placement.TemporaryExclusion("off"), 2),
-            (("--mac-only",), placement.FixedExclusion("repo"), 2),
-            (("--mac-only",), placement.FixedExclusion("linux_only"), 2),
-            (("--target", "mac"), placement.TemporaryExclusion("busy"), 78),
-            (("--target", "mac"), placement.TemporaryExclusion("blocked"), 78),
-            (("--target", "mac"), placement.TemporaryExclusion("unreachable"), 78),
+            # The step fact "needs macOS" names no machine; the queue picks the macOS target (L2602 part a).
+            (("--needs", "macos"), placement.TemporaryExclusion("busy"), 78),
+            (("--needs", "macos"), placement.TemporaryExclusion("blocked"), 2),
+            (("--needs", "macos"), placement.TemporaryExclusion("disk"), 2),
+            (("--needs", "macos"), placement.TemporaryExclusion("unreachable"), 2),
+            (("--needs", "macos"), placement.TemporaryExclusion("backoff"), 2),
+            (("--needs", "macos"), placement.TemporaryExclusion("off"), 2),
+            (("--needs", "macos"), placement.FixedExclusion("repo"), 2),
+            (("--needs", "macos"), placement.FixedExclusion("linux_only"), 2),
+            # A producer's Mac permission pins the run; the caller sends no machine word.
+            ((), placement.TemporaryExclusion("busy"), 78),
+            ((), placement.TemporaryExclusion("blocked"), 78),
+            ((), placement.TemporaryExclusion("unreachable"), 78),
         )
         for selection, exclusion, expected in cases:
             with self.subTest(selection=selection, reason=exclusion.reason), \
@@ -1182,6 +1252,8 @@ print("placement image", flush=True)
                         key, fixture.clock.now(), "the test has not published provider evidence")
 
                 fixture.server.host_probe = provider
+                if not selection:
+                    pin_caller_to_mac(fixture)
                 arguments = ["place-step", "--once", "--wait-events", *selection,
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
@@ -1203,7 +1275,7 @@ print("placement image", flush=True)
                     self.assertEqual(client.main(arguments), expected, errors.getvalue())
                     if expected == 2:
                         self.assertEqual(output.getvalue(), f"refused\t{exclusion.reason}\n")
-                    if selection == ("--target", "mac") and exclusion.reason in ("busy", "blocked"):
+                    if not selection and exclusion.reason in ("busy", "blocked"):
                         reply = client.request_placement(submitted)
                         self.assertIsInstance(reply, wire.PlacementWait)
                         assert isinstance(reply, wire.PlacementWait)
@@ -1224,7 +1296,7 @@ print("placement image", flush=True)
         from scripts.build_queue import placement
         from scripts.build_queue.placement_test_support import ManualEvidenceWorker, PlacementFixture, publish_candidate
         from scripts.direct.runner_result import UsableRunnerResult, read_result
-        from scripts.mac_test import eligibility, offload
+        from scripts.mac_test import eligibility, offload, offload_folder_record
 
         with mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker), PlacementFixture() as fixture:
             _ = subprocess.run(["git", "init", "-q", str(fixture.root)], capture_output=True, check=True, timeout=10)
@@ -1238,7 +1310,8 @@ print("placement image", flush=True)
             command = ["cargo", "nextest", "run"] if from_runner else ["cargo", "check"]
             request = fixture.request(step=command[1])
             saved = fixture.root / "assignment.json"
-            arguments = ["place-step", "--once", "--wait-events", "--pinned-refusals", "--target", "mac",
+            pin_caller_to_mac(fixture)
+            arguments = ["place-step", "--once", "--wait-events", "--pinned-refusals",
                 "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
                 "--repo-root", str(fixture.root), "--package", "sample", "--assignment-file", str(saved),
                 "--", *command]
@@ -1278,7 +1351,7 @@ print("placement image", flush=True)
                     controller.attempt_evidence.provider = kept
                     controller.pending = offload.PendingStartOperation()
                     config = eligibility.read_config(settings)
-                    with mock.patch.object(offload, "check_taken_over_claim", return_value=offload.LeftoversEnded()):
+                    with mock.patch.object(offload, "check_taken_over_claim", return_value=offload_folder_record.LeftoversEnded()):
                         result = offload.cleanup_taken_over_claim(controller, config, runner,
                             offload.TakenOverMacClaim(assignment.destination.host),
                             eligibility.UNKNOWN_REPOSITORY, time.monotonic())
@@ -1293,7 +1366,7 @@ print("placement image", flush=True)
                     offload.report_placement_result(controller, runner, result)
                     self.assertEqual([type(reply) for reply in replies], [wire.PlacementWait, wire.Assignment])
                     self.assertEqual(client.main(arguments), 0)
-                    self.assertEqual(replies[-1], wire.Assignment(assignment))
+                    self.assertEqual(replies[-1], wire.Assignment(assignment, item=records.MISSING_ITEM))
 
                     # The next report can finish after the start operation ends. The kept claim remains.
                     controller.pending = offload.SettledDispatchOperations()
@@ -1374,9 +1447,9 @@ print("placement image", flush=True)
                     (placement.PlacementCandidate(mac, eligibility), placement.PlacementCandidate(local)))
                 expected = (target_config.LocalRequired(eligibility.reason)
                     if isinstance(eligibility, placement.FixedExclusion) else target_config.ANY_ELIGIBLE_TARGET)
-                self.assertEqual(client.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints), expected)
-                for pinned in (target_config.MAC_ONLY, target_config.PinnedTarget("mac"), target_config.LOCAL_CALLER):
-                    self.assertEqual(client.constrained_step_route(pinned, constraints), pinned)
+                self.assertEqual(placement.constrained_step_route(target_config.ANY_ELIGIBLE_TARGET, constraints), expected)
+                for pinned in (target_config.MAC_ONLY, target_config.PinnedTarget("mac")):
+                    self.assertEqual(placement.constrained_step_route(pinned, constraints), pinned)
 
     def test_final_waiter_records_its_fixed_local_route(self) -> None:
         from scripts.build_queue import placement
@@ -1410,7 +1483,7 @@ print("placement image", flush=True)
             self.assertEqual(mac.eligibility, placement.FixedExclusion("full gate runs on natedev"))
             routes = target_availability.MacRoutes((), {}, UTC)
             shown = memory_feed.step_runs_on(submitted.route, routes, "check", str(fixture.root), "sample")
-            self.assertEqual(shown.text(), "natedev only")
+            self.assertEqual(shown.text(), "natedev")
             self.assertEqual(shown.reason, "full gate runs on natedev")
             waiter = records.WaitingStep(request.owner.pid, "", "", "check", str(fixture.root),
                 request.since, GIB, records.NeedsMemory(), route=submitted.route)
@@ -1433,7 +1506,7 @@ print("placement image", flush=True)
             request = fixture.request(step="check")
             fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
                 key, fixture.clock.now(), "the test has not published provider evidence")
-            arguments = ["place-step", "--once", "--wait-events", "--mac-only", "--kind", "build",
+            arguments = ["place-step", "--once", "--wait-events", "--needs", "macos", "--kind", "build",
                 "--pid", str(request.owner.pid), "--episode", request.episode,
                 "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
                 "--assignment-file", str(fixture.root / "assignment.json"), "--", "cargo", "build"]
@@ -1465,7 +1538,8 @@ print("placement image", flush=True)
                 request = fixture.request(step="check")
                 fixture.server.host_probe = lambda key: placement.HostEvidenceUnavailable(
                     key, fixture.clock.now(), "the test has not published provider evidence")
-                arguments = ["place-step", "--once", "--wait-events", "--target", "mac", "--kind", kind,
+                pin_caller_to_mac(fixture)
+                arguments = ["place-step", "--once", "--wait-events", "--kind", kind,
                     "--pid", str(request.owner.pid), "--episode", request.episode,
                     "--since", str(request.since), "--repo-root", str(fixture.root), "--package", "sample",
                     "--assignment-file", str(fixture.root / "assignment.json"), "--", "/bin/zsh", "-c", "true"]
@@ -1546,7 +1620,8 @@ print("placement image", flush=True)
         def run(place_step: Callable[[list[str]], tuple[int, str, str]]) -> None:
             assignment = fixture.root / "assignment.json"
             _ = assignment.write_text(json.dumps({"episode": "no-what", "pid": os.getpid()}))
-            code, _output, errors = place_step(["place-step", "--once", "--wait-events", "--target", "mac",
+            pin_caller_to_mac(fixture)
+            code, _output, errors = place_step(["place-step", "--once", "--wait-events",
                 "--kind", "run", "--pid", str(os.getpid()), "--episode", "no-what", "--since", str(time.time()),
                 "--repo-root", str(fixture.root), "--package", "sample", "--assignment-file", str(assignment),
                 "--", "/bin/zsh", "-c", "true"])
@@ -1572,6 +1647,18 @@ print("placement image", flush=True)
                                                 request.identity, request.profile)
                     self.assertEqual(launch.identity.unit, unit)
                     self.assertEqual(records.waiter_identity("nextest", "tree", records.request_owner("tree")).get("unit", ""), unit)
+
+    def test_a_merge_test_marks_a_step_that_is_not_a_verify_step(self) -> None:
+        # Each queued step of a merge test is a merge test step, not only a verify step (List 2714).
+        from scripts.build_queue import placement
+
+        with AdmissionFixture() as fixture:
+            original = fixture.request()
+            for marked, kind in (("1", placement.MERGE_TEST_RUN), ("", placement.STANDARD_RUN)):
+                with self.subTest(marked=marked), mock.patch.dict(os.environ, {placement.MERGE_TEST_RUN_ENV: marked}):
+                    request = client.step_request(list(original.argv), original.cwd, original.owner,
+                        original.since, original.sidecar, original.episode, original.profile)
+                    self.assertEqual(request.identity.run_kind, kind)
 
     def test_request_owner_takes_the_worktree_owner_after_a_family_with_no_owner(self) -> None:
         # With no owner variable and a family that names no owner, the worktree record names the owner.
@@ -2463,7 +2550,7 @@ print("placement image", flush=True)
                 self.assertEqual(client.down_alert(), 0)
                 self.assertEqual(sender.call_count, 2)
             command, message = commands[0]
-            self.assertEqual(command[command.index("--to") + 1], "builds")
+            self.assertEqual(command[command.index("--to") + 1], BUILD_QUEUE_ADDRESS)
             self.assertEqual(command[command.index("--from") + 1], "build-admission")
             self.assertEqual(message,
                 "The build queue service has not answered for 10 seconds. Builds wait.\n"
@@ -2496,7 +2583,7 @@ print("placement image", flush=True)
                     values = [command[index + 1] for index, part in enumerate(command) if part == "--value"]
                     self.assertEqual(values, [
                         "action=On natedev, run: systemctl reset-failed build-admission.socket build-admission.service && systemctl start build-admission.socket build-admission.service",
-                        "body=The builds session did not take the message. Builds wait until the service answers.",
+                        "body=The duty holder did not take the message. Builds wait until the service answers.",
                         "sender=build-admission", "title=Build queue service is down"])
                     scripts = Path(client.__file__).resolve().parents[1]
                     self.assertEqual(shlex.split(command[command.index("--clears-when") + 1]),
@@ -2558,6 +2645,54 @@ print("placement image", flush=True)
                     "build queue unreachable for 5 s; step stopped; cargo token given back"), 1)
                 self.doCleanups()
 
+    def no_retry_place_step(self, fixture: AdmissionFixture, *outage: str) -> tuple[int, str, str]:
+        request = fixture.request()
+        arguments = ["place-step", "--once", "--wait-events", "--no-retry", *outage,
+            "--pid", str(request.owner.pid), "--episode", request.episode, "--since", str(request.since),
+            "--repo-root", str(fixture.root), "--assignment-file", str(fixture.root / "assignment.json"),
+            "--", "cargo", "check"]
+        transport = self.use_transport(fixture, *(Exchange(connect_error=FileNotFoundError()) for _ in range(3)))
+        with mock.patch.object(step_estimator, "step_estimate", return_value=step_estimator.StepEstimate(
+                 request.profile, step_estimator.ReusableEstimate())), \
+             redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output:
+            code = client.main(arguments)
+        self.assertEqual(transport.attempts, [0])
+        self.doCleanups()
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_a_no_retry_placement_gives_the_outage_to_the_shell_at_once(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            before = time.time()
+            code, output, errors = self.no_retry_place_step(fixture)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            kind, since, seconds, noticed = output.strip().split("\t")
+            self.assertEqual((kind, seconds), ("outage", "3"))
+            self.assertGreaterEqual(float(since), before - 1)
+            self.assertGreaterEqual(float(noticed), float(since))
+            self.assertEqual(fixture.clock.monotonic(), 0)
+            self.assertEqual(errors.count("build queue not reachable; trying for 5 s"), 1)
+            self.assertEqual(errors.count("admission service unavailable: no socket; waiting again"), 1)
+            code, output, errors = self.no_retry_place_step(fixture, "--outage-since", since, "--outage-noticed", noticed)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(output.strip().split("\t")[1:], [since, "3", noticed])
+            self.assertNotIn("not reachable", errors)
+            self.assertNotIn("waiting again", errors)
+            # A long outage still prints a live line at each outage notice interval.
+            late = str(time.time() - records.read_memory_config().outage_notice_seconds - 1)
+            code, output, errors = self.no_retry_place_step(fixture, "--outage-since", since, "--outage-noticed", late)
+            self.assertEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertEqual(errors.count("admission service unavailable: no socket; waiting again"), 1)
+            self.assertGreater(float(output.strip().split("\t")[3]), float(late))
+
+    def test_a_no_retry_placement_past_the_unreachable_limit_stops(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(reconnect_seconds=3, unreachable_limit_seconds=5)
+            code, output, errors = self.no_retry_place_step(fixture, "--outage-since", str(time.time() - 6))
+            self.assertNotEqual(code, client.PLACEMENT_OUTAGE_STATUS, errors)
+            self.assertNotIn("outage", output)
+            self.assertIn("build queue unreachable for 5 s", errors)
+
     def test_repeated_accepted_connections_without_replies_stop_at_the_unreachable_limit(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.configure(unreachable_limit_seconds=0.3)
@@ -2608,6 +2743,26 @@ print("placement image", flush=True)
             self.assertEqual(transport.requests, [request, request])
             self.assertEqual(output.getvalue().count(
                 "build queue unreachable for 0.3 s; step stopped; cargo token given back"), 1)
+
+    def test_an_old_history_call_still_reads_a_later_answer(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(silence_seconds=120, reconnect_seconds=2, unreachable_limit_seconds=300)
+            silent = [Exchange(TimeoutError()) for _ in range(40)]
+            transport = self.use_transport(fixture, *silent, Exchange(reply_bytes(wire.BuildHistoryReply(7))))
+            with redirect_stderr(io.StringIO()):
+                generation = client.build_history_generation()
+            self.assertEqual(generation, records.BuildHistoryGeneration(7))
+            self.assertGreater(fixture.clock.monotonic(), 120)
+            self.assertEqual(len(transport.requests), 41)
+
+    def test_a_silent_history_service_stops_at_the_unreachable_limit(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(silence_seconds=120, reconnect_seconds=2, unreachable_limit_seconds=10)
+            _ = self.use_transport(fixture, *(Exchange(TimeoutError()) for _ in range(10)))
+            with redirect_stderr(io.StringIO()), self.assertRaisesRegex(
+                    client.CheckerFailure, "build queue unreachable for 10 s"):
+                _ = client.build_history_generation()
+            self.assertGreaterEqual(fixture.clock.monotonic(), 10)
 
     def test_a_valid_reply_after_the_unreachable_limit_keeps_the_wait(self) -> None:
         with AdmissionFixture() as fixture:
@@ -2800,7 +2955,7 @@ print("placement image", flush=True)
                 self.assertEqual([connection.request for connection in connections], [request] * 3)
                 self.assertEqual([connection for connection, _reply in grants], connections[1:])
                 self.assertEqual([reply for _connection, reply in grants], [result, result])
-                saved = service.read_state(fixture.state_dir)
+                saved = admission_state.read_state(fixture.state_dir)
                 self.assertEqual(saved.ledger[request.episode].reply, result)
                 self.assertEqual(request.episode in saved.reservations, kind == "admit")
 
@@ -2845,7 +3000,7 @@ print("placement image", flush=True)
                 result = client.admit(older, lambda _reply: None, lambda: older)
             self.assertIsInstance(result, wire.Admitted)
             self.assertEqual(attempts, [1, 3])
-            self.assertEqual(service.read_state(fixture.state_dir).ledger[older.episode].reply, result)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).ledger[older.episode].reply, result)
 
     def test_a_buffered_wait_keeps_the_live_resend_at_the_head(self) -> None:
         with AdmissionFixture() as fixture:
@@ -2903,7 +3058,7 @@ print("placement image", flush=True)
                 result = client.admit(older, allow_grant, lambda: older)
             self.assertIsInstance(result, wire.Admitted)
             self.assertEqual(grants, connections[1:])
-            self.assertEqual(service.read_state(fixture.state_dir).ledger[older.episode].reply, result)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).ledger[older.episode].reply, result)
 
     def test_a_ready_grant_wins_over_a_wait_on_the_other_socket(self) -> None:
         with AdmissionFixture() as fixture:
@@ -3272,7 +3427,7 @@ print("placement image", flush=True)
 
         def answer(resend: wire.Request) -> wire.Reply:
             self.assertEqual(resend, request)
-            self.assertEqual(service.read_state(fixture.state_dir).ledger[request.episode].reply, grant)
+            self.assertEqual(admission_state.read_state(fixture.state_dir).ledger[request.episode].reply, grant)
             replay, = server.handle_request(resend)
             self.assertEqual(replay, grant)
             return replay
@@ -4745,7 +4900,7 @@ print("placement image", flush=True)
                 self.assertEqual(order_times, [older.since, older.since])
                 self.assertEqual(fixture.queue_pids(), [younger.owner.pid])
                 self.assertEqual(set(server.reservations), {older.episode})
-                saved = service.read_state(fixture.state_dir)
+                saved = admission_state.read_state(fixture.state_dir)
                 self.assertEqual(saved.ledger[older.episode].reply, result)
                 self.assertEqual(saved.reservations[older.episode].queue_waiter.get("order_since"), older.since)
 
@@ -5087,6 +5242,11 @@ class ReloadCommandTests(unittest.TestCase):
     PRODUCER: staff.StaffRow = staff.StaffRow(staff.StaffId("bob-id"), "producer", "bob", staff.StaffRoot(),
                               current_session=staff.StaffId("bob-session"))
 
+    @override
+    def setUp(self) -> None:
+        # The patched staff snapshot has no merge unit row.
+        _ = self.enterContext(mock.patch.object(land_runs, "merge_unit", return_value=None))
+
     @staticmethod
     def reading(waiting: int, running: int) -> records.QueueRead:
         view = mock.Mock(waiting=tuple(range(waiting)), running=tuple(range(running)))
@@ -5114,6 +5274,22 @@ class ReloadCommandTests(unittest.TestCase):
         self.assertRegex(first, r'^Reload requested by bob at \d\d:\d\d:\d\d \S+: "AWS reads stuck since 10:56"\.$')
         self.assertRegex(second, r"^The service reloaded in \d+\.\d s \(revision \S+\)\.$")
         self.assertEqual(third, "Waiting runs: 19 before, 19 after. Running runs: 26 before, 26 after.")
+
+    def test_reload_waits_for_the_new_service_to_answer(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "local_snapshot",
+                                                return_value=staff.StaffSnapshot((self.PRODUCER,))))
+        views = [self.reading(19, 26), wire.AdmissionUnavailable("no answer in 0.5 s"), self.reading(18, 26)]
+        viewed = self.enterContext(mock.patch.object(client, "view", side_effect=views))
+        sleep = self.enterContext(mock.patch.object(client.CLOCK, "sleep"))
+        _ = self.enterContext(mock.patch.object(client, "reload_service", return_value=wire.Ok()))
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": "bob-session"}), redirect_stdout(output):
+            status = client.main(["reload", "--words", "load main"])
+        self.assertEqual(status, 0)
+        self.assertEqual(viewed.call_count, 3)
+        sleep.assert_called_once_with(records.read_memory_config().query_timeout_seconds)
+        self.assertEqual(output.getvalue().splitlines()[-1],
+                         "Waiting runs: 19 before, 18 after. Running runs: 26 before, 26 after.")
 
     def test_reload_prints_the_refusal_and_exits_2(self) -> None:
         refusal = wire.Refused(service.RELOAD_REFUSAL)

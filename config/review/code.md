@@ -33,3 +33,7 @@ Apply this to implementation, review, fixes, escalation, and plan revisions:
 
 Follow the runner's filled assignment from `config/review/style.md` when
 present. `commands/unit/style_review.md` defines the manual entry point.
+
+# Console pages
+
+For a console page change, read docs/console_pages.md and apply it. An action that waits on the server before the screen changes is a finding.

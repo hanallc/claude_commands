@@ -4,8 +4,10 @@ Usage: dev_features.py <Cargo.toml> <verify command>
 
 Line 1 is `workspace.metadata.dev.features` joined with commas. A `test` or
 `final` command adds three lines from the result environment policy: the
-forwarded names, the prefixes, and the fixed NAME=value pairs. verify.sh runs
-this in its per-run helper, so it starts no Python process of its own.
+forwarded names, the prefixes, and the fixed NAME=value pairs. A fifth line
+gives `workspace.metadata.dev.claude_checkout`: the variable name, then the
+packages whose tests read a ~/.claude checkout from it. verify.sh runs this in
+its per-run helper, so it starts no Python process of its own.
 """
 
 from __future__ import annotations
@@ -14,32 +16,64 @@ try:
 except FileNotFoundError:
     pass
 
+import re
 import sys
 import tomllib
 from pathlib import Path
 from typing import cast
 
 
-def dev_features(manifest: Path) -> list[str]:
-    """Read the dev feature names; a missing manifest has none."""
+CLAUDE_CHECKOUT_ERROR = ("verify.sh: workspace.metadata.dev.claude_checkout must be a table with a variable name "
+                         + "and a list of package names")
+VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+PACKAGE_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def dev_table(manifest: Path) -> dict[str, object]:
+    """Read `workspace.metadata.dev`; a missing manifest has an empty table."""
     try:
         with manifest.open("rb") as source:
             value: object = tomllib.load(source)
     except FileNotFoundError:
-        return []
+        return {}
     for key in ("workspace", "metadata", "dev"):
         if not isinstance(value, dict):
             raise ValueError("expected a table")
         value = cast(dict[str, object], value).get(key, {})
     if not isinstance(value, dict):
         raise ValueError("expected a table")
-    features = cast(dict[str, object], value).get("features", [])
+    return cast(dict[str, object], value)
+
+
+def dev_features(manifest: Path) -> list[str]:
+    """Read the dev feature names; a missing manifest has none."""
+    features = dev_table(manifest).get("features", [])
     if not isinstance(features, list):
         raise ValueError("expected a list of strings")
     names: list[str] = []
     for name in cast(list[object], features):
         if not isinstance(name, str):
             raise ValueError("expected a list of strings")
+        names.append(name)
+    return names
+
+
+def claude_checkout(manifest: Path) -> list[str]:
+    """Read the variable for a ~/.claude checkout, then the packages whose tests read it."""
+    value = dev_table(manifest).get("claude_checkout")
+    if value is None:
+        return []
+    if not isinstance(value, dict):
+        raise ValueError("expected a table")
+    table = cast(dict[str, object], value)
+    variable, packages = table.get("variable"), table.get("packages")
+    if (set(table) != {"variable", "packages"} or not isinstance(variable, str)
+            or not VARIABLE_NAME.fullmatch(variable) or not isinstance(packages, list) or not packages):
+        raise ValueError("expected a variable name and a list of package names")
+    names = [variable]
+    for name in cast(list[object], packages):
+        if not isinstance(name, str) or not PACKAGE_NAME.fullmatch(name):
+            raise ValueError("expected a list of package names")
         names.append(name)
     return names
 
@@ -59,6 +93,12 @@ def main(argv: list[str]) -> int:
         print(" ".join(policy.forwarded_names))
         print(" ".join(policy.prefixes))
         print(" ".join(name + "=" + value for name, value in policy.fixed))
+        try:
+            checkout = claude_checkout(manifest)
+        except ValueError:
+            print(CLAUDE_CHECKOUT_ERROR, file=sys.stderr)
+            return 2
+        print(" ".join(checkout))
     return 0
 
 

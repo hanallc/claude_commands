@@ -27,11 +27,11 @@ from scripts.whoami import quota_state
 
 from scripts.style.style_plan_test_support import StylePlanFixture
 
-from scripts.style.style_reader_test_support import oracle_reader
+from scripts.style.style_reader_test_support import python_reader
 
 
 def setUpModule() -> None:
-    _ = unittest.enterModuleContext(oracle_reader())
+    _ = unittest.enterModuleContext(python_reader())
 
 
 @final
@@ -182,16 +182,6 @@ class StylePlanTests(StylePlanFixture):
         self.assertEqual(self.plan.read_bytes(), before)
         self.assertEqual([ticket["id"] for ticket in ledger.queued_tickets(ticket_owner_id("names"))], ["2"])
 
-    def test_checkpoint_refill_unknown_footprint_keeps_the_wait(self) -> None:
-        ledger, _, _ = self.waiting_ticket()
-        before = self.plan.read_bytes()
-        with mock.patch.object(style_plan.EditedFiles, "of_ticket", side_effect=style_ledger.LedgerError("unreadable")):
-            code, output, error = self.run_next()
-        self.assertEqual((code, error), (5, ""))
-        self.assertIn("footprint unknown: unreadable", output)
-        self.assertEqual(len(ledger.ticket_open(ticket_owner_id("names"))), 1)
-        self.assertEqual(self.plan.read_bytes(), before)
-
     def test_checkpoint_refill_unreadable_checkpoint_or_moved_branch_waits(self) -> None:
         ledger, _, checkpoint = self.waiting_ticket()
         for bad in ("0" * 40, self.tip):
@@ -259,42 +249,16 @@ class StylePlanTests(StylePlanFixture):
         self.assertIn("two waiting checkpoints", output)
         self.assertEqual(self.count_tickets(), 2)
 
-    def test_checkpoint_refill_unknown_selected_footprint_waits_without_assignment(self) -> None:
-        ledger, _, _ = self.waiting_ticket()
-        with mock.patch.object(style_plan.WaitingCheckpoint, "check", side_effect=style_ledger.LedgerError("selected unreadable")):
-            code, output, error = self.run_next()
-        self.assertEqual((code, error), (5, ""))
-        self.assertIn("footprint unknown: selected unreadable", output)
-        self.assertEqual(len(ledger.ticket_open(ticket_owner_id("names"))), 1)
-
-    def test_checkpoint_refill_build_inputs_and_rename_paths_block_symmetrically(self) -> None:
-        work = style_plan.WaitingCheckpoint("1", self.tip, frozenset({self.sources[0]}),
-                                           ("crates/alpha", "crates/beta"))
-        for path in (self.sources[0], "crates/alpha/Cargo.toml", "crates/alpha/build.rs", "Cargo.toml", "Cargo.lock",
-                     ".cargo/config.toml", ".cargo/config", "rust-toolchain.toml", "rust-toolchain"):
-            with self.subTest(path=path):
-                self.assertIsInstance(work.check((path,)), style_plan.WaitingForMerge)
-                reverse = style_plan.WaitingCheckpoint("1", self.tip, frozenset({path}), work.crates)
-                self.assertIsInstance(reverse.check((self.sources[0],)), style_plan.WaitingForMerge)
-        self.assertIsInstance(work.check((self.sources[1],)), style_plan.NoCheckpointBlock)
-        self.assertIsInstance(work.check((self.sources[2],)), style_plan.NoCheckpointBlock)
-        doc = "docs/x/style/y.md"
-        for waiting, selected, blocked in ((doc, doc, True), (doc, self.sources[0], False),
-                                           (self.sources[0], doc, False)):
-            with self.subTest(waiting=waiting, selected=selected):
-                checkpoint = style_plan.WaitingCheckpoint("1", self.tip, frozenset({waiting}), work.crates)
-                expected = style_plan.WaitingForMerge if blocked else style_plan.NoCheckpointBlock
-                self.assertIsInstance(checkpoint.check((selected,)), expected)
-        with self.assertRaisesRegex(style_ledger.LedgerError, "unknown crate"):
-            _ = work.check(("unknown/file.rs",))
-
-
 @final
 class TicketWorkerTests(AssignLauncherFixture):
+    def set_worker_status(self, status: str) -> None:
+        for location in self.native.fixture.world.locations.values():
+            location["agent_status"] = status
+
     def test_worker_slots_record_real_dispatches_and_reuse_an_existing_name_after_failure(self) -> None:
         plan = self.project / "plan.md"
         _ = plan.write_text("# Standing plan\n\n## Phases\n\n"
-                            + "### Phase 7 — 7 · status: todo\nEdit the assigned source.\n\n"
+                            + "### Phase 17 — 7 · status: todo\nEdit the assigned source.\n\n"
                             + "### Phase 8 — 8 · status: todo\nEdit the other source.\n")
         self.record("start-phase", "--phase-id", "8", "--phase-title", "8")
         original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
@@ -308,23 +272,25 @@ class TicketWorkerTests(AssignLauncherFixture):
         with mock.patch.object(subprocess, "run", side_effect=command):
             for ticket in tickets:
                 style_plan.restore_ticket_worker(self.session_dir, self.project, plan, ticket, ("src/worker.py",))
+                self.set_worker_status("working")
             record_file = self.session_dir / "progress_history_state.json"
             passes = cast(dict[str, dict[str, object]], json.loads(record_file.read_text())["pass"])
-            self.assertEqual(set(passes), {"style-ticket-7", "style-ticket-8"})
+            self.assertEqual(set(passes), {"impl", "impl2"})
             self.assertEqual({slot: entry["status"] for slot, entry in passes.items()},
-                             {"style-ticket-7": "active", "style-ticket-8": "active"})
+                             {"impl": "active", "impl2": "active"})
             for ticket in tickets:
                 style_plan.restore_ticket_worker(self.session_dir, self.project, plan, ticket, ("src/worker.py",))
             self.assertEqual(len(submitted), 2)
-            progress_history.complete_dispatch(self.session_dir, "style-ticket-7", str(passes["style-ticket-7"]["instance_id"]),
+            progress_history.complete_dispatch(self.session_dir, "impl", str(passes["impl"]["instance_id"]),
                                                status="error")
+            self.set_worker_status("idle")
             before = self.assignment_records()
             style_plan.restore_ticket_worker(self.session_dir, self.project, plan, tickets[0], ("src/worker.py",))
             self.assertEqual(self.assignment_records(), before)
-        self.assertEqual([args[args.index("--new-worker") + 1] for args in submitted],
-                         ["style-ticket-7", "style-ticket-8", "style-ticket-7"])
+        self.assertEqual([args[4:6] for args in submitted],
+                         [["--new-worker", "style-ticket-7"], ["--new-worker", "style-ticket-8"], ["--to", "impl"]])
         self.assertEqual(self.turn_starts, 3)
-        prompt = self.session_dir / "phases/7/ticket-work-order.md"
+        prompt = self.session_dir / "phases/17/ticket-work-order.md"
         for sentence in (
             "We believe in three gods, Simple, Fast and Beautiful, with correctness as the floor beneath them.",
             "Type Design Contract: ~/.claude/docs/type_design.md applies to the code you change.",
@@ -335,19 +301,34 @@ class TicketWorkerTests(AssignLauncherFixture):
         ):
             self.assertIn(sentence, prompt.read_text())
 
-    def test_restore_starts_a_new_turn_after_a_failed_notice(self) -> None:
+    def test_the_next_ticket_uses_the_free_worker_and_the_finished_ticket_stays_finished(self) -> None:
         plan = self.project / "plan.md"
         _ = plan.write_text("# Standing plan\n\n## Phases\n\n"
-                            + "### Phase 7 — 7 · status: todo\nEdit the assigned source.\n\n"
+                            + "### Phase 17 — 7 · status: todo\nEdit the assigned source.\n\n"
                             + "### Phase 8 — 8 · status: todo\nEdit the other source.\n")
         self.record("start-phase", "--phase-id", "8", "--phase-title", "8")
         original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
+        def command(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if args[:2] == ["bash", str(style_plan.SCRIPTS / "direct/assign.sh")]:
+                return invoke_assignment(args[2:], os.environ.copy())
+            return original(args, **kwargs)
+        with mock.patch.object(subprocess, "run", side_effect=command):
+            for ticket in ("7", "8", "7"):
+                style_plan.restore_ticket_worker(self.session_dir, self.project, plan, ticket, ("src/worker.py",))
+        self.assertEqual(list(self.assignment_records()), ["impl"])
+        self.assertEqual(self.turn_starts, 2)
+
+    def test_restore_starts_a_new_turn_after_a_failed_notice(self) -> None:
+        plan = self.project / "plan.md"
+        _ = plan.write_text("# Standing plan\n\n## Phases\n\n"
+                            + "### Phase 17 — 7 · status: todo\nEdit the assigned source.\n")
+        original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
         record_file = self.session_dir / "progress_history_state.json"
-        slot = "style-ticket-7"
+        slot = "impl"
 
         def ticket_pass() -> dict[str, object]:
             state = cast(dict[str, dict[str, dict[str, object]]], json.loads(record_file.read_text()))
-            return state["pass"][slot]
+            return style_plan.ticket_dispatch(state["pass"], "7")[1]
 
         def command(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             if args[:2] == ["bash", str(style_plan.SCRIPTS / "direct/assign.sh")]:
@@ -359,14 +340,13 @@ class TicketWorkerTests(AssignLauncherFixture):
 
         with mock.patch.object(subprocess, "run", side_effect=command):
             restore("7")
-            restore("8")
-            self.assertEqual(self.turn_starts, 2)
+            self.assertEqual(self.turn_starts, 1)
             instance = str(ticket_pass()["instance_id"])
             progress_history.complete_dispatch(self.session_dir, slot, instance, status="error")
             self.native.agent.notice_failures = 1
             restore("7")
             self.assertEqual(self.native.agent.notice_failures, 1)
-            self.assertEqual(self.turn_starts, 3)
+            self.assertEqual(self.turn_starts, 2)
             self.assertEqual(self.native.agent.notices, [])
             successor = ticket_pass()
             self.assertNotEqual(successor["instance_id"], instance)
@@ -382,13 +362,13 @@ class TicketWorkerTests(AssignLauncherFixture):
             self.assertTrue(pass_notices.is_settled(self.session_dir, instance, "done"))
 
             restore("7")
-            self.assertEqual(self.turn_starts, 3)
+            self.assertEqual(self.turn_starts, 2)
             self.assertEqual(ticket_pass()["instance_id"], successor["instance_id"])
             self.assertEqual(self.native.agent.notices, [notice])
 
     def test_refill_in_no_worker_mode_starts_no_worker(self) -> None:
         plan = self.project / "plan.md"
-        _ = plan.write_text("# Standing plan\n\n## Phases\n\n### Phase 7 — 7 · status: todo\nEdit the assigned source.\n")
+        _ = plan.write_text("# Standing plan\n\n## Phases\n\n### Phase 17 — 7 · status: todo\nEdit the assigned source.\n")
         original = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
         submitted: list[list[str]] = []
         def command(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:

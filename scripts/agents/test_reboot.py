@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 from scripts.accounts import accounts
 from scripts.agents import producer_lifecycle, producer_transfer, reboot, restart, shutdown, shutdown_record, stop_resume
-from scripts.herdr import herdr
+from scripts.herdr import pane_reader, herdr
 from scripts.maintenance import herdr_upkeep
 from scripts.production import staff
 
@@ -114,8 +114,8 @@ else:
         _ = self.enterContext(patch.object(restart, "live_rows", side_effect=self.check_sessions))
         _ = self.enterContext(patch.object(restart, "restart", side_effect=self.start))
         _ = self.enterContext(patch.object(reboot, "move_folders", side_effect=move))
-        _ = self.enterContext(patch.object(herdr, "herdr_binary", return_value="herdr"))
-        _ = self.enterContext(patch.object(herdr, "run_program", side_effect=self.server))
+        _ = self.enterContext(patch.object(pane_reader, "herdr_binary", return_value="herdr"))
+        _ = self.enterContext(patch.object(pane_reader, "run_program", side_effect=self.server))
         _ = self.enterContext(patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot(())))
 
     def check_upkeep(self, *, held: bool) -> None:

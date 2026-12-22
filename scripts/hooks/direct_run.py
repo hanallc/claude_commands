@@ -53,13 +53,16 @@ def active_run(session_id: str) -> Path | None:
 def _text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeError):
         return ""
 
 
 def running_work(session_dir: Path) -> str | None:
     """Name work in flight, or return None when the unit is waiting."""
-    statuses = worker_status_paths(session_dir)
+    try:
+        statuses = worker_status_paths(session_dir)
+    except ValueError:
+        return None
     if any(_text(path) in {"implementing", "running"} for path in statuses):
         return "an implementation or fix pass"
     if any(_text(path) == "reviewing" for path in statuses):

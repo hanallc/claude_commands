@@ -44,7 +44,6 @@ READ_ACTIONS = (
     'ec2:DescribeRouteTables',
     'ec2:DescribeSpotPriceHistory',
     'ec2:DescribeSubnets',
-    'ec2:DescribeVolumes',
     'ec2:DescribeVpcs',
     'servicequotas:GetServiceQuota',
     'servicequotas:ListRequestedServiceQuotaChangeHistoryByQuota',
@@ -145,12 +144,10 @@ class PlanStack:
 
 def _configured_stacks(configuration: conf.ConfigRead, home: str) -> tuple[PlanStack, ...]:
     gates = gate_regions(home)
-    hana = conf.read_or_repository('hana_aws')
     name = configuration.text('stack_name')
     return tuple(sorted({
         PlanStack(home, name),
         *(PlanStack(region, f'{name}-gates-{region}') for region in gates[1:]),
-        PlanStack(hana.text('region'), hana.text('stack_name')),
     }))
 
 

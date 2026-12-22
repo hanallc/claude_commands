@@ -13,11 +13,15 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 from scripts.adhoc_review import simplify_report
+from scripts.production import staff
+from scripts.production.staff_test_support import duty_holder_fixture
 
 
 REPORT_ID = "fdb79e3a87e649b0b4f322a935591533"
 SENDER = "fixture reviewer"
-RECIPIENT = "fixture editor"
+HOLDER = duty_holder_fixture(staff.Duty.SIMPLIFY_REPORTS)
+OTHER_HOLDER = duty_holder_fixture(staff.Duty.BACKUP_ALERTS, "other-editor")
+RECIPIENT = f"staff:{HOLDER.id}"
 BEFORE = "The editor surface becomes unavailable on monitor disconnect.\n\nmove / leave hidden / elaborate / simplify"
 AFTER = "The editor disappears when you unplug its monitor.\n\nmove / leave hidden / elaborate / simplify"
 FAILURE = "The first item used internal words for the editor."
@@ -30,7 +34,8 @@ class ReviewFixture:
         root = Path(test.enterContext(TemporaryDirectory()))
         _ = cast(object, test.enterContext(patch.dict(os.environ, {"CONF_DIR": str(root)})))
         self.config = root / "adhoc_review.conf"
-        self.set_recipient(RECIPIENT)
+        self.set_recipient(staff.Duty.SIMPLIFY_REPORTS)
+        _ = test.enterContext(staff.supplied_snapshot(staff.StaffSnapshot((HOLDER, OTHER_HOLDER))))
         self.before = root / "before.md"
         self.after = root / "after.md"
         self.words = root / "feedback.txt"
@@ -111,11 +116,11 @@ class SimplifyReportTests(unittest.TestCase):
     def test_reports_read_the_recipient_from_the_current_fixture_config(self) -> None:
         fixture = ReviewFixture(self)
         self.assertEqual(fixture.report(), 0)
-        fixture.set_recipient("other fixture editor")
+        fixture.set_recipient(staff.Duty.BACKUP_ALERTS)
         self.assertEqual(fixture.report(), 0)
         self.assertEqual(
             [call.args[0][2] for call in fixture.sender.call_args_list],
-            [f"--to={RECIPIENT}", "--to=other fixture editor"],
+            [f"--to={RECIPIENT}", f"--to=staff:{OTHER_HOLDER.id}"],
         )
 
     def test_report_refuses_missing_recipient_key(self) -> None:
@@ -125,6 +130,23 @@ class SimplifyReportTests(unittest.TestCase):
         fixture.sender.assert_not_called()
         self.assertEqual(fixture.stdout.getvalue(), "")
         self.assertIn("requires simplify_report_recipient", fixture.stderr.getvalue())
+
+    def test_report_refuses_unknown_duty(self) -> None:
+        fixture = ReviewFixture(self)
+        fixture.set_recipient("unknown-editor")
+        self.assertEqual(fixture.report(), 2)
+        fixture.sender.assert_not_called()
+        self.assertIn("simplify_report_recipient='unknown-editor'", fixture.stderr.getvalue())
+
+    def test_report_names_the_missing_duty_in_the_alert_to_the_console_owner(self) -> None:
+        fixture = ReviewFixture(self)
+        _ = fixture.config.with_name("console.conf").write_text(f"owner.default={OTHER_HOLDER.id}\n")
+        with staff.supplied_snapshot(staff.StaffSnapshot((OTHER_HOLDER,))):
+            self.assertEqual(fixture.report(), 0)
+        call = fixture.sender.call_args
+        self.assertEqual(call.args[0][2], f"--to=staff:{OTHER_HOLDER.id}")
+        self.assertEqual(cast(str, call.kwargs["input"]).splitlines()[0],
+                         "No staff row holds simplify-reports; run agents duty move simplify-reports --to STAFF.")
 
     def test_feedback_refuses_a_malformed_report_id(self) -> None:
         fixture = ReviewFixture(self)

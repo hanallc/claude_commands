@@ -11,8 +11,13 @@ from scripts.production import showrunners
 def parent_edges(*, record: staff.StaffSnapshot | None = None) -> dict[str, str]:
     """Map showrunner parent ids to production names from one snapshot."""
     record = staff.snapshot() if record is None else record
-    names = {row.id: row.name for row in staff.active(record, "showrunner")}
-    return {names[row.id]: names[row.parent.id] for row in staff.active(record, "showrunner")
+    return _parent_edges(record, "showrunner")
+
+
+def _parent_edges(record: staff.StaffSnapshot, kind: staff.Kind) -> dict[str, str]:
+    rows = staff.active(record, kind)
+    names = {row.id: row.name for row in rows}
+    return {names[row.id]: names[row.parent.id] for row in rows
             if isinstance(row.parent, staff.ReportsTo) and row.parent.id in names}
 
 
@@ -23,14 +28,20 @@ def edges(production_names: set[str] | None = None, *, record: staff.StaffSnapsh
                                       if child in production_names and parent in production_names}
 
 
+def _production_edges(production_name: str, record: staff.StaffSnapshot | None) -> dict[str, str]:
+    membership = staff.snapshot() if record is None else record
+    test = any(row.name == production_name for row in membership.find(kind="test_showrunner"))
+    return _parent_edges(membership, "test_showrunner" if test else "showrunner")
+
+
 def parent_of(production_name: str, *, record: staff.StaffSnapshot | None = None) -> str:
     """The production `production_name` reports to. Empty for a root."""
-    return edges(record=record).get(production_name, "")
+    return _production_edges(production_name, record).get(production_name, "")
 
 
 def children_of(production_name: str, *, record: staff.StaffSnapshot | None = None) -> list[str]:
     """The productions that report to `production_name`, one level down."""
-    return sorted(child for child, parent in edges(record=record).items() if parent == production_name)
+    return sorted(child for child, parent in _production_edges(production_name, record).items() if parent == production_name)
 
 
 def _below(production_name: str, tree: dict[str, str]) -> list[str]:
@@ -44,7 +55,7 @@ def _below(production_name: str, tree: dict[str, str]) -> list[str]:
 
 def descendants_of(production_name: str, *, record: staff.StaffSnapshot | None = None) -> list[str]:
     """Every production below `production_name`, at any depth, the nearest level first."""
-    return _below(production_name, edges(record=record))
+    return _below(production_name, _production_edges(production_name, record))
 
 
 def _root_in(production_name: str, tree: dict[str, str]) -> str:
@@ -65,7 +76,7 @@ def user_facing(production_name: str, below: bool = False, *, record: staff.Staf
 
 def root_of(production_name: str, *, record: staff.StaffSnapshot | None = None) -> str:
     """The top of the tree `production_name` is in, the showrunner that shows the user everything below it. A root is its own."""
-    return _root_in(production_name, edges(record=record))
+    return _root_in(production_name, _production_edges(production_name, record))
 
 
 def highest_running(runners: list[showrunners.Showrunner], *, record: staff.StaffSnapshot | None = None) -> list[showrunners.Showrunner]:
@@ -110,16 +121,25 @@ class ParentCycle(ValueError):
 
 def check_attach(child: str, parent: str, *, record: staff.StaffSnapshot | None = None) -> None:
     """Check the source-side attach rules before either record changes."""
-    known = showrunners.timer_names()
+    record = staff.snapshot() if record is None else record
+    test_rows = {row.name: row for row in record.find(kind="test_showrunner")}
+    if child in test_rows or parent in test_rows:
+        if child not in test_rows or parent not in test_rows:
+            raise ValueError("A test production requires a test parent.")
+        discovered = showrunners.registered_showrunners(membership=record, kind="test_showrunner")
+        known = {runner["name"] for runner in discovered}
+    else:
+        known = showrunners.timer_names()
+        discovered = showrunners.registered_showrunners()
     for production_name in (child, parent):
         if production_name not in known:
             raise ValueError(f"{production_name} has no update timer, so it has no showrunner to attach")
     if child == parent:
         raise ValueError(f"{child} cannot report to itself")
-    for runner in showrunners.require_complete(showrunners.registered_showrunners()):
+    for runner in showrunners.require_complete(discovered):
         if runner["name"] in (child, parent) and runner["socket"] and (why := showrunners.name_refusal(runner["name"], runner["session"])):
             raise ValueError(why)
-    tree = edges(record=record)
+    tree = _production_edges(child, record)
     if child in tree and tree[child] != parent:
         raise ValueError(f"{child} already reports to {tree[child]}; detach it first")
     above = parent
@@ -154,7 +174,7 @@ def stored_children(production_name: str, *, record: staff.StaffSnapshot | None 
 def edges_to_release(production_name: str, *, record: staff.StaffSnapshot | None = None) -> WrapRelease:
     """Capture recorded edges before wrap retires any row."""
     record = staff.snapshot() if record is None else record
-    tree = edges(record=record)
+    tree = _production_edges(production_name, record)
     parent = tree.get(production_name, "")
     children = tuple(showrunners.owner_for(child, record).id
                      for child in sorted(child for child, above in tree.items() if above == production_name))

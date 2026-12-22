@@ -17,6 +17,32 @@ from scripts.lib.git_test_support import commit_repository
 
 
 COMMAND = Path(__file__).with_name("smoke_launch.sh")
+SAVED_SCENE = """(
+  resources: {
+    "hana_catalyst::graph::Graph": (
+      input_jacks: [],
+    ),
+  },
+  entities: {
+    1: (
+      components: {
+        "hana_catalyst::identity::Tool<Fixture>": (
+          id: (1),
+          definition: "hana.output",
+        ),
+      },
+    ),
+  },
+)"""
+STRIPPED_SCENE = """(
+  resources: {
+    "hana_catalyst::graph::Graph": (
+      input_jacks: [],
+    ),
+  },
+  entities: {
+  },
+)"""
 
 
 class SmokeLaunchTests(unittest.TestCase):
@@ -143,15 +169,8 @@ with open(os.environ["SMOKE_TEST_SHUTDOWN"]) as source:
             if scene is not None:
                 saved = root / "saved config" / "Hana"
                 saved.mkdir(parents=True)
-                _ = (saved / "scene.hana.ron").write_text("scene")
+                _ = (saved / "scene.hana.ron").write_text(SAVED_SCENE)
                 _ = (saved / "toolbox.hana.ron").write_text("toolbox")
-                strip = home / ".local" / "share" / "hana-tools" / "strip_scene.py"
-                strip.parent.mkdir(parents=True)
-                _ = strip.write_text("""import sys
-from pathlib import Path
-
-Path(sys.argv[2]).write_text("stripped " + Path(sys.argv[1]).read_text())
-""")
                 options = ["--scene", str(saved / "scene.hana.ron")]
 
             log = root / "smoke.log"
@@ -162,10 +181,10 @@ Path(sys.argv[2]).write_text("stripped " + Path(sys.argv[1]).read_text())
                 self.assertIn("SMOKE FAILED: the log shows 'Created Screen'", log.read_text())
                 return
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr + log.read_text())
-            home_seen, config_seen, *files = seen.read_text().splitlines()
+            home_seen, config_seen, *files = seen.read_text().split("\n", 2)
             self.assertEqual(config_seen, f"{home_seen}/xdg")
             self.assertTrue(home_seen.startswith(str(root)))
-            self.assertEqual(files, ["scene.hana.ron: stripped scene", "toolbox.hana.ron: toolbox"]
+            self.assertEqual(files, [f"scene.hana.ron: {STRIPPED_SCENE}\ntoolbox.hana.ron: toolbox"]
                              if scene is SceneRun.PASSES else [])
             self.assertIn(f"SMOKE PASSED: {head}", log.read_text())
             calls = [line.split("\t", 2) for line in records.read_text().splitlines()]

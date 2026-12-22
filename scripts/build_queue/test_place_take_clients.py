@@ -26,7 +26,7 @@ UNIT_LINE = "Replaced: a newer run of queue took the place of this run."
 WITHDRAWN_LINE = "Withdrawn: queue removed this waiting run with queue_place.py withdraw."
 NO_UNIT_LINE = "Replaced: a newer run of this unit took the place of this run."
 OTHER_REASON = "fixture refusal"
-NAMED_REASON = NAMED_MACHINES_RULE + " This run names natedev, and the caller is the unit verify."
+NAMED_REASON = NAMED_MACHINES_RULE + " This run asks for natedev, and the caller is the unit verify."
 
 
 def setUpModule() -> None:

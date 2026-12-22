@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -72,13 +73,14 @@ class ActionTests(unittest.TestCase):
         return result, output.getvalue()
 
     def cli_add(self, reference: str, dedupe: str = "access", *, command: str = "github-warmup",
-                runner: review.ProcessRunner | None = None, tab: str = "") -> tuple[int, str]:
+                runner: review.ProcessRunner | None = None, tab: str = "",
+                item_options: tuple[str, ...] = ()) -> tuple[int, str]:
         tab_option = ("--tab", tab) if tab else ()
         with patch.object(action, "card_url", return_value="http://fixture/review"):
             return self.cli("add", "--title", "Restore access", "--command", command,
                 "--machine", "natedev", "--cwd", "/fixture/repo", "--requested-by", reference,
                 "--reason", "User access", "--waits", "Release", "--concerns", "console", "--dedupe-key", dedupe,
-                *WORD_CARD_OPTIONS, *tab_option, runner=runner)
+                *WORD_CARD_OPTIONS, *tab_option, *item_options, runner=runner)
 
     def test_cli_add_resolves_staff_references_and_preserves_service_keys(self) -> None:
         service = action.PRICE_READ_REQUESTER
@@ -155,7 +157,7 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(self.store.list(), before)
 
     def test_cli_keeps_a_service_key_when_a_staff_name_matches(self) -> None:
-        service_key = "aws-unit"
+        service_key = action.PRICE_READ_REQUESTER
         member = replace(self.requester, name=service_key)
         service = self.add(service_key)
         with staff.supplied_snapshot(staff.StaffSnapshot((member,))):
@@ -175,7 +177,7 @@ class ActionTests(unittest.TestCase):
             self.assertEqual(self.store.get(staff_key).status, "open")
 
     def test_cli_withdraws_an_exact_key_without_reading_staff(self) -> None:
-        for requester in ("aws-unit", self.requester.id):
+        for requester in (action.PRICE_READ_REQUESTER, self.requester.id):
             with self.subTest(requester=requester):
                 existing = self.add(requester)
                 errors = io.StringIO()
@@ -216,7 +218,7 @@ class ActionTests(unittest.TestCase):
                              cwd="/fixture/repo", requested_by=self.requester.name, reason="Wait for access.",
                              waits="Release check", concerns="console", dedupe_key="access")
         path = self.folder / (action.action_id(old.key) + ".json")
-        legacy = {name: value for name, value in cast(dict[str, object], asdict(old)).items()
+        legacy = {name: value for name, value in old.record_fields().items()
                   if name not in ("decision", "tab")}
         _ = path.write_text(json.dumps(legacy), encoding="utf-8")
         with staff.supplied_snapshot(staff.StaffSnapshot((self.requester,))):
@@ -245,12 +247,41 @@ class ActionTests(unittest.TestCase):
         self.assertEqual(first.created_at, first.updated_at)
         self.assertEqual((self.folder / (action.action_id(first.key) + ".json")).stat().st_mode & 0o777, 0o600)
         path = self.folder / f"{action.action_id(first.key)}.json"
-        legacy = {field: value for field, value in cast(dict[str, object], asdict(first)).items()
+        legacy = {field: value for field, value in first.record_fields().items()
                   if field not in ("decision", "tab")}
+        self.assertNotIn("item", legacy)
         _ = path.write_text(json.dumps(legacy), encoding="utf-8")
         saved = self.store.get(first.key)
         self.assertEqual((saved.decision, saved.tab), (None, ""))
+        self.assertIs(saved.item, action.NoActionListItem.ABSENT)
+        self.assertEqual(saved.clear_revision(), first.clear_revision())
         self.assertEqual(self.store.list(), (first, second))
+
+    def test_cli_add_saves_a_list_item_on_the_open_action(self) -> None:
+        status, output = self.cli_add("staff-a")
+        self.assertEqual(status, 0)
+        key = output.splitlines()[0]
+        first = self.store.get(key)
+        self.assertIs(first.item, action.NoActionListItem.ABSENT)
+
+        self.assertEqual(self.cli_add("staff-a", item_options=("--item", "L2403")), (0, output))
+        linked = self.store.get(key)
+        self.assertEqual(linked.item, action.ActionListItem(2403))
+        self.assertNotEqual(linked.clear_revision(), first.clear_revision())
+        self.assertEqual(self.cli("list", "--json"), (0, json.dumps([linked.record_fields()]) + "\n"))
+        path = self.folder / f"{action.action_id(key)}.json"
+        self.assertEqual(cast(dict[str, object], json.loads(path.read_bytes()))["item"], "L2403")
+        self.assertEqual(self.cli_add("staff-a"), (0, output))
+        self.assertEqual(self.store.get(key), linked)
+
+        for bad in ("", "L0", "L02403", "L2403/1"):
+            with self.subTest(item=bad), redirect_stderr(io.StringIO()):
+                self.assertEqual(self.cli_add("staff-a", item_options=("--item", bad)), (2, ""))
+                self.assertEqual(self.store.get(key), linked)
+
+        self.assertEqual(self.cli_add("staff-a", item_options=("--item", "L131")), (0, output))
+        done = self.store.mark_done(key, evidence="Confirmed.")
+        self.assertEqual((done.item, self.store.get(key).item), (action.ActionListItem(131), done.item))
 
     def test_add_and_read_an_automatic_action(self) -> None:
         opened = self.store.add(title="Restore access", command="github-warmup", machine="natedev",
@@ -375,15 +406,30 @@ class ActionTests(unittest.TestCase):
                              ("decision", {"approves": 3, "after_go": AFTER_GO, "if_nothing": IF_NOTHING}),
                              ("decision", {"approves": APPROVES, "after_go": 3, "if_nothing": IF_NOTHING}),
                              ("decision", {"approves": APPROVES, "after_go": AFTER_GO, "if_nothing": 3}),
-                             ("decision", {"approves": APPROVES, "after_go": AFTER_GO, "if_nothing": " "}), ("tab", 3)):
+                             ("decision", {"approves": APPROVES, "after_go": AFTER_GO, "if_nothing": " "}), ("tab", 3),
+                             ("item", "L0"), ("item", 2403), ("item", None)):
             with self.subTest(field=field, value=value):
-                _ = path.write_text(json.dumps({**asdict(first), field: value}))
+                _ = path.write_text(json.dumps({**first.record_fields(), field: value}))
                 with self.assertRaises(action.ActionStoreError):
                     _ = self.store.list()
-        _ = path.write_text(json.dumps(asdict(first)))
+        _ = path.write_text(json.dumps(first.record_fields()))
         _ = path.rename(self.folder / "wrong.json")
         with self.assertRaisesRegex(action.ActionStoreError, "filename"):
             _ = self.store.list()
+
+    def test_display_read_accepts_only_the_damaged_creation_field(self) -> None:
+        first = self.add()
+        path = self.folder / (action.action_id(first.key) + ".json")
+        damaged = {**first.record_fields(), "created_at": "bad time"}
+        _ = path.write_text(json.dumps(damaged), encoding="utf-8")
+        read, = self.store.list(allow_invalid_created_at=True)
+        self.assertEqual((read.key, read.created_at, read.updated_at), (first.key, "", first.updated_at))
+        with self.assertRaises(action.ActionStoreError):
+            _ = self.store.mark_done(first.key, evidence="Confirmed.")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), damaged)
+        _ = path.write_text(json.dumps({**damaged, "updated_at": "bad time"}), encoding="utf-8")
+        with self.assertRaises(action.ActionStoreError):
+            _ = self.store.list(allow_invalid_created_at=True)
 
     def test_empty_evidence_reason_and_path_traversal_are_refused(self) -> None:
         first = self.add()
@@ -460,24 +506,53 @@ class ActionTests(unittest.TestCase):
                         "verdict": "rewrite" if failed else "send", "title": "", "action": None,
                         "body": "The release needs your approval." if failed else text, "questions": [],
                         "failed_rules": [{"rule": "console-standard-5", "quote": text}] if failed else [],
-                    }, failure="missing" if unavailable else "none")
+                    }, failure="timeout" if unavailable else "none")
                     return response(argv, timeout=timeout, env=env)
 
                 verdict_store = root / "notify" / ("unavailable" if unavailable else "available")
                 with (self.subTest(unavailable=unavailable),
                       patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(verdict_store)}),
+                      patch.object(action, "card_url", return_value="http://fixture/review"),
                       redirect_stderr(io.StringIO()) as errors):
-                    self.assertEqual(self.cli_add("staff-a", command="go", runner=runner, tab="fusion"), (2, ""))
+                    code, output = self.cli_add("staff-a", command="go", runner=runner, tab="fusion")
                     self.assertEqual(reviewed, [APPROVES, AFTER_GO, IF_NOTHING])
                     if unavailable:
-                        for option in ("--you-approve", "--after-go", "--if-nothing"):
-                            self.assertIn(f"{option}: text check unavailable:", errors.getvalue())
-                        self.assertIn("claude unavailable", errors.getvalue())
+                        self.assertEqual((code, errors.getvalue()), (0, ""))
+                        self.assertIn("http://fixture/review", output)
+                        saved, = self.store.list()
+                        self.assertEqual(saved.decision, DECISION)
+                        records = (verdict_store / "review.jsonl").read_text().splitlines()
+                        self.assertEqual([json.loads(line)["verdict"] for line in records], ["unreviewed: timeout"] * 3)
                     else:
+                        self.assertEqual((code, output), (2, ""))
                         self.assertIn(f"--you-approve: console-standard-5: {APPROVES}", errors.getvalue())
                         self.assertIn(f"--if-nothing: console-standard-5: {IF_NOTHING}", errors.getvalue())
                         self.assertNotIn("--after-go:", errors.getvalue())
-                    self.assertEqual(self.store.list(), ())
+                        self.assertEqual(self.store.list(), ())
+
+    def test_cli_add_accepts_an_edit_after_one_model_refusal(self) -> None:
+        revised = "You approve access for the release."
+        arguments = ("add", "--title", "Restore access", "--command", "go", "--machine", "natedev",
+                     "--cwd", "/fixture/repo", "--requested-by", self.requester.id, "--reason", "User access",
+                     "--waits", "Release", "--concerns", "console", "--dedupe-key", "access",
+                     "--you-approve", revised, "--after-go", AFTER_GO, "--if-nothing", IF_NOTHING)
+
+        def unused_runner(*_args: object, **_options: object) -> subprocess.CompletedProcess[str]:
+            raise AssertionError("Use the fixture verdict")
+
+        with (staff.supplied_snapshot(staff.StaffSnapshot((self.requester,))),
+              patch.object(action, "card_url", return_value="http://fixture/review"),
+              patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed("", ("Name what the user approves.",))) as reader,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(self.cli_add(self.requester.name, command="go", runner=unused_runner), (2, ""))
+            self.assertIn("Name what the user approves.", errors.getvalue())
+            self.assertEqual(self.store.list(), ())
+            status, _ = self.cli(*arguments, runner=unused_runner)
+            self.assertEqual(status, 0, errors.getvalue())
+            self.assertEqual(reader.call_count, 3)
+        saved, = self.store.list()
+        self.assertEqual(saved.decision, action.WordDecision(revised, AFTER_GO, IF_NOTHING))
 
     def test_the_showrunner_word_wait_in_produce_md_files_and_withdraws_an_action(self) -> None:
         words = {"name": "hana", "exact words": "yes", "host": "natedev", "cwd": "/fixture/repo",
@@ -486,33 +561,63 @@ class ActionTests(unittest.TestCase):
                  "why": "The word arrived.", "what you approve": APPROVES, "what happens after go": AFTER_GO,
                  "what happens if you do nothing": IF_NOTHING}
 
-        def documented(operation: str) -> list[str]:
-            found = re.search(rf"`~/\.claude/scripts/lib/py -m scripts\.for_you\.action ({operation} [^`]*)`",
-                              PRODUCE.read_text(encoding="utf-8"))
+        root = self.folder.parent
+        home = root / "home"
+        installed = home / ".claude"
+        shim = installed / "scripts/lib/py"
+        checkout = PRODUCE.parents[2]
+        shim.parent.mkdir(parents=True)
+        _ = shim.write_text(
+            f"#!{sys.executable} -IB\n"
+            + "from pathlib import Path\nimport sys\n"
+            + "assert Path.cwd() == Path(__file__).resolve().parents[2]\n"
+            + "assert sys.argv[1:3] == ['-m', 'scripts.for_you.action']\n"
+            + f"sys.argv[0] = {str(checkout / 'scripts/for_you/action.py')!r}\n"
+            + f"sys.path.insert(0, {str(checkout)!r})\n"
+            + "from scripts.console_text.test_support import accepting_console_text\n"
+            + "from scripts.for_you import action\n"
+            + "with accepting_console_text():\n"
+            + "    raise SystemExit(action.main(sys.argv[3:]))\n",
+            encoding="utf-8",
+        )
+        shim.chmod(0o700)
+        staff_file = root / "staff.json"
+        parent = self.requester.parent
+        assert isinstance(parent, staff.ReportsTo)
+        showrunner = staff.StaffRow(parent.id, "showrunner", "release", staff.STAFF_ROOT, current_session=parent.id)
+        _ = staff_file.write_text(json.dumps({"schema": 2, "rows": [showrunner.to_json(), self.requester.to_json()]}),
+                                  encoding="utf-8")
+        environment = {**os.environ, "HOME": str(home), "STAFF_FILE": str(staff_file),
+                       "REVIEW_LINKS_HOST": "fixture.invalid", "REVIEW_LINKS_ROOT": str(root / "reviews")}
+        document = PRODUCE.read_text(encoding="utf-8")
+
+        def run_documented(operation: str) -> str:
+            found = re.search(r"`(env -C ~/\.claude ~/\.claude/scripts/lib/py -m scripts\.for_you\.action "
+                              + rf"{operation} [^`]*)`", document)
             assert found is not None, operation
-            return shlex.split(re.sub(r"<([^<>]+)>", lambda part: words.get(part[1], part[0]), found[1]))
+            arguments = shlex.split(re.sub(r"<([^<>]+)>", lambda part: words[part[1]], found[1]))
+            arguments = [str(home / argument[2:]) if argument.startswith("~/") else argument
+                         for argument in arguments]
+            result = subprocess.run(arguments, cwd=root, env=environment, capture_output=True,
+                                    text=True, check=False, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
 
-        with staff.supplied_snapshot(staff.StaffSnapshot((self.requester,))), \
-                patch.object(action, "card_url", return_value="http://fixture/review"):
-            result, output = self.cli(*documented("add"))
-            self.assertEqual(result, 0)
-            key, _ = output.splitlines()
-            record = self.store.get(key)
-            self.assertEqual((record.status, record.command, record.waits), ("open", "yes", "13 hana units paused"))
-            self.assertEqual((record.decision, record.tab), (DECISION, "hana"))
-            arguments = documented("withdraw")
-            self.assertIn("<key>", arguments)
-            result, _ = self.cli(*(key if argument == "<key>" else argument for argument in arguments))
-            self.assertEqual(result, 0)
-            self.assertEqual(self.store.get(key).status, "withdrawn")
+        key, _ = run_documented("add").splitlines()
+        record = self.store.get(key)
+        self.assertEqual((record.status, record.command, record.waits), ("open", "yes", "13 hana units paused"))
+        self.assertEqual((record.decision, record.tab), (DECISION, "hana"))
+        words["key"] = key
+        self.assertEqual(run_documented("withdraw").strip(), key)
+        self.assertEqual(self.store.get(key).status, "withdrawn")
 
-    def test_card_url_uses_existing_origin_and_opens_for_you(self) -> None:
+    def test_card_url_uses_existing_origin_and_opens_needs_me(self) -> None:
         from scripts.review_links import review_link
 
         with patch.object(review_link, "review_root", return_value=self.folder), \
                 patch.dict(os.environ, {"REVIEW_LINKS_HOST": "fixture.invalid"}):
             url = action.card_url()
-        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=for-you$")
+        self.assertRegex(url, r"^http://fixture\.invalid:\d+/console/\?page=studio&at\.studio=%2Fconsole%2Fstudio\.html%23show%3Dneeds-me$")
         self.assertFalse(self.folder.exists())
 
 

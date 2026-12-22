@@ -93,14 +93,17 @@ The showrunner staff row gives its path. The row's `name` is the production name
 - **Parent production:** <path to parent production doc> — style productions only:
   the hand-off destination and the doc used to merge hand-offs while a root
 - **Merge checkout:** <absolute integration worktree path> — enrolled productions only
-- **Merge tests:** <backticked commands for the integration checkout on every merge,
-  in addition to the changed packages' tests. The nightly run checks types.
-  Exclude type checks from Merge tests.
-  Use `bash ~/.claude/scripts/direct/verify.sh test app`, for example.
-  Text after the first unbackticked `(` is commentary>; `—` if none. Each command runs with no shell;
-  `~` and `$VAR` expand. Its first word must be on PATH or an executable file in the
-  checkout: a package name, a directory or an unset variable is refused before the merge
-  starts
+- **Merge tests:** Use `—` for no extra tests. By default, the merge tests each package that owns a changed file.
+  Write changed crates and their dependents without backticks in place of crate names.
+  This rule also selects crates that name changed files in Rust source and all direct and indirect workspace dependents.
+  A non-Markdown change outside the member folders or in the root package selects all workspace members.
+  A Markdown file in a member package, including the root package, selects that package and its dependents.
+  An external Markdown file selects only crates that name it and their dependents.
+  You can also list commands in backticks, such as `bash ~/.claude/scripts/direct/verify.sh test app`.
+  Each command runs on every merge in the integration checkout without a shell.
+  The first `(` outside backticks starts a comment. The merge expands `~` and `$VAR` and refuses unset variables.
+  The first word must name a program on PATH or an executable file in the checkout.
+  Exclude type checks. The nightly run checks types.
 - **Capacity:** <cores and memory read by /producer:greenlight, and the unit count it allows>
 - **UX guide:** <path to the project's UX rules, e.g. `~/rust/hanadocs/ux`>; omit when
   nothing users see changes
@@ -341,7 +344,9 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
       A line inside a shell here-document can cause a false advisory report.
 
    Send the notice only when both runs are green. Name the join hash and both
-   results in it.
+   results in it. Name no log path: pass close deletes a worker's run logs.
+   The showrunner reads each gate result from buildlog by the hash:
+   `~/.claude/scripts/lib/py ~/.claude/scripts/buildlog/cli.py query "SELECT id, selection, status, modules_run FROM gate_runs WHERE sha = '<hash>'"`.
 
    ```
    phase <N> checkpoint <hash> — <title>. Shots: <paths | none, no visible change>. Phase <next> ETA: <HH:MM zone>
@@ -384,7 +389,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    Each shot is dark mode at desktop width; send a light mode or phone width
    shot only when the user asks for it.
 
-   A List item with the line "Mockup first" needs one dark desktop picture of the change on the Images page, registered with `images.py register --list-item L<n>`. Build nothing for it before nate answers the picture. A Bug or Enhancement from New item has this line unless nate chose "No mockup".
+   A List item with the line "Mockup first" needs one dark desktop picture of the change. Register it with `images.py register --list-item L<n>`. Wait for nate's answer before the build. New item adds the line to nate's Bugs and Enhancements unless he chose "No mockup".
 
    Such a notice carries the third line: the verdict of the design check
    (`/unit:direct` → <UXReview/>) given on exactly the shots this notice sends
@@ -400,8 +405,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    Give each independent phase its own berth reservation and checkpoint
    (`/showrunner:produce` → Rules, parallel by default).
    Use `worktrees.py make <repo word> <unit> p<phase id>` for a phase that runs beside the current phase.
-   Run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py remove <path>` after its checkpoint reaches origin.
-   Send the reported checkout and output paths to the showrunner as a removal list.
+   Run `~/.claude/scripts/lib/py ~/.claude/scripts/worktree/worktrees.py finish <path>` when the merge notice says the phase is on main.
    Use a distinct short name `p<phase id>` for each phase.
    A phase better run as its own unit goes to the showrunner as a proposed split
    (phases, files, shared files, merge order), never to the user.
@@ -465,8 +469,8 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    - **A fix that fails twice** (2026-10-01, measured: one bar-fit finding
      failed four times before the fifth attempt held). When the same finding
      is still open after two fixes, send no third worker pass with the same
-     approach. First find why the fixes did not hold, write it in the
-     attempts log, then dispatch once with an approach that addresses that
+     approach. First find why the fixes did not hold, write it in the List
+     item, then dispatch once with an approach that addresses that
      cause. Apply the Astra step above before that next approach (the user, 2026-10-28).
 
    Before the hard landing, everything else is fixed before the checkpoint. This is packaging under
@@ -517,7 +521,7 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
     Continue if the tests pass. If the code blocks you, use item 10's line.
     While you wait, take the work the showrunner names.
     You can also start independent phase work, tests, docs, or research.
-    Build a fix in a numbered copy. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --showrunner <name> --unit <unit> --work <word> --purpose <word> -- <command>`.
+    Build a fix in a numbered copy. Run `~/.claude/scripts/lib/py ~/.claude/scripts/lib/build_copies.py run --source <worktree> --commit <hash> --work <word> --purpose <word> -- <command>`.
 15. **A failed lint** (user, 2026-10-01: 12 lint runs in a row on an
     unchanged tree failed on the same error; 60 failed lints in one day cost
     about 75 minutes). Lint covers the whole workspace. When it fails, fix
@@ -543,10 +547,12 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
     phases that cite it and add it to the plan's `> **Issues:**` line; your
     run marks it active and its end-of-run as-built pass closes it
     (`/showrunner:proposal`).
-17. **Change review.** Every change the user can see or check carries a
-    `Change-Review:` line in its checkpoint (`/unit:checkpoint`). A change
-    outside a checkpoint goes on the list through `/change_review add`. Never
-    ask the user to check something directly.
+17. **Change review.** Each incoming non-merge commit needs a `Change-Review:` line.
+    A commit can omit the line if every changed file is Markdown or matches a test path.
+    Use `Change-Review: none — <reason>` for a commit with no visible result.
+    Every supplied line must follow the format in `commands/change_review.md`.
+    Use `/change_review add` for a ready change with no automatic row.
+    Never ask the user to check something directly.
     A row requires a change the user can check now, merged where they run it and live after rebuild, restart or deploy.
     Until then, add no row.
     Merge callers share `list_ready`, which fetches `origin main` before it adds missing rows.

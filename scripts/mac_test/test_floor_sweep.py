@@ -19,6 +19,7 @@ import unittest
 from typing import TextIO, cast, override
 from unittest import mock
 
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.agents import worker_lifecycle
 from scripts.mac_test import claim_state, eligibility, offload
 from scripts.lib import conf, free_space, test_hang_guard
@@ -88,7 +89,7 @@ class FloorSweepTests(unittest.TestCase):
             + """ps() { printf 'fixture-start-%s\\n' "$2"; }""" + "\n"
         )
 
-        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: list[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             self.assertEqual((arguments[0], arguments[-2]), ("ssh", "fixture-mac"))
             result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]],
                                     capture_output=True, text=True, timeout=5, check=False)
@@ -96,7 +97,7 @@ class FloorSweepTests(unittest.TestCase):
 
         settings = eligibility.probe_settings(conf.read(self.settings))
         old, new, absent, malformed = (
-            offload.MacClaimProbe(name, offload.SavedOffloadFolder(self.root / (name + ".folder")))
+            offload.MacClaimProbe(name, offload_folder_record.SavedOffloadFolder(self.root / (name + ".folder")))
             for name in ("old", "new", "absent", "malformed")
         )
         _ = malformed.folder.path.write_text("relative/path\n")
@@ -128,7 +129,7 @@ class FloorSweepTests(unittest.TestCase):
             + "ps() { printf 'fixture-start-41\\n'; }\n"
         )
 
-        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: list[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             result = subprocess.run(["/bin/sh", "-c", commands + arguments[-1]],
                                     capture_output=True, text=True, timeout=5, check=False)
             return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
@@ -145,7 +146,7 @@ class FloorSweepTests(unittest.TestCase):
         _ = write_config_fixture(self.settings, "host=fixture-mac\nmirror_root=~/fixture-mirrors\n")
         settings = eligibility.probe_settings(conf.read(self.settings))
         record = self.root / "hana.folder"
-        claim = offload.MacClaimProbe("hana", offload.SavedOffloadFolder(record))
+        claim = offload.MacClaimProbe("hana", offload_folder_record.SavedOffloadFolder(record))
         commands = (
             "osascript() { printf '176093659136\\n'; }\n"
             + "hostname() { printf 'fixture-mac\\n'; }\n"
@@ -154,7 +155,7 @@ class FloorSweepTests(unittest.TestCase):
             + "ps() { printf 'fixture-start-41\\n'; }\n"
         )
 
-        def capture(arguments: list[str], _deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: list[str], _deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             result = subprocess.run(["/bin/sh", "-c", commands + failure + arguments[-1]],
                                     capture_output=True, text=True, timeout=5, check=False)
             return offload.CommandOutput(result.returncode, result.stdout, result.stderr)
@@ -188,7 +189,7 @@ class FloorSweepTests(unittest.TestCase):
                 waiting.set()
                 raise
 
-        def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
+        def capture(arguments: list[str], deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
             _ = arguments, deadline
             entered.set()
             if not release.wait(10):
@@ -218,8 +219,8 @@ class FloorSweepTests(unittest.TestCase):
         state = self.root / "state"
         state.mkdir()
 
-        def capture(arguments: list[str], deadline: offload.CommandDeadline) -> offload.CommandOutput:
-            self.assertEqual(deadline, offload.CommandTimeLimit(3))
+        def capture(arguments: list[str], deadline: command_capture.CommandDeadline) -> offload.CommandOutput:
+            self.assertEqual(deadline, command_capture.CommandTimeLimit(3))
             self.assertEqual(arguments[-2], "mac")
             self.assertEqual(shlex.split(arguments[-1].splitlines()[1]), [
                 "~/.claude/scripts/lib/py", "~/.claude/scripts/lint/sweep.py",
@@ -248,8 +249,8 @@ class FloorSweepTests(unittest.TestCase):
              "floor sweep timed out on the Mac"),
             (offload.CommandOutput(0, "rc=124\n", "floor sweep timed out"),
              "floor sweep timed out on the Mac. Mac floor cleanup is unconfirmed"),
-            (offload.COMMAND_TIMED_OUT, "floor sweep timed out after 9 s. Mac floor cleanup is unconfirmed"),
-            (offload.COMMAND_COULD_NOT_START, "floor sweep could not start"),
+            (command_capture.COMMAND_TIMED_OUT, "floor sweep timed out after 9 s. Mac floor cleanup is unconfirmed"),
+            (command_capture.COMMAND_COULD_NOT_START, "floor sweep could not start"),
             (offload.CommandOutput(0, "", ""), "floor sweep returned no valid status. Mac floor cleanup is unconfirmed"),
         ):
             errors = io.StringIO()
@@ -299,6 +300,7 @@ from pathlib import Path
 from scripts.copies import copies
 with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
     print("run started", flush=True)
+    assert sys.stdin.readline() == "finish\\n"
 """
         launch = shlex.join([sys.executable, "-B", "-c", program, str(mirror)])
         remote = offload.after_mac_floor_group(str(mirror), launch)
@@ -317,6 +319,11 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
                     ready, _, _ = select.select([stdout], [], [], 10)
                     self.assertTrue(ready)
                     self.assertIn("waiting for the Mac floor sweep", stdout.readline())
+                # The next removal cannot pass the waiting run.
+                with sweep.mac_floor_mirror_leases({mirror}) as acquired:
+                    self.assertFalse(acquired)
+                _ = process.stdin.write("finish\n")
+                process.stdin.flush()
                 output, _ = process.communicate(timeout=10)
                 self.assertEqual(process.returncode, 0, output)
                 self.assertEqual(output, "run started\n")
@@ -345,7 +352,7 @@ with copies.local_mirror_lease(Path(sys.argv[1]), "fixture"):
             _ = write_config_fixture(self.settings, f"mirror_root={root}\n")
             relative = root.removeprefix("~/")
             near = relative.replace(".", "X", 1) if "." in relative else relative.replace("-", "X", 1)
-            for scope in (offload.ALL_MIRRORS, self.repository):
+            for scope in (offload_folder_record.ALL_MIRRORS, self.repository):
                 with self.subTest(root=root, scope=type(scope).__name__):
                     script = offload.mirror_selector_script(scope)
                     suffix = "/hana" if isinstance(scope, eligibility.KnownRepository) else ""
@@ -435,7 +442,7 @@ select_leftovers
         _ = write_config_fixture(self.settings,
             f"mirror_root={root}\nsweep_floor_roots=/tmp ~/rust {root}\n")
         self.assertEqual(offload.mac_mirror_root().relative, "fixture-mirrors")
-        self.assertIn("[f]ixture-mirrors/", offload.mirror_selector_script(offload.ALL_MIRRORS))
+        self.assertIn("[f]ixture-mirrors/", offload.mirror_selector_script(offload_folder_record.ALL_MIRRORS))
         _, roots = sweep.mac_floor_settings(conf.read(self.settings))
         self.assertIn(root, roots)
 

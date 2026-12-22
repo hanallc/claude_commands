@@ -15,7 +15,8 @@ from typing import TypedDict, cast, final, override
 
 from scripts.whoami import worker_usage
 from scripts.usage.test_outcomes import OutcomeFixture
-from scripts.usage.test_collect import FIXTURES as COLLECT_FIXTURES, SNAPSHOT_COMMIT_SCRIPT, SshBehavior
+from scripts.usage import agents_log, collect
+from scripts.usage.collect_test_support import SNAPSHOT_COMMIT_SCRIPT
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 
@@ -109,31 +110,24 @@ class StoreReadoutTests(OutcomeFixture):
         for index, at in enumerate(("2026-10-04T12:00:00Z", "2026-10-05T12:00:00Z",
                                     "2026-10-10T19:40:00Z", "2026-10-10T22:40:00Z", "2026-10-11T00:00:00Z")):
             _ = self.commit(f"checkpoint(workers): phase {index} — Invented", at)
-        mac_home = self.root / "fixture-mac-home"
-        for suffix in (".codex/sessions/2026/10/10", ".claude/projects", ".local/state/plan-delegate/runs",
-                       ".local/state/usage-model"):
-            (mac_home / suffix).mkdir(parents=True)
-        _ = shutil.copyfile(DAY1_FIXTURES / "mac-shared.jsonl", mac_home / ".codex/sessions/2026/10/10/rollout-shared.jsonl")
-        _ = (mac_home / ".local/state/usage-model/agents.jsonl").write_bytes(b"")
         (self.root / "bin").mkdir()
-        source = (COLLECT_FIXTURES / "mac/fake_ssh.py").read_text().split("\n", 1)[1]
-        _ = (self.root / "bin/ssh").write_text(f"#!/usr/bin/env {READOUT.parents[1] / 'lib/py'}\n{source}")
-        (self.root / "bin/ssh").chmod(0o700)
         (self.root / "outside-checkout").mkdir()
-        _ = self.collect()
+        _ = shutil.copyfile(DAY1_FIXTURES / "mac-shared.jsonl", self.root / "rollout-shared.jsonl")
+        self.historical_usage(collect.SourceState.SKIPPED)
 
-    def mac_pass(self, behavior: SshBehavior = "complete") -> None:
-        report = self.root / "ssh-report.json"
-        self.assertFalse(report.exists())
-        configuration = {"home": str(self.root / "fixture-mac-home"),
-                         "execution_directory": str(self.root / "outside-checkout"),
-                         "report": str(report), "behavior": behavior, "database": str(self.db_path),
-                         "previous_role_read_at": ""}
-        _ = (self.root / "ssh-configuration.json").write_text(json.dumps(configuration), encoding="utf-8")
-        _ = self.collect(mac_pass="fixture")
-        self.assertTrue(report.is_file())
-        _ = cast(dict[str, object], json.loads(report.read_text(encoding="utf-8")))
-        report.unlink()
+    def historical_usage(self, state: collect.SourceState = collect.SourceState.READY) -> None:
+        _ = self.collect()
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.row_factory = sqlite3.Row
+            log = agents_log.RoleLog({}, ())
+            if state is collect.SourceState.READY:
+                path = self.root / "rollout-shared.jsonl"
+                _ = collect.collect_file(db, "mac", str(path), path, "codex", collect.RoleResolver(log, set()))
+            if state in (collect.SourceState.READY, collect.SourceState.UNREACHABLE, collect.SourceState.PARTIAL):
+                role_state = collect.SourceState.UNREACHABLE if state is collect.SourceState.UNREACHABLE else collect.SourceState.READY
+                collect.save_role_source(db, "mac", log, role_state)
+            for family in ("claude", "codex", "history"):
+                collect.save_turn_source(db, "mac", family, state)
 
     def environment(self) -> dict[str, str]:
         environment = os.environ.copy()
@@ -175,7 +169,7 @@ class StoreReadoutTests(OutcomeFixture):
         return result.stdout
 
     def test_readout_without_db_uses_the_collectors_store_path_at_run_time(self) -> None:
-        self.mac_pass()
+        self.historical_usage()
         result = self.readout(explicit_db=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, self.expected())
@@ -197,7 +191,7 @@ raise SystemExit(result)
         self.assertEqual(result.stdout, self.expected())
 
     def test_readout_figures_freshness_and_sources_share_one_snapshot_during_a_writer_commit(self) -> None:
-        self.mac_pass()
+        self.historical_usage()
         expected = self.expected()
         script = "import sys\n" + SNAPSHOT_COMMIT_SCRIPT + """
 from scripts.whoami import worker_usage
@@ -215,7 +209,7 @@ raise SystemExit(result)
                          "unreachable")
 
     def test_store_readers_keep_working_in_the_previous_journal_mode(self) -> None:
-        self.mac_pass()
+        self.historical_usage()
         with closing(sqlite3.connect(self.db_path)) as db:
             self.assertEqual(db.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
         _ = self.assert_readout()
@@ -232,7 +226,7 @@ raise SystemExit(result)
         self.assertEqual(result.stdout, self.expected("expected-same-time-edit.md"))
 
     def test_day_one_store_readout_matches_hand_computed_dated_weights_and_account_rates(self) -> None:
-        self.mac_pass()
+        self.historical_usage()
         _ = self.assert_readout()
         self.assertEqual(len(self.rows("SELECT * FROM turns WHERE family = 'codex'")), 7)
         self.assertEqual(self.values(self.rows("SELECT machine, agent_id FROM openings WHERE agent_id = 'shared' " +
@@ -243,12 +237,12 @@ raise SystemExit(result)
         path = self.codex_root / "2026/10/10/rollout-local-shared.jsonl"
         self.append_bytes(path, (record("event_msg", "2026-10-10T19:20:00Z",
                                         {"type": "contextCompaction"}) + "\n").encode())
-        self.mac_pass()
+        self.historical_usage()
         _ = self.assert_readout("expected-opening-active.md")
 
     def test_two_weight_cuts_deduplicate_simultaneous_starts_and_last_piece_without_checkpoint_is_unavailable(self) -> None:
         _ = shutil.copyfile(DAY1_FIXTURES / "extra-cuts.jsonl", self.codex_root / "2026/10/10/rollout-extra-cuts.jsonl")
-        self.mac_pass()
+        self.historical_usage()
         script = """
 import sys
 from datetime import datetime, timezone
@@ -264,12 +258,12 @@ raise SystemExit(worker_usage.run(sys.argv[1:]))
 
     @process_boundary
     def test_readout_uses_only_the_store_from_another_directory_without_pythonpath(self) -> None:
-        self.mac_pass()
+        self.historical_usage()
         before = self.db_path.read_bytes()
-        for directory in (self.claude_root, self.codex_root, self.history, self.root / "fixture-mac-home",
+        for directory in (self.claude_root, self.codex_root, self.history,
                           self.repository, self.production_docs):
             shutil.rmtree(directory)
-        for path in (self.agents_path, self.root / "readings.jsonl", self.root / "baseline-readings.jsonl"):
+        for path in (self.agents_path, self.root / "rollout-shared.jsonl", self.root / "readings.jsonl", self.root / "baseline-readings.jsonl"):
             path.unlink()
         for binary in ("ssh", "git"):
             _ = (self.root / "bin" / binary).write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
@@ -278,35 +272,29 @@ raise SystemExit(worker_usage.run(sys.argv[1:]))
         self.assertEqual(self.db_path.read_bytes(), before)
 
     def test_nonready_mac_keeps_stored_usage_and_the_last_complete_time_then_recovers_once(self) -> None:
-        self.mac_pass()
+        self.historical_usage()
         query = "SELECT family, last_complete_at FROM turn_sources WHERE machine = 'mac' ORDER BY family"
         complete = self.all_values(self.rows(query))
         turns = self.all_values(self.rows("SELECT * FROM turns WHERE machine = 'mac' ORDER BY turn_key"))
-        cases: tuple[tuple[SshBehavior, str], ...] = (("unreachable", "unreachable"), ("cut_before_status", "partial"))
-        for behavior, state in cases:
+        for state in (collect.SourceState.UNREACHABLE, collect.SourceState.PARTIAL, collect.SourceState.SKIPPED):
             with self.subTest(state=state):
-                if state == "partial":
-                    path = self.root / "fixture-mac-home/.codex/sessions/2026/10/10/rollout-shared.jsonl"
-                    self.append_bytes(path, (record("turn_context", "2026-10-11T00:59:00Z",
-                                                    {"model": "gpt-6.1-sol"}) + "\n").encode())
-                self.mac_pass(behavior)
+                self.historical_usage(state)
+                _ = self.collect()
                 self.assertEqual(self.all_values(self.rows(query)), complete)
                 self.assertEqual(self.all_values(self.rows("SELECT * FROM turns WHERE machine = 'mac' ORDER BY turn_key")), turns)
-                _ = self.assert_readout(f"expected-{state}.md")
-        _ = self.collect()
-        self.assertEqual(self.all_values(self.rows(query)), complete)
-        _ = self.assert_readout("expected-skipped.md")
-        path = self.root / "fixture-mac-home/.codex/sessions/2026/10/10/rollout-shared.jsonl"
+                _ = self.assert_readout(f"expected-{state.value}.md")
+        path = self.root / "rollout-shared.jsonl"
+        self.append_bytes(path, (record("turn_context", "2026-10-11T00:59:00Z", {"model": "gpt-6.1-sol"}) + "\n").encode())
         self.append_bytes(path, (tokens("2026-10-11T01:00:00Z", 10, 0, 0) + "\n").encode())
-        self.mac_pass()
+        self.historical_usage()
         self.assertEqual(len(self.rows("SELECT * FROM turns WHERE machine = 'mac'")), 3)
         recovered = self.all_values(self.rows("SELECT * FROM turns WHERE machine = 'mac' ORDER BY turn_key"))
-        self.mac_pass()
+        self.historical_usage()
         self.assertEqual(self.all_values(self.rows("SELECT * FROM turns WHERE machine = 'mac' ORDER BY turn_key")), recovered)
         _ = self.assert_readout("expected-recovered.md")
 
     def test_never_completed_mac_read_is_named_without_discarding_local_figures(self) -> None:
-        self.mac_pass("unreachable")
+        self.historical_usage(collect.SourceState.UNREACHABLE)
         _ = self.assert_readout("expected-never.md")
 
 
@@ -364,7 +352,7 @@ with patch.object(sqlite3, 'connect', counting_connect), \\
         return cast(ReadoutFunctionCalls, json.loads(result.stdout))
 
     def test_readout_python_sql_calls_do_not_grow_with_turn_count_and_sources_are_shared(self) -> None:
-        self.mac_pass()
+        self.historical_usage()
         initial = self.function_calls()
         self.assertFalse(initial["weighting_registered"])
         self.assertEqual(initial["sources_called"], 1)
@@ -379,7 +367,7 @@ with patch.object(sqlite3, 'connect', counting_connect), \\
                 if payload.get("type") == "token_count":
                     expanded.extend([line] * 3)
             _ = path.write_text("\n".join(expanded) + "\n", encoding="utf-8")
-        path = self.root / "fixture-mac-home/.codex/sessions/2026/10/10/rollout-shared.jsonl"
+        path = self.root / "rollout-shared.jsonl"
         expanded_mac: list[str] = []
         for line in path.read_text(encoding="utf-8").splitlines():
             expanded_mac.append(line)
@@ -389,7 +377,7 @@ with patch.object(sqlite3, 'connect', counting_connect), \\
                 expanded_mac.extend([line] * 3)
         _ = path.write_text("\n".join(expanded_mac) + "\n", encoding="utf-8")
         self.db_path.unlink()
-        self.mac_pass()
+        self.historical_usage()
         self.assertEqual(len(self.rows("SELECT * FROM turns WHERE family = 'codex'")), before * 4)
         expanded_calls = self.function_calls()
         self.assertEqual(expanded_calls["sources_called"], 1)

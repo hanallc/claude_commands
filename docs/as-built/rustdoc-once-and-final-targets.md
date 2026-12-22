@@ -47,11 +47,39 @@ The example scan refuses tests inside examples before a build starts.
 3. If `lint.conf` has `doc=off`, it prints one line that says it ignores the switch.
 4. It runs `LINT_CONFIG_FORCE=1 invoke_doc --workspace` against the staged snapshot.
    Local execution uses the Cargo token and memory gate.
+   The leased copy uses its own Cargo target.
    Remote execution sends the snapshot through `--source-root` with the original repository identity.
    A named package owns feature names without a slash.
    Without a package, feature names pass unchanged.
 5. On exit 0, `doc_record` computes the staged tree id again. If the staged tree changed during the run, it prints a notice and writes no record.
 6. Otherwise it writes `~/.local/state/verify/doc_pass/<tree_id>.json`.
+
+### Recovery after an incomplete documentation build
+
+After admission, the machine that runs Cargo starts `scripts/lint/doc_index.py`.
+This applies to both `verify.sh doc` and `lint doc`.
+The helper selects `--target-dir`, then `CARGO_TARGET_DIR`, then the target from `cargo metadata --no-deps`.
+With `--target` or `--target=...`, Cargo uses another documentation folder.
+The helper starts Cargo directly and skips marks and recovery for these commands.
+
+Each other run locks its own file before it publishes the file as `<target>/doc/.rustdoc-run-<run id>`.
+The helper holds the lock until it exits. Cargo does not inherit the lock.
+A successful run removes its mark. A failed or stopped run leaves an unlocked mark.
+
+The helper ignores locked marks.
+If it finds an unlocked mark, it tries to take the existing Cargo locks and the rustdoc lock on `doc/.lock` without waiting.
+It uses `flock` on Linux and a POSIX record lock on macOS for rustdoc.
+It checks for unlocked marks again under these locks.
+If any remain, it removes `doc/search.index` if present, then removes those unlocked marks.
+The helper refuses links at the target, doc folder, and search index.
+It releases the repair locks before Cargo starts.
+A busy lock or a repair error gives a diagnostic and lets Cargo run.
+A damaged index without a mark can cause one failure before the next run repairs it.
+
+The documentation pages stay in place. Cargo documents only changed crates.
+Search lists the other crates again only after Cargo documents them again.
+
+### Development features
 
 At call start, `verify.sh` reads `[workspace.metadata.dev] features = [...]` once from the repository root `Cargo.toml`.
 It adds this list to check, test, final, doc, and build without `--release`.
@@ -152,7 +180,7 @@ It never writes state or prunes records. `--tree` requires `--saved`.
 ### The example scan
 
 `verify_metadata.py` answers `untested-examples:<scope>` from the call's saved metadata before the cache lookup and any build.
-It runs for `final` and `verify.sh test [<package>]`, with or without `--features`.
+It runs for `final` and `verify.sh test [<package>[,<package>...]]`, with or without `--features`.
 It does not run for `--filter` or `--test <name>`.
 For each example, it scans for source lines that start with `#[cfg(test)]` or `#[...test]`, with optional `path::` segments.
 For a directory example (`examples/<name>/main.rs`), it scans every `.rs` file in that folder.
@@ -164,8 +192,9 @@ Each violation gets two stderr lines, a reason and a correction:
 
 One example can get both refusals; the test refusal comes first. Offenders follow metadata order: package, then target. A blank line separates two offenders. Any offender gives exit 2.
 
-The `test-targets` answer in `verify_metadata.py` selects targets for `verify.sh test [<package>]`.
-`take_test_targets` reads that answer into `TEST_SELECTION`.
+`verify_metadata.py` selects targets with `test-targets` for `verify.sh test [<package>[,<package>...]]`.
+For a package list, verify combines the target flags for all named packages and removes duplicates.
+`take_test_targets` reads the flags into `TEST_SELECTION`.
 Without a package, it reads every workspace member.
 For a named package, it selects `--lib` when present, binaries, and test-enabled `test` and `bench` targets.
 It never selects examples.

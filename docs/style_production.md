@@ -33,7 +33,7 @@ Every partial B rule also has a C read in its own family.
 
 ## Style units
 
-Launch each style unit with `production/add_unit.py --unit-type style --plan <unit plan>`.
+Launch each style unit with `production/add_unit.py <unit> <unit plan> --unit-type style`.
 Staff selects `/unit:style` for launch, restart, and compaction.
 The director reads `commands/unit/style.md` and the contracts in `docs/direct/style_unit.md`.
 
@@ -253,8 +253,12 @@ and possible path-attribute owners; a conservative overlap also waits. It uses
 the same protected build inputs as refill.
 
 Standing plans carry `> **Standing:** style_plan.py` and live under
-`docs/style-production/units/`. Git-exclude them: the ledger is their record,
-and checkpoint and shrink never commit or shrink them. Keep production
+`docs/style-production/units/`. Git-exclude them.
+The ledger stores tickets, checkpoints and pinned rule texts.
+It omits the plan head (`Delegation Context`) and hand-written phases.
+Keep a copy of both with the production.
+The cargo-liner production keeps its copy in hanadocs at `showrunners/cargo-liner/style.md`.
+Checkpoint never commits these plans. Shrink skips them. Keep production
 instructions and plans out of `docs/style/` and `docs/<member>/style/`, which
 `rules.load_rules` reads as local rules.
 `add_unit.py` copies the standing plan from the integration checkout into the unit worktree.
@@ -277,22 +281,17 @@ Otherwise, refill checks whether new branch-point commits touch the selected tic
 Unrelated main changes permit work on the existing synced inputs.
 Assigned tickets resume, and refill can fill the remaining configured slots.
 The ticket's final merge takes its configured receiving branch.
-Only the selected proposal also reads its edit footprint at pushed main, so a
-new reference to a renamed or moved item holds it too. Its protected files are
-the union of the footprints at the synced tip, unit base and pushed main; an
-unreadable main footprint holds with `touched set unknown`.
-One batched name-status history read serves both selection passes, including
-edits later reverted. It reads NUL-delimited bytes and decodes paths exactly,
-preserving carriage returns; unrepresentable paths hold closed. A missing tip, a git error, a synced tip that neither
-contains main nor is its ancestor, a rename or copy anywhere in the range, or
-an unknown crate for a selected file holds refill closed. The pushed tip is `origin/<branch point>`, or the
-local branch when the repository has no `origin`. The checkouts share one
-repository, so the local branch can hold a parent merge whose gate is still
-running. Reconcile and handoff verification read the same pushed tip.
+The selector also checks the selected proposal's edit footprint at the pushed branch point.
+It includes references at that tip, the synced tip and the unit base.
+An unreadable footprint holds refill with `touched set unknown`.
+The history check includes edits that later commits reverted.
+Missing tips, divergent history or unavailable path evidence can hold refill.
+The pushed tip is `origin/<branch point>`.
+A repository without `origin` uses the local branch.
+Reconcile and handoff verification use the same pushed tip.
 Report a waiting state once and end the turn blocked until sync, a board retry
 message, or `ticket <id> merged; refill.` wakes the director. `ticket merge`
-sends that wake to every unit waiting for sync. Refill records its wait before
-checking once more for work; delivery clears only that wait, preserving a later one.
+sends that wake to every unit waiting for sync. Delivery clears the wait that it reported.
 
 For N=1 tickets without code changes, apply <StyleNoChangeTicket/> in `docs/direct/style_unit.md`.
 
@@ -312,6 +311,11 @@ Refill only the unit worktree's own plan copy:
 ~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py next-phase --unit <unit> --plan <unit-worktree>/<Plan cell> --repo <unit-worktree> --session-dir <run folder>
 ~/.claude/scripts/lib/py ~/.claude/scripts/style/style_plan.py queue --repo <checkout> [--unit <unit>]
 ```
+
+`next-phase` selects tickets through `cargo style next`.
+`queue` previews tickets through `cargo style queue`.
+Set `selection=rust` in `config/style_reader.conf`.
+Both commands refuse `selection=python` with exit 2.
 
 Refill selects only from the unit's configured families.
 Refill alternates tier D structure tickets with ready build tickets for approved findings.
@@ -583,14 +587,14 @@ remaining finding touches, rerun the gate and leave dropped cells stale.
 The parent merges each ticket checkpoint with the normal unit checkpoint command:
 `merge_checkpoint.py --production <parent showrunner name> <unit> <phase> <hash> --started <time>`.
 Then run `style_ledger.py ticket merge --repo <checkout> --id <ticket>`.
-Apply the `not built` and reservation recovery rules below.
+Apply the `not built` and reservation release rules below.
 Send the owning director `ticket <id> merged; refill.`
 This route needs no style hand-off.
 
 ### Style showrunner route
 
 Merge each unit checkpoint into the style merge branch when it arrives.
-Run `ticket merge` after the checkpoint merge to recover any retained reservation record.
+Run `ticket merge` after the checkpoint merge to release Berth claims.
 Use `merge_checkpoint.py --production <showrunner name> <unit> <phase> <hash> --started …`.
 The checkpoint does not filter code paths by responsibilities.
 The ticket gate and cargo-berth manage the ticket files and reservations.
@@ -599,21 +603,38 @@ The ledger saves the candidate, its parent and the full reservation before HEAD 
 The publication record prevents need, widen, yield and cancel changes for the ticket.
 Repeat the coordinator command to finish a pending publication.
 The coordinator records the checkpoint and confirms reservation release before it removes the publication record.
-`ticket merge` and `reconcile` also recover any retained reservation record.
-After the merge, run `style_ledger.py ticket merge --repo <checkout> --id <ticket>`
-to recover any retained reservation and wake units waiting for sync. Send the owning director
-`ticket <id> merged; refill.`
+The phase records its exact Berth claim ID and worktree on the assigned ticket.
+The checkpoint keeps the saved phase reference.
+Merge, reconcile and refill release claims from both phase records.
+A phase record failure permits the edit and writes to `cargo-berth/style-claim-errors.log` in the common Git directory.
+The director's edit hook runs Berth directly.
+Assignment records the holder worktree.
+If no assigned or checkpointed ticket uses that worktree, the merge saves its current Berth claim IDs.
+This includes claims without a session mapping.
+The merge saves the IDs in the same transaction that marks the ticket merged.
+A lookup failure reports a pending release and leaves the ticket checkpointed.
+The merge validates its ticket's phase record before it changes the ticket state.
+Merge capture and retry use the same phase claim check.
+The check reads the claims named by unmerged tickets and pending checkpoint publications.
+It also reads the phase records on the holder worktree, including records from merged tickets.
+Only a phase release can send a claim named by a phase record to Berth.
+If a peer phase record is unreadable, the merge saves the candidate IDs and reports a pending release.
+A retry reads the phase records again before it sends a saved claim to Berth.
+An unreadable phase record keeps the release pending.
+The retry deletes the saved release if a live ticket uses the worktree or a phase record names the claim.
+Reconcile continues with tickets that can merge independently.
+Refill retries saved IDs. This preserves claims acquired after the merge.
+After the merge, run `style_ledger.py ticket merge --repo <checkout> --id <ticket>` to release claims and wake units waiting for sync.
+Send the owning director `ticket <id> merged; refill.`
 For each `has no applied check` line that merge prints, check the change in the
 code, and run the printed `held built` command when the change is there. A rerun
 of `ticket merge` on a merged ticket prints these lines again. A finding whose
 change is not there waits for a person, who makes the change and
 runs that command, or waives the finding with
 `style_ledger.py held waive --repo <checkout> --id <finding id> --person <name>`.
-A merge that cannot release the reservation (the unit worktree moved off the
-checkpoint, or berth did not confirm the release) exits 2 with
-`ticket <id>: ... stays held; rerun ticket merge` and keeps it held; fix the
-cause and run `ticket merge` again, or let the next `reconcile` retry it. A
-merge after the release is confirmed releases nothing more.
+A merge that cannot release a reservation exits 2 and reports the pending release.
+Refill retries the release before it reads the Berth board for selection.
+Run `ticket merge` again after you fix a release error, or let `reconcile` retry it.
 The ledger accepts only a checkpoint contained by its stored style merge branch.
 Then run
 `style_sync.py send-handoff --repo <checkout> --production <style showrunner name> --checkpoint <style branch tip>`.
@@ -777,10 +798,13 @@ proof and its rules, and the unit text and the ticket gate read it. The classes:
   `types-live-with-their-behavior`, `split-by-type-ownership`): one item (a
   const, static, fn, struct, enum, type alias or impl) goes to its owning module
   or to a named shared owner (`constants.rs`, the type's module) in the same
-  crate. Its uses are re-pointed, and a re-export keeps every old path. It is
-  mechanical also where criteria 1 and 3 bar it. `prove_item_moves` finds that
-  only paths and `use` lines changed. The move is still held when the finding
-  names no destination, or when the move makes an import cycle or crosses crates.
+  crate. Point its uses to the new path or keep a re-export. Without a
+  re-export, the proof reads the text of every tracked file after the move.
+  It compares names in Unicode NFC form and counts names in comments and strings.
+  The move stays held if the proof cannot account for every occurrence.
+  The move is mechanical even where criteria 1 and 3 bar it.
+  The move stays held if the finding gives no destination, the move makes an
+  import cycle, or the move crosses crates.
 - `stale-allow-lint` (proof `lint_removal`; rule `test-module-allow-boilerplate`):
   a lint name goes out of an `allow` attribute in test code (a test file or a
   `#[cfg(test)]` item) when its pattern has no match in the attribute's scope,
@@ -950,9 +974,12 @@ the finding stays as it is for a person to waive or fix in the code. No file:
 - An unfiled finding, or a filed finding whose file is gone, is withdrawn, with
   no decision when it was unfiled.
 
-A finding that an open ticket builds is kept. When the synced commit moves
-after the step reads the declarations, it writes nothing and exits 1; run it
-again. The step prints
+The step withdraws a file rename finding with `declaration gone` if its source file is absent at the synced tip.
+It reads the source from the file name in Before or the file rename instruction in After.
+It resolves the source from the folder of `followed_from` when present, or the folder of the finding's path otherwise.
+A finding that an open ticket builds is kept.
+If the synced commit changes after the step reads the declarations, the step exits 1 without writing.
+Run the step again. The step prints
 `follow <finding> <rule> <path>:<line> -> <path>:<line>: <keyword> <name>`,
 `built <finding> <rule> <path>:<line>: <keyword> <name> renamed to <new name> in <path>:<line>`,
 `withdraw … declaration gone at <commit>`, `left … declared in <files>`,

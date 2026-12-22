@@ -3,22 +3,13 @@ from __future__ import annotations
 
 import html
 import secrets
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Protocol
 
 from scripts.production.delivery_state import QuestionAttempt, QuestionSendState
 from scripts.review_links import change_page, question_record
-
-
-@dataclass(frozen=True)
-class Answered:
-    question: question_record.Question
-
-
-@dataclass(frozen=True)
-class AnswerRefused:
-    reason: str
+from scripts.review_links.question_answers import Answered as Answered, AnswerRefused as AnswerRefused, answer as answer
 
 
 class QuestionStore(Protocol):
@@ -60,8 +51,6 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
         if isinstance(view, change_page.ResendBlocked):
             if view.state is QuestionSendState.UNKNOWN and new_question:
                 raise question_record.AnswerRefused(view.reason)
-            if isinstance(previous, QuestionAttempt):
-                status.defer_question(path)
             return change_page.question_envelope(page, record)
         if isinstance(view, change_page.QuestionDeliveryAccepted):
             return change_page.question_envelope(page, record)
@@ -75,10 +64,8 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
                              and (previous.message_id == prepared.message_id or same_list_slot))
             if new_question and not unsaved_draft and not saved.matches(previous):
                 raise question_record.AnswerRefused("The question does not match its delivery record.")
-            if unsaved_draft or view.state in (QuestionSendState.FAILED, QuestionSendState.UNKNOWN):
-                retry = replace(prepared, revision=record.revision + 1,
-                                earlier_unconfirmed=record.earlier_unconfirmed or (
-                                    not unsaved_draft and view.state is QuestionSendState.UNKNOWN))
+            if unsaved_draft or view.state is QuestionSendState.FAILED:
+                retry = replace(prepared, revision=record.revision + 1, earlier_unconfirmed=record.earlier_unconfirmed)
                 change_page.advance_question_attempt(path, record, retry)
                 record = retry
         else:
@@ -91,27 +78,10 @@ def ask(store: QuestionStore, target: change_page.QuestionDeliveryTarget,
         return change_page.ready_and_claim_question(status, path, record, saved)
 
 
-def answer(store: QuestionStore, item: str, question_id: str, text: str) -> Answered | AnswerRefused:
-    """Write one answer; the store checks the id again under its record lock."""
-    if not text.strip():
-        return AnswerRefused('Enter an answer first.')
-    question = next((question for question in store.questions(item) if question.question_id == question_id), None)
-    if question is None:
-        return AnswerRefused('Unknown question id.')
-    if question.answer is not None:
-        return AnswerRefused('This question already has an answer.')
-    response = question_record.Answer(text.strip(), datetime.now(UTC).isoformat())
-    try:
-        store.set_answer(item, question_id, response)
-    except question_record.AnswerRefused as error:
-        return AnswerRefused(str(error))
-    return Answered(replace(question, answer=response))
-
-
 def open_question_html(question: question_record.Question, *, asked_time_html: str = "", failed: bool = False) -> str:
     waiting = "" if failed else " — waiting for an answer"
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
-            + f'<h3>Question {html.escape(question.question_id)}{waiting}</h3>'
+            + f'<h3>Question{waiting}</h3>'
             + asked_time_html + f'<p>{html.escape(question.words)}</p>'
             + change_page.question_failure_html(failed) + '</section>')
 
@@ -119,7 +89,7 @@ def open_question_html(question: question_record.Question, *, asked_time_html: s
 def answered_question_html(question: question_record.Question, answer: question_record.Answer, *,
                            asked_time_html: str = "", answer_time_html: str = "", answer_mark_html: str = "") -> str:
     return (f'<section class="page-question" data-question="{html.escape(question.question_id, quote=True)}">'
-            + f'<h3>Question {html.escape(question.question_id)}</h3>'
+            + '<h3>Question</h3>'
             + asked_time_html + f'<p>{html.escape(question.words)}</p>'
             + '<h3>Answer' + answer_mark_html + '</h3>'
             + answer_time_html + f'<p>{html.escape(answer.text)}</p></section>')

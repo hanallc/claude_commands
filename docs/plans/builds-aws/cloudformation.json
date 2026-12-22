@@ -57,6 +57,10 @@
       "Type": "CommaDelimitedList",
       "Default": ""
     },
+    "GateImageReadRegions": {
+      "Type": "CommaDelimitedList",
+      "Default": ""
+    },
     "GateGpuBucketArns": {
       "Type": "CommaDelimitedList",
       "Default": "arn:aws:s3:::cloud-claude-gate-unconfigured-"
@@ -984,6 +988,40 @@
                   "s3:prefix": [
                     "artifacts/*"
                   ]
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "GateImageReadScalerPolicy": {
+      "Type": "AWS::IAM::ManagedPolicy",
+      "Condition": "Gates",
+      "Properties": {
+        "ManagedPolicyName": {
+          "Fn::Sub": "cloud-claude-gate-${DeploymentId}-image-read"
+        },
+        "Users": [
+          {
+            "Ref": "ScalerUser"
+          }
+        ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": [
+                "ec2:DescribeImages",
+                "ec2:DescribeSnapshots"
+              ],
+              "Resource": "*",
+              "Condition": {
+                "StringEquals": {
+                  "aws:RequestedRegion": {
+                    "Ref": "GateImageReadRegions"
+                  }
                 }
               }
             }

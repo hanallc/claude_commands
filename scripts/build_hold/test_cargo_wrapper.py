@@ -20,7 +20,7 @@ from scripts.lib import build_folder_lock, build_folders, test_hang_guard
 from scripts.lib.build_copies_test_support import record_legacy_worktree
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
 from scripts.lib.socket_test_support import short_socket_directory
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.worktree import worktree_records, worktrees
 
 from scripts.build_hold import cargo_folder
@@ -53,6 +53,13 @@ from pathlib import Path
 Path(os.environ['SCOPE_LOG']).write_text(json.dumps(sys.argv[1:]))
 command = sys.argv[sys.argv.index('--') + 1:]
 os.execv(command[0], command)
+"""
+SYSTEMCTL_STUB = """import os, sys
+from pathlib import Path
+with Path(os.environ['SYSTEMCTL_LOG']).open('a') as log:
+    _ = log.write(' '.join(sys.argv[1:]) + '\\n')
+if 'show' in sys.argv:
+    print(os.environ['SCCACHE_STATE'].replace(',', '\\n'))
 """
 QUEUE_STUB = """import json, os, sys
 from pathlib import Path
@@ -253,6 +260,7 @@ class CargoWrapperTest(unittest.TestCase):
             return descriptor
 
         with (ExitStack() as locks,
+              mock.patch.dict(os.environ, config_environment(self.root / "publication-config")),
               mock.patch.object(build_folders, "build_root", return_value=parent.parent),
               mock.patch.object(build_folder_lock, "open_lock", side_effect=move_parent),
               mock.patch(f"{module}._workspace", return_value=workspace),
@@ -284,6 +292,23 @@ class CargoWrapperTest(unittest.TestCase):
                 self.assertFalse(self.hold_log.exists())
                 self.assertFalse(self.python_log.exists())
                 self.assertFalse(self.queue_log.exists())
+
+    def test_a_build_starts_sccache_service_when_it_is_loaded_and_not_active(self) -> None:
+        self.write_program(self.tools / "systemctl", SYSTEMCTL_STUB)
+        log = self.root / "systemctl.log"
+        self.env["SYSTEMCTL_LOG"] = str(log)
+        self.env["FOLDER_EXIT"] = "1"
+        show = "--user show --property=LoadState,ActiveState --value sccache.service"
+        for state, calls in (("loaded,inactive", [show, "--user start sccache.service"]), ("loaded,failed", [show, "--user start sccache.service"]),
+                             ("loaded,active", [show]), ("not-found,inactive", [show])):
+            with self.subTest(state=state):
+                log.unlink(missing_ok=True)
+                self.env["SCCACHE_STATE"] = state
+                _ = self.invoke("check")
+                self.assertEqual(log.read_text().splitlines(), calls)
+        log.unlink(missing_ok=True)
+        _ = self.invoke("metadata")
+        self.assertFalse(log.exists())
 
     def test_building_commands_request_a_queue_place(self) -> None:
         calls = [[command, "--", "$HOME", "${HOME}", "$$", "two words", ""] for command in (
@@ -341,7 +366,7 @@ class CargoWrapperTest(unittest.TestCase):
                 self.skipTest(f"{name} is unavailable")
             (self.tools / name).symlink_to(executable)
 
-    def test_fast_path_keeps_the_output_lock_through_cargo_exec(self) -> None:
+    def seed_fast_path_checkout(self) -> tuple[Path, Path]:
         self.seed_fast_path_tools()
         workspace = self.root / "workspace"
         build = self.root / "build"
@@ -354,21 +379,25 @@ class CargoWrapperTest(unittest.TestCase):
         _ = (git_dir / "commondir").write_text("../..\n")
         git_config = common_git / "config"
         _ = git_config.write_text("[remote \"origin\"]\nurl = /repos/origin.git\n")
-        manifest = self.cwd / "Cargo.toml"
-        usual_manifest = "[workspace]\nmembers = []\n"
-        _ = manifest.write_text(usual_manifest)
+        _ = (self.cwd / "Cargo.toml").write_text("[workspace]\nmembers = []\n")
         output = build / "origin/demo/director"
         output.mkdir(parents=True)
-        lock = output.with_suffix(".lock")
-        lock.touch()
+        output.with_suffix(".lock").touch()
         (self.cwd / "target").symlink_to(output, target_is_directory=True)
         config = self.root / "fixture-config"
         host = socket.gethostname().partition(".")[0]
         _ = write_config_fixture(config / "build_folders.conf",
                                  f"roots.workspace={workspace}\nroots.build.{host}={build}\n")
         self.env["CONF_DIR"] = str(config)
-        stamp = output / ".lint-sweep-used"
+        return output, git_config
+
+    def test_fast_path_keeps_the_output_lock_through_cargo_exec(self) -> None:
+        output, git_config = self.seed_fast_path_checkout()
+        manifest = self.cwd / "Cargo.toml"
+        usual_manifest = manifest.read_text()
+        stamp = output / build_folders.COPY_USE_STAMP
         self.env["FOLDER_EXIT"] = "1"
+        workspace = self.cwd.parents[2]
         for evidence in (None, f"{workspace}/other\n", f"{self.cwd}\nextra\n",
                          f"{self.cwd}\0\n", f"{self.cwd}\n\0", str(self.cwd)):
             with self.subTest(evidence=evidence):
@@ -394,7 +423,7 @@ class CargoWrapperTest(unittest.TestCase):
                 self.assertTrue(self.folder_log.is_file())
                 self.assertFalse(self.cargo_log.exists())
         _ = manifest.write_text(usual_manifest)
-        self.env["CHECK_CARGO_OUTPUT_LOCK"] = str(lock)
+        self.env["CHECK_CARGO_OUTPUT_LOCK"] = str(output.with_suffix(".lock"))
         for runtime in (self.runtime, self.root / "no-bus"):
             self.env["XDG_RUNTIME_DIR"] = str(runtime)
             result = self.invoke("build")
@@ -402,6 +431,38 @@ class CargoWrapperTest(unittest.TestCase):
             self.assertFalse(self.folder_log.exists())
             self.assertTrue((output / ".lint-sweep-used").is_file())
             self.assert_cargo(["build"])
+
+    def test_build_scope_refreshes_the_stamp_and_keeps_the_output_lock(self) -> None:
+        output, git_config = self.seed_fast_path_checkout()
+        stamp = output / build_folders.COPY_USE_STAMP
+        assignment = f"{self.cwd}\n"
+        _ = stamp.write_text(assignment)
+        for path in (self.cwd / ".git", git_config, git_config.parent / "worktrees/director/commondir", stamp):
+            os.utime(path, (1, 1))
+        self.env.update({"CHECK_CARGO_OUTPUT_LOCK": str(output.with_suffix(".lock")),
+                         "CARGO_TARGET_DIR": str(output), "CARGO_BUILD_BUILD_DIR": str(output)})
+        _ = self.cgroup.write_text("0::/user.slice/builds.slice/run-42.scope\n")
+
+        result = self.invoke("build")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_cargo(["build"])
+        self.assertFalse(self.python_log.exists())
+        self.assertFalse(self.queue_log.exists())
+        self.assertGreater(stamp.stat().st_mtime, 1)
+        self.assertEqual(stamp.read_text(), assignment)
+
+    def test_build_scope_fast_path_miss_execs_cargo_without_a_stamp(self) -> None:
+        output, _ = self.seed_fast_path_checkout()
+        _ = self.cgroup.write_text("0::/user.slice/builds.slice/run-42.scope\n")
+
+        result = self.invoke("build")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_cargo(["build"])
+        self.assertFalse(self.python_log.exists())
+        self.assertFalse(self.queue_log.exists())
+        self.assertFalse((output / build_folders.COPY_USE_STAMP).exists())
 
     def test_fast_path_finds_the_claude_commands_build_folder(self) -> None:
         self.seed_fast_path_tools()

@@ -3,64 +3,16 @@
 from collections.abc import Callable
 from contextlib import ExitStack
 from decimal import Decimal
-from html.parser import HTMLParser
 import json
 from pathlib import Path
 import shutil
 import unittest
-from typing import cast, override
+from typing import cast
 from unittest.mock import patch
 
 from scripts.review_links import console_theme, page_frame, setting_controls
 from scripts.review_links.browser_test_support import firefox_probe_results
-
-class SwitchMarkup(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.switches: list[tuple[str, dict[str, str | None]]] = []
-        self.styles: list[str] = []
-        self.in_style: bool = False
-
-    @override
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.in_style = tag == "style"
-        attributes = dict(attrs)
-        if attributes.get("role") == "switch":
-            self.switches.append((tag, attributes))
-
-    @override
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "style":
-            self.in_style = False
-
-    @override
-    def handle_data(self, data: str) -> None:
-        if self.in_style:
-            self.styles.append(data)
-
-
-def assert_shared_switches(test: unittest.TestCase, page: bytes, *,
-                           has_switches: bool | None = True, renderer_calls: int | None = None) -> None:
-    """Check that the rendered page uses only the shared switch and its style."""
-    markup = SwitchMarkup()
-    markup.feed(page.decode())
-    markup.close()
-    if has_switches is not None:
-        test.assertEqual(bool(markup.switches), has_switches)
-    if renderer_calls is not None:
-        test.assertEqual(len(markup.switches), renderer_calls, "Each switch must come from the shared renderer.")
-    for tag, attrs in markup.switches:
-        with test.subTest(switch=attrs.get("aria-label")):
-            test.assertEqual((tag, attrs.get("class")), ("button", "setting-switch"))
-            test.assertIn(attrs.get("aria-checked"), ("true", "false"))
-            test.assertNotIn("style", attrs)
-
-    styles = "".join(markup.styles)
-    shared_count = styles.count(setting_controls.SWITCH_STYLE)
-    if has_switches is not None or markup.switches:
-        test.assertEqual(shared_count, int(bool(markup.switches)))
-    else:
-        test.assertLessEqual(shared_count, 1)
+from scripts.review_links.setting_controls_test_support import assert_shared_switches
 
 
 SWITCH_COLOR_PROBE = br"""<script>
@@ -235,7 +187,8 @@ GO_PROBE = r"""<script>
   let post=nextPost();
   confirm.click();
   const controls=[send,confirm,cancel,slider.input,amount];
-  check(controls.every(control=>control.disabled),'All controls are disabled during the post.');
+  check(line.hidden && controls.every(control=>!control.disabled) && now.textContent==='Now 1.50',
+   'Confirm moves the live mark at the press and keeps the controls on during the post.');
   await post;
   check(calls===1 && posted.get('token')==='fixture-token' && posted.get('page')==='aws_machines' && posted.get('key')==='faster_box_max_cost_ratio'
    && posted.get('value')==='1.5','Confirm sends the current choice once.');
@@ -254,6 +207,7 @@ GO_PROBE = r"""<script>
   post=nextPost();
   confirm.click();
   await post;
+  check(now.textContent==='Now 2.00','The live mark shows the choice during the post.');
   finish({ok:false,json:async()=>({reason:'The setting is held.',live_value:'1.50'})});
   await new Promise(resolve=>requestAnimationFrame(resolve));
   check(root.querySelector('[data-setting-error]').textContent==='The setting is held.',
@@ -343,11 +297,16 @@ class SettingControlsTests(unittest.TestCase):
         fixture.setUp()
         root = fixture.root
         configuration = conf.path("console")
-        placement = testdata / placement_disk.PAGE_NAME
+        jack_panel = root / "jack-panel.html"
+        _ = jack_panel.write_text('<html><head><title>Jack panel</title></head><body>'
+                                  + '<h1>Jack panel</h1><main></main></body></html>', encoding="utf-8")
+        poc_files = {"placement_disk.file": testdata / placement_disk.PAGE_NAME, "jack_panel.file": jack_panel}
         registry = registry_path.read_text().splitlines()
-        _ = configuration.write_text("\n".join(
-            f"placement_disk.file={placement}" if line.startswith("placement_disk.file=") else line
-            for line in registry) + "\n")
+        for index, line in enumerate(registry):
+            key, _, _ = line.partition("=")
+            if key in poc_files:
+                registry[index] = f"{key}={poc_files[key]}"
+        _ = configuration.write_text("\n".join(registry) + "\n")
         aws_folder, builds_folder, disks_folder = (root / name for name in ("aws", "builds", "disks"))
         for folder in (aws_folder, builds_folder, disks_folder):
             folder.mkdir()
@@ -355,6 +314,7 @@ class SettingControlsTests(unittest.TestCase):
         _ = write_config_fixture(conf.path("memory_feed"), f"output_folder={builds_folder}\n")
         _ = write_config_fixture(conf.path("disks"), f"output_folder={disks_folder}\n")
         _ = write_config_fixture(conf.path("statusline"), f"rebuild.cache={root / 'rebuilds'}\n")
+        _ = write_config_fixture(conf.path("workflow"))
         _ = shutil.copyfile(testdata / "aws-machines.html", aws_folder / aws_machines_page.PAGE_NAME)
 
         def render_switches(render: Callable[[], bytes]) -> tuple[bytes, int]:
@@ -392,6 +352,7 @@ class SettingControlsTests(unittest.TestCase):
 
         fixture_markers = {
             "placement_disk": b"<h1>Placement disk</h1>",
+            "jack_panel": b"<h1>Jack panel</h1>",
             "aws_machines": b'<script type="application/json" id="machines-model">',
         }
         documents: list[tuple[str, str]] = []

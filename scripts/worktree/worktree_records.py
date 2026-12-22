@@ -10,7 +10,7 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -60,12 +60,34 @@ class Refused(Exception):
         self.code: int = code
 
 
-def git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def git(repo: Path, *arguments: str, check: bool = True,
+        environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     result = subprocess.run(["git", "-C", str(repo), *arguments],
-                            capture_output=True, text=True, check=False)
+                            capture_output=True, text=True, check=False, env=environment)
     if check and result.returncode:
         raise Refused(1, failure_detail(result))
     return result
+
+
+def read_worktree_list(
+    repo: Path, read: Callable[[], subprocess.CompletedProcess[str]],
+) -> subprocess.CompletedProcess[str]:
+    """Read again one time when Git names a lock file that went away between its check and its read."""
+    result = read()
+    failure = re.fullmatch(r"fatal: failed to read '((?:.*/)?worktrees/[^/]+/locked)': No such file or directory\n?",
+                           result.stderr)
+    if result.returncode == 128 and failure and not os.path.lexists(repo / failure[1]):
+        return read()
+    return result
+
+
+def worktree_list(repo: Path) -> str:
+    environment = {**os.environ, "LC_ALL": "C"}
+    result = read_worktree_list(repo, lambda: git(repo, "worktree", "list", "--porcelain", "-z", check=False,
+                                                  environment=environment))
+    if result.returncode:
+        raise Refused(1, failure_detail(result))
+    return result.stdout
 
 
 def state_folder() -> Path:
@@ -323,7 +345,7 @@ def checked_assignment(checkout: Path) -> Path | UnassignedOutput:
     except (OSError, ValueError) as error:
         raise ValueError(f"{checkout}: cannot verify the Git worktree link: {error}") from error
     try:
-        fields = git(repository, "worktree", "list", "--porcelain", "-z").stdout.split("\0")
+        fields = worktree_list(repository).split("\0")
     except Refused as error:
         raise ValueError(f"{checkout}: cannot read Git worktree registration: {error}") from error
     if f"worktree {checkout}" not in fields:
@@ -336,7 +358,7 @@ def checked_assignment(checkout: Path) -> Path | UnassignedOutput:
 
 def registered_worktree_branches(repo: Path) -> Generator[tuple[Path, str]]:
     path = repo
-    for field in git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0"):
+    for field in worktree_list(repo).split("\0"):
         if field.startswith("worktree "):
             path = Path(field.removeprefix("worktree "))
         elif field.startswith("branch refs/heads/"):
@@ -348,8 +370,13 @@ def worktree_branches(repo: Path) -> dict[Path, str]:
 
 
 def main_checkout(repo: Path) -> Path:
-    first = git(repo, "worktree", "list", "--porcelain", "-z").stdout.split("\0", 1)[0]
-    return Path(first.removeprefix("worktree ")).resolve()
+    try:
+        return git_files.standard_checkout(repo)[0].common_dir.parent
+    except git_files.GitFilesError:
+        pass
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.removesuffix("\n")
+    storage = Path(common).resolve()
+    return storage.parent if storage.name == ".git" else storage
 
 
 def registered_checkout(path: Path, repo: Path, branch: str) -> bool:

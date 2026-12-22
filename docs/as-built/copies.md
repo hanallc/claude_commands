@@ -27,21 +27,11 @@ A director with no open run keeps its detached records in its staff folder (`uni
 List 1112 gives the source checkout a shared lock during snapshot preparation.
 A unit rename takes the exclusive lock before it moves the checkout.
 The run releases the source claims and leaves the source directory when its snapshot is ready.
+At the end, a removal service deletes the snapshot folder (build-folders.md, Detached stage removal).
 The detached run records this release before it waits for admission or starts the command.
 The rename keeps the run ID, the queue place, and the numbered copy paths.
 A remote Verify step finds the current checkout through the linked Git admin directory.
 It checks that directory against the identity saved with the snapshot.
-The AWS gate takes its assigned numbered copy under `~/build/hana/aws-hana`.
-
-The Hana AWS guest uses its main checkout at `~/rust/hana` for bundle fetches.
-The sender accepts the main checkout or a model worktree linked to it.
-The sender stages the capture index, Git bundle, and archive in the main checkout's Git directory.
-The guest downloads the archive inside the main checkout.
-The guest stages the runtime in a per-command mount at `~/rust/hana/.git/hana-payload`.
-The guest stages the verified bundle inside the main checkout's Git directory.
-The runner takes the assigned copy number under `~/build/hana/aws-hana`.
-The receiver probes that numbered copy's lock before it reports lease release.
-The shell cache lives at `~/build/hana/main/shells`.
 
 The caller holds the copy lease through preparation and execution.
 The lease records the source checkout, commit, Git directory identities, and holder.
@@ -74,8 +64,15 @@ Removal rescues work under the removal lease and retains the rescue in the sourc
 The rescue includes clean local branches, tags, and every stash reflog entry.
 When no local source remains, removal exports the rescue into a sibling bare repository named `<workspace-root>-rescues.git`.
 Removal verifies the exported rescue before it deletes the workspace.
-`clone()` keeps its task-owned return-a-path API and uses the maker outside the numbered copy root.
+`copies.py clone` creates a task folder directly under `roots.build` and returns its path.
+The clone and its `target/` stay together, even when the caller has a session folder.
+The maker uses the `scratch` pattern. Each clone has one task hold.
+`scratch.py end` records the end in the hold and the task record. It keeps the folder for the manual removal list.
+The folder audit only lists task clones in the build root. It keeps the clone and its `target/` even when the Mac needs space.
+`scratch.py new` still uses the session folder when the caller has one.
 Its Git children inherit the destination lease and busy lock.
+A Git child that only reads the source checkout takes no exclusive hold on it.
+A Git child that changes a checkout waits up to `locks.probe_wait_seconds` for a short hold of another run.
 Before `copies.py clone` creates a checkout, it selects clone folders by the owner's prefix.
 The task record ties each clone path to its owner, repository, and session.
 The guard checks that identity against the local mirror record and any readable registry record for that path.
@@ -85,7 +82,7 @@ The clone record stays for later leases.
 The guard probes the folder lock without delay.
 It refuses only when the folder lease proves that the holder ended or the PID was reused.
 The refusal lists each path and gives one `copies.py mirror-remove` command for it.
-Removal uses the scratch coordinator for clones in both the scratch root and session folders.
+The scratch coordinator handles removal of build clones and older clones in the scratch root or session folders.
 The saved-work check trusts cached remote-tracking refs when they cover all local commits.
 Otherwise, removal runs `git ls-remote` in the clone once per named remote.
 Git uses the named remote's configured transport.
@@ -139,14 +136,16 @@ A first removal records source evidence after these helpers.
 Linked checkout creation refuses a source with a removal mark.
 Recursive removal checks the busy locks and recorded borrowers of existing descendant clones.
 Busy marks and copy records must be regular files.
-Task cleanup removes the clone and clears the removal marks before it tries to remove the lease file and lock file.
+Explicit removal clears the clone and the removal marks first. It then tries to remove the lease file and lock file.
 Cleanup holds the lock and checks the identities of those two files before it removes either file.
 Recovery leaves the files if the clone is already absent when recovery starts.
 
 The borrow check keeps sources with recorded borrowers or unreadable copy records.
 It checks the copy folders in the registry and the adopted copies in the holds file.
 It also checks numbered copy source records before it removes a Git source.
-It skips an unregistered folder if the folder's parent is directly under the copies root and contains `.git`.
+If a repository or unit folder disappears, the scan skips it only if a second check confirms its absence.
+If a numbered folder is missing, its pending removal or its held lock still protects its Git source.
+The borrow check skips an unregistered folder if the folder's parent is directly under the copies root and contains `.git`.
 This exception applies only if the folder contains none of `.git`, `HEAD`, `objects`, or `commondir`.
 The check inspects these entries without following symbolic links.
 An object store anywhere inside the source keeps the source, even if the store is absent.
@@ -164,13 +163,15 @@ It checks the numbered copy lock before it looks for a holder.
 A free copy can appear as idle with an unprepared source record.
 `copies.py remove` removes owned legacy editable copies and remote mirrors.
 It also releases the caller unit's idle numbered copies in each repository, or only in the `--repo` repository (List 1091).
+The command prints `selected <path>` for each copy it selects and `removed <path>` for each copy it removes.
+For a remote mirror, the command uses `<host>:<path>`.
+An empty selection exits with status 0 and prints `No copies selected. Use copies.py remove --copy PATH to request a specific copy.`
 Each copy is checked under its claim lock with `build_copies.claim_unused_build_folder`.
 A held copy, a copy with a keep file, or a copy with a live borrower stays, and the command prints `kept <path>: <reason>`.
 A released copy loses its folder, its `.lease.json` and `.lock` files, and its `.git/worktrees` entry.
 The lease records the removal before the delete, so a later `remove` finishes an interrupted release.
 The remover saves the registration stage and the identity of its `worktrees` directory before unlink.
 Recovery uses the held common Git directory to verify the stage and the absence of the original registration.
-Each release prints `removed <path>`.
 Each completed release writes a `sweep_trim` row with the `copy release` cause and the `whole` extent.
 
 `copies.py remove --copy <path>` removes one numbered copy of the caller's unit, or of a unit that the caller runs as showrunner.

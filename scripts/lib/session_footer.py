@@ -10,6 +10,7 @@ from scripts.lib import codex_models_cache
 
 CLAUDE_MODEL = r"(?:claude-)?[a-zA-Z]+[ -]\d+(?:[.-]\d+)*"
 DISPLAY_EFFORT = r"low|medium|high|xhigh|max|ultra"
+_CLAUDE_FOOTER_FIELD = re.compile(rf"\s*({CLAUDE_MODEL})(?:\s+({DISPLAY_EFFORT})(?:\s*…)?)?(?:\s+·.*)?\s*")
 _CODEX_MODEL = r"gpt-[a-z0-9][a-z0-9.-]*"
 _CODEX_MODEL_AND_EFFORT = re.compile(rf"(.+?) (none|minimal|{DISPLAY_EFFORT})(?: (?:fast|standard|flex))?")
 
@@ -28,7 +29,7 @@ def current_claude_model(footer: tuple[str, ...]) -> ScreenModel:
     """Read the model key and effort that Claude displays now. The full model ID is `claude-` and the key."""
     for line in footer:
         for field in line.split("|"):
-            if status := re.fullmatch(rf"\s*({CLAUDE_MODEL})(?:\s+({DISPLAY_EFFORT}))?(?:\s+·.*)?\s*", field):
+            if status := _CLAUDE_FOOTER_FIELD.fullmatch(field):
                 return ScreenModel(claude_model_key(status[1]), status[2] or "")
     return ScreenModel()
 
@@ -62,6 +63,6 @@ def _codex_model(name: str, catalog: dict[str, set[str]]) -> str:
 
 def current_codex_models(footer: tuple[str, ...], catalog: dict[str, set[str]]) -> set[ScreenModel]:
     """Read each full model ID and effort that Codex displays now. One entry is the usual result."""
-    fields = {part.strip() for line in footer for part in line.split(" · ")}
+    fields = {part.strip() for line in footer for part in line.split("|")}
     return {ScreenModel(model, match[2]) for part in fields if (match := _CODEX_MODEL_AND_EFFORT.fullmatch(part))
             and (model := _codex_model(match[1], catalog))}

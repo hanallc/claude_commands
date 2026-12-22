@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 
-from scripts.lib import conf, removal_guard
+from scripts.lib import build_folders, conf, removal_guard
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lib.conf_reads import CONF_READ_LOG, CONF_SHIFT_READ_LOG
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, BuildMount, RemovalSandbox
@@ -99,14 +99,14 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from scripts.copies import copies
+from scripts.copies import copies, remote_copy_records
 from scripts.copies.copies_test_support import mirror_arguments
 from scripts.lib import build_folders
 from scripts.mac_test import floor_claims
 
 root, action = sys.argv[1:]
 tree = Path(root) / "repository"
-mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
+mirror = remote_copy_records.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
 if action == "refuse":
     for operation in ("mirror-receive", "mirror-remove"):
         args = mirror_arguments(mirror, operation)
@@ -166,13 +166,13 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts.copies import copies
+from scripts.copies import copies, remote_copy_records
 from scripts.copies.copies_test_support import mirror_arguments
 from scripts.lib import build_folders, removal_guard
 from scripts.mac_test import floor_claims
 
 tree = Path.home() / "mirrors/ordinary/repository"
-mirror = copies.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
+mirror = remote_copy_records.RemoteMirror("alpha", copies.SelectedRepository("repository"), "host", str(tree), "holder")
 copies.receive_metadata(tree, mirror_arguments(mirror, "mirror-receive"))
 payload = tree / "payload"
 payload.write_text("keep")
@@ -310,8 +310,12 @@ assert result.removed > 0, result
             if log:
                 log_folder = str((checkout / log).parent)
                 command.extend(["--bind", log_folder, log_folder])
+        # The cull also writes its publication locks in the fixture state.
+        state = Path(environment["CONF_DIR"]) / build_folders.FIXTURE_PUBLICATION_DIR
+        state.mkdir(mode=0o700, exist_ok=True)
         # Restore the fixture when the private /dev hides a fixture under /dev/shm.
         command.extend(["--proc", "/proc", "--ro-bind", str(base), str(base), "--bind", str(mirror), str(mirror),
+                        "--bind", str(state), str(state),
                         "--ro-bind", str(source), str(mounted), "--", sys.executable, "-B", "-c", program])
         result = subprocess.run(command, cwd=checkout, env={
             **os.environ, **environment, "HOME": str(home), "PYTHONPATH": str(checkout),
@@ -415,17 +419,18 @@ assert result.removed > 0, result
         self.assertIs(row.evidence, removal_guard.UnknownMaker.NO_EVIDENCE)
         digest = hashlib.sha256(approved).hexdigest()
         edited = plan.with_name("edited.jsonl")
-        forbidden = keep[0].parent
-        stamp = removal_guard.fingerprint(sandbox.host_path(forbidden))
-        changed = replace(row, path=forbidden, anchor=forbidden, fingerprint=stamp).line() + "\n"
-        _ = sandbox.host_path(edited).write_text(changed)
-        invalid = self.remove(sandbox, edited, digest, status=1)
-        self.assertIn("SHA-256 does not match", invalid.stderr)
-        refused = self.remove(sandbox, edited, hashlib.sha256(changed.encode()).hexdigest())
-        self.assertEqual(refused.stdout.splitlines(), [
-            f"kept {str(forbidden)!r}: {removal_guard.RefusalReason.OUTSIDE_ROOT.value}",
-        ])
-        self.assert_canaries(sandbox, (*keep, payload))
+        # One forbidden folder is in /build and one is under ~/rust, outside /build.
+        for forbidden in (keep[0].parent, keep[3].parent):
+            stamp = removal_guard.fingerprint(sandbox.host_path(forbidden))
+            changed = replace(row, path=forbidden, anchor=forbidden, fingerprint=stamp).line() + "\n"
+            _ = sandbox.host_path(edited).write_text(changed)
+            invalid = self.remove(sandbox, edited, digest, status=1)
+            self.assertIn("SHA-256 does not match", invalid.stderr)
+            refused = self.remove(sandbox, edited, hashlib.sha256(changed.encode()).hexdigest())
+            self.assertEqual(refused.stdout.splitlines(), [
+                f"kept {str(forbidden)!r}: {removal_guard.RefusalReason.OUTSIDE_ROOT.value}",
+            ])
+            self.assert_canaries(sandbox, (*keep, payload))
         removed = self.remove(sandbox, plan, digest)
         self.assertIn(f"removed {str(candidate)!r}", removed.stdout)
         self.assertFalse(sandbox.host_path(candidate).exists())
@@ -459,8 +464,8 @@ assert result.removed > 0, result
         paths = ", ".join(map(str, (candidate, hanadocs, model, model.parent.parent, worktree, bare.parent)))
         _ = sandbox.host_path(sandbox.home / "config/disks.conf").write_text(
             f"[cleanup]\ncleanup.dead.natedev={paths}\ncleanup.dead.mac={paths}\n"
-            + f"cleanup.list_only.natedev={sandbox.build / 'sccache'}\ncleanup.list_only.mac=~/build/slot\n"
-            + "cleanup.list_only_reason.natedev=shared tool cache\ncleanup.list_only_reason.mac=bob's hand step\n")
+            + f"cleanup.list_only.natedev={sandbox.build / 'sccache'}\ncleanup.list_only.mac=~/build/kept\n"
+            + "cleanup.list_only_reason.natedev=shared tool cache\ncleanup.list_only_reason.mac=kept by hand\n")
 
         proc = sandbox.home / "proc"
         if sys.platform == "linux":
@@ -481,12 +486,13 @@ assert result.removed > 0, result
                 f"Uid: {os.geteuid()} {os.geteuid()}\nState: S\nThreads: 1\n")
             _ = sandbox.host_path(pid / "environ").write_bytes(b"")
             sandbox.host_path(pid / "cwd").symlink_to(candidate)
+            _ = sandbox.host_path(pid / "comm").write_text("cargo\n")
             busy = run_parent()
             self.assertEqual(busy.returncode, 0, busy.stdout + busy.stderr)
             self.assertIn(f"{str(candidate)!r}", busy.stdout)
-            self.assertIn("pid 42 works in it", busy.stdout)
+            self.assertIn("stays: the program cargo (pid 42) works in this folder", busy.stdout)
             self.assertNotIn("would remove", busy.stdout)
-            self.assertIn("mac total: 0 bytes", busy.stdout)
+            self.assertEqual(busy.stdout.splitlines()[0], "No folders would be removed.")
             shutil.rmtree(sandbox.host_path(pid))
 
         def run_cleanup(*arguments: str) -> subprocess.CompletedProcess[str]:
@@ -497,12 +503,17 @@ assert result.removed > 0, result
         preview = run_cleanup()
         self.assertEqual(preview.returncode, 0, preview.stdout + preview.stderr)
         self.assertIn(f"{str(candidate)!r}", preview.stdout)
-        self.assertEqual(preview.stdout.count("would remove"), 1, preview.stdout)
+        self.assertEqual(preview.stdout.count("\twould remove:"), 1, preview.stdout)
         for git_work in (worktree, bare.parent):
-            self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t[0-9]+\tholds Git work: the owner saves it,")
-        self.assertIn(f"{model.parent.parent.as_posix()!r}\tunknown\tcontains a model folder", preview.stdout)
+            with self.subTest(folder=git_work):
+                self.assertRegex(preview.stdout, rf"{str(git_work)!r}\t<?[0-9]+\.[0-9]{{2}} MiB\tstays: "
+                                 + "holds Git work; the owner saves it first")
+                self.assertNotIn("the owner saves it, then removes the folder by hand", preview.stdout)
+        self.assertIn(f"{model.parent.parent.as_posix()!r}\tunknown\tstays: contains a model folder", preview.stdout)
         self.assert_canaries(sandbox, (payload, *keep))
-        approval = next(line.removeprefix("Digest: ") for line in preview.stdout.splitlines() if line.startswith("Digest: "))
+        command = preview.stdout.splitlines()[-1]
+        self.assertRegex(command, r" --go [0-9a-f]{64}$")
+        approval = command.rsplit(" --go ", 1)[-1]
         refused = run_cleanup("--go", "0" * 64)
         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
         self.assertIn("list digest changed", refused.stderr)

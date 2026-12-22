@@ -19,12 +19,12 @@ SSH input must close before the lease ends.
 If the process check fails, the run records the reason and keeps the copy.
 Purpose and owner reach the Terminal command.
 
-The folder audit also checks registered test clones in the scratch root and
-loose Git clones. `clone_max_hours` in `hana_instances.conf` sets their idle limit;
-other loose folders keep their existing limits. On the Mac, an audit below
-`mac_test.conf`'s `free_floor_gib` removes idle clones oldest first until the
-floor is met. A clone with unsaved work keeps its source and loses only its
-`target`. Holds, busy locks, live process paths and sockets still keep a clone.
+The folder audit only lists registered test clones in the build root. It keeps their source and `target`.
+The audit also checks scratch clones and loose Git clones.
+For these clones, `clone_max_hours` in `hana_instances.conf` sets the idle limit.
+On the Mac, the audit removes the oldest idle clones first until free space reaches `free_floor_gib` in `mac_test.conf`.
+A clone with unsaved work keeps its source and loses only its `target`.
+Holds, busy locks, live process paths and sockets still keep a clone.
 An unavailable process scan keeps it too, including a Hana whose environment
 cannot be read. No Hana is stopped to reclaim a busy clone. The audit's arm
 and dry-run controls apply to both age and floor removal.

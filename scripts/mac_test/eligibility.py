@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import os
 import re
 from pathlib import Path
 import time
@@ -31,6 +32,20 @@ MAC_LINUX_CLAIM_TARGET = "mac"
 MacVerb = Literal["nextest", "check", "clippy", "mend-check", "mend-fix", "doc", "build"]
 
 
+def local_command_eligibility(
+    target: target_config.LocalTarget, repo_root: Path
+) -> target_config.EligibleTarget | target_config.ExcludedTarget:
+    """Read the policy for a local target."""
+    registry = target_config.read_registry()
+    if not target_config.target_enabled(registry, target.name):
+        return target_config.ExcludedTarget(target, "off")
+    repository = repository_identity(repo_root)
+    if isinstance(repository, KnownRepository) and isinstance(target_config.lane_limit(
+            registry, target.name, repository.policy_name), target_config.ClosedLane):
+        return target_config.ExcludedTarget(target, "repo")
+    return target_config.EligibleTarget(target)
+
+
 def step_kind(verb: str) -> str:
     """Map a command verb to its recorded step kind."""
     return {"test": "nextest", "mend-check": "mend", "mend-fix": "mend"}.get(verb, verb)
@@ -43,6 +58,7 @@ NonBusyMacDeclineReason = Literal[
     "linux_only",
     "backoff",
     "blocked",
+    "held",
     "state",
     "unreachable",
     "mac_busy",
@@ -167,6 +183,10 @@ class SshProbeSettings:
     @property
     def probe_timeout_s(self) -> float:
         return self.configuration.number("probe_timeout_s")
+
+    @property
+    def unreachable_backoff_s(self) -> float:
+        return self.configuration.number("unreachable_backoff_s")
 
 
 class NoBackoff:
@@ -374,37 +394,78 @@ def comma_values(value: str) -> set[str]:
 
 def backoff_path(target: str = "mac") -> Path:
     directory = ssh_target_state_directory(target) if target == MAC_LINUX_TARGET else state_directory(target)
+    return retry_deadline_path(directory)
+
+
+def retry_deadline_path(directory: Path) -> Path:
     return directory / "unreachable_until"
 
 
 def read_backoff(now: float, target: str = "mac", *, strict: bool = False) -> BackoffState:
-    path = backoff_path(target)
+    window = read_retry_window(backoff_path(target), now)
+    if isinstance(window, RetryWindow):
+        return ACTIVE_BACKOFF
+    return window if strict else NO_BACKOFF
+
+
+@dataclass(frozen=True)
+class RetryWindow:
+    until: float
+    written_at: float
+
+
+def _probe_deadline(text: str) -> float:
+    until = float(text)
+    if not math.isfinite(until):
+        raise ValueError("backoff time is not finite")
+    return until
+
+
+def read_retry_window(path: Path, now: float) -> RetryWindow | NoBackoff | UnreadableBackoff:
+    """Read the active retry deadline and the time of its write."""
     try:
-        until = float(path.read_text(encoding="utf-8").strip())
+        with path.open(encoding="utf-8") as record:
+            until = _probe_deadline(record.read().strip())
+            return RetryWindow(until, os.fstat(record.fileno()).st_mtime) if until > now else NO_BACKOFF
     except FileNotFoundError:
         return NO_BACKOFF
     except (OSError, UnicodeError, ValueError) as error:
-        return UnreadableBackoff(str(error)) if strict else NO_BACKOFF
-    if not math.isfinite(until):
-        return UnreadableBackoff("backoff time is not finite") if strict else NO_BACKOFF
-    return ACTIVE_BACKOFF if until > now else NO_BACKOFF
+        return UnreadableBackoff(str(error))
 
 
 @dataclass(frozen=True)
 class FailedProbe:
-    """The target's last completed probe failed."""
+    """A failed probe within its retry window."""
+
+    until: float
+    written_at: float
 
 
 @dataclass(frozen=True)
 class NoFailedProbe:
-    """The target has no failed probe record."""
+    """No failed probe is current."""
 
 
 FailedProbeState = FailedProbe | NoFailedProbe
 
 
-def read_failed_probe(target: str = "mac") -> FailedProbeState:
-    return FailedProbe() if (state_directory(target) / "failed_probe").exists() else NoFailedProbe()
+def failed_probe_path(directory: Path) -> Path:
+    return directory / "failed_probe"
+
+
+def read_failed_probe(directory: Path, now: float) -> FailedProbeState:
+    """Use the saved deadline, or the retry deadline for an older mark."""
+    try:
+        with failed_probe_path(directory).open(encoding="utf-8") as record:
+            text = record.read().strip()
+            written_at = os.fstat(record.fileno()).st_mtime
+        if text == "failed":
+            window = read_retry_window(retry_deadline_path(directory), now)
+            return FailedProbe(window.until, written_at) if isinstance(window, RetryWindow) else NoFailedProbe()
+        until = _probe_deadline(text)
+    except (OSError, UnicodeError, ValueError):
+        return NoFailedProbe()
+    return FailedProbe(until, written_at) if until > now else NoFailedProbe()
 
 
 def mirror_busy_path(repository: str, target: str = "mac") -> Path:
@@ -519,13 +580,13 @@ def linux_only_applies(kind: str) -> bool:
 
 
 def has_linux_only(repo_root: Path, package: str, excluded: set[str]) -> bool:
-    """Check a named package alone, or the whole workspace when no package is named.
+    """Check the named packages. Check the workspace if the command names no package.
 
     linux_only keeps a package's own steps off the Mac. A package that depends on
     one still builds there, because each linux_only crate has macOS dependencies.
     """
     if package:
-        return package in excluded
+        return not excluded.isdisjoint(package.split(","))
     return workspace_has_linux_only(repo_root, excluded)
 
 

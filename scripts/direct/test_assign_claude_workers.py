@@ -11,6 +11,7 @@ from typing import cast, override
 from unittest.mock import patch
 from scripts.direct.assign_claude_native_test_support import ClaudeLauncherFixture
 from scripts.direct.assign_claude_test_support import InProcessAssignClaudeLauncherFixture
+from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.production.cli_fixture import process_boundary
 from scripts.production import staff, worker_admission
 from scripts.production.staff_test_support import CHECKOUT, fixture_worker, isolated_staff_file, transcript_fixture, stopped_worker_module
@@ -20,7 +21,7 @@ class AssignClaudeLauncherWorkerTests(InProcessAssignClaudeLauncherFixture, Clau
     @override
     def setUp(self) -> None:
         super().setUp()
-        groups = self.root / ".local/state/accounts/groups.json"
+        groups = checked_groups_file(self.root / ".local/state/accounts/groups.json")
         groups.parent.mkdir(parents=True, exist_ok=True)
         _ = groups.write_text('{"showrunners":"claude2"}')
         home = self.root / ".claude2"

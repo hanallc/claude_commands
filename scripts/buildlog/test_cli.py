@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import override
 from unittest import mock
 
+from scripts.alerts import aws_reads
+from scripts.aws_target import aws_page
 from scripts.build_queue import head_stall
 from scripts.buildlog import cli, machine_facts, machine_watch, memory_stop, sample
 from scripts.buildlog.test_index import point_root_at
@@ -34,6 +36,11 @@ class CliSampleTests(unittest.TestCase):
         self.github_paths.append(args[4])
         run = {"id": 1234, "run_attempt": 1, "status": "queued", "conclusion": None}
         return subprocess.CompletedProcess(args, 0, json.dumps({"workflow_runs": [run]}), "")
+
+    def test_hourly_aws_publisher_passes_the_live_notice_sender(self) -> None:
+        with mock.patch.object(aws_page, 'publish_configured', return_value=0) as publish:
+            _ = cli.aws_page()
+        publish.assert_called_once_with(notice_sender=aws_reads.send_notice)
 
     def test_minute_sample_lists_ci_on_natedev(self) -> None:
         now = time.time()

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from scripts.build_queue import execution_identity
+from scripts.agents import remote
+from scripts.build_queue import admission_client, execution_identity
+from scripts.copies import copies
 from scripts.lib.checkout_test_support import copy_runtime, write_python_tool
 
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import faulthandler
+import fcntl
 from functools import partial
 import json
 import os
@@ -19,13 +23,16 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+import warnings
 from pathlib import Path
-from typing import ClassVar, Literal, NotRequired, Protocol, TypedDict, cast, override
+from typing import ClassVar, Literal, NotRequired, Protocol, TextIO, TypedDict, cast, override
 from unittest.mock import patch
 
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.lib import process_start as process_identity
 from scripts.copies.copies_test_support import copies_environment
@@ -39,7 +46,7 @@ from scripts.buildlog import treekey
 from scripts.buildlog import sync as buildlog_sync
 from scripts.mac_test.offload_test_commands import COMMAND_STUB, install_saved_folder_recovery, write_shell
 from scripts.lib import test_hang_guard
-from scripts.lib.fork_test_support import forked_main
+from scripts.lib.fork_test_support import ForkLeader, GroupStreams, forked_main
 from scripts.lib.process_supervisor import ManagedProcess, launch
 from scripts.lib.process_group import send_process_group
 from scripts.lib.shell_test_support import fixture_zsh_environment
@@ -47,7 +54,7 @@ from scripts.production.cli_fixture import invoke_cli
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission, private_provider_evidence
 from scripts.build_queue import admission_protocol as wire, placement
 from scripts.build_hold import owning_session as session_owner
-from scripts.mac_test import claim_state
+from scripts.mac_test import claim_state, command_capture
 
 SCRIPT = Path(__file__).with_name("offload.py")
 
@@ -60,6 +67,147 @@ WORKING_TREE_SOURCE = offload.RepositoryWorkingTree()
 OFFLOAD_CLEANUP_SECS = 5
 
 
+# Import the lazy dependencies that tests patch before a claim or release.
+CLAIM_MODULES = {module: vars(module).copy() for name, module in sys.modules.copy().items()
+                 if name.startswith("scripts.") or module in (os, subprocess, time, fcntl, remote, admission_client, copies)}
+CLAIM_METHODS = tuple(
+    (owner, name, vars(owner).get(name))
+    for owner, names in (
+        (offload.ProcessController, ("capture", "capture_copy", "stream_mac_run", "complete_claim")),
+        (subprocess.Popen, ("communicate",)),
+        (os.environ, ("clear", "update")),
+    )
+    for name in names
+)
+
+
+def claim_command_main() -> int:
+    """Restore the command bindings in the child. Keep the environment from forked_main."""
+    for module, attributes in CLAIM_MODULES.items():
+        vars(module).update(attributes)
+    for owner, name, method in CLAIM_METHODS:
+        if method is not None:
+            setattr(owner, name, method)
+        elif name in vars(owner):
+            # Remove a test override of an inherited method.
+            delattr(owner, name)
+    return mac_test.main()
+
+
+def claim_action(arguments: Sequence[str]) -> str | None:
+    script = Path(mac_test.__file__)
+    launcher = (str(script.parents[1] / "lib/py"), str(script))
+    if len(arguments) >= 3 and tuple(arguments[:2]) == launcher and arguments[2] in ("claim", "release"):
+        return arguments[2]
+    return None
+
+
+@dataclass
+class ClaimChild:
+    leader: ForkLeader
+    stdout: TextIO
+    stderr: TextIO
+    text: bool
+
+    @staticmethod
+    def fork(arguments: Sequence[str], options: Mapping[str, object], case: unittest.TestCase | None = None) -> ClaimChild:
+        assert options["stdout"] == options["stderr"] == subprocess.PIPE
+        assert options.get("stdin") is None and options.get("env") is None
+        with ExitStack() as files, open(0, encoding="utf-8", closefd=False) as stdin:
+            stdout = files.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+            stderr = files.enter_context(tempfile.TemporaryFile(mode="w+", encoding="utf-8"))
+            streams = GroupStreams(stdin, stdout, stderr, cast(tuple[int, ...], options.get("pass_fds", ())))
+            leader = forked_main(claim_command_main, arguments[1:], dict(os.environ), Path.cwd(), group=streams)
+            child = ClaimChild(leader, stdout, stderr, options.get("text") is True)
+            cleanup = files.pop_all()
+            if case is not None:
+                case.addCleanup(cleanup.close)
+                case.addCleanup(child.close)
+            return child
+
+    @property
+    def pid(self) -> int:
+        return self.leader.pid
+
+    @property
+    def returncode(self) -> int | None:
+        return self.leader.returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float = test_hang_guard.TEST_HANG_GUARD_SECS) -> int:
+        return self.leader.wait(timeout)
+
+    def kill(self) -> None:
+        if self.returncode is None:
+            send_process_group(self.pid, signal.SIGKILL)
+
+    def terminate(self) -> None:
+        if self.returncode is None:
+            send_process_group(self.pid, signal.SIGTERM)
+
+    def close(self) -> None:
+        if self.returncode is None:
+            self.kill()
+            _ = self.wait()
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str] | tuple[bytes, bytes]:
+        _ = self.wait(test_hang_guard.TEST_HANG_GUARD_SECS if timeout is None else timeout)
+        with self.stdout, self.stderr:
+            _ = self.stdout.seek(0)
+            _ = self.stderr.seek(0)
+            if self.text:
+                return self.stdout.read(), self.stderr.read()
+            return self.stdout.buffer.read(), self.stderr.buffer.read()
+
+
+class ClaimProcesses:
+    """Keep one real start per action across all launchers of the test class."""
+
+    def __init__(self, case: OffloadCommandFixture, admission: AdmissionFixture) -> None:
+        self.case: OffloadCommandFixture = case
+        self.admission: AdmissionFixture = admission
+        self.parent: int = os.getpid()
+        self.launch: Callable[..., object] = subprocess.Popen
+
+    def __getattr__(self, name: str) -> object:
+        return cast(object, getattr(subprocess, name))
+
+    def Popen(self, arguments: Sequence[str], **options: object) -> object:
+        launch = cast(Callable[..., object], subprocess.Popen)
+        action = claim_action(arguments)
+        if action is None or launch is not self.launch:
+            return launch(arguments, **options)
+
+        mark = self.case.private_tools() / f"{action}-started"
+        child = os.getpid() != self.parent
+        if not mark.exists() or (child and threading.active_count() != 1):
+            process = launch(arguments, **options)
+            mark.touch()
+            return process
+        if child:
+            # Only the parent has an admission loop.
+            return ClaimChild.fork(arguments, options)
+
+        with self.admission.loop_turn():
+            # The admission loop pauses between turns. Keep the parent fork warning out of the command output.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", r"This process \(pid=\d+\) is multi-threaded, use of fork\(\) may lead to deadlocks in the child\.$",
+                    DeprecationWarning, module=r"scripts\.lib\.fork_test_support$",
+                )
+                return ClaimChild.fork(arguments, options, self.case)
+
+
+def fixture_kind(verb: str) -> placement.CommandKind:
+    """The command kind of a fixture verb; each placement request sends one (List 2760)."""
+    for kind in placement.STEP_COMMAND_KINDS:
+        if kind == verb:
+            return kind
+    return "test"
+
+
 def hold_fixture_offload_folder(case: unittest.TestCase, path: Path) -> None:
     token = offload.offload_fixed_folder.set(offload.HeldOffloadFolder(path))
     case.addCleanup(offload.offload_fixed_folder.reset, token)
@@ -70,12 +218,12 @@ import os
 from pathlib import Path
 import shlex
 import sys
-from unittest.mock import patch
 
 from scripts.agents import remote
 from scripts.mac_test import mac_queue_worker
 
-_, _, _, machine, repository, unit, record_name = shlex.split(sys.argv[1])
+*settings, _, _, _, machine, repository, unit, record_name = shlex.split(sys.argv[1])
+os.environ.update(setting.split("=", 1) for setting in settings)
 record = Path(record_name)
 fixture = Path(os.environ["MAC_TEST_STUB_DIR"])
 write_text_atomic = mac_queue_worker.write_text_atomic
@@ -85,17 +233,36 @@ def record_checkout(path, text, **kwargs):
     if path == Path.home() / record:
         (fixture / "fixed-checkout").write_text(text)
 
-with patch.object(remote, "this_machine", return_value=machine), \
-     patch.object(mac_queue_worker, "write_text_atomic", side_effect=record_checkout):
-    status = mac_queue_worker.main(["hold-offload-folder", machine, repository, unit, str(record)])
-    sys.exit(0 if status == os.EX_TEMPFAIL and os.environ.get("MAC_TEST_ZERO_HELD_STATUS") == "1" else status)
+remote.this_machine = lambda: machine
+mac_queue_worker.write_text_atomic = record_checkout
+status = mac_queue_worker.main(["hold-offload-folder", machine, repository, unit, str(record)])
+sys.exit(0 if status == os.EX_TEMPFAIL and os.environ.get("MAC_TEST_ZERO_HELD_STATUS") == "1" else status)
 '''
 
 OFFLOAD_COMMAND_STUB = r'''
+if [[ ${0##*/} == ssh && ${!#} == *' publication-unmanaged '* ]]; then
+    exec "$MAC_TEST_STUB_DIR/check-staff-publication" "$@"
+fi
 if [[ ${0##*/} == ssh && ${!#} == *'mac_queue_run.py hold-offload-folder '* ]]; then
     MAC_TEST_ZERO_HELD_STATUS=1 exec "$MAC_TEST_STUB_DIR/fixed-folder-holder" "${!#}"
 fi
 ''' + COMMAND_STUB
+
+CHECK_STAFF_PUBLICATION = '''
+from pathlib import Path
+import shlex
+import sys
+
+from scripts.production.fake_ssh import STAFF_COMMAND, publication_reply
+
+command = shlex.split(sys.argv[-1])
+if command[:2] != STAFF_COMMAND:
+    raise SystemExit("unexpected staff publication command")
+reply = publication_reply(command[2:], sys.argv[-2], Path(__file__).parent.parent)
+sys.stdout.write(reply.stdout)
+sys.stderr.write(reply.stderr)
+raise SystemExit(reply.status)
+'''
 
 
 def write_mac_target_registry(directory: Path, settings_name: str, *, stall_timeout_seconds: int = 120) -> None:
@@ -124,6 +291,14 @@ def assigned_adapter_main() -> int:
     offload.persist_attempt(request, result, controller.attempt_evidence, started)
     return status
 
+
+
+def adapter_options(runner_options: tuple[str, ...]) -> tuple[str, ...]:
+    """The runner options without the fixture's --target: the queue's assignment names the machine (L2602 part a)."""
+    if "--target" not in runner_options:
+        return runner_options
+    index = runner_options.index("--target")
+    return runner_options[:index] + runner_options[index + 2:]
 
 class RemoteLine(TypedDict):
     stream: Literal["stdout", "stderr", "ssh_stderr"]
@@ -535,6 +710,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         write_shell(stub, OFFLOAD_COMMAND_STUB)
         (self.stub_directory / "scripts").symlink_to(SCRIPT.resolve().parent.parent, target_is_directory=True)
         self.write_executable(self.stub_directory / "fixed-folder-holder", FIXED_FOLDER_HOLDER)
+        self.write_executable(self.stub_directory / "check-staff-publication", CHECK_STAFF_PUBLICATION)
         for name in ("ssh", "rsync", "gh", "systemd-run"):
             (self.bin_directory / name).symlink_to(stub)
         self.write_executable(self.bin_directory / "pgrep", "raise SystemExit(1)\n")
@@ -615,14 +791,19 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             "BUILD_HOLD_RELEASE_DIR": str(self.root / "release"),
             "STAFF_FILE": str(self.root / "staff.json"),
             "BUILDLOG_CALL_ID": "", "BUILDLOG_CALLER": "",
-            "PYTHONPYCACHEPREFIX": str(self.private_tools() / "bytecode"),
         }
-        _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        bytecode = child_bytecode_environment(self.private_tools() / "bytecode")
+        if "PYTHONPYCACHEPREFIX" in bytecode:
+            _ = self.environment.pop("PYTHONDONTWRITEBYTECODE", None)
+        self.environment.update(bytecode)
         self.start_admission()
 
     def start_admission(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
         admission.configure(waiting_pass_seconds=0.25)
+        processes = ClaimProcesses(self, admission)
+        for module in (offload, command_capture):
+            _ = self.enterContext(patch.object(module, "subprocess", processes))
 
         def provider(key: placement.HostEvidenceKey) -> placement.HostEvidence:
             directory = (self.state_directory if key.destination.provider == "mac" else
@@ -640,6 +821,19 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         """Give command fixtures one real queue assignment before the adapter starts."""
         if "--assignment-file" in runner_options:
             return []
+        reply = self.fixture_placement(repository, verb, settings, runner_options, environment=environment, source=source)
+        if not isinstance(reply, wire.Assignment):
+            faulthandler.dump_traceback(all_threads=True)
+            self.fail(f"The command fixture could not obtain its assigned destination: {reply!r}")
+        assignment_file = self.root / f"assignment-{reply.assignment.episode}.json"
+        _ = assignment_file.write_text(wire.encode_reply(reply))
+        return ["--assignment-file", str(assignment_file)]
+
+    def fixture_placement(self, repository: Path, verb: eligibility.MacVerb,
+                          settings: Path | eligibility.DefaultMacSettings,
+                          runner_options: tuple[str, ...], *, environment: dict[str, str] | None = None,
+                          source: offload.MacSource = WORKING_TREE_SOURCE) -> wire.Reply:
+        """The queue's reply to the fixture's placement request: an assignment, or the reason it refuses."""
         admission = caller_admission(self, self.root, self.environment)
         with self.protect_wait("the fixture placement"):
             owner_start = process_identity.process_start(os.getpid())
@@ -663,7 +857,8 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                                else execution_identity.SourceKeyUnavailable("the fixture has no tree key"))
             constraints = placement.PlacementConstraints(source_identity, ("cargo", verb), str(repository), "hana",
                 session_owner.owning_session(self.environment if environment is None else environment),
-                (placement.PlacementCandidate(destination),), placement.PinnedHost(target))
+                (placement.PlacementCandidate(destination),), placement.PinnedHost(target),
+                command_kind=fixture_kind(verb))
             request = wire.PlacementRequest(local.episode, placement.SubmittingOwner(admission.server.host, owner.pid, owner.start_time),
                 local.since, local.profile, constraints, identity=local.identity, code_version=local.code_version)
             # An earlier grant can hold the same Mac scope (List 519).
@@ -677,12 +872,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
                 if not isinstance(reply, wire.PlacementWait) or remaining <= 0:
                     break
                 time.sleep(min(0.01, remaining))
-            if not isinstance(reply, wire.Assignment):
-                faulthandler.dump_traceback(all_threads=True)
-                self.fail(f"The command fixture could not obtain its assigned destination: {reply!r}")
-            assignment_file = self.root / f"assignment-{local.episode}.json"
-            _ = assignment_file.write_text(wire.encode_reply(reply))
-            return ["--assignment-file", str(assignment_file)]
+            return reply
 
     def end_fixture_placements(self, *, keep: str = "") -> None:
         """Cancel waits and unused grants from fixture assignment files.
@@ -717,6 +907,12 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         _ = ready.write_text("\n".join(line for line in lines
             if not line.startswith("linux_only.") or line.partition("=")[0] in self.config) + "\n")
         _ = ready.replace(self.config_path)
+
+    def use_fixture_probe(self) -> None:
+        """Supply a successful Mac probe for tests of the later copy or run."""
+        result = offload.parse_probe("\n".join(self.fixture["probe_lines"]))
+        self.assertIsInstance(result, offload.ProbeSnapshot)
+        _ = self.enterContext(patch.object(offload, "probe_mac", return_value=result))
 
     def sync_fixture(self) -> None:
         assignments = [f"TEST_HANG_GUARD_SECS={test_hang_guard.TEST_HANG_GUARD_SECS}"]
@@ -780,7 +976,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
             arguments.extend(["--last-decline", last_decline])
         assignment_options = ([] if direct_placement or assigned_adapter else self.assignment_options(
             self.repository if repository is None else repository, verb, settings, runner_options, source=source))
-        arguments.extend(["--result", str(self.result_path), *runner_options, *assignment_options, "--"])
+        arguments.extend(["--result", str(self.result_path), *adapter_options(runner_options), *assignment_options, "--"])
         arguments.extend(nextest_arguments)
         main = assigned_adapter_main if assigned_adapter else offload.main
         if subprocess_cli:
@@ -810,7 +1006,7 @@ class OffloadCommandFixture(OffloadHangBudgetFixture):
         program = r'''
 import subprocess
 import sys
-from scripts.mac_test import eligibility, offload
+from scripts.mac_test import command_capture, eligibility, offload
 
 start = offload.time.monotonic()
 clock = [start]
@@ -827,11 +1023,11 @@ def capture(self, arguments, *args, **kwargs):
         clock[0] = start + 2
     return answer
 
-def stream(self, arguments, cleanup_limit=offload.NO_COMMAND_TIME_LIMIT):
+def stream(self, arguments, cleanup_limit=command_capture.NO_COMMAND_TIME_LIMIT):
     # The launcher hang guard bounds this wait for the fixture SSH stream to close.
     # The leftover check still uses its configured deadline.
     if isinstance(cleanup_limit, offload.CleanupAfterVerdict):
-        cleanup_limit = offload.NO_COMMAND_TIME_LIMIT
+        cleanup_limit = command_capture.NO_COMMAND_TIME_LIMIT
     answer = real_stream(self, arguments, cleanup_limit)
     clock[0] = start + 3
     return answer
@@ -889,7 +1085,7 @@ raise SystemExit(offload.main())
             call_id,
             "--result",
             str(self.result_path),
-            *runner_options,
+            *adapter_options(runner_options),
             *(() if direct_placement else self.assignment_options(
                 self.repository, "nextest", eligibility.DEFAULT_MAC_SETTINGS, runner_options,
                 environment={**self.environment, **(extra or {})})),
@@ -942,10 +1138,14 @@ raise SystemExit(offload.main())
 
     def events(self) -> list[CommandEvent]:
         path = self.stub_directory / "events.jsonl"
-        if not path.exists():
+        try:
+            stream = path.open(encoding="utf-8")
+        except FileNotFoundError:
             return []
-        events = [cast(CommandEvent, json.loads(line))
-                  for line in path.read_text(encoding="utf-8").splitlines()]
+        with stream:
+            fcntl.flock(stream, fcntl.LOCK_SH)
+            contents = stream.read()
+        events = [cast(CommandEvent, json.loads(line)) for line in contents.splitlines()]
         for event in events:
             if event["command"] == "ssh" and "copies.py mirror-use " in event["args"][-1]:
                 event["args"] = mirror_use_payload(self, event["args"])
@@ -1323,7 +1523,7 @@ raise SystemExit(offload.main())
         assert isinstance(key, str)
         return key
 
-    def run_with_copy_change(self, change: Callable[[], None], *, source_changed: bool = False) -> None:
+    def run_with_copy_change(self, change: Callable[[], None], *, source_changed: bool = False) -> str:
         self.fixture["hold_copy"] = True
         self.sync_fixture()
         process = self.start_command()
@@ -1338,6 +1538,7 @@ raise SystemExit(offload.main())
                 self.assertFalse(any("mirror-use" in event["args"][-1] for event in self.events_for("ssh")))
         finally:
             self.stop_command(process, self.stub_directory / "continue-copy")
+        return output
 
     def sent_command_words(self) -> list[str]:
         self.assertEqual(len(self.events_for("rsync")), 1)
