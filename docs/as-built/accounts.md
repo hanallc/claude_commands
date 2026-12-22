@@ -1048,18 +1048,22 @@ The render does not inspect credentials, account identity files, process environ
 The live footer supplies the model and effort when it shows both values.
 `SessionModelReader` finds the pane of a session in the pane list of the shared herdr session.
 If the pane list has no session ID for a worker, the reader uses the pane that the staff scan matches to that worker.
+For a resumed Codex session without a reported ID, the reader checks the pane from the process environment.
+The foreground session ID, process ID and process start must match before the reader uses that pane.
 `Herdr.footer()` reads the lines below the composer on that screen.
 `scripts/lib/session_footer.py` parses the footer.
 `set_model` and `clone_session` use the same parser.
 A Claude footer shows the model name and the effort. The full model ID is `claude-` and the model key.
 A Codex footer shows the model ID or its display name. The Codex models cache of the account gives the model ID.
-Herdr upkeep saves confirmed model and effort pairs for workers and other Claude sessions in `worker_models.json` under the Accounts state folder.
+Herdr upkeep saves confirmed model and effort pairs in `worker_models.json` under the Accounts state folder.
 Upkeep reads complete transcript records from the end of the file.
 For Claude, upkeep uses the model and effort from the latest complete assistant turn from the current launch.
 For Codex, a later record with a missing value keeps the last confirmed pair if its other values agree.
 When the footer is unavailable, upkeep uses a transcript pair for the same account, conversation, and process start.
 For Claude, the account folder, session ID, process ID and process start must match the saved pair.
-Only workers use the launch arguments if upkeep has no matching pair.
+If a Codex footer shows multiple models, the reader reports `unknown`.
+If the footer shows no model, Codex producers and test directors use the pair from a verified rollout for that process.
+Workers, Codex producers and Codex test directors use the launch arguments if upkeep has no matching pair.
 The Models table counts the pair in the same row regardless of its source (List 2408).
 The reader verifies the conversation before it uses either source.
 The Accounts page uses the model, effort, and session counts from the last successful upkeep pass.
