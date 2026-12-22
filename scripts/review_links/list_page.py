@@ -4886,8 +4886,6 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
             continue
         try:
             entry = go_ledger.read(ledger, ask.go_id)
-        except FileNotFoundError:
-            continue
         except (OSError, ValueError) as error:
             # A partial list cannot prove that the browser can remove a retry.
             print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
@@ -11419,7 +11417,7 @@ function bindActionWordsRetries(item,view){
  for(const record of records?.values() ?? []){
   if(!record.go) for(const name of record.failed ?? []) failures.add(name);
  }
- placeChoiceFailure(rowHost,failures.size ? 'Not sent to '+[...failures].join(', ')+'.' : undefined);
+ placeChoiceFailure(rowHost,failures.size ? 'Not sent to '+[...failures].join(', ')+'.' : '');
  const detail=recordDetails(item);
  const source=detail?.querySelector('[data-saved-words-retries]');
  const host=detail?.querySelector('[data-feedback-form]') ?? source?.parentElement;
@@ -11527,25 +11525,23 @@ async function restoreSavedWordsRetries(item,source,retry){
    if(typedTell) data.set('words',preview.words);
    records.set(identity,{data,path:go ? goPath : actionPath,go,priority,preview,typedTell,failed:preview.failed});
   }
+  const field=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name="words"]');
   for(const [id,record] of records){
-   if(!record.sending && !checked.has(id) && !pendingIds.has(id)){
-    if(record.typedTell) record.confirmed?.();
-    if(record.go) answerNotice(item,'',true,id,true);
-    if(record.priority) forgetPriorityWords(key,id);
-    records.delete(id);
+   // Only the result for this priority request can confirm or refuse it.
+   if(record.priority || record.sending || checked.has(id) || pendingIds.has(id)) continue;
+   if(record.typedTell){
+    if(field && field.value===record.preview?.words) field.form.captureWords().clearTell();
+    else record.confirmed?.();
    }
+   if(record.go) answerNotice(item,'',true,id,true);
+   records.delete(id);
   }
   if(records.size) unresolvedActionWords.set(key,records);else unresolvedActionWords.delete(key);
   placeChoiceFailure(rowIn(content,key) ?? item,'');
   const pending=retries.findLast(record=>record.kind==='tell' && !checked.has(record.fields.request));
-  const field=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name="words"]');
-  if(pending && field){
-   if(!field.value && !drafts.get(key)?.stamp){
-    field.value=pending.preview.words;
-    field.dispatchEvent(new Event('input'));
-   }
-   const saved=records.get(pending.fields.request);
-   if(saved && field.value===pending.preview.words) saved.confirmed=field.form.captureWords?.().clearTell;
+  if(pending && field && !field.value && !drafts.get(key)?.stamp){
+   field.value=pending.preview.words;
+   field.dispatchEvent(new Event('input'));
   }
   bindOpenActionWordsRetries(key);
  }catch(_){}finally{
@@ -11628,7 +11624,6 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  if(priorityRefused || priorityDelivered) forgetPriorityWords(key,identity);
  if(priority && (unknown || retry)) refreshAfterListSave(true);
  const active=view.openItem?.dataset.key===key ? view.openItem : item;
- if(!keep && previous?.failed) placeChoiceFailure(rowIn(content,key) ?? active,'');
  bindOpenActionWordsRetries(key);
  if(view.openItem!==active) bindActionWordsRetries(active,view);
  if(typedTell){

@@ -216,13 +216,15 @@ class ReceiptTests(ListPageFixture):
         item = self.add("Choose the view")
         ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id,
                                what="Which view?", details=list_records.ChoiceDetails(("Wide", "Narrow"), "Build it."),
-                               why="Two views fit.", config=False, requester=MORTY.id, source="morty")
+                               why="Two views fit.", config=False, requester=MORTY.id, source="morty").ask
         token = list_page.signed_token(list_page.form_secret(self.server.root), MORTY.id, item.id,
                                        go_ledger.token_prefix(ask.ask_id))
         fields = dict(id=item.id, keeper=str(MORTY.id), ask=ask.ask_id, token=token,
                       page=list_page.PAGE_PATH, words="", answer="Wide")
         result = repeat(self, self.server, go_ledger.GO_PATH, urlencode(fields),
-                        lambda: list_records.load(MORTY.id, item.id).asks, messages=1)
+                        lambda: list_records.load(MORTY.id, item.id).asks, messages=2)
+        answered, = list_records.load(MORTY.id, item.id).asks
+        self.assertEqual(go_ledger.read(self.server.root, answered.go_id)["sent"], {OWNER.id: True, MORTY.id: True})
         self.assertEqual(result.response["saved_answer"], "Wide")
         other = urlencode({**fields, "answer": "Narrow"}).encode()
         self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, other, ""), NotDone())

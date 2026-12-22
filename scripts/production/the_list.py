@@ -5351,7 +5351,8 @@ def _change_locked(keeper: staff.StaffId, identity: str, edit: Callable[[ListIte
         asks_again = sets_sentence and bool(changed.needs_me_sentence) and not _open_sentence(item)
         if changed != item or schedule_changed or reads_question or isinstance(cutoff, datetime) or refusal is not None or asks_again:
             tags_changed = changed.tags != item.tags
-            tags_only = tags_changed and not schedule_changed and not reads_question and replace(changed, tags=item.tags) == item
+            tags_only = (tags_changed and not asks_again and not schedule_changed and not reads_question
+                         and replace(changed, tags=item.tags) == item)
             # A new type sorts the item and is no news for nate, as a tag is not.
             type_only = (changed.item_type != item.item_type and not schedule_changed and not reads_question
                          and replace(changed, item_type=item.item_type) == item)

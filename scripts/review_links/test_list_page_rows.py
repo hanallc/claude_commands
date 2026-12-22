@@ -2043,7 +2043,9 @@ class ListPageTests(ListPageFixture):
                 remote_calls.append("resolve")
                 return staff.settle_priority_request(key, staff.RefuseUnappliedPriority.REQUEST).value
 
+        members = staff.snapshot()
         with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "_authority_snapshot_over_ssh", return_value=members),
               patch.object(staff, "_remote", side_effect=remote_settle)):
             saved, _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
         self.assertEqual(remote_calls, ["apply", "resolve"])

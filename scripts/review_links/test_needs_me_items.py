@@ -174,6 +174,13 @@ class NeedsMeItemsTests(ListPageFixture):
         self.mark(9)
         self.assertEqual(list_records.load(MORTY.id, item.id), reopened)
         with store.locked():
+            the_list.save_item(store, legacy)
+        tags = (list_records.Tag("build"),)
+        tagged = the_list.update(MORTY.id, item.id, {"marks": legacy.marks, "needs_me_sentence": choice.what,
+                                                    "tags": tags}, source=OTHER.name)
+        self.assertEqual(the_list.separate_needs_me_sentence(tagged, names.members), choice.what)
+        self.assertEqual(tagged.log[-1].what, list_records.TagsChanged(tags))
+        with store.locked():
             the_list.save_item(store, saved)
         the_list.withdraw_ask(MORTY.id, item.id, approval.ask_id, "Already published.", caller=MORTY)
         self.assertNotIn(list_records.ItemMark.NEEDS_ME, list_records.load(MORTY.id, item.id).marks)
@@ -679,9 +686,12 @@ window.refreshChoice=snapshot=>{
             _ = list_page.deliver_go(root, receipt)
         fields = {key: [value] for key, value in self.fields(item, "read").items()}
         retries = list_page.saved_words_retries(root, root, fields)
+        with self.assertRaises(FileNotFoundError):
+            _ = list_page.saved_words_retries(root, root / "missing", fields)
         with self.subTest("saved labels"):
             self.assertEqual([retry["fields"].get("answer") for retry in retries], ["Undo"])
         script = list_page.SCRIPT.removesuffix("})();") + """
+window.keepPriority=rememberPriorityWords;
 window.reloadRetries=async row=>{
  const source=recordDetails(row).querySelector('[data-saved-words-retries]');
  source.removeAttribute('data-loaded');
@@ -721,7 +731,13 @@ window.reloadRetries=async row=>{
  row.querySelector('.list-row [data-label="State"]').append(serverLine);
  await tell('First','Chris');
  check(field.form.innerText.includes('Not sent to Alex, Chris.'),'Keep the saved name before the first read.');
- serverLine.remove();
+ edit('First');submit('tell',field.form);finishPost({words_receipt:true,words_delivery:'delivered'});await flush();
+ check(field.form.querySelector('[data-choice-alert]')?.textContent==='Not sent to Alex.',
+  'A confirmed retry clears only its own failure.');
+ readback=()=>({words_retries:[]});
+ await reloadRetries(row);
+ check(!field.form.querySelector('[data-choice-alert]'),'The complete list clears the saved failure.');
+ await tell('First','Chris');
  await tell('Second','Sam');
  await tell('Third','');
  check(recordDetails(row).innerText.includes('Not sent to Chris, Sam.'),'Keep both failed sends.');
@@ -733,6 +749,15 @@ window.reloadRetries=async row=>{
  row.querySelector('.list-toggle').click();await flush();
  row.querySelector('.list-toggle').click();await flush();await flush();
  check(!recordDetails(row).querySelector('[data-words-retry],[data-choice-alert]'),'Remove a retry confirmed elsewhere.');
+ const restored={kind:'tell',fields:{request:'restored'},preview:{words:'Saved words',recipients:['Sam']}};
+ edit('Another draft');
+ readback=()=>({words_retries:[restored]});
+ await reloadRetries(row);
+ check(field.value==='Another draft','Keep a different draft at restore.');
+ edit('Saved words');
+ readback=()=>({words_retries:[]});
+ await reloadRetries(row);
+ check(!field.value,'Check the delivered words at confirmation.');
  edit('Held words');submit('tell',field.form);finishPost({words_receipt:true,delivery:'check'});await flush();
  const count=requests.length;
  field.form.requestSubmit(field.form.querySelector('[value="tell"]'));await flush();
@@ -752,10 +777,22 @@ window.reloadRetries=async row=>{
  readback=()=>({words_retries:[]});
  refreshMarkup=listSnapshot();
  dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
- await flush();await flush();await flush();
- const refreshed=recordDetails(document.querySelector('[data-number="1"]'));
+ const deadline=performance.now()+5000;
+ let refreshed;
+ do{
+  await new Promise(requestAnimationFrame);
+  refreshed=recordDetails(document.querySelector('[data-number="1"]'));
+ }while((refreshed.querySelector('[data-feedback-form]').elements.words.value ||
+  refreshed.innerText.includes('The sender has not confirmed delivery.')) && performance.now()<deadline);
  check(refreshed.querySelector('[data-feedback-form]').elements.words.value==='' &&
   !refreshed.innerText.includes('The sender has not confirmed delivery.'),'Clear the confirmed Tell on refresh.');
+ const current=document.querySelector('[data-number="1"]');
+ const [keeper,id]=current.dataset.key.split('/');
+ const priority=new URLSearchParams({keeper,id,action:'top',request:'pending',token:'signed',words:'First task'});
+ keepPriority(priority);
+ await reloadRetries(current);
+ check(sessionStorage.getItem('studio-priority-words/'+current.dataset.key+'/pending')===priority.toString() &&
+  refreshed.querySelector('[data-words-retry]')?.innerText.includes('First task'),'Keep a priority without a receipt.');
 """, add_item=False, reduced_motion=True)
 
         closed_answer = the_list.close(MORTY.id, item.id, "The report is complete.", source=MORTY.name)
