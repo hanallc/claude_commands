@@ -275,7 +275,10 @@ That refusal exits 2. It creates no relay or queue.
 Explicit `uds:`, `session:`, `codex:`, and `worker:` addresses also select a matching staff row's `current_session`.
 Worker lookup uses the native ID from the local or peer roster. The roster and registry supply transport for the current session.
 A staff member's old live socket cannot override its current session.
-Explicit non-staff addresses keep their transport, peer lookup, and queue behavior.
+The release worker checks queued `session:` and `codex:` addresses without a staff match. It skips routing if neither roster has a match.
+The worker shares these rosters only for absence checks in one release cycle.
+A possible match requires a fresh lookup before delivery.
+The next cycle reads both rosters again, even after an error.
 `uds:` stays on this machine. `--machine HOST` forwards the selected address.
 
 The SendMessage-miss hook uses the same resolver and snapshot. It reports the matching transport and a send command.

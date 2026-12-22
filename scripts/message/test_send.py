@@ -5524,6 +5524,41 @@ with open(sys.argv[1], "a") as log:
             self.assertTrue(notice.to.endswith("origin.sock"))
             self.assertEqual(notice.text, f"not delivered: {owner} no longer exists\nMessage: Old report.")
 
+        owners = {staff.StaffId(f"session:ended-{i}"): staff.StaffId(f"session:origin-{i}") for i in range(7)}
+        start = send.now()
+        with (mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(time, "monotonic", new=lambda: 100.0),
+              mock.patch.object(review_hold, "monotonic", new=lambda: 100.0),
+              mock.patch.object(send, "now", return_value=start) as clock,
+              mock.patch.object(roster, "roster", return_value=roster.Roster([], [])) as local,
+              mock.patch.object(roster, "peer_roster") as peer):
+            groups: send.ReleaseGroups = {}
+            for owner, sender in owners.items():
+                send.enqueue(send.Message(owner, sender, "", owner, None), "busy", start,
+                             recipient=send.StableRecipient(owner), kept_after_busy=True)
+                groups[owner] = [partial(send.release_kept, owner, {}, ready=True)]
+            for minute, checks in ((0, 0), (1, 1), (8, 2), (16, 3)):
+                clock.return_value = start + timedelta(minutes=minute)
+                peer.return_value = roster.Roster([], ["peer not reached"] if not checks else [])
+                local.reset_mock()
+                peer.reset_mock()
+                send.run_release_groups(groups)
+                self.assertEqual((local.call_count, peer.call_count), (1, 1))
+                events = {row["to"]: row["detail"] for row in self.log() if row.get("kept_event") == "absence"}
+                for owner, sender in owners.items():
+                    self.assertEqual(events[owner], f"ABSENT checks={checks}" if checks else "UNRESOLVED checks=0")
+                    item, = send.read_queue(send.queue_for(owner))
+                    self.assertEqual(send.active_kept(item), checks < 3)
+                    self.assertEqual(len(send.read_queue(send.queue_for(sender))), int(checks == 3))
+        for owner, sender in owners.items():
+            name = sender.removeprefix("session:")
+            self.session(name, name)
+            send.release_kept(sender, {})
+            notice, = self.relayed
+            self.relayed.clear()
+            self.assertTrue(notice.to.endswith(f"{name}.sock"))
+            self.assertEqual(notice.text, f"not delivered: {owner} no longer exists\nMessage: {owner}")
+
     def test_unreachable_sender_keeps_one_notice_after_the_timer_limit(self) -> None:
         owner = "staff:recipient"
         send.enqueue(send.Message(owner, "session:origin", "", "Report.", None), "busy", send.now(),
@@ -6015,6 +6050,22 @@ with open(sys.argv[1], "a") as log:
             remote_send.assert_called_once()
             self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
             self.assertEqual(send.read_queue(send.queue_for(identity)), [])
+
+        del self.staff_rows["recipient"]
+        for live in (False, True):
+            with (self.subTest(live=live),
+                  mock.patch.object(review_hold, "start_kept_delivery"),
+                  mock.patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  mock.patch.object(roster, "peer_roster", side_effect=[
+                      roster.Roster([peer], []), roster.Roster([peer] if live else [], [])]) as lookup,
+                  mock.patch.object(send, "remote", return_value=send.Result("sent", "accepted")) as remote_send):
+                if not live:
+                    send.enqueue(send.Message(identity, "fixture", "", "Check again.", None), "busy", send.now(),
+                                 recipient=send.StableRecipient(identity), kept_after_busy=True)
+                _ = send.release_waiting_batches({})
+                self.assertEqual(lookup.call_count, 2)
+                self.assertEqual(remote_send.call_count, int(live))
+                self.assertEqual(len(send.read_queue(send.queue_for(identity))), int(not live))
 
     def test_send_excludes_other_client_warnings(self) -> None:
         other = roster.CodexClientWarning("Another window has no claim.")

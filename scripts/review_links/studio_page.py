@@ -338,7 +338,9 @@ document.addEventListener('pointerover',event=>{
 });
 '''
 
-ORG_SCRIPT = PICTURE_SCRIPT + pause_actions.SCRIPT + f'''
+
+def org_script(heading: str) -> str:
+    return PICTURE_SCRIPT + pause_actions.SCRIPT + f'''
 /* List 1103: the org chart view and the queue of one person. */
 const orgSwitch=document.querySelector('[data-studio-view]');
 const orgView=document.querySelector('[data-org-view]');
@@ -492,7 +494,7 @@ if(orgSwitch && orgView){{
   const part=document.createElement('section');
   part.className='org-part';part.dataset.orgPart=state;
   const header=document.createElement('header'),title=document.createElement('h3'),count=document.createElement('span');
-  title.textContent=state;count.className='org-n';
+  title.textContent={heading};count.className='org-n';
   header.append(title,count);
   if(state==='Working'){{
    const eta=document.createElement('span');eta.className='org-eta-head';eta.textContent='ETA';header.append(eta);
@@ -600,6 +602,7 @@ if(orgSwitch && orgView){{
  if(orgShown()) showStudioView('org-chart');
 }}
 '''
+
 
 def avatar(relative: str) -> bytes:
     """Read one picture below the avatar root. Raise FileNotFoundError for any other path."""

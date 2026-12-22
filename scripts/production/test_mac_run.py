@@ -370,7 +370,7 @@ class MacRunTests(unittest.TestCase):
         self.temp_directory = self.root / "tmp"
         self.temp_directory.mkdir()
         _ = write_config_fixture(self.config_path, "ci_repo=\nconnect_timeout_s=6\nprobe_timeout_s=15\n"
-                                 + "block_hours=4\nblock_max_hours=48\nclaim_poll_seconds=60\n")
+                                 + "block_max_hours=2\nclaim_poll_seconds=60\n")
         self.write_production_config()
         queue = self.root / "fake-queue.py"
         _ = queue.write_text(QUEUE_STUB)
@@ -525,7 +525,7 @@ class MacRunTests(unittest.TestCase):
 
     def test_blocked_mac_exits_nine_without_starting_build(self) -> None:
         blocked = self.started_state_command(
-            "block", "--holder", "demo", "--for", "video capture"
+            "block", "--hours", "1", "--holder", "demo", "--for", "video capture"
         )
         self.assertEqual(blocked.returncode, 0, blocked.stdout + blocked.stderr)
         self.clear_events()
