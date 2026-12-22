@@ -789,7 +789,6 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   Only a complete scan can prove that no client holds the thread.
   The scan compares process generations and arguments before and after it reads the client accounts.
   It checks each client in either scan, including clients for other accounts.
-  An unrelated process can start or exit without a change to the result.
   The hook checks the generation of a standalone ancestor against the same scan.
   A changed client, an unreadable process or an unknown account prevents proof of absence.
   A fresh client or `codex resume --last` can omit the thread ID.
@@ -798,10 +797,15 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   The peer reports the state on a separate `CODEX_ARRIVAL` line. A missing report means the peer gave no proof.
   After acceptance, the `SENT` line names the recipient and gives the reason why arrival is not sure.
   Broadcast shows this warning for each affected recipient.
-  For a later delivery, each sender gets one notice per message through the existing queue.
-  The director gets the notice for a detached result. An explicit notice flag prevents a second arrival notice.
-  A hook saves its notices in one queue write after delivery. It does not wait for the notice lock.
-  If the write fails or time expires, the hook reports each sender and the warning on stderr.
+  For a later delivery, Send queues one arrival warning per message for the sender or designated owner.
+  The director gets the warning for a detached result. Send skips messages without a sender address or owner.
+  An arrival warning cannot cause another arrival warning. Other notices follow the usual delivery rules.
+  After delivery, the hook prints each sender and warning on stderr before it takes the next lock.
+  The hook saves warnings in one queue write if enough time remains and the lock is free.
+- Arrival warnings have three limits.
+  1. An interruption after acceptance can remove a kept message before Send saves its warning.
+  2. The separate `once-receipt` query confirms acceptance but gives no arrival state.
+  3. On macOS, a new command that mentions a Codex executable can cause an uncertain result without an interactive client.
 - Send checks the client again after daemon initialization, before the queue write.
   The Codex hook checks after it reads the queue. A live `--no-daemon` client can receive messages through its hook.
   Both hooks limit client checks to the first two seconds of the ten-second hook limit.

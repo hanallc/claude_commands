@@ -6100,15 +6100,15 @@ with open(sys.argv[1], "a") as log:
             self.assertNotIn("Forged", result.arrival_warning)
 
     def test_peer_rejects_only_the_notice_option(self) -> None:
-        options = local_options(["--to", "codex:recipient", "--from", "fixture", "--text", "Report", "--delivery-notice"])
+        options = local_options(["--to", "codex:recipient", "--from", "fixture", "--text", "Report", "--arrival-warning"])
         message = send.Message(options.to, "fixture", "Report", "Report", None, message_kind=options.message_kind)
-        replies = [(2, "", "send.py: error: unrecognized arguments: --delivery-notice"), (0, "SENT: accepted", "")]
+        replies = [(2, "", "send.py: error: unrecognized arguments: --arrival-warning"), (0, "SENT: accepted", "")]
         with mock.patch.object(send.peer_reach, "run", side_effect=replies) as peer:
             self.assertEqual(send.remote(message, "mac", options).outcome, "sent")
         first, second = peer.call_args_list
         original = cast(list[str], first.args[1])[0]
-        self.assertIn("--delivery-notice", original)
-        self.assertEqual(original.replace(" --delivery-notice", ""), cast(list[str], second.args[1])[0])
+        self.assertIn("--arrival-warning", original)
+        self.assertEqual(original.replace(" --arrival-warning", ""), cast(list[str], second.args[1])[0])
 
     def test_remote_receipt_replays_arrival(self) -> None:
         options = local_options(["--to", "codex:recipient", "--from", "fixture", "--text", "Report"])
@@ -6145,21 +6145,101 @@ with open(sys.argv[1], "a") as log:
                 result = send.deliver_codex(message, target, 10, selection=send.RosterLookup(target.address))
                 self.assertEqual(result.arrival, arrival)
 
-    def test_legacy_notices_have_no_arrival_sources(self) -> None:
-        for prefix in ("missing-recipient:", "group-delay:", "repeat:"):
-            with self.subTest(prefix=prefix):
-                row = send._queued_message({"time": "", "from": "send.py", "to": "session:recipient", "summary": "",
-                                            "text": "Report", "reason": "busy", "key": prefix + "old", "kept_id": "old"})
-                assert row is not None
-                self.assertEqual(send.arrival_sources([row]), [])
+    def test_notice_failure_keeps_the_body_and_arrival(self) -> None:
+        arrival = codex_daemon.UnknownClient("incomplete", "codex:absent-from-roster")
+        options = local_options(["--to", "codex:absent-from-roster", "--from", "send.py", "--text", "Report"])
+        warning = send.arrival_notice(options.to, "receipt", arrival.warning, "Report")
+        for kind in (review_hold.SessionMessageKind.ORDINARY, warning.message_kind):
+            with (self.subTest(kind=kind), mock.patch.object(send, "_attempt_send",
+                  return_value=send.RecipientNotReached("failed", "Offline", arrival=arrival)),
+                  mock.patch.object(send, "keep_for_reader", return_value=send.Result("kept", "Saved")) as reader):
+                result = send.send_with_membership(options._replace(message_kind=kind))
+                self.assertEqual(result.outcome, "kept")
+                self.assertEqual(reader.call_args.args[2], "Report")
+                self.assertEqual(result.arrival, arrival)
 
-    def test_failed_repeat_notice_cannot_create_a_notice(self) -> None:
-        options = local_options(["--to", "codex:recipient", "--from", repeat_guard.NOTICE_SENDER,
-                                 "--text", "Report", "--delivery-notice", "--key", "repeat:fixture"])
-        with (mock.patch.object(send, "_attempt_send", return_value=send.Result("failed", "Offline")),
-              mock.patch.object(send, "keep_for_reader") as reader):
-            _ = send._send(options, membership=staff.snapshot())
-            reader.assert_not_called()
+    def test_staff_timeout_keeps_arrival(self) -> None:
+        options = local_options(["--to", "codex:recipient", "--from", "fixture", "--text", "Report"])
+        arrival = codex_daemon.UnknownClient("incomplete", options.to)
+        reservation = mock.Mock(spec=staff.DeliveryReservation, delivery_id="fixture")
+        transport = send.StaffTransportAcceptance(reservation, options.acceptance, started=True)
+        owner = staff.StaffOwner(self.staff_rows["recipient"], "codex", send.machine(), 1)
+        with (mock.patch.object(send, "_staff_delivery_owner", return_value=owner),
+              mock.patch.object(staff, "require_current_owner"), mock.patch.object(staff, "delivery_recorded", return_value=False),
+              mock.patch.object(staff, "reserve_delivery", return_value=reservation),
+              mock.patch.object(send, "StaffTransportAcceptance", return_value=transport),
+              mock.patch.object(send, "_send_with_review",
+                                return_value=send.UncertainRelayDelivery("failed", "timeout", arrival=arrival))):
+            result = send.send_with_membership(options._replace(delivery_id="fixture", no_accounting=True))
+        self.assertEqual(result.outcome, "pending")
+        self.assertEqual(result.arrival, arrival)
+
+    def test_legacy_senders_and_ordinary_keys(self) -> None:
+        for prefix in ("missing-recipient:", "group-delay:", "repeat:"):
+            key = prefix + "status"
+            for native in ("unavailable", "codex:author"):
+                message = send.Message("session:recipient", "send.py", "Status", "Report", key,
+                                       stamp=send.read_sender_stamp(native))
+                send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(message.to), kept_after_busy=True)
+                row = next(item for item in send.read_queue(send.queue_for(message.to)) if item["key"] == key)
+                self.assertEqual(row.get("sender_native_id"), native)
+                batch = review_hold.read_review_messages([{"sender": "send.py", "sent": 1, "text": "Report",
+                                                           "key": key, "native_id": native}])
+                for path, sources in (("queue", send.arrival_sources([row])), ("batch", send.batch_sources(batch))):
+                    with (self.subTest(key=key, native=native, path=path),
+                          mock.patch.object(send, "queue_arrival_notice") as save):
+                        self.assertTrue(send.warn_sources(sources, "session:recipient", "uncertain"))
+                        self.assertEqual(save.call_count, int(native != "unavailable"))
+
+    def test_delay_notice_uses_the_runtime_sender_and_repeat_guard(self) -> None:
+        limits = repeat_guard.configuration()
+        assert isinstance(limits, repeat_guard.Limits)
+        state = repeat_guard.SenderState("send.py", "fixture", 1)
+        with mock.patch.object(send, "send", return_value=send.Result("sent", "OK")) as submit:
+            send.send_delay_notice("session:reader", "reader", "Report", "group-delay:first")
+            options = cast(send.Options, submit.call_args.args[0])
+            with mock.patch.object(send, "sender_stamp", return_value=send.CodexSender("author")):
+                stamp = send.origin_stamp(options.sender_origin)
+            message = send.Message(options.to, "send.py", "", send.body_text(options), options.key,
+                                   stamp=stamp, message_kind=options.message_kind)
+            for _ in range(limits.repeat_count):
+                _ = repeat_guard.transition(state, repeat_guard.Attempt(
+                    message.sender, message.to, message.text, "fixture", 1, send.repeat_guard_protected(message)), limits)
+            self.assertTrue(state.notices)
+            batch = send.batch_message(message, send.StableRecipient(message.to), send.now(), staff.snapshot(), urgent=False)
+            sources = send.batch_sources((batch,))
+            self.assertEqual(len(sources), 1)
+            source, = sources
+            self.assertEqual(source["native"], "codex:author")
+            warning = send.arrival_notice(message.to, "receipt", "uncertain", "Report")
+            saved = send.batch_message(replace(warning, stamp=stamp), send.StableRecipient(message.to),
+                                       send.now(), staff.snapshot(), urgent=False)
+            self.assertFalse(send.batch_sources((saved,)))
+
+    def test_failed_warning_keeps_transfer_and_archive_reports(self) -> None:
+        warning = replace(send.arrival_notice("session:recipient", "receipt", "uncertain", "Report"),
+                          sender="session:author", stamp=send.CodexSender("author"))
+        identity = staff.StaffId("peer:" + "a" * 32)
+        send.enqueue(warning, "parked", send.now(), recipient=send.StableRecipient(identity),
+                     peer_host="mac", kept_after_busy=True)
+        path = send.queue_path(identity)
+        row, = send.read_queue(path)
+        self.assertFalse(send.arrival_sources([row]))
+        _ = row.pop("kept_after_busy", None)
+        _ = path.write_text(json.dumps(row) + "\n")
+        batch = send.batch_message(warning, send.StableRecipient(warning.to), send.now(), staff.snapshot(), urgent=False)
+        for route in ("transfer", "archive"):
+            with (self.subTest(route=route), mock.patch.object(review_hold, "request_kept_delivery"),
+                  mock.patch.object(send.peer_reach, "run", return_value=(2, "REFUSED parked message", "")),
+                  mock.patch.object(send, "enqueue") as enqueue):
+                if route == "transfer":
+                    self.assertTrue(send.transfer_parked_peer(identity))
+                else:
+                    send.report_archived_producer_batch(review_hold.BatchRecipientKey("recipient"),
+                        review_hold.ReservedMessageBatch("fixture", (batch,), archived=True), "Report")
+                report = cast(send.Message, enqueue.call_args.args[0])
+                self.assertEqual(report.message_kind, review_hold.SessionMessageKind.ORDINARY)
+                self.assertFalse(send.batch_sources((batch,)))
 
     def test_default_sender_gets_a_notice(self) -> None:
         thread = self.warning_target()
@@ -6171,23 +6251,6 @@ with open(sys.argv[1], "a") as log:
         send.enqueue(message, "offline", send.now(), recipient=send.StableRecipient(target), kept_after_busy=True)
         self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
         self.assertEqual(len(send.read_queue(send.queue_path("staff:" + native))), 1)
-
-    def test_repeat_notice_cannot_create_a_notice(self) -> None:
-        thread = self.warning_target()
-        target = "staff:" + thread
-        limits = repeat_guard.configuration()
-        assert isinstance(limits, repeat_guard.Limits)
-        flood = repeat_guard.Notice("owner", "Report", 1, 2, 10, 1, id="fixture")
-        with (mock.patch.object(send, "repeat_notice_owner", return_value=target),
-              mock.patch.object(send, "run", return_value=(0, "SENT: accepted", "")) as command):
-            _ = send.deliver_repeat_notice(repeat_guard.SenderState("fixture", "natedev", 1), flood, limits)
-        options = local_options(cast(list[str], command.call_args.args[0])[2:])
-        ready = send.Message(target, repeat_guard.NOTICE_SENDER, "Flood", "Report", options.key,
-                             message_kind=options.message_kind)
-        send.enqueue(ready, "offline", send.now(), recipient=send.StableRecipient(target), kept_after_busy=True)
-        with mock.patch.object(send, "queue_arrival_notice") as notice:
-            self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
-            notice.assert_not_called()
 
     def test_direct_client_warning(self) -> None:
         address = "codex:" + self.warning_target()
@@ -6258,7 +6321,7 @@ with open(sys.argv[1], "a") as log:
         address = "staff:" + thread
         send.enqueue(send.Message(address, "builder", "Update", "Report", None), "offline", send.now(),
                      recipient=send.StableRecipient(address), kept_after_busy=True)
-        with (mock.patch.object(send, "queue_reader_notice", side_effect=OSError("disk full")),
+        with (mock.patch.object(send, "queue_arrival_notice", side_effect=OSError("disk full")),
               redirect_stderr(io.StringIO()) as log):
             self.assertEqual(send.deliver_kept(staff.StaffId(thread)), 0)
         self.assertIn("disk full", log.getvalue())
