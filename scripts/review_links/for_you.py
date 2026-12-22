@@ -10,14 +10,13 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
-from http.client import HTTPConnection, HTTPException
 from ipaddress import IPv4Address
 from pathlib import Path
 from threading import Lock
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_records
@@ -141,33 +140,12 @@ def _open_count(actions: CountPartRead[int], requests: CountPartRead[frozenset[s
     return StaleOpenCount(value, affected) if affected else KnownOpenCount(value)
 
 
-class OtherActionCountUnavailable(StrEnum):
-    UNAVAILABLE = "unavailable"
-
-
-@dataclass(frozen=True)
-class StatusLineActions:
-    """The waiting rebuilds and the count of other open actions."""
-
-    rebuild_machines: tuple[str, ...] = ()
-    other_count: int | OtherActionCountUnavailable = OtherActionCountUnavailable.UNAVAILABLE
-    partial: bool = False
-    rebuild_reasons: Mapping[str, str] = field(default_factory=dict[str, str])
-
-    def rebuild_text(self) -> str:
-        return rebuild_row.rebuild_names(self.rebuild_machines, self.rebuild_reasons)
-
-
 @dataclass(frozen=True)
 class ForYouSnapshot:
     """The rows, staff names, and source failures from one read."""
 
     rows: tuple[ForYouRow, ...]
     unavailable: tuple[UnavailableSource, ...]
-    rebuild_machines: tuple[str, ...] = ()
-    comparison_refresh_due: bool = False
-    comparison_deadline: int = 0
-    rebuild_reasons: Mapping[str, str] = field(default_factory=dict[str, str])
     count: ForYouOpenCount | CountFromRows = CountFromRows()
     members: staff.StaffSnapshot = staff.StaffSnapshot(())
     uses_retained_store_count: bool = False
@@ -201,13 +179,6 @@ class ForYouSnapshot:
             return KnownOpenCount(count.value)
         return UnavailableOpenCount()
 
-    def status_line_actions(self) -> StatusLineActions:
-        if any(not source.partial for source in self.unavailable):
-            return StatusLineActions(self.rebuild_machines, rebuild_reasons=self.rebuild_reasons)
-        count = sum(row.kind == "action" and row.status == "open" for row in self.rows)
-        return StatusLineActions(self.rebuild_machines, count, partial=bool(self.unavailable),
-                                 rebuild_reasons=self.rebuild_reasons)
-
 
 def _request(value: Mapping[str, object], names: Mapping[str, str], waiting_work: Callable[[str], str]) -> RebuildRequest:
     fields: dict[str, str] = {}
@@ -223,21 +194,6 @@ def _request(value: Mapping[str, object], names: Mapping[str, str], waiting_work
     concerns = fields["concerns"]
     return RebuildRequest(fields["machine"], fields["reason"].strip(), names.get(requester, requester),
                           names.get(concerns, concerns), created_at, waiting_work(concerns), requester)
-
-
-def _watch_completed_requests(watch: need.SourceWatch) -> None:
-    """Track archive changes for the cache without reading completed requests."""
-    folder = need.needs_folder() / "done"
-    watch.watch(folder)
-    try:
-        for path in folder.iterdir():
-            if path.suffix == ".json":
-                watch.watch(path)
-    except FileNotFoundError:
-        if not watch.verified_absence(folder):
-            watch.mark_incomplete()
-    except OSError:
-        watch.mark_incomplete()
 
 
 def action_row(record: UserAction, requester: str, *, requesters: Requesters | None = None) -> ForYouRow:
@@ -586,35 +542,6 @@ def source_paths(config: Path | None = None) -> tuple[Path, ...]:
         return paths
 
 
-def _open_phase_ids(folder: Path, watch: need.SourceWatch | None) -> list[str]:
-    if watch is None:
-        return recorder_state.read_open_phase_ids(folder)
-    path = folder / recorder_state.STATE_FILENAME
-    watch.watch(path)
-    try:
-        return recorder_state.open_phase_ids(recorder_state.read_state(path))
-    except FileNotFoundError:
-        if not watch.verified_absence(path):
-            raise
-        return []
-
-
-def status_rebuild_reasons(answer: rebuild_row.RebuildAnswer,
-                           changes: Mapping[str, rebuild_row.ComparedChanges]) -> dict[str, str]:
-    """Read short reasons from the needs and the matched comparison."""
-    reasons: dict[str, str] = {}
-    for summary in answer.needs:
-        for record in reversed(summary.records):
-            if words := rebuild_row.short_reason(record["reason"]):
-                reasons[record["machine"]] = words
-                break
-    for machine in answer.compared:
-        if machine not in reasons:
-            reasons[machine] = rebuild_row.comparison_reason(
-                changes.get(machine), configured_subject=answer.configured_subject, compact=True)
-    return reasons
-
-
 _actions_lock = Lock()
 _confirmed_open_actions: dict[Path, int] = {}
 _requests_lock = Lock()
@@ -638,7 +565,7 @@ def complete_github_actions(store: ActionStore, records: tuple[UserAction, ...])
     return tuple(completed.get(record.key, record) for record in records)
 
 
-def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableSource],
+def _read_actions(unavailable: list[UnavailableSource],
                   skipped_action: Callable[[Path, Exception], None] | None = None, *, for_console: bool = False,
                   read_only: bool = False,
                   ) -> tuple[tuple[UserAction, ...], CountPartRead[int]]:
@@ -657,14 +584,13 @@ def _read_actions(watch: need.SourceWatch | None, unavailable: list[UnavailableS
 
     with (nullcontext() if read_only else _actions_lock):
         folder = store.folder.absolute()
-        source_watch = watch.watch if watch is not None else None
         try:
             if for_console:
-                records = store.list(watch=source_watch, skipped=skip_action, allow_invalid_created_at=True)
+                records = store.list(skipped=skip_action, allow_invalid_created_at=True)
             elif skipped_action is not None:
-                records = store.list(watch=source_watch, skipped=skip_action)
+                records = store.list(skipped=skip_action)
             else:
-                records = store.list() if source_watch is None else store.list(watch=source_watch)
+                records = store.list()
         except (OSError, ValueError, RecursionError) as error:
             unavailable.append(UnavailableSource("actions", str(error)))
             if not read_only and folder in _confirmed_open_actions:
@@ -745,8 +671,7 @@ class RebuildOccurrence:
     found_at: str = ""
 
 
-def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, read_only: bool,
-                          watch: need.SourceWatch | None = None) -> RebuildOccurrence:
+def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, read_only: bool) -> RebuildOccurrence:
     """Keep the first detection time with the comparison card until the need ends."""
     generation = comparison_path(ActionStore().folder, machine)
 
@@ -765,8 +690,6 @@ def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, rea
         return stamp, RebuildOccurrence(card_id, found_at if previous == card_id else "")
 
     if read_only:
-        if watch is not None:
-            watch.watch(generation)
         return current()[1]
 
     def needs_save(card: RebuildOccurrence) -> bool:
@@ -777,13 +700,10 @@ def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, rea
         receipt = rebuild_clear_path(card.card_id)
         return receipt is not None and receipt.is_file()
 
-    # Avoid a lock file for an idle machine. A page can reuse an open card without a lock.
-    if closed or watch is None:
-        _, card = current()
-        if not needs_save(card):
-            if watch is not None:
-                watch.watch(generation)
-            return card
+    # Avoid a lock file for an idle machine, and reuse an open card without a lock.
+    _, card = current()
+    if not needs_save(card):
+        return card
 
     generation.parent.mkdir(parents=True, exist_ok=True)
     with file_lock.exclusive(generation.with_suffix(".lock")):
@@ -796,16 +716,12 @@ def comparison_occurrence(machine: str, expected_path: str, *, closed: bool, rea
                 found_at = datetime.now(timezone.utc).isoformat()
                 atomic_file.write_text_atomic(generation, f"{stamp}\n{card.card_id}\n{found_at}\n", new_file_mode=0o600)
                 card = RebuildOccurrence(card.card_id, found_at)
-        # Record the version that the status line uses before another writer can change it.
-        if watch is not None:
-            watch.watch(generation)
         return card
 
 
 def read(config: Path | None = None, *,
          rebuild: rebuild_row.RebuildAnswer | None = None, members: staff.StaffSnapshot | None = None,
-         include_running_revision: bool = True, include_status_reasons: bool = False,
-         watch: need.SourceWatch | None = None,
+         include_running_revision: bool = True,
          skipped_action: Callable[[Path, Exception], None] | None = None, for_console: bool = False,
          delivery_status: DeliveryStatus | None = None,
          read_only: bool = False,
@@ -817,8 +733,6 @@ def read(config: Path | None = None, *,
     names: dict[str, str] = {}
     members_by_reference: dict[str, staff.StaffRow] = {}
     try:
-        if watch is not None and members is None:
-            watch.watch(staff.record_path())
         if members is None:
             members = staff.local_snapshot() if read_only else staff.snapshot()
         for member in members.rows:
@@ -846,14 +760,13 @@ def read(config: Path | None = None, *,
                 holder = members_by_reference.get(str(member.parent.id), member)
             if isinstance(holder.run, staff.OpenRun):
                 try:
-                    work = ", ".join(_open_phase_ids(holder.run.path, watch)) or "Not recorded"
+                    work = ", ".join(recorder_state.read_open_phase_ids(holder.run.path)) or "Not recorded"
                 except (OSError, ValueError, RecursionError) as error:
                     unavailable.append(UnavailableSource(f"staff work {reference}", str(error)))
         work_by_reference[reference] = f"{name}: {work}"
         return work_by_reference[reference]
 
-    records, actions_count = _read_actions(watch, unavailable, skipped_action,
-                                          for_console=for_console, read_only=read_only)
+    records, actions_count = _read_actions(unavailable, skipped_action, for_console=for_console, read_only=read_only)
     senders = Requesters(members) if for_console and include_running_revision else None
     rows = [action_row(record, names.get(record.requested_by, record.requested_by), requesters=senders)
             for record in records]
@@ -862,21 +775,16 @@ def read(config: Path | None = None, *,
     refusal_rows = _refusal_question_rows(names, sources, refusal_failures, delivery_status,
                                          requesters=senders, question_headers_only=question_headers_only)
     unavailable.extend(refusal_failures)
-    if watch is not None:
-        for path in sources:
-            watch.watch(path)
     rows.extend(refusal_rows)
 
     with (nullcontext() if read_only else _requests_lock):
         try:
-            answer = rebuild if rebuild is not None else rebuild_row.read(config, watch=watch, read_only=read_only)
+            answer = rebuild if rebuild is not None else rebuild_row.read(config, read_only=read_only)
         except (OSError, ValueError, TypeError, RecursionError) as error:
             answer = rebuild_row.RebuildAnswer((), True, needs=rebuild_row.RebuildNeedsUnavailable(str(error)))
         pending, requests_count, needs = _read_rebuild_requests(answer.needs, names, waiting_work, unavailable,
                                                                 read_only=read_only)
     compared_count = _compared_machines(answer)
-    if watch is not None and not read_only:
-        _watch_completed_requests(watch)
 
     compared = compared_count.value
     working_directories: dict[str, str] = {}
@@ -910,7 +818,7 @@ def read(config: Path | None = None, *,
                 expected_path = saved.path
             try:
                 occurrences[machine] = comparison_occurrence(machine, expected_path, closed=closed,
-                                                             read_only=read_only, watch=watch)
+                                                             read_only=read_only)
             except (OSError, ValueError) as error:
                 unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
                 continue
@@ -920,24 +828,20 @@ def read(config: Path | None = None, *,
             unavailable.append(UnavailableSource("rebuild card IDs", str(error), partial=True))
             continue
         if receipt is not None:
-            if watch is not None:
-                watch.watch(receipt)
             if receipt.is_file():
                 cleared.add(machine)
     cleared &= machines
     machines -= cleared
     compared = compared - cleared
     changes: dict[str, rebuild_row.ComparedChanges] = {}
-    if (include_running_revision and machines) or (include_status_reasons and compared):
+    if include_running_revision and machines:
         try:
-            changes = dict(rebuild_row.read_compared_changes(config, answer, watch=watch))
+            changes = dict(rebuild_row.read_compared_changes(config, answer))
         except (OSError, ValueError, KeyError, TypeError) as error:
             unavailable.append(UnavailableSource("rebuild results", str(error), partial=True))
-    visible_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in machines)
     compared_machines = tuple(machine for machine in rebuild_row.MACHINES if machine in compared)
     visible_needs = tuple(summary for summary in needs if summary.newest["machine"] in machines)
     visible_answer = replace(answer, compared=compared_machines, needs=visible_needs)
-    rebuild_reasons = status_rebuild_reasons(visible_answer, changes) if include_status_reasons else {}
     for machine in sorted(machines):
         occurrence = occurrences.get(machine, RebuildOccurrence(""))
         active = tuple(sorted((request for request in pending if request.machine == machine),
@@ -965,8 +869,7 @@ def read(config: Path | None = None, *,
             parts = count.affected_parts if isinstance(count, PartialOpenCount) else (
                 count.kept_parts if isinstance(count, StaleOpenCount) else ())
             count = PartialOpenCount(count.value, (*parts, ForYouCountPart.REFUSAL_QUESTIONS))
-    return ForYouSnapshot(tuple(rows), tuple(unavailable), visible_machines, answer.refresh_due,
-                          answer.comparison_deadline, rebuild_reasons, count, members=members,
+    return ForYouSnapshot(tuple(rows), tuple(unavailable), count, members=members,
                           uses_retained_store_count=uses_retained_store_count)
 
 
@@ -974,33 +877,6 @@ def read_for_console(*, include_running_revision: bool = False,
                      delivery_status: DeliveryStatus | None = None) -> ForYouSnapshot:
     """Read the cards and count for the console. Skip unreadable action records."""
     return read(include_running_revision=include_running_revision, for_console=True, delivery_status=delivery_status)
-
-
-def read_for_status_line(config: Path | None = None, *,
-                         rebuild: rebuild_row.RebuildAnswer | None = None, include_reasons: bool = False,
-                         watch: need.SourceWatch | None = None, members: staff.StaffSnapshot | None = None,
-                         read_only: bool = False) -> ForYouSnapshot:
-    """Keep rebuild reasons when the action count is unavailable."""
-    config = conf.path(rebuild_row.DEFAULT_CONFIG) if config is None else config
-    try:
-        return read(config, rebuild=rebuild, members=members, include_running_revision=False,
-                    include_status_reasons=include_reasons, watch=watch, read_only=read_only)
-    except RecursionError as error:
-        answer = rebuild if rebuild is not None else rebuild_row.read(config, watch=watch, read_only=read_only)
-        changes = rebuild_row.read_compared_changes(config, answer, watch=watch) if include_reasons and answer.compared else {}
-        reasons = status_rebuild_reasons(answer, changes) if include_reasons else {}
-        return ForYouSnapshot((), (UnavailableSource("For you", str(error)),), answer.machines, answer.refresh_due,
-                              answer.comparison_deadline, reasons)
-
-
-def global_action_count(rebuild: rebuild_row.RebuildAnswer | None = None) -> str:
-    """Return a complete action count or an explicit unavailable result."""
-    try:
-        snapshot = read(rebuild=rebuild, include_running_revision=False)
-        count = snapshot.count_with_current_stores()
-    except (OSError, ValueError):
-        return "unavailable"
-    return str(count.value) if isinstance(count, KnownOpenCount) else "unavailable"
 
 
 @dataclass(frozen=True)
@@ -1018,58 +894,3 @@ def console_address() -> ConsoleAddress:
             tailscale.argv("ip", "-4", peer), text=True, stderr=subprocess.DEVNULL, timeout=2)
         host = str(IPv4Address(address.strip()))
     return ConsoleAddress(host, conf.read_or_repository("review_links").whole("server_port"))
-
-
-def _console_count_payload() -> dict[str, object]:
-    """Read the count view from the console host."""
-    try:
-        address = console_address()
-        connection = HTTPConnection(address.host, address.port, timeout=2)
-        try:
-            connection.request("GET", "/console/for-you.json?view=count")
-            response = connection.getresponse()
-            if response.status != 200:
-                return {}
-            payload = cast(object, json.loads(response.read()))
-        finally:
-            connection.close()
-    except (HTTPException, OSError, ValueError, subprocess.SubprocessError):
-        return {}
-    return cast(dict[str, object], payload) if isinstance(payload, dict) else {}
-
-
-def console_action_count() -> str:
-    """Read the global count from the console host."""
-    fields = _console_count_payload()
-    count = fields.get("count")
-    return str(count) if fields.get("available") is True and type(count) is int and count >= 0 else "unavailable"
-
-
-def console_status_line_actions() -> StatusLineActions:
-    """Read the rebuild machines, reasons, and other count from the console host."""
-    fields = _console_count_payload()
-    machines = fields.get("rebuild_machines")
-    supplied = cast(list[object], machines) if isinstance(machines, list) else []
-    rebuilds = tuple(machine for machine in rebuild_row.MACHINES if machine in supplied)
-    reasons: dict[str, str] = {}
-    supplied_reasons = fields.get("rebuild_reasons")
-    if isinstance(supplied_reasons, dict):
-        recorded = cast(dict[str, object], supplied_reasons)
-        for machine in rebuilds:
-            reason = recorded.get(machine)
-            if isinstance(reason, str) and reason.strip():
-                reasons[machine] = rebuild_row.short_reason(reason)
-    partial = fields.get("partial") is True
-    if fields.get("available") is True or partial:
-        if "other_count" not in fields and "rebuild_machines" not in fields:
-            count = fields.get("count")
-        else:
-            count = fields.get("other_count")
-        if type(count) is int and count >= 0:
-            return StatusLineActions(rebuilds, count, partial=partial, rebuild_reasons=reasons)
-    return StatusLineActions(rebuilds, rebuild_reasons=reasons)
-
-
-def action_count(source: str, rebuild: rebuild_row.RebuildAnswer | None = None) -> str:
-    """Read the action count from its selected source."""
-    return console_action_count() if source == "--for-you-console" else global_action_count(rebuild)

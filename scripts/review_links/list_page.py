@@ -2217,6 +2217,9 @@ def report_state_time(item: list_records.ListItem, today: datetime) -> str:
 
 
 NEXT_STEP_COMMAND_LABEL = "Run this command:"
+NEXT_STEP_COMMAND = re.compile(
+    r"`[^`\n]+`|(?<![\w`])(?P<label>(?i:run) this command:)(?:[ \t]*`(?P<command>[^`\n]+)`(?!`)(?:\.(?![\w.]))?)?"
+)
 NEXT_STEP_FENCE = re.compile(
     r"(?m)^[ \t]*(?P<marker>(?P<char>`|~)(?P=char){2,})[^\n]*\n"
     + r"(?:(?P<body>[\s\S]*?)^[ \t]*(?P=marker)(?P=char)*[ \t]*(?=\n|$)|[\s\S]*\Z)"
@@ -2225,6 +2228,11 @@ NEXT_STEP_FENCE = re.compile(
 
 def next_step_in_panel(item: list_records.ListItem) -> bool:
     return item.state is list_records.ItemState.CLOSED or awaits_check(item)
+
+
+def _next_step_command(before: str, command: str, after: str = "") -> str:
+    box = '<div class="list-command">' + page_frame.copy_code_block(command) + '</div>'
+    return item_text_html(before, paragraphs=True) + box + item_text_html(after, paragraphs=True)
 
 
 class ListProgress(NamedTuple):
@@ -2241,14 +2249,25 @@ class ListProgress(NamedTuple):
             return '<p>' + self.repair_producer_html + ' repairs it again</p>'
         original = self.next_step or "Not recorded"
         label = NEXT_STEP_COMMAND_LABEL
-        if label not in original:
+        if " this command:" not in original:
             return item_text_html(original, paragraphs=True)
         text = original.replace("\r\n", "\n").replace("\r", "\n")
         fences = list(NEXT_STEP_FENCE.finditer(text))
+
+        def in_fence(position: int) -> bool:
+            return any(fence.start() <= position < fence.end() for fence in fences)
+
+        labels = [match for match in NEXT_STEP_COMMAND.finditer(text) if match["label"]]
+        if len(labels) == 1 and not in_fence(labels[0].start()):
+            match = labels[0]
+            if match["command"] and match["command"].strip():
+                return _next_step_command(text[:match.end("label")], match["command"], text[match.end():])
+        if label not in text:
+            return item_text_html(original, paragraphs=True)
         paragraphs: list[str] = []
         start = 0
         for blank in change_browser.BLANK_LINE.finditer(text):
-            if any(fence.start() <= blank.start() < fence.end() for fence in fences):
+            if in_fence(blank.start()):
                 continue
             paragraphs.append(text[start:blank.start()])
             start = blank.end()
@@ -2262,9 +2281,7 @@ class ListProgress(NamedTuple):
             elif (block := page_frame.CODE_BLOCK.fullmatch(command)) and block[2] is not None:
                 command = block[2]
             if command.strip():
-                prose = item_text_html(text[:start], paragraphs=True)
-                code = page_frame.copy_code_block(command)
-                return prose + '<div class="list-command">' + code + '</div>'
+                return _next_step_command(text[:start], command)
         return item_text_html(original, paragraphs=True)
 
 
@@ -13405,6 +13422,9 @@ window.consoleNavigate=place=>{
 };
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds,undefined,
  studioStatus.dataset.studioEtag ? {...pageRefreshFacts(),answeredAt:Date.now()/1000} : undefined);
+// The server sent a kept page that is out of date. This read waits for the new version.
+if(studioStatus.dataset.studioOld!==undefined)
+ void pageRefresh.refresh(true).then(()=>{delete studioStatus.dataset.studioOld;});
 restorePictureDeletes();
 function refreshAfterNewItem(){
  listSaveVersion++;

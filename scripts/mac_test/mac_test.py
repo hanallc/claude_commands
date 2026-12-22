@@ -361,8 +361,6 @@ class CliArguments(argparse.Namespace):
         self.remote: str | NoRemoteJob = NO_REMOTE_JOB
         self.holder: str = ""
         self.reason: str = ""
-        self.quote: str = ""
-        self.source: Path = Path()
         self.hours: str = ""
         self.showrunner: str = ""
         self.settings: str = ""
@@ -3244,12 +3242,6 @@ def command_block(
             + f"{config.block_max_hours:g} hours"
         )
         return 2
-    source = args.source.expanduser().absolute()
-    try:
-        words = hold_words.typed_hold_words(source, args.quote, utc_now())
-    except hold_words.HoldWordsRefused as error:
-        print(f"mac_test: {error}", file=sys.stderr)
-        return 2
     with locked(paths.control_lock):
         with locked(paths.lock):
             claims = live_claims(paths)
@@ -3272,7 +3264,6 @@ def command_block(
                     requested_showrunner(args.showrunner),
                     "still_on",
                     WAITING_ON_UNKNOWN_CI,
-                    words=words,
                 )
                 waiting_claims = tuple(claim for claim in claims if not claim_belongs_to_block(claim.record, pending))
                 block: PendingMacBlock | ActiveMacBlock = pending
@@ -3284,7 +3275,7 @@ def command_block(
             else:
                 block = replace(
                     existing, reason=args.reason, expires=expires, delivery=requested_delivery(args.holder),
-                    showrunner=requested_showrunner(args.showrunner), words=words,
+                    showrunner=requested_showrunner(args.showrunner), words=hold_words.WordsNotRecorded(),
                 )
                 new_block = False
             write_block(paths.block, block)
@@ -3447,14 +3438,16 @@ def command_status(paths: StatePaths, config: MacTestConfig) -> int:
                 + f"({pending_wait_text(block.waiting_on)}), "
                 + f"lifts {block_time(block.expires)}: {block.reason}"
             )
-            print(hold_words.words_line(block.words))
+            if line := hold_words.saved_words(block.words):
+                print(line)
             print_switch_with_block(block, switch_problem)
         else:
             print(
                 f"blocked by {holder_name(block.holder)} since {block_time(block.since)}, "
                 + f"lifts {block_time(block.expires)}: {block.reason}"
             )
-            print(hold_words.words_line(block.words))
+            if line := hold_words.saved_words(block.words):
+                print(line)
             if isinstance(block.free_message, FreeMessageOwed):
                 print(
                     f'The "{"Mac" if paths.target == "mac" else paths.target} is free" message '
@@ -3483,7 +3476,8 @@ def command_target_status(paths: StatePaths) -> int:
         return 12
     if not isinstance(block, NoMacBlock):
         print(f"blocked by {holder_name(block.holder)} since {block_time(block.since)}: {block.reason}")
-        print(hold_words.words_line(block.words))
+        if line := hold_words.saved_words(block.words):
+            print(line)
     for claim in claims:
         print(f"running: {claim.record['what']} ({claim.record['worktree']})")
     if isinstance(block, NoMacBlock) and not claims:
@@ -3568,8 +3562,6 @@ def parser() -> argparse.ArgumentParser:
     block = commands.add_parser("block")
     _ = block.add_argument("--holder", required=True)
     _ = block.add_argument("--for", dest="reason", required=True)
-    _ = block.add_argument("--quote", required=True)
-    _ = block.add_argument("--source", type=Path, required=True)
     _ = block.add_argument("--hours", default="")
     _ = block.add_argument("--showrunner", default="")
 
