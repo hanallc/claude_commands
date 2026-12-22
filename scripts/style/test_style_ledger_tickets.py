@@ -2019,7 +2019,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 db = cast(sqlite3.Connection, getattr(copy, "_connection"))
                 with self.assertRaisesRegex(style_ledger.LedgerError, "^tickets changed during reconciliation$"), db:
                     self.assertEqual(db.execute("UPDATE tickets SET branch='changed' WHERE id='5001'").rowcount, 1)
-                    _ = plan({"order": (rows, [])})
+                    _ = plan({"order": (rows, list[str]())})
 
             # Each failed Git read must preserve the actions for all earlier tickets.
             expected = ["ticket 5001: assigned -> dropped", "ticket 1001: checkpointed -> merged"]
