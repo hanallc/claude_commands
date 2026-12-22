@@ -4920,7 +4920,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         send_result = detached_runs._send_result  # pyright: ignore[reportPrivateUsage]
 
-        def complete_before_send(path: Path, record: detached_runs.RunRecord) -> None:
+        def complete_before_send(path: Path, record: detached_runs.RunRecord, *, retry: bool) -> None:
             agent.append(pane, "assistant", done)
             self.fixture.world.locations[pane]["agent_status"] = "done"
             event = turn_end.WorkerEvent(str(row.current_session), reply=done)
@@ -4931,7 +4931,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
             self.assertNotIn("delivery", saved)
             queued, = send.read_queue(send.queue_path(send.staff_queue_key(row.id)))
             self.assertEqual(queued["key"], "detached-run:before-done")
-            send_result(path, record)
+            send_result(path, record, retry=retry)
 
         with patch.object(send, "send", wraps=send.send) as sender:
             with patch.object(detached_runs, "_send_result", new=complete_before_send):

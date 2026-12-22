@@ -12424,7 +12424,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 if path not in paths:
                     paths.append(path)
                 entries.append(entry)
-        # The queue owns the admission ticket. The claim owns each later turn.
+        # A parked row keeps its last turn when the director takes the retry.
         def turn_order(item: QueuedMessage) -> int:
             return max(item["turn_order"], claimed_turn(saved.get("turn:" + item["kept_id"])))
 
@@ -13171,6 +13171,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             settle_queue_waits_locked(entries, member if isinstance(member, staff.StaffRow) else None)
         ids = {item["kept_id"] for item in entries if "kept_id" in item}
         pending_turns: set[str] = set()
+        claims = kept_claim(owner)
         for path in paths:
             remaining: list[QueueRow] = []
             finished: list[QueuedMessage] = []
@@ -13200,6 +13201,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     if row.message.get("duty_due") or (director_pending(row.message) and not director_requested):
                         pending_turns.add("turn:" + row.message["kept_id"])
                         pending_turns.add("retry:" + row.message["kept_id"])
+                    elif director_requested:
+                        row.message["turn_order"] = claimed_turn(claims.get("turn:" + row.message["kept_id"]))
                     remaining.append(_new_queue_row(row.message))
                 elif not accepted:
                     row.message["delivered_unconfirmed"] = True
@@ -13209,7 +13212,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             for item in finished:
                 log_kept_locked(item, "parked" if park and not worker_result else event if accepted else "delivered-unconfirmed", result.detail)
         sync_folder(paths[0].parent)
-        remaining_claims = {key: value for key, value in kept_claim(owner).items()
+        remaining_claims = {key: value for key, value in claims.items()
                             if key in pending_turns or key.removeprefix("turn:").removeprefix("retry:") not in ids}
         if remaining_claims:
             write_atomic(kept_claim_path(owner), json.dumps(remaining_claims))
