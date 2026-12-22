@@ -1281,7 +1281,7 @@ class SendTests(SendFixture):
                                "producer-batch:" + "b" * 32 if group else None, review_batch=group, once_per_key=group)
         send.enqueue(message, f"no live session answers to {mailbox.address}, so it is kept under that name",
                      send.now() - timedelta(days=1), mailbox=mailbox)
-        path = send.queue_path(mailbox.address)
+        path = send.queue_for(mailbox.address)
         rows = send.read_queue(path)
         if group:
             rows[-1]["notice_targets"] = "staff:first staff:second"
