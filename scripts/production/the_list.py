@@ -4509,7 +4509,7 @@ def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestio
     store = item_store(keeper)
     registration = moved.registration
     lock = (_question_owner_lock(identity, registration.record.owner) if registration
-            else _item_question_lock(store, identity))
+            else _item_question_lock(store, identity, finish_answers=False))
     with lock, store.locked():
         stored = store.read(identity)
         item = list_records.read_item(store, identity, stored.fields, stored.body)
@@ -4525,8 +4525,8 @@ def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestio
         for name in ("filed_exchanges", "conversation", "question_registration"):
             if name in encoded:
                 stored.fields[name] = encoded[name]
-        before = _folder_stamp(store.folder())
-        _publish_item(store, changed, stored, first_registration=registration is not None and not item.question_registration)
+        # The stop backs up the item. The new file stamp invalidates the projection and the handoff index.
+        store.write(identity, stored.fields, stored.body)
         if registration is not None:
             write_text_atomic(update_registration.question_link(registration.record), f"{keeper}/{identity}.md\n",
                               new_file_mode=0o600)
@@ -4541,7 +4541,6 @@ def save_moved_history(keeper: staff.StaffId, identity: str, moved: MovedQuestio
                 updated = [replacements.get(line, line) for line in lines]
                 if updated != lines:
                     write_text_atomic(receipt, "\n".join(updated) + "\n", new_file_mode=0o600)
-        _record_handoffs(store.owner, changed, before)
 
 
 def save_question_registration(record: update_registration.QuestionRecord) -> None:

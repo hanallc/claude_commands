@@ -655,6 +655,10 @@ def show_check(family: Family, *, before_route: bool = False) -> bool:
     return passed
 
 
+def backup_files(family: Family) -> list[Path]:
+    return [plan_path(family), inventory_path(family), report_path(family)]
+
+
 def move(family: Family, approved_map: Path) -> bool:
     """Move the family in one List stop. A failed check gives back the old data and releases the List."""
     approved = _read_map(family, approved_map)
@@ -665,7 +669,7 @@ def move(family: Family, approved_map: Path) -> bool:
         if differences := list(_differences(approved, plan)):
             raise MoveFault("The approved map differs:\n" + "\n".join(differences))
         before = inventory(plan)
-        stop.back_up([plan_path(family), inventory_path(family), report_path(family)])
+        stop.back_up(backup_files(family))
         stop.start_change()
         _private_file(inventory_path(family), before)
         write_plan(plan)
