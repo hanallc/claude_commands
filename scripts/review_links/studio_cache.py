@@ -1066,13 +1066,13 @@ class StudioPageCache:
             now = time.monotonic()
             if now >= deadline:
                 return False
-            if started <= page.rendered_at <= now:
-                valid = page.shows_saves(self.inputs())
-                self.wake_worker()
-            else:
-                valid = self.current(page)
-            with self._lock:
-                return valid and page.rendered_at >= self._saved_at
+            if started <= page.rendered_at <= now and page.shows_saves(self.inputs()):
+                with self._lock:
+                    includes_saves = page.rendered_at >= self._saved_at
+                if includes_saves:
+                    self.wake_worker()
+                    return True
+            return time.monotonic() < deadline and self.current(page)
 
         checked: StudioPage | None = None
         while True:

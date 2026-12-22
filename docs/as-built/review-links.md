@@ -2243,10 +2243,11 @@ A read gets the kept page while these inputs stay the same.
 - Studio checks the Review copies and inline question targets that the render used.
   A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
-A refresh accepts a page that includes the latest completed save.
-If the render started at or after the read began, Studio checks saves without checking each source file.
-A later source write can trigger another render in the worker.
-For an earlier render, Studio checks that the page is current.
+Studio accepts a page only before the refresh deadline.
+Studio can skip the source checks if the render started at or after both the read start and the last completed save.
+If the page also shows the saved inputs, Studio accepts it and wakes the worker to check for later changes.
+In all other cases, Studio accepts the page if its inputs and sources are current.
+A save that leaves them unchanged requires no new render.
 
 The live server sets the refresh deadline at half of `page_request_timeout_seconds`. Delivery checks use the same deadline.
 Studio starts no source check after the deadline. The other half allows time for a check already in progress.

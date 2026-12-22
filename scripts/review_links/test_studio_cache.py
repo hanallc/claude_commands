@@ -818,6 +818,24 @@ class StudioPageCacheTests(unittest.TestCase):
         self.assertTrue(page.shows_saves(case.inputs.read()))
         self.assertEqual(page.body, b":saved:2")
 
+    def test_unchanged_saves_do_not_prolong_a_refresh(self) -> None:
+        case = self.fixture()
+
+        def build(query: str) -> bytes:
+            body = case.renderer.build(query)
+            if case.renderer.renders <= 4:
+                with case.cache.saving():
+                    if case.renderer.renders == 1:
+                        write(case.record, "saved")
+            return body
+
+        case.cache.build = build
+        now = time.monotonic()
+        page = case.cache.refresh("", now, now + 10)
+        assert isinstance(page, studio_cache.StudioPage)
+        self.assertEqual(page.body, b":saved:2")
+        self.assertEqual(case.renderer.renders, 2)
+
     def test_refresh_accepts_a_later_render_for_another_tab(self) -> None:
         case = self.fixture()
         header = self.pending_read(case)
