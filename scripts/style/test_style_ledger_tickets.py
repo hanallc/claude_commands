@@ -558,6 +558,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_status(self) -> None:
+        from scripts.production import style_units
+
         seed = self.ledger()
         style_ledger.record_refill(self.repo, "names", "saved")
         deadline = style_ledger.SplitDeadline(60, 1, lambda: 0.0)
@@ -607,6 +609,33 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 ).fetchone(), ("saved", split.measured_at, 3, 2, 1, 0))
 
         self.compare_ticket_writers(seed, ("tip-done",) * 2 + ("split",) * 3, exercise)
+
+        legacy = self.root / "legacy-report.sqlite"
+        with closing(sqlite3.connect(legacy)) as db, db:
+            _ = db.executescript("""
+                CREATE TABLE tickets(id TEXT,unit TEXT,kind TEXT,family TEXT,rule TEXT,crate TEXT,files TEXT,
+                                     sites TEXT,rules TEXT,finding_ids TEXT,state TEXT,created_at TEXT,updated_at TEXT);
+                CREATE TABLE held_findings(proposal TEXT,state TEXT,build_ticket TEXT,updated_at TEXT);
+                CREATE TABLE rule_texts(blob TEXT,text BLOB);
+                CREATE TABLE refill_results(unit TEXT,at TEXT,outcome TEXT,ready INTEGER,changed INTEGER,
+                                            structure INTEGER,other INTEGER,split_at TEXT);
+                INSERT INTO refill_results VALUES ('unit','','',3,2,1,0,'2026-12-20T00:00:00+00:00');
+                INSERT INTO held_findings VALUES ('missing','built','1','2026-11-01T00:00:00+00:00');
+                INSERT INTO held_findings VALUES ('missing','built','2','2026-11-01T00:00:00+00:00');
+            """)
+            _ = db.executemany("""INSERT INTO tickets VALUES (?, 'unit','read','names','','.','[]','[]','[]','[]',
+                                                              ?, 'start','2026-12-20T00:00:00+00:00')""",
+                               [("1", "merged"), ("3", "assigned"), ("2", "checkpointed")])
+        before = legacy.read_bytes()
+        reports: list[style_units.LedgerSnapshot] = []
+        for source in (style_config.ReaderSource.PYTHON, style_config.ReaderSource.RUST):
+            with mock.patch.object(style_config, "ticket_source", return_value=source):
+                reports.append(style_units.read_snapshot(legacy, datetime.fromisoformat(split.measured_at), self.root, {}))
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(reports[1].tickets["unit"].id, "2")
+        self.assertEqual(reports[1].splits["unit"], split)
+        self.assertEqual(reports[1].counts["names"].recent, 1)
+        self.assertEqual(legacy.read_bytes(), before)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_decisions(self) -> None:
@@ -1540,6 +1569,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.record_removed(copy, rule, removed, deleting)
             self.assertEqual(self.cell_rows(copy, kept), [(self.initial_tip, "clean")])
             self.assertEqual(self.cell_rows(copy, removed), [(deleting, "removed")])
+            self.assertIn(copy.ticket_get("1"), copy.open_tickets())
 
         self.compare_ticket_writers(ledger, ("generation", "record") * 5, exercise)
 
