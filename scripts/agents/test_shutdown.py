@@ -60,8 +60,30 @@ class DirectorGroupRecoveryShellTests(StaffTestCase):
         python = lib / "py"
         _ = python.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" >> " + shlex.quote(str(self.root / "calls")) + "\n")
         python.chmod(0o755)
-        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg")))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), XDG_STATE_HOME=str(self.root / "xdg"),
+                                          SHUTDOWN_STATE_DIR=str(self.root / "shutdown")))
         return [str(launcher), "director"]
+
+    def test_idle_scan_starts_recovery_only_for_work_or_uncertainty(self) -> None:
+        command = [self.recovery_command()[0], "--scan"]
+        path = review_hold.BatchRecipientKey.director("idle").state_path
+        path.parent.mkdir(parents=True)
+        review_hold._write_state(path, review_hold.RecipientBatchState())
+        calls = self.root / "calls"
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertFalse(calls.exists())
+        for value in ("{", '{"unknown":1}', '{"messages":[{}]}', '{"paused":[{}]}', '{"releasing":{"id":"saved"}}'):
+            with self.subTest(value=value):
+                _ = path.write_text(value)
+                _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_scan-director-groups"])
+                calls.unlink()
+        path.unlink()
+        journal = shutdown.retirement_journal_folder() / "retired.json"
+        journal.parent.mkdir(parents=True, exist_ok=True)
+        journal.touch()
+        _ = subprocess.run(command, check=True, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(calls.read_text().splitlines(), [str(self.root / "agents/shutdown.py"), "_scan-director-groups"])
 
     def test_empty_legacy_timer_still_hands_off_to_the_scan(self) -> None:
         result = subprocess.run(self.recovery_command(), capture_output=True, text=True,

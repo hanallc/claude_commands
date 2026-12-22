@@ -1043,14 +1043,17 @@ class SendTests(SendFixture):
                   mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
                   mock.patch.object(models_registry, "claude_model", return_value="fixture"),
                   mock.patch.object(send, "run", side_effect=launch) as invoked):
+                timers = FakeProducerTimers(self.root)
+                for active in timers.active_callbacks(include_scan=True):
+                    timers.stop(active)
                 with mock.patch.object(unit_lookup, "_peer_pid", return_value=0):
                     with self.assertRaisesRegex(OSError, "peer PID is unreadable"):
                         send.release_retired_director_groups(row)
                     invoked.assert_not_called()
                 self.assertEqual(review_hold.reserved_batch(key), batch)
-                timers = FakeProducerTimers(self.root)
-                for active in timers.active_callbacks(include_scan=True):
-                    timers.stop(active)
+                automatic, = timers.active_callbacks(include_scan=True)
+                self.assertEqual(automatic.callback, ["_scan-director-groups"])
+                timers.stop(automatic)
                 legacy = self.root / f"{review_hold.director_retry_unit(row.id)}.timer"
                 legacy.touch()
                 self.assertEqual(shutdown.main(["_recover-director-groups", row.id]), 0)
@@ -1060,7 +1063,7 @@ class SendTests(SendFixture):
                 for _retry in range(2):
                     with redirect_stderr(io.StringIO()) as errors:
                         self.assertEqual(shutdown.main(callback.callback), 0, errors.getvalue())
-                invoked.assert_called_once()
+                    invoked.assert_called_once()
             for _attempt in range(2):
                 with wrong.accept()[0] as rejected:
                     rejected.settimeout(3)

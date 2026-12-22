@@ -18,6 +18,7 @@ import shlex
 import sys
 import tempfile
 import time
+import threading
 import unittest
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -35,6 +36,7 @@ from scripts.lib import atomic_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.stop_injection_test_support import stop_in_child
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.socket_test_support import short_socket_directory
 from scripts.message import review_hold, send, send_later
 from scripts.message import failed_lookup
@@ -263,15 +265,9 @@ class SendTests(SendFixture):
         review_hold.arm_director_group_retry()
         timers = FakeProducerTimers(self.root)
         scan, = timers.active_callbacks(include_scan=True)
-        stop = review_hold.stop_director_group_scan
-
-        def arm_then_save(generation: str) -> None:
-            review_hold.arm_director_group_retry()
-            stop(generation)
-            self.assertEqual(self.send_director("Report during the empty scan.").outcome, "kept")
-
-        with mock.patch.object(review_hold, "stop_director_group_scan", arm_then_save):
-            self.assertEqual(shutdown.main(scan.callback), 0)
+        self.assertEqual(shutdown.main(scan.callback), 0)
+        self.assertEqual(timers.active_callbacks(include_scan=True), [scan])
+        self.assertEqual(self.send_director("Report during the empty scan.").outcome, "kept")
         for callback in timers.active_callbacks():
             timers.stop(callback)
         self.assertEqual(timers.active_callbacks(include_scan=True), [scan])
@@ -280,7 +276,56 @@ class SendTests(SendFixture):
             self.assertEqual(shutdown.main(scan.callback), 0)
         delivered, = self.relayed
         self.assertIn("Report during the empty scan.", delivered.text)
-        self.assertEqual(timers.active_callbacks(include_scan=True), [])
+        self.assertEqual(timers.active_callbacks(include_scan=True), [scan])
+
+    def test_scan_cutoff_preserves_a_reservation_during_delivery(self) -> None:
+        at = self.director_batch()
+        key = review_hold.BatchRecipientKey.director("recipient")
+        self.assertEqual(self.send_director("Interrupted report.").outcome, "kept")
+
+        def interrupted() -> int:
+            def expire(*args: object, **kwargs: object) -> None:
+                alarm, = (thread for thread in threading.enumerate() if isinstance(thread, threading.Timer)
+                          and thread.interval == 2 * review_hold.batch_retry_seconds())
+                alarm.function()
+
+            with mock.patch.object(send, "route_director_batch", side_effect=expire):
+                return shutdown.main(["_scan-director-groups"])
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)), ForkChildren() as children:
+            result = children.start(interrupted).result()
+            self.assertEqual(result.returncode, 124, result.stderr)
+            self.assertIn("recipient", result.stderr)
+            batch = review_hold.reserved_batch(key)
+            assert isinstance(batch, review_hold.ReservedMessageBatch)
+            self.assertEqual(shutdown.main(["_scan-director-groups"]), 0)
+            delivered, = self.relayed
+            self.assertEqual(delivered.key, batch.receipt)
+            self.assertIn("Interrupted report.", delivered.text)
+            self.assertTrue(send.once_accepted(batch.receipt))
+            self.assertEqual(shutdown.main(["_scan-director-groups"]), 0)
+            self.assertEqual(self.relayed, [delivered])
+
+    def test_scan_continues_when_one_owner_thread_cannot_start(self) -> None:
+        at = self.director_batch()
+        self.session("other", "Other director", listen=True)
+        self.assertEqual(self.send_director("First report.").outcome, "kept")
+        self.assertEqual(self.send_director("Other report.", recipient="other").outcome, "kept")
+        start = threading.Thread.start
+        failures = ["no worker"]
+
+        def refuse_first(thread: threading.Thread) -> None:
+            if failures and not isinstance(thread, threading.Timer):
+                raise RuntimeError(failures.pop())
+            start(thread)
+
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)):
+            with mock.patch.object(threading.Thread, "start", refuse_first), redirect_stderr(io.StringIO()) as errors:
+                self.assertNotEqual(shutdown.main(["_scan-director-groups"]), 0)
+            self.assertIn("no worker", errors.getvalue())
+            self.assertEqual(len(self.relayed), 1)
+            self.assertEqual(shutdown.main(["_scan-director-groups"]), 0)
+            self.assertEqual(len(self.relayed), 2)
 
     def test_director_scan_releases_other_groups_while_one_owner_is_busy(self) -> None:
         at = self.director_batch()
@@ -389,7 +434,7 @@ class SendTests(SendFixture):
         self.assertEqual(new.key, newer.receipt)
         self.assertIn("Old report before reboot.", old.text)
         self.assertIn("New report before reboot.", new.text)
-        self.assertEqual(timers.active_callbacks(include_scan=True), [])
+        self.assertEqual(timers.active_callbacks(include_scan=True), [callback])
 
     def test_session_start_with_no_saved_group_or_journal_makes_no_timer_call(self) -> None:
         hook = Path(__file__).resolve().parents[1] / "hooks/session-start-review-hold.py"
@@ -438,6 +483,15 @@ class SendTests(SendFixture):
                 scanning = timers.active_callbacks(include_scan=True)
                 self.assertEqual([timer.callback for timer in scanning], [["_scan-director-groups"]])
                 scanner, = scanning
+                missing = staff.StaffSnapshot(tuple(self.staff_rows.values()))
+                with mock.patch.object(staff, "authority_snapshot", return_value=missing):
+                    for _attempt in range(2):
+                        with redirect_stderr(io.StringIO()) as errors:
+                            self.assertNotEqual(shutdown.main(scanner.callback), 0)
+                        self.assertIn(row.id, errors.getvalue())
+                        self.assertIn("does not confirm retirement", errors.getvalue())
+                        self.assertEqual(send.read_queue(queue), [original])
+                        self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
                 with review_hold.try_pause_lock(row.id) as held:
                     self.assertTrue(held)
                     self.assertNotEqual(shutdown.main(scanner.callback), 0)
@@ -451,8 +505,7 @@ class SendTests(SendFixture):
                 self.assertEqual(shutdown.main(scanner.callback), 0)
                 self.assertEqual(shutdown.main(scanner.callback), 0)
                 self.assertEqual(shutdown.main(scanner.callback), 0)
-                # Nothing waits now, so the scan stops its own timer.
-                self.assertEqual(timers.active_callbacks(include_scan=True), [])
+                self.assertEqual(timers.active_callbacks(include_scan=True), [scanner])
             self.assertTrue(journal.exists())
         delivered, = self.relayed
         self.assertEqual(delivered.key, f"retired-director:{row.id}:{original['key']}")
