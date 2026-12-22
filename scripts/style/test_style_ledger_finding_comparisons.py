@@ -234,7 +234,7 @@ class FindingComparisons(LedgerTestCase):
             return paths(), paths()
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise, proves=("lookup-footprint", "save-footprint",
-            "lookup-footprint-valid", "lookup-footprint-dependencies", "lookup-footprint-edges", "lookup-footprint-objects",
+            "lookup-footprint-valid", "lookup-footprint-dependencies", "lookup-footprint-edges",
             "lookup-footprint-paths", "decide-search-identity", "decide-search-maintain", "lookup-input", "save-input"))
 
     def test_follow(self) -> None:
@@ -406,7 +406,12 @@ class FindingComparisons(LedgerTestCase):
         def exercise(copy: ledger.Ledger) -> object:
             copy.lint_record(self.initial_tip, "clippy", True, {self.sources[0]: 1})
             with copy.selection_write():
-                return tuple((tuple(copy.cells(rule)), tuple(copy.cells(lint))) for _ in range(2))
+                answers = tuple((tuple(copy.cells(rule)), tuple(copy.cells(lint))) for _ in range(2))
+            with closing(sqlite3.connect(copy.database)) as db:
+                saved = tuple(db.execute(
+                    "SELECT rule,path,view,state,verdict,dirty_version,crate,family,tier FROM refill_cells ORDER BY rule,path"))
+                self.assertTrue(saved)
+                return answers, saved
 
         self.compare_ticket_writers(self.ledger(), ("lint",), exercise, coverage=True, proves=(
             "lookup-lint", "save-lint", "save-history", "save-versions"))
@@ -609,6 +614,40 @@ class FindingComparisons(LedgerTestCase):
 
         self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip") * 2, exercise, proves=(
             "lookup-partitions", "lookup-traits", "save-traits"))
+
+    def test_footprint_objects(self) -> None:
+        seed, _, finding = self.site_fixture()
+
+        blob = self.git("rev-parse", f"HEAD:{finding.path}").strip()
+
+        def read(copy: ledger.Ledger) -> object:
+            observed: list[tuple[str, ...]] = []
+            prepare = refill_findings.FindingResults.prepare_footprints
+
+            def observe(results: refill_findings.FindingResults, available: Callable[[tuple[str, ...]], bool]) -> None:
+                def check(objects: tuple[str, ...]) -> bool:
+                    observed.append(tuple(sorted(objects)))
+                    return available(objects)
+
+                prepare(results, check)
+
+            def calculate() -> refill_findings.FindingFootprint:
+                copy.record_finding_sources((), (blob,))
+                return refill_findings.FindingFootprint((finding.path,), ())
+
+            with mock.patch.object(refill_findings.FindingResults, "prepare_footprints", observe):
+                copy.prepare_finding_footprints()
+                missing = copy.stored_finding_footprint(finding, "synced", ())
+                saved = copy.finding_footprint(finding, "synced", (), calculate)
+                copy.prepare_finding_footprints()
+                loaded = copy.stored_finding_footprint(finding, "synced", ())
+            self.assertEqual(observed, [(), (blob,)])
+            self.assertNotEqual(missing, saved)
+            self.assertEqual(saved, loaded)
+            return observed, missing, saved, loaded
+
+        self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
+            "save-footprint", "lookup-footprint", "lookup-footprint-objects", "lookup-footprint-valid"))
 
     def test_summary(self) -> None:
         seed, _, finding = self.site_fixture()
