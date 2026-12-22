@@ -4371,14 +4371,14 @@ class PaneRunDeliveryTests(unittest.TestCase):
                   patch.object(review_hold, "release_inbox", return_value=inbox),
                   patch.object(review_hold, "request_kept_delivery", self.real_request),
                   patch.object(review_hold, "start_kept_delivery", self.real_start),
-                  patch.object(review_hold, "write_text_atomic", side_effect=OSError("request failed")),
+                  patch.object(review_hold, "_start_release", return_value=False),
                   patch.object(send, "restore_release_request", side_effect=OSError("restore failed")),
                   patch.object(review_hold, "arm_kept_timer", return_value=False),
                   patch.object(send, "send_worker_result", return_value=send.Result("retry", "offline")),
                   patch.object(send, "queue_run_result", wraps=send.queue_run_result) as admit,
                   contextlib.redirect_stderr(io.StringIO()) as errors):
                 fcntl.flock(owner, fcntl.LOCK_EX)
-                self.assertEqual(finish(path, 23), 0)
+                self.assertEqual(finish(path, 23), 0, errors.getvalue())
                 admit.assert_called_once()
                 self.assertIn(f"{path.stem}: result queued but wake failed", errors.getvalue())
             return
