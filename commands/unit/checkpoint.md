@@ -93,9 +93,10 @@ Loop/verbose only:
    says drift requires a live session mapping, active coordination-run marker,
    or `CARGO_BERTH_RUN`. Exit `6` has already spent the engine's single
    ten-second deadline: invoke no retry.
-6. Stage the phase, its plan doc, and `${NEXT_ITEMS_PATH}` when
-   approved and changed. If the plan is outside the repository, edit it in place.
-   Do not stage that plan or make a shrink commit for it.
+6. Stage the phase changes. For a plan inside the repository, stage the plan and any approved changes to `${NEXT_ITEMS_PATH}`.
+   For an outside plan, edit it in place.
+   Do not stage the outside plan or its `-next.md` file (`${NEXT_ITEMS_PATH}`).
+   Skip the shrink commit for an outside plan.
    Every code checkpoint uses this message:
 
    ```
@@ -316,6 +317,7 @@ Loop/verbose only:
 </CheckpointCommit>
 
 <ShrinkCommit>
+Skip this commit for a plan outside the repository.
 Style units apply <StyleStandingLifetime/> in `docs/direct/style_unit.md` instead of shrink.
 
 Loop/verbose only, after <RunPhaseShrink/> passes its structural check. The

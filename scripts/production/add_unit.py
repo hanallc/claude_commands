@@ -266,9 +266,11 @@ def relative_plan(production: Production, raw: str) -> Path:
     resolved = (path if path.is_absolute() else production.checkout / path).resolve()
     if resolved.is_relative_to(production.checkout):
         return resolved.relative_to(production.checkout)
-    if not resolved.is_file():
-        raise Refusal(f"Missing plan file: {resolved}")
-    return resolved
+    if not path.is_absolute():
+        raise Refusal("the plan must be inside the production checkout")
+    if not path.is_file():
+        raise Refusal(f"Missing plan file: {path}")
+    return path
 
 
 def document_paths(production: Production) -> EnrolledPaths | LegacyProduction:

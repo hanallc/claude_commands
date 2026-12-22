@@ -12,7 +12,8 @@ Pointing files: `commands/unit/direct.md`, `commands/unit/checkpoint.md`,
 
 <PhaseEnd>
 If the plan is outside the repository, edit it in place.
-Do not stage that plan or make a shrink commit for it.
+Do not stage the outside plan or its `-next.md` file.
+Skip the shrink commit for an outside plan.
 
 Style ticket completion uses <StyleTicketEnd/> in `docs/direct/style_unit.md`.
 

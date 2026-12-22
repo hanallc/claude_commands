@@ -2834,6 +2834,8 @@ class PhaseTableTests(unittest.TestCase):
         result = self.run_refresh()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Outside work", (self.vault_root / "show" / "table.md").read_text())
+        _ = recorded_unit("show", "second", self.root / "second", document, plan=str(self.plan))
+        self.assertIsInstance(phase_table.plan_member(self.plan.resolve()), session_staff.NoSuchMember)
 
     def test_refresh_with_no_open_phase_writes_done_count_and_body_heading(self) -> None:
         self.write_production_plan()

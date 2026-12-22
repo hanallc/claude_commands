@@ -1526,6 +1526,7 @@ def plan_member(plan_path: Path, *, resolver: session_staff.RowResolver | None =
     if isinstance(member, session_staff.MemberFound) and base_kind(member.row.kind) == "unit":
         return member
     machine = remote.local_machine()
+    matches: list[staff.StaffRow] = []
     for row in staff.active(resolver.record, "unit") + staff.active(resolver.record, "test_unit"):
         if not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.machine != machine:
             continue
@@ -1535,8 +1536,10 @@ def plan_member(plan_path: Path, *, resolver: session_staff.RowResolver | None =
             continue
         if (isinstance(config, unit_config.UnitConfig) and isinstance(config.plan, unit_config.PlanFile)
                 and config.plan.path.is_absolute() and config.plan.path.resolve() == plan_path):
-            return session_staff.MemberFound(row)
-    return member
+            if matches:
+                return session_staff.NoSuchMember(session_staff.FolderMember(machine, plan_path.parent))
+            matches.append(row)
+    return session_staff.MemberFound(matches[0]) if matches else member
 
 
 def _production_reference(plan_path: Path, *, resolver: session_staff.RowResolver | None = None) -> ProductionReference | PlanOutsideProduction:
