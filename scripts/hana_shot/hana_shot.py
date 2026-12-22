@@ -43,7 +43,7 @@ from xml.parsers.expat import ExpatError
 
 from scripts.alerts import switch
 from scripts.lib import build_folders
-from scripts.lib import cancellation, conf, process_group, process_start, process_stop, scratch
+from scripts.lib import cancellation, conf, file_lock, process_group, process_start, process_stop, scratch
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.process_failure import failure_detail
 from scripts.notify import push_texts
@@ -3407,20 +3407,26 @@ def command_record(args: Arguments, *, settings: conf.ConfigRead) -> int:
         name = args.view[0]
         views = load_views(default_views_file(hana_shot_settings=settings), hana_shot_settings=settings)
         shot = shot_from_view(name, views.named(name), hana_shot_settings=settings)
-    session = Session(Brp(args.port, settings=settings))
-    try:
-        session.wait_for_mac()
-        if shot is not None:
-            _ = session.start()
-            _ = frame_view(session, shot, {})
-        elif session.macos:
-            keep_visible(session)
-        label = shot.label if shot else "recording"
-        [path] = output_paths(args.out, [label], recording=True, hana_shot_settings=settings)
-        session.wait_for_mac()
-        started, saved = record_window(session.brp, path.absolute(), args.seconds)
-    finally:
-        session.close()
+    lock_path = cache_directory() / f"recording-{args.port}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # Take the lock before the camera moves, so a second recording cannot change the first one.
+    with file_lock.exclusive(lock_path, wait=False) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            raise Refused(f"a recording of Hana on port {args.port} runs now; wait until it ends")
+        session = Session(Brp(args.port, settings=settings))
+        try:
+            session.wait_for_mac()
+            if shot is not None:
+                _ = session.start()
+                _ = frame_view(session, shot, {})
+            elif session.macos:
+                keep_visible(session)
+            label = shot.label if shot else "recording"
+            [path] = output_paths(args.out, [label], recording=True, hana_shot_settings=settings)
+            session.wait_for_mac()
+            started, saved = record_window(session.brp, path.absolute(), args.seconds)
+        finally:
+            session.close()
     print(saved["path"])
     print(
         f"hana_shot: {started['width']}x{started['height']} {saved['duration']:.3f} s "

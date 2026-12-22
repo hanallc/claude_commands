@@ -32,7 +32,7 @@ import zlib
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.buildlog import store
 from scripts.hana_shot import hana_shot
-from scripts.lib import conf, process_group, process_start, process_stop
+from scripts.lib import conf, file_lock, process_group, process_start, process_stop
 from scripts.lib import scratch as scratch_folders
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -627,6 +627,19 @@ class RecordingTests(HanaShotTest):
         with self.assertRaises(KeyboardInterrupt):
             _ = self.record(interrupt=True)
         self.assertEqual(self.fake.methods("brp_extras/stop_recording"), [{}])
+
+    def test_record_refuses_a_second_recording_before_the_camera_moves(self) -> None:
+        views = self.scratch / "views.toml"
+        _ = views.write_text('[views.panel]\nmode = "pose"\nfocus = [1,2,3]\nradius = 9\n')
+        lock = hana_shot.cache_directory() / f"recording-{self.port}.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with (mock.patch.object(hana_shot, "default_views_file", return_value=views),
+              file_lock.exclusive(lock, wait=False)):
+            code, output, errors = self.record("--view", "panel")
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("runs now", errors)
+        self.assertFalse(self.fake.methods("world.mutate_components"))
+        self.assertFalse(self.fake.methods("brp_extras/start_recording"))
 
     def test_record_early_stop(self) -> None:
         self.fake.stop_reason = "window_resized"
