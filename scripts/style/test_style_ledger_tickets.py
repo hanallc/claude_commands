@@ -1974,7 +1974,11 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             copy.handoff_add(self.initial_tip)
             _ = copy.reconcile("main", "main")
             self.assertEqual(copy.pending_handoffs(), ())
-            self.assertEqual(copy.reconcile("main", "main"), ())
+            with mock.patch.object(copy, "_handoff_plan", wraps=getattr(copy, "_handoff_plan")) as plan:
+                self.assertEqual(copy.reconcile("main", "main"), ())
+                if style_config.ticket_source() is style_config.ReaderSource.RUST:
+                    plan.assert_called_once_with("open")
+
 
         self.compare_ticket_writers(ledger, ("handoff",) * 4, exercise)
 
@@ -2007,17 +2011,56 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         seed.ticket_assign("5001", "missing-branch")
 
         def blocked(copy: style_ledger.Ledger) -> None:
-            with (mock.patch.object(copy, "ticket_drop") as drop,
+            rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+            branch = "refs/heads/style/main"
+            plan = cast(Callable[[object], object], getattr(copy, "_handoff_plan"))
+            if rust:
+                rows = plan("open")
+                db = cast(sqlite3.Connection, getattr(copy, "_connection"))
+                with self.assertRaisesRegex(style_ledger.LedgerError, "^tickets changed during reconciliation$"), db:
+                    self.assertEqual(db.execute("UPDATE tickets SET branch='changed' WHERE id='5001'").rowcount, 1)
+                    _ = plan({"order": (rows, [])})
+
+            # Each failed Git read must preserve the actions for all earlier tickets.
+            expected = ["ticket 5001: assigned -> dropped", "ticket 1001: checkpointed -> merged"]
+            for index, identity in enumerate(("5001", "1001", "1002")):
+                changes: list[str] = []
+                failure = self.git_read_failure()
+                missing = subprocess.CompletedProcess(["git", "show-ref"], 1, b"", b"")
+                with (mock.patch.object(style_ledger, "_git_bytes", side_effect=[failure if index == 0 else missing]),
+                      mock.patch.object(copy, "_is_ancestor", side_effect=[True, failure] if index == 2 else [failure]),
+                      mock.patch.object(copy, "ticket_drop") as drop,
+                      mock.patch.object(copy, "ticket_merge", return_value=()) as merge,
+                      self.assertRaises(style_ledger.LedgerError) as refused):
+                    if rust:
+                        reconcile = cast(Callable[[str, str, list[str]], None], getattr(copy, "_reconcile_tickets"))
+                        reconcile(branch, tip, changes)
+                    else:
+                        python = cast(Callable[[str, str, str, str, list[str]], None], getattr(copy, "_reconcile_python"))
+                        python("main", tip, branch, tip, changes)
+                self.assertEqual(str(refused.exception), f"ticket {identity} reconcile: {failure}")
+                self.assertIs(refused.exception.__cause__, failure)
+                self.assertEqual(changes, expected[:index])
+                self.assertEqual(drop.call_args_list, [mock.call("5001")] if index else [])
+                self.assertEqual(merge.call_args_list, [mock.call("1001")] if index == 2 else [])
+
+            with (mock.patch.object(copy, "_handoff_plan", wraps=plan) as requests,
+                  mock.patch.object(copy, "ticket_drop") as drop,
                   mock.patch.object(copy, "ticket_merge", return_value=style_ledger.HeldReservationRelease("busy", True)) as merge):
                 self.assertEqual(copy.reconcile("main", "style/main"), ("ticket 5001: assigned -> dropped", "busy"))
                 drop.assert_called_once_with("5001")
                 merge.assert_called_once_with("1001")
-            with (mock.patch.object(copy, "ticket_drop") as drop,
+                if rust:
+                    self.assertEqual(requests.call_count, 5)
+            with (mock.patch.object(copy, "_handoff_plan", wraps=plan) as requests,
+                  mock.patch.object(copy, "ticket_drop") as drop,
                   mock.patch.object(copy, "ticket_merge", return_value=()) as merge):
                 self.assertEqual(copy.reconcile("main", "style/main"), ("ticket 5001: assigned -> dropped",
                                  "ticket 1001: checkpointed -> merged", "ticket 1002: checkpointed -> merged"))
                 drop.assert_called_once_with("5001")
                 self.assertEqual(merge.call_args_list, [mock.call("1001"), mock.call("1002")])
+                if rust:
+                    self.assertEqual(requests.call_count, 4)
 
         self.compare_ticket_writers(seed, ("handoff", "handoff"), blocked)
 
