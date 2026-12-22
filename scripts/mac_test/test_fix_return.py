@@ -342,6 +342,52 @@ class RollForwardTests(unittest.TestCase):
         self.assertEqual(self.files(), {"a.rs": "fixed a.rs\n", "c.rs": "fixed c.rs\n", "src/b.rs": "fixed src/b.rs\n"})
         self.assertFalse(self.record().exists())
 
+    def test_stopped_write_reports_only_completed_changes_and_recovers(self) -> None:
+        original = self.files()
+        fixed = {"a.rs": "fixed a.rs\n", "src/b.rs": "fixed src/b.rs\n", "c.rs": "fixed c.rs\n"}
+        replace = os.replace
+        unlink = Path.unlink
+
+        def rename(source: Path, destination: Path) -> None:
+            if destination == self.worktree / "src/b.rs":
+                raise OSError("rename failed")
+            replace(source, destination)
+
+        def remove(path: Path, missing_ok: bool = False) -> None:
+            if path == self.worktree / "gone.rs":
+                raise OSError("removal failed")
+            unlink(path, missing_ok=missing_ok)
+
+        for reason, failure, changes, changed, removed, total, progress in (
+            ("rename failed", patch.object(os, "replace", rename),
+             fix_return.MirrorChanges(tuple(fixed), ("gone.rs",)), ("a.rs",), (), 4, "1 of 4 files in the worktree: a.rs"),
+            ("removal failed", patch.object(Path, "unlink", remove),
+             fix_return.MirrorChanges(("a.rs",), ("c.rs", "gone.rs")), ("a.rs",), ("c.rs",), 3,
+             "2 of 3 files in the worktree: a.rs, c.rs (removed)"),
+        ):
+            with self.subTest(reason=reason):
+                for name, content in original.items():
+                    _ = (self.worktree / name).write_text(content)
+                with failure:
+                    result = fix_return.apply_fix(self.worktree, self.staging, changes, lambda: True)
+                self.assertFalse(fix_return.fix_passed(result))
+                self.assertEqual(fix_return.fix_word(result), "failed")
+                self.assertEqual(fix_return.read_record(self.record())["state"], "commit")
+                self.assertEqual({k: v for k, v in self.files().items() if fix_return.TEMPORARY_MARK not in k},
+                                 {k: fixed[k] if k in changed else v for k, v in original.items() if k not in removed})
+                with redirect_stderr(io.StringIO()) as local, redirect_stdout(io.StringIO()) as mac:
+                    fix_return.report_copy(result)
+                    offload.report_fix(result)
+                detail = f"stopped after it changed {progress}. Cause: {reason}. The next verify.sh run completes the write"
+                self.assertEqual(local.getvalue(), f"verify.sh: the lint fix pass {detail}.\n")
+                self.assertEqual(mac.getvalue(),
+                                 f"mac_test: the Mac fix pass passed, but the write {detail}; natedev repairs the tree\n")
+                self.assertEqual(result, fix_return.FixStopped(reason, changed, removed, total))
+                self.assertIn("finished a stopped Mac fix", self.next_verify_start())
+                self.assertEqual(self.files(), {k: fixed[k] if k in changes.changed else v
+                                                for k, v in original.items() if k not in changes.removed})
+                self.assertFalse(self.record().exists())
+
     def test_whole_return_leaves_no_record(self) -> None:
         changes = fix_return.MirrorChanges(("a.rs", "src/b.rs", "c.rs"), ("gone.rs",))
         result = fix_return.apply_fix(self.worktree, self.staging, changes, lambda: True)

@@ -17,14 +17,14 @@ that path keeps its findings in the worktree. So each such path fails the
 pass and is named with its holder and its fix diff. A path that no
 reservation holds also gets the cargo-berth check command.
 
-A roll-forward record in the git folder makes the return all or nothing:
+A record in the Git folder tracks the return.
 
 1. The record lists the temporary siblings, in state staging.
 2. Every fixed file goes to its temporary sibling.
 3. The record changes to state commit.
 4. The renames and removals run, then the record is deleted.
 
-A stop leaves the record. The next verify.sh run calls `fix_return.py finish`
+If the record remains, the next verify.sh run calls `fix_return.py finish`
 before its first step. A staging record removes its siblings, so the tree is
 unchanged. A commit record finishes the renames, so the tree has every fix.
 
@@ -103,9 +103,25 @@ class FixRefused:
 
 @dataclass(frozen=True)
 class FixFailed:
-    """The changed files could not be listed, fetched or written."""
+    """The fix failed before it wrote or removed any worktree file."""
 
     reason: str
+
+
+@dataclass(frozen=True)
+class FixStopped:
+    """The commit stopped after it changed at least one worktree file."""
+
+    reason: str
+    changed: tuple[str, ...]
+    removed: tuple[str, ...]
+    total: int
+
+    def report(self) -> str:
+        names = [*self.changed, *(f"{name} (removed)" for name in self.removed)]
+        files = "file" if self.total == 1 else "files"
+        return (f"stopped after it changed {len(names)} of {self.total} {files} in the worktree: "
+                + f"{', '.join(names)}. Cause: {self.reason}. The next verify.sh run completes the write")
 
 
 @dataclass(frozen=True)
@@ -113,7 +129,7 @@ class FixNotRun:
     """The run made no fix pass, or its fix pass did not pass."""
 
 
-FixResult = FixApplied | FixNone | FixRefused | FixFailed | FixNotRun
+FixResult = FixApplied | FixNone | FixRefused | FixFailed | FixStopped | FixNotRun
 FIX_NOT_RUN = FixNotRun()
 
 
@@ -137,7 +153,7 @@ def fix_word(result: FixResult) -> str:
         return "none"
     if isinstance(result, FixRefused):
         return "refused"
-    if isinstance(result, FixFailed):
+    if isinstance(result, (FixFailed, FixStopped)):
         return "failed"
     return "not_run"
 
@@ -449,7 +465,14 @@ def apply_fix(repo_root: Path, staging: Path, changes: MirrorChanges,
                 _ = finish_record(repo_root, path)
                 raise
             write_record(path, FixRecord(state="commit", renames=renames, removals=list(changes.removed)))
-            _ = finish_record(repo_root, path)
+            try:
+                _ = finish_record(repo_root, path)
+            except OSError as error:
+                changed = tuple(name for temporary, name in renames if not (repo_root / temporary).exists())
+                removed = tuple(name for name in changes.removed if not (repo_root / name).exists())
+                if changed or removed:
+                    return FixStopped(str(error), changed, removed, len(renames) + len(changes.removed))
+                raise
     except OSError as error:
         return FixFailed(str(error))
     return FixApplied(changes.changed, changes.removed, withheld)
@@ -761,6 +784,8 @@ def report_copy(result: FixResult) -> None:
     if isinstance(result, FixApplied):
         count = len(result.changed) + len(result.removed)
         print(f"verify.sh: the lint fix pass wrote {count} file{'s' if count != 1 else ''} into the worktree.")
+    elif isinstance(result, FixStopped):
+        print(f"verify.sh: the lint fix pass {result.report()}.", file=sys.stderr)
     elif isinstance(result, (FixRefused, FixFailed)):
         print(f"verify.sh: the lint fix pass wrote no file: {result.reason}.", file=sys.stderr)
     for line in withheld_lines(result, "verify.sh: ", "."):
