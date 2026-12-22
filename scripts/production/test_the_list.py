@@ -3317,12 +3317,13 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_list_add_accepts_a_repeat_after_model_feedback(self) -> None:
         command = ("add", "--item-type", "Task", "--source", "nate", "--owner", RUNNER.id)
         refused = review.QuestionReviewFailed("", ("Name the panel.",))
-        with (patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify")}),
-              patch.object(review, "review_question", return_value=refused) as reader):
-            for title, step in (("Keep the icons visible", "Open the panel."),
-                                ("Keep the settings icons visible", ""),
-                                ("Show the current image", "Open the image.")):
-                with self.subTest(title=title):
+        with patch.object(review, "review_question", return_value=refused) as reader:
+            for number, (title, step) in enumerate((("Keep the icons visible", "Open the panel."),
+                                                    ("Keep the settings icons visible", ""),
+                                                    ("Show the current image", "Open the image."))):
+                # A save that shares no text leaves the refusal to the first texts, so each case has its own state.
+                with (self.subTest(title=title),
+                      patch.dict(os.environ, {"NOTIFY_STATE_DIR": str(self.root / "notify" / str(number))})):
                     before = the_list.records(MORTY.id)
                     reader.reset_mock()
                     first = (*command, "--title", "Keep the icons visible", "--next-step", "Open the panel.")
