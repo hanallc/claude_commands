@@ -2296,7 +2296,12 @@ def placement_selection(ledger: PassedTreeLedger, paths: list[Path], dirty: set[
     names = {str(path.relative_to(repo)): path for path in paths}
     inputs = [os.environ["BUILDLOG_PLACEMENT_EPISODE"], str(repo), commit, routed.tree, sorted(dirty), sorted(names)]
     if not saved.exists():
-        selection = select_affected(repo, ledger.certified_base(), paths, dirty, state_dir=gate_state_dir())
+        # Main, the test records or the checkout can change during the wait. The selector then selects again.
+        from scripts.build_queue import first_step
+
+        early = affected_modules.read_early_selection(
+            first_step.early_selection_file(Path(os.environ["BUILDLOG_PLACEMENT_FILE"])))
+        selection = select_affected(repo, ledger.certified_base(), paths, dirty, state_dir=gate_state_dir(), early=early)
         result: object = selection.reason if isinstance(selection, FullSuite) else [
             selection.base.commit, selection.base.at, selection.changed_files,
             [str(path.relative_to(repo)) for path in selection.modules]]
