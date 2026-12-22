@@ -682,12 +682,11 @@ class ListPageFixture(unittest.TestCase):
   const settled=()=>filed || dialog.open && !error.hidden && !send.disabled;
   send.click();
   if(dialog.open) throw new Error('Send did not close the window.');
-  await until(document.body,settled,'First send');
   if(__RETRY__){
-   if(!dialog.open) throw new Error('The lost reply did not reopen the window.');
-   send.click();
-   await until(document.body,settled,'Retry');
+   await until(document.body,()=>filed || dialog.open && send.disabled,'The lost reply');
+   if(filed || !dialog.open || !error.hidden) throw new Error('The lost reply did not reopen the window without an error.');
   }
+  await until(document.body,settled,'Send');
   if(!filed || dialog.open) throw new Error(error.textContent || 'The List did not confirm the item.');
   const receipt = document.querySelector('[data-report-receipt]')?.textContent;
   if(__KIND__==='bug' && receipt !== 'List item 1. Owner morty. Producer morty.')
@@ -3321,10 +3320,15 @@ function until(condition,message,handled){
   let firstDeliveryToken,firstDeliveryStatus;
   const beforePost=['in-transit','reload','retry-first'].includes(mode);
   const postWins=mode==='in-transit' || mode==='reload';
+  const {dataset}=frame.contentDocument.querySelector('[data-list]');
+  const requestTimeout=dataset.requestTimeoutSeconds;
+  if(mode==='early' || beforePost) dataset.requestTimeoutSeconds='1';
   const intercept=async(path,options={})=>{
    const url=new URL(path,win.location.href),data=options.body;
    if(data?.get?.('action')==='top'){
     topRequests.push(data.get('request'));
+    // Only the first priority POST uses the short timeout. Its timer runs now.
+    dataset.requestTimeoutSeconds=requestTimeout;
     firstTop ??= new URLSearchParams(data);
     reportProgress();
     if(beforePost && topRequests.length===1){
@@ -3435,14 +3439,7 @@ function until(condition,message,handled){
    if(!top || top.disabled) throw new Error('Make top priority is unavailable.');
    top.click();
   }
-  if(mode!=='invalid-response'){
-   const {dataset}=frame.contentDocument.querySelector('[data-list]');
-   const requestTimeout=dataset.requestTimeoutSeconds;
-   // Only the first priority POST uses the short timeout.
-   if(mode==='early' || beforePost) dataset.requestTimeoutSeconds='1';
-   pressTop();
-   dataset.requestTimeoutSeconds=requestTimeout;
-  }
+  if(mode!=='invalid-response') pressTop();
   if(mode==='invalid-response'){
    for(const response of ['invalid JSON','a missing outcome','a different request ID','an unknown outcome']){
     releaseStatus=undefined;

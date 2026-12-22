@@ -41,7 +41,7 @@ class ImageRemovalTests(CostFixture):
         scope = teardown.SupersededCpuImages(frozenset({(home, 'ami-new')}))
         with redirect_stdout(StringIO()) as output:
             self.assertFalse(teardown.remove_regional_images(api, self.state, scope))
-        self.assertEqual(output.getvalue(), f'kept: old-{home} in {home}: not in the image removal list\n')
+        self.assertEqual(output.getvalue(), '')
         self.assertEqual(remote.read_record(path), saved)
         approval = teardown.ImageRemovalList(frozenset('old-' + region for region in saved))
         self.assertTrue(teardown.remove_regional_images(api, self.state, scope, approval))

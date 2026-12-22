@@ -1742,8 +1742,10 @@ def codex_catalog_pins(configuration: LaunchModelConfiguration) -> Generator[tup
 
 
 def _role_pin_correction(key: registry_rows.RoleKey) -> str:
+    if key.role == "worker" and not key.components:
+        return "/default_models worker <agent>"
     if key.encoded() in ROLE_LAUNCH_TASKS or not key.components:
-        return f"/default_models {ROLE_LAUNCH_TASKS.get(key.encoded(), key.role)} <agent>[:<effort>]"
+        return f"/default_models {registry_rows.role_write_address(key)[1]} <agent>[:<effort>]"
     return f"agents set-model {key.role} <agent> <effort> --member {shlex.quote('/'.join(key.components))}"
 
 
@@ -2873,7 +2875,7 @@ class Arguments(argparse.Namespace):
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("command", choices=(
-        "store", "catalog", "shell", "worker-window", "cli-rows", "cli-tier", "cli-value", "cli-family", "cli-refresh",
+        "store", "catalog", "shell", "worker-window", "cli-tasks", "cli-rows", "cli-tier", "cli-value", "cli-family", "cli-refresh",
         "cli-set-family",
         "role-store", "role-tier", "role-profile", "changed-rows", "codex-pins",
         "migration-reconcile", "migration-reader-revision"))
@@ -2927,8 +2929,14 @@ def main() -> int:
             configuration = LaunchModelConfiguration(*_snapshot(os.environ, "", arguments.registry, synchronize=True))
             _edit_cli_family(arguments.family, configuration)
             return 0
-        if arguments.command in ("cli-tier", "cli-value", "cli-family", "cli-rows"):
+        if arguments.command in ("cli-tier", "cli-value", "cli-family", "cli-rows", "cli-tasks"):
             configuration = launch_snapshot()
+            if arguments.command == "cli-tasks":
+                settings = _cli_config(configuration).settings
+                if isinstance(settings, dict):
+                    for task in _configuration_cli_tasks(settings):
+                        print(task)
+                return 0
             if arguments.command == "cli-tier":
                 print(_cli_tier(arguments.task, configuration))
                 return 0

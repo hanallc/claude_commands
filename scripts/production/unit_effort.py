@@ -7,7 +7,7 @@ Every unit director on this machine, whatever its production, is found by its ho
 (`unit_lookup.every_labeled_session`, the enumeration the account swap reads too). Each gets
 `/effort <level>` through the host's typing interface, never C-c or Escape; typing
 while it is mid-turn is fine. A pane showing a form, prompt or menu, or a draft in its input line,
-is skipped and reported. The registry's `production.director` row keeps its model and takes the
+is skipped and reported. The registry's `unit` row keeps its model and takes the
 level, through default_models.sh and its shared-registry publisher, before anything is typed. `--check` sends nothing and changes nothing.
 """
 from __future__ import annotations
@@ -28,7 +28,7 @@ from scripts.production.session_pane import HerdrFailure, read_place, type_place
 from scripts.lib import models_registry
 
 AGENTS = Path(__file__).resolve().parents[1] / "agents"
-ROW = "production.director"
+ROW = "unit"
 USAGE = "usage: unit_effort.py <level> [--check]"
 READ_ROW = ('source "$1" && models_launch_configuration && agents_resolve production.director && printf "%s\\n%s\\n%s\\n%s\\n" '
             + '"$AGENT_MODEL" "$AGENT_WORD" "$AGENT_EFFORT" "$(_models_registry_get "$AGENT_FAMILY.agents" "$AGENT_WORD")"')

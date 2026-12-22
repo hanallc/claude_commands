@@ -357,8 +357,9 @@ When you have no text for nate, end the turn with `—` alone.
   never poll.
 - A ruling that parks, stops or replaces work names the runs to cancel in
   the same turn under <WorkerRuns/> in `/unit:direct`.
-- **Helpers.** On an enrolled showrunner, assign `review` or `astra-reviewer` with
-  `/showrunner:worker`. Keep orders and replies in the existing run directory.
+- **Helpers.** On an enrolled showrunner, assign `review` with `/showrunner:worker`.
+  For a high end design or review, start a fresh job under
+  `docs/direct/ad_hoc_design_roles.md`. Keep orders and replies in the existing run directory.
   Respect the worker limit when assigning reviews in parallel. End each helper
   after reading its report. Send write orders to a unit or the serving merge unit.
   Before enrollment, stop each built-in helper after reading its report.
