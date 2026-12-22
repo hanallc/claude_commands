@@ -1170,7 +1170,7 @@ else:
                            clone_url='https://github.com/denied')
             gate_source.archive(self.repo, box, (self.base, self.changed))
             archive = box / gate_source.SOURCE_ARCHIVE
-            links.update(commit=request['commit'], tree=request['tree'],
+            links.update(commit=request['commit'], tree=request['tree'], origin=request['origin'],
                          source='package', source_sha256=gate_source.archive_sha256(archive))
             if missing_package:
                 archive.unlink()

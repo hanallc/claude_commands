@@ -1,6 +1,7 @@
 """Test serve studio."""
 from __future__ import annotations
-from scripts.review_links import review_save_bug
+from scripts.build_queue import kill_action
+from scripts.review_links import go_ledger, review_save_bug
 from scripts.production.question_test_support import legacy_question_store
 from scripts.production import (
     list_destination, list_records, list_exchange, change_review, change_routing, investigation, record_store,
@@ -50,7 +51,7 @@ from scripts.agents.remote import local_machine
 from scripts.for_you.action import ActionStore
 from scripts.message import send_result
 from scripts.review_links.browser_test_support import MarionetteFirefox, firefox_probe_results, shared_firefox
-from scripts.review_links.server_test_support import started_review_server
+from scripts.review_links.server_test_support import ReviewLinksTestServer, started_review_server
 from scripts.production.issues import Issue
 from scripts.production.staff_test_support import fixture_member
 from scripts.lib import atomic_file, conf, file_lock, process_group
@@ -565,6 +566,73 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                 self.assertEqual(status, expected, body)
                 self.assertEqual(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, keys),
                                  frozenset() if expected == 200 else keys)
+
+    def test_a_list_stop_allows_held_build_and_settings_actions(self) -> None:
+        sent: list[str] = []
+
+        def replay(path: str, _headers: Mapping[str, str], body: bytes) -> send_hold.HeldResponse:
+            sent.append(path)
+            return send_hold.HeldResponse(200, "text/plain", body)
+
+        holds = serve.StudioSendHolds(self.root / send_hold.HOLD_FOLDER, replay)
+        with self.list_stop():
+            for path in (kill_action.PATH, settings_page.PAGE_PATH + "?save"):
+                with self.subTest(path=path):
+                    hold = holds.hold(path, {}, b"saved", 0)["hold"]
+                    self.assertEqual(holds.result(hold, wait=3), send_hold.HeldResponse(200, "text/plain", b"saved"))
+            self.assertTrue(holds.stop_if_idle())
+        self.assertEqual(sent, [kill_action.PATH, settings_page.PAGE_PATH + "?save"])
+
+    def test_a_list_stop_keeps_the_go_for_the_next_check(self) -> None:
+        _, unit, _, _, body = self.go_fixture()
+        self.assertEqual(self.post_go(body)[0], 200)
+        entry, = self.go_ledger_records()
+        path = f"{go_ledger.GO_CHECK_PATH}?id={entry.stem}&caller={unit.id}"
+        with self.list_stop():
+            reply = self.request(path)
+            self.assertEqual((reply.status, json.loads(reply.body)), (
+                503, {"ok": False, "text": "The List is stopped. Check this Go again after the release."}))
+            self.assertFalse(go_ledger.read(self.root, entry.stem)["used"])
+        self.assertEqual(self.request(path).status, 200)
+        self.assertTrue(go_ledger.read(self.root, entry.stem)["used"])
+
+    def test_a_list_stop_defers_review_moves_until_before_delivery_recovery(self) -> None:
+        order: list[str] = []
+        delivery = threading.Event()
+        moves = tidy_wrapped.recover_review_moves
+
+        def recover_moves(root: Path) -> None:
+            moves(root)
+            order.append("moves")
+
+        def recover_delivery(*_args: object, **_kwargs: object) -> None:
+            order.append("delivery")
+            delivery.set()
+
+        with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}),
+              patch.object(tidy_wrapped, "recover_review_moves", recover_moves),
+              patch.object(change_page, "recover_pending", recover_delivery), ExitStack() as servers):
+            with self.list_stop():
+                _ = servers.enter_context(ReviewLinksTestServer(("127.0.0.1", 0), self.root))
+                self.assertEqual(order, [])
+            self.assertTrue(delivery.wait(TEST_HANG_GUARD_SECS))
+        self.assertEqual(order, ["moves", "delivery"])
+
+    def test_a_held_tag_edit_shows_only_the_server_reason(self) -> None:
+        probe = """<template id="list-value-picker"></template><script>
+const submit=fetch.bind(window);
+window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
+</script><script>
+const content=document, rowIn=()=>null, recordDetails=()=>null, listRequestSignal=()=>undefined;
+""" + list_page.TAG_SCRIPT + """
+const key='keeper/L1', edit={action:'add-tag',words:'red'};
+tagRequests.set(key,{request:'request',token:'token'});
+tagSaves.set(key,{edits:[edit]});
+window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status:202});
+saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JSON.stringify([tagErrors.get(key)])}));
+</script>"""
+        self.assertEqual(firefox_probe_results(probe.replace("REASON", json.dumps(serve.LIST_STOP_WAIT)).encode()),
+                         [[serve.LIST_STOP_WAIT]])
 
     def test_a_direct_save_in_a_list_stop_applies_one_time_after_a_restart(self) -> None:
         self.server.verified_tailscale_address = "127.0.0.1"

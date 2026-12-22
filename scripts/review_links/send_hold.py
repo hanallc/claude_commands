@@ -7,7 +7,7 @@ Each hold is a file, so a server restart replays the holds that it finds, and a 
 connection reads the same result again. A replay first writes a "may have left" result, so a server that stops
 during a replay never sends that request again.
 
-A List stop keeps each hold pending. The hold tries again until the List is released, so it applies one time.
+A List stop keeps List sends pending. One timer retries them in due order.
 """
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, cast
+from urllib.parse import urlsplit
 
 from scripts.lib.atomic_file import sync_folder, write_text_atomic
 from scripts.list_stop import admission
@@ -210,6 +211,7 @@ class Holds:
     """
 
     def __init__(self, folder: Path, replay: Replay, *, record_replay: RecordHoldReplay = replay_response,
+                 other_paths: frozenset[str] = NO_TRACKED_PATHS,
                  tracked_paths: frozenset[str] = NO_TRACKED_PATHS) -> None:
         self._folder: Path = folder
         self._refusals: Path = folder.with_name(f"{folder.name}-refusals")
@@ -217,6 +219,8 @@ class Holds:
         self._record_outcome: RecordHoldReplay = record_replay
         self._lock: threading.Condition = threading.Condition()
         self._timers: dict[str, threading.Timer] = {}
+        self._other_paths: frozenset[str] = other_paths
+        self._waiting_for_list: set[str] = set()
         self._releasing: set[str] = set()
         self._active: dict[str, PendingFile] = {}
         self._list_commits: dict[str, ListCommit] = {}
@@ -440,6 +444,8 @@ class Holds:
                     self._write(hold_id, {"state": "closing", "closed_at": time.time()})
                     return True
                 return saved["state"] == "closing"
+            saved = self._active[hold_id]
+            saved["due"] = min(saved["due"], time.time())
             timer.cancel()
         threading.Thread(target=self._release, args=(hold_id,), daemon=True).start()
         return True
@@ -459,17 +465,68 @@ class Holds:
             return self._lock.wait_for(self.stop_if_idle, timeout)
 
     def _release(self, hold_id: str) -> None:
-        """Send the hold as one List operation. In a List stop, keep it pending and try again."""
+        """Keep independent timers until a List stop delays a send."""
+        with self._lock:
+            if self._stopping or hold_id not in self._timers:
+                return
+            if hold_id in self._waiting_for_list:
+                return
+            other = self._outside_list(hold_id)
+        if other:
+            self._release_admitted(hold_id)
+            return
         with admission.operation(wait=False) as entered:
             if entered is admission.Admission.ADMITTED:
                 self._release_admitted(hold_id)
                 return
-        with self._lock:
-            if not self._stopping and hold_id in self._timers:
-                self._start_timer(hold_id, admission.poll_seconds())
+            with self._lock:
+                if self._stopping or hold_id not in self._timers:
+                    return
+                if not self._waiting_for_list:
+                    self._retry_list(admission.poll_seconds())
+                # Include overdue timers that have not run yet, also after a restart.
+                now = time.time()
+                self._waiting_for_list.add(hold_id)
+                self._waiting_for_list.update(key for key in self._timers
+                                              if self._active[key]["due"] <= now and not self._outside_list(key))
 
-    def _release_admitted(self, hold_id: str) -> None:
+    def _outside_list(self, hold_id: str) -> bool:
+        return urlsplit(self._active[hold_id]["path"]).path in self._other_paths
+
+    def _retry_list(self, delay: float) -> None:
+        timer = threading.Timer(delay, self._drain_list)
+        timer.daemon = True
+        timer.start()
+
+    def _drain_list(self) -> None:
+        """Keep one retry timer for the stop. Undo can still remove a waiting timer."""
         with self._lock:
+            if self._stopping:
+                return
+            # The timer map keeps arrival order. Recovery inserts equal times in ID order.
+            waiting = (key for key in self._timers if key in self._waiting_for_list)
+            first = min(waiting, key=lambda key: self._active[key]["due"], default="")
+            if not first:
+                self._waiting_for_list.clear()
+                return
+        with admission.operation(wait=False) as entered:
+            if entered is admission.Admission.STOPPED:
+                with self._lock:
+                    if not self._stopping:
+                        self._retry_list(admission.poll_seconds())
+                return
+            try:
+                self._release_admitted(first, after_stop=True)
+            finally:
+                with self._lock:
+                    self._waiting_for_list.discard(first)
+                    if self._waiting_for_list and not self._stopping:
+                        self._retry_list(0)
+
+    def _release_admitted(self, hold_id: str, *, after_stop: bool = False) -> None:
+        with self._lock:
+            if not after_stop and hold_id in self._waiting_for_list:
+                return
             if self._stopping or self._timers.pop(hold_id, None) is None:
                 return
             self._releasing.add(hold_id)

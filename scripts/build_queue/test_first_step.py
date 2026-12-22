@@ -283,7 +283,7 @@ class FirstStepTests(unittest.TestCase):
                   mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
                   forbid_admission_calls()):
                 named = (*GATE_COMMAND, "--module=lib/test_gate.py")
-                nightly = (*GATE_COMMAND[:2], "--nightly", "--merge-branch", "main", "--unit", "fixture")
+                nightly = (*GATE_COMMAND[:2], "--types-only", "--merge-branch", "main", "--unit", "fixture")
                 candidates = (cloud, mac_linux_candidate(), local)
                 names = tuple(candidate.destination.target for candidate in candidates)
                 # A request offers every target; the queue applies AWS first at each pass (List 2521).
@@ -570,11 +570,11 @@ class FirstStepTests(unittest.TestCase):
                     f"targets={scaler},mac-linux,{local}\nenabled.{scaler}={aws}\n"
                     + f"kind.{local}=local\nplatform.{local}=linux\nenabled.{local}=on\n"
                     + f"lanes.{local}.claude_commands={lanes}\n")
-                for mode, prepared in (("--nightly", True), ("--tests-only", True), ("--tests-only", False)):
+                for mode, prepared in (("--types-only", True), ("--tests-only", True), ("--tests-only", False)):
                     with self.subTest(mode=mode, prepared=prepared):
                         args = gate.GateArguments(command=(*GATE_COMMAND[:2], mode),
-                                                  prepared_copy=prepared and mode != "--nightly")
-                        selected = gate.gate_placement_targets(args, source, prepare_handoff=mode == "--nightly")
+                                                  prepared_copy=prepared)
+                        selected = gate.gate_placement_targets(args, source)
                         if prepared:
                             self.assertEqual(selected.names, (scaler, "mac-linux", local))
                             self.assertEqual(selected.exclusions, ())
@@ -590,7 +590,7 @@ class FirstStepTests(unittest.TestCase):
             _ = write_config_fixture(registry, "settings.mac-linux=mac_linux.conf\n"
                 + "enabled.natedev=off\nenabled.mac-linux=off\nenabled.claude-aws=off\n")
             owner = fixture.fixture_owner(os.getpid(), "123")
-            command = (*GATE_COMMAND[:2], "--nightly", "--merge-branch", "main", "--unit", "fixture")
+            command = (*GATE_COMMAND[:2], "--types-only", "--merge-branch", "main", "--unit", "fixture")
 
             def wait_then_grant(request: wire.PlacementRequest, _reason: str,
                                 **_options: object) -> wire.Assignment:
@@ -635,8 +635,7 @@ class FirstStepTests(unittest.TestCase):
                   mock.patch.object(queue_place, "wait_for_placement", side_effect=wait_then_grant) as place,
                   mock.patch.object(client, "cancel_placement", return_value=wire.Ok()),
                   forbid_admission_calls()):
-                targets = gate.gate_placement_targets(gate.GateArguments(command=command), source,
-                                                      prepare_handoff=True)
+                targets = gate.gate_placement_targets(gate.GateArguments(command=command, prepared_copy=True), source)
                 with first_step.admitted_run(command, source, targets=targets) as admitted:
                     self.assertIsInstance(admitted.grant, first_step.OwnedGatePlacement)
                 place.assert_called_once()
@@ -931,7 +930,7 @@ class FirstStepTests(unittest.TestCase):
                 if use_default:
                     targets = first_step.gate_targets(command, source=source)
                     self.assertEqual(targets.names, expected)
-                    nightly = (*GATE_COMMAND[:2], "--nightly", "--merge-branch", "main", "--unit", "fixture")
+                    nightly = (*GATE_COMMAND[:2], "--types-only", "--merge-branch", "main", "--unit", "fixture")
                     self.assertEqual(first_step.gate_targets(nightly, source=source).names, expected)
                     modules = (*GATE_COMMAND, "--module=fixture/test_gate.py")
                     promote = (*GATE_COMMAND[:2], "--promote-only", "--merge-branch", "main")

@@ -2369,6 +2369,7 @@ window.fixtureRefreshList=async()=>{
         _ = self.enterContext(patch.object(the_list, "now", return_value=NOW))
         _ = self.enterContext(patch.object(time, "time", return_value=NOW.timestamp()))
         _ = self.enterContext(patch.object(list_page, "_list_producer_availability", the_list.ListProducerAvailabilityCache()))
+        _ = self.enterContext(patch.object(the_list, "_LIST_PRODUCER_CHECK_WAIT_SECONDS", TEST_HANG_GUARD_SECS))
         _ = self.enterContext(patch.object(rebuild_row, "read", return_value=rebuild_row.RebuildAnswer((), False)))
         # The tests of the Closed rows run with the Settings switch on; StudioClosedSwitchTests turn it off.
         _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=True))

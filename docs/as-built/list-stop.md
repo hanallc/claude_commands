@@ -12,8 +12,10 @@ The stop first takes `.list-stop.lock`, the gate, so that a new operation waits 
 `admission.prepare()` makes the two locks; the page server runs it at its start, and a stop makes them too.
 An operation does not make the locks. Without them no stop ran, so the operation runs without admission.
 A process that holds admission is part of that operation, and so is each process that it started.
-Admission is the outermost lock: take it before the lock of a unit queue or a record.
-A process that waits for admission while it holds another lock can stop the change of the stop.
+Take the unit queue file lock before List admission. Take admission before a record lock.
+An owner move holds the queue file lock when it starts a List stop.
+A queue writer that waits for that lock must let the stop drain.
+`unit_queue show` reads the queue without admission.
 
 `@admitted` runs a function as one operation. In a stop it prints one line on stderr and waits for the release.
 An operation opens the locks read only, so a read-only sandbox also waits in a stop.
@@ -21,6 +23,8 @@ Another refusal of the state folder, such as no permission, runs the function wi
 The List tools put it on `main`. Long programs, such as the merge, the land queue and shutdown, put it on each List writer
 that they call: the change review writers, `file_blocking`, the proposal writers and the List ownership moves.
 The New item command does not hold admission while it sends to the page server. It follows a held send to its result.
+During the drain or a stop, `fire-scheduled` sends nothing and exits with status 0.
+The next scheduled check handles due notices.
 
 ## Held requests
 
