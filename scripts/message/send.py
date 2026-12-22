@@ -11618,6 +11618,7 @@ def recover_result_wake(identity: staff.StaffId, timer: bool) -> bool:
             _ = take_kept_request(identity)
     retries: dict[staff.StaffId, float] = {}
     release_kept(identity, retries, ready=not timer)
+    published = False
     if identity in retries:
         with suppress(OSError):
             if review_hold.start_kept_delivery(identity, timer=True):
@@ -11626,14 +11627,16 @@ def recover_result_wake(identity: staff.StaffId, timer: bool) -> bool:
         request, payload = review_hold.release_request([*review_hold.kept_command(identity), "timer"])
         try:
             _ = restore_release_request(request, payload)
+            published = True
         except OSError:
-            return review_hold.arm_kept_timer(identity, retries[identity])
+            if review_hold.arm_kept_timer(identity, retries[identity]):
+                return True
     folder = review_hold.release_inbox()
     with (folder / "owner").open("a") as owner:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return True
+            return not retries or published
         # Even an empty inbox needs the release loop's check after unlock.
         return run_release_worker(folder, owner.fileno(), recovery=retries) == 0
 
@@ -12340,10 +12343,12 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 if ticket_key in saved:
                     other_claims[ticket_key] = saved[ticket_key]
                 retry_key = "retry:" + entry["kept_id"]
-                if schedule and retry_key in saved and (result_transport(entry) or not active_kept(entry) or entry.get("after_stop")):
+                if schedule and retry_key in saved and (result_transport(entry) or not active_kept(entry)):
                     deadline = float(saved[retry_key])
                     if deadline > at:
-                        schedule.earliest_deferred = min(schedule.earliest_deferred, deadline)
+                        # The director owns a queued copy. Only separate duty work needs a source timer.
+                        if entry.get("duty_due") or not queued_result_transport(entry):
+                            schedule.earliest_deferred = min(schedule.earliest_deferred, deadline)
                         other_claims[retry_key] = saved[retry_key]
                         if entry["kept_id"] in saved:
                             other_claims[entry["kept_id"]] = saved[entry["kept_id"]]
