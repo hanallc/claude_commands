@@ -208,7 +208,7 @@ KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
 # Match a JSON key at the start of a line, including escaped quotes.
 KEY_PREFIX = re.compile(rb'\n"[^"\\]*(?:\\.[^"\\]*)*":')
-KEY_SEARCH_LIMIT = 3
+KEY_SEARCH_LIMIT = 6
 
 
 def _key_prefix(key: str) -> bytes:

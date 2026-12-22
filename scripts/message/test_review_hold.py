@@ -876,14 +876,15 @@ class MessageKeyTests(unittest.TestCase):
         original: dict[str, object] = {"first": {}, middle: {"text": "x" * 1024}, "end": {}}
         cases: tuple[dict[str, object], ...] = (
             {"first": {"value": 1}}, {middle: {"value": 2}}, {"end": {"value": 3}},
-            {"new": {}}, {middle: None}, dict.fromkeys(original),
+            {"new": {}}, {middle: None}, {key: None for key in original},
         )
         pending: tuple[dict[str, object], ...] = (
             {}, {middle: {"value": 4}, "only": {}, "left": {}, "right": {}, "extra": {}},
+            {middle: {"value": 5}, **{f"waiting-{i}": {} for i in range(8)}},
         )
         for edits in cases:
             for waiting in pending:
-                with self.subTest(edits=edits, waiting=bool(waiting)):
+                with self.subTest(edits=edits, waiting=len(waiting)):
                     review_hold.write_message_keys(self.root, original)
                     review_hold.prepare_message_keys(self.root)
                     expected = cast(dict[str, object], json.loads(self.base.read_bytes()))
@@ -923,7 +924,6 @@ class MessageKeyTests(unittest.TestCase):
         self.assertEqual(json.loads(self.base.read_bytes()), expected)
         self.assertEqual(dict(self.read()), expected)
         self.assertFalse(self.changes.exists())
-
         self.check_key_replacements(full_read=False)
 
     def test_reader_retries_when_the_base_changes(self) -> None:
@@ -1033,7 +1033,6 @@ class MessageKeyTests(unittest.TestCase):
         del records["padding"]
         review_hold.write_message_keys(self.root, records)
         self.assertEqual(review_hold.read_message_keys(self.root, require_readable=True), {"two": {"last": {}}})
-
         self.check_key_replacements(full_read=True)
 
     def test_full_write_keeps_existing_changes(self) -> None:
