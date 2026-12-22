@@ -2247,10 +2247,16 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
     """Resolve a reply key without reading unrelated record bodies or queue state."""
     zone = user_zone()
     kind, _, value = key.partition('/')
-    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QI][1-9][0-9]*)', key)
+    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QIL][1-9][0-9]*)', key)
     if shown_id is not None:
         shown_owner, number = shown_id.groups()
         owner_id = next((row.id for row in members.rows if row.name == shown_owner), staff.StaffId(shown_owner))
+        if number.startswith('L'):
+            for path in update_registration.list_question_paths(owner_id):
+                if path.stem == number and update_registration.question_number_at(path) == number:
+                    question = update_registration.read_question_record(path, owner_id)
+                    return question_item(question, members, zone=zone)
+            raise ReviewRecordMissing('The Review item does not exist.')
         kind = 'question' if number.startswith('Q') else 'investigation'
         value = f'{owner_id}/{number}'
     selected: list[ReviewItem] = []

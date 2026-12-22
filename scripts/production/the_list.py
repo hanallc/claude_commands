@@ -4346,7 +4346,14 @@ def _save_linked_exchanges(store: record_store.NumberedRecords, item: ListItem, 
     return changed
 
 
-def allocate_question(asker: staff.StaffId, members: staff.StaffSnapshot) -> Path:
+def allocate_question(asker: staff.StaffId, members: staff.StaffSnapshot, form_key: str = "") -> Path:
+    if form_key:
+        reservation = exchange_reservation(form_key)
+        if isinstance(reservation, ExchangeDestination) and reservation.reserved_new_item:
+            destination = reservation.destination
+            path = item_store(destination.keeper).path(f"L{destination.number}")
+            if not path.exists():
+                return path
     store = item_store(report_route(asker, members).keeper)
     with _list_allocation(store):
         number = store.next_number()
@@ -4489,7 +4496,10 @@ def create_question(record: update_registration.QuestionRecord, members: staff.S
     if record.path != store.path(record.path.stem):
         raise ListError("The List producer changed.")
     with lock_exchange_source(exchange.source_key) as source, store.locked():
-        if record.path.exists() or isinstance(_exchange_reservation(source.reservation), ExchangeDestination):
+        reserved = _exchange_reservation(source.reservation)
+        retry = (record.assigned_id == record.path.stem and "review_submission" in record.item
+                 and reserved == ExchangeDestination(destination, True))
+        if record.path.exists() or isinstance(reserved, ExchangeDestination) and not retry:
             raise ListError("The question already has a List item.")
         link = update_registration.question_link(record)
         receipt = source.reservation.with_suffix(".saved")

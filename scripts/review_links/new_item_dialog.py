@@ -3478,7 +3478,7 @@ function bindDraft(dialog, fresh = false) {
     if (submittedDraft) await storeSubmittedDraft({...submittedDraft, holdRequestId: heldFetch.newId()});
     result = await sendItem();
    }
-   const expectedId = item.kind === 'scheduled' ? /^L[1-9][0-9]*$/ : /^[QPI][1-9][0-9]*$/;
+   const expectedId = item.kind === 'scheduled' ? /^L[1-9][0-9]*$/ : /^[LQPI][1-9][0-9]*$/;
    if (typeof result.id !== 'string' || !expectedId.test(result.id)) {
     throw new Error('The server did not return a saved item ID.');
    }

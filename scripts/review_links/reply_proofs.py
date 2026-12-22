@@ -160,7 +160,8 @@ def stage_wait(identity: SubmissionIdentity, proof: reply_tokens.ReplyTokenProof
 
 
 @contextmanager
-def publishing(identity: NoteIdentity, proof: NoteProof, *, moving: bool = False) -> Generator[None]:
+def publishing(identity: NoteIdentity, proof: NoteProof, *, moving: bool = False,
+               published: Callable[[], bool] = lambda: False) -> Generator[None]:
     """Save the proof before the note changes. Hold the note's lock on entry."""
     path = path_for(identity)
     _prepare_folder(path)
@@ -179,7 +180,7 @@ def publishing(identity: NoteIdentity, proof: NoteProof, *, moving: bool = False
         try:
             yield
         except Exception:
-            if not moving:
+            if not moving and not published():
                 _write(path, previous)
             raise
 
