@@ -666,7 +666,7 @@ class RosterTests(unittest.TestCase):
                     self.assertEqual(entry.reach, roster.Messageable("codex:stale"))
                     self.assertTrue(any(isinstance(warning, roster.CodexClientWarning) for warning in found.warnings))
 
-    def test_other_resume_claim_does_not_open_a_stale_thread(self) -> None:
+    def test_other_resume_claim_leaves_a_stale_thread_messageable(self) -> None:
         self._herdr_process(991097, 1, ["codex", "resume", "00000000-0000-4000-8000-000000000012"],
                             CODEX_HOME=str(self.root.parent))
         stale = codex_daemon.DaemonSession("stale", str(self.home), "idle", user_thread=True)
@@ -676,7 +676,7 @@ class RosterTests(unittest.TestCase):
         reaches = {entry.thread.thread_id: entry.reach for entry in found.entries
                    if isinstance(entry.thread, roster.CodexThread)}
         self.assertEqual(reaches[live.thread_id], roster.Messageable(f"codex:{live.thread_id}"))
-        self.assertEqual(reaches["stale"], roster.WaitingForCodexClient("codex:stale"))
+        self.assertEqual(reaches["stale"], roster.Messageable("codex:stale"))
         self.assertTrue(any(isinstance(warning, roster.CodexClientWarning) for warning in found.warnings))
 
     def test_codex_session_without_a_staff_row_is_freestanding_and_lists_successfully(self) -> None:

@@ -13,6 +13,7 @@ import fcntl
 import json
 import os
 import resource
+import runpy
 import socket
 import sqlite3
 import subprocess
@@ -5959,67 +5960,68 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
             self.assertEqual(send.read_queue(send.queue_for(identity)), [])
 
-    def test_client_change_during_scan_invalidates_old_claim(self) -> None:
-        self.assert_client_change(target_first=True)
+    def test_window_changes_thread_after_resume(self) -> None:
+        thread = self.warning_target()
+        home = self.daemon_owner().home
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", fixture_runtime_id("first")],
+                               {"CODEX_HOME": str(home)})
+        with mock.patch.object(codex_daemon, "queue", return_value=codex_daemon.Queued()) as queue:
+            result = send.send(local_options(["--to", "codex:" + thread, "--from", "fixture", "--text", "Report."]))
+            self.assertEqual(result.outcome, "sent", result.detail)
+            queue.assert_called_once()
+            self.assertIn("Arrival is not sure", result.detail)
+            self.assertIn(thread, result.detail)
 
-    def test_client_change_during_scan_cannot_prove_absence(self) -> None:
-        self.assert_client_change(target_first=False)
-
-    def assert_client_change(self, *, target_first: bool) -> None:
-        thread = fixture_runtime_id("target")
-        other = fixture_runtime_id("other")
+    def test_client_account_alias(self) -> None:
+        thread = fixture_runtime_id("alias")
         owner = self.daemon_owner()
         owner.socket.parent.mkdir(parents=True, exist_ok=True)
-        self.staff_member(thread, thread)
+        alias = self.root / "alias"
+        alias.symlink_to(owner.home)
         environment = {**fake_unit_host.environment(self.root), "ROSTER_CODEX_SOCKET": str(owner.socket),
                        "ROSTER_RUN_ROOT": str(self.root / "runs")}
+        fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread], {"CODEX_HOME": str(alias)})
         session = codex_daemon.DaemonSession(thread, str(self.root), "idle", user_thread=True)
-        read_environment = pane_reader.process_environment
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(codex_daemon, "loaded_sessions", return_value=[session])):
+            self.assertEqual(client_attached(owner, thread), codex_daemon.ClientPresence.ATTACHED)
+            found = read_roster(os.environ, roster.ThisMachine())
+            row = next(row for row in found.entries if row.thread == roster.CodexThread(thread))
+            self.assertEqual(row.reach, roster.Messageable("codex:" + thread))
+            alias.unlink()
+            alias.symlink_to(alias)
+            self.assertIsInstance(client_attached(owner, thread), codex_daemon.UnknownClient)
 
-        def accept(connection: socket.socket) -> None:
-            reply(connection, receive_frame(connection), {})
-            self.assertEqual(receive_frame(connection)["method"], "initialized")
-            request = receive_frame(connection)
-            self.assertEqual(request["method"], "thread/queue/add")
-            reply(connection, request, {})
+    def test_pane_identity_survives_another_client_start_or_exit(self) -> None:
+        thread = fixture_runtime_id("pane")
+        home = self.daemon_owner().home
+        environment = fake_unit_host.environment(self.root)
+        fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread], {"CODEX_HOME": str(home)})
+        session = codex_daemon.DaemonSession(thread, str(self.root), "idle", user_thread=True)
+        with (mock.patch.dict(os.environ, environment),
+              mock.patch.object(codex_daemon, "loaded_sessions", return_value=[session])):
+            for starts in (True, False):
+                scan = pane_reader.codex_process_scan()
+                fake_unit_host.process(environment, 1235, 1, ["codex"] if starts else ["sh"],
+                                       {"CODEX_HOME": str(self.root / "other")})
+                with self.subTest(starts=starts), pane_reader.use_codex_scan(scan):
+                    self.assertEqual(pane_reader._daemon_thread(home, 1234).id, thread)
 
-        for change in ("PID reuse", "exec"):
-            first = thread if target_first or change == "PID reuse" else other
-            last = other if target_first and change == "exec" else thread
-            old_home = owner.home if target_first or change == "exec" else self.root / "other"
-            new_home = self.root / "other" if target_first and change == "PID reuse" else owner.home
-
-            def reset_client() -> None:
-                fake_unit_host.process(environment, 1234, 1, ["codex", "resume", first],
-                                       {"CODEX_HOME": str(old_home)})
-
-            def change_client(pid: int) -> dict[str, str]:
-                fake_unit_host.process(environment, pid, 1, ["codex", "resume", last],
-                                       {"CODEX_HOME": str(new_home)}, started="2" if change == "PID reuse" else "1")
-                return read_environment(pid)
-
-            owner.socket.unlink(missing_ok=True)
-            with (self.subTest(change=change), mock.patch.dict(os.environ, environment),
-                  mock.patch.object(codex_daemon, "client_attached", client_attached),
-                  mock.patch.object(pane_reader, "process_environment", side_effect=change_client),
-                  mock.patch.object(codex_daemon, "loaded_sessions", return_value=[session])):
-                reset_client()
-                homes, errors = pane_reader.codex_process_scan().client_claims
-                warnings: list[str] = []
-                clients = pane_reader.account_clients(owner.home, homes.get(owner.home, {}), errors, warnings.append)
-                self.assertEqual(clients.attachment(thread), pane_reader.CodexAttachment.UNKNOWN)
-                self.assertNotIn(thread, clients.claims)
-                self.assertIn("changed", " ".join(warnings))
-                reset_client()
-                observed = read_roster(os.environ, roster.ThisMachine())
-                row = next(row for row in observed.entries if row.thread == roster.CodexThread(thread))
-                self.assertEqual(row.reach, roster.Messageable(f"codex:{thread}"))
-                self.assertTrue(any("changed" in warning for warning in observed.warnings))
-                reset_client()
-                with FakeDaemon(owner.socket, accept):
-                    result = codex_daemon.queue(owner, thread, "Report.", message_id="fixture")
-                assert isinstance(result, codex_daemon.Queued) and result.warning is not None
-                self.assertIn("changed", result.warning.reason)
+    def test_returning_client_reads_waiting_message_at_session_start(self) -> None:
+        thread = self.warning_target()
+        home = self.daemon_owner().home
+        fake_unit_host.process(os.environ, 1234, 1, ["sh"], {})
+        result = send.send(local_options(["--to", "codex:" + thread, "--from", "fixture", "--text", "Saved report."]))
+        self.assertEqual(result.outcome, "kept", result.detail)
+        fake_unit_host.process(os.environ, 1234, 1, ["codex", "resume", thread], {"CODEX_HOME": str(home)})
+        hook = Path(__file__).parents[1] / "hooks/codex-queue-drain.py"
+        payload = json.dumps({"hook_event_name": "SessionStart", "session_id": thread})
+        with (mock.patch.dict(os.environ, {"CODEX_HOME": str(home)}), mock.patch.object(sys, "stdin", io.StringIO(payload)),
+              redirect_stdout(io.StringIO()) as output, mock.patch.object(pane_reader, "codex_process_scan") as scan):
+            self.assertEqual(cast(Callable[[], int], runpy.run_path(str(hook))["main"])(), 0)
+            scan.assert_not_called()
+        self.assertIn("Saved report.", output.getvalue())
+        self.assertEqual(send.read_queue(send.queue_for(staff.StaffId("codex:" + thread))), [])
 
     def test_client_exits_during_daemon_initialization(self) -> None:
         thread = fixture_runtime_id("exit-at-initialize")
@@ -6053,6 +6055,7 @@ with open(sys.argv[1], "a") as log:
         self.assertEqual(len(send.read_queue(send.queue_for(staff.StaffId(address)))), 1)
 
     def warning_target(self, *, attached: bool = False) -> str:
+        self.daemon_owner().home.mkdir(exist_ok=True)
         thread = fixture_runtime_id("uncertain")
         environment = fake_unit_host.environment(self.root)
         fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread],
@@ -6327,20 +6330,20 @@ with open(sys.argv[1], "a") as log:
         self.assertIn("disk full", log.getvalue())
         self.assertFalse(send.read_queue(send.queue_path(address)))
 
-    def test_only_client_changes_block_absence(self) -> None:
+    def test_shell_changes_do_not_block_absence(self) -> None:
         thread = fixture_runtime_id("busy-host")
         address = f"codex:{thread}"
         environment = fake_unit_host.environment(self.root)
         observed = roster.Roster([self.daemon_row(thread)], [])
-        fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread], {"HOME": "/other"})
+        self.daemon_owner().home.mkdir(exist_ok=True)
+        fake_unit_host.process(environment, 1234, 1, ["codex", "resume", thread], {"CODEX_HOME": str(self.root)})
         fake_unit_host.process(environment, 1235, 1, ["sh"], {})
         read_environment = pane_reader.process_environment
-        arrivals = iter([["sh"], ["codex", "resume", thread]])
 
         def change_process(pid: int) -> dict[str, str]:
             if pid == 1234:
                 shutil.rmtree(Path(environment["HERDR_PROC"]) / "1235", ignore_errors=True)
-                fake_unit_host.process(environment, 1236, 1, next(arrivals), {"CODEX_HOME": str(self.daemon_owner().home)})
+                fake_unit_host.process(environment, 1236, 1, ["sh"], {"CODEX_HOME": str(self.daemon_owner().home)})
             return read_environment(pid)
 
         with (mock.patch.dict(os.environ, environment),
@@ -6352,10 +6355,9 @@ with open(sys.argv[1], "a") as log:
             result = send.send(local_options(["--to", address, "--from", "fixture", "--text", "Thread report."]))
             self.assertEqual(result.outcome, "kept", result.detail)
             queue.assert_not_called()
-            _, errors = pane_reader.codex_process_scan().client_claims
-            self.assertIn("changed", " ".join(errors))
 
     def test_client_exits_after_the_roster_read(self) -> None:
+        self.daemon_owner().home.mkdir(exist_ok=True)
         _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", client_attached))
         thread = fixture_runtime_id("disconnect")
         address = f"codex:{thread}"
@@ -6376,6 +6378,7 @@ with open(sys.argv[1], "a") as log:
             queue.assert_called_once()
 
     def test_known_thread_waits_for_the_codex_daemon_to_restart(self) -> None:
+        self.daemon_owner().home.mkdir(exist_ok=True)
         _ = self.enterContext(mock.patch.object(codex_daemon, "client_attached", client_attached))
         home = self.daemon_owner().home
         environment = {**fake_unit_host.environment(self.root), "ROSTER_RUN_ROOT": str(self.root / "runs"),

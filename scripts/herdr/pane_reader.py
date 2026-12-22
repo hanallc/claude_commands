@@ -29,7 +29,7 @@ from scripts.lib import installed_tools, operation_deadline
 from scripts.lib.agent_program import is_claude_process, is_codex_process
 from scripts.lib.agent_scope import agents_slice
 from scripts.lib import legacy_identity
-from scripts.lib import process_start, process_stat
+from scripts.lib import process_stat
 from scripts.message import sessions as runtime_sessions
 from scripts.production import staff
 from scripts.lib.process_failure import failure_detail
@@ -1210,123 +1210,80 @@ def darwin_process_cwds(pids: Sequence[int]) -> dict[int, str | UnreadableCwd]:
     return working_directories
 
 
-def _client_arguments(arguments: list[str]) -> bool:
-    return _daemon_client(arguments) or "--no-daemon" in arguments and is_codex_process(arguments)
-
-
 @dataclass
 class CodexProcessScan:
     root: Path
     candidates: list[tuple[int, list[str]]]
     paths: list[Path]
     unknown: list[tuple[int, str] | str]
-    starts: dict[int, str]
-    start_problems: list[str]
     daemons: dict[Path, list[codex_daemon.DaemonSession] | codex_daemon.DaemonUnreadable] = field(default_factory=dict)
 
     @cached_property
-    def client_arguments(self) -> dict[int, list[str]]:
-        return {pid: args for pid, args in self.candidates if _client_arguments(args)}
-
-    @cached_property
-    def verified_homes(self) -> tuple[dict[int, Path], list[str]]:
-        """Check both included and excluded processes after the account reads."""
-        homes: dict[int, Path] = {}
-        problems = [str(problem) for problem in self.unknown] + self.start_problems
-        if problems:
-            return {}, problems
-        for pid, arguments in self.client_arguments.items():
-            operation_deadline.check()
-            try:
-                environment = (darwin_process_environment(pid, expected=arguments) if platform() == "darwin"
-                               else process_environment(pid))
-                location = _client_home(environment)
-            except (OSError, HerdrFailure, ValueError, subprocess.TimeoutExpired) as error:
-                problems.append(f"process {pid}: {error}")
-                continue
-            if location:
-                homes[pid] = Path(location)
-            else:
-                problems.append(f"process {pid}: unknown Codex account")
-        if problems:
-            return {}, problems
-        confirmed = codex_process_scan(confirm=True)
-        if confirmed.unknown or confirmed.start_problems:
-            return {}, [str(problem) for problem in confirmed.unknown] + confirmed.start_problems
-        if self.starts != confirmed.starts or self.client_arguments != confirmed.client_arguments:
-            return {}, ["process generation or arguments changed during the Codex scan"]
-        operation_deadline.check()
-        return homes, []
-
-    @cached_property
     def client_claims(self) -> tuple[dict[Path, dict[int, str]], list[str]]:
+        return self.read_claims(for_delivery=False)
+
+    def read_claims(self, *, for_delivery: bool) -> tuple[dict[Path, dict[int, str]], list[str]]:
         clients: dict[Path, dict[int, str]] = {}
-        homes, problems = self.verified_homes
-        if problems:
-            return {}, problems
-        for pid, arguments in self.client_arguments.items():
+        problems = [str(problem) for problem in self.unknown]
+        for candidate, arguments in self.candidates:
             operation_deadline.check()
-            if "--no-daemon" not in arguments:
-                launch = _launch_argument(pid, arguments)
-                clients.setdefault(homes[pid], {})[pid] = launch.id if isinstance(launch, LaunchArgument) else ""
+            if not _daemon_client(arguments) and not (
+                    for_delivery and "--no-daemon" in arguments and is_codex_process(arguments)):
+                continue
+            try:
+                location = _client_home(process_environment(candidate))
+                if not location:
+                    if for_delivery:
+                        problems.append(f"process {candidate}: unknown Codex account")
+                    continue
+                home = Path(location)
+                if for_delivery:
+                    if not home.is_absolute():
+                        raise ValueError("unknown Codex account")
+                    home = home.resolve(strict=True)
+            except (FileNotFoundError, ProcessLookupError) as error:
+                if for_delivery:
+                    problems.append(f"process {candidate}: {error}")
+                continue
+            except (OSError, HerdrFailure, ValueError, subprocess.TimeoutExpired) as error:
+                problems.append(str(error))
+                continue
+            launch = _launch_argument(candidate, arguments)
+            clients.setdefault(home, {})[candidate] = launch.id if isinstance(launch, LaunchArgument) else ""
         return clients, problems
 
 
-def codex_process_scan(*, confirm: bool = False) -> CodexProcessScan:
+def codex_process_scan() -> CodexProcessScan:
     candidates: list[tuple[int, list[str]]] = []
-    starts: dict[int, str] = {}
-    start_problems: list[str] = []
     unknown: list[tuple[int, str] | str] = []
     process_root = proc_root()
     process_paths: list[Path] = []
     try:
         operation_deadline.check()
         if platform() == "darwin":
-            for process in darwin_processes(complete=True, with_start=True):
+            for process in darwin_processes(complete=True, codex_only=True):
                 operation_deadline.check()
                 if isinstance(process.arguments, UnreadableProcessArguments):
                     unknown.append((process.pid, "Codex argv unknown"))
                 else:
-                    arguments = list(process.arguments.argv)
-                    if _client_arguments(arguments):
-                        starts[process.pid] = process.started
-                    candidates.append((process.pid, arguments))
+                    candidates.append((process.pid, list(process.arguments.argv)))
         else:
             process_paths = list(process_root.iterdir())
             for path in process_paths:
                 operation_deadline.check()
                 if not path.name.isdecimal():
                     continue
-                pid = int(path.name)
                 try:
-                    if path.stat().st_uid != os.getuid():
-                        continue
-                    if confirm:
-                        arguments = process_arguments(path)
-                        identity = process_start.proc_table_start(pid, process_root)
-                    else:
-                        identity = process_start.proc_table_start(pid, process_root)
-                        arguments = process_arguments(path)
-                    candidates.append((pid, arguments))
-                    if not _client_arguments(arguments):
-                        continue
-                    if isinstance(identity, (process_start.Started, process_start.Zombie)):
-                        starts[pid] = identity.start
-                    else:
-                        reason = identity.reason if isinstance(identity, process_start.Unreadable) else "process exited"
-                        start_problems.append(f"process {pid}: {reason}")
+                    if path.stat().st_uid == os.getuid():
+                        candidates.append((int(path.name), process_arguments(path)))
                 except (FileNotFoundError, ProcessLookupError):
-                    # A missing cmdline in a present process still blocks proof.
-                    try:
-                        _ = path.stat()
-                    except (FileNotFoundError, ProcessLookupError):
-                        continue
-                    unknown.append((pid, "process argv unknown"))
+                    if path.exists():
+                        unknown.append((int(path.name), "process argv unknown"))
                 except OSError:
-                    unknown.append((pid, "process argv unknown"))
+                    unknown.append((int(path.name), "process argv unknown"))
     except (HerdrFailure, OSError, ValueError, subprocess.TimeoutExpired) as error:
         unknown.append(f"Codex process list unknown: {error}")
-    return CodexProcessScan(process_root, candidates, process_paths, unknown, starts, start_problems)
+    return CodexProcessScan(process_root, candidates, process_paths, unknown)
 
 
 _codex_scan: ContextVar[CodexProcessScan | None] = ContextVar("_codex_scan", default=None)
@@ -1339,65 +1296,6 @@ def use_codex_scan(scan: CodexProcessScan) -> Generator[None]:
         yield
     finally:
         _codex_scan.reset(token)
-
-
-class CodexAttachment(Enum):
-    ATTACHED = "attached"
-    ABSENT = "absent"
-    UNKNOWN = "unknown"
-
-
-@dataclass(frozen=True)
-class AccountClients:
-    claims: frozenset[str]
-    complete: bool
-
-    def attachment(self, thread: str) -> CodexAttachment:
-        if thread in self.claims:
-            return CodexAttachment.ATTACHED
-        return CodexAttachment.ABSENT if self.complete else CodexAttachment.UNKNOWN
-
-
-def account_clients(home: Path, clients: Mapping[int, str], errors: list[str],
-                    warn: Callable[[str], None]) -> AccountClients:
-    """Only a complete scan with explicit claims can exclude a thread."""
-    if errors:
-        warn("Cannot check Codex clients: " + ", ".join(errors))
-    claims = frozenset(clients.values())
-    if "" in claims:
-        warn(f"A Codex client in {home} has no thread claim")
-    return AccountClients(claims.difference({""}), not errors and "" not in claims)
-
-
-def standalone_hook_client(scan: CodexProcessScan, home: Path, thread: str) -> bool:
-    """A standalone client resumes this thread or starts the hook itself."""
-    homes, problems = scan.verified_homes
-    if problems:
-        return False
-
-    standalone: list[int] = []
-    unclaimed = 0
-    for pid, arguments in scan.client_arguments.items():
-        operation_deadline.check()
-        if "--no-daemon" in arguments and homes.get(pid) == home:
-            launch = _launch_argument(pid, arguments)
-            if isinstance(launch, LaunchArgument) and launch.id == thread:
-                return True
-            standalone.append(pid)
-            if not unclaimed and not isinstance(launch, LaunchArgument):
-                unclaimed = pid
-    if not standalone:
-        return False
-    budget = process_start.ProcessReadDeadline(worker_lifecycle.effective_deadline())
-    chain = process_start.running_ancestor_starts(strict=True, budget=budget)
-    for pid in standalone:
-        if pid in chain:
-            if chain[pid] != scan.starts[pid]:
-                raise ValueError(f"process {pid}: ancestor generation changed")
-            return True
-    if unclaimed:
-        raise ValueError(f"process {unclaimed}: standalone Codex client has no thread claim")
-    return False
 
 
 def _client_cwd(pid: int) -> str:
@@ -1796,16 +1694,12 @@ def require_darwin_process_read(result: subprocess.CompletedProcess[str], pid: i
     require_success(result, context)
 
 
-def darwin_process_environment(pid: int, *, expected: Sequence[str] = ()) -> dict[str, str]:
+def darwin_process_environment(pid: int) -> dict[str, str]:
     """Read only the environment following a stable, separately read argv."""
     ps = os.environ.get("HERDR_PS", "ps")
     command = run_program([ps, "-o", "command=", "-p", str(pid)], timeout=5)
     require_darwin_process_read(command, pid, f"process {pid} command")
     arguments = command.stdout.rstrip("\r\n").lstrip()
-    if expected:
-        observed = UserProcess(pid, 0, expected[0], UnparsedProcessArguments(arguments)).arguments
-        if not isinstance(observed, ReadProcessArguments) or observed.argv != tuple(expected):
-            raise HerdrFailure(f"process {pid}: arguments changed before the account read")
     if arguments.startswith("(") and arguments.endswith(")"):
         raise HerdrFailure(f"process {pid}: arguments are unreadable")
     expanded = run_program([ps, "eww", "-o", "command=", "-p", str(pid)], timeout=5)
@@ -2337,7 +2231,6 @@ class UserProcess:
     executable: str
     argument_state: UnparsedProcessArguments | ReadProcessArguments | UnreadableProcessArguments
     terminal: int | str | None = None
-    started: str = ""
 
     @cached_property
     def arguments(self) -> ReadProcessArguments | UnreadableProcessArguments:
@@ -2352,7 +2245,7 @@ class UserProcess:
         return UnreadableProcessArguments(f"process {self.pid}: arguments are unreadable or changed")
 
 
-def darwin_processes(*, complete: bool = False, with_terminal: bool = False, with_start: bool = False,
+def darwin_processes(*, complete: bool = False, with_terminal: bool = False, codex_only: bool = False,
                       timeout: float | ProcessReadDeadline = PROGRAM_TIMEOUT_SECONDS) -> list[UserProcess]:
     result = run_program([os.environ.get("HERDR_PS", "ps"), "-U", str(os.getuid()),
                           "-o", "pid=,ppid=,uid=,tdev=,comm=" if with_terminal else "pid=,ppid=,uid=,comm="],
@@ -2360,38 +2253,22 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False, wit
     require_success(result, "user processes")
     # Both fields can contain spaces. Separate batched columns retain an unambiguous
     # executable boundary and keep unreadable or changed argv as an explicit state.
-    columns = "pid=,ppid=,lstart=,command=" if with_start else "pid=,command="
-    command = [os.environ.get("HERDR_PS", "ps"), "-U", str(os.getuid()), "-o", columns]
-    seconds = timeout.remaining() if isinstance(timeout, ProcessReadDeadline) else timeout
-    command_result = (run_program(command, timeout=seconds, environment={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
-                      if with_start else run_program(command, timeout=seconds))
+    command_result = run_program([os.environ.get("HERDR_PS", "ps"), "-U", str(os.getuid()),
+                                  "-o", "pid=,command="],
+                                 timeout=timeout.remaining() if isinstance(timeout, ProcessReadDeadline) else timeout)
     require_success(command_result, "user process arguments")
     commands: dict[int, str] = {}
-    starts: dict[int, str] = {}
     for line in command_result.stdout.splitlines():
-        if with_start:
-            operation_deadline.check()
+        operation_deadline.check()
         fields = line.split(maxsplit=1)
         if len(fields) == 2 and fields[0].isdecimal():
-            pid = int(fields[0])
-            if with_start:
-                match = re.fullmatch(
-                    r"(\d+) +([A-Z][a-z]{2} [A-Z][a-z]{2} +[0-9]{1,2} \d\d:\d\d:\d\d \d{4}) +(.+)", fields[1])
-                if not match:
-                    raise HerdrFailure(f"process {pid}: unreadable start or command")
-                parent, started, arguments = match.groups()
-                if int(parent) == os.getpid() and arguments == " ".join(command):
-                    continue
-                starts[pid], commands[pid] = started, arguments
-            else:
-                commands[pid] = fields[1]
+            commands[int(fields[0])] = fields[1]
         elif complete and line.strip():
             raise HerdrFailure("user process arguments are incomplete")
     processes: list[UserProcess] = []
     last = 4 if with_terminal else 3
     for line in result.stdout.splitlines():
-        if with_start:
-            operation_deadline.check()
+        operation_deadline.check()
         fields = line.split(maxsplit=last)
         if len(fields) != last + 1 or not all(field.isdecimal() for field in fields[:3]):
             if complete and line.strip():
@@ -2401,9 +2278,6 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False, wit
         if uid != os.getuid() or pid <= 0:
             continue
         executable = fields[last].rstrip()
-        # Each listing can include its own short-lived ps child.
-        if with_start and parent == os.getpid() and Path(executable).name == Path(command[0]).name:
-            continue
         terminal: int | str | None = None
         if with_terminal:
             if fields[3] == "??":
@@ -2416,8 +2290,6 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False, wit
                                       timeout=timeout.remaining() if isinstance(timeout, ProcessReadDeadline) else timeout)
                 require_darwin_process_read(current, pid, f"process {pid} command")
             except DarwinProcessGone:
-                if with_start and Path(executable).name in {"codex", "node", "nodejs"}:
-                    raise
                 continue
             except subprocess.TimeoutExpired:
                 if complete or isinstance(timeout, ProcessReadDeadline):
@@ -2426,17 +2298,16 @@ def darwin_processes(*, complete: bool = False, with_terminal: bool = False, wit
             except HerdrFailure:
                 pass
         processes.append(UserProcess(pid, parent, executable, UnparsedProcessArguments(commands.get(pid, "")),
-                                      terminal, starts.get(pid, "")))
+                                      terminal))
     if complete:
         listed = {process.pid for process in processes}
         if listed - commands.keys():
             raise HerdrFailure("user process descendants changed or are incomplete")
         for pid in commands.keys() - listed:
-            # Only the second listing saw this process. Reject possible clients and unreadable commands.
-            command_text = commands[pid]
-            if (not with_start or not command_text.strip()
-                    or re.search(r"(?:^|/|\()codex(?:\.js)?(?:\)|\s|$)", command_text)
-                    or _client_arguments(command_text.split())):
+            # The second list can include a new shell or the ps command itself.
+            command = commands[pid]
+            if (not codex_only or not command.strip() or is_codex_process(command.split())
+                    or re.search(r"(?:^|/|\()codex(?:\.js)?(?:\)|\s|$)", command)):
                 raise HerdrFailure("user process descendants changed or are incomplete")
     return processes
 

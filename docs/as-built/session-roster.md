@@ -782,17 +782,14 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
 - `daemons(environment) -> list[CodexDaemon]`: each `CodexDaemon(home, socket)` comes from `agent_accounts.codex_homes(agent_accounts.observe_workers_home())`, using `<home>/app-server-control/app-server-control.sock`. `ROSTER_CODEX_SOCKET` replaces the whole list with one endpoint whose home is its socket's `parent.parent`. The caller's `CODEX_HOME` does not select a route. Missing sockets are quiet; an existing socket that fails to answer produces a problem naming its home. Each freestanding roster row carries the typed owner and the account from `_codex_home_account(owner.home)`; snapshots preserve that owner.
 - `loaded_sessions(socket_path) -> list[DaemonSession] | DaemonUnreadable`: an HTTP upgrade to a WebSocket on the Unix socket, JSON-RPC `initialize`, the `initialized` notification, `thread/loaded/list` (paged by `cursor` / `nextCursor`), then `thread/read {threadId, includeTurns: false}` per id. `DaemonSession(thread_id, name, cwd, status)`; name falls back to the id, status to `unknown`. One 5 s deadline covers the whole exchange (`_OperationDeadline`, `_clock = time.monotonic`). No socket file → `[]`; a repeated `nextCursor` or any failure → `DaemonUnreadable(reason)`, which the roster reports as a problem.
 - `read_daemons(environment) -> list[DaemonRead]`: reads all account sockets concurrently under one shared 5 s deadline, within the peer roster's 20 s timeout. Each result carries its owner and either loaded sessions or its own failure; results stay in account-list order, so a stalled account does not hide a healthy account's rows. Standalone `loaded_sessions` calls start their own deadline; this reader passes the shared deadline through the same socket exchange.
-- The roster checks daemon threads after it selects workers and foreground panes. It reads `CodexProcessScan.client_claims` once for all account homes.
-- A loaded thread without a client has `WaitingForCodexClient` reach. Its `codex:<thread>` address stays valid.
-  Send keeps the message in the existing queue. The next release after a client attaches sends the message.
-- A resume claim identifies only its own thread. A shared working folder does not identify a thread.
-  Only a complete scan can prove that no client holds the thread.
-  The scan compares process generations and arguments before and after it reads the client accounts.
-  It checks each client in either scan, including clients for other accounts.
-  The hook checks the generation of a standalone ancestor against the same scan.
-  A changed client, an unreadable process or an unknown account prevents proof of absence.
-  A fresh client or `codex resume --last` can omit the thread ID.
-  The roster, sender and hooks warn about uncertain attachment and allow delivery.
+- The roster checks daemon threads after it selects workers and foreground panes.
+  The roster and Send compare the resolved account folders.
+  Only a complete scan with no Codex client in the account gives a thread `WaitingForCodexClient` reach.
+  Its `codex:<thread>` address stays valid. Send keeps the message in the queue.
+- A client that starts with `codex resume <id>` claims that thread.
+  Send treats the thread as attached even if the window later shows another thread after `/new`, `/resume` or `/fork`.
+  If the account has a client without a claim for the target thread, Send allows delivery and warns the sender.
+  An incomplete scan or an account folder that does not resolve also permits delivery with a warning for unclaimed threads.
   The last check before submission determines the arrival state. The saved daemon attempt retains that state for a later receipt.
   The peer reports the state on a separate `CODEX_ARRIVAL` line. A missing report means the peer gave no proof.
   After acceptance, the `SENT` line names the recipient and gives the reason why arrival is not sure.
@@ -800,17 +797,17 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   For a later delivery, Send queues one arrival warning per message for the sender or designated owner.
   The director gets the warning for a detached result. Send skips messages without a sender address or owner.
   An arrival warning cannot cause another arrival warning. Other notices follow the usual delivery rules.
-  After delivery, the hook prints each sender and warning on stderr before it takes the next lock.
-  The hook saves warnings in one queue write if enough time remains and the lock is free.
 - Arrival warnings have three limits.
   1. An interruption after acceptance can remove a kept message before Send saves its warning.
   2. The separate `once-receipt` query confirms acceptance but gives no arrival state.
   3. On macOS, a new command that mentions a Codex executable can cause an uncertain result without an interactive client.
 - Send checks the client again after daemon initialization, before the queue write.
-  The Codex hook checks after it reads the queue. A live `--no-daemon` client can receive messages through its hook.
-  Both hooks limit client checks to the first two seconds of the ten-second hook limit.
-  The final daemon check uses at most two seconds and reserves at least half the remaining time for transport.
-  After a disconnect, the message stays in the queue until a client returns.
+  The check takes at most two seconds and reserves at least half the remaining time for transport.
+- The `SessionStart` and `PostToolUse` hooks give the conversation its messages without a client check or an arrival warning.
+  A returning client receives saved messages at its first hook.
+  If Send saves a message after that hook or another delivery holds it then, the next retry handles it.
+  The usual retry intervals are 60 seconds, 120 seconds and then 240 seconds.
+  Each interval also has a limit of `session_batch_minutes` minutes.
 - Send uses `thread/queue/add` on the selected daemon. It reports `SENT` after the daemon accepts the message.
 
 ### Messages to the user

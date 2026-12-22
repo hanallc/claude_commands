@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, cast
 SCRIPTS = Path(__file__).resolve().parents[1]
 
 from scripts.direct import phase_paths  # noqa: E402
-from scripts.lib import operation_deadline, peer_reach, ssh_text, unit_runs  # noqa: E402
+from scripts.lib import peer_reach, ssh_text, unit_runs  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.herdr.place import HerdrPlace  # noqa: E402
 from scripts.message import codex_daemon  # noqa: E402
@@ -1551,21 +1551,7 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
     # Send uses the foreground pane when the daemon also lists its thread.
     pane_threads = {entry.thread.thread_id for entry in interactive.entries if isinstance(entry.thread, CodexThread)}
 
-    from scripts.herdr import pane_reader
-
-    @cache
-    def client_claims() -> tuple[dict[Path, dict[int, str]], list[str]]:
-        try:
-            with operation_deadline.within(codex_daemon.client_proof_deadline()):
-                claims = pane_reader.codex_process_scan().client_claims
-                operation_deadline.check()
-                return claims
-        except TimeoutError as error:
-            return {}, [str(error)]
-
-    def warn_client(reason: str) -> None:
-        warnings.append(CodexClientWarning(reason))
-
+    clients = cache(codex_daemon.scan_clients)
     codex_sessions: list[RosterEntry] = []
     for result in codex_daemon.read_daemons(environment):
         owner, daemon = result.owner, result.sessions
@@ -1577,10 +1563,15 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                    and (isinstance(participants, AllRosterSessions) or session.thread_id in participants.native_ids)]
         if not visible:
             continue
-        by_home, errors = client_claims()
-        clients = pane_reader.account_clients(owner.home, by_home.get(owner.home, {}), errors, warn_client)
-        if clients.claims.difference(session.thread_id for session in daemon):
-            warn_client(f"A Codex client in {owner.home} claims a thread outside the loaded list")
+        account_clients = clients().account(owner.home)
+
+        def reach(thread: str) -> Messageable | WaitingForCodexClient:
+            address = f"codex:{thread}"
+            arrival = account_clients.attachment(thread)
+            if isinstance(arrival, codex_daemon.UnknownClient):
+                warnings.append(CodexClientWarning(arrival.warning))
+            return WaitingForCodexClient(address) if arrival is codex_daemon.ClientPresence.ABSENT else Messageable(address)
+
         codex_sessions.extend(
             RosterEntry(
                 machine=machine,
@@ -1588,9 +1579,7 @@ def _read_local_roster(environment: Mapping[str, str], *, membership: staff.Staf
                 role="freestanding",
                 name=member.name if (member := membership.by_current_session(session.thread_id)) is not None else "",
                 status=session.status,
-                reach=(Messageable(f"codex:{session.thread_id}")
-                       if clients.attachment(session.thread_id) is not pane_reader.CodexAttachment.ABSENT
-                       else WaitingForCodexClient(f"codex:{session.thread_id}")),
+                reach=reach(session.thread_id),
                 cwd=session.cwd,
                 showrunner=NoShowrunner(),
                 director=NoDirector(),

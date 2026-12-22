@@ -560,31 +560,52 @@ def client_proof_deadline() -> float:
     return time.monotonic() + min(CLIENT_PROOF_SECONDS, operation_deadline.remaining() / 2)
 
 
-def client_attached(daemon: CodexDaemon, thread: str, *, hook: bool = False,
-                    deadline: float = math.inf) -> Arrival:
-    """Check the account again before a daemon write or a hook drain."""
+@dataclass(frozen=True)
+class AccountClients:
+    claims: frozenset[str]
+    problem: str
+
+    def attachment(self, thread: str) -> Arrival:
+        if thread in self.claims:
+            return ClientPresence.ATTACHED
+        if self.problem or self.claims:
+            return UnknownClient(self.problem or "The client can show another thread after launch.", f"codex:{thread}")
+        return ClientPresence.ABSENT
+
+
+@dataclass(frozen=True)
+class CodexClients:
+    by_home: dict[Path, dict[int, str]]
+    problems: list[str]
+
+    def account(self, home: Path) -> AccountClients:
+        try:
+            claims = frozenset(self.by_home.get(home.resolve(strict=True), {}).values())
+        except (OSError, ValueError) as error:
+            return AccountClients(frozenset(), f"Cannot check Codex account {home}: {error}")
+        if self.problems:
+            return AccountClients(claims, "Cannot check Codex clients: " + ", ".join(self.problems))
+        if "" in claims:
+            return AccountClients(claims, f"A Codex client in {home} has no thread claim")
+        return AccountClients(claims, "")
+
+
+def scan_clients(deadline: float = math.inf) -> CodexClients:
     from scripts.herdr import pane_reader
     from scripts.herdr.herdr_types import HerdrFailure
-
-    reasons: list[str] = []
 
     try:
         with operation_deadline.within(min(deadline, client_proof_deadline())):
             operation_deadline.check()
-            scan = pane_reader.codex_process_scan()
-            standalone = hook and pane_reader.standalone_hook_client(scan, daemon.home, thread)
-            by_home, errors = scan.client_claims
-            if not errors:
-                operation_deadline.check()
+            clients = CodexClients(*pane_reader.codex_process_scan().read_claims(for_delivery=True))
+            operation_deadline.check()
+            return clients
     except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError) as error:
-        return UnknownClient(f"Cannot check Codex clients: {error}", f"codex:{thread}")
-    if standalone:
-        return ClientPresence.ATTACHED
-    clients = pane_reader.account_clients(daemon.home, by_home.get(daemon.home, {}), errors, reasons.append)
-    state = clients.attachment(thread)
-    if state is pane_reader.CodexAttachment.UNKNOWN:
-        return UnknownClient(" ".join(reasons), f"codex:{thread}")
-    return ClientPresence.ATTACHED if state is pane_reader.CodexAttachment.ATTACHED else ClientPresence.ABSENT
+        return CodexClients({}, [str(error)])
+
+
+def client_attached(daemon: CodexDaemon, thread: str, *, deadline: float = math.inf) -> Arrival:
+    return scan_clients(deadline).account(daemon.home).attachment(thread)
 
 
 def queue(

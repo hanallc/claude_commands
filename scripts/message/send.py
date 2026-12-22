@@ -5284,7 +5284,6 @@ class CodexQueueOwner:
 @dataclass(frozen=True)
 class CodexHookContext:
     event: Literal["SessionStart", "PostToolUse"]
-    started: float
 
 
 class PendingTextFormat(Enum):
@@ -5508,8 +5507,6 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                         entry["socket_recovery"] = receipt
                         row = _new_queue_row(entry)
                     receipts[id(entry)] = receipt
-                elif matches and isinstance(output, CodexHookContext) and "kept_id" not in entry:
-                    receipts[id(entry)] = _socket_recovery_id(path, index, row)
                 identified.append(row)
                 if matches:
                     selected.append(entry)
@@ -5550,16 +5547,6 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             else:
                 unkeyed_or_legacy.append(entry)
         entries = sorted([*unkeyed_or_legacy, *newest.values()], key=lambda entry: entry["time"])
-        warning = ""
-        if rewrites and isinstance(output, CodexHookContext):
-            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-            daemon = codex_daemon.CodexDaemon(home, home / "app-server-control/app-server-control.sock")
-            state = codex_daemon.client_attached(daemon, own, hook=True,
-                                                 deadline=output.started + codex_daemon.CLIENT_PROOF_SECONDS)
-            if state is codex_daemon.ClientPresence.ABSENT:
-                return ""
-            if isinstance(state, codex_daemon.UnknownClient):
-                warning = state.warning
         if isinstance(hold, review_hold.DirectorPauseHold):
             held: list[review_hold.PauseHeldMessage] = []
             allowed: list[QueuedMessage] = []
@@ -5582,21 +5569,11 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             entries = allowed
         text = queued_text(entries)
         record_once_locked(entry["key"] for entry in entries if entry["key"] is not None and queued_once(entry))
-        sources: list[ArrivalSource] = []
         if emit and text:
             rendered = (json.dumps({"hookSpecificOutput": {"hookEventName": output.event, "additionalContext": text}})
                         if isinstance(output, CodexHookContext) else text)
             locks.close()
             print(rendered, flush=True)
-            if warning:
-                for entry in entries:
-                    if "kept_id" not in entry:
-                        entry["kept_id"] = receipts[id(entry)]
-                sources = arrival_sources(entries)
-                for source in sources:
-                    print(f"{source['sender']} ({source['native']}): {source['subject']}. {warning}", file=sys.stderr, flush=True)
-                if not sources:
-                    print(warning, file=sys.stderr, flush=True)
             _ = locks.enter_context(locked())
         for entry in entries:
             if (batch_key := entry["key"]) and batch_key.startswith("producer-batch:"):
@@ -5622,9 +5599,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                                                  ("delivered", "pending queue read or prior receipt"))
                     log_kept_locked(row.message, event, detail)
         _forget_kept_receipts_locked(sent_kept_receipts)
-    if sources and isinstance(output, CodexHookContext):
-        save_hook_notices(sources, warning, membership, output.started + 10)
-    return text
+        return text
 
 
 # ---------------------------------------------------------------------------
@@ -12128,50 +12103,6 @@ def arrival_notice(address: str, receipt: str, warning: str, subject: str) -> Me
     return Message(address, "send.py", "Delivery notice", warning + "\n" + subject,
                    "missing-recipient:arrival:" + receipt, once_per_key=True,
                    message_kind=review_hold.SessionMessageKind.ARRIVAL_WARNING)
-
-
-def save_hook_notices(sources: list[ArrivalSource], warning: str, membership: staff.StaffSnapshot, deadline: float) -> None:
-    """The release worker reads each row by stable recipient across all queue files."""
-    owners: set[staff.StaffId] = set()
-    notices: list[QueuedMessage] = []
-    try:
-        # Reserve the last second for the queue write and hook exit.
-        with operation_deadline.within(deadline - 1):
-            operation_deadline.check()
-            at = now()
-            retry_until = at.timestamp() + conf.read("send").number("session_batch_minutes") * 60
-            for source in sources:
-                operation_deadline.check()
-                if not (address := arrival_reader(source, membership)):
-                    continue
-                owners.add(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
-                message = arrival_notice(address, source["receipt"], warning, source["subject"])
-                entry = _queue_entry(message, "delivery notice", at)
-                entry["stable_recipient"] = address
-                entry["kept_after_busy"] = True
-                entry["kept_id"] = uuid.uuid4().hex
-                entry["kept_notice_at"] = retry_until
-                assert _has_message_key(entry)
-                entry["once_per_key"] = True
-                notices.append(entry)
-            if not notices:
-                return
-            path = queue_path(notices[0]["to"])
-            with review_hold.lock_message_state(STATE, timeout=0):
-                rows = _read_queue_rows(path)
-                keys = {row.message["key"] for row in rows if isinstance(row, ReadableQueueRow)}
-                for entry in notices:
-                    operation_deadline.check()
-                    if entry["key"] not in keys:
-                        _insert_queue_entry(rows, entry)
-                        keys.add(entry["key"])
-                operation_deadline.check()
-                _write_queue(path, rows)
-            for owner in owners:
-                operation_deadline.check()
-                review_hold.request_kept_delivery(owner)
-    except (OSError, ValueError, staff.StaffRefused, RecipientResolutionFailed, RuntimeError) as error:
-        print(f"Cannot save the arrival notices. {error}", file=sys.stderr)
 
 
 def warn_sources(sources: list[ArrivalSource], target: str, warning: str) -> bool:
