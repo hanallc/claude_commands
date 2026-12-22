@@ -380,16 +380,13 @@ class GateFolderGuardTests(unittest.TestCase):
             longest = max(len(os.fsencode(address)) + 1 for address in expected)
             self.assertLess(longest, 104)
 
-    def test_only_legacy_move_and_guest_isolation_name_the_old_roots(self) -> None:
+    def test_only_gate_storage_and_guest_isolation_name_the_old_roots(self) -> None:
         memory, gate_key, root_reader = _OLD_MEMORY_ROOT, _OLD_GATE_KEY, _OLD_ROOT_READER
         checkout = Path(__file__).resolve().parents[2]
-        # List 542 tip B removes these lines.
-        move_worker = {
+        gate_storage = {
             ("config/build_folders.conf", f"{gate_key}={memory}"),
             ("scripts/lib/build_folders.py", f"def {root_reader}() -> Path:"),
             ("scripts/lib/build_folders.py", f'return Path(folder_publication.folder_settings().text("{gate_key}"))'),
-            ("scripts/disks/cleanup_old_folders.py",
-             f"gate = build_folders.{root_reader}() if mode is CleanupMode.MOVE_GATE_GIT else gate_protection_root()"),
             ("scripts/disks/cleanup_old_folders.py",
              f'text = conf.read_or_repository("build_folders").value("{gate_key}", str, default="")'),
         }
@@ -424,8 +421,7 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lib/removal_bwrap_test_support.py",
              f'LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "{memory}", "/var/tmp"))'),
         }
-        # List 542 tip B removes these lines.
-        move_fixtures = {
+        cleanup_fixtures = {
             ("scripts/disks/test_cleanup_old_folders.py",
              r'f"roots.build={self.build}\n' + gate_key
              + r'={self.gate}\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n"'),
@@ -497,7 +493,7 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/worktree/test_worktrees.py",
              '+ f"' + gate_key + '={self.root / \'gate\'}\\n"'),
         }
-        allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
+        allowed = (gate_storage | guest_parent | guest_isolation | removal_isolation | cleanup_fixtures
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions | fixed_folders
                    | word_migration | gate_publication)
         self.assertCountEqual(old_root_references(checkout), allowed)
