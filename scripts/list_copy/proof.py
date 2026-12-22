@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import os
@@ -27,7 +28,7 @@ from scripts.list_copy import manifest
 from scripts.list_copy.box import HOME, INSTALLED, LIBRARY, REPORT
 from scripts.list_copy.inside import PageServer, ScriptedRole, answer_sends, box_browser, outbox, proof_roles
 from scripts.production import list_records, staff, the_list
-from scripts.review_links import page_frame, send_hold, workflow_page
+from scripts.review_links import image_store, page_frame, send_hold, workflow_page
 from scripts.review_links.browser_test_support import MarionetteFirefox
 
 UNIT_TOOL = INSTALLED / "scripts/production/update_registration.py"
@@ -139,6 +140,25 @@ class Operations:
         """Give the answers of the sends whose request holds the words."""
         return [line["answer"] for line in outbox() if line["program"] == "send"
                 and words in line["text"] + "\n".join(line["arguments"])]
+
+    def stores(self) -> None:
+        with self.checks.step("store: commit in hanadocs"):
+            git = ["git", "-C", str(HOME / "rust/hanadocs"), "-c", "user.name=copy", "-c", "user.email=copy@localhost"]
+            result = subprocess.run([*git, "commit", "--allow-empty", "--only", "-m", self.marker],
+                                    capture_output=True, text=True, check=False)
+            need(result.returncode == 0, result.stderr or result.stdout)
+            log = subprocess.run([*git, "log", "-1", "--format=%s"], capture_output=True, text=True, check=True)
+            need(log.stdout.strip() == self.marker, "Git did not save the marker")
+        with self.checks.step("store: publish a picture"):
+            picture = REPORT / f"{self.marker}.png"
+            pixel = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            _ = picture.write_bytes(pixel)
+            images = image_store.images_root(PAGE_ROOT)
+            folder = images / image_store.register_file(picture, images, title=self.marker)["id"]
+            saved = image_store.read_record(folder)
+            need(saved["title"] == self.marker and (folder / saved["file"]).read_bytes() == pixel,
+                 "The picture or its marker changed")
 
     def tools(self) -> None:
         """Run each List command that an agent runs."""
@@ -490,8 +510,22 @@ def writable_mounts() -> list[str]:
     for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
         before, _, after = line.partition(" - ")
         fields = before.split()
-        if after.split()[0] not in private and not fields[4].startswith("/dev/") and "rw" in fields[5].split(",") and "ro" not in fields[5].split(","):
-            found.append(f"{fields[3]} at {fields[4]}")
+        filesystem, _, options = after.split(maxsplit=2)
+        flags = fields[5].split(",")
+        if filesystem in private or "rw" not in flags or "ro" in flags:
+            continue
+        if filesystem != "overlay" and fields[4].startswith("/dev/"):
+            continue
+        source = fields[3]
+        if filesystem == "overlay":
+            source = next((option.removeprefix("upperdir=") for option in options.split(",")
+                           if option.startswith("upperdir=")), "")
+            if source.startswith("/oldroot/"):
+                source = source.removeprefix("/oldroot")
+            source = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), source)
+            found.append(f"{source or 'unknown write folder'} at {fields[4]} (overlay)")
+        else:
+            found.append(f"{source} at {fields[4]}")
     return found
 
 
@@ -502,7 +536,7 @@ def main() -> int:
     producer, member = proof_roles()
     operations = Operations(checks, request["marker"], producer, member)
     try:
-        for group in (operations.tools, operations.scheduled, operations.pages):
+        for group in (operations.stores, operations.tools, operations.scheduled, operations.pages):
             with checks.step(f"{group.__name__}: finish"):
                 group()
         escapes(checks, request, settings)
