@@ -69,8 +69,8 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-The reader skips the record for a version 10 entry with the current record stamp.
-For versions 6 through 9 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
+The reader skips the record for a version 11 entry with the current record stamp.
+For versions 6 through 10 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
 The first scan reads each older record once.
 It rebuilds rows with asks, feedback or possible escaped fields.
 It can reuse a matching version 8 or older entry only if the record rules out a design, a `not_before` time and a Question.
@@ -649,6 +649,7 @@ The same write records the first step.
 A tool calls `the_list.record_step` with a `StepStarted` event.
 For a retry, the tool uses the same event ID and start time.
 The List checks the ID and saves a new event under one write lock.
+It saves nothing if the item is not Working or if the event names a different Working count.
 The step leaves the unread mark unchanged and sends no message.
 The old model keeps the count and adds no step events.
 
@@ -913,7 +914,7 @@ It also returns to `writing` if the current count includes `writing`, `reviewing
 The `proving` step alone does not indicate code work.
 Other Tasks return to `task_working`.
 A return from a later step starts a new count.
-If the item already shows the return step, the answer keeps the count and adds no step.
+If the item already shows the return step or `design`, the answer keeps the count and adds no step.
 
 The related item keeps the owner and producer. It names nate as requester and skips New.
 Its description holds the original words. Its status names the item and question that led to it.
@@ -952,7 +953,9 @@ Closing the Plan leaves its items unchanged.
 
 The index stores the shown step, the parent Plan number, the delivery history flag and the Plan approval flag.
 The delivery flag is true only if the item names a Plan and reached Delivered at least once.
-The approval flag records whether the log contains a Plan approval.
+The approval flag is true for a Plan in each state except New and Closed.
+For a New Plan, the log must contain a Plan approval.
+For a Closed Plan, the log must contain an approval or an earlier state other than New and Closed.
 `plan_state.counted` can use these summaries without reading the item logs.
 
 ## Plan approval
