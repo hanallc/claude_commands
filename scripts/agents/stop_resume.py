@@ -1906,7 +1906,7 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                     if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == operation:
                         if not moves.finish_member_move(row.id, admitted):
                             return ProfileSwitchPending("the profile move claim changed before completion")
-                _finish_profile_panes(journal, herdr.Herdr(herdr.shared_session()))
+                _finish_profile_panes(journal)
                 if journal.step is ProfileSwitchStep.ROLLED_BACK:
                     return ProfileSwitchRolledBack(current, journal.reason)
                 return ProfileSwitchConfirmed(current)
@@ -2024,7 +2024,12 @@ def _profile_source_pane(source: StaffRow, record: StaffSnapshot) -> ProfileSwit
 
     try:
         client = herdr.Herdr(herdr.shared_session())
-        matches = client.scan_row_panes(record, client.listed("pane")).found.get(source.id, [])
+        panes = client.listed("pane")
+        matches = client.scan_row_panes(record, panes).found.get(source.id, [])
+        if len(matches) != 1:
+            entries = pane_launch.read_valid_entries(pane_launch.record_directory() / f"{client.session}.json")
+            recorded = {key for key, entry in entries.items() if pane_launch.reference_id(entry) == source.id}
+            matches = [pane for pane in panes if pane.get("pane_id") in recorded]
         if len(matches) != 1:
             raise ValueError("no unique source pane")
         pane = matches[0]
@@ -2035,17 +2040,27 @@ def _profile_source_pane(source: StaffRow, record: StaffSnapshot) -> ProfileSwit
         return NoSourcePane.UNSAVED
 
 
-def _finish_profile_panes(journal: ProfileSwitchJournal, client: herdr.Herdr) -> None:
+def _finish_profile_panes(journal: ProfileSwitchJournal) -> None:
     """Name the current pane and close only the previous terminals."""
     from scripts.agents.restart import ProfileSwitchPane
 
     member = journal.source.id
     try:
-        _ = client.retitle_row(member)
+        client = herdr.Herdr(herdr.shared_session())
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"anomaly: {member}: cannot open Herdr: {error}", file=sys.stderr)
+        return
+
+    current = journal.rollback_pane or journal.pane
+    session = journal.rollback_herdr_session if journal.rollback_pane else journal.herdr_session
+    terminal = journal.rollback_terminal if journal.rollback_pane else journal.terminal_id
+    try:
+        if session and session != client.session:
+            raise ValueError("the Herdr session changed")
+        _ = client.retitle_row(member, known=herdr.ExistingPane(current, terminal))
     except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
         print(f"anomaly: {member}: cannot set the tab title: {error}", file=sys.stderr)
 
-    current = journal.rollback_pane or journal.pane
     path = pane_launch.record_directory() / f"{client.session}.json"
     try:
         entries = pane_launch.read_valid_entries(path)
@@ -2056,16 +2071,6 @@ def _finish_profile_panes(journal: ProfileSwitchJournal, client: herdr.Herdr) ->
     targets: list[ProfileSwitchPane] = []
     if isinstance(journal.source_pane, ProfileSwitchPane):
         targets.append(journal.source_pane)
-    else:
-        for pane, entry in entries.items():
-            if pane in (current, journal.pane) or not entry.get("ended") or pane_launch.reference_id(entry) != member:
-                continue
-            try:
-                row = client.pane_row(pane)
-                terminal = "" if isinstance(row, pane_reader.NoPane) else row.get("terminal_id", "")
-                targets.append(ProfileSwitchPane(client.session, pane, terminal))
-            except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-                print(f"anomaly: {member}: cannot verify {pane}: {error}", file=sys.stderr)
     if journal.rollback_pane and journal.pane:
         targets.append(ProfileSwitchPane(journal.herdr_session, journal.pane, journal.terminal_id))
 
@@ -2076,8 +2081,6 @@ def _finish_profile_panes(journal: ProfileSwitchJournal, client: herdr.Herdr) ->
             if target.session != client.session:
                 raise ValueError("the Herdr session changed")
             saved = entries.get(target.pane)
-            if saved is not None and pane_launch.reference_id(saved) != member:
-                raise ValueError("another member owns this pane")
             if client.close_empty_shell_pane(target.pane, terminal=target.terminal) and saved is not None:
                 pane_launch.retire_launch(path, target.pane, saved)
         except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
@@ -2191,7 +2194,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                                               journal.started, client)
         if isinstance(outcome, herdr.PromptNotSubmitted):
             return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
-        _finish_profile_panes(journal, client)
+        _finish_profile_panes(journal)
         shutdown_record.forget_moved(published.id)
         replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED).save(path)
         if not retain_claim and not moves.finish_member_move(row.id, claim):
@@ -2312,7 +2315,7 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
                                           journal.started, client)
     if isinstance(outcome, herdr.PromptNotSubmitted):
         return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
-    _finish_profile_panes(journal, client)
+    _finish_profile_panes(journal)
     shutdown_record.forget_moved(published.id)
     replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1, destination=recovered.identity).save(path)
     if not retain_claim and not moves.finish_member_move(source.id, claim):

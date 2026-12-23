@@ -726,13 +726,17 @@ A completed recovery rerun restores the workers again.
 ### Pane closure after a stop
 
 Before a profile switch stops the source, it saves the Herdr session, pane ID, and terminal ID when it can identify the pane.
-Without a saved source pane, the switch uses the member’s ended launch records.
+If the native scan cannot identify one pane, the switch checks the member’s launch records, including ended records.
+It saves the terminal if exactly one recorded pane exists in Herdr.
+A retry closes only panes with saved terminal IDs.
 After the continuation succeeds, Herdr sets the tab title to the member name.
+The saved terminal identifies a new pane with a temporary title even when the native ID is unavailable.
 Workers keep their worker pane names.
 A saved terminal ID permits closure even if the switch cannot read the launch record.
 If the source resumes after a failed switch, the switch also closes the failed destination pane.
 Herdr keeps the other panes in a shared tab.
 Closure requires the same terminal, an idle shell without children, and an empty prompt.
+Herdr refuses continuation prompts that contain `>`.
 A retry repeats the title and closure checks without changing the confirmed result.
 
 Producer retirement and transfer wait for the shell to take the foreground before Herdr checks the close target.

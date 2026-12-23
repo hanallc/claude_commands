@@ -2681,7 +2681,7 @@ class Herdr(pane_reader.HerdrReader):
                 run.reported.add(notice)
 
     @pane_evidence_run()
-    def retitle_row(self, row_id: str) -> bool:
+    def retitle_row(self, row_id: str, *, known: ExistingPane | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> bool:
         """Set each proved pane's title from its row."""
         record = _tab_staff()
         row = record.by_id(staff.StaffId(row_id))
@@ -2692,8 +2692,15 @@ class Herdr(pane_reader.HerdrReader):
             agent_name = cast(Callable[[staff.StaffRow, str], str], import_module("scripts.herdr.worker_panes").agent_name)
             title = agent_name(record.rows_by_id[cast(staff.ReportsTo, row.parent).id], row.name)
         with _LayoutLock(self.session):
-            scan = self.scan_row_panes(record, self.listed("pane"))
+            panes = self.listed("pane")
+            scan = self.scan_row_panes(record, panes)
             matches = scan.found.get(row.id, [])
+            if isinstance(known, ExistingPane):
+                saved = next((pane for pane in panes if pane.get("pane_id") == known.pane), None)
+                if saved is None or not known.terminal or saved.get("terminal_id") != known.terminal:
+                    raise HerdrFailure(f"{known.pane}: the saved terminal changed or is absent")
+                if saved not in matches and str(saved.get("label")).startswith(f"{row.name} profile "):
+                    matches = [*matches, saved]
             changed = any([self._retitle(pane, title, tab=base_kind(row.kind) != "worker") for pane in matches])
             if changed:
                 if base_kind(row.kind) != "worker":
@@ -2893,7 +2900,7 @@ class Herdr(pane_reader.HerdrReader):
                 raise HerdrFailure("the terminal changed or has no ID")
             screen = self.read(pane, 10, joined=True, ansi=False)
             prompt = screen.rstrip().split("\n")[-1]
-            if not re.fullmatch(r"[^%$#❯]*[%$#❯]", prompt):
+            if not re.fullmatch(r"[^>%$#❯]*[%$#❯]", prompt):
                 raise HerdrFailure("the screen has no empty prompt")
             return self.close_tab_confirmed(pane, terminal=terminal)
         except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:

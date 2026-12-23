@@ -5909,6 +5909,14 @@ class StopResumeTests(unittest.TestCase):
                     assert isinstance(result, stop_resume.ProfileSwitchConfirmed), result
                     self.assertEqual([row["pane_id"] for row in self.client.rows], panes)
                     self.assertEqual(self.tab_titles[pane + ":tab"], member.name)
+                    if not shell:
+                        at_shell.return_value = True
+                        with patch.dict(self.client.rows[0], terminal_id="replacement"):
+                            repeated = stop_resume.switch_profile(result.member, staff.authority_snapshot(), target,
+                                account.label, operation, "fixture revision", original, publish_profile=lambda: None,
+                                verify_profile=lambda: None, restore_profile=lambda: self.fail("Switch rolled back."))
+                            self.assertEqual(repeated, result)
+                            self.assertEqual([row["pane_id"] for row in self.client.rows], panes)
         closed.assert_called_once_with(old)
         self.assertEqual(prompts, ["Fixture first turn."])
         records = pane_record.read(self.client.session)
@@ -5957,7 +5965,7 @@ class StopResumeTests(unittest.TestCase):
             return stop_resume.switch_profile(row, record, target, account.label, operation, "fixture revision", original,
                 publish_profile=lambda: None, verify_profile=lambda: None, restore_profile=lambda: self.fail("Switch rolled back."))
 
-        with (peer.connected((member,)),
+        with (self.profile_pane_sessions(), peer.connected((member,)),
               patch.object(accounts, "check_profile_switch_account", return_value=account),
               patch.object(restart, "profile_switch_pane", side_effect=open_pane) as opened,
               patch.object(stop_resume.ProfileSwitchJournal, "save", new=interrupt),
@@ -5967,7 +5975,14 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, member).pane, "")
             self.assertEqual(peer.started, [])
             with patch.object(self.client, "command_terminal", side_effect=AssertionError("Retry selected a new terminal.")):
-                self.assertIsInstance(switch(), stop_resume.ProfileSwitchConfirmed)
+                confirmed = switch()
+                self.assertIsInstance(confirmed, stop_resume.ProfileSwitchConfirmed)
+            self.assertEqual(self.tab_titles[pane + ":tab"], member.name)
+            errors = io.StringIO()
+            with patch.object(herdr, "Herdr", side_effect=herdr_types.HerdrFailure("unavailable")), redirect_stderr(errors):
+                self.assertEqual(switch(), confirmed)
+            self.assertEqual(len(errors.getvalue().splitlines()), 1)
+            self.assertIn("cannot open Herdr", errors.getvalue())
         opened.assert_called_once()
         closed.assert_not_called()
         self.assertEqual(peer.stopped, [member.current_session])
@@ -6131,6 +6146,11 @@ class StopResumeTests(unittest.TestCase):
                 self.assertTrue(destination_running)
                 self.assertIsNone(staff.by_current_session(failed_destination))
                 events.append("stop destination")
+                if failure == "profile-mismatch":
+                    failed = pane_record.launch("w1:p6", native, str(self.root),
+                                                {"CODEX_HOME": str(self.root / ".codex1")}, ["codex"], kind="codex")
+                    pane_record.write(self.client.session, failed)
+                    self.assertEqual(pane_launch.reference_id(pane_record.read(self.client.session)["w1:p6"]), native)
                 destination_running = False
                 return stop_resume.Stopped(native, 124)
             self.assertEqual((native, kind), (member.current_session, "claude"))
@@ -6314,6 +6334,9 @@ class StopResumeTests(unittest.TestCase):
                 self.assertIn("Fixture destination remained at its shell.", result.reason)
             if rejected_profile:
                 self.assertIn(rejection_reasons[failure], result.reason)
+            if failure == "profile-mismatch":
+                self.assertNotIn("w1:p6", [row["pane_id"] for row in self.client.rows])
+                self.assertNotIn("w1:p6", pane_record.read(self.client.session))
             self.assertEqual(switch(), result)
             if old_pane:
                 self.assertEqual(self.tab_titles["w1:t9"], member.name)

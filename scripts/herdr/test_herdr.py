@@ -5594,6 +5594,7 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
     def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
         for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
                              ("replacement", "shell%"), ("typed", "shell% echo $"),
+                             ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
                              ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
             with self.subTest(case=case), self.retained() as (client, path, entry):
                 listing = self.listing()
