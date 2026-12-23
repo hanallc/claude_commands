@@ -2311,6 +2311,23 @@ print('two homes isolated; recorder lock retained; caller restored')
         body = f"Go.\nSender native id: codex:{supplier.current_session}\nSent: 02:14 +07"
         self.assert_supplier_finished(name, session, self.relay_prompt(body))
 
+    def test_a_wait_on_a_codex_showrunner_or_member_names_the_supplier(self) -> None:
+        name = "codex-showrunner-wait"
+        session = self.covered_wait_phase(name, unit_owned=True)
+        self.enterContext(patch.dict(os.environ, {"HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
+                                                  "UNIT_NOW_EPOCH": "1020", "UNIT_SYNC_WRITES": "0"}))
+        showrunner = fixture_member("showrunner", name="reservation")
+        _ = staff.set_home(showrunner.id, staff.SessionHome(self.root / ".codex2"))
+        with patch("scripts.message.sessions.live_sessions", return_value=[]):
+            self.assertTrue(progress_history.record_turn_wait(
+                session, "director", "Report sent.\n\n— blocked: waiting on the showrunner for the checkpoint"))
+            for alias in ("showrunner:reservation", showrunner.id, f"session:{showrunner.current_session}"):
+                with self.subTest(alias=alias):
+                    self.assertEqual(progress_history._supplier_address(alias),  # pyright: ignore[reportPrivateUsage]
+                                     progress_history.NamedSupplier(f"codex:{showrunner.current_session}"))
+        marker = cast(dict[str, object], json.loads((session / "turn_wait.json").read_text()))
+        self.assertEqual(marker["wait_kind"], "WaitingForSupplier")
+
     def test_claude_notice_preserves_postmaster_proof(self) -> None:
         name = "claude-postmaster"
         session, _, prompt = self.forwarded_supplier_wait(name, showrunner_wait=True)
