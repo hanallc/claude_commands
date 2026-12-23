@@ -442,7 +442,7 @@ SECTIONS: tuple[Section, ...] = (
               "A save succeeds on that page or all failed sources load, disappear or leave Review", "scripts/review_links/review_save_bug.py"),
         Alert(81, "Console down", "The console does not answer or cannot save",
               (_seconds("review_links", "console_down.alert_after_seconds"),),
-              ConfigText("review_links", "console_down.alert_recipient"), _fixed("Once for each outage"),
+              DutyRoute("review_links", "console_down.alert_recipient"), _fixed("Once for each outage"),
               "The console answers", "scripts/review_links/console_watch.py"),
         Alert(43, "Production backup", "The production backup fails", NONE,
               DutyRoute("production_backup", "failure_alert_recipient"), _fixed("Every 24 h"),
