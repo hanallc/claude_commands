@@ -368,9 +368,7 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
     from scripts.agents.launch_names import LaunchNames
 
     name = LaunchNames.read().name(session_id, child.name)
-    if isinstance(mode, staff.NoCodeMode):
-        arguments.extend(["--remote-control", name])
-    arguments.extend(["-n", name,
+    arguments.extend([*code_mode.launch_form(mode, name, remote_control=True),
                       *models_registry.compact_window_arguments("showrunner", configuration=configuration,
                           instance=child.name),
                       "--settings", '{"disableAgentView": true}'])
@@ -611,7 +609,7 @@ def _main(argv: list[str], parent_source: Parent) -> int:
     def published(transcript: herdr.SessionTranscript) -> None:
         nonlocal codex_receipt
         if family == "claude":
-            add_unit.prove_claude_director(transcript, profile.settings, 90, bridge=isinstance(mode, staff.NoCodeMode))
+            add_unit.prove_claude_director(transcript, profile.settings, 90, bridge=True)
         native = staff.native_id(transcript.session_id)
         existing = staff.initial_snapshot().by_current_session(native)
         if existing is None and isinstance(saved, completion_receipt.OwnedReceipt):

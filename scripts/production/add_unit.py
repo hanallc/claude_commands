@@ -1660,8 +1660,7 @@ def codex_opening_receipt(transcript: herdr.SessionTranscript, text: str, at: da
 def require_claude_director(request: UnitLaunch, transcript: herdr.SessionTranscript,
                             settings: models_registry.LaunchSettings) -> None:
     """Require the Claude bridge and native profile before publishing the owner."""
-    bridge = (isinstance(request.code_mode, staff.NoCodeMode)
-              and isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch))
+    bridge = isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)
     prove_claude_director(transcript, settings, request.timeout, bridge=bridge)
 
 
@@ -1909,13 +1908,11 @@ def launch_session(
     saved_name = request.identity.session
     session_name = LaunchNames.read().name(session_id, saved_name)
     if isinstance(request.code_mode, staff.CodeMode):
-        # Code Mode has no remote control, so the session keeps only its name.
         environment = code_mode.launch_environment(request.code_mode, environment)
         code_mode.ensure_launch(environment)
-    elif (isinstance(intent, member_launch.NoUnitLaunchIntent)
-          or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch)):
-        arguments.extend(["--remote-control", session_name])
-    arguments.extend(["-n", session_name, "--settings", '{"disableAgentView": true}'])
+    remote_control = (isinstance(intent, member_launch.NoUnitLaunchIntent)
+                      or isinstance(read_pilot_approval(launch_intent_path(request)), NoPilotLaunch))
+    arguments.extend([*code_mode.launch_form(request.code_mode, session_name, remote_control=remote_control), "--settings", '{"disableAgentView": true}'])
     timeout_ms = int(request.timeout * 1000)
     pending = request.opening
     pending.parent.mkdir(parents=True, exist_ok=True)
@@ -3403,7 +3400,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                     _clear_unit_intent(request.production, request.unit_id)
                 print(f"attached {handoff.session_id} as {request.identity.unit}: one process, pid {pid}")
                 return 0
-            if isinstance(intent, member_launch.NoUnitLaunchIntent) and isinstance(request.code_mode, staff.NoCodeMode):
+            if isinstance(intent, member_launch.NoUnitLaunchIntent):
                 _ = wait_for_remote_control(request)
             record(request)
             if isinstance(intent, member_launch.UnitLaunchIntent):

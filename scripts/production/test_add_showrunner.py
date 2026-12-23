@@ -818,7 +818,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         started, = self.claude_arguments()
         self.assertEqual(UUID(started[1]).version, 4)
         self.assertEqual(started, ["--session-id", started[1], "--model", "opus", "--effort", "high",
-            "--remote-control", "kid", "-n", "kid", "--settings", '{"disableAgentView": true}'])
+            "-n", "kid", "--remote-control", "kid", "--settings", '{"disableAgentView": true}'])
         self.assertEqual([row for row in calls if row[2:4] == ["agent", "prompt"]], [[
             "--session", "agents", "agent", "prompt", "w1:p1", f"/showrunner:produce {self.doc('kid')}"]])
 
@@ -831,7 +831,7 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         result = self.run_command("kid", subprocess_cli=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         started, = self.claude_arguments()
-        self.assertNotIn("--remote-control", started)
+        self.assertEqual(started[started.index("--remote-control") + 1], "kid")
         self.assertIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1", self.opened())
         with patch.dict(os.environ, self.env):
             row = next(row for row in staff.find(kind="showrunner") if row.name == "kid")

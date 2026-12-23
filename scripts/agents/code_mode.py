@@ -202,9 +202,9 @@ def launch_environment(mode: staff.CodeMode | staff.NoCodeMode, environment: Map
 
 
 def launch_form(mode: staff.CodeMode | staff.NoCodeMode, name: str, *, remote_control: bool) -> list[str]:
-    """Build Claude's name and Remote Control arguments."""
+    """Build Claude's name and Remote Control arguments. Code Mode always has Remote Control."""
     arguments = ["-n", name] if name else []
-    if isinstance(mode, staff.NoCodeMode) and remote_control:
+    if isinstance(mode, staff.CodeMode) or remote_control:
         arguments.extend(("--remote-control", name) if name else ("--remote-control",))
     return arguments
 

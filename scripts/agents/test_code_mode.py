@@ -114,11 +114,12 @@ class CodeModeTests(unittest.TestCase):
         self.assertEqual(environment, {"FIXTURE": "kept"})
         self.assertEqual(enabled[code_mode.CODE_MODE_ENV], "1")
 
-    def test_launch_form_keeps_the_name_and_limits_remote_control_to_normal_mode(self) -> None:
-        self.assertEqual(code_mode.launch_form(staff.CodeMode(), "fixture", remote_control=True),
-                         ["-n", "fixture"])
-        self.assertEqual(code_mode.launch_form(staff.NoCodeMode(), "fixture", remote_control=True),
-                         ["-n", "fixture", "--remote-control", "fixture"])
+    def test_code_mode_always_has_remote_control(self) -> None:
+        for mode, requested, remote_control in ((staff.CodeMode(), True, True), (staff.CodeMode(), False, True),
+                                                (staff.NoCodeMode(), True, True), (staff.NoCodeMode(), False, False)):
+            with self.subTest(mode=mode, requested=requested):
+                self.assertEqual(code_mode.launch_form(mode, "fixture", remote_control=requested),
+                                 ["-n", "fixture", *(["--remote-control", "fixture"] if remote_control else [])])
 
     def test_start_screen_keys_keep_other_account_settings(self) -> None:
         path = self.home / ".claude.json"
