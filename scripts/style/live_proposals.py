@@ -1,7 +1,8 @@
 """Give cargo style the live proposals when the List holds them."""
 
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from enum import Enum
+from pathlib import Path
 from typing import Final, TypedDict
 
 from scripts.production import proposal_issue
@@ -32,12 +33,23 @@ def supplied(issue: Issue) -> SuppliedProposal:
     return {"fields": {name: issue.fields[name] for name in FIELDS if name in issue.fields}, "body": issue.value("body")}
 
 
-def live_proposals() -> LiveProposals:
-    """Read each style proposal of the List by the path that the ledger keeps for it."""
+def _from_list(read: Callable[[], Mapping[str, SuppliedProposal]]) -> LiveProposals:
     while proposal_issue.moved():
-        proposals = {str(issue.path): supplied(issue) for issue, _, _ in proposal_issue.proposal_sources(naming=(RULE_FIELD,))
-                     if issue.value(RULE_FIELD)}
+        proposals = read()
         # A route change during the read makes these records a mixed state.
         if proposal_issue.moved():
             return proposals
     return ProposalFiles.LIVE
+
+
+def live_proposals() -> LiveProposals:
+    """Read each style proposal of the List by the path that the ledger keeps for it."""
+    return _from_list(lambda: {
+        str(issue.path): supplied(issue) for issue, _, _ in proposal_issue.proposal_sources(naming=(RULE_FIELD,))
+        if issue.value(RULE_FIELD)})
+
+
+def named_proposals(issues: Iterable[Path]) -> LiveProposals:
+    """Read only the proposals at these ledger paths."""
+    paths = tuple(issues)
+    return _from_list(lambda: {str(path): supplied(proposal_issue.read_proposal(path)) for path in paths})

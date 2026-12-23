@@ -59,7 +59,7 @@ from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingE
 from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
-from scripts.style.live_proposals import supplied
+from scripts.style.live_proposals import ProposalFiles, named_proposals
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
 from scripts.style import approved_renames
 from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, ApprovedRename, BindingProof, BindingRename, FileRename, Folder, MissingFile,
@@ -5638,12 +5638,15 @@ class Ledger:
 
     def _rust_release(self, id: str, operation: str, **inputs: object) -> tuple[BulkRefusal, ...]:
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
+        keeps_decisions = operation == "ticket_refuse" or inputs.get("keep_decisions") is True
 
         def release() -> tuple[BulkRefusal, ...]:
-            if proposal_issue.moved():
-                inputs["proposals"] = {str(issue): supplied(proposal_issue.read_proposal(issue))
-                                       for issue in self.ticket_proposals(id)}
-            reply = self._proof_read(operation, id=id, policy=str(policy), **inputs)
+            request = dict(inputs)
+            if keeps_decisions:
+                proposals = named_proposals(self.ticket_proposals(id))
+                if proposals is not ProposalFiles.LIVE:
+                    request["proposals"] = proposals
+            reply = self._proof_read(operation, id=id, policy=str(policy), **request)
             with self._proof_write():
                 if reply["revision"] != self.revision():
                     raise ChangedBeforeLock(f"{id}: the ticket changed before release")
