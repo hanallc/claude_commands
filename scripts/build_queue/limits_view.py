@@ -141,7 +141,7 @@ LANE_SETTINGS_DOCUMENT = "build_targets"
 REPOSITORY_LANE_TARGETS = {"natedev": "natedev", "mac": "mac", "mac_linux": "mac-linux"}
 HANA_GPU_TESTS = "hana GPU tests"
 CLOUD_GATE_REPOSITORY = records.CLOUD_GATE_REPOSITORY
-LANE_TARGETS = ("hana-gpu", "natedev", "mac", "mac-linux", "claude-aws")
+LANE_TARGETS = ("hana-gpu", "natedev", "mac", "mac-linux", "cargo-aws", "claude-aws")
 
 
 @dataclass(frozen=True)
@@ -229,6 +229,7 @@ def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
     cells["natedev"].append((HANA_GPU_TESTS, "lanes.natedev.hana.gpu_tests"))
     cells["aws"] = [(CLOUD_GATE_REPOSITORY, "lanes.claude-aws.claude_commands"),
                     (HANA_GPU_TESTS, "lanes.hana-gpu.hana.gpu_tests")]
+    cells["cargo-aws"] = [("cargo-liner", "lanes.cargo-aws.cargo-liner")]
     for machine, rows in cells.items():
         for name, key in rows:
             entry = entries.get(key)
@@ -239,7 +240,7 @@ def lane_settings(config: conf.ConfigRead) -> dict[str, dict[str, LaneSetting]]:
                 continue
             bounds = re.fullmatch(r"# whole:\s*([+-]?[0-9]+)?\s*\.\.\s*([+-]?[0-9]+)?", entry.limit)
             low, high = bounds.groups() if bounds else (None, None)
-            settings[machine][name] = LaneSetting(key, live.value, str(max(0, int(low or "0"))), high)
+            settings.setdefault(machine, {})[name] = LaneSetting(key, live.value, str(max(0, int(low or "0"))), high)
     return settings
 
 
@@ -309,6 +310,7 @@ class RepositoryRow:
     aws: Cell = field(default_factory=Cell)
     mac_linux: Cell = field(default_factory=Cell)
     hana_gpu: Cell = field(default_factory=Cell)
+    cargo_aws: Cell = field(default_factory=Cell)
 
 
 @dataclass(frozen=True)
@@ -337,6 +339,7 @@ class BuildLimits:
     words: Mapping[str, str] = field(default_factory=lambda: PAGE_WORDS)
     mac_linux: MachineLimits | None = None
     hana_gpu: MachineLimits | None = None
+    cargo_aws: MachineLimits | None = None
     lane_settings: Mapping[str, Mapping[str, LaneSetting]] = field(default_factory=dict[str, dict[str, LaneSetting]])
     lane_read_at: float = 0.0
     aws_hana_gpu: Cell | None = None
@@ -537,6 +540,7 @@ class Background:
     origins: Origins = field(default_factory=Origins)
     guest_lanes: int | ReadingState = ReadingState.OMITTED
     hana_gpu: HanaGpuCapacity | ReadingState = ReadingState.OMITTED
+    cargo_claims: int | ReadingState = ReadingState.OMITTED
 
 
 @dataclass(frozen=True)
@@ -544,6 +548,7 @@ class AwsRoutes:
     read: RoutesRead | Literal[ReadingState.UNAVAILABLE] = RoutesRead()
     targets: frozenset[str] = field(default_factory=frozenset[str])
     gpu: HanaGpuCapacity | ReadingState = ReadingState.OMITTED
+    cargo_claims: int | ReadingState = ReadingState.OMITTED
 
 
 def aws_routes() -> AwsRoutes | ReadingState:
@@ -587,7 +592,15 @@ def aws_routes() -> AwsRoutes | ReadingState:
                 gpu = HanaGpuCapacity(limit, occupancy, parent_lane_closed=parent_lane_closed)
         except (OSError, ValueError, KeyError):
             route_read_failed = True
-    return AwsRoutes(ReadingState.UNAVAILABLE if route_read_failed else RoutesRead(), frozenset(aws), gpu)
+    cargo_claims: int | ReadingState = ReadingState.OMITTED
+    if "cargo-aws" in target_switches(settings):
+        # A claim can still hold a place after the target leaves the registry.
+        paths = claim_state.StatePaths(target_config.ssh_target_state_directory("cargo-aws"), "cargo-aws", platform="linux")
+        try:
+            cargo_claims = len(gpu_trial_records.read_live_gpu_claims(paths))
+        except (OSError, claim_state.StateReadError):
+            cargo_claims = ReadingState.UNAVAILABLE
+    return AwsRoutes(ReadingState.UNAVAILABLE if route_read_failed else RoutesRead(), frozenset(aws), gpu, cargo_claims)
 
 
 def spending(now: float) -> Metric:
@@ -635,7 +648,8 @@ def background(repository_keys: frozenset[str] | ReadingState, money: Metric | R
     spend_metric = Metric("money", None, None, "USD", unreadable=money is ReadingState.UNAVAILABLE)
     return Background(repository_keys, spend_metric if isinstance(money, ReadingState) else money,
                       cloud_slots, read, aws.targets,
-                      Origins() if isinstance(origins, ReadingState) else origins, guest_lanes, hana_gpu=aws.gpu)
+                      Origins() if isinstance(origins, ReadingState) else origins, guest_lanes,
+                      hana_gpu=aws.gpu, cargo_claims=aws.cargo_claims)
 
 
 def background_once(now: float, reading: records.QueueRead) -> Background:
@@ -1060,6 +1074,18 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     hana_gpu_waits: WaitGroups = {}
     aws_hana_gpu_waits: WaitGroups = {}
     hana_target_waits: WaitGroups = {}
+    cargo_waits: WaitGroups = {}
+    separate_cargo = "cargo-aws" in table.switches
+    if separate_cargo and "cargo-liner" in rows:
+        cargo = rows["cargo-liner"].cargo_aws
+        quota = table.quotas.get("cargo-aws", {}).get("cargo-liner")
+        if quota is not None:
+            cargo.limit = int(quota)
+            cargo.policy = CellPolicy.CONFIGURED
+        if isinstance(saved.cargo_claims, int):
+            cargo.used = saved.cargo_claims
+        elif saved.cargo_claims is ReadingState.UNAVAILABLE or saved.routes is ReadingState.UNAVAILABLE:
+            cargo.note = PAGE_WORDS["not_available"]
     mac_waits: WaitGroups = {}
     mac_linux_waits: WaitGroups = {}
     aws_waits: WaitGroups = {}
@@ -1082,6 +1108,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
     def remote_wait(machine: str, name: str | RepositoryRowMatch, step: str, *, scaler: bool = False) -> WaitGroups:
         if machine == "mac-linux":
             return rows[name].mac_linux.waits if isinstance(name, str) else mac_linux_waits
+        if machine == "cargo-aws" and separate_cargo:
+            return rows["cargo-liner"].cargo_aws.waits if "cargo-liner" in rows else cargo_waits
         if machine == "hana-gpu" and step in records.TEST_BINARY_STEPS:
             return aws_hana_gpu_waits
         if machine == "hana-gpu" and separate_hana:
@@ -1306,7 +1334,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                 cell.other_used = 0
             if cell.used or cell.limit not in (0, None) or cell.waits or cell.runs or cell.other_used or cell.gpu:
                 item.quiet = False
-        if item.mac_linux.waits or item.hana_gpu.waits or item.hana_gpu.used:
+        if item.mac_linux.waits or item.hana_gpu.waits or item.hana_gpu.used or item.cargo_aws.waits or item.cargo_aws.used:
             item.quiet = False
         if local_note:
             item.natedev.used = None
@@ -1378,6 +1406,7 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
                        mac_linux=MachineLimits("", guest_shared, mac_linux_waits, guest_unattributed)
                            if show_mac_linux else None,
                        hana_gpu=MachineLimits("", (), hana_target_waits) if separate_hana else None,
+                       cargo_aws=MachineLimits("", (), cargo_waits) if separate_cargo else None,
                        lane_settings=settings, lane_read_at=lane_read_at, aws_hana_gpu=aws_hana_gpu,
                        natedev_hana_gpu=natedev_hana_gpu,
                        shared_aws_gate_repositories=frozenset(shared_gate_rows),

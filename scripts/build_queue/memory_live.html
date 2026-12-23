@@ -90,7 +90,7 @@ __PAGE_FRAME_STYLE__
 .build-limits-table tbody :is(th, td) { padding-block: 5px; vertical-align: middle; line-height: 20px; white-space: nowrap; }
 .build-limits-table tbody th { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
 .build-limits-table .quiet th { font-weight: 400; }
-.build-limit-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.build-limit-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 .build-limit-heading > .machine { white-space: nowrap; }
 #build-limits .build-target-switch { flex: none; background: var(--bg); }
 #build-limits .build-limit-heading .build-target-switch button {
@@ -105,7 +105,7 @@ __PAGE_FRAME_STYLE__
 #build-limits .build-target-switch button:is(:disabled, [aria-disabled="true"]) { opacity: .55; cursor: default; }
 .build-limit-target-off .build-limit-control { opacity: .55; }
 #build-limits [aria-busy="true"]:is(.build-target-switch, .build-limit-control) { border-color: var(--accent); }
-.build-limit-cell { display: flex; align-items: center; gap: 10px; }
+.build-limit-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
 .build-limit-cell > .build-limit-marks { flex-wrap: nowrap; gap: 6px; }
 .build-limit-control {
   display: inline-grid; flex: none; grid-template-columns: 24px 42px 24px; height: 26px;
@@ -357,10 +357,10 @@ __PAGE_FRAME_STYLE__
 /* The user, 11-30 (List 893): memory bars of runs not on natedev are dim and see-through, so text under them stays clear. */
 .seg-remote { background: color-mix(in srgb, var(--remote-memory) 35%, transparent); }
 /* The machine color map ignores case, so "AWS" matches "aws".
-   mac-linux is the Linux guest on the Mac, so it takes the mac color. claude-aws and hana-gpu are AWS boxes, so they take the aws color. */
+   mac-linux is the Linux guest on the Mac, so it takes the mac color. AWS boxes use the AWS color. */
 .machine[data-machine="natedev" i] { color: var(--machine-natedev); }
 .machine:is([data-machine="mac" i], [data-machine="mac-linux" i]) { color: var(--machine-mac); }
-.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-gpu" i]) { color: var(--machine-aws); }
+.machine:is([data-machine="aws" i], [data-machine="claude-aws" i], [data-machine="hana-gpu" i], [data-machine="cargo-aws" i]) { color: var(--machine-aws); }
 #tip .machine:not(.machine-icon) { color: inherit; }
 /* The icon fits the 20 px text line. */
 .machine-icon { position: relative; display: inline-flex; align-items: center; justify-content: center; width: var(--machine-icon-width); height: 24px;
@@ -1199,6 +1199,7 @@ function machineName(name, tip = "") {
 const HANA_MACHINE_BADGES = new Map([["cpu", "🌸"], ["gpu", "⚡"]]);
 const MACHINE_ICONS = new Map([["natedev", {symbol: "linux"}], ["mac", {symbol: "apple"}],
   ["mac-linux", {symbol: "apple", badgeSymbol: "linux"}], ["aws", {symbol: "cloud"}],
+  ["cargo-aws", {symbol: "cloud"}],
   ["claude-aws", {symbol: "cloud", badgeSymbol: "linux"}],
   ["hana-gpu", {symbol: "cloud", defaultHanaKind: "gpu"}]]);
 function machineIconStyle(name, kind) {
@@ -1238,7 +1239,7 @@ function targetsField(text) {
   return machineField('Targets', text);
 }
 // A reason such as "mac: busy · natedev: its turn" shows each machine name as its icon.
-const MACHINE_REASON = /^(natedev|mac-linux|mac|claude-aws|aws|hana-gpu): /i;
+const MACHINE_REASON = new RegExp(`^(${[...MACHINE_ICONS.keys()].join("|")}): `, "i");
 function machineReasonParts(text) {
   const segments = text.split(/( · )/);
   if (!segments.some(segment => MACHINE_REASON.test(segment))) return null;
@@ -3459,7 +3460,7 @@ function laneTarget(machine) {
   return {aws: "claude-aws", mac_linux: "mac-linux"}[machine] ?? machine;
 }
 function laneData(data, machine) {
-  return data?.[machine === "hana-gpu" ? "hana_gpu" : machine];
+  return data?.[machine.replace("-", "_")];
 }
 function targetState(limits, machine) {
   const target = laneTarget(machine);
@@ -3645,6 +3646,7 @@ function renderBuildLimits(limits) {
   machines.push(["natedev", words.local]);
   if (limits.mac) machines.push(["mac", words.mac]);
   if (limits.mac_linux || limits.target_switches?.["mac-linux"]) machines.push(["mac_linux", "mac-linux"]);
+  if (limits.target_switches?.["cargo-aws"]) machines.push(["cargo-aws", "cargo-aws"]);
   machines.push(["aws", limits.target_switches?.["claude-aws"] ? "claude-aws" : words.aws]);
   const headings = machines.map(([key, name]) => {
     const data = laneData(limits, key) ?? {shared:[], waits:{}};

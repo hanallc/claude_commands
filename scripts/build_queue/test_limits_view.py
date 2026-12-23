@@ -187,6 +187,33 @@ class BuildLimitsTests(unittest.TestCase):
                 self.assertEqual(ElementTree.fromstring(tooltip).findtext("dd[@class='title']"), name)
         self.assertIn("Guest gate", guest_tip)
 
+        icons = test_memory_hover.MemoryHoverTests().page_expression(
+            '["run", "dim"].map(state => machineIcon("cargo-aws", state)).join("")', {}, walk=True)
+        assert isinstance(icons, str)
+        for state in ("run", "dim"):
+            icon = ElementTree.fromstring(f"<root>{icons}</root>").find(f"span[@class='machine machine-icon {state}']")
+            assert icon is not None
+            self.assertEqual(icon.get("data-machine"), "cargo-aws")
+            self.assertIsNotNone(icon.find(".//use[@href='#machine-cloud']"))
+
+        cargo = replace(guest, project="cargo-liner", step="nextest", placement_targets=("cargo-aws",))
+        candidate = placement.CandidateEligibility(placement.PlacementDestination(
+            "ssh", "cargo-aws", "cargo-aws", claim_state.WHOLE_MAC), placement.TemporaryExclusion("The Cargo lane is full"))
+        table_settings = limits_view.LaneTableSettings(switches={
+            "cargo-aws": limits_view.TargetSwitch("enabled.cargo-aws", "on", True)})
+        choice = replace(cargo, placement_targets=("cargo-aws", "mac"), placement_candidates=(candidate,))
+        expected = {words: ["Cargo test"]}
+        empty: dict[str, list[str]] = {}
+        for step, cargo_waits, local_waits in ((cargo, expected, empty), (choice, empty, expected)):
+            with self.subTest(targets=step.placement_targets):
+                waiting = limits_view.VisibleWait(queue_view.WaitingBuild(1, step), "Cargo test")
+                background = replace(saved, repository_keys=frozenset({"cargo-liner"}), aws_targets=frozenset({"cargo-aws"}))
+                limits = limits_view.build_limits(base, (), (waiting,), {}, {}, background, UTC, table_settings=table_settings)
+                item, = limits.repositories
+                self.assertEqual(wait_names(item.cargo_aws.waits), cargo_waits)
+                self.assertEqual(wait_names(limits.natedev.waits), local_waits)
+                self.assertEqual((item.aws.waits, item.natedev.waits, item.mac.waits, limits.unplaced), ({}, {}, {}, {}))
+
     def test_aws_run_matches_the_repository_with_no_main_checkout(self) -> None:
         base = cloud_reading(head_reading())
         folder = "/fixture/hana-worktree"
@@ -534,6 +561,50 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(cell.get("class"), "build-limit-target-off")
         self.assertEqual(cell.findtext(".//span[@class='build-limit-value']"), "1")
         self.assertEqual(len(cell.findall(".//button[@disabled]")), 2)
+
+    def test_cargo_switch_and_places_with_and_without_registration(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": directory, "BUILD_TARGETS_STATE_DIR": directory}))
+        root = Path(directory)
+        _ = write_config_fixture(root / "cloud_gate.conf")
+        paths = claim_state.StatePaths(root / "cargo-aws", "cargo-aws", platform="linux")
+        for enabled, names, used in (("off", "natedev", 0), ("on", "cargo-aws,natedev", 1)):
+            with self.subTest(enabled=enabled):
+                _ = write_config_fixture(root / "build_targets.conf",
+                    f"targets={names}\nenabled.cargo-aws={enabled}\nlanes.cargo-aws.cargo-liner=4\n")
+                if used:
+                    with claim_state.locked(paths.lock):
+                        gpu_size_trial.write_json(paths.run, {"claim_id": "c" * 32, "episode": "episode",
+                            "attempt": "attempt", "remote_host": "cargo-aws", "submitting_session": "", "pid": 5,
+                            "proc_start": "start", "what": "Cargo test", "since": "2026-12-04T00:00:00+00:00",
+                            "worktree": directory})
+                with mock.patch.object(process_start, "process_start", return_value=process_start.Started("start")):
+                    routes = limits_view.aws_routes()
+                table = limits_view.lane_table_settings(conf.read("build_targets"))
+                saved = limits_view.background(frozenset(), limits_view.Metric("money", None, None),
+                    target_config.ClosedLane(), routes, limits_view.Origins())
+                shown = limits_view.build_limits(head_reading(), (), (), {}, {}, saved, UTC,
+                    settings=table.edits, table_settings=table)
+                row = next(item for item in shown.repositories if item.name == "cargo-liner")
+                self.assertEqual((row.cargo_aws.limit, row.cargo_aws.used), (4, used))
+                self.assertFalse(row.aws.used or row.hana_gpu.used or row.natedev.used)
+                html = test_memory_hover.MemoryHoverTests().page_expression("""(() => {
+                    renderBuildLimits(data.build_limits);
+                    return $('build-limits-content').innerHTML;
+                })()""", {"build_limits": snapshot_codec.snapshot_value(shown)}, limits=True)
+                assert isinstance(html, str)
+                page = ElementTree.fromstring(f"<root>{html}</root>")
+                switch = page.find(".//div[@data-lane-target='cargo-aws']")
+                assert switch is not None
+                self.assertEqual(switch.get("data-switch-key"), "enabled.cargo-aws")
+                self.assertEqual(switch.findtext("button[@aria-pressed='true']"), enabled.title())
+                cell = page.find(".//td[@data-tip='limit:cell:cargo-aws:cargo-liner']")
+                assert cell is not None
+                self.assertEqual(cell.findtext(".//span[@class='build-limit-value']"), "4")
+                self.assertEqual(len(cell.findall(".//button[@disabled]")), 0 if used else 2)
+                self.assertEqual(len(cell.findall(".//span[@data-lane-mark='run']")), used)
+                if used:
+                    self.assertIsNotNone(cell.find(".//span[@data-lane-key='lanes.cargo-aws.cargo-liner']"))
 
     def test_aws_parent_closures_override_configured_and_saved_values(self) -> None:
         with (tempfile.TemporaryDirectory() as directory,

@@ -75,6 +75,8 @@ The AWS target switches and repository lanes are in `config/build_targets.conf`.
   The refusal gives the reason `cloud gates are off (check the switch and lane in build_targets.conf)`.
 - `enabled.hana-gpu` switches the pinned Hana GPU target.
 - `enabled.cargo-aws` controls AWS placement for cargo-liner unit and merge tests.
+  Build limits shows the switch and the stored `lanes.cargo-aws.cargo-liner` value even when the registry omits the target.
+  Each live Cargo claim uses one place until cleanup releases it.
 
 AWS account work stops when all three switches are off.
 Then `aws-target.service` reads no account charges, and the hourly job reads no prices or quotas.
