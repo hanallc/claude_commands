@@ -51,7 +51,9 @@ class PublisherEnvironmentTests(unittest.TestCase):
 class MergeGroupBatchTests(MergeGroupBatchFixture):
     def test_next_group_publishes_rows_after_a_review_scan_failure(self) -> None:
         alpha = self.row("alpha", 1)
+        # The line of the unit does not fill the entry before the push, so the row needs the scan (List 6034).
         with (self.gate(lambda _: self.red()),
+              patch.object(change_review, "_valid_unit_commits", return_value=[]),
               patch.object(merge_checkpoint, "_run_review_publisher",
                            return_value="publication exceeded its 120-second deadline") as publisher):
             first = self.batch(alpha)

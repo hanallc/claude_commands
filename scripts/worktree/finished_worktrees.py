@@ -11,9 +11,10 @@ from pathlib import Path
 import shlex
 import subprocess
 import sys
+import time
 
 from scripts.agents.remote import local_machine
-from scripts.lib import build_folder_lock, build_folders, checkout_safety, copy_record, finished_output, git_files, merged_branch, removal_guard
+from scripts.lib import build_folder_lock, build_folders, checkout_safety, conf, copy_record, finished_output, git_files, merged_branch, removal_guard
 from scripts.lib.checkout_safety import WorktreeKeepReason as WorktreeKeepReason
 from scripts.production import production_doc, staff
 from scripts.worktree import worktree_records, worktrees
@@ -224,6 +225,64 @@ class CheckedFinish:
     discard_line: str = ""
 
 
+def session_processes(pids: set[int]) -> set[int]:
+    """Stop at the nearest agent. Only its descendants count as peers."""
+    from scripts.agents import pane_record
+    from scripts.lib import agent_program, process_start
+    from scripts.message import process_table
+
+    own = {os.getpid()}
+    for pid in process_start.running_ancestor_starts():
+        own.add(pid)
+        if pids <= own:
+            break
+        try:
+            arguments = pane_record.process_arguments(pid)
+        except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+            continue
+        if not (agent_program.is_claude_process(arguments) or agent_program.is_codex_process(arguments)):
+            continue
+        try:
+            rows = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True,
+                                           timeout=checkout_safety.MAC_SCAN_SECONDS)
+            table = {int(child): process_table.Process(int(child), int(parent), "", "")
+                     for child, parent in (line.split() for line in rows.splitlines())}
+            own.update(child for child in pids if child in table and
+                       process_table.nearest_named(table[child], table, {pid: "agent"}))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        break
+    return own
+
+
+def program_name(pid: int) -> str:
+    try:
+        name = subprocess.check_output(["ps", "-o", "comm=", "-p", str(pid)], text=True,
+                                       stderr=subprocess.DEVNULL, timeout=checkout_safety.MAC_SCAN_SECONDS)
+        return removal_guard.single_line(name.strip()) or "a program"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "a program"
+
+
+def checkout_process_reason(path: Path) -> str:
+    directories = checkout_safety.process_directories()
+    if isinstance(directories, checkout_safety.ProcessDirectoriesUnreadable):
+        return WorktreeKeepReason.PROCESS_SCAN_UNAVAILABLE.value
+    # Threads can share a working folder. Count each process once.
+    hits: dict[int, Path] = {}
+    for entry in directories.paths:
+        if entry.inside(path):
+            _ = hits.setdefault(entry.pid, entry.path)
+    if not hits:
+        return ""
+    own = session_processes(set(hits))
+    pid = next((pid for pid in hits if pid in own), next(iter(hits)))
+    name = program_name(pid)
+    who = f"your own session ({name}, pid {pid})" if pid in own else f"{name} (pid {pid})"
+    more = f", and {len(hits) - 1} more" if len(hits) > 1 else ""
+    return f"{WorktreeKeepReason.IN_USE.value}: {who} in {removal_guard.single_line(str(hits[pid]))}{more}"
+
+
 def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard: bool = False,
                  ) -> worktrees.Kept | worktrees.NotOnMain | UncommittedWork | CheckedFinish:
     """Run every check before the first removal, so a refusal changes nothing.
@@ -250,11 +309,8 @@ def check_finish(path: Path, record: worktree_records.WorktreeRecord, *, discard
     if reason := (worktrees.origin_retention(f"refs/heads/{record.branch}")
                   or worktrees.branch_keep_reason(repo, record.branch, snapshot, removing=path)):
         return worktrees.Kept(path, reason)
-    directories = checkout_safety.process_directories()
-    if isinstance(directories, checkout_safety.ProcessDirectoriesUnreadable):
-        return worktrees.Kept(path, WorktreeKeepReason.PROCESS_SCAN_UNAVAILABLE.value)
-    if checkout_safety.occupied(path, directories):
-        return worktrees.Kept(path, WorktreeKeepReason.IN_USE.value)
+    if reason := checkout_process_reason(path):
+        return worktrees.Kept(path, reason)
     if (output := worktrees.output_folder(record)) is not None and (reason := output_lease_use(output)):
         return worktrees.Kept(path, f"the build output {output} is in use: {reason}")
     if discard:
@@ -286,10 +342,16 @@ def remove_checkout(path: Path, record: worktree_records.WorktreeRecord, *,
     return None
 
 
-def remove_output(output: Path) -> str:
+class CheckoutOutputWaitingForMove(worktrees.Kept):
+    """The checkout is gone and the move lock kept its output."""
+
+
+def remove_output(output: Path) -> str | CheckoutOutputWaitingForMove:
     """Remove the build output of a removed checkout; return the reason it stays."""
     with build_folders.authorized_removal_parent(output) as parent:
         result = finished_output.remove_finished_output(output, parent=parent)
+    if isinstance(result, finished_output.OutputWaitingForMove):
+        return CheckoutOutputWaitingForMove(output, f"the checkout is removed; its build output stays: {result.reason}")
     return result.reason if isinstance(result, removal_guard.Kept) else ""
 
 
@@ -320,6 +382,8 @@ def finish(path: Path, *, discard: bool = False,
             if isinstance(form, build_folders.WorktreeOutput) and build_folders.worktree_removed(
                     form, copy_record.worktree_root()):
                 if reason := remove_output(path):
+                    if isinstance(reason, CheckoutOutputWaitingForMove):
+                        return reason
                     return worktrees.Kept(path, f"the checkout is removed; its build output stays: {reason}")
                 return RemovedOutput(path)
         return worktrees.Kept(path, "the worktree has no record from worktrees.py make")
@@ -350,6 +414,8 @@ def finish(path: Path, *, discard: bool = False,
                   + f"the record now names {adopted.branch}, and branch {record.branch} stays")
             record = adopted
     if (output := worktrees.output_folder(record)) is not None and (reason := remove_output(output)):
+        if isinstance(reason, CheckoutOutputWaitingForMove):
+            return reason
         return worktrees.Kept(output, f"the checkout is removed; its build output stays: {reason}")
     return worktrees.finish_absent_record(worktrees.PendingWorktreeEnd(record, record_path, revision, discard_line),
                                           merged_branch.AdvertisedHeads(), keep_without_own_work=False,
@@ -370,10 +436,38 @@ def kept_branch_receiver() -> str:
     return f"Send this line to {holder.name} through the showrunner."
 
 
-def finish_command(path: Path, *, discard: bool = False) -> int:
-    """Run `worktrees.py finish`: print one line and return its exit code."""
+class CheckoutWaitingForMove(worktrees.Kept):
+    """The move lock kept the checkout or local branch."""
+
+
+def try_finish(path: Path, discard: bool) -> worktrees.Ended | RemovedOutput | worktrees.Kept | worktrees.NotOnMain | UncommittedWork:
     try:
-        result = finish(path.expanduser(), discard=discard)
+        return finish(path.expanduser(), discard=discard)
+    except worktrees.WorktreeMoveLockHeld as error:
+        return CheckoutWaitingForMove(path, str(error))
+
+
+def finish_command(path: Path, *, discard: bool = False) -> int:
+    """Retry the full check after a move. Never hold the move lock across checks."""
+    try:
+        started = time.monotonic()
+        result = try_finish(path, discard)
+        if isinstance(result, (CheckoutWaitingForMove, CheckoutOutputWaitingForMove)):
+            settings = conf.read("lint")
+            limit = settings.whole("disk_cleanup.lock_wait_seconds")
+            retry = settings.whole("disk_cleanup.lock_retry_seconds")
+            print(f"{removal_guard.single_line(str(path))}: waits for another worktree command, at most {limit} seconds",
+                  flush=True)
+            while isinstance(result, (CheckoutWaitingForMove, CheckoutOutputWaitingForMove)):
+                remaining = started + limit - time.monotonic()
+                with (worktrees.move_folder() / "move.lock").open("a") as lock:
+                    acquired = remaining > 0 and build_folder_lock.take_lock(
+                        lock.fileno(), fcntl.LOCK_EX, build_folder_lock.ProbeTiming(remaining, retry))
+                if not acquired:
+                    prefix = "the checkout is removed; its build output stays: " if isinstance(result, CheckoutOutputWaitingForMove) else ""
+                    result = worktrees.Kept(result.path, f"{prefix}another worktree command held the move lock for {limit} seconds")
+                    break
+                result = try_finish(path, discard)
     except (worktree_records.Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused,
             subprocess.SubprocessError) as error:
         print(f"{path} kept: {removal_guard.single_line(error)}", file=sys.stderr)
@@ -397,7 +491,7 @@ def finish_command(path: Path, *, discard: bool = False) -> int:
             print(f"{kept} kept: the branch is on origin and not on main: {reason}. {kept_branch_receiver()}")
             return FinishExit.PUSHED_NOT_ON_MAIN.value
         case worktrees.NotOnMain(path=kept, reason=reason) | worktrees.Kept(path=kept, reason=reason):
-            print(f"{kept} kept: {reason}")
+            print(f"{removal_guard.single_line(str(kept))} kept: {reason}")
             return FinishExit.KEPT.value
 
 

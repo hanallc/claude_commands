@@ -898,11 +898,19 @@ def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
     print(f"would remove {path}: {gib(result)}" + ("" if reason == "idle build folder" else f" ({reason})"))
 
 
+class OutputWaitingForMove(removal_guard.Kept):
+    """The move lock kept the output."""
+
+
+class OutputMoveLockHeld(BlockingIOError):
+    """A worktree move blocks output removal."""
+
+
 @contextmanager
 def finished_output_removal_lock(path: Path, root: Path) -> Generator[None]:
     """Hold the lock that worktree make takes before it assigns output."""
     move = worktree_records.move_folder().resolve() / "move"
-    busy = BlockingIOError("another worktree move or make is in progress")
+    busy = OutputMoveLockHeld("another worktree move or make is in progress")
     changed = ValueError("the worktree move lock changed")
     with (build_folder_lock.hold_named_lock(move, Path(move.anchor), mode=fcntl.LOCK_EX, create=True,
                                            busy=busy, changed=changed),
@@ -1004,6 +1012,8 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
             return assessed
         _ = plan.publish()
         return remove_listed_output(plan.rows[path], guard, parent=parent, check_use=form_folder_use)
+    except OutputMoveLockHeld as error:
+        return OutputWaitingForMove(removal_guard.single_line(error))
     except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
         return removal_guard.Kept(removal_guard.single_line(error))
 
