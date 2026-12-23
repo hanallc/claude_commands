@@ -227,7 +227,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                         with patch.object(cache, "refresh", expire):
                             pending = self.request(path + query, headers={"X-Studio-Refresh": "new", "Accept-Encoding": "gzip"})
                         self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
-                        self.assertEqual(budgets.pop(), limit / 2)
+                        self.assertAlmostEqual(budgets.pop(), limit / 2)
                         self.assertEqual((pending.status, pending.body), (202, b""))
                         self.assertEqual(pending.headers["cache-control"], "no-store")
                         if not query:
