@@ -5591,6 +5591,31 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
 
+    def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
+        for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
+                             ("replacement", "shell%"), ("typed", "shell% echo $"),
+                             ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
+            with self.subTest(case=case), self.retained() as (client, path, entry):
+                listing = self.listing()
+                if case in ("agent", "program"):
+                    listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 123,
+                        "foreground_processes": [{"pid": 123, "name": "claude" if case == "agent" else "vim"}]}
+                terminal = "old" if case == "replacement" else "term-one"
+                errors = io.StringIO()
+                with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "read", return_value=screen) as read,
+                      patch.object(client, "_close_pane") as close, redirect_stderr(errors)):
+                    if case == "unreadable":
+                        read.side_effect = herdr_types.HerdrFailure("screen unavailable")
+                    if case == "child":
+                        with patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("sleep",))):
+                            self.assertFalse(client.close_empty_shell_pane("w1:p1", terminal=terminal))
+                    else:
+                        self.assertFalse(client.close_empty_shell_pane("w1:p1", terminal=terminal))
+                close.assert_not_called()
+                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
+
     def test_close_refuses_proved_foreground_work_and_keeps_the_launch(self) -> None:
         with self.retained() as (client, path, entry):
             with (patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("editor",))),

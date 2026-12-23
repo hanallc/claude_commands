@@ -97,8 +97,9 @@ WRITE_MACHINE_CONFIG = write_machine_config
 PROFILE_SWITCH_TESTS = frozenset({
     "test_a_definite_destination_failure_recovers_the_original_profile_owner_once",
     "test_profile_switch_recovers_the_tab_opened_before_its_pane_was_saved",
+    "test_switch_to_claude_retries_the_title_and_closes_an_unrecorded_source",
     "test_profile_switch_without_a_native_id_ends_and_closes_the_old_tab",
-    "test_a_failed_profile_switch_keeps_the_old_pane",
+    "test_a_failed_profile_switch_closes_only_the_empty_panes",
     "test_profile_switch_rolls_back_when_an_unbound_pane_is_missing",
     "test_profile_switch_settles_an_old_reservation_without_a_destination",
     "test_a_switch_to_claude_publishes_its_session_id_in_the_real_staff_record",
@@ -5748,6 +5749,72 @@ class StopResumeTests(unittest.TestCase):
         signal_process.assert_not_called()
         self.assertEqual(stop_resume.ProfileSwitchJournal.read(path, source), journal)
 
+    @contextmanager
+    def profile_pane_sessions(self) -> Generator[None]:
+        """Use the fixture sessions for the native scan and keep tab titles in memory."""
+        def sessions_in_pane(row: dict[str, object], _run: pane_reader.PaneEvidenceRun) -> frozenset[str]:
+            identity = pane_reader.pane_session(row)
+            return frozenset({identity}) if identity else frozenset()
+
+        with (patch.object(self.client, "_row_pane_sessions", side_effect=sessions_in_pane),
+              patch.object(self.client, "order_tabs"), patch.object(self.client, "save_layout")):
+            yield
+
+    def test_switch_to_claude_retries_the_title_and_closes_an_unrecorded_source(self) -> None:
+        machine = remote.local_machine()
+        source = fixture_member("test_producer", name="i1716-switch-title", runtime_id=str(uuid4()),
+                                worktree=staff.PresentWorktree(machine, self.root))
+        source = staff.set_home(source.id, staff.SessionHome(self.root / ".codex1"))
+        source = staff.publish_owner(source, source.current_session, "codex", machine, started_at=datetime.now(timezone.utc))
+        original = models_registry.LaunchSettings("codex", "gpt-test", "high", "")
+        target = models_registry.LaunchSettings("claude", "opus", "high", "")
+        account = accounts.NamedAccount("claude3", self.root / ".claude3")
+        operation = sha256(source.name.encode()).hexdigest()[:32]
+        old, pane = "w1:p8", "w1:p6"
+        self.client.rows.append({"pane_id": old, "label": source.name, "workspace_id": "w1",
+                                 "terminal_id": "old", "session_id": source.current_session})
+        self.assertNotIn(old, pane_record.read(self.client.session))
+
+        def stop(native: str, _kind: str) -> stop_resume.Stopped:
+            self.assertEqual(self.client.rows[-1].pop("session_id"), native)
+            return stop_resume.Stopped(native, 123)
+
+        def reserve(launch: restart.ProfileSwitchLaunch, _client: herdr.Herdr) -> str:
+            self.client.rows.append({"pane_id": pane, "label": launch.title, "workspace_id": "w1", "terminal_id": "new"})
+            return pane
+
+        def start(launch: restart.ProfileSwitchLaunch, selected: str, _client: herdr.Herdr, *,
+                  started_at: datetime) -> restart.ProvedSwitchDestination:
+            identity = staff.native_id(launch.arguments[launch.arguments.index("--session-id") + 1])
+            self.client.rows[-1]["session_id"] = identity
+            return restart.ProvedSwitchDestination(identity, selected, staff.NativeOwnerStart("claude", machine, started_at))
+
+        def switch() -> stop_resume.ProfileSwitchResult:
+            current = staff.by_id(source.id)
+            assert current is not None
+            return stop_resume.switch_profile(current, staff.authority_snapshot(), target, account.label, operation,
+                "fixture revision", original, publish_profile=lambda: None, verify_profile=lambda: None,
+                restore_profile=lambda: self.fail("Switch rolled back."), legacy_group=True)
+
+        with (self.profile_pane_sessions(), patch.object(accounts, "check_profile_switch_account", return_value=account),
+              patch.object(stop_resume, "stop", side_effect=stop),
+              patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+              patch.object(restart, "profile_switch_pane", side_effect=reserve),
+              patch.object(restart, "start_profile_destination", side_effect=start),
+              patch.object(restart, "resume_profile_work", return_value=herdr.PromptSubmitted(datetime.now(timezone.utc))) as work):
+            with patch.object(self.client, "retitle_row", side_effect=SystemExit), self.assertRaises(SystemExit):
+                _ = switch()
+            work.assert_called_once()
+            self.assertIn(" profile ", str(self.client.rows[-1]["label"]))
+            errors = io.StringIO()
+            with patch.object(pane_launch, "read_valid_entries", side_effect=OSError("unreadable")), redirect_stderr(errors):
+                self.assertIsInstance(switch(), stop_resume.ProfileSwitchConfirmed)
+            self.assertIn("cannot read the pane records", errors.getvalue())
+            self.assertEqual(self.client.closed, [old])
+            self.assertEqual(self.tab_titles[pane + ":tab"], source.name)
+            self.assertIsInstance(switch(), stop_resume.ProfileSwitchConfirmed)
+            self.assertEqual(self.client.closed, [old])
+
     def test_profile_switch_without_a_native_id_ends_and_closes_the_old_tab(self) -> None:
         machine = remote.local_machine()
         member = fixture_member("test_producer", name="i1716-l5997-fresh-codex",
@@ -5823,7 +5890,7 @@ class StopResumeTests(unittest.TestCase):
                   patch.object(restart, "verify_live_pane_profile")):
                 return real_start(launch, selected, client, started_at=started_at)
 
-        with (peer.connected((member,)),
+        with (self.profile_pane_sessions(), peer.connected((member,)),
               patch.object(accounts, "check_profile_switch_account", return_value=account),
               patch.object(restart, "start_profile_destination", side_effect=start),
               patch.object(herdr, "check_target", return_value=False) as at_shell,
@@ -5831,6 +5898,8 @@ class StopResumeTests(unittest.TestCase):
             for shell, panes in ((False, [old, "w1:p9", pane]), (True, ["w1:p9", pane])):
                 with self.subTest(shell=shell):
                     at_shell.return_value = shell
+                    if shell:
+                        self.tab_titles[pane + ":tab"] = "stale title"
                     record = staff.authority_snapshot()
                     row = record.by_id(member.id)
                     assert row is not None
@@ -5839,6 +5908,7 @@ class StopResumeTests(unittest.TestCase):
                         restore_profile=lambda: self.fail("Switch rolled back."))
                     assert isinstance(result, stop_resume.ProfileSwitchConfirmed), result
                     self.assertEqual([row["pane_id"] for row in self.client.rows], panes)
+                    self.assertEqual(self.tab_titles[pane + ":tab"], member.name)
         closed.assert_called_once_with(old)
         self.assertEqual(prompts, ["Fixture first turn."])
         records = pane_record.read(self.client.session)
@@ -5994,12 +6064,12 @@ class StopResumeTests(unittest.TestCase):
     def test_profile_switch_rolls_back_to_the_configured_test_account(self) -> None:
         self.check_profile_source_recovery("start-refused", test_claude="claude9")
 
-    def test_a_failed_profile_switch_keeps_the_old_pane(self) -> None:
+    def test_a_failed_profile_switch_closes_only_the_empty_panes(self) -> None:
         self.client.rows.append({"pane_id": "w1:p9", "label": "old", "workspace_id": "w1", "terminal_id": "old-terminal"})
-        with patch.object(self.client, "close_tab_confirmed") as closed:
+        with self.profile_pane_sessions():
             self.check_profile_source_recovery("start-refused", old_pane="w1:p9")
-        closed.assert_not_called()
-        self.assertIn("w1:p9", pane_record.read(self.client.session))
+        self.assertCountEqual(self.client.closed, ["w1:p6", "w1:p9"])
+        self.assertNotIn("w1:p9", pane_record.read(self.client.session))
 
     def check_profile_source_recovery(self, failure: str, *, test_claude: str = "claude3", old_pane: str = "") -> None:
         from scripts.lib.conf_fixture import APPROVED_MODEL_PROFILES
@@ -6013,6 +6083,7 @@ class StopResumeTests(unittest.TestCase):
         member = staff.publish_owner(member, member.current_session, "claude", remote.local_machine(),
                                      started_at=datetime.now(timezone.utc))
         if old_pane:
+            self.client.rows[-1]["session_id"] = member.current_session
             entry = pane_record.launch(old_pane, member.current_session, str(self.root),
                                        {"CLAUDE_CONFIG_DIR": str(home.path)}, ["claude", "--model", "opus"])
             entry["ended"] = True
@@ -6063,6 +6134,8 @@ class StopResumeTests(unittest.TestCase):
                 destination_running = False
                 return stop_resume.Stopped(native, 124)
             self.assertEqual((native, kind), (member.current_session, "claude"))
+            if old_pane:
+                self.assertEqual(self.client.rows[-1].pop("session_id"), native)
             self.assertIsInstance(staff.resolve_owner(staff.snapshot(), member.id), staff.OwnerFenced)
             events.append("stop")
             return stop_resume.Stopped(native, 123)
@@ -6089,6 +6162,8 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(launch.home, rollback_home)
             self.assertIn(member.current_session, launch.arguments)
             self.assertFalse(destination_running)
+            if old_pane:
+                self.client.rows[0]["agent_session"] = {"kind": "id", "value": member.current_session}
             events.append("resume")
             return restart.ProvedSwitchDestination(member.current_session, pane,
                 staff.NativeOwnerStart("claude", remote.local_machine(), started_at))
@@ -6225,13 +6300,24 @@ class StopResumeTests(unittest.TestCase):
                 for point in ("rollback reserved", "the rollback fence", "rolled back"):
                     with self.assertRaisesRegex(SystemExit, f"Fixture exit after {point}"):
                         _ = switch()
-            result = switch()
+            if old_pane:
+                with patch.object(self.client, "read", return_value="natedev .claude% unfinished"):
+                    result = switch()
+                self.assertEqual(self.client.closed, [])
+                self.assertIn(old_pane, pane_record.read(self.client.session))
+                self.assertEqual(self.tab_titles["w1:t9"], member.name)
+                self.tab_titles["w1:t9"] = "stale title"
+            else:
+                result = switch()
             assert isinstance(result, stop_resume.ProfileSwitchRolledBack), result
             if failure == "start-refused":
                 self.assertIn("Fixture destination remained at its shell.", result.reason)
             if rejected_profile:
                 self.assertIn(rejection_reasons[failure], result.reason)
             self.assertEqual(switch(), result)
+            if old_pane:
+                self.assertEqual(self.tab_titles["w1:t9"], member.name)
+                self.assertEqual([row["pane_id"] for row in self.client.rows], ["w1:p2"])
         attempt = ["start", "stop destination"] if rejected_profile else ["start" if closes_pane else "refuse"]
         self.assertEqual(events, ["publish", "verify", "stop", *attempt, "restore", "resume", "accept"])
         self.assertEqual(staff.by_id(member.id), result.member)

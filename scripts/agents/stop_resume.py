@@ -55,6 +55,7 @@ from scripts.message import session_records, session_send
 from scripts.agents import code_mode, member_account, member_launch, pane_record, producer_creation, remote, shutdown_failures, shutdown_record, worker_lifecycle
 from scripts.agents.launch_names import LaunchNames, LaunchNamesNotRead
 from scripts.agents.profile_switch_journal import (
+    NoSourcePane,
     NoProfileRollbackFence as NoProfileRollbackFence,
     ProfileSwitchJournal as ProfileSwitchJournal,
     ProfileSwitchStep as ProfileSwitchStep,
@@ -1905,9 +1906,9 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
                     if isinstance(admitted, moves.MemberMoveClaim) and admitted.request.operation == operation:
                         if not moves.finish_member_move(row.id, admitted):
                             return ProfileSwitchPending("the profile move claim changed before completion")
+                _finish_profile_panes(journal, herdr.Herdr(herdr.shared_session()))
                 if journal.step is ProfileSwitchStep.ROLLED_BACK:
                     return ProfileSwitchRolledBack(current, journal.reason)
-                _close_switched_panes(current.id, journal.pane, herdr.Herdr(herdr.shared_session()))
                 return ProfileSwitchConfirmed(current)
             return ProfileSwitchPending("the confirmed destination changed")
         work_path = path.with_suffix(".work.json")
@@ -1955,8 +1956,9 @@ def stop_profile_switch(row: StaffRow, record: StaffSnapshot, settings: models_r
             handoff = work.get("berth")
             if isinstance(handoff, dict):
                 phase_reservation.verify_phase_handoff(source, handoff)
+            source_pane = _profile_source_pane(source, record)
             fenced = staff.fence_switch_owner(source)
-            journal = replace(journal, source=fenced, step=ProfileSwitchStep.FENCED)
+            journal = replace(journal, source=fenced, step=ProfileSwitchStep.FENCED, source_pane=source_pane)
             journal.save(path)
         work = cast(restart.ProfileWorkState, json.loads(work_path.read_text(encoding="utf-8")))
         fenced = journal.source
@@ -2017,17 +2019,69 @@ def _reserve_profile_destination(launch: ProfileSwitchLaunch, client: herdr.Herd
     return journal
 
 
-def _close_switched_panes(member: StaffId, destination: str, client: herdr.Herdr) -> None:
-    """Close the empty panes that held the member before the switch."""
+def _profile_source_pane(source: StaffRow, record: StaffSnapshot) -> ProfileSwitchPane | NoSourcePane:
+    from scripts.agents.restart import ProfileSwitchPane
+
+    try:
+        client = herdr.Herdr(herdr.shared_session())
+        matches = client.scan_row_panes(record, client.listed("pane")).found.get(source.id, [])
+        if len(matches) != 1:
+            raise ValueError("no unique source pane")
+        pane = matches[0]
+        return ProfileSwitchPane(client.session, pane_reader.json_text(pane.get("pane_id"), "source pane"),
+                                 pane_reader.json_text(pane.get("terminal_id"), "source terminal"))
+    except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"anomaly: {source.name}: cannot save the source pane: {error}", file=sys.stderr)
+        return NoSourcePane.UNSAVED
+
+
+def _finish_profile_panes(journal: ProfileSwitchJournal, client: herdr.Herdr) -> None:
+    """Name the current pane and close only the previous terminals."""
+    from scripts.agents.restart import ProfileSwitchPane
+
+    member = journal.source.id
+    try:
+        _ = client.retitle_row(member)
+    except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        print(f"anomaly: {member}: cannot set the tab title: {error}", file=sys.stderr)
+
+    current = journal.rollback_pane or journal.pane
     path = pane_launch.record_directory() / f"{client.session}.json"
     try:
-        for pane, entry in pane_launch.read_valid_entries(path).items():
-            if pane == destination or not entry.get("ended", False) or pane_launch.reference_id(entry) != member:
-                continue
-            if client.close_tab_confirmed(pane):
-                pane_launch.retire_launch(path, pane, entry)
+        entries = pane_launch.read_valid_entries(path)
     except (OSError, ValueError, herdr_types.HerdrFailure) as error:
-        print(f"anomaly: {member}: an old pane stays open: {error}", file=sys.stderr)
+        print(f"anomaly: {member}: cannot read the pane records: {error}", file=sys.stderr)
+        entries = {}
+
+    targets: list[ProfileSwitchPane] = []
+    if isinstance(journal.source_pane, ProfileSwitchPane):
+        targets.append(journal.source_pane)
+    else:
+        for pane, entry in entries.items():
+            if pane in (current, journal.pane) or not entry.get("ended") or pane_launch.reference_id(entry) != member:
+                continue
+            try:
+                row = client.pane_row(pane)
+                terminal = "" if isinstance(row, pane_reader.NoPane) else row.get("terminal_id", "")
+                targets.append(ProfileSwitchPane(client.session, pane, terminal))
+            except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+                print(f"anomaly: {member}: cannot verify {pane}: {error}", file=sys.stderr)
+    if journal.rollback_pane and journal.pane:
+        targets.append(ProfileSwitchPane(journal.herdr_session, journal.pane, journal.terminal_id))
+
+    for target in targets:
+        if target.pane == current:
+            continue
+        try:
+            if target.session != client.session:
+                raise ValueError("the Herdr session changed")
+            saved = entries.get(target.pane)
+            if saved is not None and pane_launch.reference_id(saved) != member:
+                raise ValueError("another member owns this pane")
+            if client.close_empty_shell_pane(target.pane, terminal=target.terminal) and saved is not None:
+                pane_launch.retire_launch(path, target.pane, saved)
+        except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            print(f"anomaly: {member}: cannot finish cleanup of {target.pane}: {error}", file=sys.stderr)
 
 
 def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow, original: models_registry.LaunchSettings,
@@ -2137,7 +2191,7 @@ def _start_profile_switch(row: StaffRow, record: StaffSnapshot, source: StaffRow
                                               journal.started, client)
         if isinstance(outcome, herdr.PromptNotSubmitted):
             return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
-        _close_switched_panes(published.id, journal.pane, client)
+        _finish_profile_panes(journal, client)
         shutdown_record.forget_moved(published.id)
         replace(journal, step=ProfileSwitchStep.WORK_CONFIRMED).save(path)
         if not retain_claim and not moves.finish_member_move(row.id, claim):
@@ -2222,9 +2276,12 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
     if current.current_session != source.current_session:
         launch = restart.resume_proved_profile_destination(launch, source.current_session)
     if not journal.rollback_pane:
-        pane = restart.profile_switch_pane(launch, client)
-        journal = replace(journal, rollback_pane=pane, rollback_owner=expected,
-                          rollback_herdr_session=client.session, rollback_terminal=client.command_terminal(pane))
+        reserved = restart.find_open_profile_switch_pane(client, launch.title)
+        if reserved is None:
+            pane = restart.profile_switch_pane(launch, client)
+            reserved = restart.ProfileSwitchPane(client.session, pane, client.command_terminal(pane))
+        journal = replace(journal, rollback_pane=reserved.pane, rollback_owner=expected,
+                          rollback_herdr_session=reserved.session, rollback_terminal=reserved.terminal)
         journal.save(path)
     rollback_pane = restart.ProfileSwitchPane(journal.rollback_herdr_session, journal.rollback_pane, journal.rollback_terminal)
     if not journal.rollback_terminal:
@@ -2255,10 +2312,9 @@ def _recover_profile_source(record: StaffSnapshot, original: models_registry.Lau
                                           journal.started, client)
     if isinstance(outcome, herdr.PromptNotSubmitted):
         return ProfileSwitchPending(f"continuation unconfirmed: {outcome.reason}")
+    _finish_profile_panes(journal, client)
     shutdown_record.forget_moved(published.id)
-    replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1, pane=journal.rollback_pane,
-            herdr_session=rollback_pane.session, terminal_id=rollback_pane.terminal,
-            destination=recovered.identity).save(path)
+    replace(journal, step=ProfileSwitchStep.ROLLED_BACK, version=1, destination=recovered.identity).save(path)
     if not retain_claim and not moves.finish_member_move(source.id, claim):
         return ProfileSwitchPending("the profile move claim changed before completion")
     return ProfileSwitchRolledBack(published, journal.reason)

@@ -2883,6 +2883,23 @@ class Herdr(pane_reader.HerdrReader):
         """Close only the selected shell for outside callers."""
         _ = self.close_pane(pane, target="")
 
+    def close_empty_shell_pane(self, pane: str, *, terminal: str) -> bool:
+        """Close only the saved terminal at an empty shell prompt."""
+        try:
+            row = self.pane_row(pane)
+            if isinstance(row, pane_reader.NoPane):
+                return self._pane_closed(pane, terminal)
+            if not terminal or row.get("terminal_id") != terminal:
+                raise HerdrFailure("the terminal changed or has no ID")
+            screen = self.read(pane, 10, joined=True, ansi=False)
+            prompt = screen.rstrip().split("\n")[-1]
+            if not re.fullmatch(r"[^%$#❯]*[%$#❯]", prompt):
+                raise HerdrFailure("the screen has no empty prompt")
+            return self.close_tab_confirmed(pane, terminal=terminal)
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"anomaly: {self.session}:{pane}: pane retained: {error}", file=sys.stderr)
+            return False
+
     def close_tab_confirmed(self, pane: str, *, target: str = "", terminal: str = "") -> bool:
         """Return true only after the selected pane and terminal are absent."""
         row = self.pane_row(pane)
