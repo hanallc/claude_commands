@@ -1739,7 +1739,7 @@ _notice_keys: ContextVar[Path | None] = ContextVar("notice_keys", default=None)
 
 
 def write_key_states(states: KeyStates) -> None:
-    """Replace and sync the key records before their next external step."""
+    """Save and sync the key changes before the next external step."""
     review_hold.write_message_keys(_notice_keys.get() or STATE,
                                    states.records if isinstance(states, review_hold.KeyChanges) else states)
 
