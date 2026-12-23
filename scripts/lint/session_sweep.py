@@ -20,7 +20,8 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    A bad tag keeps the folder. A Git ignored file also keeps the folder outside a valid cache.
    An unreadable folder stays. Exempt the lock file and the lease file of a saved copy, by their exact names beside
    the copy, when no process holds the lock (nate, Dec 23, List 6062). The removal holds that lock.
-   Exempt also the record files that the copy tool wrote in the copy, when the records agree.
+   Exempt also the record files that the copy tool wrote in the copy, when the records agree, and its empty lock file
+   .git/.claude-busy when no process holds it. The removal holds that lock too.
 8. No repository outside the folder uses its Git objects. A borrower check that cannot read each candidate keeps the folder.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
@@ -306,8 +307,16 @@ def free_copy_files(directory: SessionDirectory, git: SavedSessionGit, held: Exi
     return frozenset(names)
 
 
-def recorded_copy_files(directory: SessionDirectory, git: SavedSessionGit) -> tuple[str, ...]:
-    """The record files that the copy tool wrote in a saved copy, when its records agree."""
+def recorded_copy_files(directory: SessionDirectory, git: SavedSessionGit, held: ExitStack) -> tuple[str, ...]:
+    """The record files that the copy tool wrote in a saved copy, when its records agree.
+
+    The Git folder of the copy holds the empty lock file of its user. The stack holds that lock.
+    """
+    if directory.path in git.markers:
+        mark = directory.entries.get(scratch.BUSY)
+        free = (mark is not None and stat.S_ISREG(mark.st_mode) and mark.st_size == 0
+                and held.enter_context(scratch.busy_locks(directory.path.parent, create=False)))
+        return (scratch.BUSY,) if free else ()
     if directory.path / GIT not in git.markers:
         return ()
     record = copy_record.read_record(directory.path / copy_record.RECORD)
@@ -334,7 +343,7 @@ def folder_size_or_loose_file(folder: Path, git: SavedSessionGit, held: ExitStac
                 cached = not repository
             if cached:
                 caches.add(path)
-            copy_files = free_copy_files(directory, git, held).union(recorded_copy_files(directory, git))
+            copy_files = free_copy_files(directory, git, held).union(recorded_copy_files(directory, git, held))
             for name, info in directory.entries.items():
                 if stat.S_ISDIR(info.st_mode):
                     continue

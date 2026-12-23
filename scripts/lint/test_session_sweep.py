@@ -537,6 +537,7 @@ class EndedFolderTests(unittest.TestCase):
                          {"kind": "remote-mirror", "owner": "o", "repo": "hana", "session": "s1"})}
             for name, text in files.items():
                 _ = (copy / name).write_text(text)
+            _ = (copy / ".git" / scratch.BUSY).write_text("")
             # The copy tool names its record files in the exclude file of the copy.
             _ = (copy / ".git/info/exclude").write_text("".join(f"/{name}\n" for name in files))
         return copy
@@ -559,6 +560,31 @@ class EndedFolderTests(unittest.TestCase):
                 self.assertTrue((copy / name).is_file())
                 _ = (copy / name).write_text(saved)
         self.assertIsInstance(self.ended(), int)
+
+    def test_a_held_or_changed_busy_file_keeps_the_folder(self) -> None:
+        busy = self.recorded_copy() / ".git" / scratch.BUSY
+        kept = f"{REASON.LOOSE_FILE.value} ({busy})"
+        with scratch.busy_locks(busy.parent.parent, create=False) as free:
+            self.assertTrue(free)
+            self.assertEqual(self.ended(), kept)
+            self.assertEqual(self.remove(), kept)
+        _ = busy.write_text("1")
+        self.assertEqual(self.ended(), kept)
+        self.assertEqual(self.remove(), kept)
+        self.assertTrue(busy.is_file())
+
+    def test_the_removal_holds_the_busy_file_after_the_file_check(self) -> None:
+        copy = self.recorded_copy()
+        states: list[bool] = []
+
+        def read_lock(_folder: Path) -> str:
+            with scratch.busy_locks(copy, create=False) as free:
+                states.append(free)
+            return ""
+
+        with mock.patch.object(scratch, "borrower_reason", side_effect=read_lock):
+            self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertEqual(states, [False])
 
     def test_another_file_in_a_recorded_copy_keeps_the_folder(self) -> None:
         copy = self.recorded_copy()

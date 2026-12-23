@@ -646,6 +646,8 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    beside a saved copy when no process holds the lock (nate, Dec 23, List 6062). The removal holds the lock until the folder is gone.
    It exempts also the record files in the root of that copy: `.scratch.json`, and `.copy-session`, `.mac-test-mirror` and
    `.copy-record.json` when these three agree (`scratch.copy_record_files`).
+   It exempts the lock file `.git/.claude-busy` of that copy when the file is empty and no process holds the lock.
+   The removal holds this lock too. A test makes a copy with the copy tool, so a new file of that tool fails the test first.
 8. No repository outside the folder uses its Git objects. The sweep runs the borrow check of `copies.md` when it lists the
    folder and again before the removal. A check that cannot read each candidate keeps the folder.
    The temporary sweep runs the same check before it removes a scratch or run folder.
