@@ -3901,7 +3901,8 @@ The Go recovery handles its next-step notice when the recipient still has an uns
 Only the Go path sends that notice, with the Go, also when nate presses Go during the start recovery.
 When the producer is not a Go recipient, the List Tell recovery sends the notice alone.
 
-`go_check.py <go id>` asks the server with the caller's staff id from `staff.py`.
+`go_check.py <go id>` asks the server on the console host, `for_you.host`, with the caller's staff id from `staff.py`.
+Thus the command uses the same ledger on natedev and on the Mac.
 The server answers `go ok` only when all of these are true:
 
 1. The record exists.
@@ -3912,6 +3913,17 @@ The server answers `go ok` only when all of these are true:
 Then it marks the record used, under the ledger file lock, so a Go has one use at most.
 When that write cannot confirm folder durability, the mark is on disk, and the server answers `go ok`.
 A second use, another caller and an unknown id get one refusal line and exit 1.
+
+The target runs the check directly before the action.
+When no part of the action ran, the team or the target sends `the_list.py go-result <item> <ask> --state not-started --result "<reason>"`.
+When a part ran, it sends `done` or `refused`.
+`go_ledger.give_back` holds the ledger lock, then the List lock, in the order of the check.
+It marks the ledger record not used first. Then the List returns the running request to given, with the same go id.
+After a stop between the two writes, the List still has the request as running, so a check refuses the Go.
+The same command then completes the return.
+An older Go has no running state. After the same stop it is valid again, but the log has no row with the reason.
+The card shows the green line again. The log shows “Go request A1 is given — <agent>: <reason>”.
+The return sends nothing to nate.
 
 Risks:
 
@@ -5592,6 +5604,8 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   It writes the ledger record in `<state folder>/go-ledger/` before it closes the ask; see [Asks for nate's Go](#asks-for-nates-go).
 - `GET /console/go-check?id=<go id>&caller=<staff id>` answers `go_check.py` with JSON `ok` and `text`.
   It gives 200 and marks the record used for the first check by the target, and 403 for each refusal.
+- `GET /console/go-return?item=<item>&ask=<ask>&result=<reason>&caller=<staff id>` answers `go-result --state not-started` with the same JSON.
+  It gives 200 when the Go is valid again, and 403 for each refusal.
 - Each request writes the standard access line to stderr.
 
 ### Pasted images in words boxes

@@ -2392,12 +2392,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path == pasted_image.PATH:
             self.pasted_image_read(route.query)
             return None
-        if route.path == go_ledger.GO_CHECK_PATH:
+        if route.path in (go_ledger.GO_CHECK_PATH, go_ledger.GO_RETURN_PATH):
             with list_admission.operation(wait=False) as entered:
                 if entered is list_admission.Admission.STOPPED:
-                    self.json_response(503, {"ok": False, "text": "The List is stopped. Check this Go again after the release."})
+                    self.json_response(503, {"ok": False, "text": "The List is stopped. Run the same command again after the release."})
                 else:
-                    self.go_check(route.query)
+                    (self.go_check if route.path == go_ledger.GO_CHECK_PATH else self.go_return)(route.query)
             return None
         if route.path == console_tune.PAGE_PATH:
             self.tune_token(route.query)
@@ -6435,6 +6435,27 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             answer = go_ledger.check(server.store_folder, fields["id"][0], fields["caller"][0])
         except (OSError, ValueError) as error:
             self.browser_failure(503, "The go ledger is not available.", error)
+            return
+        self.json_response(200 if answer["ok"] else 403, answer)
+
+    def go_return(self, query: str) -> None:
+        """Answer go-result not-started: free a Go whose action did not start."""
+        server = cast(ReviewLinksServer, self.server)
+        fields = parse_qs(query, keep_blank_values=True)
+        if set(fields) != {"item", "ask", "result", "caller"} or any(len(values) != 1 for values in fields.values()):
+            self.json_response(400, {"ok": False, "text": "give one item, one ask, one result and one caller."})
+            return
+        identity, ask_id, reason, person = (fields[name][0] for name in ("item", "ask", "result", "caller"))
+        try:
+            members = staff.snapshot()
+            caller = members.by_id(staff.StaffId(person))
+            if caller is None:
+                self.json_response(403, {"ok": False, "text": "the current session has no staff row"})
+                return
+            keeper = record_store.list_keeper_row(conf.read_or_repository("console"), members, list_records.ListError)
+            answer = go_ledger.give_back(server.store_folder, keeper.id, identity, ask_id, reason=reason, caller=caller)
+        except (OSError, ValueError) as error:
+            self.browser_failure(503, "The go ledger is not available. Run the same command again.", error)
             return
         self.json_response(200 if answer["ok"] else 403, answer)
 

@@ -33,7 +33,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     list_question_delivery, go_check, go_ledger, studio_cache, change_page, images, list_page, send_hold, serve,
-    notice_alerts, studio_page,
+    notice_alerts, studio_page, for_you,
 )
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1228,6 +1228,51 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 reply = self.request(go_ledger.GO_CHECK_PATH + query)
                 self.assertEqual((reply.status, json.loads(reply.body)), (400, {"ok": False, "text": "give one go id and one caller."}))
         self.assertIs(go_ledger.read(self.root, go_id)["used"], True)
+
+    def test_go_commands_ask_the_console_host_from_each_machine(self) -> None:
+        console = for_you.ConsoleAddress("192.0.2.9", 8765)
+        with patch.object(for_you, "console_address", return_value=console):
+            self.assertEqual(go_check.server_address(), ("192.0.2.9", 8765))
+        failed = subprocess.TimeoutExpired("tailscale", 2)
+        with patch.object(for_you, "console_address", side_effect=failed), self.assertRaisesRegex(OSError, "console server address"):
+            _ = go_check.server_address()
+
+    def test_go_result_not_started_frees_the_go_through_the_server(self) -> None:
+        morty, unit, item, ask, body = self.go_fixture()
+        self.assertEqual(self.post_go(body)[0], 200)
+        entry, = self.go_ledger_records()
+        address = self.enterContext(patch.object(go_check, "server_address", return_value=("127.0.0.1", self.port)))
+        _ = self.enterContext(patch.object(serve.ReviewLinksHandler, "log_message"))  # Its lines go to the same stderr.
+
+        def run(command: Callable[[list[str]], int], *args: str, session: str = unit.current_session) -> tuple[int, str]:
+            output = StringIO()
+            with (patch.dict(os.environ, {"CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": session}),
+                  redirect_stdout(output), redirect_stderr(output)):
+                result = command(list(args))
+            return result, output.getvalue()
+        give_back = ("go-result", item.id, ask.ask_id, "--state", "not-started", "--result", "The session stopped & lost 1 + 1.")
+        accepted = (0, "go ok: Merge needsme to main.\n")
+        self.assertEqual(run(go_check.main, entry.stem), accepted)
+        self.assertEqual(run(the_list.main, *give_back, session=morty.current_session),
+                         (1, "the_list: only the Go team or target can change this request\n"))
+        address.return_value = ("127.0.0.1", 1)
+        result, output = run(the_list.main, *give_back)
+        self.assertEqual(result, 1)
+        self.assertRegex(output, r"^the_list: the server is not available \(.+\)\. Run the same command again\n$")
+        self.assertTrue(go_ledger.read(self.root, entry.stem)["used"])
+        address.return_value = ("127.0.0.1", self.port)
+        with patch.object(go_ledger, "give_back", side_effect=OSError("disk")):
+            self.assertEqual(run(the_list.main, *give_back),
+                             (1, "review-links browser answer: disk\nthe_list: The go ledger is not available. Run the same command again.\n"))
+        self.assertEqual(run(the_list.main, *give_back), (0, f"{item.id} {ask.ask_id} given\n"))
+        saved = list_records.load(morty.id, item.id)
+        self.assertEqual(saved.log[-1].what, list_records.GoReturned(saved.asks[0], "The session stopped & lost 1 + 1."))
+        self.assertEqual(run(go_check.main, entry.stem), accepted)
+        for query in ("", f"?item={item.id}&ask={ask.ask_id}&caller={unit.id}"):
+            reply = self.request(go_ledger.GO_RETURN_PATH + query)
+            self.assertEqual((reply.status, json.loads(reply.body)),
+                             (400, {"ok": False, "text": "give one item, one ask, one result and one caller."}))
+        self.assertTrue(go_ledger.read(self.root, entry.stem)["used"])
 
     def test_studio_unlinks_and_restores_the_saved_related_item(self) -> None:
         keeper, item = self.list_keeper_item("Check the links")

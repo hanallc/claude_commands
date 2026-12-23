@@ -1633,6 +1633,13 @@ class ListPageTests(ListPageFixture):
             markup = self.render_card_fixture(self.root / "reviews").decode()
         self.assertNotIn(sent, text(without_role_colors(markup)))
         self.assertIn("Go request A1 is running", text(without_role_colors(markup)))
+        # List 6185: a Go whose action did not start waits for its start again, with no new request for nate.
+        _ = the_list.return_go(MORTY.id, item.id, ask.ask_id, "0" * 32, reason="The session stopped.", caller=merge)
+        with patch.object(list_page, "counts_strip", return_value=""):
+            markup = self.render_card_fixture(self.root / "reviews").decode()
+        self.assertEqual(text(without_role_colors(markup)).count(sent), 1)
+        self.assertIn("Go request A1 is given — natemerge: The session stopped.", text(without_role_colors(markup)))
+        self.assertEqual(list_page.go_rows(self.root / "reviews"), ())
         closed = self.add("Closed with an open ask", number=2)
         _ = the_list.add_ask(MORTY.id, closed.id, kind=list_records.AskKind.GO, target=merge.id, what="Merge.",
                              why="It needs nate.", config=False, requester=MORTY.id, source="morty")

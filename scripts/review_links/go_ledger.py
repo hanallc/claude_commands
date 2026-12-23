@@ -21,6 +21,7 @@ from scripts.review_links import change_page, new_item_dialog
 GO_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go"
 GO_NO_PATH = f"/{change_page.CONSOLE_FOLDER}/list-go-no"
 GO_CHECK_PATH = f"/{change_page.CONSOLE_FOLDER}/go-check"
+GO_RETURN_PATH = f"/{change_page.CONSOLE_FOLDER}/go-return"
 LEDGER_FOLDER = "go-ledger"
 CHECK_COMMAND = "~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check.py"
 GO_ID = re.compile(r"[0-9a-f]{32}")
@@ -291,6 +292,36 @@ def check(root: Path, go_id: str, caller: str) -> GoCheckAnswer:
                 raise
             # The List's running state already prevents a second use.
         return {"ok": True, "text": entry["what"]}
+
+
+def give_back(root: Path, keeper: staff.StaffId, identity: str, ask_id: str, *, reason: str, caller: staff.StaffRow
+              ) -> GoCheckAnswer:
+    """Free a used Go whose action did not start, so its target can check it again.
+
+    The ledger record changes first. After a stop between the two writes, the List still has the Go as running.
+    A check then refuses the Go, and the same command completes the return.
+    """
+    with locked(root):
+        try:
+            ask = next((ask for ask in list_records.load(keeper, identity).asks if ask.ask_id == ask_id), None)
+            if ask is None:
+                return {"ok": False, "text": f"{identity} has no ask {ask_id}"}
+            the_list.require_go_return(ask, reason, caller=caller)
+            path = _path(root, ask.go_id)
+            entry = _read(path)
+        except (FileNotFoundError, ValueError) as error:
+            return {"ok": False, "text": "no Go has this id." if isinstance(error, FileNotFoundError) else str(error)}
+        if ask.state is list_records.GoState.GIVEN and not entry["used"]:
+            return {"ok": True, "text": ask.state}  # The Go still waits for its start.
+        if entry["used"]:
+            entry["used"] = False
+            with suppress(atomic_file.AtomicDurabilityUnconfirmed):  # The new record is on disk.
+                atomic_file.write_text_atomic(path, json.dumps(entry, ensure_ascii=False))
+        try:
+            returned = the_list.return_go(keeper, identity, ask_id, ask.go_id, reason=reason, caller=caller)
+        except ValueError as error:
+            return {"ok": False, "text": str(error)}
+        return {"ok": True, "text": returned.state}
 
 
 def message(item: list_records.ListItem, ask: list_records.Ask, entry: GoRecord, agent: str) -> str:

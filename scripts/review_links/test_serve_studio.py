@@ -1308,7 +1308,7 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
         with self.list_stop():
             reply = self.request(path)
             self.assertEqual((reply.status, json.loads(reply.body)), (
-                503, {"ok": False, "text": "The List is stopped. Check this Go again after the release."}))
+                503, {"ok": False, "text": "The List is stopped. Run the same command again after the release."}))
             self.assertFalse(go_ledger.read(self.root, entry.stem)["used"])
         self.assertEqual(self.request(path).status, 200)
         self.assertTrue(go_ledger.read(self.root, entry.stem)["used"])

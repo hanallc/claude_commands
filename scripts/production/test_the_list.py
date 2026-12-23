@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from types import ModuleType
 from typing import IO, Literal, Protocol, cast, final, override
@@ -6356,6 +6357,104 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertTrue(go_ledger.read(ledger, go_id)["used"])
         self.assertEqual(go_ledger.check(ledger, go_id, OWNER.id), {"ok": False, "text": "this Go was already used."})
         self.assertEqual(list_records.load(MORTY.id, item.id).asks[0].status, list_records.GoRunning(START, go_id))
+
+    def started_go(self, details: list_records.GoRequestDetails | list_records.NoGoDetails, ledger: Path
+                   ) -> tuple[list_records.ListItem, str]:
+        """Give one Go and use its check."""
+        with patch.object(the_list, "now", return_value=START):
+            item = self.add()
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.GO, target=OWNER.id, what="Merge.",
+                                   why="It needs nate.", config=False, requester=MORTY.id, source="morty", details=details)
+            go_id = go_ledger.record(ledger, ask=ask, item=f"{MORTY.id}/{item.id}", recipients=(OWNER.id,),
+                                     client="192.0.2.2", page="page", moment=START)["go_id"]
+            _ = the_list.give_go(MORTY.id, item.id, ask.ask_id, go_id, source="nate")
+        if details is list_records.NoGoDetails.LEGACY:  # An older record does not track the request.
+            path = ledger / go_ledger.LEDGER_FOLDER / f"{go_id}.json"
+            fields = cast(dict[str, object], json.loads(path.read_text()))
+            self.assertIs(fields.pop("tracks_request"), True)
+            _ = path.write_text(json.dumps(fields))
+        self.assertTrue(go_ledger.check(ledger, go_id, OWNER.id)["ok"])
+        self.assertTrue(go_ledger.read(ledger, go_id)["used"])
+        self.assertIs(list_records.load(MORTY.id, item.id).asks[0].state,
+                      list_records.GoState.GIVEN if details is list_records.NoGoDetails.LEGACY else list_records.GoState.RUNNING)
+        return the_list.mark_read(MORTY.id, item.id, source="morty"), go_id
+
+    def test_a_go_that_did_not_start_returns_for_one_more_check(self) -> None:
+        ledger = self.root / "reviews"
+        _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
+        for details, caller in ((list_records.GoRequestDetails(RUNNER.id, "The merge waits."), RUNNER),
+                                (list_records.GoRequestDetails(RUNNER.id, "The merge waits."), OWNER),
+                                (list_records.NoGoDetails.LEGACY, OWNER)):
+            with self.subTest(details=details, caller=caller.name):
+                item, go_id = self.started_go(details, ledger)
+                give_back = partial(go_ledger.give_back, ledger, MORTY.id, item.id, "A1")
+                for reason, person in (("The session stopped.", OTHER), ("two\nlines", caller)):
+                    self.assertFalse(give_back(reason=reason, caller=person)["ok"])
+                self.assertTrue(go_ledger.read(ledger, go_id)["used"])
+                self.assertEqual(list_records.load(MORTY.id, item.id), item)
+                for _ in range(2):  # The second command repeats a return whose answer was lost.
+                    self.assertEqual(give_back(reason="The session stopped.", caller=caller), {"ok": True, "text": "given"})
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual((saved.asks[0].status, saved.unread_since),
+                                 (list_records.AskGiven(START, go_id), item.unread_since))
+                self.assertEqual([change.what for change in saved.log[len(item.log):]],
+                                 [list_records.GoReturned(saved.asks[0], "The session stopped.")])
+                self.assertEqual(go_ledger.check(ledger, go_id, OWNER.id), {"ok": True, "text": "Merge."})
+                self.assertEqual(go_ledger.check(ledger, go_id, OWNER.id), {"ok": False, "text": "this Go was already used."})
+
+    def test_a_stop_during_a_go_return_keeps_the_go_and_permits_no_second_use(self) -> None:
+        ledger = self.root / "reviews"
+        _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
+        item, go_id = self.started_go(list_records.GoRequestDetails(RUNNER.id, "The merge waits."), ledger)
+        give_back = partial(go_ledger.give_back, ledger, MORTY.id, item.id, "A1", reason="The session stopped.", caller=RUNNER)
+        with patch.object(the_list, "return_go", side_effect=OSError("stopped")), self.assertRaisesRegex(OSError, "stopped"):
+            _ = give_back()
+        self.assertFalse(go_ledger.read(ledger, go_id)["used"])
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+        self.assertEqual(go_ledger.check(ledger, go_id, OWNER.id), {"ok": False, "text": "this Go was already used."})
+        self.assertEqual(give_back(), {"ok": True, "text": "given"})
+        self.assertTrue(go_ledger.check(ledger, go_id, OWNER.id)["ok"])
+
+    def test_only_a_running_go_returns(self) -> None:
+        ledger = self.root / "reviews"
+        _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
+        for state in the_list.GoResultState:
+            item, go_id = self.started_go(list_records.GoRequestDetails(RUNNER.id, "The merge waits."), ledger)
+            _ = the_list.save_go_result(MORTY.id, item.id, "A1", state=state, result="Saved.", caller=OWNER)
+            self.assertEqual(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER),
+                             {"ok": False, "text": f"A1 is {state}; only a running Go can wait for its start again"})
+            self.assertTrue(go_ledger.read(ledger, go_id)["used"])
+        for close in (partial(the_list.close_go_no, source="nate"), partial(the_list.close_go_in_tab, caller=OWNER),
+                      partial(the_list.withdraw_ask, reason="The step can wait.", caller=MORTY), None):
+            item = self.add()
+            ask = self.open_go_request(item)
+            if close is not None:
+                _ = close(MORTY.id, item.id, ask.ask_id)
+            before = list_records.load(MORTY.id, item.id)
+            self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, ask.ask_id, reason="Again.", caller=OWNER)["ok"])
+            self.assertEqual(list_records.load(MORTY.id, item.id), before)
+
+        for details in (list_records.NoGoDetails.APPROVAL, list_records.ChoiceDetails(("Keep", "Undo"), "We continue.")):
+            item = self.add()
+            choice = isinstance(details, list_records.ChoiceDetails)
+            ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE if choice else list_records.AskKind.APPROVAL,
+                                   target=OWNER.id, what="Which view?", why="It has two.", config=False,
+                                   requester=MORTY.id, source="morty", details=details)
+            self.assertIsInstance(ask, list_records.AskOpened if choice else list_records.Ask)
+            _ = the_list.give_go(MORTY.id, item.id, "A1", "d" * 32, source="nate", answer="Keep" if choice else "")
+            before = list_records.load(MORTY.id, item.id)
+            self.assertFalse(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="Again.", caller=OWNER)["ok"])
+            self.assertEqual(list_records.load(MORTY.id, item.id), before)
+
+    def test_a_returned_go_does_not_keep_the_item_unread_after_a_later_go(self) -> None:
+        ledger = self.root / "reviews"
+        _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
+        item, _ = self.started_go(list_records.GoRequestDetails(RUNNER.id, "The merge waits."), ledger)
+        self.assertTrue(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="The session stopped.", caller=RUNNER)["ok"])
+        ask = self.open_go_request(item)
+        self.assertIsInstance(list_records.load(MORTY.id, item.id).unread_since, datetime)
+        given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "e" * 32, source="nate").item
+        self.assertNotIsInstance(given.unread_since, datetime)
 
     def test_go_result_cli_saves_done_and_refused_once(self) -> None:
         for outcome in (list_records.GoDone, list_records.GoRefused):
