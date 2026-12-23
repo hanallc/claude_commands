@@ -647,8 +647,9 @@ class LedgerTests(CostFixture):
         self.book.stage_gate_start(staging, self.settings, now)
         book = ledger.CostLedger(staging)
         (staging / 'charges').mkdir()
-        for number in range(4):
-            start = self.start + number * day
+        # Each day of the month before today has a complete bill.
+        first = int(datetime.fromtimestamp(now, UTC).replace(day=1, hour=0, minute=0, second=0).timestamp())
+        for start in range(first, today, day):
             name = datetime.fromtimestamp(start, UTC).date().isoformat()
             write_text_atomic(staging / 'charges' / (name + '.json'), json.dumps(ledger.charge_record(ledger.ChargeRead(
                 name, start + day, start, start + day, Decimal(10), Decimal(0), Decimal(0),
@@ -665,8 +666,7 @@ class LedgerTests(CostFixture):
                           *_: object, **_options: object) -> tuple[ledger._GateStartBooking, ...]:  # pyright: ignore[reportPrivateUsage]
             return target.read(record)
 
-        def check(daily: str) -> tuple[ledger._GateBookingProjection, dict[str, ledger.GateReservation]]:  # pyright: ignore[reportPrivateUsage]
-            self.costs({'daily_limit_usd': daily})
+        def check() -> tuple[ledger._GateBookingProjection, dict[str, ledger.GateReservation]]:  # pyright: ignore[reportPrivateUsage]
             with mock.patch.object(ledger, '_gate_spending_cache', ledger._GateSpendingCache()):  # pyright: ignore[reportPrivateUsage]
                 reader = ledger.GateSpendingReader(staging)
                 snapshot = reader.read_snapshot()
@@ -683,9 +683,10 @@ class LedgerTests(CostFixture):
 
         for daily, reason in (('100', ''), ('1', 'daily_limit')):
             with self.subTest(daily=daily):
-                projection, prices = check(daily)
+                self.costs({'daily_limit_usd': daily})
+                projection, prices = check()
                 with mock.patch.object(history_type, 'for_spending', read_each_box):
-                    expected, every_price = check(daily)
+                    expected, every_price = check()
                 self.assertEqual((projection.reason, expected.reason), (reason, reason))
                 self.assertEqual(projection.breach, expected.breach)
                 self.assertEqual(projection.record, expected.record)

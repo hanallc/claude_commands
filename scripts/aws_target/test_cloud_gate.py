@@ -686,11 +686,11 @@ class GuestResultTests(unittest.TestCase):
         result = self.gate_result()
         gate_row = ledger.mapping(result['gate'])
         job, *_ = ledger.rows(gate_row, 'jobs')
-        gate_row['jobs'] = [{**job, 'output': 'x' * 100_000}] * 40
-        ledger.mapping(result['record'])['modules'] = [{'output': 'x' * 100_000}] * 40
+        gate_row['jobs'] = [{**job, 'output': 'x' * 100_000}] * 80
+        ledger.mapping(result['record'])['modules'] = [{'output': 'x' * 100_000}] * 80
         cloud_gate.save(path, result)
         size = path.stat().st_size
-        self.assertGreater(size, 7_000_000)
+        self.assertGreater(size, 15_000_000)
         tracemalloc.start()
         self.addCleanup(tracemalloc.stop)
         _ = cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result)
