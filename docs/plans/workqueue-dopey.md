@@ -22,7 +22,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-dopey.md and do i
   - `scripts/production/step_events.py` — `first_step(kind) -> WorkStep | NoStep`.
   - `scripts/production/the_list.py` — `add(..., before_save=)`, `fire_scheduled`, `_fire_scheduled_item`, `_prepare_scheduled_runs`.
   - `scripts/production/list_settings.py` — `read_model(folder)`, `Model`, `Family`, `Route`, `read_routes`.
-  - `scripts/production/family_move.py`, `family_move_proof.py` — the move tool of grumpy, on `origin/grumpy-p12`. The general form is final at `d2a3f86c15` (`FamilyMove`, `FAMILY_MOVES`); a later commit adds the proof file. Not on main yet. grumpy owns `serve.py` and `review_actions.py`: send it each change of these two files as text (grumpy, Dec 22 21:19 +07).
+  - `scripts/production/family_move.py`, `family_move_proof.py` — the move tool of grumpy, on `origin/grumpy-p12`. The tool is final at `b478a2bc73`. Its general form (`FamilyMove`, `FAMILY_MOVES`) is the same as at `d2a3f86c15`. Not on main yet. This unit makes the changes of `serve.py` and `review_actions.py` on `dopey-p3`, after the join of the next tip of grumpy (workqueue, Dec 22 22:14 +07).
   - `scripts/production/change_review.py`, `old_changes.py`, `obsolete_records.py` — the change tables, their old rows and the old key map.
   - `scripts/review_links/change_page.py`, `change_browser.py` — the page and the saves of a change.
 - **Test lanes:** none. Each Python test is beside its source, as `test_<module>.py`.
@@ -43,7 +43,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-dopey.md and do i
 - **Source documents:** the brief, the rules, `split.md`, `new-record-form.md` and `question-move-contract-review.md` are in `/home/natepiano/rust/hanadocs/showrunners/workqueue/`. "Plan version 7" is `/home/natepiano/rust/hanadocs/morty/work-queue-complete-plan-v7.md`.
 - **Fresh facts:** Phases 3 to 6 use code of other units that is not on main. Before the dispatch of each of these phases, merge main and run `/plan:to_phased_plan` on this file. That run corrects the file facts.
 - **Parallel work:** Phases 1 and 2 share no file and run beside each other. Phase 5 can run beside Phases 3 and 4. A parallel branch does not change this plan.
-- **Merges:** Phase 1 alone. Phases 3 and 4 together, after the release of the proposals and efficiency moves (step 14E). Phase 5 alone, after steps 23B and 25. Phase 6 alone.
+- **Merges:** Phase 1 alone. Phase 7 alone, before the stop of the investigations (Dec 24 09:00 +07). Phases 3 and 4 together, after the release of the proposals and efficiency moves (step 14E). Phase 5 alone, after steps 23B and 25. Phase 6 alone.
 - **Operations (no code, not phases):**
   1. The List stop of the changes, planned for Dec 25 09:00 +07.
   2. Step 37: at the cutover, start the scan. Record each daily result, each Bug and the end.
@@ -54,86 +54,25 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-dopey.md and do i
 
 ### Phase 1 — The scan and the rule of the clean days (step 28A)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
-
-**Goal:** one function gives each open record that `config/workflow.conf` does not permit, and one calculation gives the end of the scan. No command and no page uses them.
-
-**Spec:**
-
-1. Add a reader to `workflow.py`. It gives the type to workflow map, and for each workflow its `start`, `steps` and `end`. Read `types.*.workflow`, `workflow.*.start`, `workflow.*.steps` and `workflow.*.end` with the same config read, fallback and cancellation as `read()`. The word `none` gives an empty set. `read()` and its callers do not change.
-2. Make `workflow_scan.py`:
-
-```python
-class FindingKind(StrEnum):
-    UNREADABLE, NO_TYPE, STATE, STEP, STEP_MISSING, MARK
-
-@dataclass(frozen=True)
-class Finding:
-    number: int
-    kind: FindingKind
-    cause: str      # equal for each record with the same fault
-
-def findings(items: Iterable[ListItem], rules: Rules) -> tuple[Finding, ...]
-def scan(keeper: staff.StaffId) -> tuple[Finding, ...]
-```
-
-   | Kind | Rule |
-   | --- | --- |
-   | UNREADABLE | `list_records.load` refuses the record: an unknown state, mark, type or step, or damaged data. |
-   | NO_TYPE | `recorded_item_type` gives `NoItemType`. It reads no title, and `item_type` does. |
-   | STATE | The state is New or Scheduled, and `start` of the workflow does not name it. Each other state in the file is permitted. |
-   | STEP | `shown_step` gives a step that the workflow does not name. A Task can also have each step of the code workflow (plan version 7, section 2). |
-   | STEP_MISSING | A Working item has no shown step, and its workflow has steps. |
-   | MARK | A mark is not in the file. |
-
-   - A value with `old=yes` in the file (Answered, Feature) is permitted, because a saved item can still have it.
-   - `findings` skips a Closed item. `scan` reports a Closed record only when it is UNREADABLE.
-   - `cause` is the kind, the workflow and the wrong value, for example `step/study/writing`. It holds no title and no item number. An UNREADABLE cause uses the error class.
-   - One damaged record does not stop the scan. The scan reads no title and no other text as a rule (nate, Dec 5: no word test).
-   - `findings` reads no file and no clock. `scan` takes no lock and writes nothing.
-3. Make `scan_days.py`. It is pure. Its caller gives the clock and the config values.
-
-```python
-@dataclass(frozen=True)
-class DayResult:
-    day: date       # the day in the zone of nate
-    findings: int
-
-class ScanEnd(Enum):
-    CONTINUE, REMOVE, ASK
-
-def with_result(days: tuple[DayResult, ...], result: DayResult) -> tuple[DayResult, ...]
-def clean_days(days: tuple[DayResult, ...]) -> int
-def decide(days: tuple[DayResult, ...], *, started: date, today: date,
-           clean_limit: int, ask_after: int, asked: bool) -> ScanEnd
-```
-
-   - Two results on one day give one day. The day is clean only when each result has no finding.
-   - `clean_days` counts the clean days after the last day with a finding.
-   - A day with no scan does not count, and it does not start the count again.
-   - `REMOVE` comes at `clean_limit` clean days. It wins over `ASK`.
-   - `ASK` comes when `ask_after` days passed since `started` and `asked` is false. After it, the scan continues, and `REMOVE` can still come.
-4. **First result, before the tests and the documents:** run `scan` on a fresh sealed copy and send workqueue the count of findings for each cause, by Dec 22 23:30 +07. sneezy needs it for step 29.
-5. Add two keys with their limits to `config/the_list.conf`: `workflow_scan.clean_days=14` and `workflow_scan.question_after_days=30`.
+- `workflow.read_rules() -> Rules` reads the type to workflow map, the `start`, `steps` and `end` of each workflow, and the marks from `config/workflow.conf`. It reads fixed keys, so a change to a shown word changes no rule. The word `none` gives an empty set.
+- `workflow_scan.findings(items, rules)` is pure. `workflow_scan.scan(keeper)` reads each record separately, takes no lock and writes nothing. Each returns `tuple[Finding, ...]`.
+- `Finding` has `number`, `kind` and `cause`. `FindingKind` is `UNREADABLE`, `NO_TYPE`, `STATE`, `STEP`, `STEP_MISSING` or `MARK`. Equal faults have an equal cause, for example `step/study/writing`. A cause holds no title and no item number.
+- A Closed record gives a finding only when it is unreadable. A Task can also have each step of the code workflow.
+- `scan_days.with_result`, `clean_days` and `decide` are pure. `decide` gives `ScanEnd.REMOVE` at the limit of clean days, `ASK` one time after the question limit, and `CONTINUE` in each other case. `REMOVE` wins over `ASK`. A day with no scan does not count and does not start the count again.
 
 **Files:**
-- `scripts/production/workflow.py`, `scripts/production/test_workflow.py` — the reader of the rules
-- `scripts/production/workflow_scan.py`, `scripts/production/test_workflow_scan.py` — new: the findings
-- `scripts/production/scan_days.py`, `scripts/production/test_scan_days.py` — new: the clean days and the end
-- `config/the_list.conf` — the two keys
-- `docs/as-built/the-list.md`, `docs/as-built/staff-accessors.md` — the behavior and the accessor row
+- `scripts/production/workflow.py` — the reader of the rules
+- `scripts/production/workflow_scan.py` — the findings
+- `scripts/production/scan_days.py` — the clean days and the end
+- `config/the_list.conf` — `workflow_scan.clean_days=14`, `workflow_scan.question_after_days=30`
 
-**Workers:** 2 writers — split by module.
-- `impl` — `workflow.py`, `workflow_scan.py`, their tests and `docs/as-built/`
-- `test` — opens as impl: `scan_days.py`, its test and `config/the_list.conf`
+**Binds later work:** the daily job uses `workflow_scan.scan`, `scan_days.decide` and the two config limits.
 
-**State:** none
+**Gotchas:** `list_records.load` wraps a missing file in `ListError`; `scan` skips such a record. `workflow.plan.end` is empty in the file.
 
-**Constraints from prior phases:** none
-
-**Acceptance gate:** the three test files pass, and the affected gate passes. The tests cover each finding kind, each type, an Answered item, a Feature, a Task with a code step, and a rename of a shown word that changes no finding. With a given clock they cover a clean day, a day with a finding, the end after 14 clean days, the question at 30 days, a missed day and two results on one day. On a fresh sealed copy, `scan` changes no file. The checkpoint notice gives the count of findings for each cause, because the cutover does not change most old records.
+**Ruled out:** a rule that reads the title or other text of an item (nate, Dec 5).
 
 ### Phase 2 — The move contract of the changes (step 14F, contract)  · status: todo
 
@@ -170,7 +109,8 @@ def decide(days: tuple[DayResult, ...], *, started: date, today: date,
 
 ### Phase 3 — The move tool has the changes (step 14F, move)  · status: todo
 
-**Depends on:** Phase 2. Outside this plan: the general form of the move tool on `grumpy-p12`.
+**Depends on:** the approved text of Phase 2. Outside this plan: the general form of the move tool on `grumpy-p12`.
+The work is on branch `dopey-p3` in `/home/natepiano/worktrees/claude/dopey/p3` (workqueue, Dec 22 22:14 +07). It holds step 16 of sleepy at `0bc778df8c` and the questions tip of grumpy at `8fb2f022a9`. Join each later commit of the two units.
 
 #### Work Order
 
@@ -182,21 +122,29 @@ def decide(days: tuple[DayResult, ...], *, started: date, today: date,
 2. Add the row `Family.CHANGES` to `FAMILY_MOVES`, with its own source identity, row checksum, history type, comparison and save. Do not add a second move path. Put the family code into the new module `change_move.py`.
 3. Keep the proof, the pictures, the check steps, the questions, the verdict and the feedback of each change, each with its time and author. When more than one change opens the same item, keep one history for each change.
 4. A reply or a verdict that only the item has stays. A conflict of two texts stops the move before the first write.
-5. The move changes no state, type, owner, queue place, mark or updated time of an item. It sends no message.
+5. The move changes no type, owner, queue place, mark or updated time of an item. It sends no message. It changes no state, with one exception of the contract (section 3): a Task in New with a change that has no verdict goes to Delivered (simone, Dec 22).
 6. Extend `family_move_proof.py` to this family: an interrupted move, the recovery, the full move, the release and each FAIL case of the check.
+7. `sweep_change_images` in `serve.py` keeps each picture that a List item names. If it cannot read a List item, it removes nothing. This merges before the move or with it (workqueue, Dec 22 22:14 +07).
+8. Do the work in two parts. Part A is the new module, its test and the map of the withdrawn changes. Part B is the row in the move tool, the proof, the old links and the picture sweep. Phase 4 has the rest of section 7 of the contract: `save_receipts.py`, `review_actions.py` and the pending and Undo rules in `serve.py`.
 
 **Files:**
 - `scripts/production/change_move.py`, `scripts/production/test_change_move.py` — new: the family
 - `scripts/production/family_move.py`, `scripts/production/family_move_proof.py`, `scripts/production/test_family_move.py` — the row and the proof
-- `scripts/production/old_changes.py`, `scripts/production/obsolete_records.py`, `scripts/production/test_obsolete_records.py` — the row checksum and the withdrawn changes
+- `scripts/production/obsolete_records.py`, `scripts/production/test_obsolete_records.py` — the withdrawn changes
+- `scripts/production/new_records.py` — the details of a moved change
+- `scripts/production/the_list.py` — one save function for a moved item
+- `scripts/review_links/serve.py`, `scripts/review_links/test_list_page.py` — the picture sweep (part B)
+- `scripts/review_links/family_routes.py`, `scripts/review_links/moved_saves.py`, `scripts/review_links/test_moved_saves.py` — the old links (part B)
+- `docs/as-built/review-links.md` — the sweep and the old links
+- `docs/as-built/the-list.md`, `docs/as-built/staff-accessors.md` — the behavior and the accessor row
 
 **Workers:** 2 writers — split by file group.
-- `impl` — `change_move.py`, its test, `old_changes.py`, `obsolete_records.py` and `test_obsolete_records.py`
-- `test` — opens as impl: `family_move.py`, `family_move_proof.py` and `test_family_move.py`
+- `impl` — part A: `change_move.py`, `obsolete_records.py`, `new_records.py`, `the_list.py` and the documents. Part B: `family_move.py` and `family_move_proof.py`
+- `test` — opens as impl. Part A: `test_change_move.py` and `test_obsolete_records.py`. Part B: `serve.py`, its test and `test_family_move.py`
 
 **State:** `family-moves/changes.json`, the item history, `.routes.json`
 
-**Constraints from prior phases:** the contract gives the counts, the fields and the destination of each group. grumpy owns `family_move.py`; tell grumpy before a change of its general part.
+**Constraints from prior phases:** the contract gives the counts, the fields and the destination of each group. This unit makes the changes in the files of grumpy, after the join of the next tip of grumpy. grumpy does not make them (workqueue, Dec 22 22:14 +07).
 
 **Acceptance gate:** the proof exits 0 on a fresh sealed copy, with an interrupted move and a restore. C4129 to C4136 open the items of the contract. The changed test files pass.
 
@@ -215,18 +163,21 @@ def decide(days: tuple[DayResult, ...], *, started: date, today: date,
 3. Studio does each action of function 12 of the List 2287 table (`/home/natepiano/.local/share/review-links/89b17b/plan.md`).
 4. An old form of a moved change keeps the words of nate through `moved_saves.py`. Do not add a second save.
 5. The request IDs, submission names, attempts, delivery keys and results stay the same. The receipts read the moved item.
-6. Send grumpy each change that `serve.py` and `review_actions.py` need. grumpy makes it.
+6. Make the changes of `serve.py` and `review_actions.py` on this branch, after the join of the next tip of grumpy (workqueue, Dec 22 22:14 +07).
+7. `feedback_ids` in the details of a change names each feedback entry (Phase 3 writes the 31 old ones). The code that shows or counts a question of a moved change reads it, and a new feedback entry adds its ID. No reader looks in the log for the kind (workqueue, Dec 22 23:03 +07).
 
 **Files:**
-- `scripts/production/change_review.py`, `scripts/production/test_change_review.py` — the writers of the tables
+- `scripts/production/change_review.py`, `scripts/production/item_changes.py`, `scripts/production/test_change_review.py`, `scripts/production/test_item_changes.py` — the one item route of the row writers
+- `scripts/production/the_list.py`, `scripts/production/list_records.py`, `scripts/review_links/answer_sources.py`, `scripts/production/test_the_list_change_links.py` — the readers of a Change report
 - `scripts/review_links/change_page.py`, `scripts/review_links/change_browser.py`, `scripts/review_links/test_change_page.py` — the saves of the page
-- `scripts/review_links/item_links.py`, `scripts/review_links/list_page.py`, `scripts/review_links/test_list_page_changes.py` — the actions in Studio
+- `scripts/review_links/item_links.py`, `scripts/review_links/list_page.py`, `scripts/review_links/review_items.py`, `scripts/review_links/review_page.py`, `scripts/review_links/test_list_page_changes.py` — the actions in Studio
 - `scripts/review_links/save_receipts.py`, `scripts/review_links/test_save_receipts.py` — the receipts
 - `docs/as-built/review-links.md`, `docs/as-built/the-list.md` — the behavior
 
-**Workers:** 2 writers — split by folder.
-- `impl` — `change_review.py`, its test and `docs/as-built/`
-- `test` — opens as impl: the `review_links` files
+**Workers:** 3 writers — split by the writers, the report readers and the pages. `serve.py`, `review_actions.py` and the proof come in a second part, after the join of the next tip of grumpy.
+- `impl` — `change_review.py`, `item_changes.py`, their tests and `docs/as-built/`; hub: `item_changes.py`
+- `impl4` — opens as impl: `the_list.py`, `list_records.py`, `answer_sources.py` and their tests
+- `impl3` — opens as impl: the other `review_links` files and their tests
 
 **State:** the item history
 
@@ -300,3 +251,67 @@ def decide(days: tuple[DayResult, ...], *, started: date, today: date,
 **Constraints from prior phases:** none
 
 **Acceptance gate:** the test file passes. On a fresh sealed copy both reports agree with a direct count of the records, and no List file changes. The affected gate passes.
+
+### Phase 7 — The pages show the backup during a List stop  · status: done
+
+**Depends on:** none. It is its own commit on main, before the code of Phase 3 (workqueue, Dec 22 22:51 +07). The work is on branch `dopey-stop-view` in `/home/natepiano/worktrees/claude/dopey/stop-view`.
+
+#### Work Order
+
+**Goal:** from the first item write of a List stop to the release, each page shows the complete List from before the stop.
+
+**Spec:**
+
+1. In the states changing, checking, switched and restoring, the page server reads the List items, the routes and the model mark from the `list` store of the backup. In each other state it reads the live files. A stop whose tool died keeps its state, thus the pages keep the backup.
+2. This is one read folder for all families. `NumberedRecords.folder()` of the collection `list` gives it. No family has its own rule. Only the page server installs the rule; the change, its check and each command read and write the live files.
+3. No write uses the backup. The locks, the counter and the projection files of a List folder always have their live path. A page read in the view writes no handoff index and no projection.
+4. A page or a cache that came from the backup does not show after the release or the recovery.
+5. A held action applies one time after the release, also when its form came from a page of the view.
+6. Change no file of `scripts/list_stop/`. bashful owns them.
+7. The files that a move names in its stop (the plan, the inventory and the report of `family_move.py`) need no rule. A page reads the plan only when the route is moved, and the backup holds the route from before the stop.
+
+**Files:**
+- `scripts/review_links/stop_view.py`, `scripts/review_links/test_stop_view.py` — new: the state of the view and its tests
+- `scripts/production/record_store.py` — the one read folder
+- `scripts/production/the_list.py` — the projection folder and the handoff index in the view
+- `scripts/review_links/serve.py`, `scripts/review_links/studio_cache.py`, `scripts/review_links/review_page.py` — install the rule and end the caches of the view
+- `docs/as-built/list-stop.md` — the behavior
+
+**Workers:** 1 writer — the change is small and its files depend on each other.
+- `impl` — all files; hub: `record_store.py`
+
+**State:** none
+
+**Constraints from prior phases:** none
+
+**Acceptance gate:** one test for each case: a page read in changing, in switched, after the release, after a restore, and after a stopped tool. One test sends a held action from a page of the view and finds it applied one time after the release. The affected gate passes.
+
+### Phase 8 — The pages read the queue and the new records from the backup  · status: todo
+
+**Depends on:** Phase 7 on main. Outside this plan: the rows of happy, sleepy, grumpy and sneezy with new page reads on main. It is one commit, before the cutover (workqueue, Dec 22 23:50 +07).
+
+#### Work Order
+
+**Goal:** during a List stop, no page read of a List store uses the live folder.
+
+**Spec:**
+
+1. The page read of `queue.json` (`queue_order.read`) uses the backup in the view of Phase 7. Each write of the queue, its lock and its check stay on the live file.
+2. Search the page reads that the four units added after `96caa100c1`. Correct each one that uses `state_root()` directly for a List store, with `list_root()` or `view_store_path()`. In the report, give one line for each read: the file, the line and the result.
+3. One test shows a moved question on the page during a stop. One test shows the queue order of the backup during a stop, and the live order after the release.
+4. Change no write and no file of `scripts/list_stop/`.
+
+**Files:**
+- `scripts/production/queue_order.py` — the page read of the queue
+- `scripts/production/record_store.py` — only if `view_store_path` needs the queue file
+- `scripts/review_links/test_stop_view.py` — the two tests
+- `docs/as-built/list-stop.md` — the behavior
+
+**Workers:** 1 writer — the change is small.
+- `impl` — all files, and each page module that point 2 finds
+
+**State:** none
+
+**Constraints from prior phases:** `record_store.ListView` and `stop_view.current` select the read folder. Only the page server installs the view.
+
+**Acceptance gate:** the two tests pass. The affected gate passes.
