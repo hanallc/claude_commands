@@ -6862,6 +6862,8 @@ def closed_reviews(root: Path, closed: Sequence[the_list.ListProjection], member
             key = owner + "/" + fields["#"]
             if key in imports and (verdict := fields.get("Verdict")):
                 verdicts[key] = f"<small>{html.escape(verdict)}</small>"
+    for path in tables.keys() - {path for path, _ in sources.change_lists}:
+        verdicts.update((key, f"<small>{REVIEW_UNAVAILABLE}</small>") for key in imports.intersection(tables[path]))
     return changes, verdicts
 
 
@@ -8717,7 +8719,7 @@ async function resolveMissingRow(key){
  content.querySelector('.list-table table').append(row);
  tableView.followItemLink({inheritFilters:true});
 }
-// A new copy of a Closed row takes the focus of the row that it replaces.
+// A new copy of a Closed row, or its new status, takes the focus of the part that it replaces.
 function closedRowFocus(){
  const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
  const key=recordFromDetail(field)?.dataset.key;
@@ -8726,7 +8728,7 @@ function closedRowFocus(){
   if(!key || field.isConnected) return;
   if(link) return restoreReviewLink(link);
   const row=rowIn(content,key);
-  const control=field.id && document.getElementById(field.id) || row && !row.hidden && row.querySelector('.list-toggle');
+  const control=row && !row.hidden && (field.id && document.getElementById(field.id) || row.querySelector('.list-toggle'));
   (control || content.querySelector('#list-search')).focus({preventScroll:true});
  };
 }
@@ -8781,6 +8783,7 @@ function loadClosedRows(){
    tableView.followItemLink({inheritFilters:true});
   else{
    tableView.preserveRecordRowTop(()=>tableView.apply(false));
+   showClosedReviews(shownClosedReviewRows());
    restoreFocus();
   }
  })().finally(()=>{
@@ -12441,9 +12444,12 @@ function shownClosedReviewRows(){
 function showClosedReviews(rows){
  const changed=rows.map(row=>[row.querySelector('[data-list-review-summary]'),closedReviews.get(closedReviewId(row))])
   .filter(([summary,status])=>summary && status!==undefined && summary.innerHTML!==status);
- if(changed.length) tableView.preserveRecordRowTop(()=>{
+ if(!changed.length) return;
+ const restoreFocus=closedRowFocus();
+ tableView.preserveRecordRowTop(()=>{
   for(const [summary,status] of changed) summary.innerHTML=status;
  });
+ restoreFocus();
 }
 function loadClosedReviews(){
  const rows=shownClosedReviewRows();

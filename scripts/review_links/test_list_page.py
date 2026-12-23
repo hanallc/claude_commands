@@ -1196,6 +1196,9 @@ class ListPageTests(ListPageFixture):
                 self.assertIn(f'data-closed-review-version="{version}"', rows)
                 self.assertIn(f'<template data-list-review-key="{key}" data-list-review-version="{version}">'
                               + f'<span data-list-review-summary>{status}</span></template>', updates)
+        with patch.object(the_list, "projected_import", return_value=True):
+            imported = list_page.render_closed_rows(root).decode()
+        self.assertEqual(imported.count(f"<small>{list_page.REVIEW_UNAVAILABLE}</small>"), 1)
 
     def test_linked_change_card_uses_the_last_row_for_its_key(self) -> None:
         item, _, status = self.linked_change_records()
