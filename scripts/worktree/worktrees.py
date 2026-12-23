@@ -102,6 +102,7 @@ class Ended:
     path: Path
     branch: str
     origin_kept: bool = False
+    saved: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1187,6 +1188,24 @@ def discard_line(branch: str, local: str, origin: str) -> str:
     return f"{stamp} {discard_tips(branch, local, origin)}"
 
 
+def save_discard(record: WorktreeRecord, evidence: merged_branch.CleanupTips) -> str:
+    """Save the local tip and the origin tip under hidden refs, then return their line for the discard log."""
+    local, origin = discard_commits(evidence)
+    save_discard_tips(Path(record.repo), record.branch, distinct_tips(local, origin), evidence.push_url)
+    return discard_line(record.branch, local, origin)
+
+
+def discard_commits(evidence: merged_branch.CleanupTips) -> tuple[str, str]:
+    """The commits of the local branch and of the origin branch that a deletion removes; empty for no branch."""
+    local, origin = evidence.branches.local, evidence.push_tip
+    return (local.commit if isinstance(local, merged_branch.PresentTip) else "",
+            origin.commit if isinstance(origin, merged_branch.PresentTip) else "")
+
+
+def distinct_tips(*commits: str) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(commit for commit in commits if commit))
+
+
 def record_discard(branch: str, local: str, origin: str) -> None:
     write_discard_line(discard_line(branch, local, origin))
 
@@ -1225,7 +1244,6 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     if isinstance(found, Kept):
         return found
     run, evidence = found
-    tips = evidence.branches
 
     def protection(snapshot: staff.StaffSnapshot, *, local_only: bool = False) -> str:
         if reason := pending.record_change():
@@ -1239,17 +1257,17 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
     snapshot = staff_record()
     if reason := protection(snapshot):
         return Kept(path, reason)
-    local = tips.local.commit if isinstance(tips.local, merged_branch.PresentTip) else ""
+    local, origin = discard_commits(evidence)
     origin_kept = False
+    saved: tuple[str, ...] = ()
     if discard:
-        origin = evidence.push_tip.commit if isinstance(evidence.push_tip, merged_branch.PresentTip) else ""
-        if pending.discard_line:
-            if pending.discard_line.partition(" ")[2] != discard_tips(branch, local, origin):
-                return Kept(path, "the branch tips changed after the discard check")
-            write_discard_line(pending.discard_line)
-        else:
-            record_discard(branch, local, origin)
+        if pending.discard_line.partition(" ")[2] != discard_tips(branch, local, origin):
+            return Kept(path, "the branch tips changed after the discard check")
+        saved = distinct_tips(local, origin)
+        write_discard_line(pending.discard_line)
         origin_kept = bool(origin) and (not local or not merged_branch.is_ancestor(run, origin, local))
+        if origin_kept:
+            saved = distinct_tips(local)
     if not origin_kept and isinstance(evidence.push_tip, merged_branch.PresentTip):
         if merged_branch.local_tip(run, ref) != local:
             return Kept(path, "the local branch changed after the cleanup check")
@@ -1270,7 +1288,7 @@ def end_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Advertis
         _remove_branch_config(repo, branch)
         release_worktree_pair(path)
         pending.record_path.unlink()
-    return Ended(path, branch, origin_kept)
+    return Ended(path, branch, origin_kept, saved)
 
 
 def _remove_branch_config(repo: Path, branch: str) -> None:
@@ -5645,6 +5663,12 @@ def discarded_ref(branch: str, tip: str) -> str:
     return f"refs/rescue/discarded/{branch}/{tip[:12]}"
 
 
+def restore_line(branch: str, tip: str, *, origin_kept: bool = False) -> str:
+    """Name the hidden copy of a tip and the command that makes its branch again: on origin, or here if origin stays."""
+    command = ["git", "branch", branch, tip] if origin_kept else ["git", "push", "origin", f"{tip}:refs/heads/{branch}"]
+    return f"{discarded_ref(branch, tip)}: " + shlex.join(command)
+
+
 def rescue_git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     """Keep rescue refs and object checks in the selected repository."""
     environment = checkout_git_environment()
@@ -5662,8 +5686,18 @@ def check_discard_ref(repo: Path, branch: str, tip: str) -> None:
     _ = rescue_git(repo, "rev-list", "--objects", "--quiet", "--missing=error", tip, "--")
 
 
+def restore_lines(branch: str, tips: tuple[str, ...], *, origin_kept: bool = False) -> str:
+    """The restore line of each saved tip, to add after the line of the removal."""
+    return "".join(f"\n{restore_line(branch, tip, origin_kept=origin_kept)}" for tip in tips)
+
+
 def save_discard_tips(repo: Path, branch: str, tips: tuple[str, ...], url: str) -> None:
+    """Keep each tip and its history under a hidden ref, and read each one back. Refuse if a tip is not saved."""
     from scripts.lib import origin_deletion
+
+    if not tips:
+        return
+    require_complete_store(repo)
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
         return rescue_git(repo, *args)
@@ -5678,6 +5712,15 @@ def save_discard_tips(repo: Path, branch: str, tips: tuple[str, ...], url: str) 
         if not ref_exists(repo, ref):
             _ = rescue_git(repo, "update-ref", "--no-deref", ref, tip, "0" * len(tip))
         check_discard_ref(repo, branch, tip)
+
+
+def save_tips_off_main(repo: Path, branch: str, tips: tuple[str, ...], url: str) -> str:
+    """Save each tip that origin main, as this repository last read it, does not contain; return the restore lines."""
+    off_main = tuple(tip for tip in distinct_tips(*tips)
+                     if rescue_git(repo, "merge-base", "--is-ancestor", tip, "refs/remotes/origin/main",
+                                   check=False).returncode)
+    save_discard_tips(repo, branch, off_main, url)
+    return restore_lines(branch, off_main)
 
 
 def ref_exists(repo: Path, ref: str) -> bool:
@@ -5712,7 +5755,7 @@ def discard_branch(word: str, branch: str, approved: set[str]) -> None:
         for place, commit in (("local", local), ("origin", origin.tip)):
             if commit and commit not in approved:
                 raise Refused(1, f"{branch}: the {place} tip {commit} is not approved")
-        tips = tuple(dict.fromkeys(tip for tip in (local, origin.tip) if tip))
+        tips = distinct_tips(local, origin.tip)
         require_unused_branch(repo, branch, tips)
         require_complete_store(repo)
         saved: list[str] = []
@@ -5745,7 +5788,7 @@ def discard_branch(word: str, branch: str, approved: set[str]) -> None:
         if not ref_exists(repo, ref):
             _remove_branch_config(repo, branch)
         for tip in (*tips, *saved):
-            print(f"{discarded_ref(branch, tip)}: " + shlex.join(["git", "push", "origin", f"{tip}:{ref}"]))
+            print(restore_line(branch, tip))
 
 
 def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo: Path, ref: str) -> None:
@@ -5762,9 +5805,13 @@ def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo
     repo = Path(identity["repository"])
     with move_lock() if path is None else nullcontext():
         branch = ref.removeprefix("refs/heads/")
-        tips = tuple(tip for tip in (identity.get("local_commit"), preview["origin_commit"]) if tip)
+        tips = distinct_tips(identity.get("local_commit", ""), preview["origin_commit"])
         require_unused_branch(repo, branch, tips)
-        if path is None:
+        saved = f"Saved the commits of {branch}." + restore_lines(branch, tips)
+        if path is not None:
+            save_discard_tips(repo, branch, tips, preview["push_url"])
+            print(saved)
+        else:
             from scripts.lib import origin_deletion
 
             origin = branch_only_origin(repo, ref, all_heads="local_status" in identity)
@@ -5774,6 +5821,8 @@ def delete_branch_only(directory: Path, preview_id: str, path: Path | None, repo
                 _ = origin.require_holder(repo, ref)
             if branch_only_identity(None, repo, ref) != identity:
                 raise Refused(1, "the local branch identity changed after preview")
+            save_discard_tips(repo, branch, tips, origin.push_url)
+            print(saved)
             # A dash in discarded.log means that the local branch was absent.
             record_discard(branch, identity.get("local_commit", "-"), origin.tip)
             if origin.tip:

@@ -2575,6 +2575,10 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *,
             if unit.branch:
                 require_retirement_branch_tips(unit, checked.branch, settings=settings,
                                                origin_protected=checked.origin_protection is not None)
+                saved = worktrees.save_tips_off_main(unit.production.checkout, unit.branch,
+                                                     tuple(tip for _, tip in checked.branch.commits()), origin.push_url)
+                if saved:
+                    print(f"Saved the commits of {unit.branch} that origin main does not contain.{saved}")
             if unit.worktree.is_dir() or path in registered:
                 if isinstance(unit.staff_member.worktree, staff.RemovedWorktree):
                     raise RetirementDeferred(f"{unit.worktree}: the recorded worktree was removed")
