@@ -654,6 +654,10 @@ class LedgerTests(CostFixture):
                 name, start + day, start, start + day, Decimal(10), Decimal(0), Decimal(0),
                 (ledger.UsageTypeCost('USE2-SpotUsage:m7a.4xlarge', Decimal(8), Decimal(10), 'Hrs'),
                  ledger.UsageTypeCost('Requests-Tier1', Decimal(2), Decimal(1), 'Requests'))))))
+        # A bill gives a share of its request cost only for a day with recorded launches.
+        for reservation in book.read_snapshot().gate_reservations:
+            store.append_line(book.launch_history_path, {'attempt': reservation.attempt, 'time': reservation.at,
+                'result': 'launched', 'instance_type': reservation.instance_type})
         history_type = ledger._GateBookingHistory  # pyright: ignore[reportPrivateUsage]
         history = history_type(staging)
 

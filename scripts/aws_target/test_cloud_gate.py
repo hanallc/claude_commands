@@ -685,8 +685,8 @@ class GuestResultTests(unittest.TestCase):
         path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
         result = self.gate_result()
         gate_row = ledger.mapping(result['gate'])
-        gate_row['jobs'] = ledger.rows(gate_row, 'jobs') * 40
-        ledger.rows(gate_row, 'jobs')[0]['output'] = 'x' * 100_000
+        job, *_ = ledger.rows(gate_row, 'jobs')
+        gate_row['jobs'] = [{**job, 'output': 'x' * 100_000}] * 40
         ledger.mapping(result['record'])['modules'] = [{'output': 'x' * 100_000}] * 40
         cloud_gate.save(path, result)
         size = path.stat().st_size
