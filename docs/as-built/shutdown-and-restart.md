@@ -989,9 +989,10 @@ After an interrupted write, repeat the cast if the error gives that instruction.
 To remove the matching staff row and journal instead, run `agents retire NAME`.
 If the List notice fails, `agents transfer NAME` leaves the journal with the old conversation. `agents retire NAME` clears it by staff ID.
 
-`agents cast SESSION unit [NAME] --showrunner SHOWRUNNER [--plan PATH] [--unit-type direct|merge|style] [--dry-run]` gives an idle Claude or Codex conversation a unit role.
+`agents cast SESSION unit [NAME] --showrunner SHOWRUNNER [--plan PATH] [--unit-type direct|merge|style] [--dry-run]` gives a live Claude or Codex conversation a unit role.
 The tab title supplies the default name. A native session ID requires NAME.
-The command checks the repository, pane activity and staff role before admission.
+The command checks the repository and staff role before admission.
+It does not wait for an open turn or form. Finish them first, because the stop ends them.
 The preview shows the source folder, unit worktree, branch, accounts and named row with the live model and effort.
 The cast saves this row before the stop. The default unit profile stays the same.
 The cast saves a record for the showrunner and unit before it writes the profile.

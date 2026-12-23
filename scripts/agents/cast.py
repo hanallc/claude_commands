@@ -320,10 +320,6 @@ def unit(session: str, name: str, showrunner: str, plan: str | None, unit_type: 
         target = observe(client, pane, identity, tab, unit=True, test_role=is_test_kind(kind))
         folder = Path(target.home)
     if attach:
-        activity = client.readiness(pane)
-        if (not activity["agent_status"].idle or not activity["interactive_ready"]
-                or isinstance(client.composer(pane, codex=target.settings.kind == "codex"), herdr.NoComposer)):
-            raise ValueError(f"Wait until {tab} is idle and no form is open.")
         launch = client.foreground_launch(pane, target.settings.kind)
         if launch.process.current_identity != identity or (saved and Path(launch.cwd) != folder):
             raise ValueError(f"Pane {pane} now runs another conversation. Run agents status.")

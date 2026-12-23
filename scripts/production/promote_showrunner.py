@@ -549,7 +549,16 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.Parent, record
             family = "Codex" if isinstance(promotion.native, BoundCodexDirector) else "Claude"
             if profile.settings.kind != family.lower():
                 other = "Claude" if family == "Codex" else "Codex"
-                raise Refusal(f"A {family} unit cannot resume with a {other} showrunner profile.")
+                refusal = f"A {family} unit cannot resume with a {other} showrunner profile."
+                if profile.key != "showrunner.model":
+                    raise Refusal(f"{refusal} Run agents promote {unit_name} NEW_NAME.")
+                member = f"{promotion.parent.name}/{promotion.unit}"
+                current = models_registry.resolve_owned_profile(
+                    models_registry.resolve_profile_owner("unit", member, record),
+                    models_registry.LaunchModelConfiguration(*models_registry.preview_snapshot()),
+                    requested_family="codex" if family == "Codex" else "claude").settings
+                raise Refusal(f"{refusal} Run agents set-model units {current.model} {current.effort} --member {member}. "
+                              + "Then repeat the promotion.")
         pending = promotion_record(promotion.parent, promotion.unit)
         if promotion.test_config_dir is not None:
             target_directory = promotion.test_config_dir

@@ -669,35 +669,50 @@ class AddUnitResumeTests(AddUnitTestCase):
             self.assertEqual(trace, [])
             self.assertFalse(list(Path(self.env["HERDR_PANE_RECORD_DIR"]).glob(".unit-cast-*")))
 
+    def test_cast_stops_a_session_with_an_open_turn_or_form(self) -> None:
+        trace = self.prepare_cast()
+        folder = self.plan.parent
+        turn = {"agent get": json.dumps({"result": {"agent": {"agent_status": "working"}}})}
+        form = {f"--session {herdr.SHARED_SESSION} pane read w1:p1 --source visible --format ansi":
+                "Do you trust this folder?\n❯ 1. Yes\n  2. No"}
+        for screen, options, stopped in ((form, ("--dry-run",), False), (turn, ("--dry-run",), False), (turn, (), True)):
+            with self.subTest(screen=screen, options=options):
+                self.herdr_overrides = {call: CommandResponse(code=0, stdout=text) for call, text in screen.items()}
+                self.prepare_herdr_launch("alpha", "--attach", "62ccbd64-f22e-5647-b20e-7899aa39d766", "--cwd", str(folder))
+                result = self.cast_unit(*options, folder=folder)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(trace, ["stop", "launch"] if stopped else [])
+
     def test_cast_refuses_before_the_stop_or_any_unit_change(self) -> None:
         trace = self.prepare_cast()
         identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+        prepared = add_unit.prepare_unit_profile
+
+        def other_profile(*args: object) -> add_unit.UnitProfilePreparation | None:
+            result = cast(Callable[..., add_unit.UnitProfilePreparation | None], prepared)(*args)
+            assert result is not None
+            settings = models_registry.LaunchSettings("claude", "sonnet", "high", "")
+            return result._replace(profile=result.profile._replace(settings=settings))
+
         for case, reason in (
             ("repository", "Choose a session in the repository for build-followups"),
-            ("turn", "Wait until alpha is idle and no form is open."),
-            ("form", "Wait until alpha is idle and no form is open."),
+            ("profile", "alpha would start with sonnet high, but its session uses opus xhigh. "
+             + f"Run agents cast {identity} unit NEW_NAME --showrunner build-followups."),
             ("role", "already producer desk"),
             ("parent", "/showrunner:transfer_unit"),
         ):
             with self.subTest(case=case):
-                self.herdr_overrides.clear()
-                if case == "turn":
-                    self.herdr_overrides["agent get"] = CommandResponse(code=0, stdout=json.dumps(
-                        {"result": {"agent": {"agent_status": "working"}}}))
-                elif case == "form":
-                    self.herdr_overrides[f"--session {herdr.SHARED_SESSION} pane read w1:p1 --source visible --format ansi"] = (
-                        CommandResponse(code=0, stdout="Do you trust this folder?\n❯ 1. Yes\n  2. No"))
-                elif case == "role":
+                if case == "role":
                     desk = fixture_member("producer", name="desk")
                     _ = staff.update_current_session(desk.current_session, staff.native_id(identity))
                 elif case == "parent":
                     _ = staff.update_current_session(staff.native_id(identity), staff.native_id(fixture_runtime_id("replacement")))
                     other = showrunner_relationship("other")
                     _ = fixture_member("unit", name="alpha", parent=other.id, runtime_id=identity)
-                if self.herdr_overrides:
-                    self.prepare_herdr_launch("alpha", "docs/plans/given.md")
                 before = self.cast_state()
-                result = self.cast_unit(folder=self.origin if case == "repository" else self.plan.parent)
+                prepare = patch.object(add_unit, "prepare_unit_profile", side_effect=other_profile if case == "profile" else prepared)
+                with prepare:
+                    result = self.cast_unit(folder=self.origin if case == "repository" else self.plan.parent)
                 self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
                 self.assertIn(reason, result.stderr)
                 self.assertEqual(trace, [])

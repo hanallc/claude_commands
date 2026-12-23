@@ -3143,12 +3143,14 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
             director = None
             if preparation is not None:
                 settings = preparation.profile.settings
-                if casting and preparation.profile.key == "unit.model":
-                    raise Refusal(f"{unit}: the named cast profile is missing")
                 if isinstance(source_cast, UnitCast):
                     live = source_cast.settings
                     if (settings.kind, settings.model, settings.effort) != (live.kind, live.model, live.effort):
-                        raise Refusal(f"{unit}: the unit profile differs from the live conversation")
+                        command = (f"agents set-model units {live.model} {live.effort} --member {preparation.owner.staff_id}"
+                                   if isinstance(preparation.owner, models_registry.EnrolledProfileOwner) else
+                                   f"agents cast {native} unit NEW_NAME --showrunner {production.name}")
+                        raise Refusal(f"{unit} would start with {settings.model} {settings.effort}, but its session uses "
+                                      + f"{live.model} {live.effort}. Run {command}.")
                 configuration = (models_registry.LaunchModelConfiguration(*snapshot) if snapshot is not None else
                                  models_registry.FreshLaunchConfiguration())
                 director = DirectorAgent(settings.model, Effort(settings.effort), configuration)

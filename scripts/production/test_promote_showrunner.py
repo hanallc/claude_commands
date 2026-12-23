@@ -640,11 +640,17 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_agents_promotion_refuses_a_different_backend_before_stop(self) -> None:
         promotion = promote_showrunner.checked("demo", "child", self.child_doc)
         codex = promote_showrunner.BoundCodexDirector("demo", SESSION, PID, self.root / "workers")
-        for native, profile, reason in (
-            (codex, "claude:opus:high", "A Codex unit cannot resume with a Claude showrunner profile."),
-            (promotion.native, "codex:gpt-test:medium", "A Claude unit cannot resume with a Codex showrunner profile."),
+        leftover = "Run agents promote demo NEW_NAME."
+        for native, roles, reason in (
+            (codex, {"showrunner.child": "claude:opus:high"},
+             f"A Codex unit cannot resume with a Claude showrunner profile. {leftover}"),
+            (promotion.native, {"showrunner.child": "codex:gpt-test:medium"},
+             f"A Claude unit cannot resume with a Codex showrunner profile. {leftover}"),
+            (promotion.native, {"showrunner": "codex:gpt-test:medium", "unit": "claude:sonnet:medium"},
+             "A Claude unit cannot resume with a Codex showrunner profile. "
+             + "Run agents set-model units sonnet medium --member parent/demo. Then repeat the promotion."),
         ):
-            registry = write_registry(self.root / "models.conf", {"roles": {"showrunner.child": profile}})
+            registry = write_registry(self.root / "models.conf", {"roles": roles})
             with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
                   mock.patch.object(promote_showrunner, "checked", return_value=promotion._replace(native=native))):
                 for flags in (["--dry-run"], []):
