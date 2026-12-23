@@ -53,7 +53,7 @@ def _sealed_folders(host: tuple[folder_publication.LinuxMount, ...],
     """Find host folders that a sealed program mounts at a different path."""
     folders: set[Path] = set()
     for mount in mounts:
-        if mount.root == Path("/"):
+        if mount.filesystem == b"nsfs" or mount.root == Path("/"):
             continue
         names = {local.point / mount.root.relative_to(local.root) for local in host
                  if local.device == mount.device and mount.root.is_relative_to(local.root)}
@@ -72,7 +72,8 @@ class SealedFolderScan:
 
     def for_process(self, process: Path) -> tuple[Path, ...]:
         try:
-            namespace = os.readlink(process / "ns/mnt")
+            link = process / "ns/mnt"
+            namespace = os.readlink(link)
             if namespace in self.folders:
                 return self.folders[namespace]
             if not self.host:
@@ -81,14 +82,23 @@ class SealedFolderScan:
                 if namespace == caller:
                     return ()
                 self.host = folder_publication.parse_linux_mounts((self.proc / "self/mountinfo").read_bytes())
+                if not self.host:
+                    raise ValueError("empty Linux mount table")
             mounts = folder_publication.parse_linux_mounts((process / "mountinfo").read_bytes())
+            if not mounts:
+                return ()
+            unchanged = os.readlink(link) == namespace
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             # Another process can still supply this namespace's table.
             return ()
-        if not self.host or not mounts:
-            raise ValueError("empty Linux mount table")
+        except OSError as error:
+            # A task can lose its namespace during exit.
+            if error.errno == errno.EINVAL:
+                return ()
+            raise
         folders = tuple(sorted(_sealed_folders(self.host, mounts)))
-        self.folders[namespace] = folders
+        if unchanged:
+            self.folders[namespace] = folders
         return folders
 
 
@@ -121,6 +131,8 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
             before = len(paths)
             permission_denied = False
             for thread in threads:
+                if thread.name != process.name:
+                    sealed.update(mounts.for_process(thread))
                 try:
                     cwd = (thread / "cwd").readlink()
                 except PermissionError:

@@ -346,3 +346,31 @@ class SealedFolderTests(unittest.TestCase):
                     kept = {path for path in (source.parent, alias.parent, source / "repo")
                             if checkout_safety.occupied(path, scan)}
                     self.assertEqual(kept, {path.parent for path in expected})
+
+            worker = proc / "10/task/11"
+            (worker / "ns").mkdir(parents=True)
+            (worker / "ns/mnt").symlink_to("mnt:[11]")
+            (worker / "cwd").symlink_to("/")
+            table = worker / "mountinfo"
+            _ = table.write_text(f"4 1 8:1 {source} /box rw - ext4 disk rw\n")
+            _ = (proc / "10/mountinfo").write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+            scan = checkout_safety.linux_process_directories(proc)
+            assert isinstance(scan, checkout_safety.ProcessDirectoriesRead)
+            with self.subTest("thread mount"):
+                self.assertEqual(set(scan.sealed_folders), {source, alias})
+
+            read_bytes = Path.read_bytes
+
+            def change_namespace(path: Path) -> bytes:
+                if path == table:
+                    (worker / "ns/mnt").unlink()
+                    (worker / "ns/mnt").symlink_to("mnt:[12]")
+                return read_bytes(path)
+
+            mounts = checkout_safety.SealedFolderScan(proc)
+            with patch.object(Path, "read_bytes", change_namespace):
+                self.assertEqual(set(mounts.for_process(worker)), {source, alias})
+            (worker / "ns/mnt").unlink()
+            (worker / "ns/mnt").symlink_to("mnt:[11]")
+            _ = table.write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+            self.assertEqual(mounts.for_process(worker), ())

@@ -1050,6 +1050,7 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
         threads = _thread_entries(entry) if threaded else ()
         read_shared_paths = True
         compare_threads = False
+        reported_mounts: set[Path] = set()
         for task in chain((leader,), threads):
             task_ignored_fds = ignored_fds
             if task is UserProcessStatus.UNREADABLE:
@@ -1068,17 +1069,17 @@ def process_paths(proc: str, prefix: str | tuple[str, ...], *,
             if not isinstance(task, UserTask) or task.exited or (owned_only and not task.owned_by_user):
                 continue
             before_mounts = len(found)
-            if read_shared_paths:
-                try:
-                    for folder in mounts.for_process(Path(task.path)):
-                        if any(folder.is_relative_to(root) for root in mount_roots):
-                            found.append((str(folder), pid, SEALED_MOUNT))
-                            if stop_after_first_use:
-                                break
-                except (OSError, ValueError):
-                    keep_incomplete(pid, task.path, "its mount table cannot be read")
-                if stop_after_first_use and len(found) > before_mounts:
-                    break
+            try:
+                for folder in mounts.for_process(Path(task.path)):
+                    if folder not in reported_mounts and any(folder.is_relative_to(root) for root in mount_roots):
+                        reported_mounts.add(folder)
+                        found.append((str(folder), pid, SEALED_MOUNT))
+                        if stop_after_first_use:
+                            break
+            except (OSError, ValueError):
+                keep_incomplete(pid, task.path, "its mount table cannot be read")
+            if stop_after_first_use and len(found) > before_mounts:
+                break
             start_ticks = -1
             if strict and not threaded and not stop_after_first_use and len(found) == before_mounts:
                 with suppress(OSError, ValueError, IndexError):

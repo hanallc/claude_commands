@@ -3351,7 +3351,8 @@ def _mirror_process_uses(roots: Sequence[str], paths: Sequence[tuple[str, int, s
     from scripts.lint import tmp_sweep
 
     prefixes = tuple(os.path.join(root, "") for root in roots)
-    labels = {tmp_sweep.WORKS_IN: "cwd", tmp_sweep.MAPS_FILE: "mapped file", tmp_sweep.WRITES_FILE: "written file"}
+    labels = {tmp_sweep.WORKS_IN: "cwd", tmp_sweep.SEALED_MOUNT: "sealed mount",
+              tmp_sweep.MAPS_FILE: "mapped file", tmp_sweep.WRITES_FILE: "written file"}
     holders: dict[int, set[str]] = {}
     for path, pid, how in paths:
         if pid != os.getpid() and how in labels and (path in roots or path.startswith(prefixes)):

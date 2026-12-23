@@ -1155,9 +1155,10 @@ def parse_linux_mounts(table: bytes) -> tuple[LinuxMount, ...]:
         if separator + 1 == len(fields):
             raise ValueError("invalid Linux mount table entry")
         root, point = map(_decode_mount_path, fields[3:5])
-        if not root.is_absolute() or not point.is_absolute():
+        filesystem = fields[separator + 1]
+        if not point.is_absolute() or (filesystem != b"nsfs" and not root.is_absolute()):
             raise ValueError("invalid Linux mount path")
-        mounts.append(LinuxMount(int(fields[0]), fields[2], root, point, fields[separator + 1]))
+        mounts.append(LinuxMount(int(fields[0]), fields[2], root, point, filesystem))
     return tuple(mounts)
 
 
