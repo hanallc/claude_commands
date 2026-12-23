@@ -1727,6 +1727,9 @@ def retirement_proc_start(pid: int) -> str:
         return ""
     return stat.rsplit(")", 1)[-1].split()[19]
 
+def retirement_process_ended(pid: int) -> bool:
+    return isinstance(process_start.process_start(pid), (process_start.Gone, process_start.Zombie))
+
 def retirement_json(path: Path) -> dict[str, object]:
     try:
         value = cast(object, json.loads(path.read_text(encoding="utf-8")))
@@ -1875,7 +1878,7 @@ def retirement_stop_orphan(unit: RetiringUnit, pid: int, recorded_session_id: st
     except ProcessLookupError:
         return []
     except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-        if isinstance(process_start.process_start(pid), (process_start.Gone, process_start.Zombie)):
+        if retirement_process_ended(pid):
             return []
         return [f"{description} works inside {unit.worktree}; stop it first: {error}"]
     deadline = min(time.monotonic() + duration, operation_limit)
@@ -2048,6 +2051,8 @@ def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
         except ProcessLookupError:
             continue
         except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+            if retirement_process_ended(pid):
+                continue
             if tab is not None:
                 reason = tab.retained(unit.staff_member)
             else:

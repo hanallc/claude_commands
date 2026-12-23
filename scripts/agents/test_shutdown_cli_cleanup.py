@@ -1529,6 +1529,26 @@ class RetireUnitTests(RetireUnitFixture):
                 left = shutdown.retirement_stop_orphan(unit, live.pid, DIRECTOR, settings=settings)
                 self.assertEqual(len(left), lines, left)
 
+    def test_a_process_that_ended_after_the_list_does_not_refuse_the_retire(self) -> None:
+        self.claude = []
+        unit = shutdown.retirement_find_unit("alpha", "alpha")
+        settings = conf.read("production")
+        ended = self.orphan_child(DIRECTOR)
+        ended.kill()
+        _ = ended.wait()
+        live = self.orphan_child(SEAT)
+
+        def check(pid: int) -> None:
+            with mock.patch.object(unit_move, "processes_inside", return_value=[pid]):
+                shutdown.check_retirement_processes(unit, staff.snapshot(), pane_reader.NoPane("TEST-pane"), settings=settings)
+
+        check(ended.pid)
+        with self.assertRaisesRegex(shutdown.RetirementBeforeRemoval, f"unowned process {live.pid}"):
+            check(live.pid)
+        with (mock.patch.object(process_start, "process_start", return_value=process_start.Unreadable("TEST-unreadable")),
+              self.assertRaisesRegex(shutdown.RetirementBeforeRemoval, f"unowned process {ended.pid}")):
+            check(ended.pid)
+
     def test_orphan_start_time_change_before_signal_refuses_without_sending(self) -> None:
         child = self.orphan_child(DIRECTOR)
         self.claude = []
