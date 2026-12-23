@@ -11653,11 +11653,7 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
     waiting = {id(item) for item in state.messages}
     paused = {id(item) for item in late}
     for message in messages:
-        try:
-            operation_deadline.check()
-        except TimeoutError:
-            # The next release reports the other messages.
-            return
+        operation_deadline.check()
         notice = is_delivery_notice(message.key)
         recipients, _ = director_notice_recipients((message,), membership)
         recipients = [identity for identity in recipients if membership.by_id(identity) is not None]
@@ -12185,7 +12181,8 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
             # Save acceptance before the next reservation check. A caller that still holds a conversation lock does not wait.
             with review_hold.try_director_release_locks(wait_for_message_state=wait_for_message_state and not stopped):
                 save_director_receipt(error)
-        with review_hold.try_director_release_locks():
+        # A deadline does not replace the busy result. The next release reports the other messages.
+        with suppress(TimeoutError), review_hold.try_director_release_locks():
             report_overdue_messages(review_hold.BatchRecipientKey.director(session))
         return busy_release(error)
     except OSError as error:
