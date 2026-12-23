@@ -17485,7 +17485,7 @@ def accepted_and_parked(entry: QueuedMessage) -> bool:
 
 
 def remove_results_without_readers(paths: set[Path]) -> None:
-    """Remove an accepted result after its worker and its director left the staff."""
+    """Remove a result that its director accepted, after its worker left the staff."""
     if not paths:
         return
     try:
@@ -17494,14 +17494,13 @@ def remove_results_without_readers(paths: set[Path]) -> None:
         return
     if membership.completeness is not staff.StaffCompleteness.COMPLETE:
         return
-    # A member with an open retirement can still return.
+    # A worker with an open retirement can still return.
     present = {row.id for row in membership.all_rows} | {*membership.pending_retire, *membership.retirement_cleanup}
 
     def unread(entry: QueuedMessage) -> bool:
         owner = _saved_mailbox_key(entry)
-        director = entry.get("director_id")
-        return (accepted_and_parked(entry) and owner.startswith(STAFF_PREFIX) and bool(director)
-                and director not in present and staff.StaffId(owner.removeprefix(STAFF_PREFIX)) not in present)
+        return (accepted_and_parked(entry) and owner.startswith(STAFF_PREFIX)
+                and staff.StaffId(owner.removeprefix(STAFF_PREFIX)) not in present)
 
     for path in sorted(paths):
         try:
