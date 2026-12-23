@@ -2995,6 +2995,13 @@ def recorded_delivery(message: Message, repeat: timedelta | None, at: datetime, 
     return ClaimGranted()
 
 
+def copy_waits(states: KeyStates, key: str) -> bool:
+    """Tell if the record of a keyed send names a saved copy that did not arrive yet."""
+    state = states.get(key)
+    return state is not None and any(accepted_wait(state, address, accepted) is not None
+                                     for address, accepted in state["last"].items())
+
+
 def confirmed_skip(message: Message, repeat: timedelta | None, at: datetime, *,
                    live: bool = False, aliases: tuple[str, ...] = (), push: PushIdentity | None = None) -> str | None:
     """Return the reason when an earlier delivery has confirmed acceptance."""

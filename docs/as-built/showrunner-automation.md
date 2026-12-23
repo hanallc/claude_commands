@@ -917,7 +917,7 @@ The List reports a group timeout separately from the sender's result.
 On the first check at or after the start, the List saves the run and sets the item to Working.
 The owner receives the instruction. The producer receives a copy in the same pass or a later pass.
 An owner who is also the producer receives only the instruction.
-The instruction is an urgent message, so it does not wait for a message group.
+The instruction is an urgent message, so it does not wait for a message group. It also passes the review hold of a producer.
 The producer's copy and the timeout message are normal messages.
 The List opens the capture files before it saves the notice as sending.
 If a file cannot open, the notice stays ready for the next check.
@@ -926,9 +926,18 @@ If the deadline prevents the sender from starting, the List restores the notice 
 If the List cannot confirm acceptance, it records one uncertainty entry.
 The List calls `send.py` at most once per notice, except for a held instruction.
 The sender can hold an instruction, for example while its owner is paused or offline.
-The List then saves the notice as held and sends the same message with the same key at each check.
-The sender keeps one copy. Its result says if that copy still waits.
-If a check for a held instruction fails, the instruction stays held.
+The List then saves the notice as held. The sender keeps one copy.
+At each check, the List reads the sender's delivery records. While they show that the copy still waits, the List starts no `send.py`.
+When the copy no longer waits, or the record is gone, the List starts `send.py` once with the same key.
+If the sender answers that it holds the instruction again, the notice stays held and the same rule applies.
+If that call fails, the List marks the delivery uncertain.
+If the List cannot read the sender's records, each held instruction stays held and the check prints one line.
+An arrival, a confirmation with the run key, a closed item or a change by hand ends the hold.
+With 10 held instructions, one check reads the records once: 0.23 s of CPU on natedev, plus about 0.45 s to load `send.py`.
+The sender on natedev has no record of a copy that waits on the Mac, so such an instruction starts one `send.py` at each check.
+A List version from before this rule cannot read an item with the word "held" in its `run_deliveries` field.
+Before you go back to such a version, confirm each such run with `the_list.py confirm --id L<n> --run <run ID>`, or wait until its confirmation time ends.
+A finished run leaves that field.
 If the instruction is still held after `confirm_wait_minutes`, the producer gets one message that says so.
 The List starts runs due within two upkeep intervals in order of their saved start times.
 It keeps the latest due run even after an outage.

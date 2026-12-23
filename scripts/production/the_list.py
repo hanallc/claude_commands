@@ -6194,10 +6194,29 @@ def _confirm_on_natedev(identity: str, run_key: str) -> int:
     return result.returncode
 
 
+def _scheduled_notice_key(identity: str, delivery: RunDelivery, notice: RunNotice) -> str:
+    return f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"
+
+
+def _held_copies() -> Callable[[str], bool]:
+    """Give a test for a key: does the sender still hold its copy? The first use reads the sender's records for all keys."""
+    @cache
+    def waiting_keys() -> Callable[[str], bool]:
+        from scripts.message import send
+
+        try:
+            return partial(send.copy_waits, send.read_key_states(require_readable=True))
+        except (OSError, ValueError) as error:
+            print(f"the_list: held instructions stay held, the sender's records are unreadable: {error}", file=sys.stderr)
+            return lambda _: True
+
+    return lambda key: waiting_keys()(key)
+
+
 def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunNotice) -> list[str]:
     due = schedule_time_text(delivery.run.start)
     number = identity[1:]
-    key = f"list-run:{identity}:{delivery.key}:{notice.name.lower()}"
+    key = _scheduled_notice_key(identity, delivery, notice)
     repeat = ("--repeat-minutes", "52560000")
     if notice in START_NOTICES:
         heading = f"Scheduled List item {number} starts now: {delivery.title}"
@@ -6404,7 +6423,7 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
                                          capture_files.enter_context(TemporaryFile()),
                                          capture_files.enter_context(TemporaryFile()))
         operation_deadline.check()
-        # The same key makes the sender report a held copy. It sends no second copy.
+        # The same key gives the result of the earlier send. The sender adds no second copy.
         saved = NoticeState.HELD if notice.state is NoticeState.HELD else NoticeState.SENDING
         if saved is NoticeState.SENDING:
             _save(store, _with_run_delivery(item, _change_notice(delivery, kind, saved), now()))
@@ -6413,7 +6432,7 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
                                              require_full_budget=require_full_budget)
         except (ListError, OSError, subprocess.SubprocessError) as error:
             print(f"the_list: {identity}: {kind}: {error}", file=sys.stderr)
-            result = NoticeState.HELD if saved is NoticeState.HELD else NoticeState.UNCERTAIN
+            result = NoticeState.UNCERTAIN
         if result is NoticeState.READY:
             # A restore failure before replacement leaves SENDING, so the next pass records UNCERTAIN.
             if saved is NoticeState.SENDING:
@@ -6432,7 +6451,7 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
 
 
 def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, moment: datetime,
-                         normal_window: timedelta) -> bool:
+                         normal_window: timedelta, held_copy: Callable[[str], bool]) -> bool:
     """Return whether the item has notices deferred by a deadline."""
     with exclusive(store.lock_path(), wait=False) as lock:
         if lock is LockResult.BUSY:
@@ -6449,7 +6468,9 @@ def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, mom
         with operation_deadline.within(monotonic() + _SCHEDULED_ITEM_SENDS * _scheduled_send_seconds()):
             for delivery in prepared.run_deliveries:
                 for notice in delivery.notices:
-                    if not notice.needs_check():
+                    if not notice.needs_check() or (
+                            notice.state is NoticeState.HELD
+                            and held_copy(_scheduled_notice_key(identity, delivery, notice.kind))):
                         continue
                     if (attempted and notice.state is not NoticeState.SENDING
                             and _scheduled_send_budget_is_short(operation_deadline.remaining())):
@@ -6483,6 +6504,7 @@ def fire_scheduled(interval: timedelta) -> None:
         last_inspected = previous
         resume_after = previous
         deferred_after = ""
+        held_copy = _held_copies()
         for index, path in enumerate(ordered):
             try:
                 operation_deadline.check()
@@ -6497,7 +6519,7 @@ def fire_scheduled(interval: timedelta) -> None:
                         continue
                 elif not _legacy_schedule_due(store, path, fields, moment):
                     continue
-                if _fire_scheduled_item(store, path.stem, moment, 2 * interval) and index and not deferred_after:
+                if _fire_scheduled_item(store, path.stem, moment, 2 * interval, held_copy) and index and not deferred_after:
                     deferred_after = ordered[index - 1].name
             except TimeoutError:
                 resume_after = last_inspected

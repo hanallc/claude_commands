@@ -22,7 +22,7 @@ from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
@@ -61,6 +61,14 @@ from scripts.message.send_test_support import (
 
 
 @final
+@dataclass
+class ScheduledSends:
+    """The sends that the List starts for scheduled runs."""
+    producer_texts: list[str] = field(default_factory=list)
+    owner_starts: int = 0
+    owner_send_fails: bool = False
+
+
 class SendTests(SendFixture):
     def test_decision_refuses_missing_invalid_and_closed_questions_before_delivery(self) -> None:
         invalid = self.root / "ordinary.md"
@@ -2342,10 +2350,10 @@ class SendTests(SendFixture):
                 del self.staff_rows["recipient"]
 
     @contextmanager
-    def scheduled_sender(self) -> Generator[list[str]]:
-        """Run the List's own send command through the real sender in this process. Give the texts for the producer."""
+    def scheduled_sender(self) -> Generator[ScheduledSends]:
+        """Run the List's own send command through the real sender in this process."""
         popen = subprocess.Popen
-        producer_texts: list[str] = []
+        sends = ScheduledSends()
 
         def launch(command: list[str], **options: object) -> object:
             script = str(session_send.SEND_SCRIPT)
@@ -2353,22 +2361,25 @@ class SendTests(SendFixture):
                 return cast(Callable[..., object], popen)(command, **options)
             stdout, stderr = cast(IO[bytes], options["stdout"]), cast(IO[bytes], options["stderr"])
             pass_fds = cast(tuple[int, ...], options["pass_fds"])
-            if not command[command.index("--key") + 1].endswith(":owner_start"):
-                producer_texts.append(command[command.index("--text") + 1])
+            to_owner = command[command.index("--key") + 1].endswith(":owner_start")
+            if to_owner:
+                sends.owner_starts += 1
+            else:
+                sends.producer_texts.append(command[command.index("--text") + 1])
             output, errors = io.StringIO(), io.StringIO()
             with redirect_stdout(output), redirect_stderr(errors):
-                status = send.main(["--here", *command[command.index(script) + 1:]])
+                status = 1 if to_owner and sends.owner_send_fails else send.main(["--here", *command[command.index(script) + 1:]])
             sizes = [stream.write(text.getvalue().encode()) for stream, text in ((stdout, output), (stderr, errors))]
             _ = os.write(pass_fds[0], f"{status} {sizes[0]} {sizes[1]}\n".encode())
             return mock.MagicMock(returncode=0)
 
         with mock.patch.object(subprocess, "Popen", side_effect=launch):
-            yield producer_texts
+            yield sends
 
     @contextmanager
     def scheduled_run(self, at: datetime, producer: str = "recipient") -> Generator[
-            tuple[list_records.ListItem, mock.Mock, list[str]]]:
-        """Start a run that the recipient owns. Give the item, the clock and the texts for the producer."""
+            tuple[list_records.ListItem, mock.Mock, ScheduledSends]]:
+        """Start a run that the recipient owns. Give the item, the clock and the sends."""
         keeper = self.needs_go_item().producer
         list_producer = self.staff_rows[keeper]
         self.session(keeper, "morty")
@@ -2377,13 +2388,16 @@ class SendTests(SendFixture):
                                  "confirm_wait_minutes=15\nseries_run_limit=730\nlate_working_time=23:59")
         with (mock.patch.object(send, "now", return_value=at) as clock,
               mock.patch.object(review_hold, "time", side_effect=lambda: send.now().timestamp()),
-              mock.patch.object(the_list, "now", side_effect=lambda: send.now()), self.scheduled_sender() as producer_texts,
+              mock.patch.object(the_list, "now", side_effect=lambda: send.now()), self.scheduled_sender() as sends,
               mock.patch.object(remote, "local_machine", return_value=staff.OWNER_MACHINE)):
-            item = the_list.add(keeper, "Check the figures", owner=staff.StaffId("recipient"), source="morty", changes={
-                "state": list_records.ItemState.SCHEDULED, "producer": keeper if producer == "morty" else staff.StaffId(producer),
-                "schedule": list_records.ScheduledRun(at, "Compare the predictions.")})
+            item = self.scheduled_item(at, keeper if producer == "morty" else staff.StaffId(producer))
             the_list.fire_scheduled(timedelta(minutes=2))
-            yield item, clock, producer_texts
+            yield item, clock, sends
+
+    def scheduled_item(self, at: datetime, producer: staff.StaffId) -> list_records.ListItem:
+        return the_list.add(self.list_keeper(), "Check the figures", owner=staff.StaffId("recipient"), source="morty", changes={
+            "state": list_records.ItemState.SCHEDULED, "producer": producer,
+            "schedule": list_records.ScheduledRun(at, "Compare the predictions.")})
 
     def saved_run(self, item: list_records.ListItem) -> list_records.RunDelivery:
         run, = list_records.load(self.list_keeper(), item.id).run_deliveries
@@ -2407,12 +2421,12 @@ class SendTests(SendFixture):
     def test_a_held_scheduled_start_tells_the_producer_once_and_starts_the_wait_at_the_arrival(self) -> None:
         paused = self.pause_recipient()
         at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
-        with self.scheduled_run(at, "morty") as (item, clock, producer_texts):
+        with self.scheduled_run(at, "morty") as (item, clock, sends):
             def check(minute: int) -> list[str]:
                 clock.return_value = at + timedelta(minutes=minute)
-                producer_texts.clear()
+                sends.producer_texts.clear()
                 the_list.fire_scheduled(timedelta(minutes=2))
-                return [*producer_texts]
+                return [*sends.producer_texts]
 
             held = list_records.AwaitingArrival(at + timedelta(minutes=15))
             self.assertEqual(check(2), [])
@@ -2439,9 +2453,9 @@ class SendTests(SendFixture):
     def test_a_held_scheduled_start_accepts_a_confirmation_with_its_run_key(self) -> None:
         _ = self.pause_recipient()
         at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
-        with self.scheduled_run(at, "morty") as (item, clock, producer_texts):
+        with self.scheduled_run(at, "morty") as (item, clock, sends):
             keeper, owner, run = self.list_keeper(), self.staff_rows["recipient"], self.saved_run(item)
-            producer_texts.clear()
+            sends.producer_texts.clear()
             clock.return_value = at + timedelta(minutes=16)
             with self.assertRaisesRegex(list_records.ListError, "waiting for its owner instruction"):
                 the_list.confirm_scheduled(keeper, item.id, owner)
@@ -2450,7 +2464,7 @@ class SendTests(SendFixture):
             saved = list_records.load(keeper, item.id)
             self.assertEqual(saved.run_deliveries, ())
             self.assertIn("Confirmed.", str(saved.log[-1].what))
-            self.assertEqual(producer_texts, [])
+            self.assertEqual(sends.producer_texts, [])
 
     def test_a_scheduled_start_for_an_offline_owner_waits_for_its_arrival(self) -> None:
         at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
@@ -2467,16 +2481,77 @@ class SendTests(SendFixture):
             self.assertEqual(self.saved_run(item).confirmation, list_records.AwaitingConfirmation(at + timedelta(minutes=21)))
             self.assertEqual(len(self.relayed), before)
 
+    def test_ten_held_scheduled_starts_need_one_send_each_and_only_at_the_arrival(self) -> None:
+        paused = self.pause_recipient()
+        at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
+        with self.scheduled_run(at, "morty") as (first, clock, sends):
+            items = [first, *(self.scheduled_item(at, self.list_keeper()) for _ in range(9))]
+            the_list.fire_scheduled(timedelta(minutes=2))
+            self.assertEqual(sends.owner_starts, 10)
+            held = list_records.AwaitingArrival(at + timedelta(minutes=15))
+            for minute in (2, 4, 40):
+                clock.return_value = at + timedelta(minutes=minute)
+                the_list.fire_scheduled(timedelta(minutes=2))
+                self.assertEqual({self.saved_run(item).confirmation for item in items}, {held})
+            self.assertEqual(sends.owner_starts, 10)
+
+            clock.return_value = at + timedelta(minutes=41)
+            self.assertEqual(send.send(self.resume_recipient(paused)).outcome, "sent")
+            for minute in (42, 44):
+                clock.return_value = at + timedelta(minutes=minute)
+                the_list.fire_scheduled(timedelta(minutes=2))
+            self.assertEqual(sends.owner_starts, 20)
+            self.assertEqual({self.saved_run(item).confirmation for item in items},
+                             {list_records.AwaitingConfirmation(at + timedelta(minutes=57))})
+            self.assertEqual(self.continuation_file().read_text().count("Compare the predictions."), 10)
+
+    def test_a_failed_send_ends_the_hold_of_a_scheduled_start(self) -> None:
+        paused = self.pause_recipient()
+        at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
+        with self.scheduled_run(at, "morty") as (item, clock, sends):
+            clock.return_value = at + timedelta(minutes=5)
+            self.assertEqual(send.send(self.resume_recipient(paused)).outcome, "sent")
+            sends.owner_send_fails = True
+            for minute in (6, 8):
+                clock.return_value = at + timedelta(minutes=minute)
+                with redirect_stderr(io.StringIO()):
+                    the_list.fire_scheduled(timedelta(minutes=2))
+            self.assertEqual(sends.owner_starts, 2)
+            self.assertEqual(self.saved_run(item).confirmation, list_records.AwaitingConfirmation(at + timedelta(minutes=21)))
+            log = list_records.load(self.list_keeper(), item.id).log
+            self.assertIn("uncertain", " ".join(str(entry.what) for entry in log).lower())
+
+    def test_a_held_scheduled_start_stays_held_while_its_send_record_is_unreadable_or_gone(self) -> None:
+        _ = self.pause_recipient()
+        at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
+        with self.scheduled_run(at, "morty") as (item, clock, sends):
+            held, records = self.saved_run(item).confirmation, send.STATE / "keys.json"
+            saved = records.read_text(encoding="utf-8")
+
+            def check(minute: int, text: str) -> tuple[int, str]:
+                _ = records.write_text(text, encoding="utf-8")
+                clock.return_value = at + timedelta(minutes=minute)
+                before = sends.owner_starts
+                with redirect_stderr(io.StringIO()) as errors:
+                    the_list.fire_scheduled(timedelta(minutes=2))
+                self.assertEqual(self.saved_run(item).confirmation, held)
+                return sends.owner_starts - before, errors.getvalue()
+
+            starts, errors = check(2, "{")
+            self.assertEqual((starts, errors.count("held instructions stay held")), (0, 1))
+            self.assertEqual(check(4, "{}")[0], 1)
+            self.assertEqual(check(6, saved)[0], 0)
+
     def test_closing_an_item_ends_its_held_scheduled_start(self) -> None:
         _ = self.pause_recipient()
         at = datetime(2026, 11, 30, 7, tzinfo=timezone.utc)
-        with self.scheduled_run(at, "morty") as (item, clock, producer_texts):
-            producer_texts.clear()
+        with self.scheduled_run(at, "morty") as (item, clock, sends):
+            sends.producer_texts.clear()
             _ = the_list.close(self.list_keeper(), item.id, "Complete.", source="morty")
             clock.return_value = at + timedelta(minutes=16)
             the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(list_records.load(self.list_keeper(), item.id).run_deliveries, ())
-            self.assertEqual(producer_texts, [])
+            self.assertEqual(sends.producer_texts, [])
 
     def test_release_errors_log_kept_only_for_saved_groups(self) -> None:
         _ = self.producer_batch()
