@@ -404,20 +404,22 @@ class MovesBoardTests(unittest.TestCase):
                        selection_id="d" * 32, initiator=moves.MoveInitiator.AUTOMATIC)
         end = start - timedelta(days=1)
 
-        def batch(key: str, gap: float, count: int) -> moves.MoveProgress:
+        def batch(key: str, started: datetime, finished: datetime, gap: float, count: int) -> moves.MoveProgress:
             rows = tuple(moves.MoveMemberProgress(moves.MoveMember(str(i), str(i)), moves.MemberMoved(
-                end - timedelta(seconds=i * gap), timedelta(seconds=10), target="claude1")) for i in range(count))
-            return replace(move, batch_id=key * 32, selection_id="a" * 32, started=end - timedelta(minutes=5),
-                           ended_at=end, members=(*rows, replace(move.members[1], state=moves.MemberAlreadyOnTarget(
-                               end - timedelta(seconds=count * gap), timedelta(), "claude1"))))
+                finished - timedelta(seconds=i * gap), timedelta(seconds=10), target="claude1")) for i in range(count))
+            return replace(move, batch_id=key * 32, selection_id="a" * 32, started=started,
+                           ended_at=finished, members=(*rows, replace(move.members[1], state=moves.MemberAlreadyOnTarget(
+                               finished - timedelta(seconds=count * gap), timedelta(), "claude1"))))
 
-        first = batch("a", 5.1134, 46)
-        second = batch("b", 3.0013, 11)
-        other = replace(batch("c", 30, 2), ended_at=start - timedelta(seconds=1), selection_id="c" * 32)
+        first = batch("a", end - timedelta(minutes=5), end - timedelta(seconds=50), 5.1134, 46)
+        second = batch("b", end - timedelta(seconds=90), end, 3.0013, 11)
+        other_end = start - timedelta(seconds=1)
+        other = replace(batch("c", other_end - timedelta(seconds=90), other_end, 30, 2), selection_id="c" * 32)
         manual = replace(other, cause="by hand", initiator=moves.MoveInitiator.HAND,
-                         members=(replace(move.members[0], state=moves.MemberMoved(end, timedelta(seconds=393))),))
+                         started=other_end - timedelta(seconds=393),
+                         members=(replace(move.members[0], state=moves.MemberMoved(other_end, timedelta(seconds=393))),))
         for clock, queued, starting, failed, expected in (
-            ("05:58:30", 28, 7, 0, "2 min 13 s"), ("05:59:30", 6, 16, 0, "73 s"), ("06:00:15", 0, 1, 1, "5 s"),
+            ("05:58:30", 28, 7, 0, "3 min 44 s"), ("05:59:30", 6, 16, 0, "2 min 21 s"), ("06:00:15", 0, 1, 1, "7 s"),
         ):
             now = datetime.fromisoformat(f"2026-12-20T{clock}+07:00")
             moving = replace(move.members[2], state=moves.MemberMoving(now, "claude1", stopped=True))
@@ -426,10 +428,30 @@ class MovesBoardTests(unittest.TestCase):
             for excluded in (manual, replace(other, group="producers"), replace(other, machine="mac"),
                              replace(other, selection_id=move.selection_id), replace(other, retry_of=first.batch_id),
                              replace(other, writer_dead=True), replace(other, ended_at=now),
-                             replace(other, stopped=moves.StoppedGroupMove("claude2", end, True))):
+                             replace(other, stopped=moves.StoppedGroupMove("claude2", other_end, True))):
                 with self.subTest(clock=clock, excluded=excluded.batch_id):
                     card = accounts_page.moves_board((active,), now, timezone.utc, saved=(excluded, first, second))
                     self.assertIn(f"about {expected} left", card)
+
+    def test_parallel_group_estimate_includes_time_before_the_first_success(self) -> None:
+        move = move_progress_fixture()
+        started = AT - timedelta(minutes=5)
+        members = tuple(moves.MoveMember(str(i), f"unit-{i}") for i in range(49))
+        active = replace(move, members=tuple(moves.MoveMemberProgress(member, moves.MoveQueued()) for member in members))
+        successes = tuple(moves.MoveMemberProgress(member, moves.MemberMoved(
+            started + timedelta(seconds=100 + 50 * i / 48), timedelta(seconds=10), target="claude1"))
+            for i, member in enumerate(members))
+        later = replace(move.members[0], state=moves.MemberMoved(
+            started + timedelta(seconds=200), timedelta(seconds=10), target="claude1", later=True))
+        past = replace(move, batch_id="a" * 32, started=started, ended_at=started + timedelta(seconds=155),
+                       members=successes)
+        for sample in (successes, (successes[-1],), (successes[-1], later)):
+            for age, expected in ((10, "2 min 20 s"), (40, "1 min 50 s")):
+                with self.subTest(members=len(sample), age=age):
+                    card = accounts_page.moves_board((active,), AT + timedelta(seconds=age), timezone.utc,
+                                                     saved=(replace(past, members=sample),))
+                    self.assertIn(f"about {expected} left", card)
+                    self.assertNotIn("Taking longer than expected", card)
 
     def test_group_starts_do_not_reset_the_default_budget(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "move.start_default_seconds=73\n")
@@ -1251,6 +1273,62 @@ MOVE_DIALOG_PROBE = '''<script>
 })();</script>'''
 
 class ReadyProgramTests(unittest.TestCase):
+    def page_environment(self, home: Path) -> dict[str, str]:
+        config = home / "config"
+        settings = write_accounts_console_config(config)
+        # Use the private settings as the template so the helper skips the checkout.
+        overrides = (LOGIN_CARD_SETTINGS + "# whole: 1..\nfault_bug.after_minutes=5\n"
+                     + "# whole: 1..\ngithub_unlock_remote_read_minutes=5\n# whole: 1..\ngithub_unlock_days=7\n")
+        _ = write_config_fixture(config / "accounts.conf", overrides, template=str(config / "accounts"))
+        return {**settings, "HOME": str(home), "PATH": os.environ["PATH"], "PYTHONPATH": str(home),
+                "REVIEW_LINKS_ROOT": str(home / "review-links")}
+
+    def test_page_child_finishes_after_the_full_write_and_keeps_errors(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(__file__).resolve().parents[2]
+        environment = self.page_environment(home)
+        registry = Path(environment["MODELS_CONFIG_FILE"])
+        _ = (home / "sitecustomize.py").write_text("""
+import atexit, sys
+atexit.register(lambda: print('normal exit', file=sys.stderr))
+""")
+        command = (sys.executable, "-m", "scripts.review_links.accounts_page")
+        for args, prefix in (((), b""), (("--ready",), accounts_ready.READY)):
+            with self.subTest(args=args):
+                result = subprocess.run((*command, *args), cwd=root, env=environment, input=b"page\n", capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.startswith(prefix + b"<!doctype html>"))
+                self.assertIn(b"<title>Accounts</title>", result.stdout)
+                self.assertTrue(result.stdout.endswith(page_frame.complete_detail(b"</body></html>")))
+                self.assertNotIn(b"normal exit", result.stderr)
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            broken = subprocess.run(command, cwd=root, env=environment, stdout=pipe, stderr=subprocess.PIPE)
+        self.assertNotEqual(broken.returncode, 0)
+        _ = registry.write_text("[invalid registry")
+        error = subprocess.run(command, cwd=root, env=environment, capture_output=True)
+        self.assertEqual(error.returncode, 1)
+        self.assertIn(b"ValueError: Cannot read max context from the model registry", error.stderr)
+        self.assertIn(b"normal exit", error.stderr)
+
+    def test_ready_child_has_all_page_modules_before_the_request(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(__file__).resolve().parents[2]
+        probe = """
+import sys
+from scripts.review_links import accounts_page as child
+if child.accounts_ready.accept_request(child.LOAD_STARTED_NS):
+    loaded = set(sys.modules)
+    print('scripts.agents.shutdown_record' in loaded)
+    child.page()
+    print(sorted(name for name in sys.modules.keys() - loaded if name.startswith('scripts.')))
+"""
+        result = subprocess.run((sys.executable, "-c", probe), cwd=root, input=b"page\n", capture_output=True,
+                                env=self.page_environment(home))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, accounts_ready.READY + b"True\n[]\n")
+
     def program(self) -> tuple[accounts_ready.ReadyProgram, accounts_ready.Child, Path]:
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(home)})))
@@ -6417,6 +6495,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
         class AccountsPostServer(ThreadingHTTPServer):
             studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(lambda _query: b"", no_studio_inputs)
+            root: Path = home
             bound_address: str = "127.0.0.1"
             mode: serve.ServerMode = serve.ServerMode.LIVE
             accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()
@@ -8469,7 +8548,8 @@ window.fetch=async(path,options)=>{
         output = io.BytesIO()
         reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
         with (patch.dict(sys.modules, {"scripts.review_links.console_tune": None, "scripts.review_links.change_page": None}),
-              patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output, flush=output.flush)),
+              patch.object(os, "_exit", side_effect=sys.exit),
               patch.object(accounts, "read_status", return_value=reading),
               self.assertRaises(SystemExit) as result):
             _ = runpy.run_path(accounts_page.__file__, run_name="__main__")

@@ -21,6 +21,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+from zoneinfo import ZoneInfo
 from typing import Literal, TextIO, cast, override
 
 from scripts.mac_test import command_capture
@@ -59,7 +60,7 @@ from scripts.production import gate as production_gate
 from scripts.production import staff
 from scripts.production.gate_routes import ALL_MODULES, GateJobResult, GuestGateBlocked, ModuleCoverage, RecordSelection, SuiteMode
 from scripts.message.unit_labels import UnitLabels
-from scripts.lib import atomic_file, conf, free_space, process_start
+from scripts.lib import atomic_file, conf, free_space, process_start, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.build_queue.queue_fixture import write_memory_config, write_process
 from scripts.build_queue.placement_test_support import adopt_assignment, ALLOWED_HOST, assignment_for, authorize_mac, aws_gate_request, confirm_scaler_absent, consume_guest_permission, consume_permission, coordinator_holder, dispatch_probe_pending, FIXTURE_GUEST_ROUTE, FIXTURE_MAC_SCOPE, guest_gate, HANA_REPOSITORY, local_candidate, local_cargo_request, mac_claim_request, mac_linux_and_natedev_request, mac_linux_candidate, mac_linux_fixture, mac_outage_report, ManualEvidenceWorker, placement_request, PlacementFixture, publish_candidate, read_aws_gate_evidence, register_scaler, scaler_gate_request, scaler_launch, scoped_cargo_request, SUBMITTING_SESSION, with_cargo_folder, with_route_fields, write_guest_launch, write_guest_no_start_proof, write_guest_proof
@@ -251,7 +252,7 @@ class HanaGpuPlacementTests(unittest.TestCase):
             self.assertEqual(output.getvalue().strip(), "waiting for hana-gpu: All Hana GPU claims are in use")
             inputs = fixture.server.last_inputs
             assert isinstance(inputs, records.QueueInputs)
-            self.assertNotIn(records.run_owner(over_total.owner.pid, over_total.owner.start_time), inputs.waiter_orders)
+            self.assertNotIn(records.run_owner(over_total.owner.pid, over_total.owner.start_time), inputs.ordered_owners())
             self.assertNotIn(over_total.episode, fixture.server.reservations)
 
             fixture.end_owner(wire.Owner(first.owner.pid, first.owner.start_time))
@@ -3245,9 +3246,9 @@ class PlacementTests(unittest.TestCase):
                 self.assertEqual(set(fixture.server.reservations), {parent.episode})
                 self.assertEqual(fixture.server.reservations[parent.episode].reservation_id, grant.reservation)
 
-    def test_fixed_and_movable_waiters_share_order_and_priority_changes(self) -> None:
-        for prioritize_movable in (False, True):
-            with self.subTest(prioritize_movable=prioritize_movable), PlacementFixture() as fixture:
+    def test_fixed_and_movable_waiters_share_order_after_an_approved_move(self) -> None:
+        for move_to_head in (False, True):
+            with self.subTest(move_to_head=move_to_head), PlacementFixture() as fixture:
                 fixture.free(0)
                 fixture.hold_starts()
                 fixed = fixture.request(since=fixture.clock.now() - 60, run=fixture.run_owner())
@@ -3256,7 +3257,7 @@ class PlacementTests(unittest.TestCase):
                     candidates=(local_candidate(fixture),)))
                 labels = {fixed.identity.session_id: UnitLabels("older", unit="older"),
                           movable.identity.session_id: UnitLabels("movable", unit="movable")}
-                with mock.patch.object(gate, "priority_labels", return_value=labels):
+                with mock.patch.object(gate, "session_units", return_value=labels):
                     self.assertIsInstance(fixture.connect(fixed).replies()[-1], wire.Wait)
                     self.assertIsInstance(fixture.connect(movable).replies()[-1], wire.PlacementWait)
                     view, = fixture.connect(wire.ViewRequest()).replies()
@@ -3265,12 +3266,12 @@ class PlacementTests(unittest.TestCase):
                     self.assertEqual([row.pid for row in view.reading.view.waiting],
                                      [fixed.owner.pid, movable.owner.pid])
                     places = dict(fixture.server.run_places)
-                    if prioritize_movable:
-                        self.assertEqual(fixture.completed_queue_change(wire.PrioritySetRequest(
-                            "movable-first", "movable", "the user", "fixture-director")), [wire.Ok()])
+                    if move_to_head:
+                        moves = fixture.approve_move(movable.owner.pid, words="the user", unit="movable")
+                        self.assertEqual(len(moves.moves), 1)
                     view, = fixture.connect(wire.ViewRequest()).replies()
                     assert isinstance(view, wire.ViewReply)
-                    expected = ([movable.owner.pid, fixed.owner.pid] if prioritize_movable
+                    expected = ([movable.owner.pid, fixed.owner.pid] if move_to_head
                                 else [fixed.owner.pid, movable.owner.pid])
                     self.assertEqual([row.pid for row in view.reading.view.waiting], expected)
                     self.assertEqual(fixture.server.run_places, places)
@@ -3278,8 +3279,8 @@ class PlacementTests(unittest.TestCase):
                     write_pressure_reading(fixture.root / "pressure")
                     _ = fixture.run_pass()
                     self.assertEqual(set(fixture.server.reservations),
-                                     {movable.episode if prioritize_movable else fixed.episode})
-                    if prioritize_movable:
+                                     {movable.episode if move_to_head else fixed.episode})
+                    if move_to_head:
                         granted, = fixture.connect(movable).replies()
                         self.assertIsInstance(granted, wire.LocalPlacementGranted)
 
@@ -3723,7 +3724,7 @@ class PlacementTests(unittest.TestCase):
                 ("reservations", state.reservations), ("places", state.places), ("ledger", dict(state.ledger.items())),
                 ("run_places", state.run_places), ("assignments", state.assignments),
                 ("current_assignments", state.current_assignments), ("held_places", state.held_places),
-                ("queue_pins", state.queue_pins), ("run_steps", state.run_steps), ("priority", state.priority))}
+                ("queue_pins", state.queue_pins), ("run_steps", state.run_steps), ("moves", state.moves))}
             for episode, request in state.placement_requests.items():
                 profile = request.profile
                 assert isinstance(profile, records.StepProfile)
@@ -8297,6 +8298,60 @@ class MacOrderTests(unittest.TestCase):
             row = next(row for row in view.reading.view.waiting if row.pid == younger.owner.pid)
             self.assertEqual(row.placement_candidates, (placement.CandidateEligibility(destination,
                 placement.TemporaryExclusion("the target is busy")),))
+
+    @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
+    def test_a_waiter_names_the_lost_run_that_holds_the_mac_and_the_reason(self) -> None:
+        with PlacementFixture() as fixture:
+            hana = RepositoryScope("hana", HANA_REPOSITORY)
+            paths = claim_state.state_paths("mac")
+            mirror = claim_state.MacMirrorIdentity(HANA_REPOSITORY, "hana", "hana.json", "hana", fence_generation="a" * 32)
+            identity = claim_state.ClaimIdentity("lost-claim", "lost-episode", "lost-attempt")
+            fence = claim_state.lost_mac_fence_path(paths, identity, mirror.claim_file)
+            fence.parent.mkdir(parents=True)
+            record: claim_state.RemoteJobClaim = {
+                "claim_id": identity.claim_id, "episode": identity.episode, "attempt": identity.attempt,
+                "remote_host": "fixture-mac", "submitting_session": "lost-session", "pid": os.getpid(),
+                "proc_start": "ended-start", "what": "clippy hana", "worktree": str(fixture.root),
+                "since": "2026-12-22T10:05:00+00:00", "repo_name": "hana", "repo_key": HANA_REPOSITORY,
+                "mac_repository": mirror.record(),
+                "mac_watch_origin": {"mirror_root": "mirror", "machine_id": "11111111-2222-3333-4444-555555555555"},
+            }
+            mac_test.write_json(fence, record)
+            claims = claim_state.read_lost_mac_fences(paths)
+
+            waiter, other = (placement_request(fixture, session=OwningSession(f"{scope.name}-session"), scope=scope)
+                             for scope in (hana, RepositoryScope("other", "https://github.com/fixture/other")))
+
+            def shown() -> dict[str, tuple[str, str]]:
+                """Read the wait reason of each request from its own reply and from the queue view."""
+                fixture.clock.advance(1)
+                reasons: dict[str, tuple[str, str]] = {}
+                for request in (waiter, other):
+                    _ = publish_candidate(fixture, request, placement.TemporaryExclusion("busy"))
+                    reply, = fixture.server.handle_request(request)
+                    assert isinstance(reply, wire.PlacementWait), reply
+                    view, = fixture.server.handle_request(wire.ViewRequest())
+                    assert isinstance(view, wire.ViewReply)
+                    row = next(row for row in view.reading.view.waiting if row.pid == request.owner.pid)
+                    states = [entry[0].eligibility for entry in (reply.eligibility, row.placement_candidates)]
+                    own, listed = (state.reason for state in states if isinstance(state, placement.TemporaryExclusion))
+                    reasons[request.episode] = own, listed
+                return reasons
+
+            # The watcher gave no reason yet, so the present text stays.
+            busy = ("busy", "the target is busy")
+            self.assertEqual(shown(), {waiter.episode: busy, other.episode: busy})
+            key = claim_state.pending_start_key(identity)
+            with (mock.patch.object(gate, "session_units", return_value={"lost-session": UnitLabels("director", unit="organon")}),
+                  mock.patch.object(user_zone, "user_zone", return_value=ZoneInfo("Asia/Ho_Chi_Minh"))):
+                mac_test.save_lost_claim_reasons(paths, claims, {key: "the Mac does not answer"})
+                line = "Mac held by a lost run of organon since 17:05: the Mac does not answer"
+                self.assertEqual(shown(), {waiter.episode: (line, line), other.episode: busy})
+            self.assertTrue(placement.waits_for_capacity(line))
+
+            mac_test.save_lost_claim_reasons(paths, claims, {})
+            self.assertFalse((paths.directory / mac_test.LOST_CLAIM_REASONS).exists())
+            self.assertEqual(shown(), {waiter.episode: busy, other.episode: busy})
 
     @mock.patch.object(service, "HostEvidenceWorker", ManualEvidenceWorker)
     def test_a_mac_only_waiter_names_the_ended_run_until_cleanup_settles(self) -> None:

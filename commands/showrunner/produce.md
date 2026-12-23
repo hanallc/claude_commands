@@ -305,11 +305,17 @@ When you have no text for nate, end the turn with `—` alone.
 - **Designs and add-ons.**
   - Send design questions on a List item to its assigned producer when the producer is someone other than the List producer.
     Include design questions from Pending decisions and add-ons.
-  - Settle the other design choices and add-ons under `<DecisionEconomy/>`.
+  - Settle the other design choices, and the add-ons of an owner that did not move, under `<DecisionEconomy/>`.
     Tell the unit in one message and record the decision in **Log**.
-    For add-ons, give each number `current`, `next` or `drop`: build it in
+    For these add-ons, give each number `current`, `next` or `drop`: build it in
     this run, save it for later, or drop it. An add-on that fixes a wrong
     result is `current`.
+  - Do not settle an add-on of a moved owner. Nate answers its found-work question.
+    An owner has moved when `~/.local/state/unit-queue/<staff id>.list.json` exists. It then takes its work from the List.
+    Ask your own found-work question under “Found work” in `docs/direct_plan_format.md`.
+    Do not create the item or give the work before nate answers.
+    When an old add-on of a moved owner gets a late answer, send the answer to its director.
+    The director records it under the same section.
   - Style tools file one decision per rule and crate under one rule text.
     `/showrunner:proposals` lists decisions; `style_proposals.py sites` shows a
     decision's sites. Rule candidates are not proposals: `style_proposals.py
@@ -539,7 +545,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
 | a unit blocked on the showrunner | <LandingCall/> or answer it |
-| a unit director's design choice, Pending decision or add-ons | Use the producer route in <Throughout/> → Designs and add-ons. Settle the other choices and tell the unit. |
+| a unit director's design choice, Pending decision or add-ons | Follow <Throughout/> → Designs and add-ons. Tell the unit each choice that you settle. |
 | a unit director's decision only the user can settle | Use the producer route for design questions. File other decisions for the unit with `/showrunner:question`. Relay the answer to the unit that `answer` names. |
 | the user asks for a status | `/showrunner:units` |
 | the user asks which phase or task each unit is on | `/showrunner:units` |
@@ -1012,7 +1018,8 @@ Use `cargo-berth sequence` for merge order.
 5. **Two things still go to the user:** a wait that clears only by changing what
    ships, and an approval only the user can give in a unit director's own
    session (a permission prompt, an action that cannot be undone). A unit's
-   design choices and add-ons are yours (<Throughout/> → Designs and add-ons).
+   design choices are yours, and the add-ons of an owner that did not move
+   (<Throughout/> → Designs and add-ons).
 6. **A block on the user is still yours** (user, 2026-10-03, after a showrunner sat
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
@@ -1262,8 +1269,12 @@ condition: wrap neither waits on it nor retires its worktree or branch.
   - Gates run side by side: review, live check, shots and design check run
     alongside the final lint and tests, with one repair round for all findings.
     A code change reruns lint and test before the checkpoint.
-  - New work goes to whichever unit can start it soonest, not to the owner's
-    queue, when its files can be fenced through berth.
+  - A moved owner takes its top ready item: the first row with `take` in
+    `the_list.py queue --owner <staff id>`. Do not give it other new work.
+    Items of different owners run side by side. A second ready item of one
+    owner starts beside the first when the two are independent.
+  - For an owner that did not move, new work goes to whichever unit can start
+    it soonest, not to the owner's queue, when its files can be fenced through berth.
   - A held checkpoint is fixed inside its own phase. Status reports name the oldest
     unmerged phase, with the others in `update`. If builds queue on the shared
     lock, run fewer at once, never none. User, 2026-10-06, replacing the

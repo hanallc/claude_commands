@@ -183,7 +183,7 @@ class AfterMergeGateTests(unittest.TestCase):
                 self.assertEqual(after_merge_gate.run_gate(record_path), 0)
                 tree.assert_called_once_with("owner", root, copies.CommittedSource("HEAD"), GATE, step="integrate")
                 test_steps.assert_called_once()
-                self.assertEqual(test_steps.call_args.args[2], (tuple(GATE),))
+                self.assertEqual(test_steps.call_args.args[2], (("env", f"{checkpoint_gate.MAIN_GATE_ENV}=1", *GATE),))
                 complete.assert_called_once()
 
     def test_a_green_gate_releases_the_holds_of_its_red_fix(self) -> None:

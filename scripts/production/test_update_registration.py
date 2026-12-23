@@ -834,8 +834,9 @@ class QuestionIdentityTests(RegistrationFixture):
         listed = self.run_command("open")
         self.assertIn("1 due, 0 deferred", listed.stdout)
         self.assertIn(f"Follow-up: Which file holds it?\nReply: {words}", listed.stdout)
-        self.assertEqual(self.question_rows()[-1].get("followups"),
-                         [{"followup": "Which file holds it?", "reply": words}])
+        row = self.question_rows()[-1]
+        self.assertEqual(row.get("followups"),
+                         [{"followup": "Which file holds it?", "reply": words, "replied_at": row["answered_at"]}])
 
     def test_reply_reviews_without_record_locks_and_refuses_a_closed_question(self) -> None:
         self.file_question()
@@ -931,7 +932,7 @@ class QuestionIdentityTests(RegistrationFixture):
         row, = self.question_rows()
         self.assertNotIn("review_unavailable", row)
         self.assertEqual(row["followups"], [
-            {"followup": "Where is the setting?", "reply": words, "review_unavailable": "timeout"},
+            {"followup": "Where is the setting?", "reply": words, "review_unavailable": "timeout", "replied_at": row["answered_at"]},
         ])
         opened = self.run_command("open")
         self.assertEqual(opened.returncode, 0, opened.stdout + opened.stderr)

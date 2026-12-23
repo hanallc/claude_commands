@@ -759,7 +759,12 @@ The pause file or batch then owns delivery.
 A queue entry, a worker read or a duty notice cannot confirm director delivery.
 After worker delivery, the worker queue keeps the consumed source until the director accepts it.
 A consumed result cannot open a pane or extend an interrupted reply.
-The sender retries uncertain delivery with a new attempt key. A crash can cause a duplicate.
+Before a retry, the sender checks the director transcript for the previous delivery ID and message body.
+It checks even when the key records queue acceptance or the old repeat guard held the result.
+Only the director queue retries a copy that it holds. A crash can cause a duplicate.
+The sender matches the source ID and the director staff ID, even for an older Codex queue.
+The sender removes final newlines before it sends the handoff or checks the body hash.
+Each process uses `Sender native id: unavailable` for the handoff from `send.py`.
 The release worker shares one part of the release interval between the initial receipt and the saved attempt receipts.
 It reserves the rest for delivery.
 The sender checks the session and the result body before it accepts an initial receipt.
@@ -776,12 +781,14 @@ The peer accepts the source role for a worker and requires the handoff role for 
 The peer saves a digest of the recipient, receipt and body after delivery or a durable pause or batch save.
 The peer reports the digest and identifies the type of hold.
 The sender checks this digest before it confirms acceptance.
-If the reply is lost, the peer uses the digest to confirm acceptance without another copy.
+If SSH loses the reply, the original sender keeps the result and uses the same peer receipt.
+The peer checks its queue and its delivery proof before it tries another copy.
+The peer uses the result context to skip the repeat guard for a director handoff.
 An older peer receives a separate delivery attempt. The sender keeps the stop policy and retries unless the peer reports delivery.
 The startup scan checks the worker copy count before it converts a result from the old queue format.
 The notifier checks the queue on each tick. It requests delivery for unfinished results even if a wake request failed.
 For an active pass, the duty reader receives the full message if the director cannot receive it.
-A failed duty request stays pending after director delivery. A duty error cannot stop a director retry.
+Director acceptance cancels a pending duty request. A duty error cannot stop a director retry.
 A result after a stop goes only to the director.
 
 You can install the new code while hooks, finishers, timers and release workers run.

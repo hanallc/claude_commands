@@ -172,6 +172,8 @@ class MoveWorld(ExitStack):
         self.start: datetime = start
         self.home: Path = Path()
         self.sessions: dict[str, WorldSession] = {}
+        self.workers: list[staff.StaffRow] = []
+        self.openings: dict[str, str] = {}
         self.logins: dict[str, str] = {}
         self._next_pid: int = 40_000
         self._snapshot: staff.StaffSnapshot = staff.StaffSnapshot(())
@@ -211,7 +213,7 @@ class MoveWorld(ExitStack):
         _ = self.enter_context(patch.object(stop_resume, "_unit_restart_refusals", return_value={}))
         _ = self.enter_context(patch.object(pane_reader, "native_process", side_effect=self._native_process))
         _ = self.enter_context(patch.object(herdr, "check_native_target", side_effect=self._native_target))
-        _ = self.enter_context(patch.object(stop_resume, "_signal_process", side_effect=self._signal))
+        _ = self.enter_context(patch.object(stop_resume, "_signal_process", side_effect=self.signal))
         _ = self.enter_context(patch.object(stop_resume, "_resume_move", side_effect=self._resume))
         _ = self.enter_context(patch.object(stop_resume, "_send_move_push"))
         _ = self.enter_context(patch.object(pane_record, "read_strict", return_value={}))
@@ -331,13 +333,13 @@ class MoveWorld(ExitStack):
         _ = (self.home / "sessions" / f"{session.pid}.json").write_text(json.dumps(record))
 
     def _staff(self) -> staff.StaffSnapshot:
-        """One staff row for each session; a move changes no row, so the snapshot is built once per session set."""
-        if len(self._snapshot.rows) != len(self.sessions):
+        """Keep the same staff rows throughout the move."""
+        if len(self._snapshot.rows) != len(self.sessions) + len(self.workers):
             self._snapshot = staff.StaffSnapshot(tuple(staff.StaffRow(
                 staff.StaffId(session.session_id), session.kind, session.name, staff.StaffRoot(),
                 current_session=staff.StaffId(session.session_id),
                 unit_type=staff.UnitDetails("direct") if session.kind == "unit" else staff.NotUnit())
-                for session in self.sessions.values()))
+                for session in self.sessions.values()) + tuple(self.workers))
         return self._snapshot
 
     def _by_pid(self, pid: int) -> WorldSession | None:
@@ -391,7 +393,7 @@ class MoveWorld(ExitStack):
     def _native_target(self, pid: int, kind: str, expected: pane_reader.NativeAgentProcess) -> bool:
         return self._native_process(pid, kind) == expected
 
-    def _signal(self, pid: int, number: int) -> None:
+    def signal(self, pid: int, number: int) -> None:
         """A stop signal ends the made-up process; a session that does not stop refuses the signal."""
         session = self._by_pid(pid)
         if session is None:
@@ -408,6 +410,14 @@ class MoveWorld(ExitStack):
             return stop_resume.ResumeFailed(identity, "not a made-up session")
         if not session.starts:
             raise OSError("the made-up launch failed")
+        if self.workers:
+            record = self._staff()
+            row = record.by_current_session(identity)
+            assert row is not None
+            self.openings[identity] = stop_resume._resume_opening_message(  # pyright: ignore[reportPrivateUsage]
+                identity, row, record, "world move", "claude", session.account, target,
+                mode=stop_resume.NO_WORKERS, keep_workers=False, paused_director=False,
+                pause=row.paused, suppress_opening=False)
         session.pid, session.account, session.launched = self._pid(), target, WorldTime.at
         self._write_record(session, starting=True)
         return stop_resume.ClaudeUp(identity, "w1:p1", target, pid=session.pid)
