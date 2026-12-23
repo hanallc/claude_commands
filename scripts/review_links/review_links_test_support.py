@@ -2346,12 +2346,12 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                 check_routes(b"Sending answer.", 1, expect_partial=True)
                 with (patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as repair,
                       redirect_stderr(StringIO()) as log):
-                    index.maintain()
+                    self.assertFalse(index.maintain())
                 self.assertEqual([call.args[0] for call in repair.call_args_list], [damaged, unreadable])
                 self.assertIn("recursion", log.getvalue().lower())
                 check_routes(b"Sending answer.", 1, expect_partial=True)
                 _ = damaged.write_text("{}")
-                index.maintain()
+                _ = index.maintain()
             check_routes(b"Sending answer.", 1)
             error = "The owner is offline. " + 'é"\\' * 50_000 + "End of the error."
             with status.locked():
@@ -2377,14 +2377,14 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             good_closeout = closeout.read_bytes()
             _ = closeout.write_text(json.dumps({"failed_delivery": {"attempt": attempt, "last_error": "Bad record."}}))
             with redirect_stderr(StringIO()) as log:
-                index.maintain()
+                self.assertFalse(index.maintain())
             self.assertIn("Invalid delivery field review_list", log.getvalue())
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
             with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as read_stale:
                 self.assertEqual(self.request(detail_route).status, 404)
             read_stale.assert_not_called()
             _ = closeout.write_bytes(good_closeout)
-            index.maintain()
+            _ = index.maintain()
             check_routes(failed_notice, 1)
 
             # Restore a completed delivery at the same path, with its original modification time.
@@ -2395,27 +2395,27 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             os.utime(restored, ns=(original.st_atime_ns, original.st_mtime_ns))
             _ = restored.replace(canonical)
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
-            index.maintain()
+            _ = index.maintain()
             check_routes(b'data-count="0"', 0)
 
             # Restore the pending record after maintenance removes the index entry.
             _ = restored.write_bytes(pending_delivery)
             os.utime(restored, ns=(original.st_atime_ns, original.st_mtime_ns))
             _ = restored.replace(canonical)
-            index.maintain()
+            _ = index.maintain()
             check_routes(failed_notice, 1)
             with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as unchanged:
-                index.maintain()
+                _ = index.maintain()
             unchanged.assert_not_called()
 
             entry, = refusal_answer_index.entries(case.root, question.path, [])
             entry.unlink()
             with status.locked(), ThreadPoolExecutor(1) as worker, redirect_stderr(StringIO()) as log:
-                worker.submit(index.maintain).result(TEST_HANG_GUARD_SECS)
+                self.assertFalse(worker.submit(index.maintain).result(TEST_HANG_GUARD_SECS))
                 self.assertFalse(entry.exists())
             self.assertIn("A delivery write is in progress.", log.getvalue())
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
-            index.maintain()
+            _ = index.maintain()
             self.assertTrue(entry.is_file())
             check_routes(failed_notice, 1, measure_index=True)
 

@@ -1465,6 +1465,15 @@ Without a change or failure, the worker keeps the current result.
 Startup builds, explicit invalidations and builds that a read needs start at once.
 Both workers check the configuration stamp before they reuse the settings.
 
+Three background repairs keep the List index, the refusal answer index and the Mockups answer files correct.
+The server checks for work every five seconds. A repair runs at once in these cases:
+
+- A folder that the repair reads changed after its last run started.
+- The last run left work, such as an unreadable record or an answer that waits for its next delivery attempt.
+- `page_idle_build_minutes` passed after the last complete run.
+
+A new, replaced or removed file changes its folder. A file changed in place does not, so the full check after `page_idle_build_minutes` finds it.
+
 With a reader, a source event wakes the worker to check stamps. A queue overflow signals both workers.
 The reader watches each symbolic link on a source path, including paths to missing targets.
 The workers use `source_link_scan_entries` in `review_links.conf` to limit a shared scan for symbolic links.

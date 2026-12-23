@@ -1394,11 +1394,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
 
         class HeldRepairServer(ReviewLinksTestServer):
             @override
-            def publish_list_projections(self) -> None:
+            def publish_list_projections(self) -> bool:
                 started.set()
-                if release.wait(TEST_HANG_GUARD_SECS):
-                    super().publish_list_projections()
-                    finished.set()
+                if not release.wait(TEST_HANG_GUARD_SECS):
+                    return False
+                ready = super().publish_list_projections()
+                finished.set()
+                return ready
 
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               HeldRepairServer(("127.0.0.1", 0), self.root, initialize_review=False) as server,
@@ -1426,7 +1428,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         keeper = self.configure_list_keeper()
         item = the_list.add(keeper.id, "A List item", owner=list_records.UnassignedOwner.NATE,
                             source="nate", changes={})
-        self.server.publish_list_projections()
+        _ = self.server.publish_list_projections()
         headers = {"Accept": "*/*"}
         place = serve.LEGACY_DELIVERED_PATH
         with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
@@ -1835,7 +1837,7 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
                 if delivered_item:
                     _ = the_list.update(keeper.id, item.id, {"state": list_records.ItemState.DELIVERED}, source="nate")
         if delivered_item:
-            self.server.publish_list_projections()
+            _ = self.server.publish_list_projections()
         if show_closed:
             _ = settings_page.save_studio_closed(case.root, "on")
             for number in range(600, 649):
