@@ -4543,6 +4543,15 @@ class WorkerCommandTests(unittest.TestCase):
         self.agent.without_done = False
         return row, pane, worker_panes.ParkWaitingPass(self.run_dir, instance, instance)
 
+    def test_committed_run_stop_prevents_parking(self) -> None:
+        row, _, park = self.worker_ready_to_park()
+        _, record = self.detached_record(row, "stopping")
+        record.update(status="running", pane_dispatch_id=park.instance, run_stop_committed=True)
+        with patch.object(detached_runs, "live_runs", return_value=[record]):
+            receipt = self.receipt()
+        assert isinstance(receipt, worker.DispatchWaitingForRuns)
+        self.assertFalse(receipt.can_park)
+
     def test_failed_park_keeps_the_open_worker_stop_policy(self) -> None:
         self.check_failed_park_keeps_the_open_worker_stop_policy()
 
