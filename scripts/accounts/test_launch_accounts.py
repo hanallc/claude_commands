@@ -438,6 +438,26 @@ class ExecLaunchShellTests(unittest.TestCase):
         self.assertEqual(launch.call_args.args[1], ["/fixture/codex", "--no-daemon", "--model", "gpt-test",
             "-c", 'model_reasoning_effort="high"', "argument with spaces"])
 
+    def test_a_resume_in_its_own_pane_gives_codex_its_staff_id(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        unit = staff.StaffRow(identity, "unit", "fixture-unit", staff.STAFF_ROOT, current_session=identity)
+        cases: tuple[tuple[member_launch.Family, str, str | None], ...] = (
+            ("codex", "codex2", identity), ("claude", "claude2", None))
+        for tool, label, expected in cases:
+            configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label(label, tool),
+                member_launch.ModelId("fixture-model"), member_launch.Effort("high"))
+            # The resume command removes the inherited id before it starts the agent in its own pane.
+            environment = staff.child_environment({**os.environ, "STAFF_ID": "inherited"})
+            self.assertNotIn("STAFF_ID", environment)
+            with (self.subTest(tool=tool), patch.object(member_launch, "launch_member", return_value=unit),
+                  patch.object(member_launch, "configured_launch", return_value=configured),
+                  patch.object(accounts, "prepare_claude_launch", return_value=accounts.PreparedAccount({}, frozenset())),
+                  patch("scripts.herdr.herdr.trust_claude_launch"),
+                  redirect_stderr(io.StringIO()), patch.object(os, "execvpe") as launch):
+                arguments = ["resume", identity] if tool == "codex" else ["--resume", identity]
+                _ = accounts.exec_prepared_agent(tool, f"/fixture/{tool}", arguments, environment)
+                self.assertEqual(cast(dict[str, str], launch.call_args.args[2]).get("STAFF_ID"), expected)
+
     def test_plain_and_prepared_codex_starts_disable_the_daemon_only_for_local_interactive_sessions(self) -> None:
         interactive: tuple[list[str], ...] = ([], ["--model", "fixture"], ["resume", str(self.launch_id)],
                                               ["resume", "--last"], ["write a test"])

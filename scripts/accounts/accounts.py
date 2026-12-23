@@ -2090,6 +2090,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
         requested_account = environment.pop(LAUNCH_ACCOUNT_REQUEST, "")
         identity = {**environment, "STAFF_ID": member.id} if isinstance(member, session_folder.Member) else environment
         configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
+        row: staff.StaffRow | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
         intent = member_launch.bound_unit_launch(environment)
         configuration: models_registry.LaunchModelConfiguration | models_registry.FreshLaunchConfiguration = (
             models_registry.FRESH_LAUNCH_CONFIGURATION)
@@ -2168,6 +2169,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             environment = {key: value for key, value in environment.items() if key not in ACCOUNT_LAUNCH_VARIABLES}
             environment.update(configured_env)
             _ = environment.pop("STAFF_ID", None)
+            if tool == "codex" and isinstance(row, staff.StaffRow):
+                environment["STAFF_ID"] = row.id
             if isinstance(source, BackgroundClaudeWorker):
                 separator = kept.index("--") if "--" in kept else len(kept)
                 catalog = configuration.environment(environment) if isinstance(

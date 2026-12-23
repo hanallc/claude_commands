@@ -18,6 +18,7 @@ A live Codex home adds the argument `directors` to each of these commands.
 With it, the dispatcher acts only when the staff row of the session is a live unit or a live showrunner.
 A worker, a test member and a session with no staff row get no output and no state change.
 A worker launch sets `UNIT_TEAM_ROLE`, so the shell command stops before Python starts.
+The shell command does not test `STAFF_ID`. A director has no `STAFF_ID` in its first process, so that test would stop its role help.
 A private Codex home registers the commands without the argument. There the dispatcher does not check the staff row first.
 `/new` or `/clear` gives a Codex pane a new thread. Before the staff row check, `codex_role_start` gives the row of the director that thread.
 `staff_session_identity.follow_codex_thread` makes the change only for the source `startup` or `clear`, and only with this proof:
