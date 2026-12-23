@@ -9642,6 +9642,10 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  if(view.openItem!==item) return;
  const request=view.startItemRequest(item.dataset.key);
  if(snapshot){
+  // The saved status belongs to one version of a Closed item; a reopened item has none.
+  if('closedReviewVersion' in snapshot.dataset) item.dataset.closedReviewVersion=snapshot.dataset.closedReviewVersion;
+  else delete item.dataset.closedReviewVersion;
+  loadClosedReviews();
   const shown=recordDetails(item),incoming=recordDetails(snapshot);
   const previous=shown.querySelector('.list-changes'),next=incoming.querySelector('.list-changes');
   const previousLinks=itemLinksBox(shown),nextLinks=itemLinksBox(incoming);
@@ -10738,7 +10742,7 @@ function bindFeedbackForm(form,view=tableView){
    if(confirmed.state==='Closed'){
     closedKeys.add(key);
     if(!metadataOnly) view.closeCard(key);
-   }
+   }else delete item.dataset.closedReviewVersion;
    const unread=result.unread==='true';
    if(['true','false'].includes(result.parked))
     confirmed.parked=result.parked_until===deliveryParking ? deliveryParking : result.parked;

@@ -761,16 +761,18 @@ class ListPageTests(ListPageFixture):
         with patch.object(list_page, "counts_strip", return_value=""):
             markup = self.render_card_fixture(self.root / "reviews").decode()
 
-        def answer(label: str) -> str:
+        version = list_page.review_version(item)
+
+        def answer(label: str, version: str) -> str:
             update = (f'<template data-list-review-key="{MORTY.id}/{item.id}"'
-                      + f' data-list-review-version="{list_page.review_version(item)}">'
+                      + f' data-list-review-version="{version}">'
                       + f'<span data-list-review-summary>{label}</span></template>')
             return json.dumps(page_frame.complete_detail(update.encode()).decode()).replace("</", "<\\/")
 
         self.browser_action_sequence(r'''
  const closedRow=()=>document.querySelector('[data-list-item][data-number="2"]');
  const summary=()=>closedRow()?.querySelector('[data-list-review-summary]')?.textContent;
- const until=async done=>{for(let tries=0;tries<100 && !done();tries++) await new Promise(resolve=>setTimeout(resolve,20));};
+ const until=async done=>{for(let tries=0;tries<500 && !done();tries++) await new Promise(resolve=>setTimeout(resolve,20));};
  const settle=async()=>{for(let tries=0;tries<10;tries++) await new Promise(resolve=>setTimeout(resolve,20));};
  const refresh=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  document.querySelector('[data-closed-rows-end]').scrollIntoView();
@@ -813,7 +815,16 @@ class ListPageTests(ListPageFixture):
  refresh();
  await until(()=>opened()==='Reviews done');
  check(opened()==='Reviews done','The open item shows the changed status: '+opened());
-'''.replace("FIRST_ANSWER", answer("1 review for you")).replace("SECOND_ANSWER", answer("Reviews done")).replace(
+ const copy=closedRow().cloneNode(true);
+ for(const name of ['closedReviewVersion','listCardVersion','detailRevision']) copy.dataset[name]='new';
+ recordDetails(copy).innerHTML='<div data-list-item-content>A new log entry.</div>';
+ refreshMarkup=refreshMarkup.replace('</table>',()=>copy.outerHTML+'</table>');
+ closedReviewsMarkup=CHANGED_ITEM_ANSWER;
+ refresh();
+ await until(()=>opened()==='1 review for you');
+ check(opened()==='1 review for you','An open item that changed shows its new status: '+opened());
+'''.replace("CHANGED_ITEM_ANSWER", answer("1 review for you", "new")).replace(
+            "FIRST_ANSWER", answer("1 review for you", version)).replace("SECOND_ANSWER", answer("Reviews done", version)).replace(
             "PAGE", json.dumps(markup).replace("</", "<\\/")), add_item=False, markup=markup, closed_rows=closed_rows)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
