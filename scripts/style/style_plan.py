@@ -3293,6 +3293,8 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
     phase_files: dict[Path, bytes] = {}
     digests = (style_next_adapter.DecisionDigests(ledger.database)
                if isinstance(observed.ledger_revision, style_next_adapter.PresentLedgerRevision) else None)
+    # This List scan is slow, so do it before the write lock.
+    current_proposals = live_proposals()
     with ledger.selection_write():
         live = style_next_adapter.live_observation(refill.repo, ledger, branch_point, row.branch)
         reported = reply.get("decisions_read")
@@ -3319,7 +3321,7 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
         if no_decisions_to_read:
             pass
         elif proposals is not ProposalFiles.LIVE:
-            if live_proposals() != proposals:
+            if current_proposals != proposals:
                 raise style_next_adapter.StaleSelection("stale selection: the List proposals changed")
         else:
             families = refill.config.assignment(row.unit).families
