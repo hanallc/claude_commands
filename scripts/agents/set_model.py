@@ -604,8 +604,6 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
                   configuration: models_registry.RegistryEditBase,
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
-    if role.kind == "unit" and target.kind == "codex":
-        raise ValueError("units and showrunners start only on Claude until the pilot ends")
     if role.kind == "worker":
         passes = staff.ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
