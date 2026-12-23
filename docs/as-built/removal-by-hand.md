@@ -17,6 +17,7 @@ At each worker pass close and at each phase end, `pass_end.list_pass_end_folders
 The list names the unit's idle numbered copies and the scratch folders of its run folder. It removes nothing.
 A copy that a lease owner, a busy mark or a borrower holds stays off the list. A waiting run holds its lease.
 A scratch folder that a live process works in stays off the list. When the process scan fails, the list has no scratch folder.
+The list also omits scratch folders that contain or lie inside a folder that a sealed program mounts at another path.
 Each row is for review only: `removal_guard` never removes a `pass_end` row.
 
 ## When it applies
