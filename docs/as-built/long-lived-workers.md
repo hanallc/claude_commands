@@ -753,6 +753,7 @@ Both intervals start when the attempt starts.
 The result claim keeps its deadline across restarts.
 In a mixed mailbox, the `.retry` file keeps the deadline and delay for ordinary messages.
 The timer uses the earliest deadline. Only due rows get a turn.
+If the time limit stops a due row before its turn, Send retries it after 1 second and keeps the other deadlines.
 An unlock or a turn end can start an ordinary retry early.
 Send submits the prompt immediately if the worker status is `WORKING`, `IDLE` or `DONE`.
 Submission does not interrupt the worker or prove that it read the prompt.
