@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import os
+import signal
 import sqlite3
 import unittest
 from contextlib import closing, redirect_stdout
@@ -16,11 +18,13 @@ from scripts.style import style_plan
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board
+from scripts.lib.fork_test_support import ForkChildren
 from scripts.style import rules
 from scripts.style import style_ledger
+from scripts.style import style_reader
 from scripts.style.style_config import StyleUnitAssignment
 
-from scripts.style.style_plan_test_support import StylePlanFixture, unit_staff_id
+from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector, unit_staff_id
 from scripts.production import staff
 
 
@@ -188,6 +192,38 @@ class StylePlanTests(StylePlanFixture):
         self.seed_sync_wait()
         self.assertEqual(self.run_next(), (0, "resume 1\n", ""))
         self.assertEqual(self.sync_wait_rows(), [])
+
+    def test_a_killed_ticket_add_lets_the_next_refill_reuse_the_ticket_id(self) -> None:
+        require_installed_selector()
+        rule = self.rule("read")
+        self.sync()
+        plan = self.plan.read_bytes()
+        added = self.root / "added-ticket"
+        write = style_reader.TicketWriter.write
+
+        def stop_after_add(writer: style_reader.TicketWriter, action: str,
+                           request: dict[str, object] | tuple[str, ...]) -> dict[str, object]:
+            result = write(writer, action, request)
+            if action == "add" and isinstance(request, dict):
+                if not writer.connection.in_transaction:
+                    raise RuntimeError("The fixture expected an open transaction")
+                _ = added.write_text(style_reader.json_text(request["id"]))
+                os.kill(os.getpid(), signal.SIGKILL)
+            return result
+
+        with (ForkChildren() as children,
+              mock.patch.object(style_reader.TicketWriter, "write", new=stop_after_add)):
+            result = children.start(lambda: self.run_next()[0]).result()
+        self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
+        self.assertEqual(self.count_tickets(), 0)
+        self.assertEqual(self.plan.read_bytes(), plan)
+
+        code, output, errors = self.run_next()
+        self.assertEqual((code, output), (0, f"phase written: {added.read_text()}\n"), errors)
+        ticket, = self.ledger().ticket_open(ticket_owner_id("names"))
+        self.assertEqual((ticket["id"], ticket["state"], ticket["rules"]), (added.read_text(), "assigned", [rule]))
+        self.assertEqual(self.count_tickets(), 1)
+        self.assertEqual([phase.group("id") for phase in style_plan.PHASE.finditer(self.plan.read_text())], [ticket["id"]])
 
     def test_repair_board_and_merge_waits_leave_the_sync_wait_unchanged(self) -> None:
         _ = self.rule("read")

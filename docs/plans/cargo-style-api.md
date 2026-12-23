@@ -6,9 +6,9 @@
 
 ## What the API must fix
 
-S1 found three costs. Each one comes from the shape of today's interface, not from the work.
+S1 found three costs. Each one came from the shape of the interface at that time, not from the work.
 
-| Cost today (one commit) | Cause in the interface | Fix in this API |
+| Cost in S1 (one commit) | Cause in the interface | Fix in this API |
 | --- | --- | --- |
 | Reader facts, 42 s for 4,637 blobs (one changed) | `Ledger._tip` asks for every `.rs` blob of each new revision, ignored paths too. Facts last only for one ledger instance. Each request asks for all five fact families. | Facts persist by blob id inside `cargo style`. A blob is read and parsed one time per reader version, ever. Facts never cross the process boundary. |
 | Python selection, 88 s | Selection runs in Python over full facts and full proofs. | Selection runs inside `cargo style` (S3 to S5). Python gets the answer, not the inputs. |
@@ -26,10 +26,10 @@ The inventory also found twelve paths that read or parse the same content again 
 
 ## The questions and their answers
 
-| Production question (inventory) | Today | In `cargo style` |
+| Production question (inventory) | Python at `8abb0f0b5` | In `cargo style` |
 | --- | --- | --- |
 | Should this unit resume, repair, select work or wait? | `next_phase`, style_plan.py:3979 | `next` |
-| How many approved findings can this unit build? (COUNT) | `count_refill`, style_plan.py:3751 | `next` (inside the capacity loop). No `--count` form: `count_refill` has had no caller since 2026-11-21 (phase 405 removed `refill`). |
+| How many approved findings can this unit build? (COUNT) | `count_refill`, style_plan.py:3751 | `next` (inside the capacity loop). No `--count` form. |
 | What did main touch since the synced tip? | `main_changes`, style_plan.py:201 | `next` (reply field `changed`) |
 | Does the next ticket need sync or a preceding merge? | `ticket_sync_wait`, style_plan.py:262 | `next` (outcome `SyncWait` or `MergeWait`) |
 | Which files are unavailable? | `busy_files`, style_plan.py:412 | input to `next` (see "The request") |
@@ -37,7 +37,7 @@ The inventory also found twelve paths that read or parse the same content again 
 | Which rule/file cells need judgment? How much coverage remains? | `cells`, style_ledger.py:9339; `prepare_report`, coverage_report.py:177; `read_snapshot`, style_units.py:122 | `coverage` |
 | Which sites does this rule touch? | `_refresh_candidate_sites`, style_ledger.py:8612 | `sites` |
 | Where is a finding's declaration now? Which files can it change? | `declaration_reading`, style_ledger.py:8161; `EditedFiles.footprint`, style_plan.py:2806 | `finding` |
-| Rule catalog, setup, gate, verify, checkpoint, sync and resume, lint, bulk, proposals, split | Python commands | Stay in Python through S8. They call `finding`, `sites` or `coverage` where they need facts today. |
+| Rule catalog, setup, gate, verify, checkpoint, sync and resume, lint, bulk, proposals, split | Python commands | Stay in Python through S8. They call `finding`, `sites` or `coverage` where they need facts. |
 
 Five subcommands. nate approved the names (see "For nate"). Field and type names are style-unit's call.
 
