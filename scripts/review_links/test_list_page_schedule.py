@@ -428,6 +428,55 @@ check(rows.some(row=>!row.hidden && row.dataset.replyPill),'One found row has a 
 ''')
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_rank_sort_and_a_refused_start(self) -> None:
+        for number, owner in ((1, OWNER), (2, OTHER), (3, OWNER), (4, OTHER)):
+            _ = self.add(f"Check the page {number}", list_records.ItemState.QUEUED, number=number,
+                         owner=owner.id, item_type=list_records.ItemType.BUG)
+        _ = self.add("Review the result", list_records.ItemState.NEW, number=5)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        self.browser_action_sequence(r'''
+ const sortBy=label=>[...document.querySelectorAll('[data-sort]')].find(button=>
+  button.firstChild.textContent.trim()===label).click();
+ const order=()=>[...document.querySelectorAll('[data-list-item]:not([hidden])')].map(item=>item.dataset.number);
+ const text=selector=>{
+  const node=row.querySelector('.list-row '+selector);
+  return node?.getClientRects().length ? node.innerText.trim() : '';
+ };
+ const rank=()=>text('[data-label="Rank"]');
+ const note=()=>text('[data-list-readiness]');
+ const value=()=>JSON.parse(row.dataset.sortValues).at(-1);
+ sortBy('Rank');
+ check(order().join()==='2,1,4,3,5','Ascending ranks put builds before sdlc and the empty rank last.');
+ sortBy('Rank');
+ check(order().join()==='4,3,2,1,5','Descending ranks keep the owner order and the empty rank last.');
+ const saved=JSON.stringify(value());
+ check(rank()==='1' && note()==='Ready','The first item is ready at rank one.');
+ submit('top');
+ check(row.dataset.state==='Working' && !rank() && !note() && value()===null,
+  'The press clears the rank, readiness and sort value.');
+ finishPost({reason:'Start refused'});
+ await flush();await finishRowMotion();
+ check(row.dataset.state==='Queued' && rank()==='1' && note()==='Ready' && JSON.stringify(value())===saved,
+  'A failed start restores the rank, readiness and sort value.');
+ for(const marks of [['Paused'],['Blocked'],[]]){
+  submit('read');
+  finishPost({item_state:'Queued',item_marks:JSON.stringify(marks)});
+  await flush();await finishRowMotion();
+  check(row.dataset.marks===JSON.stringify(marks),"The row takes the saved marks.");
+  check(rank()==='1' && note()===(marks.length ? '' : 'Ready'),'Readiness follows the marks '+marks+'.');
+ }
+ submit('read');
+ check(row.dataset.state==='Queued' && rank()==='1' && note()==='Ready','Read has no start preview.');
+ finishPost({item_state:'Working',item_marks:'[]',next_step_html:'Verify the notes',next_step_sort:'verify the notes'});
+ await flush();await finishRowMotion();
+ check(!rank() && !note() && value()===null,'The saved start clears the rank, readiness and sort value.');
+ sortBy('State');
+ check(order().at(-1)==='1' && row.dataset.state==='Working','State sorts Working after Queued.');
+ sortBy('Next step');
+ check(order().at(-1)==='1' && text('[data-label="Next step"]')==='Verify the notes','Next step sorts the new text.');
+''', add_item=False, reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_state_sort_uses_paused_before_and_after_a_save(self) -> None:
         _ = self.add("Compare the colors", number=1)
         _ = self.add("Check the cable", number=2, marks=frozenset({list_records.ItemMark.PAUSED}))

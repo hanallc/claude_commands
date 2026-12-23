@@ -202,6 +202,22 @@ class ListPageStepTests(ListPageFixture):
 """, add_item=False, markup=markup, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
+    def test_a_refresh_keeps_the_after_line_below_the_step_and_the_plan_count(self) -> None:
+        item = self.reviewing_item()
+        markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        markup = markup.replace("function refreshQueuedWork(item,snapshot){",
+                                "window.fixtureRefreshWork=refreshQueuedWork; function refreshQueuedWork(item,snapshot){", 1)
+        self.browser_action_sequence(r"""
+ const state=item=>item.querySelector('.list-row [data-label="State"]');
+ state(row).querySelector('[data-item-step]').insertAdjacentHTML('afterend','<small data-plan-count>1 of 2 closed</small>');
+ const snapshot=row.cloneNode(true);
+ state(snapshot).querySelector('[data-plan-count]').insertAdjacentHTML('afterend','<small data-list-waits>After item 2</small>');
+ window.fixtureRefreshWork(row,snapshot);
+ check(state(row).querySelector('[data-plan-count]').nextElementSibling?.matches('[data-list-waits]'),
+       'The After line must stay below the step and the count.');
+""", add_item=False, open_number=item.number, markup=markup)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_step_alignment_and_new_answer_after_the_last_mark(self) -> None:
         item = self.reviewing_item()
         markup = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()

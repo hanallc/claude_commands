@@ -10,7 +10,7 @@ import unittest
 from datetime import timedelta
 from unittest.mock import patch
 from urllib.parse import urlencode
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.review_links.test_page_question import question_outcome
 from scripts.production import repeat_rule, staff, the_list
 from scripts.review_links import list_page
@@ -22,6 +22,34 @@ from scripts.review_links.list_page_test_support import (
 
 
 class ListPageFirefoxTests(ListPageFixture):
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_after_line_clears_on_unlink_and_start(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = self.enterContext(patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()))
+        for number, target in ((2, 1), (4, 3)):
+            before = self.add(f"Prepare the notes {target}", number=target, item_type=list_records.ItemType.BUG)
+            item = self.add(f"Check the notes {number}", number=number, item_type=list_records.ItemType.BUG)
+            _ = the_list.wait_after(MORTY.id, item.id, (before.number,), "", source="runner")
+        self.check_list_browser_actions(r"""
+ const line=item=>item.querySelector('.list-row [data-list-readiness]:not([hidden])')?.textContent;
+ check(row().dataset.state==='Queued' && line(row())==='After item 1','The queued row shows its wait.');
+ recordDetails(row()).querySelector('[data-sequence] [data-unlink-item="1"]').click();
+ await wait(()=>line(row())==='Ready' && !document.querySelector('[data-send-undo]'));
+ check(row().dataset.state==='Queued','Removing the last link keeps the item queued.');
+ const other=()=>document.querySelector('[data-list-item][data-number="4"]');
+ other().querySelector('.list-toggle').click();
+ const start=()=>recordDetails(other()).querySelector('[value="work-on-now"]');
+ await wait(start);
+ check(line(other())==='After item 3','The other item still waits.');
+ start().click();
+ await wait(()=>other().dataset.state==='Working');
+ check(!line(other()),'Work on now hides the line even when the link stays.');
+""", open_number=2, undo_seconds=1, remove_undo_seconds=1)
+        unlinked = list_records.load(MORTY.id, "L2")
+        self.assertEqual((unlinked.state, the_list.after_numbers(unlinked)), (list_records.ItemState.QUEUED, ()))
+        started = list_records.load(MORTY.id, "L4")
+        self.assertEqual((started.state, the_list.after_numbers(started)), (list_records.ItemState.WORKING, (3,)))
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
     def test_browser_studio_unlinks_an_item_and_can_undo(self) -> None:
         before = self.add("Check the first result", number=325)

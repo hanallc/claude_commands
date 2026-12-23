@@ -1,9 +1,10 @@
 """Say the result of each Plan item, and complete the Plan press with these words."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 
 from scripts.production import list_records, plan_press, staff, the_list, work_read, workflow
 from scripts.production.list_records import ItemState, ListSummary
+from scripts.production.readiness import item_names
 
 
 def _prefix(button: plan_press.ApprovalButton) -> str:
@@ -61,12 +62,6 @@ def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSum
                 continue
         words[line.number] = word
     return words
-
-
-def item_names(numbers: Sequence[int]) -> str:
-    """Name items in a sentence: "item 1124", or "items 1079 and 1112"."""
-    return (f"item {numbers[0]}" if len(numbers) == 1
-            else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
 
 
 def finish(keeper: staff.StaffId, identity: str, press: plan_press.OpenPress,
