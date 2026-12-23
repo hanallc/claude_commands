@@ -4433,6 +4433,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             print(f"review-links pending feedback {request}: {error}", file=sys.stderr)
             self.json_response(503, {"pending": True})
             return
+        if note.row:
+            # The card loads again at the reply, before the next Review build ends.
+            self.publish_review_delivery(server, note.row)
         self.json_response(200, note.reply())
 
     def save_queue_action(self, server: ReviewLinksServer, body: str) -> None:
