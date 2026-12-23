@@ -245,10 +245,12 @@ def read_items() -> list[LineItem] | NoLine:
         text = line_path().read_text(encoding="utf-8")
     except FileNotFoundError:
         return NoLine()
-    rows = cast(list[object], json.loads(text))
+    rows = cast(object, json.loads(text))
+    if not isinstance(rows, list):
+        raise ValueError("invalid checkpoint queue: the land queue file holds no list")
     now = datetime.now(timezone.utc)
     items: list[LineItem] = []
-    for saved in rows:
+    for saved in cast(list[object], rows):
         if not isinstance(saved, dict):
             raise ValueError("invalid land queue row")
         row = cast(LineItem, cast(object, saved))
