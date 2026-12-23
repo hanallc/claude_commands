@@ -6497,26 +6497,34 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         module = 'scripts/fixture/test_slow.py'
         self.record_gate_startup()
         with closing(sqlite3.connect(index.index_path())) as connection, connection:
-            connection.execute("""INSERT INTO gate_runs (id, vcpus, status, aborted, selection)
-                VALUES ('full', 16, 0, 0, 'full')""").close()
+            connection.execute("""INSERT INTO gate_runs
+                (id, src, started_at, step, vcpus, max_jobs, wall_s, modules_run, status, aborted, selection)
+                VALUES ('full', 'aws/2026-01.jsonl', '2026-01-15', 'gate', 16, 16, 300, 1, 0, 0, 'full')""").close()
             connection.execute("""INSERT INTO gate_modules
-                (run_id, src, started_at, suite, module, attempt, restart, wall_s, status)
-                VALUES ('full', 'aws/2026-01.jsonl', '2026-01-15', 'fixture', 'test_slow.py', 1, '', 300, 0)""").close()
+                (run_id, src, started_at, module_started_at, suite, module, attempt, restart, wall_s, status)
+                VALUES ('full', 'aws/2026-01.jsonl', '2026-01-15', '2026-01-15', 'fixture', 'test_slow.py', 1, '', 300, 0)""").close()
 
         def times() -> tuple[object, ...]:
             return (cloud_gate.gate_startup_seconds(self.state, self.now, 1200), cloud_gate.recorded_module_seconds([module]),
-                    cloud_gate.slow_module_seconds([module], 16))
+                    cloud_gate.slow_module_seconds([module], 16), cloud_gate._full_gate_seconds(16, {}))  # pyright: ignore[reportPrivateUsage]
 
         complete = index.index_path()
-        expected = (60, {module.removeprefix('scripts/'): 300}, {module: 300})
+        expected = (60, {module.removeprefix('scripts/'): 300}, {module: 300}, 300)
         self.assertEqual(times(), expected)
         rebuild = 'CREATE INDEX IF NOT EXISTS fixture_index ON steps (status)'
         with mock.patch.object(index, 'COST_INDEXES', (*index.COST_INDEXES, rebuild)):
             self.assertNotEqual(index.index_path(), complete)
             self.assertFalse(index.index_path().exists())
             self.assertEqual(times(), expected)
-            index.open_for_update(index.index_path()).close()
-            self.assertEqual(times(), expected)
+            with closing(index.open_for_update(index.index_path())) as connection:
+                self.assertEqual(times(), expected)
+                connection.execute("INSERT INTO meta (key, value) VALUES ('updated_at', '100')").close()
+            # The new index is complete and has no gate rows.
+            self.assertEqual(times(), (cloud_gate.GateStartupUnmeasured(), {}, {}, 0.0))
+        self.assertEqual(times(), expected)
+        # The new index replaces the selected one before the open.
+        with mock.patch.object(index, 'complete_gate_index_in', side_effect=[self.root / 'removed.sqlite', complete]):
+            self.assertEqual(cloud_gate.slow_module_seconds([module], 16), {module: 300})
 
     def test_aws_outage_before_launch_allows_fallback(self) -> None:
         self.fake.upload_error = 'EndpointConnectionError'

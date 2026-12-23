@@ -481,10 +481,6 @@ def memory_command(args: list[str]) -> int:
     except ValueError:
         print("usage: buildlog memory START END (ISO 8601 instants with offsets)", file=sys.stderr)
         return 2
-    _ = index.refresh()
-    connection = index.read_only()
-    try:
+    with index.report_reader() as connection:
         print(window_report(connection, start, end))
-    finally:
-        connection.close()
     return 0

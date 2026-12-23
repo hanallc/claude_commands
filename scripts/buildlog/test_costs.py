@@ -310,7 +310,7 @@ class CostTests(unittest.TestCase):
     def test_mac_window_rejects_overflow_before_opening_the_index(self) -> None:
         from scripts.buildlog import mac_report
 
-        with mock.patch.object(index, "update", side_effect=AssertionError("index updated")):
+        with mock.patch.object(index, "refresh", side_effect=AssertionError("index updated")):
             self.assertEqual(mac_report.main(["--hours", "1e300"]), 2)
 
     def test_unknown_commands_and_help_do_not_read_the_index(self) -> None:

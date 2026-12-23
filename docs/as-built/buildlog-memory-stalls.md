@@ -264,8 +264,12 @@ from the first line at the next `index.update()`, which removes the unfinished f
 On natedev, only `buildlog hourly` and `buildlog reindex` build a missing index. Until it is complete,
 each reader uses the newest older complete index (`index.read_path_in`). A command prints one line on
 stderr with the time of the older rows (`index.refresh`). With no complete index, the command prints
-"The build log index is not ready. The hourly service makes it." and exits 1. Another machine has no
-hourly service, so a reader builds its index. `buildlog reindex` removes the current index first.
+"The build log index is not ready. The hourly service makes it." and exits 1. A gate reader needs an
+index with the same gate tables. With none, it has no history and prints nothing.
+Another machine has no hourly service, so a reader builds its index. A reader also builds the index of
+a scratch `BUILDLOG_DIR` on natedev. `buildlog reindex` removes the current index first, so readers
+have no index until it ends, unless an older one exists.
+A new build removes the unfinished file of each stopped build of another schema.
 
 Worktree verification uses a scratch `BUILDLOG_DIR`,
 never the live index that the installed copy uses: `index.open_for_update`

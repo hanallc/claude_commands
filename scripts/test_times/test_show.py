@@ -1296,7 +1296,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         with closing(sqlite3.connect(index_path_in(self.log))) as connection:
             _ = connection.execute("DROP TABLE gate_modules")
         for arguments in REPORT_COMMANDS:
-            with self.subTest(arguments=arguments), mock.patch.object(show.index, "update", return_value=0):
+            with self.subTest(arguments=arguments), mock.patch.object(show.index, "update_in", return_value=0):
                 status, output, errors = report_without_update(*arguments)
                 self.assertEqual(status, 1)
                 self.assertEqual(output, "")

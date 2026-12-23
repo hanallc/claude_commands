@@ -936,6 +936,7 @@ class IndexTests(unittest.TestCase):
         """The readers of natedev find a changed schema with no index of its own."""
         alternate = {"fixture_rows": ([("src", "TEXT", "source")], "", "fixture")}
         with (mock.patch.object(store, "host_name", return_value="natedev"),
+              mock.patch.object(store, "DEFAULT_ROOT_DISPLAY", str(self.root)),
               mock.patch.object(cli, "run_in_user_zone"), mock.patch.dict(index.TABLES, alternate)):
             yield
 
@@ -991,11 +992,49 @@ class IndexTests(unittest.TestCase):
                 self.assertEqual(connection.execute("SELECT id FROM gate_runs").fetchall(), [])
             self.assertEqual(self.index_files(), set())
 
-    def test_a_reader_on_another_machine_builds_a_missing_index(self) -> None:
+    def test_a_reader_builds_a_missing_index_of_another_machine_or_of_a_test_root(self) -> None:
         self.write(self.host_file, step("kept"))
-        with mock.patch.object(store, "host_name", return_value="fixture-mac"):
-            self.assertTrue(index.refresh())
-        self.assertEqual(self.ids(), ["kept"])
+        for host, live in (("fixture-mac", self.root), ("natedev", self.root / "live")):
+            with (self.subTest(host=host), mock.patch.object(store, "host_name", return_value=host),
+                  mock.patch.object(store, "DEFAULT_ROOT_DISPLAY", str(live))):
+                self.assertTrue(index.refresh())
+                self.assertEqual(self.ids(), ["kept"])
+                index.remove_index(index.index_path())
+
+    def test_a_report_says_that_the_index_is_not_ready_when_an_older_index_lacks_its_table(self) -> None:
+        self.write(self.host_file, step("kept"))
+        self.assertEqual(index.update(), 1)
+        lines = io.StringIO()
+        with self.natedev_during_a_rebuild(), redirect_stderr(lines):
+            with self.assertRaises(index.IndexNotReady), index.report_reader() as connection:
+                connection.execute("SELECT * FROM fixture_rows").close()
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such table: fixture_rows"), index.report_reader() as connection:
+            connection.execute("SELECT * FROM fixture_rows").close()
+
+    def test_a_reader_opens_the_new_index_when_it_replaces_the_older_one_before_the_open(self) -> None:
+        self.write(self.host_file, step("kept"))
+        self.assertEqual(index.update(), 1)
+        with mock.patch.object(index, "read_path_in", side_effect=[self.root / "removed.sqlite", index.index_path()]):
+            self.assertEqual(self.ids(), ["kept"])
+
+    def test_a_natedev_reader_builds_no_index_when_reindex_removes_it_before_the_lock(self) -> None:
+        self.write(self.host_file, step("kept"))
+        self.assertEqual(index.update(), 1)
+        current = index.index_path()
+        real_lock = index.update_lock_in
+
+        @contextmanager
+        def lock_after_reindex_started(root: Path) -> Generator[None]:
+            with real_lock(root):
+                index.remove_index(current)
+                yield
+
+        with (mock.patch.object(store, "host_name", return_value="natedev"),
+              mock.patch.object(store, "DEFAULT_ROOT_DISPLAY", str(self.root)),
+              mock.patch.object(index, "update_lock_in", lock_after_reindex_started),
+              self.assertRaises(index.IndexNotReady)):
+            _ = index.refresh()
+        self.assertFalse(current.exists())
 
     def test_a_build_needs_no_more_disk_than_the_finished_index(self) -> None:
         other = self.host_file.with_name("2026-11.jsonl")
@@ -1031,10 +1070,19 @@ class IndexTests(unittest.TestCase):
         older = index.index_path()
         with self.natedev_during_a_rebuild():
             _, staging, left = self.staging_paths()
-            for path in left:
+            # One build of this schema and one of a schema between the two stopped. A third schema has a live build.
+            stopped, live = (self.root / f"{index.INDEX_PREFIX}-{digit * 64}{index.INDEX_SUFFIX}{index.STAGING_SUFFIX}"
+                             for digit in "ab")
+            for path in (*left, stopped, live):
                 _ = path.write_bytes(b"part of an index")
+            live_lock = os.open(live.with_name(live.name.removesuffix(index.STAGING_SUFFIX) + index.BUILD_LOCK_SUFFIX),
+                                os.O_RDWR | os.O_CREAT, 0o644)
+            self.addCleanup(os.close, live_lock)
+            fcntl.flock(live_lock, fcntl.LOCK_EX)
             self.assertEqual(index.read_path_in(self.root), older)
-            self.assertEqual(index.update(), 1)
+            self.assertEqual(index.build_missing_in(self.root, index.index_path()), 1)
+            self.assertEqual((stopped.exists(), live.exists()), (False, True))
+            self.assertEqual(index.update(), 0)
             self.assertEqual(self.ids(), ["kept"])
             self.assertEqual({path.name for path in self.root.glob(f"{staging.name}*")}, set())
             self.assertFalse(older.exists())
