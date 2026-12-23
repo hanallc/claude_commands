@@ -2551,11 +2551,10 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
     role = role_map.member_account_role(group, family)
     test_role = development_roles.is_test_kind(row.kind)
     codex_worker = family == "codex" and base_kind(row.kind) == "worker"
-    pin = (moves.member_pin(row.id, role, test_pin=True) if test_role
-           else moves.member_pin(row.id, role, test_pin=True, test_role=False))
+    pin = moves.member_pin(row.id, role, test_member=test_role)
     if isinstance(pin, note_file.NumberedAccountLabel):
         if pin.label == source or (codex_worker and not test_role
-                                   and not moves.member_move_revision(role, member=row.id, target=pin.label, test_role=False)):
+                                   and not moves.member_move_revision(role, member=row.id, target=pin.label, test_member=False)):
             return NoAccountWithRoom(NoResetKnown(), ())
         _ = check_profile_switch_account(family, pin.label)
         only = pin.label
@@ -2569,7 +2568,7 @@ def quota_recovery_target(row: staff.StaffRow, record: staff.StaffSnapshot, fami
         only = ""
         if codex_worker:
             if (not isinstance(selected, str) or not _label_is(selected, "codex") or selected == source
-                    or not moves.member_move_revision(role, member=row.id, target=selected, test_role=False)):
+                    or not moves.member_move_revision(role, member=row.id, target=selected, test_member=False)):
                 return NoAccountWithRoom(NoResetKnown(), ())
             only = selected
     model_family = refusals.UNKNOWN_FAMILY
@@ -2959,7 +2958,7 @@ def _stop_move_lines(progress: moves.MoveProgress, source: str, *, draining: boo
     unfinished = tuple(row for row in rows if not isinstance(row.state, moves.MemberMoved))
     lines: list[str] = []
     resuming = 0
-    admissions = (moves.group_member_admissions(progress.batch_id, development_members=moves.development_group_members(progress))
+    admissions = (moves.group_member_admissions(progress.batch_id, members=moves.group_move_members(progress))
                   if draining else {})
     for row in unfinished:
         state = row.state
@@ -6237,27 +6236,26 @@ def move(session: str, target: str, *, dry_run: bool = False, why: str = "", ale
             if dry_run:
                 return MoveDryRun(owner.session_id, (f"{owner.name}: already on {target}",))
             session = owner.session_id
-            test_member: staff.StaffRow | None = None
+            pin_owner: staff.StaffRow | None = None
             try:
                 with staff.session_operation(session, native_key=moves.native_row_key(session)):
                     live = inventory.listing()
                     matches = [item for item in live if item.session_id == session]
                     if len(matches) == 1 and session_account_label(matches[0]) == target:
                         member = staff.initial_snapshot().by_current_session(session)
-                        if member is not None and member.kind != "session" and development_roles.is_test_kind(member.kind):
-                            test_member = member
+                        if member is not None and member.kind != "session":
+                            pin_owner = member
                             _ = moves.supersede_group_member_move(member.id, session)
                             saved = moves.read_latest_request(session)
-                            if isinstance(saved, moves.LatestMoveRequest) and saved.target == target:
+                            if isinstance(saved, moves.LatestMoveRequest):
                                 moves.remove_latest_request(session, saved.request_id)
                         else:
-                            if member is not None and member.kind != "session":
-                                _ = moves.pin_member(member.id, moves.member_group(member), target, test_pin=False)
                             with moves.claim_lock():
                                 moves.latest_request_path(session).unlink(missing_ok=True)
                             return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
-                if test_member is not None:
-                    _ = moves.pin_member(test_member.id, moves.member_group(test_member), target, test_pin=True)
+                if pin_owner is not None:
+                    _ = moves.pin_member(pin_owner.id, moves.member_group(pin_owner), target,
+                                         test_member=development_roles.is_test_kind(pin_owner.kind))
                     return MoveStarted(session, target, f"{matches[0].name}: already on {target}\n", "", 0)
             except staff.StaffRefused:
                 # Another operation holds the row: the move below waits while the row is held.
@@ -11619,15 +11617,17 @@ def _group_move_command(options: CommandLine, account_config: conf.ConfigRead) -
 
 
 def _member_pin_command(arguments: list[str]) -> int:
-    from scripts.production import staff
+    from scripts.production import development_roles, staff
 
     if not role_map.is_role_map_host():
         raise AccountsError(f"member pins belong on {role_map.ROLE_MAP_HOST}")
     match arguments:
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group, *mode] if mode in ([], ["test-role"]):
-            if mode and not moves.development_move_member(identity):
+            row = moves.move_member(identity) if mode else None
+            if mode and row is None:
                 raise AccountsError("invalid member pin request")
-            pin = moves.member_pin(staff.StaffId(identity), group, test_pin=bool(mode))
+            pin = moves.member_pin(staff.StaffId(identity), group,
+                                   test_member=row is not None and development_roles.is_test_kind(row.kind))
             if isinstance(pin, note_file.NumberedAccountLabel):
                 print(pin.label)
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
@@ -11641,24 +11641,25 @@ def _member_pin_command(arguments: list[str]) -> int:
                                   "action": pending.action.value if pending.action is not None else None}))
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label, *mode] if mode in ([], ["rollback"]):
             action = moves.MemberPinAction.ROLLBACK if mode else moves.MemberPinAction.MOVE
-            _ = moves.pin_member(staff.StaffId(identity), group, label, action=action, test_pin=False)
+            _ = moves.pin_member(staff.StaffId(identity), group, label, action=action, test_member=False)
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
-              "test-role", "admit", operation, revision, source, native] if moves.development_move_member(identity):
+              "test-role", "admit", operation, revision, source, native] if (row := moves.move_member(identity)) is not None:
             member = staff.StaffId(identity)
             driver = moves.NativeGroupMove(identity, native) if native else moves.PaneWorkerMove.PANE
             requested = moves.MemberMoveRequest(operation, revision, label, driver)
-            print(moves.admit_authority_member_move(member, moves.AccountSelectionAdmission(group), requested, source))
+            print(moves.admit_authority_member_move(member, moves.AccountSelectionAdmission(
+                group, test_member=development_roles.is_test_kind(row.kind)), requested, source))
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
-              "test-role", "move" | "rollback" | "profile" as action, revision] if moves.development_move_member(identity):
+              "test-role", "move" | "rollback" | "profile" as action, revision] if (row := moves.move_member(identity)) is not None:
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
-                                    expected_revision=revision, test_pin=True):
+                                    expected_revision=revision, test_member=development_roles.is_test_kind(row.kind)):
                 print("changed")
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
               "test-role", "paused-profile", "move" | "profile" as action, "stage" | "publish" as phase,
               operation, *host] if len(host) <= 1 and moves.development_move_member(identity):
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
                                     paused_profile=moves.PausedProfilePin(operation, phase == "stage", next(iter(host), "")),
-                                    test_pin=True):
+                                    test_member=True):
                 print("changed")
         case ["member-pin-write", "test-role", "units" | "showrunners" | "producers" as group, "expire" | "expire-stale" as verb,
               selection_id, *members]:
@@ -11668,8 +11669,9 @@ def _member_pin_command(arguments: list[str]) -> int:
                 mode=moves.TestPinExpiryMode.STALE if verb == "expire-stale" else moves.TestPinExpiryMode.CURRENT,
                 before=before)
         case ["member-pin-read", identity, "units" | "showrunners" | "producers" | "workers" as group,
-              "test-role", "revision", *target] if len(target) <= 1 and moves.development_move_member(identity):
-            print(moves.member_move_revision(group, member=identity, target=target[0] if target else ""))
+              "test-role", "revision", *target] if len(target) <= 1 and (row := moves.move_member(identity)) is not None:
+            print(moves.member_move_revision(group, member=identity, target=target[0] if target else "",
+                                             test_member=development_roles.is_test_kind(row.kind)))
         case ["member-pins-current", "units" | "showrunners" | "producers" as group]:
             if moves.group_has_member_pins(group):
                 print("yes")
@@ -11775,16 +11777,16 @@ def _member_move_claim(argv: list[str]) -> int:
     if not role_map.is_role_map_host():
         return 2
     match argv[1:]:
-        case ["finish", member, operation, generation] if generation.isdecimal() and moves.development_move_member(member):
+        case ["finish", member, operation, generation] if generation.isdecimal() and moves.move_member(member) is not None:
             if moves.finish_authority_member_move(staff.StaffId(member), operation, int(generation)):
                 print("finished")
             return 0
-        case ["read", member, operation] if moves.development_move_member(member):
+        case ["read", member, operation] if moves.move_member(member) is not None:
             claim = moves.read_authority_group_claim(staff.StaffId(member), operation)
             if claim is not None:
                 print(json.dumps({**asdict(claim.admission), "generation": claim.generation, "revision": claim.revision}))
             return 0
-        case ["recover", member, identity] if moves.development_move_member(member):
+        case ["recover", member, identity] if moves.move_member(member) is not None:
             print(json.dumps(_recovery_move_fields(staff.StaffId(member), identity)))
             return 0
         case _:
@@ -11860,13 +11862,11 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
         return 0
     if argv[:1] in (["run-queued-profile"], ["next-profile-run"]):
         return _run_one_queued_profile(argv)
-    if argv[:1] == ["member-move-claim"]:
-        return _member_move_claim(argv)
     if argv[:1] == ["expire-test-group-pins"]:
         return _expire_test_group_pins(argv)
-    if argv and argv[0] in {"member-pin-read", "member-pin-write", "member-pins-current"}:
+    if argv and argv[0] in {"member-pin-read", "member-pin-write", "member-pins-current", "member-move-claim"}:
         try:
-            return _member_pin_command(argv)
+            return _member_move_claim(argv) if argv[0] == "member-move-claim" else _member_pin_command(argv)
         except (OSError, ValueError) as error:
             print(f"accounts: {' '.join(str(error).splitlines())}", file=sys.stderr)
             return 2
