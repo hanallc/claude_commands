@@ -306,7 +306,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             budgets.append(deadline - started)
             return refresh(query, started, started, continuation)
 
-        with (patch.object(cache, "build", build), patch.object(self.server, "item_delivery_pending", return_value=True),
+        # The background worker must not render the writes of this test.
+        with (patch.object(cache, "build", build), patch.object(cache, "defer_comparison", return_value=True),
+              patch.object(self.server, "item_delivery_pending", return_value=True),
               patch.object(serve.ReviewLinksHandler, "studio_delivered_seen", return_value='["seen"]')):
             kept = self.request(path, headers=DOCUMENT_NAVIGATION)
             self.assertEqual(kept.body, page_frame.complete_detail(b"kept page"))
