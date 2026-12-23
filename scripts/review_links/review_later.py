@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import atomic_file, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.user_zone import user_zone
-from scripts.production.record_store import state_root
+from scripts.production.record_store import state_root, view_store_path
 from scripts.review_links import question_path
 
 
@@ -39,7 +39,7 @@ def stored_times(target: Path) -> dict[str, object]:
 
 def times(sources: list[Path] | None = None, *, zone: ZoneInfo | None = None,
           skipped: Callable[[Path, str, Exception], None] | None = None) -> dict[str, datetime]:
-    target = path()
+    target = view_store_path(path())
     if sources is not None:
         sources.append(target)
     valid: dict[str, datetime] = {}

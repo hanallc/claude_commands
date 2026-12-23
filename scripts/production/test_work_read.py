@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 
-from scripts.production import staff, the_list
+from scripts.production import staff, staff_rows_test_support, the_list
 from scripts.production.list_records import (
     DesignNeeded, DesignReady, DesignStarted, EtaStatus, ItemChange, ItemDependency, ItemMark,
     ItemState, ItemType, ListItem, NoStep, NoTimestamp, PlanApproved, RequestedBy, ScheduledRun,
@@ -197,8 +197,15 @@ class WorkReadTests(unittest.TestCase):
 
     def test_owner_move(self) -> None:
         moved = replace(TASK, owner=OTHER)
-        for item, current, absent in ((TASK, OWNER, OTHER), (moved, OTHER, OWNER)):
-            with self.subTest(owner=current):
+        unit = staff_rows_test_support.OWNER
+        runner = staff_rows_test_support.RUNNER
+        for item, current, absent in (
+            (TASK, OWNER, OTHER), (moved, OTHER, OWNER),
+            (replace(TASK, owner=runner.id, unit=unit.name), runner.id, unit.id),
+            (replace(TASK, owner=runner.id, unit="unknown-unit"), runner.id, unit.id),
+            (replace(TASK, owner=runner.id, unit=""), runner.id, unit.id),
+        ):
+            with self.subTest(owner=current, unit=item.unit):
                 self.assertEqual(self.rows(absent, (item,), order=(item.id,), now=NOW, zone=ZONE), ())
                 row, = self.rows(current, (item,), order=(), now=NOW, zone=ZONE)
                 self.check_row(row, item, WorkCase.READY, WorkAction.TAKE, 1)

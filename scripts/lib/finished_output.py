@@ -51,6 +51,8 @@ if TYPE_CHECKING:
 
 
 FINISHED_REASON = "finished build folder"
+RETIRED_BUILD_REASON = "the build folder belongs to a retired unit"
+NO_RETIRED_NAMES: frozenset[str] = frozenset()
 PROC_DIR = "/proc"
 DELETED_SUFFIX = " (deleted)"
 NEXTEST_ARG = "nextest"
@@ -640,6 +642,7 @@ class LeasedCargoGroup(Enum):
 
 def remove_checked_entry(checked: removal_guard.CheckedEntry,
                          lease: build_folders.FreeFolderRemovalLease | LeasedCargoGroup, *,
+                         before_stage: build_folders.RemovalTreeAction | None = None,
                          reserved_stage: Path | None = None) -> ConfirmedDeletion:
     freed = removed = 0
     device_bytes: dict[int, int] = {}
@@ -664,7 +667,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
             removal_guard.remove(checked, account=account)
         elif (not isinstance(lease, build_folders.AuthorizedFolderRemovalLease)
               or not lease.remove_tree(checked.path, checked.info, wait=False, delete=delete,
-                                       reserved_stage=reserved_stage)):
+                                       before_stage=before_stage, reserved_stage=reserved_stage)):
             failures = 1
     except (OSError, removal_guard.Refused) as error:
         if lease is LeasedCargoGroup.MAC_OUTPUT:
@@ -898,11 +901,19 @@ def assess_whole_folder(guard: removal_guard.RemovalGuard, path: Path,
     print(f"would remove {path}: {gib(result)}" + ("" if reason == "idle build folder" else f" ({reason})"))
 
 
+class OutputWaitingForMove(removal_guard.Kept):
+    """The move lock kept the output."""
+
+
+class OutputMoveLockHeld(BlockingIOError):
+    """A worktree move blocks output removal."""
+
+
 @contextmanager
 def finished_output_removal_lock(path: Path, root: Path) -> Generator[None]:
     """Hold the lock that worktree make takes before it assigns output."""
     move = worktree_records.move_folder().resolve() / "move"
-    busy = BlockingIOError("another worktree move or make is in progress")
+    busy = OutputMoveLockHeld("another worktree move or make is in progress")
     changed = ValueError("the worktree move lock changed")
     with (build_folder_lock.hold_named_lock(move, Path(move.anchor), mode=fcntl.LOCK_EX, create=True,
                                            busy=busy, changed=changed),
@@ -917,13 +928,14 @@ def record_output_delete(path: str) -> None:
 def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.RemovalGuard, *,
                          check_use: Callable[[Path, removal_guard.RemovalGuard], str],
                          parent: build_folders.AuthorizedRemovalParent | None = None,
+                         before_stage: build_folders.RemovalTreeAction | None = None,
                          record_delete: Callable[[str], None] = record_output_delete,
                          on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                          ) -> removal_guard.Removed | removal_guard.Kept:
     if row.path != row.anchor:
         return removal_guard.Kept("a whole build folder must match the selected path")
     path = str(row.path)
-    finished = row.reason == FINISHED_REASON
+    finished = row.reason in (FINISHED_REASON, RETIRED_BUILD_REASON)
     with ExitStack() as locks:
         if parent is None:
             parent = locks.enter_context(build_folders.authorized_removal_parent(row.path, root=guard.root))
@@ -958,10 +970,10 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
             if not isinstance(form, build_folders.WorktreeOutput) or not build_folders.worktree_removed(
                     form, copy_record.worktree_root()):
                 return removal_guard.Kept("the output is no longer a finished worktree output")
-        account = remove_checked_entry(checked, lease, reserved_stage=stage)
+        account = remove_checked_entry(checked, lease, before_stage=before_stage, reserved_stage=stage)
         cause: Literal["budget take", "floor take", "finished worktree"] = (
             "floor take" if row.reason == "below the free-space floor"
-            else "finished worktree" if row.reason == FINISHED_REASON else "budget take")
+            else "finished worktree" if finished else "budget take")
         extent = "partial" if account.failures else "whole"
         stamp_error = ""
         if account.removed and not account.failures:
@@ -1004,6 +1016,8 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
             return assessed
         _ = plan.publish()
         return remove_listed_output(plan.rows[path], guard, parent=parent, check_use=form_folder_use)
+    except OutputMoveLockHeld as error:
+        return OutputWaitingForMove(removal_guard.single_line(error))
     except (OSError, removal_guard.Refused, ValueError, conf.Unusable) as error:
         return removal_guard.Kept(removal_guard.single_line(error))
 
@@ -1543,6 +1557,7 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
                            on_assess: Callable[[Path], None] = ignore_sweep_path,
                            on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                            on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None] = ignore_kept_checkout,
+                           retired_names: frozenset[str] = NO_RETIRED_NAMES,
                            remove_copies: bool = False) -> FinishedBuildFolders:
     """List saved copy removals and expired folders for review, and assess finished worktree output.
 
@@ -1555,8 +1570,8 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         try:
             for location in locations:
                 # Only a staged checkout shows a started delete; the checkout at its own path gets the Git checks.
-                check_numbered_checkout(path, location, on_kept, delete_started=location != path,
-                                        read_directories=read_directories)
+                _ = check_numbered_checkout(path, location, on_kept, delete_started=location != path,
+                                            read_directories=read_directories)
         except CopyCheckoutKept as error:
             print(f"kept {str(path)!r}: {error}")
             return True
@@ -1571,11 +1586,15 @@ def finished_build_folders(root: Path, plan: removal_guard.RemovalList | removal
         forms = tuple(build_folders.repository_folder_forms(root / scope.word)) if units else ()
     # A per-repository folder stays whole, so a folder in it is no worktree output. Only its parts can go.
     fixed = frozenset(fixed_build_folders(root))
-    forms = tuple((path, form) for path, form in forms if path.parent not in fixed)
+    forms = tuple((path, form) for path, form in forms if path.parent not in fixed
+                  and not (isinstance(form, (build_folders.WorktreeOutput, build_folders.BuildCopy))
+                           and form.unit.casefold() in retired_names))
     saved: dict[Path, tuple[Path, ...]] = {}
     for record in records:
         if isinstance(record, build_folders.NumberedCopyRemovalPending):
             path = record.copy.path
+            if path.parent.name.casefold() in retired_names:
+                continue
             on_assess(path)
             if record.checkout_stage is None:
                 saved[path] = (path,)
@@ -1692,40 +1711,58 @@ PERSON_KEEP_REASONS = frozenset({
 def check_numbered_checkout(path: Path, location: Path,
                             on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None], *, delete_started: bool,
                             read_directories: checkout_safety.ProcessDirectoryScan | None = None,
-                            ) -> None:
+                            retired: bool = False) -> checkout_safety.CheckedRetiredHead | None:
     """Keep a copy checkout that Git or the process scan cannot prove safe to remove.
 
     A started delete renamed the checkout to its stage and can have deleted files in it.
     So a staged checkout gets only the process check. A saved removal with no started delete gets every check:
     the hand command and the unit release save a removal with no Git check.
     """
-    read = read_directories or _numbered_copy_directories
+    read = read_directories or (checkout_safety.process_directories if retired else _numbered_copy_directories)
     if delete_started:
         reason = checkout_safety.checkout_use_reason(location, read_directories=read)
     else:
-        reason = checkout_safety.checkout_keep_reason(
-            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP))
+        reason = checkout_safety.inspect_checkout(
+            location, read_directories=read, generated=("target/", build_folders.COPY_USE_STAMP), retired=retired)
+        if isinstance(reason, checkout_safety.CheckedRetiredHead):
+            return reason
     if reason is not None:
-        if reason in PERSON_KEEP_REASONS:
+        if reason in PERSON_KEEP_REASONS or (retired and reason is not checkout_safety.WorktreeKeepReason.IN_USE):
             on_kept(path, reason)
         raise CopyCheckoutKept(reason.value)
+    return None
 
 
-def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float,
+def remove_finished_numbered_copy(row: FinishedNumberedCopy, *, cutoff: float | Literal["any age"],
                                   on_failure: Callable[[Path, SweepFailure], None] = ignore_sweep_failure,
                                   on_kept: Callable[[Path, checkout_safety.WorktreeKeepReason], None]
-                                  = ignore_kept_checkout) -> int:
+                                  = ignore_kept_checkout,
+                                  save_retired: Callable[[checkout_safety.CheckedRetiredHead], None] | None = None,
+                                  require_retirement: Callable[[], None] | None = None) -> int:
     """Use the numbered copy claim to check a listed copy again before removal."""
     path = str(row.path)
     checkout_present = os.path.lexists(row.path)
     size = 0
 
     def check_checkout(location: Path, *, delete_started: bool) -> None:
-        check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started)
+        head = check_numbered_checkout(row.path, location, on_kept, delete_started=delete_started,
+                                       retired=save_retired is not None)
+        if save_retired is not None and head is not None and head.outside_main:
+            save_retired(head)
+            current = check_numbered_checkout(row.path, location, on_kept, delete_started=False, retired=True)
+            if current is None or current.commit != head.commit or current.repository != head.repository:
+                reason = checkout_safety.WorktreeKeepReason.HEAD_CHANGED
+                on_kept(row.path, reason)
+                raise CopyCheckoutKept(reason.value)
 
     try:
         size = _folder_file_bytes(path)
-        _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout)
+        if require_retirement is None:
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff, check_checkout=check_checkout)
+        else:
+            _ = build_copies.remove_numbered_copy(row.path, unused_before=cutoff,
+                                                  require_owner=lambda fields: require_retirement(),
+                                                  check_checkout=check_checkout)
     except (build_copies.CopyNoLongerExpired, CopyCheckoutKept) as error:
         print(f"kept {path!r}: {error}")
         return 0

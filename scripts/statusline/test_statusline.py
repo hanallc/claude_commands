@@ -957,10 +957,12 @@ class RoleTests(RoleFixture):
         self.assertIn("unassigned | ~", ANSI.sub("", render("plain-session", "/bin/sh")))
         self.assertEqual(self.sleeps(), 0)
 
-    def draw_state(self, *, age: float = 0.0, last: str = "", due: float = 0.0, codex: str = "") -> str:
+    def draw_state(self, *, age: float = 0.0, last: str = "", due: float = 0.0, codex: str = "",
+                   labels: dict[str, str] | None = None) -> str:
         """Give the state that statusline.jq puts on its first line. The rows have the label of one Codex home."""
         now = time.time()
-        rows = json.dumps({"at": now - age, "comparison_due": now + due, "codex_accounts": {"/fixture": "codex1"}})
+        rows = json.dumps({"at": now - age, "comparison_due": now + due,
+                           "codex_accounts": {"/fixture": "codex1"} if labels is None else labels})
         result = subprocess.run(
             ["jq", "-r", "--arg", "pwd", "/tmp", "--arg", "staff", staff_text(OWNER), "--arg", "last", last,
              "--arg", "shared", rows, "-f", str(PROGRAM)],
@@ -984,6 +986,15 @@ class RoleTests(RoleFixture):
     def test_a_codex_home_with_no_label_waits_for_a_read(self) -> None:
         self.assertEqual(self.draw_state(codex="/other"), "wait")
         self.assertEqual(self.draw_state(codex="/other", last="1"), "use")
+
+    def test_a_codex_home_with_no_label_starts_no_read_at_each_draw(self) -> None:
+        home = f"{self.codex_login('codex1@example.invalid')}/"
+        with (patch.dict(os.environ, {"HOME": str(self.home), assignment.CODEX_HOME_VARIABLE: home}),
+              patch("scripts.whoami.agent_accounts.codex_home_role_label", side_effect=OSError("damaged notes"))):
+            labels = assignment.codex_accounts({})
+            self.assertEqual(assignment.codex_accounts(labels), labels)
+        self.assertEqual(labels, {home: "", home.rstrip("/"): ""})
+        self.assertEqual(self.draw_state(codex=home, labels=labels), "use")
 
     def test_an_unreadable_codex_login_keeps_its_label(self) -> None:
         self.codex_note("codex1", "codex1@example.invalid")

@@ -155,10 +155,24 @@ class DelegateTests(TestCase):
         self.assertEqual((code, output, self.sent), (1, "", []), error)
         self.assertIn(reason, error)
 
-    def test_refuses_non_producer_and_records_the_use(self) -> None:
+    def test_a_unit_director_delivers_the_words(self) -> None:
+        self.members = (replace(PRODUCER_ROW, kind="unit", name="merges"), TARGET_ROW)
+        self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
+        self.assertEqual(self.use()["producer"], {"name": "merges", "session": PRODUCER, "pane": ""})
+
+    def test_a_session_with_no_staff_row_delivers_the_words(self) -> None:
+        self.members = (TARGET_ROW,)
+        self.assertEqual(self.invoke(), (0, "delivered to builds\n", ""))
+        self.assertEqual(self.use()["producer"], {"name": "", "session": PRODUCER, "pane": ""})
+
+    def test_a_unit_director_still_needs_the_typed_words(self) -> None:
         self.members = (replace(PRODUCER_ROW, kind="unit"), TARGET_ROW)
-        self.assert_refused("requires a Claude producer")
-        self.assertEqual(self.use()["outcome"], "refused: delegate requires a Claude producer")
+        self.assert_refused(delegate.UNPROVED_WORDS, words="other words")
+
+    def test_refuses_no_session_and_records_the_use(self) -> None:
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": ""}):
+            self.assert_refused("requires a Claude session")
+        self.assertEqual(self.use()["outcome"], "refused: delegate requires a Claude session")
         self.assertEqual(self.use()["words"], WORDS)
 
     def test_refuses_codex_caller(self) -> None:

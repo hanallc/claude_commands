@@ -297,6 +297,8 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 See <PhaseEnd/> in `docs/direct/phase_end.md` for the checkpoint, review, next launch and shrink order.
 <NextPhase/> in `commands/unit/direct.md` uses the headings of the current plan.
 A moved owner finishes a phased plan through <RunSummary/> before it selects work from the List.
+The showrunner does not select its next item: a moved owner takes its top ready item.
+Nate answers the found-work question of a moved owner. The showrunner settles add-ons only for an owner that did not move.
 
 - For an outside plan, the unit stages neither the plan nor its `-next.md` file and skips the shrink commit.
   For a plan inside the repository, `<ShrinkCommit/>` (`commands/unit/checkpoint.md`) stages only the plan and an approved next-items file.
@@ -936,12 +938,29 @@ The List reports a group timeout separately from the sender's result.
 
 On the first check at or after the start, the List saves the run and sets the item to Working.
 The owner receives the instruction. The producer receives a copy in the same pass or a later pass.
+An owner who is also the producer receives only the instruction.
+The instruction is an urgent message, so it does not wait for a message group. It also passes the review hold of a producer.
+The producer's copy and the timeout message are normal messages.
 The List opens the capture files before it saves the notice as sending.
 If a file cannot open, the notice stays ready for the next check.
 The List calls the sender after it saves the notice as sending.
 If the deadline prevents the sender from starting, the List restores the notice to ready.
 If the List cannot confirm acceptance, it records one uncertainty entry.
-The List calls `send.py` at most once per notice.
+The List calls `send.py` at most once per notice, except for a held instruction.
+The sender can hold an instruction, for example while its owner is paused or offline.
+The List then saves the notice as held. The sender keeps one copy.
+At each check, the List reads the sender's delivery records. While they show that the copy still waits, the List starts no `send.py`.
+When the copy no longer waits, or the record is gone, the List starts `send.py` once with the same key.
+If the sender answers that it holds the instruction again, the notice stays held and the same rule applies.
+If that call fails, the List marks the delivery uncertain.
+If the List cannot read the sender's records, each held instruction stays held and the check prints one line.
+An arrival, a confirmation with the run key, a closed item or a change by hand ends the hold.
+With 10 held instructions, one check reads the records once: 0.23 s of CPU on natedev, plus about 0.45 s to load `send.py`.
+The sender on natedev has no record of a copy that waits on the Mac, so such an instruction starts one `send.py` at each check.
+A List version from before this rule cannot read an item with the word "held" in its `run_deliveries` field.
+Before you go back to such a version, confirm each such run with `the_list.py confirm --id L<n> --run <run ID>`, or wait until its confirmation time ends.
+A finished run leaves that field.
+If the instruction is still held after `confirm_wait_minutes`, the producer gets one message that says so.
 The List starts runs due within two upkeep intervals in order of their saved start times.
 It keeps the latest due run even after an outage.
 The same save records the other runs older than two intervals as missed.
@@ -950,7 +969,9 @@ Use `the_list.py confirm --id L<n>` to confirm the latest active run.
 The start message includes `--run` to select that exact run.
 The owner saved for that run or the List producer can confirm.
 On the Mac, the command forwards the confirmation to natedev.
-The confirmation time starts when the sender accepts the owner's instruction or the List marks its delivery uncertain.
+The confirmation time starts when the sender delivers the owner's instruction or the List marks its delivery uncertain.
+For a held instruction, it starts at the first check after the arrival.
+A confirmation with the run key of a held instruction is accepted, because only the instruction gives the key.
 If the confirmation time passes, the List sends one message to the producer and logs "No confirmation" on the item.
 It sends no phone text to nate.
 A run saved before this change can still hold a phone notice; the List never sends it.
@@ -986,18 +1007,18 @@ The CLI saves new items in the store of the List producer on the machine where i
 These commands require `--source` and use its words as the log source.
 Close clears the parking time.
 The writer checks the assigned producer under the same lock as the save.
-Only the List producer can change the producer of an existing item.
+A producer can assign its own item to a different producer with `update --producer`. The List producer can do this for every item.
 Only the List producer can run `mark-read`, `clean-evidence`, `link`, and `unlink`.
 
-The List producer uses `--producer <name or staff id>` on add or update to assign an item.
+The List producer can use `--producer <name or staff id>` on add to assign an item to any producer.
 New items that the List producer adds without `--producer` default to the List producer.
-An assignment that the List producer makes to another producer sends two notices after the save.
+An assignment to a different producer sends two notices after the save.
 When another producer adds their own item, the CLI sends only the showrunner notice after the save.
 The producer gets the title, showrunner, and List commands.
 The current showrunner gets the title, producer, and where to send design questions.
 The sender checks the fixed staff ID, required role, and current session before each delivery attempt.
 If the recipient is offline, the notice fails and stays unsent.
-If a producer that the List producer assigned retires before the staff refresh, the CLI reports the failed producer notice.
+If the assigned producer retires before the staff refresh, the CLI reports the failed producer notice.
 The showrunner gets a notice that the saved assignment needs a new producer.
 When the Owner has no current showrunner row, the CLI reports a failed showrunner notice.
 When the staff refresh fails, the CLI reports the saved item ID and the notices it could not send.
@@ -1195,6 +1216,7 @@ New answers mark the navigation entry until the user visits the page.
   The sentence count reads a quoted text as one word, so a "?" inside the quote ends no sentence.
   Fixed rules apply on every retry.
   A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
+  Each refusal of List fields and `/new_item` also names the length limits.
   List fields and efficiency candidates show the original refusal.
   For other drafts, the check can ask for one rewrite after a code or model rule fails.
   The rewrite keeps the `ask` title and the proposal file stem exact.
@@ -1886,10 +1908,10 @@ If Nate answers No between the final pane read and Escape, the watcher can send 
 
 ### Delegate
 
-`/delegate` lets a Claude producer type Nate's exact words into one live agent session on the same machine.
-The producer runs it only on Nate's own message in that session.
+`/delegate` lets any Claude session type Nate's exact words into one live agent session on the same machine.
+The session runs it only on Nate's own message in that session.
 The Bash prompt shows the target and words.
-Nate answers it in the producer pane.
+Nate answers it in the pane of that session.
 
 The tracked `settings.json` holds these six entries in `permissions.ask`.
 
@@ -1912,7 +1934,7 @@ An enqueue without a human attachment has no source proof. It does not count and
 The matching prompt must have a ledger entry of type `typed` or `queued` with the same digest, within the match time.
 The comparison joins each run of spaces, tabs and line breaks into one space, in the words and in the prompt.
 Delegate refuses empty words and other control characters. It types the words as one line.
-It refuses a Codex caller and any caller whose staff row is outside the producer role.
+It refuses a Codex caller, because the words proof reads a Claude transcript.
 The rules exclude `python3`, other launchers, unlisted paths and direct Python imports.
 
 The command matches one live staff name and proves the recipient session and pane.

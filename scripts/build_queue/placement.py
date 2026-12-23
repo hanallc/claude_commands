@@ -24,6 +24,7 @@ GATE_REASON_LABELS = (LOCAL_GATE_REASON_LABEL, GUEST_GATE_REASON_LABEL, SCALER_G
 CLOUD_SLOTS_FULL_REASON = "cloud slots full"
 AWS_SPENDING_CHECK_WAIT = "waiting for the AWS spending check"
 MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
+LOST_MAC_CLAIM_PREFIX = "Mac held by a lost run of "
 HANA_GPU_RUN_LIMIT_WAIT = "All Hana GPU claims are in use"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
@@ -715,7 +716,7 @@ def waits_for_capacity(reason: str) -> bool:
                        HANA_GPU_RUN_LIMIT_WAIT, CLOUD_SLOTS_FULL_REASON, AWS_SPENDING_CHECK_WAIT,
                        "waiting for an earlier request",
                        "a newer copy has priority")
-            or reason.startswith((MAC_ASSIGNMENT_HOLD_PREFIX, "GPU test slot", CARGO_FOLDER_WAIT_REASON))
+            or reason.startswith((MAC_ASSIGNMENT_HOLD_PREFIX, LOST_MAC_CLAIM_PREFIX, "GPU test slot", CARGO_FOLDER_WAIT_REASON))
             or reason.startswith("Hana GPU region ") and reason.endswith(" is busy")
             or re.match(r"\d+ of [1-9]\d* .+ runs on ", reason) is not None)
 

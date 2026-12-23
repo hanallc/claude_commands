@@ -21,10 +21,12 @@ def text(row: staff.StaffRow | None) -> str:
             step = owner_work.step_text(work)
             lines.append("\t".join((work.item.id, work.item.title, work.state.value, place, step,
                                     owner_work.action_text(work), owner_work.reason_text(work))))
+        style = ("For 'take-style-tickets', run the refill of docs/direct/style_unit.md. "
+                 if any(owner_work.action_text(work) == "take-style-tickets" for work in rows) else "")
         lines.append("Continue rows with 'continue' unless they await a merge or proof. "
                      + "For 'take', run the_list.py take L<n>. "
                      + "For 'take-design', run the_list.py design-take --id L<n> --run <design run>. "
-                     + "For 'continue-design', continue the design of that item. Start nothing else. " + reminder)
+                     + "For 'continue-design', continue the design of that item. " + style + "Start nothing else. " + reminder)
         return "\n".join(lines)
     except Exception as error:
         cause = " ".join(str(error).splitlines()) or type(error).__name__

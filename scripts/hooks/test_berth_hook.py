@@ -38,6 +38,8 @@ from scripts.lib.test_berth_board import envelope as board_envelope
 
 HOOK = Path(__file__).with_name("pre-tool-use-berth.py")
 SHELL_HOOK = Path(__file__).with_name("post-tool-use-berth.py")
+# A copy of tests/fixtures/reader_compat/post-tool-use.json of cargo-berth b366cb7692.
+ENGINE_ANSWER = Path(__file__).with_name("fixtures") / "cargo_berth_post_tool_use.json"
 DIRECTOR = fixture_runtime_id("sid-director")
 RESERVATION = "01a13f9c-0000-7000-8000-000000000001"
 RUN = "01a13f9c-0000-7000-8000-0000000000aa"
@@ -831,6 +833,93 @@ class BerthHookTests(unittest.TestCase):
                                  [["hook", "post-tool-use"], ["board", "--json"], ["check", "src/module/new.rs", "--json"]])
         self.assertEqual(self.state(), AWAITING)
 
+    def test_a_file_name_that_is_not_utf_8_keeps_the_stop_for_a_blocked_file(self) -> None:
+        # List 5974: Git prints the bytes of the file name, and the hook must read the other paths too.
+        new = "src/module/new.rs"
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope()))
+        self.answer(envelope("blocked_by_overlap", f"{new} is held by reservation product-1"))
+        (self.repo / "src" / "module").mkdir()
+        _ = (self.repo / new).write_text("fn b() {}\n")
+        _ = (self.repo / "src" / os.fsdecode(b"bad\xff.rs")).write_text("fn b() {}\n")
+        self.assert_board_stop(new)
+        # The recorded name is the same at the next command.
+        self.answer(envelope("clear", acquisition=acquired()))
+        self.assertEqual(self.shell_hook().stdout, "")
+        calls = len(self.berth_calls())
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.assertEqual([call["argv"] for call in self.berth_calls()][calls:], [["hook", "post-tool-use"]])
+
+    def quiet_answer(self) -> None:
+        """The real answer without its message: a newer cargo-berth has nothing new to report."""
+        answer = cast(dict[str, object], json.loads(ENGINE_ANSWER.read_text()))
+        del answer["systemMessage"]
+        del cast(dict[str, object], answer["hookSpecificOutput"])["additionalContext"]
+        self.hook_reply(answer)
+
+    def test_the_real_answer_of_cargo_berth_reaches_the_worker_as_context(self) -> None:
+        answer = cast(dict[str, object], json.loads(ENGINE_ANSWER.read_text()))
+        self.hook_reply(answer)
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        line = answer["systemMessage"]
+        self.assertEqual(json.loads(result.stdout), {
+            "systemMessage": line, "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": line}})
+
+    def test_a_quiet_answer_keeps_the_stop_for_a_file_that_two_worktrees_hold(self) -> None:
+        # List 5974: this worktree and product-1 both hold the file. The empty list of cargo-berth does not name it.
+        new = "src/module/new.rs"
+        own = json.dumps(self.own_board({"stage": "active"}, "2026-12-22T09:14:06.582Z")).replace("product-1", "own-1")
+        board = board_envelope()
+        self.board_entries(board).extend(self.board_entries(cast(dict[str, object], json.loads(own))))
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board))
+        self.answer(envelope("blocked_by_overlap", f"{new} is held by reservation product-1"))
+        (self.repo / "src" / "module").mkdir()
+        _ = (self.repo / new).write_text("fn b() {}\n")
+        self.quiet_answer()
+        self.assert_board_stop(new)
+
+    def test_a_quiet_answer_after_a_told_stop_starts_the_silent_check(self) -> None:
+        # List 5974: cargo-berth tells each stop one time. Its next answer has `berth.stop` false and no message.
+        new = "src/module/new.rs"
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope()))
+        self.answer(envelope("blocked_by_overlap", f"{new} is held by reservation product-1"))
+        (self.repo / "src" / "module").mkdir()
+        _ = (self.repo / new).write_text("fn b() {}\n")
+        self.hook_answer(f"INCURSION: reservation own-1 entered {new}, held by product-1. STOP.", stop=True)
+        self.assertIn('"decision": "block"', self.shell_hook().stdout)
+        self.assertEqual([call["argv"] for call in self.berth_calls()], [["hook", "post-tool-use"]])
+        self.quiet_answer()
+        self.assert_board_stop(new)
+
+    def board_entries(self, board: dict[str, object]) -> list[object]:
+        data = cast(dict[str, dict[str, dict[str, list[object]]]], board["payload"])["data"]
+        return data["ready_now"]["entries"]
+
+    def assert_board_stop(self, path: str) -> None:
+        """The board names the holder, and the check of this path stops the turn."""
+        result = self.shell_hook()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(cast(dict[str, object], json.loads(result.stdout))["decision"], "block")
+        self.assertEqual([call["argv"] for call in self.berth_calls()][-3:],
+                         [["hook", "post-tool-use"], ["board", "--json"], ["check", path, "--json"]])
+        self.assertEqual(self.state(), AWAITING)
+
+    def test_a_quiet_answer_keeps_the_other_checks_of_a_silent_one(self) -> None:
+        self.quiet_answer()
+        lib = self.repo / "src" / "lib.rs"
+        _ = lib.write_text("fn b() {}\n")
+        self.assert_silent_success_claims_nothing(self.released_now(), write=False)
+        _ = lib.write_text("fn c() {}\n")
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
+        self.forget_checked_files()
+        _ = self.state(AWAITING)
+        self.open_second_phase()
+        _ = (self.repo / "src" / "unlisted.rs").write_text("fn b() {}\n")
+        before = len(self.berth_calls())
+        self.assertIn("src/unlisted.rs is in no single open phase's files list", self.shell_hook().stdout)
+        self.assertNotIn("check", [cast(list[str], call["argv"])[0] for call in self.berth_calls()[before:]])
+
     def assert_silent_stop(self, reason: str) -> None:
         """Each silent command stops the turn with this reason, and no call can claim a path."""
         for attempt in (1, 2):
@@ -1148,6 +1237,46 @@ class BerthHookTests(unittest.TestCase):
                       output["permissionDecisionReason"])
         self.assertNotIn("--phase 16", output["permissionDecisionReason"])
         self.assertEqual(self.berth_calls(), [])
+
+    def test_a_mapping_of_another_folder_is_no_lost_record_here(self) -> None:
+        # List 6018: each edit in a new folder was refused, and the printed repair took the reservation of the old one.
+        self.recorder_phases("15")
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        (directory / phase_reservation.STATE_FILE).unlink()
+        name = "design-unit.2026-12-04.00:33:25"
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name + "\n")
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            name: {"reservation_id": RESERVATION, "coordination_run_id": RUN}}}))
+        journal = ledger / phase_reservation.JOURNAL_FILE
+        for folder, refused in ((self.repo, True), (self.root / "other folder", False)):
+            with self.subTest(folder=folder.name):
+                _ = journal.write_text(json.dumps({"op": "claim", "reservation_id": RESERVATION,
+                                                   "worktree_root": str(folder)}) + "\n")
+                result = self.hook(patch_text("*** Update File: src/lib.rs"))
+                self.assertEqual(("phase reservation record missing" in result.stdout, result.returncode),
+                                 (refused, 0), result.stderr)
+        self.assert_named_adhoc_claim()
+        self.assertFalse((directory / phase_reservation.STATE_FILE).exists())
+
+    def test_a_waiting_phase_with_the_mapping_of_another_folder_takes_no_edit_here(self) -> None:
+        # List 6018: berth refuses the work name of the phase here, and a path that the old reservation covers was recorded on it.
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        name = "design-unit.2026-12-04.00:33:25"
+        _ = (directory / work_name.WORK_NAME_FILE).write_text(name + "\n")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(HEAD + "\n")
+        self.board("active", reservation=RESERVATION)
+        ledger = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY
+        ledger.mkdir()
+        _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
+            name: {"reservation_id": RESERVATION, "coordination_run_id": RUN}}}))
+        _ = (ledger / phase_reservation.JOURNAL_FILE).write_text(json.dumps({
+            "op": "claim", "reservation_id": RESERVATION, "worktree_root": str(self.root / "other folder")}) + "\n")
+        result = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertEqual((result.returncode, result.stdout), (0, ""), result.stderr)
+        self.assert_named_adhoc_claim()
+        self.assertEqual(phase_reservation.read_state(directory), AWAITING)
 
     def test_a_missing_phase_record_refuses_with_the_ledger_repair_command(self) -> None:
         for sibling_open in (False, True):

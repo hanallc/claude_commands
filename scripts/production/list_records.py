@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import staff_record
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange
+from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
 from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
@@ -36,6 +36,10 @@ from scripts.production.list_destination import ListDestination
 
 class ListError(ValueError):
     """The item cannot accept the requested operation."""
+
+
+class ActionChanged(ListError, question_record.AnswerRefused):
+    """The item no longer permits the action on the signed form."""
 
 
 AFTER_CONDITION = "Delivered"
@@ -388,7 +392,8 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
                     "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
@@ -460,7 +465,8 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -476,9 +482,13 @@ class PageFeedback:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
 
     @property
+    def assignment_notice(self) -> bool:
+        return self.action in ("producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment")
+
+    @property
     def studio_save_notice(self) -> bool:
         return ((self.action == "action-words" and self.origin is PageNoticeOrigin.CLI)
-                or (self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
+                or (self.action in ("park", "unpause", "moved-form") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -880,6 +890,12 @@ class AwaitingInstruction(StrEnum):
 
 
 @dataclass(frozen=True)
+class AwaitingArrival:
+    """The sender holds the instruction. The producer hears of it at the report time."""
+    report_at: datetime
+
+
+@dataclass(frozen=True)
 class AwaitingConfirmation:
     deadline: datetime
 
@@ -890,18 +906,24 @@ class RunResult(StrEnum):
     MANUALLY_SETTLED = "manually settled"
 
 
-RunConfirmation = AwaitingInstruction | AwaitingConfirmation | RunResult
+RunConfirmation = AwaitingInstruction | AwaitingArrival | AwaitingConfirmation | RunResult
 
 
 class RunNotice(StrEnum):
     OWNER_START = "owner start"
     PRODUCER_START = "producer start"
+    PRODUCER_HELD = "producer held"
     PRODUCER_TIMEOUT = "producer timeout"
     # Only older records hold this phone push; the List never sends it.
     USER_TIMEOUT = "user timeout"
 
 
 START_NOTICES = (RunNotice.OWNER_START, RunNotice.PRODUCER_START)
+
+
+def run_start_notices(owner: staff.StaffId, producer: staff.StaffId) -> tuple[RunNotice, ...]:
+    """One person who is the owner and the producer gets the instruction only."""
+    return (RunNotice.OWNER_START,) if owner == producer else START_NOTICES
 
 
 TIMEOUT_NOTICES = (RunNotice.PRODUCER_TIMEOUT,)
@@ -913,6 +935,7 @@ _OLDER_TIMEOUT_NOTICES = (RunNotice.USER_TIMEOUT, RunNotice.PRODUCER_TIMEOUT)
 class NoticeState(StrEnum):
     READY = "ready"
     SENDING = "sending"
+    HELD = "held"
     ACCEPTED = "accepted"
     UNCERTAIN = "uncertain"
 
@@ -923,7 +946,7 @@ class ScheduledNotice:
     state: NoticeState = NoticeState.READY
 
     def needs_check(self) -> bool:
-        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING)
+        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING, NoticeState.HELD)
 
 
 @dataclass(frozen=True)
@@ -937,6 +960,12 @@ class RunDelivery:
     confirmation: RunConfirmation
     notices: tuple[ScheduledNotice, ...]
 
+    def end_hold(self, state: NoticeState = NoticeState.ACCEPTED) -> RunDelivery:
+        """Settle the held instruction and drop a held message that the producer did not get yet."""
+        return replace(self, notices=tuple(
+            replace(notice, state=state) if notice.kind is RunNotice.OWNER_START else notice for notice in self.notices
+            if notice != ScheduledNotice(RunNotice.PRODUCER_HELD)))
+
     def log_text(self) -> str:
         due = schedule_time_text(self.run.start)
         match self.confirmation:
@@ -948,6 +977,8 @@ class RunDelivery:
                 status = "Settled by a manual state change."
             case AwaitingInstruction.OWNER:
                 status = "Sending the instruction."
+            case AwaitingArrival():
+                status = "Instruction held. Not delivered yet."
             case AwaitingConfirmation():
                 owner = next(notice for notice in self.notices if notice.kind is RunNotice.OWNER_START)
                 status = ("Instruction sent. Waiting for confirmation." if owner.state is NoticeState.ACCEPTED
@@ -1108,6 +1139,7 @@ class ListItem:
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
     question_history: str = ""
+    record_details: new_records.RecordDetails = data_field(default_factory=dict)
     question_registration: str = ""
     conversation: list_exchange.Conversation | None = None
 
@@ -1647,6 +1679,8 @@ def read_run_delivery(raw: object) -> RunDelivery:
         name = field_text(fields["confirmation"], "confirmation")
         if name == "waiting for confirmation":
             confirmation: RunConfirmation = AwaitingConfirmation(required_time(confirm_by))
+        elif name == "waiting for arrival":
+            confirmation = AwaitingArrival(required_time(confirm_by))
         else:
             if confirm_by:
                 raise ListError("unexpected scheduled run confirmation deadline")
@@ -2250,9 +2284,14 @@ def validate_item(item: ListItem) -> None:
         confirmation = delivery.confirmation
         if isinstance(confirmation, AwaitingConfirmation):
             validate_time(confirmation.deadline)
+        if isinstance(confirmation, AwaitingArrival):
+            validate_time(confirmation.report_at)
         timeouts = (TIMEOUT_NOTICES, _OLDER_TIMEOUT_NOTICES) if confirmation is RunResult.NOT_CONFIRMED else ((),)
         kinds = {notice.kind for notice in delivery.notices}
-        if (len(delivery.notices) != len(kinds) or kinds not in [{*START_NOTICES, *timeout} for timeout in timeouts]
+        # An older run of one person has both start notices.
+        starts = (START_NOTICES, run_start_notices(delivery.owner, delivery.producer))
+        if (len(delivery.notices) != len(kinds)
+                or kinds - {RunNotice.PRODUCER_HELD} not in [{*start, *timeout} for start in starts for timeout in timeouts]
                 or not re.fullmatch("[a-f0-9]{32}", delivery.key)
                 or delivery.key in seen_runs or delivery.log_index in seen_logs
                 or not 0 <= delivery.log_index < len(item.log)
@@ -2260,7 +2299,9 @@ def validate_item(item: ListItem) -> None:
             raise ListError("invalid scheduled run delivery or log reference")
         owner = next(notice for notice in delivery.notices if notice.kind is RunNotice.OWNER_START)
         if (confirmation is AwaitingInstruction.OWNER and not owner.needs_check()
-                or isinstance(confirmation, AwaitingConfirmation) and owner.needs_check()):
+                or isinstance(confirmation, AwaitingConfirmation) and owner.needs_check()
+                or isinstance(confirmation, AwaitingArrival) != (owner.state is NoticeState.HELD)
+                or confirmation is AwaitingInstruction.OWNER and RunNotice.PRODUCER_HELD in kinds):
             raise ListError("invalid owner instruction state for confirmation")
         seen_runs.add(delivery.key)
         seen_logs.add(delivery.log_index)
@@ -2983,27 +3024,29 @@ def _detail_cache_limit() -> int:
     return conf.read_or_repository("the_list").value("detail_cache_bytes", conf.positive_whole)
 
 
+def _unseen_size(value: object, seen: set[int]) -> int:
+    if isinstance(value, Enum) or id(value) in seen:
+        return 0
+    seen.add(id(value))
+    total = sys.getsizeof(value)
+    if isinstance(value, (tuple, list, frozenset, set)):
+        return total + sum(_unseen_size(child, seen) for child in cast(Iterable[object], value))
+    if isinstance(value, dict):
+        return total + sum(_unseen_size(key, seen) + _unseen_size(child, seen)
+                           for key, child in cast(dict[object, object], value).items())
+    if is_dataclass(value) and not isinstance(value, type):
+        attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
+        if attributes is not None:
+            return total + _unseen_size(attributes, seen)
+        return total + sum(_unseen_size(cast(object, getattr(value, descriptor.name)), seen)
+                           for descriptor in data_fields(value))
+    return total
+
+
 def _decoded_size(text: str, item: ListItem) -> int:
     """Count the item data and the original text once per entry."""
     seen: set[int] = set()
-
-    def size(value: object) -> int:
-        if isinstance(value, Enum) or id(value) in seen:
-            return 0
-        seen.add(id(value))
-        total = sys.getsizeof(value)
-        if isinstance(value, (tuple, list, frozenset, set)):
-            return total + sum(size(child) for child in cast(Iterable[object], value))
-        if isinstance(value, dict):
-            return total + sum(size(key) + size(child) for key, child in cast(dict[object, object], value).items())
-        if is_dataclass(value) and not isinstance(value, type):
-            attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
-            if attributes is not None:
-                return total + size(attributes)
-            return total + sum(size(cast(object, getattr(value, descriptor.name))) for descriptor in data_fields(value))
-        return total
-
-    return size(text) + size(item)
+    return _unseen_size(text, seen) + _unseen_size(item, seen)
 
 
 def _forget_decoded_item(path: Path) -> None:
@@ -3214,7 +3257,7 @@ KNOWN_HEADERS = frozenset("""
     id number title owner producer unit state next_check eta eta_kind unread_since parked_until blocked_by
     related_to reviews tags marks requested_by opened updated closed closing_words closed_by eta_move_request
     schedule description new_item_draft_id scheduled_check run_deliveries run_delivery questions question_history
-    question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
+    record_details question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
     asks agent_questions item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
     latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports later_report_review_keys
     proofs sections
@@ -3348,6 +3391,7 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
                     closed_by=fields.get("closed_by", ""),
                     question_history=fields.get("question_history", ""),
+                    record_details=new_records.decode(fields.get("record_details", "")),
                     question_registration=fields.get("question_registration", ""),
                     conversation=list_exchange.decode_conversation(fields.get("conversation", "")),
                     part_of=_part_of(int(fields["part_of"]), number) if "part_of" in fields else NoPlan.ABSENT,
@@ -3453,6 +3497,7 @@ class ListSummary:
     design: Design | NoDesign
     not_before: Timestamp
     is_question: bool
+    tags: tuple[Tag, ...]
 
     @property
     def id(self) -> str:
@@ -3463,18 +3508,28 @@ class ListSummary:
         return f"{self.keeper}/{self.id}"
 
 
+# The saved text of these keys is the key itself.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
+
+
 def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                      naming: tuple[str, ...] = (),
                       skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
                       skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
+
+    With naming, decode only the rows whose saved text holds one of these keys. The search is much faster than
+    the decode of each row. A key that JSON or the record header can escape selects every row. A row with no
+    valid header still raises an error, because the scan cannot tell which keys the row held.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
+    wanted = naming if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
     rows: list[ScannedListRow] = []
-    path = record_store.state_root()
+    path = record_store.list_root()
     seen: set[Path] = set()
     held = _held_items.get()
     zone = kept_zone() if held is not None else None
@@ -3503,6 +3558,11 @@ def scan_list_records(*, require_root: bool = False,
                     continue
                 location = f"{keeper}/{stem}"
                 try:
+                    if wanted:
+                        text = store.text(stem)
+                        _ = store.parse_text(stem, text)
+                        if not any(key in text for key in wanted):
+                            continue
                     item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
                     rows.append(ScannedListRow(keeper, load(keeper, stem) if item is None else item))
                 except (OSError, ListError, RecursionError) as error:
@@ -3771,7 +3831,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "not works")
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")

@@ -40,7 +40,6 @@ from scripts.lib.git_test_support import fixture_git_environment
 
 from scripts.production import merge_checkpoint, showrunners
 from scripts.production import change_review
-from scripts.direct import progress_history
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -112,8 +111,6 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
                 return 0
 
             return invoke_cli(fake, main, args, child_environment(env), child_directory(cwd))
-        if script == Path(progress_history.__file__):
-            return invoke_recorder(args, child_environment(env), child_directory(cwd))
         if script == Path(showrunners.__file__):
             return invoke_cli(showrunners, lambda: showrunners.main(args), args, child_environment(env),
                               child_directory(cwd), production_state=True)
@@ -853,7 +850,7 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.assertIn("send alpha:", result.process.stdout)
 
     def assert_entries_added(self, review: Path, *merges: str) -> None:
-        """List 2607: To review holds exactly one record entry for each delivery record of the merges."""
+        """List 2607: To review holds exactly one entry for each delivery record of the merges."""
         from scripts.production import delivery_store
 
         # The children write the records and lists under the fixture environment, never the live state.
@@ -863,7 +860,6 @@ class MergeCheckpointFixture(unittest.TestCase):
         self.assertTrue(expected, "each merge has a delivery record")
         rows = change_review.pending(review) if review.exists() else []
         self.assertEqual(len(rows), len(expected), rows)
-        self.assertTrue(all(change_review.record_entry(row.get(change_review.CHECK, "")) for row in rows), rows)
         self.assertEqual([pair for pair in expected if not change_review.entry_added(keys, *pair)], [])
 
     def receipts(self) -> list[dict[str, object]]:

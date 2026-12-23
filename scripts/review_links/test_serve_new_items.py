@@ -31,7 +31,7 @@ from collections.abc import Callable, Generator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.client import HTTPConnection, RemoteDisconnected, parse_headers
 from io import BytesIO, StringIO
@@ -2559,6 +2559,67 @@ addEventListener('DOMContentLoaded', async () => {
             send.assert_called_once()
         self.assertEqual(len(investigation.records(other.id)), 1)
 
+    def test_changed_words_keep_distinct_action_receipts(self) -> None:
+        case, question, row = self.filed_studio_team_question()
+        other = fixture_member("producer", name="another-recipient")
+        request_item = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, other.id),
+                               page="review", request_id="r6-" + uuid4().hex,
+                               page_recipient=new_item_dialog.PageRecipient.SELECTED)
+        body = self.new_item_body(request_item)
+        until = (datetime.now(timezone.utc) + timedelta(days=1)).replace(microsecond=0)
+        _ = the_list.park(row.keeper, row.item.id, until, source=list_records.PAGE_SOURCE)
+        cache = self.server.review_cache
+        shown = cache.get().body(question, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        revision = shown.split(b'name="revision" value="', 1)[1].split(b'"', 1)[0].decode()
+        later = urlencode({"revision": revision, "later": until.isoformat(), "request": send_hold.new_hold_id()})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        item = the_list.add(row.keeper, "Two requests", owner=other.id, source="nate", changes={})
+        request, token = list_page.signed_item_request(list_page.ListRecord(row.keeper, item), list_page.form_secret(self.root))
+        fields = {"keeper": row.keeper, "id": item.id, "request": request, "token": token, "action": "tell", "until": ""}
+        draft = cast(dict[str, object], json.loads(body))
+        with capture_sender("send_message"), capture_sender("send_to_staff"):
+            for path, bodies in (
+                (review_page.NEW_ITEM_PATH, [body, json.dumps({**draft, "words": "Investigate the second layout."}).encode()]),
+                (studio_page.PAGE_PATH, [urlencode({**fields, "words": text}).encode() for text in ("First.", "Second.")]),
+                (review_page.PAGE_PATH, [(case.body(question, "later", text) + "&" + later).encode() for text in ("One.", "Two.")]),
+            ):
+                key = send_hold.new_hold_id()
+                headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: key}
+                if path != review_page.NEW_ITEM_PATH:
+                    headers["Content-Type"] = "application/x-www-form-urlencoded"
+                if path == review_page.PAGE_PATH:
+                    headers[review_page.SAVE_ATTEMPT_HEADER] = uuid4().hex
+                keys: list[str] = []
+                for words in bodies * 2:
+                    status, _, answer = self.held_http("POST", path, words, headers=headers)
+                    self.assertEqual(status, 202, answer)
+                    keys.append(cast(str, answer["hold"]))
+                self.assertEqual(keys[0], key)
+                self.assertNotEqual(keys[0], keys[1])
+                self.assertEqual(keys[:2], keys[2:])
+                for hold in keys[:2]:
+                    endpoint = f"{send_hold.HOLD_PATH}/{hold}"
+                    if path == review_page.PAGE_PATH:
+                        saved = self.server.store_folder / send_hold.HOLD_FOLDER / f"{hold}.json"
+                        pending = cast(send_hold.PendingFile, json.loads(saved.read_bytes()))
+                        attempt = parse_qs(base64.b64decode(pending["body"]).decode())["failure_attempt"][0]
+                        self.assertEqual(self.server.review_attempts.outcome(attempt, self.server.delivery_status),
+                                         serve.ReviewSaveAttemptState.PENDING)
+                    self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                    status, _, reply = self.held_http("GET", endpoint)
+                    self.assertEqual(status, 200, reply)
+                    if path == review_page.PAGE_PATH:
+                        self.assertEqual(reply["words_saved"], True)
+                        self.assertTrue(self.review_posts.wait_until_none_run())
+                        repeated = self.held_http("POST", path, bodies[keys.index(hold)], headers=headers)
+                        self.assertEqual((repeated[0], repeated[2].get("hold")), (200, hold), repeated)
+                        self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+        parked = the_list.feedback_requests(list_records.load(row.keeper, row.item.id))
+        self.assertCountEqual([notice.form_words for notice in parked.values()], ["One.", "Two."])
+        self.assertEqual(len(investigation.records(other.id)), 2)
+        notices = the_list.feedback_requests(list_records.load(row.keeper, item.id))
+        self.assertCountEqual([notice.words for notice in notices.values()], ["First.", "Second."])
+
     def test_a_retried_hold_reports_the_remaining_undo_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
@@ -2735,8 +2796,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.assertNotEqual(change_browser.browser_manifest(folder)[0], before)
 
         status, hold, result = self.held_http("POST", studio_page.PAGE_PATH,
-            urlencode({**fields, "words": "Different words"}).encode(),
-            headers={**headers, send_hold.REQUEST_HEADER: hold_id})
+            urlencode(fields).encode(), headers={**headers, send_hold.REQUEST_HEADER: hold_id})
         self.assertEqual((status, hold, result["hold"]), (202, "held", hold_id))
 
         self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
@@ -2778,8 +2838,8 @@ addEventListener('DOMContentLoaded', async () => {
              b"The send has no valid size.", ""),
             ("too large", [f"Content-Length: {oversized}"], b"", b"400", b"The send is empty or too large.", ""),
             ("short body", ["Content-Length: 100"], b"words", b"400", b"The send is incomplete.", ""),
-            ("unusable limits", ["Content-Length: 100"], b"", b"503", b"Send limits are unavailable. Send again.",
-             "new_item.max_images=0\n"),
+            ("unusable limits", ["Content-Length: 100"], b"", b"400", b"The send is incomplete.",
+             "undo_seconds=60\nnew_item.max_images=0\n"),
         ):
             with self.subTest(case=case):
                 if override:
@@ -2788,6 +2848,25 @@ addEventListener('DOMContentLoaded', async () => {
                 self.assertEqual(answer.split(b" ", 2)[1:2], [status], answer[:300])
                 self.assertIn(reason, answer)
         self.assertEqual(list((self.root / send_hold.HOLD_FOLDER).glob("*.json")), [])
+        answer = self.raw_held_post(["Content-Length: 5"], b"words")
+        self.assertEqual(answer.split(b" ", 2)[1:2], [b"202"], answer[:300])
+        stored, = (self.root / send_hold.HOLD_FOLDER).glob("*.json")
+        pending = cast(send_hold.PendingFile, json.loads(stored.read_text()))
+        self.assertEqual(base64.b64decode(pending["body"]), b"words")
+
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, _, request = self.page_bug_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nnew_item.max_images=0\n")
+        picture = new_item_dialog.PastedImage("image/png", PNG)
+        large = self.new_item_body(replace(request, images=(picture,))) + b" " * the_list.LIST_POST_MAX_BYTES
+        code, marker, result = self.held_http("POST", review_page.NEW_ITEM_PATH, large,
+                                               headers={send_hold.HOLD_HEADER: "1"})
+        self.assertEqual((code, marker), (202, "held"), result)
+        key = result["hold"]
+        stored = self.root / send_hold.HOLD_FOLDER / f"{key}.json"
+        pending = cast(send_hold.PendingFile, json.loads(stored.read_text()))
+        self.assertEqual(base64.b64decode(pending["body"]), large)
 
     def test_a_held_review_answer_leaves_after_the_undo_time_with_its_normal_answer(self) -> None:
         case = self.review_fixture(changes=1)
@@ -4823,6 +4902,34 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(len(cache.get().records), 1)
             deliver.assert_called_once()
 
+    def test_changed_draft_words_keep_the_bound_screenshot(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
+        _, cache, request = self.page_bug_fixture(screenshot=True)
+        draft = "r6-" + uuid4().hex
+        key = draft + uuid4().hex
+        image = base64.b64decode(PNG)
+        captures = self.server.page_captures
+        self.assertEqual(captures.reserve(key, serve.PageCapturePending(live_capture()), limit=FIXTURE_CAPTURE_LIMIT),
+                         serve.CaptureReservation.STARTED)
+        self.assertIsNone(captures.complete(key, new_item_dialog.PageScreenshot(
+            image, new_item_dialog.PageViewport(876, 640, True))))
+        headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+        with patch.object(change_page, "send_to_staff"):
+            for words in ("The menu overlaps.", "The header overlaps."):
+                fields = {**asdict(request), "token": self.server.new_item_token, "request_id": draft,
+                          "capture_key": key, "words": words}
+                status, _, reply = self.held_http("POST", review_page.NEW_ITEM_PATH, json.dumps(fields).encode(),
+                                                  headers=headers)
+                self.assertEqual(status, 200, reply)
+                attachment = self.request(review_page.ATTACHMENT_PATH + "?" + urlencode(
+                    {"key": reply["key"], "id": review_submissions.PAGE_SCREENSHOT.id}))
+                self.assertEqual(attachment, HttpReply(200, "image/png", image))
+        self.assertEqual(len(cache.get().records), 2)
+        self.assertCountEqual([record.question for record in investigation.records(request.recipient_id)],
+                              [f"{words}\n\n{new_item_dialog.MOCKUP_FIRST}"
+                               for words in ("The menu overlaps.", "The header overlaps.")])
+
     def test_send_binds_the_capture_before_the_browser_leaves(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
 
@@ -6659,14 +6766,28 @@ addEventListener('DOMContentLoaded', async () => {
         request = {"token": self.server.new_item_token, "kind": "scheduled", "page": "list",
                    "page_recipient": "producer", "recipient_id": keeper.id, "request_id": "s1-" + uuid4().hex}
         headers = {send_hold.HOLD_HEADER: "1"}
+        stale = json.dumps({**request, "token": "expired", "words": "Check. Start 2099-01-01T12:00Z."}).encode()
+        status, _, error = self.held_http("POST", review_page.NEW_ITEM_PATH, stale, headers=headers)
+        self.assertEqual((status, error.get("code")), (403, "stale_token"))
+        self.assertEqual(self.hold_states(), [])
         for words in ("Check. Start 2000-01-01T12:00Z.", "Check. Start 2099-01-01T12:00Z. Repeat hourly."):
             body = json.dumps({**request, "words": words}).encode()
             direct = self.new_item_http(body, finished=True)
             self.assertEqual(direct.status, 400, direct.body)
             for path in (review_page.NEW_ITEM_PATH, new_item_dialog.NEW_ITEM_PATH):
                 status, _, fields = self.held_http("POST", path, body, headers=headers)
-                self.assertEqual((status, fields), (400, {"reason": json.loads(direct.body)["error"]}))
-        self.assertEqual(self.hold_states(), [])
+                self.assertEqual(status, 202, fields)
+                endpoint = f"{send_hold.HOLD_PATH}/{fields['hold']}"
+                saved = self.server.store_folder / send_hold.HOLD_FOLDER / f"{fields['hold']}.json"
+                pending = cast(send_hold.PendingFile, json.loads(saved.read_bytes()))
+                self.assertEqual(base64.b64decode(pending["body"]), body)
+                self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+                status, _, result = self.held_http("GET", endpoint)
+                self.assertEqual((status, result), (400, json.loads(direct.body)))
+                for confirmation in range(2):
+                    self.assertEqual(self.held_http("POST", endpoint + "/confirm")[0], 200, confirmation)
+                self.assertEqual(self.held_http("GET", endpoint)[0], 404)
+        self.assertCountEqual(self.hold_states(), ["released", "released"] + ["confirmed"] * 4)
         body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
         saved = self.new_item_http(body, finished=True)
         self.assertEqual(saved.status, 200, saved.body)
@@ -7263,13 +7384,15 @@ addEventListener('DOMContentLoaded', async () => {
                                           requested_by: list_records.ListRequester,
                                           new_item_draft_id: review_submissions.ListDraftOrigin,
                                           assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy,
+                                          assignment_notices: the_list.AssignmentNotices,
                                           before_save: Callable[[int], None] | None) -> list_records.ListItem:
                 if not intervening:
                     other = add(keeper, "Intervening item", owner=owner, source=source, changes={})
                     intervening.append(other.id)
                 return add(keeper, title, owner=owner, source=source, changes=changes,
                            requested_by=requested_by,
-                           new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save)
+                           new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy,
+                           assignment_notices=assignment_notices, before_save=before_save)
 
             with self.subTest(allocation="intervening item"):
                 draft = "s1-" + uuid4().hex

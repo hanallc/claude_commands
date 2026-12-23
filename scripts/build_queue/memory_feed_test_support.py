@@ -11,6 +11,7 @@ import json
 import io
 import os
 import re
+from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import redirect_stderr
 from dataclasses import dataclass, replace
@@ -44,7 +45,7 @@ from scripts.build_queue.scope_activity import (
     RunningServiceJob, LiveBuildRun, NoLiveBuildRun, ScopeProcess, ScopeProcesses,
 )
 from scripts.lint import test_memory_admit as memory_tests
-from scripts.lib import atomic_file, conf, process_start, test_hang_guard
+from scripts.lib import atomic_file, background_read, conf, process_start, test_hang_guard
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.review_links import console_theme
@@ -76,6 +77,7 @@ FIXTURE_GUEST_START_LIMIT = execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SEC
 
 
 FIXTURE_GUEST_CPU_NOT_REPORTED = CpuNotReported()
+DEFAULT_GATE_WAIT = admission_records.NeedsMemory()
 
 
 UNIT_LABELS_FOR = unit_labels.unit_labels_for
@@ -295,6 +297,18 @@ class MemoryFeedFixture(unittest.TestCase):
                                                return_value={"read_at": READ_AT.timestamp(), "zone": "UTC", "jobs": []}))
         _ = self.enterContext(mock.patch.object(scheduled_runs, "start_refresh",
                                                side_effect=self.finished_schedule_refresh))
+        _ = self.enterContext(mock.patch.object(background_read, "start", new=self.finished_read))
+        # A page stays open in each test that does not read the real mark.
+        _ = self.enterContext(mock.patch.object(memory_feed, "viewer_present", return_value=True))
+
+    @staticmethod
+    def finished_read[T](read: Callable[[], T], _name: str) -> Future[T]:
+        future: Future[T] = Future()
+        try:
+            future.set_result(read())
+        except Exception as error:
+            future.set_exception(error)
+        return future
 
     @staticmethod
     def finished_schedule_refresh(reader: scheduled_runs.ScheduledRuns,
@@ -327,11 +341,12 @@ class MemoryFeedFixture(unittest.TestCase):
 
     def placement_wait_page(self, folder: str,
                             candidates: tuple[placement.CandidateEligibility, ...], *,
+                            reason: admission_records.WaitingStepReason = DEFAULT_GATE_WAIT,
                             selection: placement.GateTargets | None = None,
                             remote: tuple[str, ...] = ()) -> memory_feed.MemoryPage:
         base = captured_reading()
         waiter = GatePlacementWaiter(8100, "gate-session", "fixture gate", "gate", folder,
-            base.explanation.now - 30, admission_records.GIB, admission_records.NeedsMemory(),
+            base.explanation.now - 30, admission_records.GIB, reason,
             job=StepJob("gate"), placement_candidates=candidates, gate_targets=selection, placement_targets=remote)
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(replace(base, view=replace(base.view, waiting=(waiter,))))):
             return memory_feed.reading()
@@ -1142,11 +1157,17 @@ process.stdout.write(JSON.stringify({
               mock.patch.object(build_targets, "step_policy", return_value=policy)):
             return memory_feed.reading()
 
-    def mac_wait_during_local_pressure_page(self) -> memory_feed.MemoryPage:
+    def mac_wait_during_local_pressure_page(self, *, token_first: bool = False) -> memory_feed.MemoryPage:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
 
         with PlacementFixture() as fixture:
+            if token_first:
+                first = fixture.request(since=fixture.clock.now() - 5)
+                grant = only_admitted(fixture.server.handle_request(first))
+                fixture.allow_next_start()
+                _ = fixture.server.handle_request(wire.TokenWaitRequest("token-wait", grant.reservation))
+                _ = fixture.server.handle_request(replace(first, episode="token-wait-reconnect"))
             fixture.hold_starts()
             step = placement_request(fixture)
             _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))

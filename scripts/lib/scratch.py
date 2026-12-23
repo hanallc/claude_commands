@@ -2241,8 +2241,6 @@ class _SweepGitWork(Protocol):
 class _SweepRemoval(Protocol):
     """Use the sweep's saved-work check."""
     @property
-    def GIT_DEPTH(self) -> int: ...
-    @property
     def GIT_TIMEOUT_SECONDS(self) -> float: ...
     def git_work(self, path: Path, *, verified_repos: tuple[Path, ...]) -> _GitWorkAssessment: ...
     @property
@@ -2661,14 +2659,14 @@ def check_removal_work(path: Path, request: TaskRemoval | SelectedCopyRemoval | 
             if tree is None:
                 work = sweep.git_work(path, verified_repos=verified_repos)
                 return RemovalWorkSaved() if work.name == "SAVED" else KeptFolder(path, work.value)
-            for repo in _checked_repos(path, tree, sweep.GIT_DEPTH, ()):
+            for repo in _checked_repos(path, tree, RepositoryDepth.ALL, ()):
                 if repo not in verified_repos:
                     with _open_review_folder(repo) as checkout:
                         if checkout is None:
                             return KeptFolder(path, f"{repo}: no checked checkout")
                         if not _expired_checked_repo_is_saved(checkout, sweep.GIT_TIMEOUT_SECONDS):
                             return KeptFolder(path, sweep.GitWork.UNSAVED.value)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (OSError, RecursionError, ValueError, subprocess.TimeoutExpired) as error:
         return KeptFolder(path, f"cannot inspect saved work: {error}")
     return RemovalWorkSaved()
 
@@ -3409,11 +3407,18 @@ def _run_git(cwd: Path, arguments: tuple[str, ...], *, input: str | None = None,
                           errors="surrogateescape", check=False, env=_git_read_environment(), timeout=timeout)
 
 
+class RepositoryDepth(Enum):
+    ALL = "all"
+
+
 def repos(path: Path, *, scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT) -> list[Path]:
     """Find repositories to the configured depth. Exclude configured folder names and symbolic links."""
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    depth, skipped = scratch_settings.whole("repo_depth"), scratch_settings.words("repo_skip")
+    return _find_repos(path, scratch_settings.whole("repo_depth"), scratch_settings.words("repo_skip"))
+
+
+def _find_repos(path: Path, depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
     with _open_review_folder(path) as tree:
         if tree is not None:
             return _checked_repos(path, tree, depth, skipped)
@@ -3421,34 +3426,69 @@ def repos(path: Path, *, scratch_settings: conf.ConfigRead | UseConfiguredValue 
 
 
 def _checked_repos(path: Path, tree: build_folders.AuthorizedRemovalParent,
-                   depth: int, skipped: tuple[str, ...]) -> list[Path]:
+                   depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
     if tree.contains(".git"):
         return [path]
     found: list[Path] = []
     if depth:
+        remaining = depth - 1 if isinstance(depth, int) else depth
         for name in sorted(os.listdir(tree.directory)):
             if name in skipped:
                 continue
             info = tree.check_entry(name)
             if stat.S_ISDIR(info.st_mode):
                 with tree.open_child(name, info) as child:
-                    found.extend(_checked_repos(path / name, child, depth - 1, skipped))
+                    found.extend(_checked_repos(path / name, child, remaining, skipped))
     return found
 
 
-def _repos(path: Path, depth: int, skipped: tuple[str, ...]) -> list[Path]:
-    if os.path.lexists(path / ".git"):
-        return [path]
-    if depth == 0:
-        return []
-    found: list[Path] = []
+@contextmanager
+def open_repository_folder(folder: Path) -> Generator[int]:
+    """Refuse a link that replaced a folder after the parent scan."""
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        entries = sorted(path.iterdir())
-    except OSError:
-        return []
-    for entry in entries:
-        if entry.name not in skipped and entry.is_dir() and not entry.is_symlink():
-            found.extend(_repos(entry, depth - 1, skipped))
+        yield directory
+    finally:
+        os.close(directory)
+
+
+def _repos(path: Path, depth: int | RepositoryDepth, skipped: tuple[str, ...]) -> list[Path]:
+    found: list[Path] = []
+    pending = [(path, depth)]
+    while pending:
+        folder, limit = pending.pop()
+        try:
+            location = folder
+            if folder == path:
+                # Only the caller's top path can name a folder through a link.
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    try:
+                        location = path.resolve(strict=True)
+                    except (FileNotFoundError, NotADirectoryError):
+                        return []
+                    info = location.stat()
+                if not stat.S_ISDIR(info.st_mode):
+                    return []
+            with open_repository_folder(location) as directory:
+                try:
+                    _ = os.lstat(".git", dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+                else:
+                    found.append(folder)
+                    continue
+                if limit == 0:
+                    continue
+                remaining = limit - 1 if isinstance(limit, int) else limit
+                with os.scandir(directory) as entries:
+                    children = [folder / entry.name for entry in entries
+                                if entry.name not in skipped and entry.is_dir(follow_symlinks=False)]
+        except OSError:
+            if depth is RepositoryDepth.ALL:
+                raise
+            continue
+        pending.extend((child, remaining) for child in sorted(children, reverse=True))
     return found
 
 
@@ -3733,7 +3773,8 @@ def _read_advertisements(root: Path, repo: Path, remotes: list[str], timeout: in
     return AdvertisedIds(frozenset(ids))
 
 
-def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds) -> RemovalWorkSaved | RemotePublicationUnproven:
+def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds, tips: tuple[str, ...],
+                             ) -> RemovalWorkSaved | RemotePublicationUnproven:
     """Check current refs against advertised IDs that exist locally."""
     object_ids = sorted(advertised.ids)
     objects = _git(repo, "cat-file", "--batch-check=%(objecttype)", input="".join(f"{oid}\n" for oid in object_ids))
@@ -3749,7 +3790,7 @@ def _work_at_advertised_tips(repo: Path, advertised: AdvertisedIds) -> RemovalWo
             missing = True
         else:
             return RemotePublicationUnproven("git cannot check which advertised objects exist locally")
-    remaining = _git(repo, "rev-list", "-n1", "HEAD", "--branches", "--tags", "--stdin", input="".join(excluded))
+    remaining = _git(repo, "rev-list", "-n1", *tips, "--stdin", input="".join(excluded))
     if remaining.returncode:
         return RemotePublicationUnproven("git cannot check its commits against the advertised tips")
     if not remaining.stdout.strip():
@@ -3771,11 +3812,18 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
 
     with (_open_review_folder(repo) if checked is None else nullcontext(checked)) as tree:
         if tree is None:
-            linked = (repo / ".git").is_file()
+            git_file = (repo / ".git").is_file()
             record = copy_record.read_record(repo / copy_record.RECORD)
         else:
-            linked = stat.S_ISREG(tree.check_entry(".git").st_mode)
+            git_file = stat.S_ISREG(tree.check_entry(".git").st_mode)
             record = read_checked_task_record(tree, copy_record.RECORD)
+    linked = False
+    if git_file:
+        locations = query("rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+        paths = locations.stdout.splitlines()
+        if locations.returncode or len(paths) != 2 or not all(os.path.isabs(path) for path in paths):
+            return RepositoryWorkKept("git cannot identify the checkout directories")
+        linked = paths[0] != paths[1]
     status = query("status", "--porcelain", "--untracked-files=normal")
     if status.returncode:
         return RepositoryWorkKept(f"git cannot read it ({(status.stderr.strip().splitlines() or ['no message'])[0]})")
@@ -3790,8 +3838,19 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
     if changes:
         return RepositoryWorkKept("it has uncommitted changes")
     head = query("rev-parse", "--verify", "--quiet", "HEAD")
+    tips: tuple[str, ...] = ("HEAD",)
     if head.returncode:
-        return RemovalWorkSaved()
+        if head.returncode != 1 or head.stderr:
+            return RepositoryWorkKept("git cannot read HEAD")
+        if linked:
+            return RemovalWorkSaved()
+        # An unborn HEAD can coexist with saved refs. Git warns when it skips a damaged ref.
+        refs = query("for-each-ref", "--format=%(refname)", "refs/heads", "refs/tags", "refs/stash")
+        if refs.returncode or refs.stderr:
+            return RepositoryWorkKept("git cannot read the local refs")
+        if not refs.stdout:
+            return RemovalWorkSaved()
+        tips = ()
     if not linked and not query("rev-parse", "--verify", "--quiet", "refs/stash").returncode:
         return RepositoryWorkKept("it has a stash")
     remotes: list[str] = []
@@ -3802,10 +3861,13 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
         remotes = configured.stdout.splitlines()
         if not remotes:
             return RepositoryWorkKept("it has commits and no remote")
-    tips = ("HEAD", "--not", "--branches", "--remotes") if linked else ("HEAD", "--branches", "--tags", "--not", "--remotes")
-    unpushed = query("rev-list", "-n1", *tips)
+        tips += ("--branches", "--tags")
+    saved = ("--branches", "--remotes") if linked else ("--remotes",)
+    # Git reads tips in order. Only the exclusions may have missing objects.
+    unpushed = query("rev-list", "-n1", *tips, "--not", "--ignore-missing", *saved)
     if unpushed.returncode:
-        return RepositoryWorkKept("git cannot list its commits")
+        detail = (unpushed.stderr.strip().splitlines() or ["no message"])[0]
+        return RepositoryWorkKept(f"git cannot list its commits ({detail})")
     if not unpushed.stdout.strip():
         return RemovalWorkSaved()
     if remotes:
@@ -3814,7 +3876,7 @@ def _repo_problem(repo: Path, *, publication: PublicationCheck,
         advertised = publication.read(repo, remotes)
         if not isinstance(advertised, AdvertisedIds):
             return advertised
-        return _work_at_advertised_tips(repo, advertised)
+        return _work_at_advertised_tips(repo, advertised, tips)
     return RepositoryWorkKept("it has commits that are on no remote")
 
 def checked_repository_problem(tree: build_folders.AuthorizedRemovalParent) -> str | None:
@@ -3833,8 +3895,8 @@ def repo_problem(repo: Path) -> str | None:
 def _removal_work(path: Path, scratch_settings: conf.ConfigRead, *,
                   publication: PublicationCheck) -> RemovalWorkSaved | KeptFolder:
     try:
-        repositories = tuple(repos(path, scratch_settings=scratch_settings))
-    except (OSError, ValueError) as error:
+        repositories = tuple(_find_repos(path, RepositoryDepth.ALL, scratch_settings.words("repo_skip")))
+    except (OSError, RecursionError, ValueError) as error:
         return KeptFolder(path, f"cannot inspect source: {error}")
     for repo in repositories:
         try:

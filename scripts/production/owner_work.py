@@ -10,6 +10,7 @@ from scripts.lib.user_zone import user_zone
 from scripts.production import list_records, queue_order, readiness, record_store, staff, the_list, work_read
 from scripts.production.list_records import AllItems, ItemMark, ListItem, ListSummary
 from scripts.production.work_read import NoPlace, WorkAction, WorkCase, WorkRow
+from scripts.style.style_item import style_item_numbers
 
 
 @dataclass(frozen=True)
@@ -51,20 +52,22 @@ def read_many(owners: Collection[staff.StaffId], *, keeper: staff.StaffId | AllI
         items: list[ListSummary] = the_list.display_projected_list_records(
             lambda row: row.summary, lambda source, item, _: the_list.list_summary(source, item),
             only_keeper=keeper, require_current=True)
-    return _from_items(owners, work_read.prepare(items), the_list.now(), user_zone())
+    return _from_items(owners, items, work_read.prepare(items), the_list.now(), user_zone())
 
 
-def _from_items(owners: Collection[staff.StaffId], work: work_read.WorkList[ListSummary],
-                now: datetime, zone: tzinfo) -> OwnerWork:
+def _from_items(owners: Collection[staff.StaffId], items: Sequence[ListSummary],
+                work: work_read.WorkList[ListSummary], now: datetime, zone: tzinfo) -> OwnerWork:
+    style_items = style_item_numbers(items)
     results: dict[staff.StaffId, tuple[WorkRow[ListSummary], ...] | UnreadableOrder] = {}
     for owner in owners:
+        style = style_items.get(owner, frozenset[int]())
         try:
             order = queue_order.read(owner)
         except (OSError, ValueError, RecursionError) as error:
-            rows = work_read.owner_rows(owner, work, order=(), now=now, zone=zone)
+            rows = work_read.owner_rows(owner, work, order=(), now=now, zone=zone, style_items=style)
             results[owner] = UnreadableOrder(error, rows)
         else:
-            results[owner] = work_read.owner_rows(owner, work, order=order, now=now, zone=zone)
+            results[owner] = work_read.owner_rows(owner, work, order=order, now=now, zone=zone, style_items=style)
     return OwnerWork(results, work.open_owners)
 
 
@@ -95,7 +98,7 @@ def queued_work(items: Sequence[ListSummary], now: datetime, zone: tzinfo, *,
               if any(row.state is list_records.ItemState.QUEUED and row.kind is not list_records.ItemType.PLAN
                      for row in rows)}
     queued: dict[str, QueuedWork] = {}
-    for group in _from_items(owners, work, now, zone).by_owner.values():
+    for group in _from_items(owners, items, work, now, zone).by_owner.values():
         rows = group.rows if isinstance(group, UnreadableOrder) else group
         for row in rows:
             if isinstance(row.place, int):

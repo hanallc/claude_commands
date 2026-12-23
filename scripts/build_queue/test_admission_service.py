@@ -678,6 +678,37 @@ class PlacementStatusTests(unittest.TestCase):
                 self.assertEqual(repeated.eligibility[0].eligibility,
                                  placement.EvidenceNeeded("provider evidence expired"))
 
+    def test_a_natedev_reading_lives_two_waiting_passes_and_a_new_hold_still_stops_the_start(self) -> None:
+        from scripts.build_queue.placement_test_support import (
+            PlacementFixture, local_candidate, placement_request, publish_candidate,
+        )
+
+        # The next natedev reading starts one waiting pass after the last one ends, so a pass can see an older reading.
+        for passes, held in ((1.5, False), (1.5, True), (2.5, False)):
+            with (self.subTest(passes=passes, held=held), mock.patch.object(store, "host_name", return_value="natedev"),
+                    PlacementFixture() as fixture):
+                fixture.server.background_local_evidence = True
+                request = placement_request(fixture)
+                request = replace(request, constraints=replace(request.constraints, candidates=(local_candidate(fixture),)))
+                _ = publish_candidate(fixture, request)
+                fixture.clock.advance(passes * records.read_memory_config().waiting_pass_seconds)
+                if held:
+                    # The reading is older than the hold and still allows a start.
+                    directory = fixture.root / "holders"
+                    directory.mkdir()
+                    _ = (directory / "fps").write_text(json.dumps({"holder": "fps", "since": "2026-11-15T12:00:00+00:00",
+                        "for": "Phase 3 timing", "release_eta": "unknown", "keep": []}))
+                reply, = fixture.connect(request).replies()
+                self.assertEqual(request.episode in fixture.server.reservations, passes < 2 and not held)
+                if held:
+                    assert isinstance(reply, wire.PlacementWait), reply
+                    self.assertEqual(reply.eligibility[0].eligibility, placement.AllowedHost())
+                    self.assertEqual(fixture.server.local_holds[request.episode], records.HomeHeld("fps", "Phase 3 timing"))
+                elif passes < 2:
+                    self.assertIsInstance(reply, wire.LocalPlacementGranted)
+                else:
+                    self.assertIsInstance(reply, wire.PlacementWait)
+
     def test_placement_waits_for_the_preferred_mac_linux_reading(self) -> None:
         from scripts.build_queue.placement_test_support import (
             PlacementFixture, local_candidate, mac_linux_candidate, mac_linux_fixture, placement_request, publish_candidate,
@@ -6179,6 +6210,65 @@ class ProcessRunEvidenceTests(unittest.TestCase):
                 self.assertEqual(actual[88], actual[17])
 
 
+class PassReadTests(unittest.TestCase):
+    def test_a_source_folder_resolves_once_per_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            link = root / "link"
+            for name in ("first", "second"):
+                (root / name).mkdir()
+            link.symlink_to(root / "first")
+            one_pass = service.ProviderConfiguration()
+            self.assertEqual(one_pass.source_folder(str(link)), str(root / "first"))
+            link.unlink()
+            link.symlink_to(root / "second")
+            self.assertEqual(one_pass.source_folder(str(link)), str(root / "first"))
+            self.assertEqual(service.ProviderConfiguration().source_folder(str(link)), str(root / "second"))
+
+    def test_mac_claims_are_read_once_per_pass_and_a_failed_read_stays_a_failure(self) -> None:
+        from scripts.mac_test import claim_state
+
+        for result in ((), claim_state.StateReadError("private claims")):
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as raw:
+                paths = claim_state.StatePaths(Path(raw))
+                with (mock.patch.object(claim_state, "state_paths", return_value=paths) as state_paths,
+                      mock.patch.object(claim_state, "read_claims", side_effect=[result, ()]) as read):
+                    one_pass = service.ProviderConfiguration()
+                    for _ in range(2):
+                        if isinstance(result, tuple):
+                            self.assertEqual(one_pass.current_mac_claims("mac"), (paths, ()))
+                        else:
+                            with self.assertRaises(claim_state.StateReadError):
+                                _ = one_pass.current_mac_claims("mac")
+                    read.assert_called_once_with(paths)
+                    state_paths.assert_called_once_with("")
+                    self.assertEqual(service.ProviderConfiguration().current_mac_claims("mac"), (paths, ()))
+
+    def test_a_sample_is_read_again_only_after_a_writer_replaced_it(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            sidecar = Path(raw) / "run.json"
+            loaded: list[Path] = []
+
+            def load(path: Path) -> progress.ProgressCounter | progress.NoCounter:
+                loaded.append(path)
+                return progress.read_counter(path)
+
+            samples = service.SampleReader(lambda path: progress.progress_path(path, "json"), load)
+            for _ in range(2):
+                self.assertEqual(samples.read(sidecar), progress.NoCounter())
+            self.assertEqual(len(loaded), 2)
+            for done in (10, 20):
+                counter = progress.ProgressCounter("build:1", done, 100)
+                progress.publish_counter(sidecar, counter)
+                loaded.clear()
+                for _ in range(2):
+                    self.assertEqual(samples.read(sidecar), counter)
+                    samples.end_reading()
+                self.assertEqual(loaded, [sidecar])
+            samples.end_reading()
+            self.assertEqual(samples.kept, {})
+
+
 class ReplyPublicationTests(unittest.TestCase):
     def test_a_move_publishes_order_at_once_and_updates_reasons_on_the_next_pass(self) -> None:
         with AdmissionFixture() as fixture:
@@ -6666,19 +6756,79 @@ class ReplyPublicationTests(unittest.TestCase):
             path = fixture.state_dir / queue_snapshot.VIEW_NAME
             for running, waiting, gap in ((30, 3, 0.25), (3, 30, 0.25), (3, 2, 30)):
                 fixture.configure(running_pass_seconds=running, waiting_pass_seconds=waiting, min_pass_gap_seconds=gap)
-                fixture.clock.advance(1)
+                fixture.clock.advance(running + waiting)
                 with mock.patch.object(queue_snapshot, "write_view_snapshot", wraps=queue_snapshot.write_view_snapshot) as write:
                     _ = server.run_pass()
                 reply, = server.handle_request(wire.ViewRequest())
                 assert isinstance(reply, wire.ViewReply)
                 saved = cast(dict[str, object], json.loads(path.read_text()))
                 self.assertEqual(saved["written_at"], fixture.clock.now())
-                fresh_until = fixture.clock.now() + max(running, waiting, gap)
+                fresh_until = fixture.clock.now() + max(running, waiting, gap) + waiting
                 write.assert_called_once_with(fixture.state_dir, fixture.clock.now(), fresh_until, server.reply_bytes(reply))
                 self.assertEqual(saved["fresh_until"], fresh_until)
                 self.assertEqual(saved["reply"], wire.encode_reply(reply))
                 self.assertEqual(queue_snapshot.read_view_snapshot(fixture.state_dir),
                                  queue_snapshot.PublishedView(fixture.clock.now(), fresh_until, reply.reading))
+
+    def test_a_state_too_soon_after_a_write_reaches_both_files_at_the_end_of_the_interval(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.configure(running_pass_seconds=30, waiting_pass_seconds=4, min_pass_gap_seconds=0)
+            server = fixture.server
+            server.writes_files_each_pass = False
+            fixture.clock.advance(4)
+
+            request = fixture.request(need=GIB)
+
+            def saved() -> tuple[int, int]:
+                recorded = queue_snapshot.read_queue_snapshot(fixture.state_dir)
+                assert isinstance(recorded, queue_snapshot.QueueSnapshot)
+                view = queue_snapshot.read_view_snapshot(fixture.state_dir)
+                return (sum(step.pid == request.owner.pid for step in view.reading.view.running),
+                        len(recorded.inputs.reservations))
+
+            _ = server.run_pass()
+            self.assertEqual(saved(), (0, 0))
+            with (mock.patch.object(queue_snapshot, "write_view_snapshot", wraps=queue_snapshot.write_view_snapshot) as view_write,
+                  mock.patch.object(queue_snapshot, "write_queue_snapshot", wraps=queue_snapshot.write_queue_snapshot) as queue_write,
+                  mock.patch.object(wire, "encode_reply", wraps=wire.encode_reply) as encode):
+                _ = server.handle_request(request)
+                self.assertIn(request.episode, server.reservations)
+                for _ in range(3):
+                    fixture.clock.advance(1)
+                    _ = server.run_pass()
+                published_at = fixture.clock.now()
+                self.assertEqual(saved(), (0, 0))
+                self.assertEqual((view_write.call_count, queue_write.call_count, encode.call_count), (0, 0, 0))
+                # A view request reads the newest state, not the file.
+                reply, = server.handle_request(wire.ViewRequest())
+                assert isinstance(reply, wire.ViewReply)
+                self.assertIn(request.owner.pid, [step.pid for step in reply.reading.view.running])
+                fixture.clock.advance(1)
+                server.run_once()
+                self.assertEqual(saved(), (1, 1))
+                self.assertEqual((view_write.call_count, queue_write.call_count), (1, 1))
+            view = queue_snapshot.read_view_snapshot(fixture.state_dir)
+            self.assertEqual((view.written_at, view.fresh_until), (published_at, published_at + 34))
+
+    def test_a_stop_writes_the_last_state_before_the_interval_ends(self) -> None:
+        with AdmissionFixture() as fixture:
+            server = fixture.server
+            server.writes_files_each_pass = False
+            fixture.clock.advance(60)
+            _ = server.run_pass()
+            request = fixture.request(need=GIB)
+            _ = server.handle_request(request)
+            _ = server.run_pass()
+
+            def running() -> set[int | records.PidNotRecorded]:
+                return {step.pid for step in queue_snapshot.read_view_snapshot(fixture.state_dir).reading.view.running}
+
+            self.assertNotIn(request.owner.pid, running())
+            server.close()
+            self.assertIn(request.owner.pid, running())
+            recorded = queue_snapshot.read_queue_snapshot(fixture.state_dir)
+            assert isinstance(recorded, queue_snapshot.QueueSnapshot)
+            self.assertEqual(len(recorded.inputs.reservations), 1)
 
     def test_next_loop_pass_publishes_consumed_guest_permission(self) -> None:
         from scripts.build_queue.placement_test_support import (
@@ -11015,7 +11165,7 @@ class RoomAndSlotTests(unittest.TestCase):
 
     def test_a_held_head_keeps_one_cause_in_the_wait_line_view_and_client(self) -> None:
         for hold, client_reason in (
-            ("pressure", "memory pressure"),
+            ("pressure", "memory pressure on natedev"),
             ("spacing", "another step just started; the queue waits a few seconds between starts"),
             ("memory", "memory on natedev"),
             ("expired", "estimate expired"),
@@ -13379,8 +13529,10 @@ class ServiceTests(unittest.TestCase):
                                                         policy)
             self.assertEqual(queue_snapshot.read_queue_snapshot(fixture.state_dir), previous)
             self.assertFalse((fixture.state_dir / "queue.json.tmp").exists())
-            with mock.patch.object(queue_snapshot, "write_queue_snapshot", side_effect=OSError("snapshot unavailable")):
+            with mock.patch.object(queue_snapshot, "write_queue_snapshot", side_effect=OSError("snapshot unavailable")) as write:
+                fixture.clock.advance(records.read_memory_config().waiting_pass_seconds)
                 _ = fixture.server.run_pass()
+            write.assert_called_once()
             self.assertEqual(queue_snapshot.read_queue_snapshot(fixture.state_dir), previous)
 
     def test_snapshot_accepts_unowned_memory_without_a_reservation(self) -> None:
@@ -14188,7 +14340,7 @@ class ServiceTests(unittest.TestCase):
                             self.assertIn("this build is the queue head", output.getvalue())
                         else:
                             self.assertEqual(waits[-1].snapshot.head_need, 0)
-                            self.assertIn("reason: behind ordinary: nextest, which waits for memory pressure",
+                            self.assertIn("reason: behind ordinary: nextest, which waits for memory pressure on natedev",
                                           output.getvalue().split("; "))
                             self.assertNotIn("this build is the queue head", output.getvalue())
                 fixture.free((20 if owner_name == "continuation" else 60) * GIB)

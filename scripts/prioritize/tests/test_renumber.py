@@ -507,6 +507,34 @@ class RenumberTests(unittest.TestCase):
             plan.needs_prioritization[0].problems,
         )
 
+    def test_dependency_chain_problems_do_not_depend_on_read_order(self) -> None:
+        for root, middle, last in (("a", "b", "c"), ("c", "b", "a")):
+            with self.subTest(root=root, last=last):
+                for name, target in ((root, "missing"), (middle, root), (last, middle)):
+                    _ = self.fixture.add(f"{name}.md", issue_text(extra_frontmatter=f'depends_on: ["[[{target}]]"]'))
+                _ = self.fixture.add("both.md", issue_text(
+                    extra_frontmatter=f'depends_on: ["[[{root}]]", "[[missing]]"]'
+                ))
+                _ = self.fixture.add("valid.md", issue_text())
+                _ = self.fixture.add("unrelated.md", issue_text())
+
+                plan = renumber.build_plan(self.fixture.scope)
+
+                self.assertEqual(
+                    {issue.source.path.stem: issue.assigned_rank for issue in plan.valid_open},
+                    {"unrelated": 1, "valid": 2},
+                )
+                self.assertEqual(
+                    {issue.source.path.stem: (issue.assigned_rank, issue.problems)
+                     for issue in plan.needs_prioritization},
+                    {
+                        root: (None, ["depends_on issue not found: [[missing]]"]),
+                        middle: (None, [f"depends_on open issue needs prioritization: [[{root}]]"]),
+                        last: (None, [f"depends_on open issue needs prioritization: [[{middle}]]"]),
+                        "both": (None, ["depends_on issue not found: [[missing]]"]),
+                    },
+                )
+
     def test_open_dependency_cycle_prevents_ranking(self) -> None:
         _ = self.fixture.add(
             "first.md", issue_text(extra_frontmatter='depends_on: ["[[second]]"]')

@@ -785,15 +785,17 @@ sweep_after_step test-step
 
 
 class BuildAdmissionTests(unittest.TestCase):
-    def clippy_capture(self, root: Path, command: str, config_text: str) -> subprocess.CompletedProcess[str]:
+    def clippy_capture(self, root: Path, command: str, config_text: str, *,
+                       pool: str = "cargo-pool") -> subprocess.CompletedProcess[str]:
         cargo = root / "cargo"
         _ = cargo.write_text('''#!/bin/sh
 printf '%s\\n' "$@" > "$TMPDIR/cargo-argv"
 printf '%s\\n' "${CARGO_MAKEFLAGS-absent}" "${MAKEFLAGS-absent}" "${MFLAGS-absent}" > "$TMPDIR/cargo-pool"
+printf '%s' "${MOLD_JOBS-absent}" > "$TMPDIR/mold-jobs"
 ''')
         cargo.chmod(0o755)
         config = root / "lint.conf"
-        _ = config.write_text("clippy=on\n[clippy]\n" + config_text)
+        _ = config.write_text("clippy=on\ndoc=on\n[clippy]\n" + config_text)
         shell = '''
 buildlog_step_compiles() { return 1; }
 buildlog_begin() { BUILDLOG_START="" BUILDLOG_PEAK=""; }
@@ -806,8 +808,19 @@ sweep_after_step() { :; }
             "PATH": str(root) + os.pathsep + os.environ["PATH"],
             "LINT_CONFIG_READER": str(LINT_CONFIG_READER), "CONF_DIR": str(config.parent),
             "LINT_INVOKE_SOURCED": "", "BUILDLOG_MEM_RESERVATION": "",
-            "CARGO_MAKEFLAGS": "cargo-pool", "MAKEFLAGS": "make-pool", "MFLAGS": "m-pool",
+            "CARGO_MAKEFLAGS": pool, "MOLD_JOBS": "4", "MAKEFLAGS": "make-pool", "MFLAGS": "m-pool",
         })
+
+    def test_only_a_run_in_a_shared_pool_links_one_program_at_a_time(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for pool, jobs in (("--jobserver-auth=fifo:" + str(root / "pool"), "1"), ("--jobserver-auth=3,4", "absent")):
+                with self.subTest(pool=pool):
+                    # A child process reads the value, as mold does.
+                    result = self.run_invoke(root, "\"$BASH\" -c 'printf %s \"${MOLD_JOBS-absent}\"'", [], environment={
+                        "LINT_CONFIG_READER": str(LINT_CONFIG_READER), "LINT_INVOKE_SOURCED": "",
+                        "CARGO_MAKEFLAGS": pool})
+                    self.assertEqual((result.returncode, result.stdout), (0, jobs), result.stderr)
 
     def test_clippy_fix_uses_configured_jobs_and_plain_clippy_keeps_the_pool(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -833,6 +846,13 @@ sweep_after_step() { :; }
             self.assertEqual((root / "cargo-argv").read_text().splitlines(), ["clippy", *scope, *lints])
             self.assertEqual((root / "cargo-pool").read_text().splitlines(),
                              ["cargo-pool", "make-pool", "m-pool"])
+            for command, verb in (("invoke_clippy_fix", "clippy"), ("invoke_doc", "doc")):
+                with self.subTest(command=command):
+                    result = self.clippy_capture(root, command, "", pool=f"--jobserver-auth=fifo:{root}/pool")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((root / "cargo-argv").read_text().splitlines()[0], verb)
+                    self.assertEqual((root / "cargo-pool").read_text().splitlines(), ["absent"] * 3)
+                    self.assertEqual((root / "mold-jobs").read_text(), "1")
 
     def test_clippy_fix_warns_once_for_invalid_jobs_and_uses_eight(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

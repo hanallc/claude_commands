@@ -953,19 +953,22 @@ _dispatch_reads: ContextVar[DispatchReads | ReadDispatches] = ContextVar("dispat
 
 @contextmanager
 def dispatch_reads(record: staff.StaffSnapshot, runs: Iterable[Path], *,
-                   expected_states: Collection[Path] = ()) -> Generator[DispatchReads]:
+                   expected_states: Collection[Path] = (),
+                   read: Callable[[Path], dict[str, object]] | None = None) -> Generator[DispatchReads]:
     """Share history reads within one command, without retaining them afterward."""
     states: dict[Path, dict[str, object] | DispatchHistoryUnknown] = {}
     for run in runs:
         path = run / unit_runs.STATE_FILE
         try:
-            state = pass_recorder.json_object(path.read_text(encoding="utf-8"))
+            state = read(run) if read is not None else pass_recorder.json_object(path.read_text(encoding="utf-8"))
             states[path] = (DispatchHistoryUnknown(f"{path}: invalid recorder state") if state is None else state)
         except FileNotFoundError as error:
             if path in expected_states or path.is_symlink():
                 states[path] = DispatchHistoryUnknown(str(error))
         except (OSError, UnicodeError) as error:
             states[path] = DispatchHistoryUnknown(f"{path}: {error}")
+        except ValueError as error:
+            states[path] = DispatchHistoryUnknown(str(error))
     reads = DispatchReads(record, states, {})
     token = _dispatch_reads.set(reads)
     try:
@@ -7483,13 +7486,27 @@ def _start_external_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
     commit = pass_recorder.arg_string(args, "commit")
-    attribution = (ProductionHandoff(pass_recorder.arg_string(args, "production"), commit)
-                   if pass_recorder.arg_string(args, "command") == "start-handoff-wait" else
-                   resolve_checkpoint(commit, Path(pass_recorder.arg_string(args, "working_dir")), pass_recorder.arg_string(args, "phase_id")))
+    owner = pass_recorder.arg_string(args, "owner_session")
+    unit = pass_recorder.arg_string(args, "unit")
+    reason = pass_recorder.arg_string(args, "reason")
+    if pass_recorder.arg_string(args, "command") == "start-handoff-wait":
+        wait_id = start_handoff_wait(pass_recorder.arg_string(args, "production"), commit, owner, reason, unit)
+    else:
+        wait_id = start_checkpoint_wait(commit, Path(pass_recorder.arg_string(args, "working_dir")),
+                                        pass_recorder.arg_string(args, "phase_id"), unit, reason, owner)
+    print(wait_id)
+
+
+def start_checkpoint_wait(commit: str, working_dir: Path, phase_id: str, unit: str, reason: str,
+                          owner_session: str = "") -> str:
+    attribution = resolve_checkpoint(commit, working_dir, phase_id)
     if isinstance(attribution, ResolvedCheckpointPhase):
         _check_external_wait_run(attribution.identity)
-    with _external_wait_lock():
-        _record_external_wait(args, attribution, commit)
+    return _record_external_wait(attribution, commit, unit, reason, owner_session)
+
+
+def start_handoff_wait(production: str, commit: str, owner_session: str, reason: str, unit: str = "") -> str:
+    return _record_external_wait(ProductionHandoff(production, commit), commit, unit, reason, owner_session)
 
 
 def _check_external_wait_run(fields: dict[str, object]) -> None:
@@ -7497,19 +7514,21 @@ def _check_external_wait_run(fields: dict[str, object]) -> None:
         pass_recorder.refuse_old_state(Path(directory))
 
 
-def _record_external_wait(args: argparse.Namespace, attribution: ResolvedCheckpointPhase |
-                          ProductionHandoff | UnresolvedWaitAttribution, commit: str) -> None:
+@_external_wait_lock()
+def _record_external_wait(attribution: ResolvedCheckpointPhase | ProductionHandoff | UnresolvedWaitAttribution,
+                          commit: str, unit: str, reason: str, owner_session: str) -> str:
     now = pass_recorder.now_epoch()
-    owner = (pass_recorder.arg_string(args, "owner_session") or os.environ.get("CLAUDE_CODE_SESSION_ID")
+    owner = (owner_session or os.environ.get("CLAUDE_CODE_SESSION_ID")
              or os.environ.get("CODEX_THREAD_ID", ""))
     if not owner and isinstance(attribution, ResolvedCheckpointPhase):
         member = unit_runs.run_owner(attribution.identity, staff.initial_snapshot())
         owner = member.current_session if isinstance(member, staff.StaffRow) else ""
+    wait_id = str(uuid.uuid4())
     event: dict[str, object] = {"schema_version": pass_recorder.SCHEMA_VERSION, "event_id": str(uuid.uuid4()),
-        "event_type": "wait_started", "wait_id": str(uuid.uuid4()), "timestamp_epoch": now,
+        "event_type": "wait_started", "wait_id": wait_id, "timestamp_epoch": now,
         "timestamp": pass_recorder.iso_time(now), "wait_started_at": pass_recorder.iso_time(now), "wait_started_epoch": now,
-        "wait_kind": "WaitingForMergeGate", "wait_reason": pass_recorder.arg_string(args, "reason"),
-        "owner_session": owner, "unit": pass_recorder.arg_string(args, "unit"),
+        "wait_kind": "WaitingForMergeGate", "wait_reason": reason,
+        "owner_session": owner, "unit": unit,
         "checkpoint_commit": commit, "wait_end": {"state": "Open"}}
     if isinstance(attribution, ResolvedCheckpointPhase):
         event.update({key: attribution.identity[key] for key in
@@ -7528,7 +7547,7 @@ def _record_external_wait(args: argparse.Namespace, attribution: ResolvedCheckpo
     if isinstance(attribution, ResolvedCheckpointPhase):
         _check_external_wait_run(attribution.identity)
     _append_event({"history_file": str(_external_wait_file())}, event)
-    print(event["wait_id"])
+    return wait_id
 
 
 def _wait_file_version(path: Path) -> tuple[int, int, int] | None:
@@ -7542,8 +7561,11 @@ def _wait_file_version(path: Path) -> tuple[int, int, int] | None:
 def _finish_external_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
+    _ = finish_external_wait(pass_recorder.arg_string(args, "wait_id"))
+
+
+def finish_external_wait(wait_id: str) -> str:
     path = _external_wait_file()
-    wait_id = pass_recorder.arg_string(args, "wait_id")
     version = _wait_file_version(path)
     wait = _waits_by_id(_external_wait_events()).get(wait_id)
     if wait is not None and wait.get("event_type") == "wait_started":
@@ -7559,6 +7581,7 @@ def _finish_external_wait(args: argparse.Namespace) -> None:
                 raise SystemExit("Cannot finish a wait before its start")
             _check_external_wait_run(wait)
             _end_wait({"history_file": str(path)}, wait, now, unclosed=False)
+    return wait_id
 
 
 def _showrunner_supplier(state: dict[str, object]) -> NamedSupplier | NoNamedSupplier:

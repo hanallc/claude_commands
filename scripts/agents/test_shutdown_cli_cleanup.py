@@ -22,6 +22,7 @@ from scripts.copies import copies
 from scripts.herdr import pane_reader, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
 from scripts.lib import build_folders, conf, merged_branch, origin_deletion, process_group, process_start
+from scripts.lib import session_move
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf import UseConfiguredValue
 from scripts.message import roster, session_records, sessions
@@ -125,14 +126,34 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertIn(str(path), str(error.exception))
         self.assertIn("retire_command_timeout_seconds", str(error.exception))
 
-    def test_retirement_removes_only_empty_test_unit_build_folders(self) -> None:
-        for scenario in ("empty", "file", "interrupted", "live", "replaced", "renamed", "unverifiable", "reassigned"):
+    def test_retirement_removes_only_empty_test_unit_folders(self) -> None:
+        for scenario in ("empty", "file", "interrupted", "live", "replaced", "renamed", "unverifiable", "reassigned",
+                         "unit file", "shared", "unit retry", "outside", "linked root"):
             with self.subTest(scenario=scenario), ExitStack() as stack:
                 case = RetireUnitTests()
                 case.setUp()
                 _ = stack.callback(case.doCleanups)
                 row = staff.by_id(case.unit_staff_id)
                 assert row is not None
+                destination = build_folders.worktree_path("origin", row.name, worktrees.UNIT_WORKTREE_NAME)
+                self.assertTrue(destination.is_relative_to(case.root))
+                if scenario == "outside":
+                    destination = case.root / "legacy" / "director"
+                elif scenario == "unverifiable":
+                    destination = destination.with_name("director")
+                elif scenario == "linked root":
+                    (case.root / "disk").mkdir()
+                    workspace = destination.parents[2]
+                    workspace.parent.mkdir(parents=True, exist_ok=True)
+                    workspace.symlink_to(case.root / "disk", target_is_directory=True)
+                    destination = destination.resolve()
+                    self.assertTrue(destination.is_relative_to(case.root / "disk"))
+                folder = destination.parent
+                folder.mkdir(parents=True)
+                _ = git(case.checkout, "worktree", "move", str(case.worktree), str(destination))
+                case.worktree = destination
+                row = staff.set_worktree(row.id, staff.PresentWorktree(remote.local_machine(), destination),
+                                         expected=row.worktree)
                 if scenario != "live":
                     row = use_test_tree(row)
                     # Use the real reader because the fixture cached the live showrunner.
@@ -148,7 +169,21 @@ class RetireUnitTests(RetireUnitFixture):
                                               git(case.checkout, "rev-parse", "main"), row.name, "main")
                 if scenario == "unverifiable":
                     record = replace(record, stage=worktrees.MakeStage.MAKING)
-                worktrees.write_record(replace(record, layout=layout))
+                if scenario == "unit retry":
+                    worktrees.write_record(record)
+                    with mock.patch.object(session_move, "remove_retired_folder", side_effect=session_move.MoveRefused("busy")):
+                        code, report = case.retire()
+                    self.assertEqual(code, 0, report)
+                    self.assertIn("Journal cleanup is incomplete", report)
+                    self.assertTrue(shutdown.retirement_journal(row).is_file())
+                else:
+                    worktrees.write_record(replace(record, layout=layout))
+                if scenario == "unit file":
+                    _ = (folder / "notes").write_text("keep")
+                if scenario == "shared":
+                    _ = fixture_member("test_unit", name="other", parent=row.parent,
+                                       worktree=staff.PresentWorktree(remote.local_machine(), folder),
+                                       runtime_id=fixture_runtime_id("other"))
                 if scenario == "reassigned":
                     with mock.patch.object(staff, "remove_unit_for_retirement", side_effect=staff.StaffUnreadable("busy")):
                         code, report = case.retire()
@@ -178,7 +213,21 @@ class RetireUnitTests(RetireUnitFixture):
                 self.assertEqual(code, 0, report)
                 self.assertIn("alpha retired", report)
                 self.assertNotIn(row.id, staff.authority_snapshot().retirement_cleanup)
-                if scenario == "file":
+                if scenario == "unit file":
+                    self.assertEqual((folder / "notes").read_text(), "keep")
+                    self.assertIn(f"Keeping {folder}. notes: unexpected name or file type. It stays.", report.splitlines())
+                elif scenario == "shared":
+                    self.assertEqual(list(folder.iterdir()), [])
+                    self.assertIn(f"Keeping {folder}. an active staff home uses this folder. It stays.", report.splitlines())
+                elif scenario in ("outside", "live"):
+                    self.assertEqual(list(folder.iterdir()), [])
+                    self.assertNotIn(f"Keeping {folder}.", report)
+                else:
+                    self.assertEqual(list(folder.parent.iterdir()), [], report)
+                if scenario == "unit retry":
+                    self.assertFalse(shutdown.retirement_journal(row).exists())
+                    self.assertTrue(output.is_dir())
+                elif scenario == "file":
                     self.assertEqual((output / "draft").read_text(), "work")
                     self.assertIn(f"Keeping {output}. draft: unexpected name or file type. It stays.", report.splitlines(), report)
                 elif scenario == "replaced":

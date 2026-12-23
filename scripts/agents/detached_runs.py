@@ -44,7 +44,7 @@ from scripts.production.development_roles import base_kind
 from scripts.agents import detached_run_process, worker_lifecycle
 from scripts.agents.detached_run_record import (
     CONFIRMED_STOP_SUFFIX, RunRecord as CommandRunRecord,
-    is_detached_run_record, read_detached_record_if_present,
+    clear_committed_stop, is_detached_run_record, read_detached_record_if_present, stop_committed,
     read_detached_stop_fields as _read_stop_fields, with_confirmed_detached_stop,
 )
 from scripts.lib import (atomic_file, cancellation, conf, process_group, process_start, process_stop, unit_runs,
@@ -208,7 +208,6 @@ class DetachedRunKind(StrEnum):
 
 class RunRecord(CommandRunRecord, TypedDict, total=False):
     completion_pending: bool
-    worker_park_confirmed: Literal[True]  # Older records only.
     after_stop: Literal[True]
     shell_waiter: Literal[True]
     finish_source_root: str
@@ -235,7 +234,7 @@ def _recorded_item(raw: object) -> ItemRecord:
 
 def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
     return (all(key not in fields or fields[key] is True
-                for key in ("worker_park_confirmed", "after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
+                for key in ("after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
             and isinstance(fields.get("finish_source_root", ""), str)
             and isinstance(fields.get("temp_owner", ""), str)
             and isinstance(fields.get("temp_folder", ""), str)
@@ -512,10 +511,13 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
     current = _read_record(path)
     if current["run_id"] != record["run_id"]:
         raise SystemExit(f"detached_runs: {path} no longer holds run {record['run_id']}")
-    fields: dict[str, object] = {**current, **record}
+    # A stale update must neither add nor remove a saved stop.
+    update = record.copy()
+    clear_committed_stop(update)
+    fields: dict[str, object] = {**current, **update}
     if current["status"] == "finished" and record["status"] == "running":
         fields.update(current)
-    saved_fields = ("stop_reason", "hold_stop_requests", "stop_pass_requested")
+    saved_fields = ("stop_reason", "hold_stop_requests")
     if _has_saved_cgroup(current):
         saved_fields += ("scope_error", "slice_leftovers", "slice_cleanup_pending", "stop_notice_id",
                          "pending_hold_stop_requests")
@@ -545,7 +547,7 @@ def _write_record_locked(path: Path, record: RunRecord) -> RunRecord:
     write_text_atomic(path, json.dumps(fields, indent=2, sort_keys=True))
     if fields["status"] == "finished":
         _remove_command_marker(path.with_suffix(COMMAND_ACTIVE_SUFFIX))
-        if fields.get("stop_pass_requested"):
+        if stop_committed(fields):
             _remove_command_marker(path.with_suffix(PENDING_STOP_SUFFIX))
         if _has_saved_cgroup(current):
             _remove_command_marker(path.with_suffix(process_stop.RUN_SLICE_RECORD_SUFFIX))
@@ -632,11 +634,11 @@ def _retry_failed_slice_stops() -> None:
 
 def _recover_staged_pane_stop(path: Path, record: RunRecord) -> RunRecord:
     """Recover the pane request under the record lock after the command exits."""
-    if record.get("stop_pass_requested") or not path.with_suffix(PENDING_STOP_SUFFIX).exists():
+    if stop_committed(record) or not path.with_suffix(PENDING_STOP_SUFFIX).exists():
         return record
     staged = path.with_suffix(STAGED_STOP_SUFFIX)
     fields = _read_stop_fields(staged, record["run_id"])
-    if not fields.get("stop_pass_requested"):
+    if not stop_committed(fields):
         return record
     _ = staged.replace(path.with_suffix(CONFIRMED_STOP_SUFFIX))
     atomic_file.sync_folder(path.parent)
@@ -660,7 +662,7 @@ def stop_with_reason(
             record = _read_record(path)
         except SystemExit:
             return False
-        if record.get("stop_pass_requested") is True:
+        if stop_committed(record):
             return False
         if isinstance(verify_group(), CommandGroupUnverified):
             return False
@@ -895,7 +897,7 @@ def _refuse_builds_slice_stop(path: Path) -> None:
         if record["status"] == "running" and _is_builds_stop(record):
             # The record reader requires the flag while a hold request is pending.
             if not record.get("pending_hold_stop_requests"):
-                _ = record.pop("stop_pass_requested", None)
+                clear_committed_stop(record)
             _ = record.pop("stop_reason", None)
             # Supervisor cleanup must keep the member check after notice acknowledgment.
             record["scope_error"] = BUILDS_SLICE_STOP_REFUSAL
@@ -941,7 +943,7 @@ def _confirm_slice_end(path: Path, run_slice: process_stop.RunSliceIdentity) -> 
         builds_refused = record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
         if builds_refused:
             del record["scope_error"]
-            _ = record.pop("stop_pass_requested", None)
+            clear_committed_stop(record)
         if pending_requests:
             record["hold_stop_requests"] = list(dict.fromkeys([*record.get("hold_stop_requests", []), *pending_requests]))
         if cleanup_pending or pending_requests or builds_refused:
@@ -966,15 +968,15 @@ def _resume_slice_stop(path: Path, run_slice: process_stop.RunSliceIdentity, *, 
             if process_stop.slice_has_ended(run_slice):
                 _confirm_slice_end(path, run_slice)
             return
-        cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not record.get("stop_pass_requested")
-        if record.get("stop_pass_requested") or cleanup:
+        cleanup = allow_cleanup and bool(record.get("slice_cleanup_pending")) and not stop_committed(record)
+        if stop_committed(record) or cleanup:
             grace, kill_grace = _scope_stop_graces()
             _finish_slice_stop(path, run_slice, ended=False, grace=grace, kill_grace=kill_grace, cleanup=cleanup)
 
 
 def _waiter_left_an_empty_slice(record: RunRecord, run_slice: process_stop.RunSliceIdentity) -> bool:
     """A shell waiter that died with no stop and no cleanup request leaves only its gate controllers."""
-    return (record.get("shell_waiter") is True and not record.get("stop_pass_requested")
+    return (record.get("shell_waiter") is True and not stop_committed(record)
             and not record.get("slice_cleanup_pending")
             and process_stop.slice_processes_end_by(run_slice, time.monotonic()))
 
@@ -1008,7 +1010,7 @@ def _stop_slice_command(
             refused = record.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
             if refused and (not stop_notice_id or record.get("stop_notice_id")):
                 return False
-            recovered_commit = bool(record.get("stop_pass_requested")) and not refused
+            recovered_commit = stop_committed(record) and not refused
             if stop_notice_id and recovered_commit and record.get("stop_notice_id") != stop_notice_id:
                 return False
             if not recovered_commit and record.get("stop_notice_id"):
@@ -1354,6 +1356,48 @@ def _directory_identity(info: os.stat_result) -> str:
     return f"{info.st_dev}:{info.st_ino}"
 
 
+def _restore_owner_access(directory: int) -> None:
+    from scripts.lib import removal_guard
+
+    device = os.fstat(directory).st_dev
+
+    def needs_access(name: str, info: os.stat_result, child_mount: str) -> bool:
+        if info.st_dev != device or child_mount != mount:
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), name)
+        return info.st_uid == os.geteuid() and info.st_mode & 0o700 != 0o700
+
+    def restore(parent: int, name: str) -> None:
+        cancellation.check()
+        if sys.platform == "linux":
+            # O_PATH opens even a mode 000 folder. Keep its identity through chmod.
+            try:
+                child = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=parent)
+            except (FileNotFoundError, NotADirectoryError):
+                return
+            try:
+                info = os.fstat(child)
+                if needs_access(name, info, removal_guard.mount_id(child)):
+                    os.chmod(f"/proc/self/fd/{child}", stat.S_IMODE(info.st_mode) | 0o700)
+            finally:
+                os.close(child)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode) and needs_access(name, info, ""):
+                    os.chmod(name, stat.S_IMODE(info.st_mode) | 0o700, dir_fd=parent, follow_symlinks=False)
+
+    try:
+        mount = removal_guard.mount_id(directory)
+        with cancellation.deferred_stops():
+            restore(directory, ".")
+            for _, children, _, folder in os.fwalk(".", dir_fd=directory, follow_symlinks=False):
+                cancellation.check()
+                for name in children:
+                    restore(folder, name)
+    except removal_guard.Refused as error:
+        raise OSError(str(error)) from error
+
+
 def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: bool) -> None:
     import shutil
 
@@ -1361,6 +1405,7 @@ def _remove_owned_directory(parent: int, name: str, identity: str, *, contents: 
         if _directory_identity(os.fstat(directory)) != identity:
             raise OSError(f"temporary directory identity changed: {name}")
         if contents:
+            _restore_owner_access(directory)
             for entry in os.listdir(directory):
                 if stat.S_ISDIR(os.stat(entry, dir_fd=directory, follow_symlinks=False).st_mode):
                     shutil.rmtree(entry, dir_fd=directory)
@@ -1453,15 +1498,20 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
     dispatch = record.get("pane_dispatch_id")
     if isinstance(dispatch, str) and dispatch and progress_history.worker_pass_stopped(path.parent.parent, identity, dispatch):
         record["after_stop"] = True
-    if (dispatch or record.get("done_message_file")) and not record.get("after_stop"):
-        link: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS
-        if dispatch:
-            link = send.LinkedResultPass(dispatch) if isinstance(dispatch, str) else send.ResultWithoutLink.UNKNOWN
-        # A custom completion message can omit the exit status and log path.
-        send.queue_run_result(identity, record["run_id"], text, result_pass=link,
-                              result_details=resume_details(record) if record.get("done_message_file") else "")
-    else:
-        send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
+    with send.result_origin(path.parent.parent):
+        if (dispatch or record.get("done_message_file")) and not record.get("after_stop"):
+            link: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS
+            if dispatch:
+                link = send.LinkedResultPass(dispatch) if isinstance(dispatch, str) else send.ResultWithoutLink.UNKNOWN
+            # A custom completion message can omit the exit status and log path.
+            send.queue_run_result(identity, record["run_id"], text, result_pass=link,
+                                  result_details=resume_details(record) if record.get("done_message_file") else "")
+        elif record.get("done_message_file"):
+            verdict = result_verdict(record, command_result(record))
+            send.queue_run_result(identity, record["run_id"], text, after_stop=True,
+                                  result_details=f"Result: {verdict}\nLog: {record['log']}")
+        else:
+            send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
     record["status"] = "finished"
     return _write_record_locked(path, record)
 
@@ -1504,7 +1554,7 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
             print(f"detached_runs: {path.stem}: cannot recover the command exit: {error}", file=sys.stderr)
             continue
         if (run_slice := raw.get("command_slice")) and (
-                raw.get("stop_pass_requested") or raw.get("pending_hold_stop_requests")
+                stop_committed(raw) or raw.get("pending_hold_stop_requests")
                 or raw.get("scope_error") == BUILDS_SLICE_STOP_REFUSAL
                 or (not supervisor_alive and (raw.get("slice_cleanup_pending") or raw.get("shell_waiter") is True))):
             try:
@@ -1894,7 +1944,7 @@ def _detached_execution_blocker(runs: Path) -> unit_runs.RunExecutionBlocker | u
             return unit_runs.RunExecutionBlocker(f"{path.name}: the detached command state is unavailable")
         pid = _integer(raw.get("pid"))
         if ((status == "running" and not _orphaned(path, raw, time.time()))
-                or (raw.get("stop_pass_requested") and not _command_has_ended(raw, pid))):
+                or (stop_committed(raw) and not _command_has_ended(raw, pid))):
             return unit_runs.RunExecutionBlocker(f"detached run {path.stem} can still be running")
     return unit_runs.NoRunExecutionBlocker.IDLE
 
@@ -1968,7 +2018,7 @@ if TYPE_CHECKING:
 
 
 def _recover_indexed_stop(path: Path, raw: dict[str, object]) -> None:
-    if raw.get("stop_pass_requested") is not True and path.with_suffix(PENDING_STOP_SUFFIX).exists():
+    if not stop_committed(raw) and path.with_suffix(PENDING_STOP_SUFFIX).exists():
         raw.update(_read_stop_fields(path.with_suffix(CONFIRMED_STOP_SUFFIX), raw.get("run_id")))
 
 
@@ -1982,7 +2032,7 @@ def _run_is_pending(path: Path, raw: dict[str, object], supervisor_owns: Callabl
     if (_supervisor_alive(path, raw) if raw.get("shell_waiter") is True else supervisor_owns(pid)):
         return True
     _recover_indexed_stop(path, raw)
-    return ((raw.get("stop_pass_requested") is True or raw.get("waiter_stop_requested") is True
+    return ((stop_committed(raw) or raw.get("waiter_stop_requested") is True
              or path.with_suffix(COMMAND_ACTIVE_SUFFIX).exists()) and not _command_has_ended(raw, pid))
 
 
@@ -2632,7 +2682,7 @@ def _last_log_line(log: str) -> str:
     return lines[-1] if lines else ""
 
 
-def result_text(record: CommandRunRecord, result: CommandResult) -> str:
+def result_verdict(record: CommandRunRecord, result: CommandResult) -> str:
     from scripts.lib import run_result
 
     exit_code = result.code if isinstance(result, CompletedCommand) else result
@@ -2653,6 +2703,13 @@ def result_text(record: CommandRunRecord, result: CommandResult) -> str:
         verdict = "CANCELLED (exit 77)"
     else:
         verdict = f"FAIL (exit {exit_code})"
+    return verdict
+
+
+def result_text(record: CommandRunRecord, result: CommandResult) -> str:
+    verdict = result_verdict(record, result)
+    exit_code = result.code if isinstance(result, CompletedCommand) else result
+    stop_reason = record.get("stop_reason", "")
     heading = "Run ended with no result" if isinstance(exit_code, SupervisorLost) else "Run finished"
     lines = [f"{heading}: ", f"Result: {verdict}", f"Log: {record['log']}"]
     if stop_reason:
@@ -2761,7 +2818,7 @@ def waiting_worker_result(worker: staff.StaffRow, run: Path, passed: dict[str, o
     owner = send.staff_queue_key(worker.id)
     for entry in send.read_queue(send.queue_path(owner)):
         key = entry["key"] or ""
-        if (entry["reason"] == send.RUN_RESULT and entry["to"] == owner and key.startswith("detached-run:")
+        if (send.worker_result_unread(entry) and entry["to"] == owner and key.startswith("detached-run:")
                 and (not run_id or key == f"detached-run:{run_id}")
                 and ("result_pass" not in entry or entry["result_pass"] == passed.get("instance_id"))
                 and matching_finished_result(worker, run, passed, key.removeprefix("detached-run:")) is not None):
@@ -2842,7 +2899,7 @@ class ResultWake(Enum):
 
 
 def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, membership: staff.StaffSnapshot,
-                         locks: contextlib.ExitStack, *, retry: bool) -> str | ResultWake:
+                         locks: contextlib.ExitStack) -> str | ResultWake:
     """Resume only a worker that parked for this pass."""
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
@@ -2863,7 +2920,7 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
     passed = worker_panes.worker_pass(member, run)
     if not progress_history.parked_worker_pass(passed):
         return ""
-    if retry and not waiting_worker_result(member, run, passed, run_id=record["run_id"]):
+    if not waiting_worker_result(member, run, passed, run_id=record["run_id"]):
         return ""
     stage = result_submission_pass(passed)
     if (not isinstance(stage, ResultSubmissionPass)
@@ -2910,10 +2967,10 @@ def _worker_result_message(record: RunRecord, result: CommandResult) -> str:
 
 
 def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
-    from scripts.message import review_hold
+    from scripts.message import send
 
     try:
-        review_hold.request_kept_delivery(worker)
+        _ = send.request_result_delivery(worker, run_id=path.stem)
     except (Exception, SystemExit) as error:
         print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
 
@@ -2935,7 +2992,6 @@ def resume_details(record: CommandRunRecord) -> str:
 
 def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     wake_after_unlock = False
-    timeout: WorkerLockTimeout | None = None
     start = time.monotonic()
     while True:
         failure = ""
@@ -2946,14 +3002,13 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
                     membership = staff.snapshot()
                     member = membership.by_id(staff.StaffId(record["staff_id"]))
                     if member is not None and base_kind(member.kind) == "worker":
-                        reason = _restore_result_pane(path, record, member, membership, locks, retry=retry)
+                        reason = _restore_result_pane(path, record, member, membership, locks)
                         if reason is ResultWake.AFTER_UNLOCK:
                             wake_after_unlock = True
                         else:
                             failure = reason
-                except WorkerLockTimeout as error:
-                    timeout = error
-                    failure = str(error)
+                except WorkerLockTimeout:
+                    raise
                 except (Exception, SystemExit) as error:
                     failure = f"cannot restore the parked worker: {error}"
         if wake_after_unlock or not retry_pane_change(failure, start):
@@ -2962,16 +3017,19 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
         from scripts.message import send
 
         failure = " ".join(failure.splitlines())
-        if timeout is None:
-            print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
+        print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
         try:
             _ = send.report_resume_failure(staff.StaffId(record["staff_id"]), record["run_id"], failure,
                                            resume_details(record))
         except (Exception, SystemExit) as error:
             print(f"detached_runs: {path.stem}: director notice failed: {error}", file=sys.stderr)
-    if timeout is not None:
-        raise timeout
-    if not wake_after_unlock and (not retry or failure):
+    if wake_after_unlock:
+        return
+    if retry and not failure:
+        from scripts.message import send
+
+        send.request_queued_run_result(staff.StaffId(record["staff_id"]), record["run_id"])
+    else:
         _request_result_delivery(path, staff.StaffId(record["staff_id"]))
 
 
@@ -3166,7 +3224,7 @@ def _finish_command_slice(path: Path, run_slice: process_stop.RunSliceIdentity) 
         record = _read_record(path)
         if record.get("command_slice") != run_slice:
             raise process_stop.SliceStopFailed("the saved run slice changed during cleanup")
-        committed = bool(record.get("stop_pass_requested"))
+        committed = stop_committed(record)
         if not (committed or record.get("slice_cleanup_pending")):
             return
         ended = (process_stop.slice_has_ended(run_slice) if committed
@@ -3243,10 +3301,7 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
                 print(f"detached_runs: {path.stem}: cannot save the result: {error}", file=sys.stderr)
                 return FINISH_RETRY
     # A previous finisher can exit after the queue and record writes but before the pane opens.
-    if not retry:
-        _send_result(path, record)
-    elif record.get("pane_dispatch_id"):
-        _send_result(path, record, retry=True)
+    _send_result(path, record, retry=retry)
     return 0
 
 
@@ -3408,7 +3463,7 @@ def command_stop(args: argparse.Namespace) -> int:
         print(f"detached_runs: {path.stem}: stop unconfirmed: {error}", file=sys.stderr)
         return 1
     _recover_indexed_stop(path, raw)
-    if raw.get("stop_pass_requested") is True:
+    if stop_committed(raw):
         print(f"{path.stem} already has a stop request", file=sys.stderr)
         return 1
     print(f"{path.stem} is not running or its process identity changed; nothing stopped", file=sys.stderr)

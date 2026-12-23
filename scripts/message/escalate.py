@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
 STATE = Path(os.environ.get("ESCALATE_STATE_DIR")
              or Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "escalate")
-SEND = Path(os.environ.get("ESCALATE_SEND") or session_send.SEND_SCRIPT)
+SEND = session_send.sender_override("ESCALATE_SEND")
 NOTIFIER = Path(os.environ.get("ESCALATE_NOTIFIER") or Path(__file__).with_name("notifier.sh"))
 PY = Path(__file__).resolve().parent.parent / "lib" / "py"
 JOB = "escalate"

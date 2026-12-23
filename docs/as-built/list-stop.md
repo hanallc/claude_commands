@@ -79,7 +79,31 @@ A restore removes a named file that was absent at the backup. It changes no othe
 An `only.<name>` row selects the paths of a store. A restore changes no other path.
 The List caches read the stamp of each file, so a restored file is read again. They are not in the backup.
 A restore first checks the backup. Then it changes only the paths that are different, and checks the result.
+After the restore, recovery prints `Temporary file: <full path>` for each remaining temporary file of a selected target.
+The targets include named files and the stop record. A notice does not stop recovery.
+The next normal write of the target removes the temporary file after its writer exits.
 The next stop removes the backup of a released stop.
+
+## Page reads during a stop
+
+The page server shows the List from the backup during `changing`, `checking`, `switched` and `restoring`.
+It uses the saved state even if the change tool exits or the server starts again.
+In all other states, the server reads the live List.
+Release and recovery both make Studio and Review discard pages from the backup.
+
+The server installs `stop_view.current` in `record_store`.
+`NumberedRecords.folder()` selects the read folder for all List families, including their routes and model setting.
+Commands and the change tool keep their live folders.
+The locks, number counter and projection files also keep their live paths.
+The server checks projection content against the backup and keeps the handoff index in memory.
+If the projection differs, the server builds the row from the backup and keeps it in memory.
+Only an unchanged Closed import can wait for the Closed rows.
+Review and For you read the question links and the native records from the same backup.
+The server checks the view again before it sends a page or saves a render.
+If the view changed, the server discards the result or error and reads again.
+Forms and pending sequence changes use the live path for the record identity.
+The server applies a held form once after release.
+If the server starts during a stop, it leaves the reply proofs for the next start.
 
 ## The proof
 

@@ -388,22 +388,66 @@ class SendTests(SendFixture):
     def test_scan_retries_a_message_lock_collision_between_due_directors(self) -> None:
         at = self.director_batch()
         self.session("other", "Other director", listen=True)
-        self.assertEqual(self.send_director("First director.").outcome, "kept")
-        self.assertEqual(self.send_director("Second director.", recipient="other").outcome, "kept")
+        recipient = review_hold.BatchRecipientKey.director("recipient")
         resume = review_hold.record_resumed_producer_batches
-        collision = [review_hold.BatchRecipientKey.director("recipient")]
+        for index, collisions in enumerate((1, 2, 5, "deadline")):
+            start = at + timedelta(hours=index)
+            with self.subTest(collisions=collisions), mock.patch.object(send, "now", return_value=start) as clock:
+                self.relayed.clear()
+                self.assertEqual(self.send_director("First director.").outcome, "kept")
+                self.assertEqual(self.send_director("Second director.", recipient="other").outcome, "kept")
+                clock.return_value = start + timedelta(minutes=16)
+                attempts = 0
+                pauses: list[float] = []
+                blocked_thread = 0
 
-        def resume_group(key: review_hold.BatchRecipientKey, stamp: float, folder: Path, *, schedule: bool) -> None:
-            if collision and key == collision[0]:
-                collision.clear()
-                raise review_hold.MessageStateBusy("Another director holds the message lock.")
-            resume(key, stamp, folder, schedule=schedule)
+                def resume_group(key: review_hold.BatchRecipientKey, stamp: float, folder: Path, *, schedule: bool) -> None:
+                    nonlocal attempts, blocked_thread
+                    if key == recipient:
+                        attempts += 1
+                        if isinstance(collisions, str) or attempts <= collisions:
+                            blocked_thread = threading.get_ident()
+                            raise review_hold.MessageStateBusy("Another director holds the message lock.")
+                    resume(key, stamp, folder, schedule=schedule)
 
-        with (mock.patch.object(send, "now", return_value=at + timedelta(minutes=16)),
-              mock.patch.object(review_hold, "record_resumed_producer_batches", resume_group)):
-            self.assertEqual(shutdown.scan_director_group_recovery(), 0)
-        self.assertCountEqual([item.to for item in self.relayed],
-                              [f"uds:{self.root / 'recipient.sock'}", f"uds:{self.root / 'other.sock'}"])
+                complete = send.complete_postmaster_fallback
+
+                def save_receipt(message: send.Message, target: send.StableRecipient, entry_id: str,
+                                 at: datetime, result: send.Result, *, receipt: send.RelayTranscriptReceipt | None = None
+                                 ) -> bool | send.RelayTriesExhausted:
+                    if collisions == 2 and threading.get_ident() == blocked_thread:
+                        raise review_hold.MessageStateBusy("The message lock is busy after the relay.")
+                    return complete(message, target, entry_id, at, result, receipt=receipt)
+
+                def pause(seconds: float) -> None:
+                    if threading.get_ident() == blocked_thread:
+                        pauses.append(seconds)
+
+                def monotonic() -> float:
+                    if collisions == "deadline" and pauses and threading.get_ident() == blocked_thread:
+                        return math.inf
+                    return time.monotonic()
+
+                with (mock.patch.object(review_hold, "record_resumed_producer_batches", resume_group),
+                      mock.patch.object(send, "complete_postmaster_fallback", save_receipt),
+                      mock.patch.object(send, "time", wraps=time) as timer):
+                    timer.monotonic.side_effect = monotonic
+                    timer.sleep.side_effect = pause
+                    if collisions == "deadline":
+                        with redirect_stderr(io.StringIO()):
+                            self.assertNotEqual(shutdown.scan_director_group_recovery(), 0)
+                        self.assertTrue(review_hold.has_producer_batch(recipient))
+                        self.assertEqual([item.to for item in self.relayed], [f"uds:{self.root / 'other.sock'}"])
+                    else:
+                        self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+                        self.assertGreater(attempts, collisions)
+                if collisions == "deadline":
+                    self.assertEqual(shutdown.scan_director_group_recovery(), 0)
+                if collisions != 1:
+                    self.assertTrue(pauses)
+                    self.assertGreater(min(pauses), 0)
+                self.assertCountEqual([item.to for item in self.relayed],
+                                      [f"uds:{self.root / 'recipient.sock'}", f"uds:{self.root / 'other.sock'}"])
 
     def test_scan_reports_each_unowned_group_once_and_skips_an_empty_retired_mailbox(self) -> None:
         at = self.director_batch()
@@ -3475,9 +3519,11 @@ class PaneWorkerMessageTests(unittest.TestCase):
                   send.Result("refused", "Offline."), send.Result("sent", "Accepted."),
                   send.Result("sent", "Accepted.")]) as attempt):
             write_text_atomic(path, "unreadable")
-            _ = send.keep_for_reader("gone", "tool", "First.", "Absent.", "event:window", staff.snapshot())
+            _ = send.keep_for_reader("gone", "tool", "First.", "Absent.", "event:window", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             write_text_atomic(path, "{}")
-            _ = send.keep_for_reader("gone", "tool", "Second.", "Absent.", "ordinary", staff.snapshot())
+            _ = send.keep_for_reader("gone", "tool", "Second.", "Absent.", "ordinary", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             self.assertEqual(send.deliver_kept(reader.id), send.EXIT["failed"])
             first, second = send.read_queue(queue)
             self.assertIn(":window:recovery:", first["key"] or "")
@@ -3499,9 +3545,11 @@ class PaneWorkerMessageTests(unittest.TestCase):
         with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
               mock.patch.object(review_hold, "start_kept_delivery"), redirect_stderr(io.StringIO())):
             write_text_atomic(main, "unreadable")
-            _ = send.keep_for_reader("gone", "tool", "First.", "Absent.", "event:window", staff.snapshot())
+            _ = send.keep_for_reader("gone", "tool", "First.", "Absent.", "event:window", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             write_text_atomic(main, "{}")
-            _ = send.keep_for_reader("gone", "tool", "Second.", "Absent.", "ordinary", staff.snapshot())
+            _ = send.keep_for_reader("gone", "tool", "Second.", "Absent.", "ordinary", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
         recovery.parent.mkdir(exist_ok=True)
         write_text_atomic(recovery, "unreadable")
         with ExitStack() as delivery:
@@ -3524,14 +3572,16 @@ class PaneWorkerMessageTests(unittest.TestCase):
         with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(roster, "roster", return_value=observed)):
-            _ = send.keep_for_reader("gone", "tool", "Report.", "Absent.", "event:window", staff.snapshot())
+            _ = send.keep_for_reader("gone", "tool", "Report.", "Absent.", "event:window", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             entry, = send.read_queue(queue)
             key = entry["key"]
             assert key is not None
             self.assertEqual(send.deliver_kept(reader.id), 0)
             self.assertFalse(send.read_queue(queue))
             self.assertNotIn(key, send.read_key_states())
-            _ = send.keep_for_reader("gone", "tool", "Report.", "Absent.", "event:window", staff.snapshot())
+            _ = send.keep_for_reader("gone", "tool", "Report.", "Absent.", "event:window", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             self.assertFalse(send.read_queue(queue))
 
     def test_peer_leaves_both_lookup_notices_to_the_origin(self) -> None:
@@ -3655,7 +3705,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
         reader = self.fixture.parent
         with (mock.patch.object(staff, "require_duty_holder", side_effect=[self.row, reader]),
               mock.patch.object(review_hold, "start_kept_delivery")):
-            _ = send.keep_for_reader(send.staff_queue_key(self.row.id), "job", "Body.", "Absent.", "key", staff.snapshot())
+            _ = send.keep_for_reader(send.staff_queue_key(self.row.id), "job", "Body.", "Absent.", "key", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
         notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
         self.assertIn("Body.", notice["text"])
 
@@ -3671,7 +3722,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
         errors = io.StringIO()
         with (mock.patch.object(staff, "require_duty_holder", side_effect=staff.StaffRefused("No holder.")),
               redirect_stderr(errors)):
-            result = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot())
+            result = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot(),
+                                          context=send.OrdinaryMessage.ORDINARY)
         self.assertEqual(result.outcome, "kept")
         pending, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
         self.assertTrue(send.active_kept(pending))
@@ -3761,7 +3813,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
               mock.patch.object(staff, "require_duty_holder", side_effect=[reader, alternate, reader]),
               mock.patch.object(roster.remote, "other_machine", return_value="mac"),
               mock.patch.object(peer_reach, "run", return_value=(0, report, "")) as peer):
-            _ = send.archive_failed_message(targets, "job", "Earlier.", "Offline.", "earlier")
+            _ = send.archive_failed_message(targets, "job", "Earlier.", "Offline.", "earlier",
+                                            context=send.OrdinaryMessage.ORDINARY)
             send.defer_broadcast_notice("session:here", "job", "Later.", receipt)
             self.assertEqual(send.deliver_kept(send.PENDING_READER), send.EXIT["failed"])
             peer.assert_not_called()
@@ -3800,7 +3853,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(send, "send_kept", return_value=send.Result("refused", "Offline."))):
             targets = f"session:other, mac session:{alternate.current_session}"
-            _ = send.keep_for_reader(targets, "job", "Report.", "Offline.", "broadcast:one:report", staff.snapshot())
+            _ = send.keep_for_reader(targets, "job", "Report.", "Offline.", "broadcast:one:report", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             for _ in range(send.delivery_copy_limit() + 1):
                 _ = send.deliver_kept(reader.id)
         self.assertFalse(send.read_queue(send.queue_path(send.staff_queue_key(alternate.id))))
@@ -3814,7 +3868,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(send, "send_kept", return_value=send.Result("refused", "Offline.")) as attempt):
             targets = f"session:other, mac session:{reader.current_session}"
-            _ = send.keep_for_reader(targets, "job", "Report.", "Offline.", "broadcast:one:report", staff.snapshot())
+            _ = send.keep_for_reader(targets, "job", "Report.", "Offline.", "broadcast:one:report", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             for _ in range(send.delivery_copy_limit() + 2):
                 _ = send.deliver_kept(alternate.id)
             self.assertEqual(duty.call_count, 2)
@@ -3829,7 +3884,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
         with (mock.patch.object(staff, "require_duty_holder", side_effect=[reader, alternate]) as duty,
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(send, "send_kept", return_value=send.Result("refused", "Offline."))):
-            _ = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot())
+            _ = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             for _ in range(send.delivery_copy_limit() + 1):
                 _ = send.deliver_kept(reader.id)
             notice, = send.read_queue(send.queue_path(send.staff_queue_key(alternate.id)))
@@ -3852,7 +3908,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
         with (mock.patch.object(staff, "require_duty_holder", return_value=reader),
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(send, "send_kept", side_effect=outcomes)):
-            _ = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot())
+            _ = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             for _ in range(3):
                 self.assertEqual(send.deliver_kept(reader.id), send.EXIT["failed"])
             notice, = send.read_queue(send.queue_path(address))
@@ -3870,7 +3927,8 @@ class PaneWorkerMessageTests(unittest.TestCase):
         with (mock.patch.object(staff, "require_duty_holder", return_value=reader) as duty,
               mock.patch.object(review_hold, "start_kept_delivery"),
               mock.patch.object(send, "send_kept", return_value=result) as attempt):
-            _ = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot())
+            _ = send.keep_for_reader("gone", "job", "Read this.", "Absent.", "receipt", staff.snapshot(),
+                                     context=send.OrdinaryMessage.ORDINARY)
             for _ in range(send.delivery_copy_limit() + 1):
                 _ = send.deliver_kept(reader.id)
         duty.assert_called_once()
@@ -4483,7 +4541,9 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertNotIn(worker.id, send.restore_kept_notices())
         self.assertNotIn(worker.id, retries)
         self.assertFalse(any(cmd[:3] == ("agent", "prompt", pane) for cmd in world.commands))
-        retained = send.pending(send.staff_queue_key(self.fixture.parent.id))
+        # pending() confirms delivery. Inspect the queue before the director accepts the result.
+        director_queue = send.queue_path(send.staff_queue_key(self.fixture.parent.id))
+        retained = "\n".join(row["text"] for row in send.read_queue(director_queue))
         self.assertEqual(retained.count(body), 1)
         rows = [send.as_dict(send.loads(line)) for line in (self.state / "log.jsonl").read_text().splitlines()]
         handoff, = [row for row in rows if row.get("kept_id") == entry.get("kept_id") and row.get("kept_event") == "handoff"]
@@ -4512,8 +4572,27 @@ class PaneWorkerMessageTests(unittest.TestCase):
             notice.assert_not_called()
         prompt, = [cmd[3] for cmd in world.commands if cmd[:3] == ("agent", "prompt", pane)]
         self.assertIn("Detached run: expired-run", prompt)
-        self.assertFalse(send.read_queue(send.queue_path(owner)))
+        source, = send.read_queue(send.queue_path(owner))
+        self.assertEqual(source.get("worker_delivery"), "consumed")
+        self.assertEqual(source.get("director_delivery"), "pending")
         self.assertNotIn(worker.id, retries)
+
+        director = self.fixture.parent.id
+        received: list[str] = []
+
+        def receive(message: send.QueuedMessage, receipt: str) -> send.Result:
+            self.assertEqual(message["to"], send.staff_queue_key(director))
+            received.append(message["text"])
+            return send.Result("sent", f"The director accepted {receipt}.")
+
+        with (mock.patch.object(send, "now", return_value=clock.return_value),
+              mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(send, "send_kept", receive)):
+            send.release_kept(director, retries, ready=True)
+        delivered, = received
+        self.assertIn(body, delivered)
+        self.assertFalse(send.read_queue(send.queue_path(owner)))
+        self.assertEqual([cmd[3] for cmd in world.commands if cmd[:3] == ("agent", "prompt", pane)], [prompt])
 
     def test_unavailable_workers_route_the_original_message_and_one_reason_to_the_holder(self) -> None:
         for state in ("blocked", "stopped", "closed", "unknown", "uncertain", "unknown-status"):

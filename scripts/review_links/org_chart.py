@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Literal, TypedDict, cast
 
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_records, list_settings, owner_work, pause_tree, producer_map, staff, the_list, workflow
+from scripts.production import (
+    list_records, list_settings, owner_work, pause_tree, producer_map, queue_move, staff, the_list, workflow,
+)
 from scripts.production.work_read import WorkRow
 from scripts.review_links import change_page, list_page, page_frame, review_actions, setting_controls, staff_names, studio_page
 
@@ -373,10 +375,14 @@ def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_
     keeper, identity, action, words = address.keeper, address.identity, fields["action"][0], fields["words"][0]
     if action in ("queue-move", "queue-bottom", "queue-top"):
         request = list_records.PageRequest(address.request, action, words)
-        if action == "queue-move" and words:
-            if not _ITEM_ID.fullmatch(words):
-                raise list_records.ListError("Move the item onto a row of this queue.")
-            the_list.move_before(keeper, identity, words, request=request)
+        target = words if action == "queue-move" else ""
+        if target and not _ITEM_ID.fullmatch(target):
+            raise list_records.ListError("Move the item onto a row of this queue.")
+        keepers: dict[str, staff.StaffId] = {}
+        if action in ("queue-move", "queue-bottom") and list_page.new_model(keeper):
+            keepers = queue_move.complete_order(keeper, identity, request)
+        if target:
+            the_list.move_before(keeper, identity, target, target_keeper=keepers.get(target, keeper), request=request)
         else:
             _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=list_records.PAGE_SOURCE,
                                     page=request)
