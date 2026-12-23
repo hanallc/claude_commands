@@ -1344,6 +1344,14 @@ class ParseTest(unittest.TestCase):
         self.assertIn("needs three parts",
                       change_review.problem("Add tests", "Change-Review: incomplete", files))
 
+    def test_a_rust_file_in_a_tests_folder_can_omit_a_line(self) -> None:
+        test_file = "crates/hana/tests/render_warmup/capture_draw.rs"
+        self.assertEqual(change_review.problem("Fix a comment", "Fix a comment", (test_file,)), "")
+        for other in ("crates/hana/src/render/capture_draw.rs", "crates/hana/tests/Cargo.toml"):
+            with self.subTest(other=other):
+                for files in ((other,), (test_file, other)):
+                    self.assertIn("no Change-Review line", change_review.problem("Fix a comment", "Fix a comment", files))
+
     def test_a_missing_or_malformed_line_is_named(self) -> None:
         self.assertIn("no Change-Review line", change_review.problem("checkpoint(x): y", "checkpoint(x): y\n", ("a.py",)))
         self.assertIn(change_review.FORM, change_review.problem("checkpoint(x): y", "checkpoint(x): y\n", ("a.py",)))
