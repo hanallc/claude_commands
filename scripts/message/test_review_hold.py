@@ -1090,6 +1090,33 @@ class MessageKeyTests(unittest.TestCase):
         self.assertEqual(json.loads(self.base.read_bytes()), replacement)
         self.assertEqual(self.checked.stat().st_mtime, (self.at - timedelta(days=1)).timestamp())
 
+    def test_prune_keeps_an_append_that_runs_during_the_check(self) -> None:
+        key = "worker-completion:late"
+        expired = {"last": {"reader": "2000-01-01T00:00:00+00:00"}}
+        latest = {"last": {"reader": self.at.isoformat()}}
+        edits: dict[str, object] = {"new": {"last": {}}, key: latest}
+        for name, value in edits.items():
+            with self.subTest(name=name):
+                review_hold.write_message_keys(self.root, {**self.initial, key: expired})
+                review_hold.prepare_message_keys(self.root, self.at - timedelta(days=9500))
+                original = self.base.read_bytes()
+
+                @contextmanager
+                def append(path: Path, text: bytes, *, mode: int) -> Generator[Path]:
+                    with prepared_replacement(path, text, mode=mode) as staging:
+                        records = self.read()
+                        records[name] = value
+                        with review_hold.lock_message_state(self.root):
+                            review_hold.write_message_keys(self.root, records)
+                        self.assertEqual(self.base.read_bytes(), original)
+                        yield staging
+
+                with mock.patch.object(review_hold, "prepared_replacement", append):
+                    review_hold.prepare_message_keys(self.root, self.at)
+                self.assertEqual(json.loads(self.base.read_bytes()), self.initial)
+                self.assertEqual(json.loads(self.changes.read_bytes()), {name: value})
+                self.assertEqual(dict(self.read()), {**self.initial, name: value})
+
     def test_daily_prune_skips_the_full_decode(self) -> None:
         _ = self.enterContext(mock.patch.object(review_hold, "APPEND_KEY_CHANGES", False))
         key = "detached-run:old"
