@@ -307,6 +307,22 @@ class RefusedActionTests(RefusedActionFixture):
         repeated.assert_not_called()
         self.assertEqual(len(self.questions()), 1)
 
+    def test_a_fixed_rule_refusal_of_a_question_is_its_one_refusal(self) -> None:
+        self.call("move", "mv old new", NOW - MINUTE)
+        words = [word.replace("The archive needs the file.", "The archive needs /tmp/old.txt.")
+                 for word in self.file_words("move")]
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=NOW),
+              patch.object(review, "review_question",
+                           return_value=review.QuestionReviewFailed("", ("Name the archive.",))) as reader,
+              redirect_stderr(io.StringIO()) as errors):
+            self.assertEqual(refused_actions.main(words), 1)
+            self.assertIn("omit-file-path: /tmp/old.txt", errors.getvalue())
+            self.assertIn("Name the archive.", errors.getvalue())
+            self.assertEqual(self.questions(), [])
+            self.file("move")
+            reader.assert_called_once()
+        self.assertEqual(len(self.questions()), 1)
+
     def test_file_saves_when_the_reviewer_is_unavailable(self) -> None:
         self.call("move", "mv old new", NOW - MINUTE)
         verdict = review.QuestionReviewUnavailable("", "The fixture reviewer timed out.")

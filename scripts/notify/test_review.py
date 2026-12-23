@@ -1454,7 +1454,9 @@ class LocalReviewTests(unittest.TestCase):
         _ = fixture_member("showrunner", name="demo", doc=staff.LiveDoc(remote.local_machine(), document))
         for label, rewrite_title in (("trailing", title), ("leading", f" {title}")):
             rewritten = f"## {rewrite_title}\n\nOpen the panel. \n\nYou see: {see} "
+            draft = replace(checked, body=f"## {title}\n\nOpen the panel in /tmp/layout.toml.\n\nYou see: {see}")
             runner = ConsoleEditingReviewer((
+                verdict(draft),
                 {"title": rewrite_title, "text": rewritten},
                 verdict(checked) | {"preserves_original": True},
             ))
@@ -1472,8 +1474,8 @@ class LocalReviewTests(unittest.TestCase):
                 self.assertEqual(change_review.main(
                     [*arguments, "--change", rewrite_title, "--check", "Open the panel. "]), 0, errors.getvalue())
                 self.assertEqual(append_rows.call_args.args[1], [change_review.Visible(title, "Open the panel.", see)])
-                self.assertIn(checked.body, runner.prompts[1])
-                self.assertEqual(len(runner.prompts), 2)
+                self.assertIn(checked.body, runner.prompts[2])
+                self.assertEqual(len(runner.prompts), 3)
 
     def test_console_rewrite_approval_survives_image_caption_trimming(self) -> None:
         from scripts.review_links import images
@@ -1494,7 +1496,9 @@ class LocalReviewTests(unittest.TestCase):
             model_rewrite = "\n".join((title, *(f"Look for: {line}" for line in look_for)))
             rewritten = "\n".join((title.strip(), *(f"Look for: {line.strip()}" for line in look_for)))
             checked = review.Draft("demo", "0", "", NoActionRequired(), rewritten, False)
+            draft = replace(checked, body=f"{title.strip()}\nLook for: See /tmp/layout.png.")
             runner = ConsoleEditingReviewer((
+                verdict(draft),
                 {"title": "", "text": model_rewrite},
                 verdict(checked) | {"preserves_original": True},
             ))
@@ -1504,7 +1508,7 @@ class LocalReviewTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as held:
                     _ = images.register(image, title, owner.id, "Layout", look_for=("See /tmp/layout.png.",))
                 self.assertIn(rewritten, str(held.exception))
-                self.assertTrue(runner.prompts[1].endswith(f"\nDraft:\n{rewritten}"))
+                self.assertTrue(runner.prompts[2].endswith(f"\nDraft:\n{rewritten}"))
                 if look_for != lines:
                     _, _, after_heading = str(held.exception).partition("The Console check rewrote the draft.\n\n")
                     printed, _, _ = after_heading.partition("\n\nSend this text again as written")
@@ -1517,7 +1521,7 @@ class LocalReviewTests(unittest.TestCase):
                     record = images.register(image, title, owner.id, "Layout", look_for=look_for)
                 self.assertEqual(record["title"], title.strip())
                 self.assertEqual(record["look_for"], [line.rstrip() for line in lines])
-                self.assertEqual(len(runner.prompts), 2)
+                self.assertEqual(len(runner.prompts), 3)
 
     def test_console_file_indentation_requires_another_review(self) -> None:
         from scripts.console_text import check as console_text
@@ -1574,7 +1578,7 @@ class LocalReviewTests(unittest.TestCase):
             self.assertTrue(runner.prompts[1].endswith(f"\nDraft:\n{text}"))
             _ = file.write_bytes(printed.replace("\n", "\r\n").encode())
             self.assertEqual(console_text.main(args), 0)
-            reader.assert_not_called()
+            reader.assert_called_once()
             self.assertEqual(len(runner.prompts), 2)
 
     def test_console_approval_clears_carried_findings_after_a_zone_change(self) -> None:

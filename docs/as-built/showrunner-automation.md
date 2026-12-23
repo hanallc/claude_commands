@@ -1220,8 +1220,10 @@ New answers mark the navigation entry until the user visits the page.
   If a cache lock stays busy until the deadline, the filing command holds the draft.
   The review allows at most three questions for missing facts across all verdicts.
   The filing command returns the failed rules and quotes to the writer. The hold keeps the draft.
-  A filing with a stable key can receive one model refusal.
-  For List fields and `/new_item`, a fixed-rule refusal is that one refusal and also gives the model findings.
+  A filing with a stable key can receive one refusal by the model.
+  A fixed-rule refusal is that one refusal and also gives the model findings. The next draft that keeps the fixed rules passes.
+  A limit that the filing command checks itself, such as a title limit, counts in the same way.
+  The save of an answer of nate is different: it is never refused, so a fixed-rule finding goes directly to the rewrite.
   The sentence count reads a quoted text as one word, so a "?" inside the quote ends no sentence.
   Fixed rules apply on every retry.
   A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
