@@ -145,6 +145,7 @@ class GuestRouteTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.root / "runtime").mkdir()
         self.config = self.root / "config"
         _ = write_hand_made_fixture(self.config)
         self.switch("on")
@@ -154,6 +155,7 @@ class GuestRouteTests(unittest.TestCase):
         _ = write_config_fixture(self.config / "mac_test.conf", "unreachable_backoff_s=30\n")
         (self.root / "tmp").mkdir()
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
+            "XDG_RUNTIME_DIR": str(self.root / "runtime"),
             "BUILDLOG_DIR": str(self.root / "buildlog"), "BUILDLOG_TARGET": "natedev", "BUILDLOG_UNIT": "aws-unit",
             "CONF_DIR": str(self.config), "MODELS_CONFIG_FILE": "", "TMPDIR": str(self.root / "tmp"),
             "BUILD_TARGETS_STATE_DIR": str(self.root / "target-state"),
