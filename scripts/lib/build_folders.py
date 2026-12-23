@@ -7838,7 +7838,12 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True,
                 if _HIDDEN_REMOVAL.fullmatch(name) is not None:
                     _ = _recover_staged_folder(path, authorized, wait=wait)
                 else:
-                    _ = remove_build_folder(path, parent=authorized.for_target(path), wait=wait)
+                    try:
+                        _ = remove_build_folder(path, parent=authorized.for_target(path), wait=wait)
+                    except PermissionError as error:
+                        # Keep a folder with a part that this user cannot change, and go on to the next folder.
+                        if error.errno != errno.EACCES:
+                            raise
     except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
         pass
 

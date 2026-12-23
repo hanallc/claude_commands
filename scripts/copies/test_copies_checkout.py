@@ -1381,6 +1381,84 @@ class StandingTests(StandingCopyFixture):
                                             tree if holder == "protected checkout" else self.base)
                         self.assertIn("a name is letters, digits, - and _", result.stderr)
 
+    def test_clone_cli_registers_the_source_repository_for_retirement(self) -> None:
+        options = ("--owner", self.owner_id, "--session", "setup", "--task", "gate:retirement")
+        origin = self.base / "origin.git"
+        _ = self.git(origin, "remote", "set-url", "origin", "~missing-home-l6032/upstream.git")
+        for source in (self.base / "missing", self.source):
+            with self.subTest(source=source):
+                before = list(self.base.glob("build/clone-*"))
+                refused = self.cli("clone", str(source), *options)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertIn("--repository", refused.stderr)
+                self.assertNotIn("Traceback", refused.stderr)
+                self.assertEqual(list(self.base.glob("build/clone-*")), before)
+        _ = self.git(origin, "remote", "set-url", "origin", "https://example.invalid/upstream.git")
+        for extra, name in (((), "upstream"), (("--repository", "selected"), "selected")):
+            with self.subTest(repository=name):
+                result = self.cli("clone", str(self.source), *options, *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                tree = Path(result.stdout.strip())
+                record = floor_claims.read_mirror_record(tree / floor_claims.MIRROR_RECORD)
+                self.assertEqual(record["repo"], name)
+                mirror = copies.local_clone_registration(tree, self.owner_id)
+                self.assertEqual(mirror.repository.name, name)
+                self.assertIn(mirror, copies.owned_remote_mirrors(self.owner_id, copies.SelectedRepository(name)))
+                with mock.patch.object(floor_claims, "claim_reader_reply", return_value={"repositories": [], "mirrors": []}):
+                    removed = self.cli("mirror-remove", "--host", "localhost", "--path", mirror.path,
+                                       "--owner", mirror.owner, "--repository", name, "--session", mirror.session)
+                self.assertEqual(removed.returncode, 0, removed.stderr)
+                self.assertFalse(tree.exists())
+                copies.unregister_remote(mirror.host, mirror.path)
+
+    def test_local_clone_removal_matches_the_worktree_of_each_claim(self) -> None:
+        other = {"path": str(self.source), "session": "first", "what": "test"}
+        unknown = {"session": "unknown", "what": "test"}
+        for repository, scope in (("hana", "hana"), ("claude_commands", ".claude")):
+            tree = copies.clone(self.source, "gate:claims", owner=self.owner_id, repository=repository, session="fixture")
+            record = tree / floor_claims.MIRROR_RECORD
+            before = record.read_bytes()
+            exact = {"path": str(tree), "session": "exact", "what": "test"}
+            cases: list[tuple[str, list[dict[str, str]], str]] = []
+            if repository == "hana":
+                link = self.base / "alias"
+                link.symlink_to(tree, target_is_directory=True)
+                loop = self.base / "loop"
+                loop.symlink_to(loop)
+                inside = {"path": str(tree / ".git"), "session": "second", "what": "build"}
+                cases.extend([
+                    ("same", [{"path": str(tree)}], "a live claim"),
+                    ("child", [inside], "session second (build)"),
+                    ("second", [other, inside], "session second (build)"),
+                    ("alias", [{"path": str(link / "missing")}], "a live claim"),
+                    ("unreadable", [{"path": str(loop)}], "a live claim"),
+                    ("unknown", [other, {}], "a live claim"),
+                    ("old reply", [], "a live claim"),
+                    ("all", [], "claim evidence unavailable"),
+                    ("unknown first", [unknown, exact], "session exact (test)"),
+                    ("unknown last", [exact, unknown], "session exact (test)"),
+                    ("invalid after unknown", [unknown, {"path": "relative"}], "claim evidence unavailable"),
+                ])
+            else:
+                cases.append(("different names", [exact], "session exact (test)"))
+            cases.append(("unrelated", [other], ""))
+            for case, worktrees, reason in cases:
+                reply: dict[str, object] = {"repositories": ["*" if case == "all" else scope], "mirrors": []}
+                if worktrees:
+                    reply["worktrees"] = worktrees
+                with (self.subTest(repository=repository, case=case),
+                      mock.patch.object(floor_claims, "claim_reader_reply", return_value=reply)):
+                    result = self.cli("mirror-remove", "--host", "localhost", "--path", str(tree),
+                                      "--owner", self.owner_id, "--repository", repository, "--session", "fixture")
+                    if reason:
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn(reason, result.stderr)
+                        self.assertEqual(record.read_bytes(), before)
+                        self.assertEqual((tree / "tracked.txt").read_text(), "source HEAD\n")
+                    else:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertFalse(tree.exists())
+
     def test_owner_remove_uses_the_local_clone_marker_and_lease(self) -> None:
         remove_cases = ("no registry", "no task record", "ended lease holder", "stopped after move")
         for case in (*remove_cases, "another owner", "live lease", "live claim", "uncommitted changes",

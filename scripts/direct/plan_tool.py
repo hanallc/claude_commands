@@ -12,11 +12,11 @@ import sys
 from enum import StrEnum
 from pathlib import Path
 
-from scripts.direct import plan_sequence
+from scripts.direct import plan_sequence, work_record
 from scripts.direct.plan_sequence import SequencedPlan
 from scripts.lib import atomic_file, conf
 from scripts.list_stop import admission
-from scripts.production import list_records, record_store, staff, the_list, unit_queue_map
+from scripts.production import list_records, plan_document, record_store, staff, the_list, unit_queue_map
 
 
 class PlanFormat(StrEnum):
@@ -70,9 +70,13 @@ def _number_lines(path: Path, keeper: staff.StaffId) -> SequencedPlan:
         return plan_sequence.read(text)
 
 
-@admission.admitted
 def save(path: Path) -> str:
     """Number new results and report problems without rejecting the document."""
+    return _save(path, "", "")
+
+
+@admission.admitted
+def _save(path: Path, item: str, run: str) -> str:
     keeper = record_store.list_keeper_row(conf.read_or_repository("console"), staff.snapshot()).id
     plan = _number_lines(path, keeper)
     rows = [show(plan)]
@@ -89,6 +93,10 @@ def save(path: Path) -> str:
             rows.append(f'"{line.title}" has number {number} but no List item, which is normal before approval.')
     for unread in plan.unread_lines:
         rows.append(f'"{unread.text.splitlines()[0]}" — {unread.reason}')
+    if item:
+        linked = plan_document.save_document(keeper, item, path, run)
+        ready = " — design ready" if isinstance(linked.design, list_records.DesignReady) else ""
+        rows.append(f"{linked.id} — {plan_document.document(linked)}{ready}")
     return "\n".join(rows)
 
 
@@ -106,6 +114,8 @@ def show(plan: SequencedPlan) -> str:
 class _Arguments(argparse.Namespace):
     command: str = ""
     plan: Path = Path()
+    item: str = ""
+    run: str | None = None
 
 
 def main(argv: list[str]) -> int:
@@ -114,16 +124,20 @@ def main(argv: list[str]) -> int:
     _ = commands.add_parser("format", help="print the format of the new plans of this session")
     shown = commands.add_parser("show", help="print the revision and the lines of the document")
     saved = commands.add_parser("save", help="number new results in the document")
+    _ = saved.add_argument("--item", type=work_record.item_name, help="link the document to this Plan item")
+    _ = saved.add_argument("--run", help="finish this design run")
     for command in (shown, saved):
         _ = command.add_argument("--plan", type=Path, required=True, help="the plan document")
     arguments = parser.parse_args(argv, namespace=_Arguments())
+    if arguments.run is not None and not arguments.item:
+        parser.error("--run requires --item")
     try:
         if arguments.command == "format":
             print(_caller_format())
         elif arguments.command == "show":
             print(show(plan_sequence.read(arguments.plan.read_text(encoding="utf-8"))))
         else:
-            print(save(arguments.plan))
+            print(_save(arguments.plan, arguments.item, arguments.run or ""))
     except (ValueError, OSError) as error:
         print(f"plan_tool: {error}", file=sys.stderr)
         return 1
