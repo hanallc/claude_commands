@@ -10544,12 +10544,12 @@ def live_codex_profile(home: Path, identity: str, started: datetime, *, retry_ro
 def codex_pane_models(client: herdr.Herdr, pane: str, terminal: str, identity: str, home: Path,
                       footer: tuple[str, ...], *, retry_rollout: bool = False,
                       owner_kind: staff.Kind | None = None) -> set[session_footer.ScreenModel]:
-    """Read the checked footer. Use the Codex rollout if a cut hides the profile."""
+    """Read the checked footer. Use the Codex rollout if the footer shows no model."""
     from scripts.production import staff
     from scripts.production.development_roles import is_test_kind
 
     shown = session_footer.current_codex_models(footer, session_footer.codex_models(home))
-    if shown or not _codex_footer_is_cut(footer):
+    if shown:
         return shown
 
     if retry_rollout and owner_kind is None:

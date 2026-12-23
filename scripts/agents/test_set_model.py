@@ -491,7 +491,7 @@ unit.director=flex
         self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 1, "brain: unconfirmed\n")
         self.assertEqual(FakeHerdr.calls, [("brain", "native-brain", "/model gpt-6.2-sol --reasoning=high")])
 
-    def test_account_preview_proves_the_codex_profile_in_a_cut_footer(self) -> None:
+    def test_account_preview_proves_the_codex_profile_without_a_shown_model(self) -> None:
         pane = "i1716-pilot-director"
         identity = f"native-{pane}"
         fixture = FakePane("codex", "• ready")
@@ -543,8 +543,8 @@ unit.director=flex
                 ("settings", (settings_row,), cut_footer, True),
                 ("turn", (current_turn,), cut_footer, True),
                 ("stale", (), cut_footer, False),
-                ("unmarked footer", (current_turn,), "long assignment", False),
-                ("no footer", (current_turn,), "", False),
+                ("unmarked footer", (current_turn,), "long assignment", True),
+                ("no footer", (current_turn,), "", True),
             ):
                 with self.subTest(evidence=label):
                     fixture.status = status
@@ -564,19 +564,19 @@ unit.director=flex
                         self.assertIn("the Codex profile is unproved", error)
         self.assertEqual(FakeHerdr.calls, [])
 
-    def test_codex_receipt_confirms_the_change_when_the_footer_is_cut(self) -> None:
-        pane = self.row("brain", FakePane("codex", "Fixture history", status="gpt-6.1-sol medium",
-                                          final_status="long assignment | long folder…"))
+    def test_codex_receipt_confirms_the_change_when_the_footer_shows_no_model(self) -> None:
         profile = {session_footer.ScreenModel("gpt-6.2-sol", "high")}
-        with patch.object(accounts, "codex_pane_models", return_value=profile) as model:
-            self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
-        model.assert_called_once()
+        for footer in ("long assignment | long folder…", "Status line unavailable", ""):
+            pane = self.row("brain", FakePane("codex", "Fixture history", status="gpt-6.1-sol medium", final_status=footer))
+            with (self.subTest(footer=footer),
+                  patch.object(accounts, "codex_pane_models", return_value=profile) as model):
+                self.assert_panes(self.invoke("producers", "sol", panes=(pane,)), 0, "100 percent\n")
+                model.assert_called_once()
 
     def test_codex_receipt_requires_the_new_footer_before_the_pane_deadline(self) -> None:
         command_footer = FakeHerdr.command_footer
         mismatch = "the footer did not confirm the model and effort"
         for footer, read_reaches_deadline, problem in (
-            ("", False, mismatch),
             ("gpt-6.1-sol high", False, mismatch),
             ("gpt-6.2-sol medium", False, mismatch),
             ("gpt-6.2-sol high", True, "unconfirmed"),
