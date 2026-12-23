@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 from scripts.lib import conf
 from scripts.production import record_store, staff, the_list
 from scripts.production.staff import StaffSnapshot
-from scripts.review_links import page_frame, record_table, settings_page, studio_page
+from scripts.review_links import full_cleanup, page_frame, record_table, settings_page, studio_page
 
 if TYPE_CHECKING:
     from scripts.review_links.review_items import ReviewItem
@@ -68,48 +68,63 @@ class DirectoryInterest:
         return self.files >= other.files and self.anchors >= other.anchors and (self.entries or not other.entries)
 
 
-def source_directories(stamps: Mapping[Path, record_store.FileStamp],
-                       inputs: Iterable[Path]) -> dict[Path, DirectoryInterest]:
-    """Find directories that can report changes to the current sources."""
-    directories: dict[str, DirectoryInterest] = {}
-    active_links: set[str] = set()
-    try:
-        link_scan_entries = _watch_settings().whole("source_link_scan_entries")
-    except conf.Unusable:
-        # Check each source for a link if the shared scan bound is unavailable.
-        link_scan_entries = 0
+@dataclass
+class _DirectoryWalk:
+    """Follow the links in a path to its real directory.
 
-    @cache
-    def follow_directory(path: str) -> str | None:
+    This is a class because an inner function that calls itself keeps its results until a full memory cleanup.
+    """
+    directories: dict[str, DirectoryInterest] = field(default_factory=dict)
+    _followed: dict[str, str | None] = field(default_factory=dict, init=False)
+    _active_links: set[str] = field(default_factory=set, init=False)
+
+    def follow(self, path: str) -> str | None:
+        if path not in self._followed:
+            self._followed[path] = self._find(path)
+        return self._followed[path]
+
+    def _find(self, path: str) -> str | None:
         folder: str
         name: str
         folder, name = os.path.split(path)
         if path == folder:
             target = path
-        elif (parent := follow_directory(folder)) is not None:
-            directories[parent].anchors.add(name)
+        elif (parent := self.follow(folder)) is not None:
+            self.directories[parent].anchors.add(name)
             target = os.path.dirname(parent) if name == ".." else os.path.join(parent, name)
         else:
             return None
-        if target in directories:
+        if target in self.directories:
             return target
         try:
             mode = os.lstat(target).st_mode
             if stat.S_ISLNK(mode):
-                if target in active_links:
+                if target in self._active_links:
                     return None
-                active_links.add(target)
+                self._active_links.add(target)
                 try:
                     link = Path(target)
-                    return follow_directory(str(link.parent / link.readlink()))
+                    return self.follow(str(link.parent / link.readlink()))
                 finally:
-                    active_links.remove(target)
+                    self._active_links.remove(target)
             if stat.S_ISDIR(mode):
-                directories[target] = DirectoryInterest()
+                self.directories[target] = DirectoryInterest()
                 return target
         except (OSError, RuntimeError, ValueError):
             pass
         return None
+
+
+def source_directories(stamps: Mapping[Path, record_store.FileStamp],
+                       inputs: Iterable[Path]) -> dict[Path, DirectoryInterest]:
+    """Find directories that can report changes to the current sources."""
+    walk = _DirectoryWalk()
+    directories, follow_directory = walk.directories, walk.follow
+    try:
+        link_scan_entries = _watch_settings().whole("source_link_scan_entries")
+    except conf.Unusable:
+        # Check each source for a link if the shared scan bound is unavailable.
+        link_scan_entries = 0
 
     @cache
     def child_links(parent: str) -> set[str] | None:
@@ -162,7 +177,6 @@ def source_directories(stamps: Mapping[Path, record_store.FileStamp],
     for path in inputs:
         follow_file(os.fspath(path.absolute()), may_appear=True)
     child_links.cache_clear()
-    follow_directory.cache_clear()
     return {Path(path): interest for path, interest in directories.items()}
 
 
@@ -1235,6 +1249,7 @@ class StudioPageCache:
             times = tuple(self._recent_times)
         return (median(times), len(times)) if times else (0.0, 0)
 
+    @full_cleanup.PAGE_SERVER.work()
     def _publish(self, slot: _QuerySlot, query: str, owned: Future[StudioPage], cause: str) -> StudioPage:
         slots: int | None = None
         # The start time comes before the first input read. A save that ended before it is on the page.

@@ -5318,6 +5318,17 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   The kernel holds connections that arrive during the restart, and the new process answers them, so no request is refused.
   A failed process replacement or new start exits 1, and the service manager starts the service again.
 - The server percent-decodes the path and removes the query. A path with a `..` segment gets 404. The server resolves the path under the root and follows symlinks. The result must be a regular file under the root. Folders and targets outside the root get 404. Index names, the `.review-link-` prefix, and atomic temporary names get 404. The server never lists a folder.
+- The live server starts no automatic full memory cleanup (`full_cleanup.py`, List 6017).
+  A full cleanup of Python stops each thread while it reads each object of the process. The smaller cleanups stay automatic.
+  Every 0.5 s, the serve loop checks if a full cleanup is due. The interval constants are in `full_cleanup.py`.
+  - Quiet moment: no request and no page build is in progress, and the last one ended 2 seconds ago or earlier.
+    A cleanup then runs if the process holds 1.1 times the memory blocks that stayed after the last cleanup.
+  - No quiet moment: a cleanup runs at 2 times those memory blocks, so the memory has a limit.
+  Each full cleanup writes one journal line with its seconds, the number of removed objects and the memory blocks that stay.
+  The server does not use `gc.freeze`, because it does not make the smaller cleanups shorter.
+  In page code, do not write an inner function that calls itself. Its objects stay until a full cleanup.
+  Python 3.14.0 to 3.14.4 ignore the third value of `gc.set_threshold`, which stops the automatic full cleanup. Python 3.14.5 uses it again.
+  After each Python update, run `test_no_full_cleanup_starts_by_itself`. It fails when that value has no effect.
 - `/console/` is rendered at each request, as [Hana console](#hana-console) states. Older console, browser and rebuild links get a 303 to the fixed address.
 - The server renders a published `changes.html` with a private manifest from the review record. A published console page, such as `memory_live.html`, gets HTTP 200 with no validator. For other regular files, it sends `ETag` and `Last-Modified` with HTTP 200 or 304. A matching `If-None-Match` gives HTTP 304. HTTP 200 also includes `Content-Type`, `Content-Length` and `X-Content-Type-Options: nosniff`.
 - Content types: `.html` and `.htm`, in any case, go out as `text/html; charset=utf-8`. A type that Python's `mimetypes` lists under `image/` keeps that type. All other files, `.md`, `.txt`, `.json` and `.pdf` included, go out as `text/plain; charset=utf-8`.
