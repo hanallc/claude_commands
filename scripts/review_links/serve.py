@@ -1838,6 +1838,8 @@ def inherited_listener(address: tuple[str, int]) -> socket.socket | None:
 
 def restart(server: ReviewLinksServer) -> None:
     """Run the changed code in this process and keep the listening socket open, so no request is refused."""
+    for line in full_cleanup.PAGE_SERVER.short_lines():
+        journal_line(line)
     descriptor = server.socket.fileno()
     os.set_inheritable(descriptor, True)
     os.execve(sys.executable, sys.orig_argv, os.environ | {LISTEN_FD: str(descriptor)})
