@@ -6,9 +6,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from scripts.agents import remote
 from scripts.berth import work_name
 from scripts.direct import phase_reservation
-from scripts.lib import session_folder, unit_runs
+from scripts.lib import berth_board, copy_record, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.production import staff
 from scripts.production.development_roles import base_kind
@@ -16,10 +17,30 @@ from scripts.production.development_roles import base_kind
 
 @dataclass(frozen=True)
 class Overlap:
-    """Changed paths whose claim needs an order with other holders. No claim and no order were recorded."""
+    """Changed paths that another holder has. No claim and no order were recorded."""
 
     paths: tuple[str, ...]
     holders: str
+
+
+def holder_name(entry: berth_board.Reservation) -> str:
+    """Name the unit that holds the reservation, with its branch and its reservation id."""
+    root = entry.holder_worktree_root
+    unit = ""
+    try:
+        row = staff.local_snapshot().by_worktree(remote.local_machine(), root)
+        unit = row.name if row is not None else ""
+    except (OSError, ValueError):
+        pass
+    if not unit:
+        # A worktree of the model is at <worktree root>/<repo>/<unit>/<short name>.
+        try:
+            parts = root.relative_to(copy_record.worktree_root()).parts
+        except (OSError, ValueError):
+            parts = ()
+        unit = parts[1] if len(parts) == 3 else ""
+    facts = f"branch {entry.holder_branch.removeprefix('refs/heads/')}, reservation {entry.reservation_id}"
+    return f"unit {unit} ({facts})" if unit else f"{root} ({facts})"
 
 
 @dataclass(frozen=True)
@@ -153,7 +174,7 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
             answer = phase_reservation.check(root, phase_scopes, key)
         if bound and answer.status == phase_reservation.UNCONFIGURED:
             continue
-        if answer.status == phase_reservation.ORDER_NEEDED:
+        if answer.status == phase_reservation.ORDER_NEEDED or (not may_order and answer.status == "blocked_by_overlap"):
             overlaps.append(Overlap(tuple(phase_scopes), answer.message))
             continue
         if answer.status in phase_reservation.FAILS_OPEN:
@@ -173,8 +194,8 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
     """Check paths from the hook payload or from the shell status scan.
 
     With `asked`, only those paths go to cargo-berth, which claims a path that it finds free. The other paths
-    get the refusals that need no claim. Without `may_order`, a claim that needs an order with another
-    holder records nothing, and `overlaps` names its paths, relative to their checkout.
+    get the refusals that need no claim. Without `may_order`, an overlap with another holder is no refusal:
+    the claim records nothing, and `overlaps` names its paths, relative to their checkout.
     """
     bound = os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
     director = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
