@@ -4693,11 +4693,13 @@ class ActionTest(unittest.TestCase):
             return change_review.append_rows(self.path, selection, change_review.today(), merge, PRODUCTION,
                 record=record, bind_items=True, merge_changes=[first, second])
 
+        folder = change_routing.review_root() / ".change-publication"
+        # The tests of this module share one review root.
+        earlier_journals = set(folder.glob("*.json"))
         with (mock.patch.object(the_list, "save_item", side_effect=OSError("before save")),
               self.assertRaisesRegex(OSError, "before save")):
             _ = publish([first, second])
-        folder = change_routing.review_root() / ".change-publication"
-        journal, = folder.glob("*.json")
+        journal, = set(folder.glob("*.json")) - earlier_journals
         later, = publish([second])
         partial = cast(dict[str, object], json.loads(journal.read_text()))
         self.assertNotIn("complete", partial)
@@ -4879,6 +4881,10 @@ class ActionTest(unittest.TestCase):
             return replace(item, record_details={**item.record_details, key: details})
         for key in (third, fourth):
             item_changes.edit_change(self.path, key, seed)
+            # A check that waits always has its delivery file.
+            delivery = change_routing.delivery_path(change_routing.review_root(), self.path, key)
+            delivery.parent.mkdir(parents=True, exist_ok=True)
+            _ = delivery.write_text(json.dumps({"validation": validation}))
             review_later.save(key, datetime.fromisoformat("2099-01-01T00:00:00-05:00"))
         batch = self.path.parent / "batch.json"
         entry = {"list": str(self.path), "production": DOC, "op": "verdict"}

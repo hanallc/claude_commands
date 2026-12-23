@@ -10,7 +10,7 @@ from enum import Enum, auto
 from pathlib import Path
 from urllib.parse import urlencode
 
-from scripts.production import investigation, list_exchange, list_records, staff, the_list, update_registration
+from scripts.production import investigation, item_changes, list_exchange, list_records, staff, the_list, update_registration
 from scripts.review_links import change_page, family_routes, item_links, list_page, new_item_dialog, page_frame
 from scripts.review_links import list_question_delivery, review_actions, review_items, review_page, review_submissions, send_hold
 
@@ -115,7 +115,18 @@ def stored_efficiency(key: str) -> bool:
     return any(row["key"] == key and row["item"] == family_move.STORED for row in family_move.read_plan(family).records)
 
 
+def change_link(key: str) -> str:
+    """Return the item that holds a moved change. A change on no item has no address here."""
+    if review_items.moved_change(key):
+        index = item_changes.index()
+        if identity := index.holders.get(key):
+            return studio_url(index.items[identity])
+    return ""
+
+
 def link(key: str, snapshot: review_page.ReviewSnapshot) -> str:
+    if url := change_link(key):
+        return url
     if is_moved(key):
         row = destination(key)
         if isinstance(row, list_records.ScannedListRow):

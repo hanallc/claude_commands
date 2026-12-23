@@ -23,7 +23,7 @@ from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, for_you_page, list_page, moved_saves
-from scripts.review_links import new_item_dialog
+from scripts.review_links import new_item_dialog, old_addresses
 from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_save_bug
 from scripts.review_links import review_submissions, save_receipts, send_hold, serve
 from scripts.lib.user_zone import user_zone
@@ -59,7 +59,10 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 reply = self.request(review_page.PAGE_PATH + "?" + urlencode({"filed": key}))
                 self.assertEqual(json.loads(reply.body), {"url": target})
                 link = review_page.PAGE_PATH + "?" + urlencode({"item": key})
-                result = self.request(link, headers={"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"})
+                navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+                self.assertTrue(self.request(link, headers=navigation).body.startswith(old_addresses.FRAGMENT_PAGE))
+                # The browser opens the link again with its fragment.
+                result = self.request(f"{link}&{old_addresses.FRAGMENT}=1", headers=navigation)
                 self.assertEqual((result.status, result.headers.get("location")), (303, target))
         self.assertEqual(path.read_bytes(), original)
 

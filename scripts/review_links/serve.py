@@ -60,7 +60,7 @@ from scripts.lib import atomic_file, conf, models_registry, scratch, session_fol
 from scripts.lib.file_lock import exclusive
 from scripts.lib.process_group import run_process_group
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, change_review, investigation, item_changes, record_store, staff, the_list, tidy_wrapped
+from scripts.production import change_routing, change_review, investigation, record_store, staff, the_list, tidy_wrapped
 from scripts.production.development_roles import is_test_kind
 from scripts.list_stop import admission as list_admission
 from scripts.review_links import stop_view
@@ -1951,14 +1951,6 @@ def moved_card(key: str) -> bool:
     return review_items.moved_change(key) or moved_saves.is_moved(key)
 
 
-def saved_card_link(key: str, snapshot: review_page.ReviewSnapshot) -> str:
-    if review_items.moved_change(key):
-        index = item_changes.index()
-        if identity := index.holders.get(key):
-            return moved_saves.studio_url(index.items[identity])
-    return moved_saves.link(key, snapshot)
-
-
 def old_console_link(root: Path, path: str) -> str:
     """Give the fixed console address for an older console, browser or rebuild link."""
     parts = urlsplit(path)
@@ -2402,7 +2394,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 snapshot = server.review_cache.get()
                 if 'filed' in fields:
                     item = fields['filed'][0]
-                    url = saved_card_link(item, snapshot)
+                    url = moved_saves.link(item, snapshot)
                     if not url and 'indexed' not in fields:
                         url = snapshot.filed_item_url(root, item, include_done=True,
                                                       allow_shown_id=fields.get('item-kind') == ['id'])
@@ -2415,7 +2407,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     allow_shown_id = 'jump' not in fields and 'item' in fields and fields.get('item-kind') == ['id']
                     if item and fields.get('from') != ['studio-question']:
                         if self.may_open_document():
-                            saved_link = saved_card_link(item, snapshot)
+                            saved_link = moved_saves.link(item, snapshot)
                             if self.is_document_navigation():
                                 location = saved_link
                         if not saved_link:
