@@ -10925,7 +10925,7 @@ function bindFeedbackForm(form,view=tableView){
     const requestTimeoutSeconds=listRequestSeconds();
     const response=await (action==='works' || usesWords || heldSave
      ? hold.post(actionPath,{...options,requestTimeoutSeconds},saveAction || asksQuestion ? null : receiver)
-     : heldFetch(actionPath,{...options,signal:listRequestSignal(),repeatable:true,requestTimeoutSeconds}));
+     : heldFetch(actionPath,{...options,signal:listRequestSignal(),keepalive:false,repeatable:true,requestTimeoutSeconds}));
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
@@ -11494,7 +11494,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  let result={},error='';
  try{
   const response=await (go || retry
-   ? heldFetch(path,{...options,repeatable:true,requestTimeoutSeconds:listRequestSeconds()})
+   ? heldFetch(path,{...options,keepalive:false,repeatable:true,requestTimeoutSeconds:listRequestSeconds()})
    : fetch(path,options));
   const payload=await response.json();
   if(!payload || typeof payload!=='object' || Array.isArray(payload))
@@ -12984,7 +12984,7 @@ function signedSequence(section){
 }
 async function postListAction(body){
  const response=await heldFetch(actionPath,{method:'POST',body,signal:listRequestSignal(),
-  repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
+  keepalive:false,repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
  return {response,result:await response.json()};
 }
 async function postListEdit(body,failure,refused){
