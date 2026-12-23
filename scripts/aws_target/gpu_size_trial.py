@@ -5831,7 +5831,7 @@ def remove_after_stop(folder: Path) -> None:
 
 def stop_command_timeout() -> float:
     # Leave time for both the unit stop and a removal request if the unit is absent.
-    return conf.read_or_repository('shutdown', missing_keys_from_repository=True).whole('stop_grace_seconds') / 3
+    return conf.read_or_repository('shutdown').whole('stop_grace_seconds') / 3
 
 
 def start_input_removal(folder: Path, fallback: ExitStack) -> None:
