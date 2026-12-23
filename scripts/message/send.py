@@ -2899,9 +2899,10 @@ def accept_once_locked(states: KeyStates, key: str) -> None:
     # The receipt already marks the transaction as changed. Avoid copying every record.
     addresses = {files.identity, staff_queue_key(files.identity), *receipt["last"]}
     records = states.records if isinstance(states, review_hold.KeyChanges) else states
-    for state in records.values():
-        if "handoffs" not in state and "pause_acceptance" not in state:
+    for name, saved in review_hold.scan_records(records):
+        if "handoffs" not in saved and "pause_acceptance" not in saved:
             continue
+        state = records[name]
         for address, handoff in tuple(state.get("handoffs", {}).items()):
             if handoff["wait"] != HandoffWait.RESUME:
                 continue
@@ -3873,16 +3874,17 @@ def unique_old_receipt(receipt: RelayTranscriptReceipt, timestamp: datetime, bod
                 and other.get("body_sha256") == body_sha256
                 and ("sent_at" not in other or datetime.fromisoformat(other["sent_at"]) < timestamp))
 
+    def matching(state: KeyState) -> list[RelayTranscriptReceipt]:
+        return [saved for attempt in pending_deliveries(state).values()
+                if (claim := attempt.get("postmaster")) and claim["stage"] == "relay-unconfirmed"
+                and (saved := claim.get("transcript_receipt")) is not None and matches(saved)]
+
     with locked():
         states = read_key_states(require_readable=True)
         claims: list[RelayTranscriptReceipt] = []
-        for state in states.values():
-            for attempt in pending_deliveries(state).values():
-                claim = attempt.get("postmaster")
-                if claim and claim["stage"] == "relay-unconfirmed":
-                    saved = claim.get("transcript_receipt")
-                    if saved is not None and matches(saved):
-                        claims.append(saved)
+        for key, record in review_hold.scan_records(states):
+            if matching(record):
+                claims.extend(matching(states[key]))
         queues: dict[Path, list[QueueRow]] = {}
         count = len(claims)
         for path in (STATE / "queue").glob("*.jsonl"):
@@ -12948,12 +12950,13 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
                    else membership.by_current_session(member.conversation))
         lock_id = row.id if row is not None else identity
         # Keep the native queue exclusive with pending and the member exclusive with other drains.
+        # Mark the wait first. A return below must not lose the wake at the next unlock.
+        if lock_id != identity:
+            review_hold.mark_native_waiter(lock_id, identity)
         if isinstance(member, ConversationRecipient) and row is not None:
             if not turns.enter_context(kept_turn(staff_queue_key(row.id))):
                 review_hold.mark_kept(identity)
                 return EXIT["failed"]
-        if lock_id != identity:
-            review_hold.mark_native_waiter(lock_id, identity)
         with review_hold.try_pause_lock(lock_id) as available:
             if available:
                 review_hold.clear_kept_mark(identity)
