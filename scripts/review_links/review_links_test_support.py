@@ -2587,9 +2587,11 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             go_post(handler)
 
         with (patch.object(change_page, "send_to_staff", side_effect=send_error) as delivery,
+              patch.object(list_page, "deliver_go", wraps=list_page.deliver_go) as deliver,
               patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client)):
             code, reply = self.post(go_ledger.GO_PATH, body)
             self.assertTrue(self.go_posts.wait_until_none_run(), "The Go POST did not finish.")
+            self.assertEqual(deliver.called, code == 200, "A Go with code 200 starts its delivery.")
         return code, reply, delivery
 
     def sent_messages(self, delivery: Mock) -> dict[str, list[str]]:

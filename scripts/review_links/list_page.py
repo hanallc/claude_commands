@@ -4994,6 +4994,9 @@ class SavedWordsRetries:
         return iter(self.retries)
 
 
+_reported_lost_goes: set[str] = set()
+
+
 def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) -> SavedWordsRetries:
     """Return signed retries for the saved words on one List item."""
     if not {"keeper", "id", "request", "token"} <= fields.keys() or any(len(values) != 1 for values in fields.values()):
@@ -5022,17 +5025,16 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
             continue
         try:
             entry = go_ledger.read(ledger, ask.go_id)
-        except FileNotFoundError as error:
+        except (OSError, ValueError) as error:
             # Another read cannot find a record that is gone. A missing folder can come back.
-            if (ledger / go_ledger.LEDGER_FOLDER).is_dir():
+            gone = isinstance(error, FileNotFoundError) and (ledger / go_ledger.LEDGER_FOLDER).is_dir()
+            if not gone or ask.go_id not in _reported_lost_goes:
+                print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
+            if gone:
+                _reported_lost_goes.add(ask.go_id)
                 lost.append(ask.ask_id)
             else:
-                print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
                 complete = False
-            continue
-        except (OSError, ValueError) as error:
-            print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
-            complete = False
             continue
         if (entry["go_id"], entry["item"], entry["ask"], entry["target"], entry["what"]) != (
                 ask.go_id, f"{keeper}/{identity}", ask.ask_id, ask.target, ask.what):
