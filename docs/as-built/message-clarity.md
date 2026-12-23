@@ -131,6 +131,7 @@ The worker delivers older messages without a deadline and sends no late notice f
 The worker skips saved delivery notices unless the recipient has no staff record.
 In that case, the worker sends one notice to the current holder of `MESSAGE_OWNER_NOTICES`.
 The worker records a separate receipt for each saved notice after acceptance.
+A usual late notice ends with the message ID, so the repeat guard does not hold notices for different messages.
 For a usual late notice, the worker records the attempt after the send ends.
 A refusal or hold ends that attempt.
 If a busy lock or an error stops the send, the worker tries the notice again on the next retry.

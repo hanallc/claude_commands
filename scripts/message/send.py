@@ -11670,6 +11670,9 @@ def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succe
             return
     body = delay_notice_body(receiver, text, bool(succeeded), shown_sender=shown_sender,
                              message_id=key.removeprefix("group-delay:"), unconfirmed=unconfirmed, whole=whole)
+    if succeeded is None and not shown_sender:
+        # The repeat guard holds the third notice with the same text.
+        body += f" Message ID: {key.removeprefix('group-delay:').partition(':')[0]}."
     summary = ("Recipient has no staff record" if shown_sender else
                "Delivery retry succeeded" if succeeded else "Grouped message delivery failed")
     result = send(Options(RosterLookup(address), "send.py", summary,

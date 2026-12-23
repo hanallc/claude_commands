@@ -3237,6 +3237,27 @@ class SendTests(SendFixture):
                                 self.assertEqual(len(self.relayed), 1)
         self.assertEqual(self.staff_rows["recipient"], producer)
 
+    def test_late_notices_with_the_same_first_words_each_arrive(self) -> None:
+        at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        self.session("fixture", "fixture")
+        key = review_hold.BatchRecipientKey("recipient")
+        messages: list[dict[str, object]] = [{
+            "sender": "fixture", "sent": at.timestamp(), "native_id": "session:fixture",
+            "text": f"One two three four five six seven eight nine ten {index}.",
+            "key": f"report:{index}", "key_recipient": "staff:recipient", "once_per_key": False,
+            "sender_staff_id": "fixture", "message_id": f"message-{index}",
+            "release_by": at.timestamp() + 60, "notice_at": at.timestamp() + 120} for index in range(3)]
+        write_text_atomic(key.state_path, json.dumps({
+            "typed_at": None, "messages": messages, "releasing": None, "ready": False, "timer": None,
+            "paused": [], "wait": "group"}))
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+            send.report_overdue_messages(key)
+        self.assertEqual(len(self.relayed), 3)
+        for index, notice in enumerate(self.relayed):
+            self.assertIn("missed the release time", notice.text)
+            self.assertIn(f"message-{index}", notice.text)
+
     @contextmanager
     def scheduled_sender(self) -> Generator[ScheduledSends]:
         """Run the List's own send command through the real sender in this process."""
