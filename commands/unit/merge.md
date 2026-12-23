@@ -85,17 +85,19 @@ Preserve the showrunner's order and active holds when a new notice arrives.
 The showrunner records the producer's go for the exact commit.
 Run `land_queue.py list` to see which rows need migration.
 Ask the showrunner to run `migrate` and record each approval as described in `commands/showrunner/produce.md`.
-A "merge line" notice from `land_queue` means rows wait for you. Act on it when no group of yours runs.
-A "merge line" notice that a group published to your branch means: run the CI and land of that branch.
-When the line is free, call `land_queue.py take-bump`.
-It returns a fix for an open `merge blocking` item first, then a bump row.
-Dispatch its arguments to `merge_checkpoint.py` as a single command.
-If no bump is ready, call `land_queue.py recover-group`.
-Use its group ID to resume an interrupted claim or retry a failure receipt.
-It returns only groups of the productions that you serve.
-Recovery reads the saved members of old groups.
-Call `land_queue.py claim-group` if there is no group to recover.
-Dispatch `land_queue.py run-group <id>` for the recovered or new group through the merge worker.
+1. Run `land_queue.py take-bypass` for a Bypass notice, even when your group runs.
+2. Run `land_queue.py take-merge-first` for a Merge first notice, even when your group runs.
+3. If the command reports a higher priority, run `take-bypass` first.
+   A fix for an open `merge blocking` item takes priority when it has no explicit order.
+4. If a push blocks the order, repeat the command after the push.
+5. Send the exact claim arguments to `merge_checkpoint.py` as one command.
+6. When no group runs, check `take-bypass` and then `take-merge-first` for remaining orders.
+7. After the orders end, run `land_queue.py recover-group`.
+   Recovery reads the saved members of groups that your unit serves.
+8. If recovery finds no group, run `land_queue.py claim-group`.
+9. If either command prints a take command, run that command first.
+10. Send `land_queue.py run-group <id>` to the merge worker for the recovered or new group.
+11. Run CI and land the branch when a group publishes to your branch.
 When nate put the merge runs outside the AWS daily limit, add `--outside-daily-limit "<his words>" --approved-by <production>` to `run-group`.
 The showrunner of that production approves each use. The monthly limit still counts the run.
 </MergeQueue>
@@ -196,19 +198,16 @@ Return failures to the owning unit and showrunner with the failed command and ev
 For the `~/.claude` repository, the production's merge tests replace CI, smoke, and Mac-run steps.
 </MergeGates>
 
-## Bumps
+## Merge orders
 
-<MergeBumps>
-Apply `commands/showrunner/bump.md` when the order's showrunner bumps a checkpoint.
-Dispatch the urgent checkpoint with `--bump` under <MergeCheckpoint/>.
-Keep the existing independent `bump_gate.py` supervisor and its receipt for the pushed tip.
-Require the worker to return that receipt and the pushed tip.
-Read the gate result from buildlog `gate_runs` by the tip commit, not from a log.
-Adopt an existing supervisor after restart; do not start a second gate for its tip.
-Keep the urgent order active until its required gate passes.
-A gate blocked with "could not complete placement" ran no tests.
-Start it once more with `bump_gate.py --record <step record> --retry-placement`.
-</MergeBumps>
+See `commands/showrunner/merge_first.md` and `commands/showrunner/bypass.md` for the two orders.
+Keep `--claim` and its ID in the single command.
+Only a bypass or a red fix uses `--tests-after-merge`.
+Keep the receipt and the pushed tip from `after_merge_gate.py`.
+Read the result in buildlog `gate_runs` by tip.
+Use the same supervisor after a restart.
+For a placement failure before tests start, run `after_merge_gate.py --record <step record> --retry-placement` once.
+
 
 ## Builds and promotion
 

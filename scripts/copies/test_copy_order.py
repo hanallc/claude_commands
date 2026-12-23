@@ -25,7 +25,7 @@ from scripts.lib import build_folders
 from scripts.lib.shell_test_support import shell_functions
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_pressure_reading
-from scripts.production import bump_gate, checkpoint_gate, waiting
+from scripts.production import after_merge_gate, checkpoint_gate, waiting
 from scripts.production.production_doc import Production
 from scripts.production.staff_test_support import fixture_member
 
@@ -91,30 +91,30 @@ class CopyOrderTests(CopyOrderFixture):
             waiting.scratch_test(production, unit.name, command, self.root / "scratch-state")
         admit.assert_called_once()
 
-    def test_bump_queue_command_waits_before_it_creates_a_copy(self) -> None:
+    def test_after_merge_queue_command_waits_before_it_creates_a_copy(self) -> None:
         self.queue.hold_starts()
         tip = subprocess.run(["git", "-C", str(self.source), "rev-parse", "HEAD"], check=True,
             capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS).stdout.strip()
         command = [sys.executable, str(self.source / "gate.py"), "--tests-only"]
-        record: checkpoint_gate.BumpGateRecord = {
+        record: checkpoint_gate.AfterMergeGateRecord = {
             "tip": tip, "checkpoint": tip, "production_doc": str(self.root / "production.md"),
             "owner_id": self.owner, "unit_id": self.owner, "name": "fixture", "merge_branch": "main",
             "checkout": str(self.source), "production_log": "production.log", "zone": "UTC", "unit": "fixture",
             "delivered_to": [], "paths": [], "merge_tests": [command], "flakes": [], "flaky_tests": [],
             "started": "2026-11-17T00:00:00Z", "pid": 0, "proc_start": "", "result": "pending",
-            "detail": "", "log": str(self.root / "bump.log")}
-        path = self.root / "bump.json"
+            "detail": "", "log": str(self.root / "after-merge.log")}
+        path = self.root / "after-merge.json"
         checkpoint_gate.save_record(path, record)
-        with (mock.patch.object(bump_gate, "run_checkpoint_test_steps",
-                  side_effect=AssertionError("the bump command started before admission")),
-              mock.patch.object(bump_gate, "complete_gate",
-                  side_effect=AssertionError("the pending bump gate sent a result")),
+        with (mock.patch.object(after_merge_gate, "run_checkpoint_test_steps",
+                  side_effect=AssertionError("the command after the merge started before admission")),
+              mock.patch.object(after_merge_gate, "complete_gate",
+                  side_effect=AssertionError("the pending gate after the merge sent a result")),
               self.assertRaises(AdmissionWaitReached), stop_before_copy(self, self.copy_root)):
-            _ = bump_gate.run_gate(path)
+            _ = after_merge_gate.run_gate(path)
         request = next(request for request in self.requests if isinstance(request, wire.AdmitRequest))
         self.assertEqual(request.identity.job, StepJob("test-all"))
 
-    def test_bump_admission_selects_the_package_from_its_tip(self) -> None:
+    def test_after_merge_admission_selects_the_package_from_its_tip(self) -> None:
         tools = self.verify_source()
         environment = self.verify_run_environment(tools)
         _ = (Path(environment["CONF_DIR"]) / "build_targets.conf").write_text(
@@ -127,14 +127,14 @@ class CopyOrderTests(CopyOrderFixture):
         _ = copies.git(self.source, "add", "Cargo.toml")
         _ = copies.git(self.source, "-c", "user.name=Test", "-c", "user.email=copies@example.invalid",
                        "commit", "-qm", "rename the current package")
-        record: checkpoint_gate.BumpGateRecord = {
+        record: checkpoint_gate.AfterMergeGateRecord = {
             "tip": tip, "checkpoint": tip, "production_doc": str(self.root / "production.md"),
             "owner_id": self.owner, "unit_id": self.owner, "name": "fixture", "merge_branch": "main",
             "checkout": str(self.source), "production_log": "production.log", "zone": "UTC", "unit": "fixture",
             "delivered_to": [], "paths": ["src/lib.rs"], "merge_tests": [], "flakes": [], "flaky_tests": [],
             "started": "2026-11-17T00:00:00Z", "pid": 0, "proc_start": "", "result": "pending",
-            "detail": "", "log": str(self.root / "bump.log")}
-        path = self.root / "bump.json"
+            "detail": "", "log": str(self.root / "after-merge.log")}
+        path = self.root / "after-merge.json"
         checkpoint_gate.save_record(path, record)
         self.queue.hold_starts()
 
@@ -145,13 +145,13 @@ class CopyOrderTests(CopyOrderFixture):
             raise AdmissionWaitReached("the private admission wait has no copy")
 
         with (mock.patch.dict(os.environ, {**environment, "MERGE_CHECKPOINT_VERIFY": str(CHECKOUT / "scripts/direct/verify.sh")}),
-              mock.patch.object(bump_gate, "run_checkpoint_test_steps",
-                  side_effect=AssertionError("the bump command started before admission")),
-              mock.patch.object(bump_gate, "complete_gate",
-                  side_effect=AssertionError("the pending bump gate sent a result")),
+              mock.patch.object(after_merge_gate, "run_checkpoint_test_steps",
+                  side_effect=AssertionError("the command after the merge started before admission")),
+              mock.patch.object(after_merge_gate, "complete_gate",
+                  side_effect=AssertionError("the pending gate after the merge sent a result")),
               self.assertRaises(AdmissionWaitReached),
               mock.patch.object(client.WaitOutput, "__call__", new=staticmethod(observe))):
-            _ = bump_gate.run_gate(path)
+            _ = after_merge_gate.run_gate(path)
         request = next(request for request in self.requests if isinstance(request, wire.PlacementRequest))
         self.assertEqual(request.constraints.package, "sample")
 

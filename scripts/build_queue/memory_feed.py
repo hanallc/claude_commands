@@ -2358,10 +2358,10 @@ def _merge_stop_words(stop: land_runs.LandResult) -> str:
 
 @dataclass(frozen=True)
 class _MergeLine:
-    """What a merge group can wait for: a failed land, a bump, or the group that runs now."""
+    """A group can wait for a failed land, an order, a fix for main, or another group."""
 
     stops: dict[str, land_runs.LandResult]
-    bumps: dict[str, str]
+    urgents: dict[str, str]
     running_changes: int
 
 
@@ -2392,8 +2392,8 @@ def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, 
         return f"held, because {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
     if (stop := line.stops.get(group.group_id)) is not None:
         return _merge_stop_words(stop)
-    if bump := line.bumps.get(group.pinned.production):
-        return f"waits for the bump of {bump} to merge first"
+    if urgent := line.urgents.get(group.group_id):
+        return f"waits for {urgent}"
     if line.running_changes:
         return f"waits for the merge group of {line.running_changes} changes to finish"
     return f"waits for the merge unit to start test run {group.run_count + 1}" if group.run_count else "waits for its first test run"
@@ -2508,9 +2508,18 @@ def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[
                if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
     linked_items = _list_items_for({member.item for group in visible.values() for member in group.members})
     views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
-    bumps = land_queue.pending_bumps() if claimed - running else []
+    urgents: dict[str, str] = {}
+    for key, group in visible.items():
+        if key in claimed - running:
+            order = land_queue.open_order(items, group.pinned.production, group.pinned.merge_branch)
+            if order is None:
+                fix = land_queue.pending_urgent(group.pinned.production)
+                if fix and not fix.get("order"):
+                    order = fix
+            if order:
+                urgents[key] = land_queue.urgent_label(order)
     line = _MergeLine(_merge_group_stops() if claimed - running else {},
-                      {row.get("destination", ""): row["label"] for row in bumps},
+                      urgents,
                       sum(views[key]["changes"] for key in running if key in views))
     for key in views:
         views[key]["now"] = _merge_group_state(visible[key], views[key], running=key in running, line=line)

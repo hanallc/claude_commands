@@ -294,7 +294,7 @@ Use `/set_model` to update a role's live sessions during a turn or while idle.
 - `--review-trial "<line>"` and `--delivers "<line>"`.
 - `--shrink` or `--as-built`.
 - `--trailer <line>` (repeatable), `--regime after|trial`, `--holds K`, and `--merge-defects D`.
-- `--excluded "<why>"`, `--cancel-prior`, `--bump`, and `--scratch <dir>`.
+- `--excluded "<why>"`, `--cancel-prior`, `--tests-after-merge`, and `--scratch <dir>`.
 
 `produce.md` `<MergeCheckpoint/>` sends the command to a merge unit when one serves the production.
 Otherwise, the showrunner starts single and batch merges with `detached_runs.py start --session-dir "<STATE_DIR>"`.
@@ -341,24 +341,27 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
   [Review regime records](review-regime-trial.md) define the line.
   `--cancel-prior` is refused with `Push: git`.
   `MergeRequest.delivers` and `excluded` use `str`, with `""` for an absent value.
-- **User bump.** `--bump` accepts only code checkpoints.
+- **Tests after the merge.** `--tests-after-merge` accepts only code checkpoints.
   It refuses `--shrink`, `--as-built`, and `--from-child` before merging.
   The normal path checks still apply.
   Checkpoints that require tests run them after the push, including on a retry between merge and push.
-  `start_gate` starts `bump_gate.py --record <step record>` before promotion.
+  `start_gate` starts `after_merge_gate.py --record <step record>` before promotion.
   The checkpoint does not wait for its result.
   `copies.standing` supplies a checkout of the recorded pushed tip.
   `checkpoint_gate.run_checkpoint_test_steps` supplies the shared test, flake, and retry rules.
-  The production checkout retains flake notes, and `bump-gate.log` retains output.
+  The production checkout retains flake notes, and the gate log retains output.
   The record holds the test plan, tip, runner pid and start, result, detail, and successful recipients.
   A live runner prevents another launch; unknown liveness holds the gate.
   A dead runner without a result permits another launch.
   Completion and delivery compare the current tip, pid, and process start under `checkpoint_gate.record_lock`.
   A replaced runner cannot publish a result or deliver a notice.
-  Red results reach the unit and showrunner; green results reach the showrunner.
+  Green results reach the showrunner. Red and blocked results reach the unit and showrunner.
+  A bypass failure also reaches the List producer. All three get an urgent notice with the revert commands.
   A gate blocked by a placement fault ran no tests.
-  `bump_gate.py --record <step record> --retry-placement` starts it once more in a new `builds.slice` scope.
-  The command refuses any other result, and a second placement fault.
+  `after_merge_gate.py --record <step record> --retry-placement` starts it once more in a new `builds.slice` scope.
+  The command also accepts a blocked gate that records no test start.
+  For red results without start data, the log must confirm the failure before completion and show no completed test step.
+  The command permits one retry.
   Delivery resolves current sessions from the recorded fixed owner and unit ids.
   Each successful recipient is saved, and a failed send gets one retry.
   `MERGE_CHECKPOINT_SEND` selects the sender for tests.
@@ -432,7 +435,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Otherwise, it retries the whole failed package.
      A package with its own Cargo configuration below the workspace root runs from its package folder.
      A standalone package runs from its package folder. A separate workspace gets its own Verify call.
-     A bump gate uses the same joined command to prepare admission and run the first group from the checkout root.
+     An after-merge gate uses the same joined command to prepare admission and run the first group from the checkout root.
      Only the first Verify command receives the prepared assignment. Later commands and reruns request their own placement.
      When the first group needs another folder, Verify requests admission from that folder.
      Changed examples run through `verify.sh example`.
@@ -1723,7 +1726,7 @@ A reported file can close when the local tracking ref shows its commit on `origi
 A reported file does not cause a fetch.
 Main ancestry proves closure without a queue ancestry check.
 
-The watcher reads the merge line and active bump claims before it fetches main.
+The watcher reads the merge line and active urgent claims before it fetches main.
 For a direct land, the watcher reads the repository from the land process's open merge lock.
 The watcher defers checkpoint notices and closures for that repository during the land.
 If the watcher cannot identify the land repository, it prints a diagnostic and defers all checkpoint decisions for that tick.

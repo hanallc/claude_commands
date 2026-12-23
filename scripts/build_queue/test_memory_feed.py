@@ -69,7 +69,7 @@ from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.build_steps import OTHER_COMMAND, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
-from scripts.production import merge_bisect, merge_group_record, staff
+from scripts.production import land_queue, merge_bisect, merge_group_record, staff
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_runtime_id
 from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
@@ -143,6 +143,32 @@ def outside_queue_fixture_groups(root: Path) -> dict[str, str]:
 
 
 class MemoryFeedTests(MemoryFeedFixture):
+    def test_merge_group_names_the_order_or_main_fix(self) -> None:
+        group = self.merge_group_fixture(queued=True)
+        row = land_queue.LineItem(label="alpha 2", batch="", commits=["d" * 40], added="now",
+                                  destination=group.pinned.production, branch=group.pinned.merge_branch)
+        with mock.patch.object(land_queue, "pending_urgents", return_value=[row]):
+            def reason() -> object:
+                return self.merge_group_json(self.feed_json(captured_reading())["waiters"])["now"]
+
+            self.assertEqual(reason(), "waits for the fix of main alpha 2")
+            for kind, title in ((land_queue.OrderKind.FIRST, "Merge first"), (land_queue.OrderKind.BYPASS, "Bypass")):
+                row["order"] = land_queue.UrgentOrder(kind=kind, words="now", tab="test", at="now", session="me")
+                self.assertEqual(reason(), f"waits for {title} of alpha 2")
+                row["destination"] = "other"
+                missing = land_queue.LineItem(label="gone", batch="", commits=[], added="now",
+                                             destination="missing", branch=group.pinned.merge_branch, order=row["order"])
+                with (mock.patch.object(land_queue, "pending_urgents", return_value=[missing, row]),
+                      mock.patch.object(staff, "snapshot"),
+                      mock.patch.object(land_queue, "merge_unit_of", side_effect=[OSError("missing document"), "unit", "unit"])):
+                    self.assertEqual(reason(), f"waits for {title} of alpha 2")
+                with mock.patch.object(staff, "snapshot"), mock.patch.object(land_queue, "merge_unit_of", return_value="shared"):
+                    self.assertEqual(reason(), f"waits for {title} of alpha 2")
+                    row["branch"] = "other-branch"
+                    self.assertNotIn(title, str(reason()))
+                row["branch"] = group.pinned.merge_branch
+                row["destination"] = group.pinned.production
+
     def test_report_reuses_only_an_unchanged_index_before_the_deadline(self) -> None:
         path = index.index_path()
         path.parent.mkdir(parents=True, exist_ok=True)
