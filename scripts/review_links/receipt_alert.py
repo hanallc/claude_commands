@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import json
 import os
@@ -16,16 +17,15 @@ from typing import NotRequired, TypedDict, cast
 from urllib.parse import parse_qsl, urlsplit
 
 from scripts.lib import atomic_file, conf
-from scripts.message import review_hold, send
+from scripts.message import send
 from scripts.production import change_review, duty_alert, list_destination, list_records, producer_map, record_store, staff
-from scripts.review_links import change_page, new_item_dialog, notice_alerts, review_submissions, save_log, send_hold
+from scripts.review_links import change_page, new_item_dialog, review_submissions, save_log, send_hold
 from scripts.review_links.change_page import send_to_staff as send_to_staff
 from scripts.review_links.review_keys import review_delivery_key
 from scripts.review_links.send_hold import AlertRoute as AlertRoute
 
 MESSAGE_WAIT = ".review-link-message-receipt-"
 NEW_ITEM_PATHS = frozenset((new_item_dialog.NEW_ITEM_PATH, new_item_dialog.STUDIO_NEW_ITEM_PATH))
-SENDER_LOCK_SECONDS = 2
 _pending: set[Path] = set()
 _watch_lock = threading.RLock()
 _checks = threading.Lock()
@@ -67,18 +67,33 @@ def _notify(route: AlertRoute, text: str) -> bool:
     return isinstance(result, change_page.DeliveryConfirmed)
 
 
-def _without_sender_alert(key: str, recipients: list[staff.StaffId]) -> list[staff.StaffId]:
-    """Leave out each recipient whose delivery already gave an alert. A record that cannot be read proves no alert."""
+def _sender_states() -> send.KeyStates:
+    """Read the record of the sender. A record that cannot be read proves no alert."""
     try:
-        with review_hold.limit_message_wait(time.monotonic() + SENDER_LOCK_SECONDS):
-            states = send.read_key_states(require_readable=True)
-            members = staff.snapshot()
-            sessions = {row.id: str(row.current_session) for person in recipients if (row := members.by_id(person))}
-            return [person for person in recipients if not notice_alerts.stop_evidence(
-                key, person, sessions.get(person, ""), states, []).sender_alerted]
-    except review_hold.DirectorReleaseLockBusy:
-        # The next pass reads the record again.
-        raise
+        return send.read_key_states(require_readable=True)
+    except (OSError, ValueError):
+        return {}
+
+
+def _sender_alerted(states: send.KeyStates, key: str, person: staff.StaffId, session: str) -> bool:
+    """Report if a session got the alert of the sender. An alert that waits, or that has no send time, does not count."""
+    notices = states.get(key, {"last": {}}).get("review_notices", {})
+    for slot in (person, f"staff:{person}", f"session:{session}"):
+        alert = f"kept-handoff:{notices.get(slot, '')}"
+        state = states.get(alert, {"last": {}})
+        if (send.accepted_in_state(states, alert) and state["last"] and not state.get("pending")
+                and all(send.accepted_wait(state, address, stamp) is None for address, stamp in state["last"].items())):
+            return True
+    return False
+
+
+def _without_sender_alert(states: send.KeyStates, key: str, recipients: list[staff.StaffId]) -> list[staff.StaffId]:
+    """Leave out each recipient whose delivery already gave an alert."""
+    members = staff.snapshot()
+    sessions = {row.id: str(row.current_session) for person in recipients if (row := members.by_id(person))}
+    try:
+        return [person for person in recipients
+                if not _sender_alerted(states, key, person, sessions.get(person, ""))]
     except (OSError, ValueError):
         return recipients
 
@@ -181,14 +196,15 @@ def check_saves(holds: send_hold.Holds, *, stopped: bool) -> None:
 
 
 def _has_first_message(saved: send_hold.PendingFile) -> bool:
-    """The marker of a saved New item gives the alert for its first message, so the save gives none."""
+    """A failed first message starts its own alert in the marker, so the save gives none."""
     if urlsplit(saved["path"]).path not in NEW_ITEM_PATHS:
         return False
     try:
         fields = cast(object, json.loads(base64.b64decode(saved["body"])))
         request = cast(dict[str, object], fields).get("request_id") if isinstance(fields, dict) else None
-        return review_submissions.first_message_marker(str(request)).exists()
-    except (ValueError, review_submissions.SubmissionError):
+        marker = cast(_FirstMessage, change_page.stored_record(review_submissions.first_message_marker(str(request))))
+        return "held_at" in marker
+    except (OSError, ValueError, review_submissions.SubmissionError):
         return False
 
 
@@ -330,7 +346,7 @@ def watch_message(status: change_page.DeliveryStatus, delivery: change_page.Mess
         _save_watch(path, held)
 
 
-def _check_message(status: change_page.DeliveryStatus, path: Path) -> None:
+def _check_message(status: change_page.DeliveryStatus, path: Path, sender: Callable[[], send.KeyStates]) -> None:
     held = cast(_HeldMessage, change_page.stored_record(path))
     source, row, attempt = Path(held["source"]), held["row"], held["attempt"]
     page = status.metadata_page(change_page.ReviewPage(source, source.parent, (row,), ""))
@@ -349,15 +365,7 @@ def _check_message(status: change_page.DeliveryStatus, path: Path) -> None:
         return
     if "receipt_alert" in held or not _late(held["held_at"]):
         return
-    silent = _without_sender_alert(key, waiting)
-    text = _message("Change review delivery needs attention", source, row, silent, change=change) if silent else None
-    _alert_watch(path, held, owner, source, text)
-
-
-def _alert_watch(path: Path, held: _HeldMessage, owner: _AlertOwner, source: Path, text: str | None) -> None:
-    """Without text, the sender gave the alert. The file keeps only the mark."""
-    route = held.get("alert_route") or _route(owner, review_delivery_key(
-        source, held["row"], held["attempt"], purpose="receipt"))
+    route = held.get("alert_route") or _route(owner, review_delivery_key(source, row, attempt, purpose="receipt"))
     if route is None:
         return
     with _watch_lock:
@@ -366,9 +374,11 @@ def _alert_watch(path: Path, held: _HeldMessage, owner: _AlertOwner, source: Pat
         if "alert_route" not in held:
             held["alert_route"] = route
             _save_watch(path, held)
+    # With no silent recipient, the file keeps only the mark.
+    silent = _without_sender_alert(sender(), key, waiting)
     failure: change_page.FinalSendFailure | None = None
     try:
-        if text is not None and not _notify(route, text):
+        if silent and not _notify(route, _message("Change review delivery needs attention", source, row, silent, change=change)):
             return
     except change_page.FinalSendFailure as error:
         failure = error
@@ -384,7 +394,7 @@ def _alert_watch(path: Path, held: _HeldMessage, owner: _AlertOwner, source: Pat
         raise failure
 
 
-def _check_dispatch(status: change_page.DeliveryStatus, path: Path) -> None:
+def _check_dispatch(status: change_page.DeliveryStatus, path: Path, sender: Callable[[], send.KeyStates]) -> None:
     with status.locked():
         fields = cast(change_page.StoredDeliveryCloseout, change_page.stored_record(path))
         dispatch = fields.get("review_dispatch")
@@ -421,7 +431,7 @@ def _check_dispatch(status: change_page.DeliveryStatus, path: Path) -> None:
                 return
             dispatch["alert_route"] = route
             status.write_closeout(path, fields)
-    silent = _without_sender_alert(key, waiting)
+    silent = _without_sender_alert(sender(), key, waiting)
     failure: change_page.FinalSendFailure | None = None
     try:
         if silent and not _notify(route, _message("Change review delivery needs attention", source, row, silent, change=change)):
@@ -462,15 +472,17 @@ def check_messages(status: change_page.DeliveryStatus) -> None:
                 status.receipts_scanned = True
             _add_watch_files(status)
             paths = [path for path in _pending if path.parent == status.root]
+        # The sender record is large. Read it only for an alert, and one time in each pass.
+        sender = functools.cache(_sender_states)
         for path in paths:
             try:
                 if path.name.startswith(MESSAGE_WAIT):
-                    _check_message(status, path)
+                    _check_message(status, path, sender)
                 else:
                     with _watch_lock:
                         _pending.discard(path)
                     if not path.is_symlink():
-                        _check_dispatch(status, path)
+                        _check_dispatch(status, path, sender)
             except Exception as error:
                 with _watch_lock:
                     if isinstance(error, FileNotFoundError) and not path.exists():
