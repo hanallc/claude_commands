@@ -146,6 +146,9 @@ class UnappliedTests(ReviewLinksServerFixture):
         self.prepare_server()
         keeper, unit, item, ask, body = self.go_fixture()
         given = body + "&" + urlencode({"words": "Keep the old notes."})
+        token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, "L999999", go_ledger.token_prefix(ask.ask_id))
+        removed = urlencode({**{name: value for name, (value,) in parse_qs(body).items()}, "id": "L999999", "token": token})
+        self.assertEqual(list_page.go_words_states(self.root, self.root, [body, removed]), ["unsaved", "unsaved"])
         self.assertEqual(self.post_go(given)[0], 200)
 
         def shown() -> str:

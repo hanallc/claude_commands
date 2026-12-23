@@ -5823,8 +5823,9 @@ The note says `The server lost its record.` and replaces the green Go line of th
 The note leaves the page after a later Go gets an answer.
 When the team started the Go before the loss, the producer gets the words and the item shows no note.
 The same words of one Go make one message. The page sends them again at each refresh until the server has them, also when the card of that item is closed.
-The browser keeps the words of a Go in `localStorage` under `studio-go-words/` until their delivery. A page reload or a closed tab does not lose them.
-At a refresh, one request with `go-words` reads the state of all Go words that no open card shows. A page without such words sends no request.
+The browser keeps the words of a Go in `localStorage` under `studio-go-words/` from the press until their delivery. A page reload or a closed tab does not lose them.
+At a refresh, one request with `go-words` reads the state of all Go words that the page keeps. A page without such words sends no request.
+When two reads show that the server saved no Go, the page shows “Not sent: The Go could not be saved. Try again.” The words go back to the empty words field when the card is open.
 When the page has no words of a lost Go, the card shows the same note without words at its next load. A missing folder is no loss.
 The message to the producer says that the server lost the record, that the ask stays closed and that a new ask is necessary.
 A lost answer or approval stays in the item. The producer gets the words, and the item shows no note.

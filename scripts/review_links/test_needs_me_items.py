@@ -684,6 +684,11 @@ window.refreshChoice=snapshot=>{
  await press(dialog.querySelector('[data-ask="A3"] button'),{send_failure:'Offline.'});
  check(dialog.innerText.includes('Not sent: Offline.'),'Show delivery failure in dialog.');
  draft().value='Keep these words';draft().dispatchEvent(new Event('input'));
+ const keptWords=()=>Object.keys(localStorage).filter(name=>name.startsWith('studio-go-words/') && name.endsWith('/A6')).length;
+ dialog.querySelector('[data-ask="A6"] '+undo).click();
+ check(keptWords()===1,'Keep the words in the browser from the press.');
+ finishPost({reason:'Refused.'});await flush();await flush();
+ check(keptWords()===0,'A refused answer keeps its words in the field only.');
  await press(dialog.querySelector('[data-ask="A6"] '+undo),{saved_answer:'Undo',words_receipt:true,delivery:'card'});
  check(!dialog.innerText.includes('You answered Undo.'),'Do not show success before delivery.');
  finishPost({words_receipt:true,send_failure:'Offline.'});await flush();await flush();
@@ -788,6 +793,31 @@ window.loadPage=()=>{unresolvedActionWords.clear();answerNotices.clear();restore
  states.L1='delivered';
  await refreshList();await flush();
  check(!saved().length,'Forget the delivered words.');
+ void checkGo(second,goWords(second),{unknown:true});finishPost({status:503,reason:'Offline.'});await flush();
+ states.L2='lost';
+ await refreshList();await flush();
+ check(lostPosts().length===4 && lostPosts()[3].get('id')==='L2','Send the lost words of a Go whose result is unknown.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();await flush();
+ check(!saved().length,'Forget the words of the unknown Go.');
+ for(const item of [row,second]){
+  void checkGo(item,goWords(item),{unknown:true});finishPost({status:503,reason:'Offline.'});await flush();
+ }
+ loadPage();
+ states={L1:'unsaved',L2:'unsaved'};
+ const shown=number=>document.querySelector('tbody[data-number="'+number+'"]');
+ shown(1).querySelector('.list-toggle').click();await flush();await flush();
+ check(recordIsOpen(shown(1)) && !recordIsOpen(shown(2)),'Open the first card only.');
+ await refreshList();await flush();
+ check(!document.body.innerText.includes('Not sent: '),'Another tab can still send the Go.');
+ await refreshList();await flush();
+ check(document.body.innerText.split('Not sent: The Go could not be saved. Try again.').length===3,'Name both unsaved Go.');
+ const field=number=>recordDetails(shown(number)).querySelector('[data-feedback-form] textarea[name="words"]');
+ check(field(1).value==='Keep the total of L1.','Return the words to the open card.');
+ check(saved().length===1 && saved()[0].endsWith('/L2/A1'),'Keep the words of the closed card in the browser.');
+ shown(2).querySelector('.list-toggle').click();await flush();await flush();
+ check(field(2).value==='Keep the total of L2.',
+  'Return the words when the card opens.');
+ check(!saved().length && !document.querySelector('[data-words-retry]'),'The words field has the words.');
  const count=reads.length;
  await refreshList();await flush();
  check(reads.length===count,'A page with no Go words sends no status request.');

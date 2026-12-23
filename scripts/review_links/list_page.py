@@ -5034,12 +5034,14 @@ def go_words_states(root: Path, ledger: Path, goes: Sequence[str]) -> list[str]:
         state = "unknown"
         try:
             keeper, identity, ask_id, _, _, _ = _signed_go(root, signed)
-            ask = next((ask for ask in list_records.load(keeper, identity).asks if ask.ask_id == ask_id), None)
-            if ask is not None and ask.go_id:
-                if go_lost(ledger, ask):
-                    state = "lost"
-                else:
-                    state = "waiting" if pending_go_recipients(go_ledger.read(ledger, ask.go_id)) else "delivered"
+            saved = list_records.item_store(keeper).path(identity).is_file()
+            ask = next((ask for ask in list_records.load(keeper, identity).asks if ask.ask_id == ask_id), None) if saved else None
+            if ask is None or not ask.go_id:
+                state = "unsaved"
+            elif go_lost(ledger, ask):
+                state = "lost"
+            else:
+                state = "waiting" if pending_go_recipients(go_ledger.read(ledger, ask.go_id)) else "delivered"
         except (OSError, ValueError) as error:
             print(f"review-links List Go words: {error}", file=sys.stderr)
         states.append(state)
@@ -12023,6 +12025,17 @@ function dropGoWords(item,id,record){
  if(!records?.size) unresolvedActionWords.delete(key);
  answerNotice(item,'',true,id,true);
 }
+// The server saved no Go for these words, so an empty words field gets them back.
+function returnGoWords(records,field){
+ if(!field) return;
+ for(const [id,record] of [...(records ?? [])]){
+  const words=record.unsaved && record.data.get('words');
+  if(!words || (field.value.trim() && field.value.trim()!==words.trim())) continue;
+  if(!field.value.trim()){field.value=words;field.dispatchEvent(new Event('input'));}
+  forgetGoWords(record.data);
+  records.delete(id);
+ }
+}
 function bindActionWordsRetries(item,view){
  const rowHost=rowIn(content,item.dataset.key) ?? item;
  const original=rowHost.querySelector('[data-choice-failure]')?.dataset.missing;
@@ -12036,6 +12049,7 @@ function bindActionWordsRetries(item,view){
  const source=detail?.querySelector('[data-saved-words-retries]');
  const host=detail?.querySelector('[data-feedback-form]') ?? source?.parentElement;
  if(!host) return;
+ returnGoWords(records,host.querySelector('textarea[name="words"]'));
  const previous=host.querySelector('[data-action-words-retries]');
  const works=source?.dataset.worksRetryRequests?.split(' ');
  const closed=item.dataset.state==='Closed' || Boolean(works);
@@ -12166,6 +12180,8 @@ async function restoreSavedWordsRetries(item,source,retry){
    for(const [id,record] of records){
     if(record.sending || checked.has(id) || pendingIds.has(id)) continue;
     if(record.go && lost.includes(id)){record.lost=true;continue;}
+    // The server never listed this Go. checkGoWords reads if it was saved.
+    if(record.go && !record.preview) continue;
     if(record.priority){
      if(!latestActionWordsChecks.has(key+'\n'+id))
       void checkActionWords(item,null,record.data,{priority:true});
@@ -12218,16 +12234,19 @@ async function sendLostGoWords(item,pressed=false){
   bindOpenActionWordsRetries(key);
  }
 }
-// One request reads the state of all Go words that no open card shows.
+// One request reads the state of all Go words that the page keeps.
 let readingGoWords=false;
-async function sendHiddenGoWords(openKey){
+async function checkGoWords(){
  if(readingGoWords) return;
  const held=[];
  for(const [key,records] of unresolvedActionWords){
-  if(key===openKey) continue;
   const item=rowIn(content,key) ?? {dataset:{key,number:key.split('/L').at(-1)}};
-  for(const [id,record] of records)
-   if(record.go && !record.sending && record.data.get('words')?.trim()) held.push({key,item,id,record});
+  for(const [id,record] of records){
+   if(!record.go || record.sending || record.unsaved || !record.data.get('words')?.trim()) continue;
+   // The retry list of the open card reads this Go now.
+   if(record.preview && readingSavedWords.has(key)) continue;
+   held.push({key,item,id,record});
+  }
  }
  const unread=held.filter(({record})=>!record.lost);
  if(unread.length){
@@ -12245,6 +12264,13 @@ async function sendHiddenGoWords(openKey){
     if(unresolvedActionWords.get(key)?.get(id)!==record || record.sending) return;
     if(states?.[index]==='lost') record.lost=true;
     else if(states?.[index]==='delivered') dropGoWords(item,id,record);
+    else if(states?.[index]==='unsaved' && !saving){
+     // The first read can come before the save of a Go that another tab sent.
+     if(!record.absent){record.absent=true;return;}
+     record.unsaved=true;
+     answerNotice(item,'Not sent: The Go could not be saved. Try again.',true,id);
+     bindOpenActionWordsRetries(key);
+    }
    });
   }catch(_){}finally{readingGoWords=false;}
  }
@@ -12323,7 +12349,7 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   (unknown && !priority ? 'The action result is unknown. ' : '')+
    (error || result.send_failure || (result.words_receipt ? '' : 'No saved words delivery was found.'));
  const keep=typedTell ? result.words_delivery!=='delivered' : priority ? !priorityRefused && !priorityDelivered :
-  (error || result.send_failure) && (result.words_receipt || check || retry);
+  (error || result.send_failure) && (result.words_receipt || check || retry || go && unknown && !neverSaved);
  if(keep){
   const preview=result.words_retry_preview ?? records.get(identity)?.preview;
   const failed=!go && result.words_delivery==='failed' ?
@@ -12518,6 +12544,7 @@ document.addEventListener('submit',async event=>{
  const finish=approvalState(row).begin(ask);
  if(!finish) return;
  startListSave();
+ keepGoWords(data);
  const submission=view.startAction(item);
  let refreshListToken=false,result;
  try{
@@ -12531,7 +12558,8 @@ document.addEventListener('submit',async event=>{
    if(hadFocus) void view.settled().then(()=>{
     if(listOwnsFocus() && document.activeElement===document.body) pressed?.focus();
    });
-   if(!refused && data.get('words').trim())
+   if(refused) forgetGoWords(data);
+   else if(data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
   },message=>answerNotice(item,message,true,ask,true));
   if(!result) return;
@@ -12541,7 +12569,8 @@ document.addEventListener('submit',async event=>{
    if(result.saved_answer) answerNotice(item,'You answered '+result.saved_answer+'.',false,ask);
   };
   if(result.words_receipt) void checkActionWords(item,submission,data,{path,go:true,check:result.delivery,confirmed});
-  else if(!result.send_failure) confirmed();
+  else forgetGoWords(data);
+  if(!result.words_receipt && !result.send_failure) confirmed();
   tableView.preserveRecordRowTop(()=>{
    const updated={...result,...state};
    if(result.item_state==='Closed' || result.parked==='true' || result.needs_me==='false') updated.needs_me='false';
@@ -12877,7 +12906,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   void restoreSavedWordsRetries(currentCard,recordDetails(currentCard)?.querySelector('[data-saved-words-retries]'),retry);
   void sendLostGoWords(currentCard);
  }
- void sendHiddenGoWords(currentCard?.dataset.key);
+ void checkGoWords();
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard();
   if(!item) return;
