@@ -5,7 +5,7 @@ import base64
 import json
 import threading
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -27,7 +27,7 @@ from scripts.production.list_settings import Family, Route
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import answer_sources, change_browser, change_page, for_you, for_you_page, list_page, list_question_delivery, moved_saves
 from scripts.review_links import new_item_dialog, old_addresses
-from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_save_bug
+from scripts.review_links import reply_proofs, review_actions, review_events, review_items, review_later, review_link, review_page, review_save_bug
 from scripts.review_links import review_submissions, save_log, save_receipts, send_hold, serve
 from scripts.lib.user_zone import user_zone
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, ReviewPageFixture
@@ -369,6 +369,139 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertEqual(status, 200, body)
         message, = [record for record in the_list.records(row.keeper) if record.id not in before]
         self.assertIn(review_page.card_url(key), str(message))
+
+    def test_old_press_on_a_change_that_leaves_its_item_is_not_applied(self) -> None:
+        """The item loses the change after the server selects the ordinary handler."""
+        case, row, keys = self.filed_changes(2)
+        path = case.fixture.review_list
+        row = self.link_changes(case, row, keys[1:])
+        original = path.read_bytes()
+        words = "The page is empty."
+        forms = {key: self.old_form(case, row, kind, key, "not works", words)
+                 for key, kind in zip(keys, ("review", "studio"), strict=True)}
+        self.move_change(case, row, keys)
+        opened = review_page.opened_change
+        lost: list[str] = []
+
+        def without_holder(root: Path, item: review_items.ReviewItem, revision: str,
+                           members: staff.StaffSnapshot) -> AbstractContextManager[review_items.ReviewItem]:
+            _ = item_changes.index().holders.pop(item.key)
+            lost.append(item.key)
+            return opened(root, item, revision, members)
+
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent,
+              patch.object(review_page, "opened_change", without_holder)):
+            for index, key in enumerate(keys):
+                with self.subTest(key=key):
+                    request = send_hold.new_hold_id()
+                    headers = {send_hold.REQUEST_HEADER: request, review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}"}
+                    for _ in range(2):
+                        status, body = self.post(*forms[key], headers=headers)
+                        self.assertEqual(status, 200, body)
+                    self.assertEqual(lost, [key])
+                    sent.assert_called_once()
+                    self.assertIn("The action was not applied.", cast(str, sent.call_args.args[2]))
+                    self.assertIn(words, cast(str, sent.call_args.args[2]))
+                    item = list_records.load(row.keeper, row.item.id)
+                    self.assertEqual(change_review.current_verdict(item_changes.cells(item, key)).words, "")
+                    self.assertIn(words, the_list.feedback_requests(item)[request].words)
+                    sent.reset_mock()
+                    lost.clear()
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_each_other_action_from_an_old_page_is_saved_once(self) -> None:
+        """Later and Mark read are only on the Review page. The verdict test covers Works and Not works."""
+        cases = [(kind, outcome) for kind in ("review", "studio", "changes") for outcome in ("feedback", "question", "validate")]
+        cases += [("review", "later"), ("review", "read")]
+        case, row, keys = self.filed_changes(len(cases))
+        path = case.fixture.review_list
+        asked, _ = review_page.submit(case.root, case.body(keys[-1], "question", "Which colors stay?"), case.status)
+        assert isinstance(asked, change_page.MessageDelivery)
+        case.status.release_owned_claims((asked.attempt,))
+        question = case.status.slots(asked.page, asked.row).question
+        assert isinstance(question, change_page.OpenQuestion)
+        self.assertTrue(case.status.answer_question(asked.page, asked.row, question.question_id, "Blue and green."))
+        row = self.link_changes(case, row, tuple(key for key, (kind, _) in zip(keys, cases, strict=True) if kind == "studio"))
+        original = path.read_bytes()
+        words = {key: "" if outcome == "read" else f"Keep the {kind} {outcome} colors."
+                 for key, (kind, outcome) in zip(keys, cases, strict=True)}
+        forms: dict[str, tuple[str, str]] = {}
+        for key, (kind, outcome) in zip(keys, cases, strict=True):
+            address, form = self.old_form(case, row, kind, key, outcome, words[key])
+            forms[key] = address, form + ("&later=2099-12-02T18%3A30" if outcome == "later" else "")
+            if kind == "review":
+                self.assertIn(f'value="{outcome}"'.encode(), self.server.review_cache.get().body(key))
+
+        def saved(key: str) -> tuple[list[str], list[str], list[str]]:
+            """Return the events, the feedback and the open questions of one change."""
+            item = list_records.load(row.keeper, row.item.id)
+            events = [event.words for event in review_events.decode(item_changes.cells(item, key).get("Review log", ""))]
+            return (events, [pair.question for pair in item.filed_exchanges if pair.source_key == key],
+                    [entry.words for entry in list_question_delivery.work_questions(item, key)])
+
+        self.move_change(case, row, keys)
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
+              patch.object(change_page, "send_question", return_value=question_outcome()),
+              patch.object(change_page, "feature_review_id", return_value="")):
+            for index, (key, (kind, outcome)) in enumerate(zip(keys, cases, strict=True)):
+                with self.subTest(form=kind, outcome=outcome):
+                    before = saved(key)
+                    headers = {send_hold.REQUEST_HEADER: send_hold.new_hold_id(), review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}"}
+                    status, body = self.post(*forms[key], headers=headers)
+                    self.assertEqual(status, 200, body)
+                    reply = cast(dict[str, object], json.loads(body))
+                    # A reply with these fields shows a message in place of the action.
+                    self.assertFalse({"kept", "studio_url"} & reply.keys(), body)
+                    after = events, feedback, questions = saved(key)
+                    added = events[len(before[0]):]
+                    if outcome == "feedback":
+                        self.assertEqual((feedback, questions), ([words[key]], []))
+                    elif outcome == "question":
+                        self.assertEqual(questions, [words[key]])
+                    elif outcome == "validate":
+                        page = change_page.ReviewPage(path, case.fixture.production, (key.partition("/")[2],), "")
+                        self.assertTrue(case.status.slots(page, page.rows[0]).validation_requested)
+                    elif outcome == "later":
+                        self.assertEqual(len(added), 1, added)
+                        self.assertRegex(added[0], "^Later until 2099-12-02.*: " + words[key])
+                        self.assertIn(key, review_later.times())
+                    else:
+                        self.assertEqual(added, ["Marked read: " + question.question_id])
+                    status, body = self.post(*forms[key], headers=headers)
+                    self.assertEqual(status, 200, body)
+                    self.assertEqual(saved(key), after)
+        self.assertEqual(the_list.feedback_requests(list_records.load(row.keeper, row.item.id)), {})
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_undo_after_the_move_cancels_a_press_from_each_old_page(self) -> None:
+        kinds = ("review", "studio", "changes")
+        case, row, keys = self.filed_changes(len(kinds))
+        path = case.fixture.review_list
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        row = self.link_changes(case, row, keys[1:2])
+        original = path.read_bytes()
+        origin = f"http://127.0.0.1:{self.port}"
+        forms = {key: self.old_form(case, row, kind, key, "feedback", "Keep the title.")
+                 for key, kind in zip(keys, kinds, strict=True)}
+        holds = {key: send_hold.new_hold_id() for key in keys}
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            with self.list_stop():
+                for index, key in enumerate(keys):
+                    headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: holds[key],
+                               review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}"}
+                    status, body = self.post(*forms[key], origin=origin, headers=headers)
+                    self.assertEqual(status, 202, body)
+            self.move_change(case, row, keys)
+            saved = list_records.load(row.keeper, row.item.id)
+            for key, kind in zip(keys, kinds, strict=True):
+                with self.subTest(form=kind):
+                    self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{holds[key]}/undo")[0], 200)
+                    self.assertFalse(self.server.send_holds.send_now(holds[key]))
+            sent.assert_not_called()
+        self.assertEqual(list_records.load(row.keeper, row.item.id), saved)
+        self.assertEqual(path.read_bytes(), original)
 
     def test_undo_keeps_a_change_cancelled_after_release(self) -> None:
         case, _, row = self.filed_studio_team_question(changes=1)

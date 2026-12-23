@@ -3943,6 +3943,8 @@ def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.St
     from scripts.production import change_move
 
     index = item_changes.index()
+    if item.key not in index.holders:
+        raise review_items.ReviewRecordMissing('This item is no longer on the list.')
     holder = index.items[index.holders[item.key]].item
     with item_changes.stored_rows():
         try:
@@ -4181,7 +4183,9 @@ def save_snapshot_action(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
     item = review_items.read_current(root, retained, members)
     with opened_change(root, item, revision, members) as shown:
         studio_target = validate_revision(shown, members)
-    if outcome == 'read' and can_acknowledge_answer(item):
+        # The item keeps the answer of a moved change as filed. The old card shows it as unread.
+        acknowledge = outcome == 'read' and can_acknowledge_answer(shown)
+    if acknowledge:
         return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:
         return submit_response(item, outcome, words, status, validate, reserve_response_delivery, request=request)
