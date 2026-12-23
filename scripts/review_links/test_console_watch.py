@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import session_send
+from scripts.message import send, session_send
 from scripts.production import duty_alert, staff
 from scripts.review_links import console_watch
 
@@ -124,7 +124,9 @@ sys.exit({"FAILED": 3, "QUEUED": 1}.get(result, 0))
         read(210, 503)
         failed, retry, queued, second = [cast(list[str], json.loads(line)) for line in attempts.read_text().splitlines()]
         self.assertEqual([failed, failed], [retry, queued])
-        self.assertIn("--once-per-key", retry)
+        options = send.parse(retry)
+        self.assertTrue(options.urgent)
+        self.assertEqual(options.repeat_minutes, 52560000)
         self.assertNotEqual(retry[retry.index("--key") + 1], second[second.index("--key") + 1])
         self.assertEqual(retry[retry.index("--to") + 1], "staff:fixture-team")
         self.assertIn("--urgent", retry)
@@ -170,6 +172,18 @@ sys.exit({"FAILED": 3, "QUEUED": 1}.get(result, 0))
         self.assertEqual(len(alerts), len(lines) + 1)
         self.assertIn("2026-12-22 08:07:03 +07", alerts[-1])
         self.assertIn("does not answer", alerts[-1])
+
+    def test_a_slow_connection_is_not_a_refused_connection(self) -> None:
+        with patch.object(console_watch.HTTPConnection, "request", side_effect=TimeoutError):
+            self.assertIs(console_watch.health(1), console_watch.Health.READ_TIMEOUT)
+        with patch.object(console_watch.HTTPConnection, "request", side_effect=ConnectionRefusedError):
+            self.assertIs(console_watch.health(1), console_watch.Health.NO_ANSWER)
+        errors = StringIO()
+        with (patch.object(console_watch, "console_address", side_effect=subprocess.TimeoutExpired("tailscale", 2)),
+              redirect_stderr(errors)):
+            console_watch.check(datetime(2026, 12, 22, 1, 2, 3, tzinfo=UTC))
+        self.assertIn("nothing asked the console", errors.getvalue())
+        self.assertFalse((self.root / "runtime/alerts/console-down").exists())
 
     def test_tick_returns_before_the_health_read_ends(self) -> None:
         self.executable("hostname", "echo fixture-console\n")

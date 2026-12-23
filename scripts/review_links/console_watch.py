@@ -27,17 +27,23 @@ class Health(Enum):
     NO_ANSWER = "The console does not answer."
     READ_TIMEOUT = "The console does not answer within the time limit."
     NO_WRITES = "The disk refuses writes."
+    NOT_READ = "The address read did not end, so nothing asked the console."
 
 
 def health(no_answer_seconds: int) -> Health:
     try:
         address = console_address()
-        connection = HTTPConnection(address.host, address.port, timeout=2)
+        # A server that is only slow can accept the connection late.
+        connection = HTTPConnection(address.host, address.port, timeout=no_answer_seconds)
         try:
             connection.request("GET", "/console/health")
             return read_health(connection, no_answer_seconds)
         finally:
             connection.close()
+    except TimeoutError:
+        return Health.READ_TIMEOUT
+    except subprocess.TimeoutExpired:
+        return Health.NOT_READ
     except (HTTPException, OSError, ValueError, subprocess.SubprocessError):
         return Health.NO_ANSWER
 
@@ -97,21 +103,29 @@ def service_state() -> str:
 def send_alert(recipient: duty_alert.Recipient, since: datetime, cause: Health, key: str) -> bool:
     stamp = since.astimezone(user_zone.user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
     text = f"The console has been down since {stamp}. {cause.value} The console service state is {service_state()}."
-    command = session_send.send_argv("--to", recipient.address, "--from", "Console watch", "--key", key, "--once-per-key",
-                                     "--text", recipient.message(text), urgent=True)
+    # send.py refuses --once-per-key for an urgent send. This window is longer than an outage.
+    command = session_send.send_argv("--to", recipient.address, "--from", "Console watch", "--key", key,
+                                     "--repeat-minutes", "52560000", "--text", recipient.message(text), urgent=True)
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False,
                                 env=session_send.notice_environment())
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as error:
+        print(f"Cannot send the console alert. {error}", file=sys.stderr)
         return False
     # A skip means that the sender already has this alert.
-    return send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True)
+    if send_result.delivered_or_kept(result.returncode, result.stdout, accept_skipped=True):
+        return True
+    print(f"Cannot send the console alert. {result.stderr.strip()}", file=sys.stderr)
+    return False
 
 
 def check(now: datetime) -> None:
     path = Path(process_stop.user_systemd_environment()["XDG_RUNTIME_DIR"]) / "alerts/console-down"
     settings = conf.read("review_links")
     cause = health(settings.whole("console_down.no_answer_seconds"))
+    if cause is Health.NOT_READ:
+        print(cause.value, file=sys.stderr)
+        return
     if cause is Health.ANSWERS:
         try:
             path.unlink(missing_ok=True)
