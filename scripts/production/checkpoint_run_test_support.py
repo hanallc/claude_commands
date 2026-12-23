@@ -53,7 +53,7 @@ from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import process_table, session_records, session_send, sessions
 from scripts.production import (
-    bump_gate, change_review, change_routing, checkpoint_gate, checkpoint_merge_test_support, fast_track, gate, land_queue,
+    after_merge_gate, change_review, change_routing, checkpoint_gate, checkpoint_merge_test_support, fast_track, gate, land_queue,
     delivery_store, land_runs, list_records, merge_bisect, merge_checkpoint, merge_group_record, merge_records,
     production_doc, record_store, showrunners, staff, the_list, unit_lookup,
 )
@@ -83,9 +83,9 @@ _PUBLISHER_BINDINGS = tuple((module, cast(dict[str, object], vars(module).copy()
     delivery_store, image_store, conf, conf_reads, file_lock, main_push_lock, build_folders, the_list, process_table,
     folder_publication, runtime_names, land_queue, pane_record,
 ))
-_BUMP_GATE = [merge_checkpoint.PYTHON, str(Path(bump_gate.__file__).resolve()), "--record"]
+_AFTER_MERGE_GATE = [merge_checkpoint.PYTHON, str(Path(after_merge_gate.__file__).resolve()), "--record"]
 _GATE_BINDINGS = tuple((module, cast(dict[str, object], vars(module).copy())) for module in (
-    bump_gate, copies, copy_record, gate, first_step, admission_records, queue_place, step_estimator,
+    after_merge_gate, copies, copy_record, gate, first_step, admission_records, queue_place, step_estimator,
     merge_bisect, land_runs, sessions, session_records, session_send,
 ))
 # Both functools.cache and functools.lru_cache use this wrapper.
@@ -183,7 +183,7 @@ _fork_gate = ContextVar("fork_gate", default=False)
 
 
 @contextmanager
-def forked_bump_gate() -> Generator[None]:
+def forked_after_merge_gate() -> Generator[None]:
     token = _fork_gate.set(True)
     try:
         yield
@@ -206,8 +206,8 @@ def _run_as_program(main: Callable[[], int]) -> int:
         return Context().run(main)
 
 
-def _bump_gate_child() -> int:
-    return _run_as_program(bump_gate.main)
+def _after_merge_gate_child() -> int:
+    return _run_as_program(after_merge_gate.main)
 
 
 def _checkpoint_child() -> int:
@@ -221,25 +221,25 @@ def fork_checkpoint(arguments: Sequence[str], environment: Mapping[str, str],
                        timeout=TEST_HANG_GUARD_SECS)
 
 
-def fork_bump_gate(record: Path, environment: Mapping[str, str], folder: Path, output: TextIO) -> ForkedCheck:
+def fork_after_merge_gate(record: Path, environment: Mapping[str, str], folder: Path, output: TextIO) -> ForkedCheck:
     with open(os.devnull) as empty:
         streams = GroupStreams(empty, output, output, (), start_new_session=True)
-        leader = forked_main(_bump_gate_child, [*_BUMP_GATE[1:], str(record)], environment, folder, group=streams)
+        leader = forked_main(_after_merge_gate_child, [*_AFTER_MERGE_GATE[1:], str(record)], environment, folder, group=streams)
     return ForkedCheck(leader.pid, leader.args)
 
 
 class _CheckpointProcesses:
-    """Fork the ordinary publisher and the bump gates that the case selects."""
+    """Fork the ordinary publisher and the after-merge gates that the case selects."""
 
     def __getattr__(self, name: str) -> object:
         return cast(object, getattr(subprocess, name))
 
     @staticmethod
     def Popen(command: list[str], **options: object) -> object:
-        if _fork_gate.get() and len(command) == 4 and command[:3] == _BUMP_GATE:
+        if _fork_gate.get() and len(command) == 4 and command[:3] == _AFTER_MERGE_GATE:
             assert options["start_new_session"] is True
             assert options["stdin"] == subprocess.DEVNULL and options["stderr"] == subprocess.STDOUT
-            return fork_bump_gate(Path(command[3]), cast(Mapping[str, str], options["env"]),
+            return fork_after_merge_gate(Path(command[3]), cast(Mapping[str, str], options["env"]),
                                   cast(Path, options["cwd"]), cast(TextIO, options["stdout"]))
         if command[:len(_PUBLISHER)] != _PUBLISHER:
             return cast(Callable[..., object], subprocess.Popen)(command, **options)

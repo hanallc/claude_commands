@@ -648,8 +648,22 @@ The move keeps each item in its List and adds one `agents retire` log entry.
 Retirement also moves the unit's change-review rows to its showrunner before staff removal.
 It changes the Producer cell in both review tables and makes both moves on natedev.
 A retry uses the journal to finish checkout and pane cleanup.
-Cleanup excludes the proved idle shell from the process check.
-It closes the idle pane as the last step on the pane's machine.
+Retirement checks other local tabs before it removes the staff rows and the checkout. This check closes nothing.
+Cleanup finds the tabs again and closes an empty tab just before it removes the checkout.
+It verifies these facts again at closure.
+
+- The shell works in the checkout or one of its folders.
+- No program runs in the foreground.
+- The shell has no child process, including a stopped job.
+- No agent runs in the tab.
+- The last visible line shows only the prompt.
+
+An empty prompt ends with `%`, `$`, `#` or `❯` alone or directly after the prompt text, as in `natedev .claude%`.
+Retirement keeps the tab if the prompt has another form or a fact is unknown.
+For an unexplained process, the refusal names the tab, gives the reason and shows `agents retire STAFF_ID` for a retry.
+A program that starts between the last check and closure stops with the tab.
+Cleanup excludes the recorded idle shell from the process check.
+It closes the recorded idle pane last on the pane's machine.
 Foreground work inside the worktree prevents checkout removal.
 Foreground work outside the worktree keeps the pane open and produces a cleanup report.
 If a new terminal uses the saved pane ID, cleanup keeps the new terminal and its launch record.
