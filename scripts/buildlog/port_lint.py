@@ -236,7 +236,10 @@ def stands_in(command: str, argv: list[str], mend_fixes: int | None) -> bool:
 
 def find_reusable(command: str, host: str, worktree: str, key: str, rustc: str) -> Reusable | None:
     """The newest step on host that ran `lint <command>` in worktree on these files with this rustc."""
-    _ = index.update()
+    try:
+        _ = index.refresh()
+    except index.IndexNotReady:
+        return None
     with closing(index.read_only()) as connection:
         rows = cast(
             list[tuple[str, str | None, str | None, str, int, str | None, float, str, int | None]],

@@ -44,7 +44,7 @@ from scripts.lib.fork_test_support import ForkChildren
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import UNREACHABLE_WAIT_FIXTURE_SECONDS, write_config_fixture, write_private_build_roots
-from scripts.mac_test import eligibility, offload
+from scripts.mac_test import eligibility, offload, offload_folder_record
 from scripts.mac_test import mac_test, claim_state
 from scripts.mac_test import floor_claims
 from scripts.build_targets import target_config
@@ -423,6 +423,31 @@ class RemoteEntryTests(unittest.TestCase):
         diagnostic = self.remove_idle_mirrors("alpha")
         self.assertFalse((actual / "repository").exists(), diagnostic)
         self.assertTrue(link.is_symlink())
+
+    def test_mirror_removal_accepts_the_configured_scratch_link_even_after_removal(self) -> None:
+        scratch_root = copy_record.root()
+        tree = scratch_root / "gate-mac-gate-X"
+        mirror = self.mirror_record(path=tree)
+        self.assertEqual(publish_mirror(mirror), 0)
+        real = scratch_root.rename(self.root / "real-scratch")
+        scratch_root.symlink_to(real, target_is_directory=True)
+        payload = tree / "payload"
+        _ = payload.write_text("mirror")
+        args = mirror_arguments(mirror, "mirror-remove")
+        for present in (True, False):
+            with self.subTest(present=present):
+                before = set(real.iterdir())
+                args.check = True
+                self.assertEqual(copies.mirror_remove(args), 0)
+                self.assertEqual(set(real.iterdir()), before)
+                if present:
+                    self.assertEqual(payload.read_text(), "mirror")
+                args.check = False
+                self.assertEqual(copies.mirror_remove(args), 0)
+                self.assertFalse(tree.exists())
+                if not present:
+                    self.assertEqual(set(real.iterdir()), before)
+                self.assertTrue(scratch_root.is_symlink())
 
     def test_mirror_receive_and_remove_refuse_an_alias_outside_the_build_root(self) -> None:
         build = build_folders.build_root()
@@ -1204,7 +1229,7 @@ subprocess.run(['bash', sys.argv[1]], check=True, pass_fds=linux_runner.executio
             mock.patch.object(offload, "copy_tracked_scripts", return_value=True),
             mock.patch.object(offload, "copy_tree_with_key", return_value=offload.CopiedTree(offload.KnownTreeKey("tree"))),
             mock.patch.object(offload, "probe_mac", return_value=offload.ProbeSnapshot(free_gib, "host")),
-            mock.patch.object(offload, "check_current_leftovers", return_value=offload.LeftoversEnded()),
+            mock.patch.object(offload, "check_current_leftovers", return_value=offload_folder_record.LeftoversEnded()),
             mock.patch.object(offload, "remote_test_command", return_value="true"),
             mock.patch.object(offload, "release_claim", side_effect=release),
             mock.patch.object(controller, "stream_mac_run", side_effect=stream),

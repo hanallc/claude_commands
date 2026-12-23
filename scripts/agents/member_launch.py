@@ -8,7 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, NewType, TypedDict, cast
+from typing import Literal, NewType, NotRequired, TypedDict, cast
 
 from scripts.accounts import moves, role_map
 from scripts.lib import atomic_file, claude_flags, models_registry
@@ -66,6 +66,7 @@ class UnitLaunchIntentFile(TypedDict):
     name: str
     job: str
     checkout: str
+    cast_worktree: NotRequired[str]
     enrollment_revision: str
     account: str
     home: str
@@ -91,6 +92,7 @@ class UnitLaunchIntent:
     home: Path
     profile: models_registry.ResolvedProfile
     login: str
+    cast_worktree: Path | Literal[""] = ""
 
     def __post_init__(self) -> None:
         if not (self.account.tool == self.profile.triple.family == self.profile.settings.kind) or self.account.number < 1:
@@ -106,12 +108,15 @@ class UnitLaunchIntent:
 
     def to_file(self) -> UnitLaunchIntentFile:
         profile = self.profile
-        return UnitLaunchIntentFile(intent_id=self.intent_id, parent_id=self.parent_id, name=self.name, job=self.job,
+        fields = UnitLaunchIntentFile(intent_id=self.intent_id, parent_id=self.parent_id, name=self.name, job=self.job,
             checkout=str(self.checkout), enrollment_revision=self.enrollment_revision, account=self.account.label,
             home=str(self.home), login=self.login, profile=profile.triple.value(), key=profile.key,
             expanded_model=profile.expanded_model,
             revision=profile.revision, model=profile.settings.model, effort=profile.settings.effort,
             service_tier=profile.settings.service_tier)
+        if self.cast_worktree:
+            fields["cast_worktree"] = str(self.cast_worktree)
+        return fields
 
 
 def _intent_field(fields: Mapping[str, object], name: str) -> str:
@@ -142,7 +147,7 @@ def read_unit_launch_intent(path: Path) -> UnitLaunchIntent | NoUnitLaunchIntent
         _intent_field(fields, "expanded_model"), _intent_field(fields, "revision"), settings)
     return UnitLaunchIntent(_intent_field(fields, "intent_id"), _intent_field(fields, "parent_id"),
         _intent_field(fields, "name"), _intent_field(fields, "job"), checkout, _intent_field(fields, "enrollment_revision"),
-        account, home, resolved, login)
+        account, home, resolved, login, Path(_intent_field(fields, "cast_worktree")) if "cast_worktree" in fields else "")
 
 
 def save_unit_launch_intent(path: Path, intent: UnitLaunchIntent) -> UnitLaunchIntent:
@@ -193,7 +198,7 @@ class CodexCommand:
 
 
 def codex_command(arguments: Sequence[str] = (), *,
-                  operation: Literal["start", "resume", "fork", "interactive", "exec"] = "start",
+                  operation: Literal["options", "start", "resume", "fork", "interactive", "exec"] = "options",
                   identity: str = "", program: str = "codex",
                   settings: models_registry.LaunchSettings | ConfiguredLaunch | LaunchWithoutStaff = LAUNCH_WITHOUT_STAFF,
                   sandbox: str = "", trust_folder: Path | str = "",
@@ -228,8 +233,19 @@ def codex_command(arguments: Sequence[str] = (), *,
     if operation == "exec":
         options = ["exec", *options, "--ephemeral", "--sandbox", sandbox, "-C", working_dir, "-o", output, "-"]
     else:
-        if sandbox:
-            options.insert(0, "--no-daemon")
+        # A saved policy can also supply options to a noninteractive command.
+        if operation in ("start", "interactive") or sandbox:
+            from scripts.herdr.pane_reader import codex_option, interactive_codex
+
+            remaining = iter(options)
+            flags: set[str] = set()
+            for argument in remaining:
+                option, _ = codex_option(argument, remaining)
+                if option == "--":
+                    break
+                flags.add(option)
+            if interactive_codex(options) and flags.isdisjoint({"--no-daemon", "--remote", "--version", "-V", "--help", "-h"}):
+                options.insert(0, "--no-daemon")
         if operation in ("resume", "fork"):
             options[:0] = [operation, identity]
     env = dict(environment)
@@ -358,7 +374,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         name = row.name
         if is_test_kind(row.kind) and isinstance(intent, UnitLaunchIntent):
             if (base_kind(row.kind) != "unit" or row.name != intent.name or row.parent != staff.ReportsTo(staff.StaffId(intent.parent_id))
-                    or not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.path.resolve() != intent.checkout):
+                    or not isinstance(row.worktree, staff.PresentWorktree) or row.worktree.path.resolve() != (intent.cast_worktree or intent.checkout)):
                 raise LaunchConfigurationRefused("the bound unit launch names another staff owner")
             _ = role_map.read_authoritative_role_map().test.account(intent.account.tool, requested=intent.account.label)
             return intent.launch()
@@ -369,7 +385,7 @@ def configured_launch(staff_id: staff.StaffId, *, worker_family: Family | Litera
         tier = settings.service_tier
         group = moves.member_group(row)
         pin = moves.member_pin(staff_id, "workers" if settings.kind == "codex" else group,
-                               test_pin=development_roles.is_test_kind(row.kind))
+                               test_member=development_roles.is_test_kind(row.kind))
         if isinstance(pin, NumberedAccountLabel):
             return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return _launch_settings(settings, role_map.read_role_map(), group, claude_worker=base_kind(row.kind) == "worker",
@@ -447,7 +463,7 @@ def worker_launch(role: staff.WorkerRole, family: Family, *,
             return ConfiguredLaunch(account, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         if not isinstance(member, LaunchWithoutStaff):
             member_id = member.id if isinstance(member, staff.StaffRow) else member
-            pin = moves.member_pin(member_id, group, test_pin=test_role)
+            pin = moves.member_pin(member_id, group, test_member=test_role)
             if isinstance(pin, NumberedAccountLabel):
                 return ConfiguredLaunch(pin, ModelId(settings.model), Effort(settings.effort), service_tier=tier)
         return live_worker_account(settings, service_tier=tier)

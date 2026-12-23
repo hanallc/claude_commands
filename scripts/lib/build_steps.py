@@ -379,13 +379,23 @@ def command_job(argv: Sequence[str]) -> StepJob | OtherCommand:
     if "--affected" in arguments:
         return _test_job(arguments, affected=True)
     branch = _option(arguments, "--merge-branch")
-    if "--nightly" in arguments or "--types-only" in arguments:
+    if "--types-only" in arguments:
         return StepJob("test-nightly", branch=branch)
     if "--promote-only" in arguments:
         return StepJob("promote", branch=branch)
     if "--tests-only" in arguments:
         return _test_job(arguments, affected=False)
     return StepJob("integrate", unit=_option(arguments, "--unit"), branch=branch)
+
+
+def runs_tests(command: Sequence[str]) -> bool:
+    """Identify test steps in a direct command or a copy."""
+    copied = copies_run_command(command)
+    inner = copied.arguments if isinstance(copied, CopiesRunCommand) else command
+    job = command_job(inner)
+    return isinstance(job, StepJob) and any(
+        part in ("test", "test-all", "test-modules", "test-affected", "final", "example-test")
+        for part in job.step.split(","))
 
 
 def gate_job_for_command(argv: Sequence[str]) -> StepJob | GateJobNotRecorded:

@@ -6,7 +6,7 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-__all__ = ["loaded_source_paths", "source_version", "changed_since"]
+__all__ = ["loaded_source_paths", "source_version", "changed_since", "InstalledSources"]
 
 
 def loaded_source_paths(source_root: Path) -> tuple[str, ...]:
@@ -32,6 +32,30 @@ def source_version(root: Path, paths: Iterable[str]) -> str:
             return ""
         digest.update(relative.encode() + b"\0" + content + b"\0")
     return digest.hexdigest()
+
+
+class InstalledSources:
+    """Keep the digest of one service installation while its files stay unchanged."""
+
+    def __init__(self, paths: tuple[str, ...]) -> None:
+        self.paths: tuple[str, ...] = paths
+        self.stamps: list[tuple[int, int, int, int, int]] = []
+        self.digest: str = ""
+
+    def version(self, root: Path) -> str:
+        stamps: list[tuple[int, int, int, int, int]] = []
+        try:
+            for relative in self.paths:
+                status = (root / relative).stat()
+                stamps.append((status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns))
+        except OSError:
+            return ""
+        if self.digest and stamps == self.stamps:
+            return self.digest
+        digest = source_version(root, self.paths)
+        if digest:
+            self.stamps, self.digest = stamps, digest
+        return digest
 
 
 def changed_since(root: Path, paths: Iterable[str], started_at_ns: int) -> bool:

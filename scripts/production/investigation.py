@@ -20,6 +20,7 @@ from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast, override
 
+from scripts.list_stop.admission import admitted
 from scripts.production.list_destination import InvestigationError, ListDestination
 from scripts.console_text import check as console_text
 from scripts.notify import review
@@ -306,7 +307,7 @@ def load(owner: staff.StaffId, identity: str, *, sources: list[Path] | None = No
 
 
 def review_owner(path: Path) -> staff.StaffId:
-    path = path.resolve()
+    path = record_store.live_list_folder(path).resolve()
     state = state_root().resolve()
     if not path.is_relative_to(state):
         raise InvestigationError(f"{path}: not in an investigation store")
@@ -800,12 +801,18 @@ def list_destination_has_submission(destination: ListDestination, scope: str) ->
     """Check the saved report reference at the List destination."""
     store = record_store.NumberedRecords(destination.keeper, "list", "L", "list item", InvestigationError)
     fields, _ = store.read(f"L{destination.number}")
-    reference = cast(object, json.loads(fields.get("report", "null")))
-    match reference:
-        case [str(), str(), str(), str(saved_scope)]:
-            return saved_scope == scope
-        case _:
-            return False
+
+    def matches(reference: object) -> bool:
+        match reference:
+            case [str(), str(), str(), str(saved_scope)]:
+                return saved_scope == scope
+            case _:
+                return False
+
+    if matches(cast(object, json.loads(fields.get("report", "null")))):
+        return True
+    later = cast(object, json.loads(fields.get("later_reports", "[]")))
+    return isinstance(later, list) and any(matches(row) for row in cast(list[object], later))
 
 
 def list_evidence_record(key: str) -> Investigation:
@@ -998,6 +1005,7 @@ def set_waiting_why(owner: staff.StaffId, identity: str, text: str) -> None:
         _ = _save(store, replace(item, waiting_why=reason), path)
 
 
+@admitted
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)

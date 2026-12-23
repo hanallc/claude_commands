@@ -1977,7 +1977,7 @@ class UnitRenameTests(UnitRenameFixture):
         renamed = staff.by_id(row.id)
         assert renamed is not None
         self.assertEqual(renamed.worktree, staff.PresentWorktree("natedev", destination))
-        self.assertEqual(list(source.parent.iterdir()), [])
+        self.assertFalse(os.path.lexists(source.parent))
         self.assertEqual((copy.path / "target/artifact").read_text(), "numbered copy")
         self.assertTrue(copy_lock.is_file())
         self.assertTrue((output / "1.lease.json").is_file())
@@ -2256,6 +2256,7 @@ class UnitRenameTests(UnitRenameFixture):
                     stopped: list[staff.StaffId] = []
                     started: list[staff.StaffId] = []
                     messages: list[tuple[str, str, str]] = []
+                    accepted: set[tuple[str, str]] = set()
                     attempted: list[str] = []
                     original_run = cast(Callable[..., subprocess.CompletedProcess[str]], subprocess.run)
 
@@ -2281,6 +2282,10 @@ class UnitRenameTests(UnitRenameFixture):
                             attempted.append(recipient)
                             if followup in {"first notice timeout", "rename again with pending notice"} and len(attempted) == 1:
                                 raise subprocess.TimeoutExpired(command, 0.1)
+                            delivery = recipient, command[command.index("--key") + 1]
+                            if delivery in accepted:
+                                return subprocess.CompletedProcess(command, 0, "SKIPPED: duplicate key\n", "")
+                            accepted.add(delivery)
                             text = options.get("input")
                             self.assertIsInstance(text, str)
                             messages.append((command[command.index("--to") + 1], str(text),
@@ -2348,7 +2353,17 @@ class UnitRenameTests(UnitRenameFixture):
                             self.assert_ok(self.invoke(["rename", reference, "gamma"]))
                         else:
                             self.assert_ok(self.rename())
-                        self.assertEqual(len(messages), 2)
+                        if destination != folder:
+                            self.assertEqual(len(messages), 4)
+                            self.assertCountEqual([recipient for recipient, _, _ in messages[2:]],
+                                                  [str(row.id), str(worker.id)])
+                            for _, text, sender in messages[2:]:
+                                self.assertEqual(sender, "agents rename")
+                                self.assertIn(str(folder), text)
+                                self.assertIn(str(destination), text)
+                                self.assertNotIn("Continue the current work", text)
+                        else:
+                            self.assertEqual(len(messages), 2)
                     self.assertEqual(staff.snapshot().by_id(row.id), staff.StaffRow(
                         row.id, "unit", "gamma", row.parent, current_session=row.id,
                         worktree=staff.PresentWorktree("natedev", destination), doc=row.doc,

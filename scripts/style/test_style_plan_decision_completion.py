@@ -8,6 +8,7 @@ import io
 import sqlite3
 import unittest
 from contextlib import closing, redirect_stdout
+from pathlib import Path
 from typing import final
 from unittest import mock
 
@@ -16,7 +17,7 @@ from scripts.style import approved_renames
 from scripts.style import style_proposals
 from scripts.production.issues import frontmatter
 
-from scripts.style import style_ledger
+from scripts.style import style_ledger, style_next_adapter
 
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -45,10 +46,26 @@ class StylePlanTests(StylePlanFixture):
         issue, (finding,) = self.judged_findings(self.rule("read"), ((site, 1, "pub struct Parent {"),),
                                                  kind="rename", before="Parent", after="Renamed")
         self.commit_files({site: parent.replace("Parent", "Renamed")})
-        # The refill reads the decision as approved; the declaration step then reads another answer.
-        with mock.patch.object(style_proposals, "approved_decision", return_value=False):
-            output = self.refill_decisions()
-        self.assertIn(f"waiting {issue}: no longer approved\n", output)
+        select = style_next_adapter.run_cargo_style
+
+        def withdraw_after_read(command: str, repo: Path, database: Path, unit: str,
+                                state: style_next_adapter.SelectionState) -> dict[str, object]:
+            reply = select(command, repo, database, unit, state)
+            _ = issue.write_text(issue.read_text().replace("plan: approved", "style_answer: declined"))
+            return reply
+
+        before = self.plan.read_bytes()
+        with mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=withdraw_after_read):
+            code, output, errors = self.run_next()
+        self.assertEqual(code, 2, output)
+        self.assertFalse(style_proposals.approved_decision(issue))
+        self.assertIn("stale selection: cargo style decision reads differ from the current inputs", errors)
+        self.assertEqual(self.plan.read_bytes(), before)
+        self.assertFalse(self.ledger().ticket_open(ticket_owner_id("names")))
+        self.assertEqual(self.ledger().proposal_findings(issue)[0].state, style_ledger.Filed(issue))
+        self.assertEqual(frontmatter(issue)["status"], ["open"])
+
+        _ = self.refill_decisions()
         self.assertEqual([(held.finding_id, held.state) for held in self.ledger().proposal_findings(issue)],
                          [(finding.finding_id, style_ledger.Filed(issue))])
         self.assertNotEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0]["kind"], "proposal")

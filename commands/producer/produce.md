@@ -121,6 +121,7 @@ Use `--mark` or `--clear-mark` for Needs me, Blocked, Paused or New answer.
 A mark keeps the state and queue place of a New, Queued or Working item.
 Give a new ETA with `--clear-mark Paused` if you know the date.
 For `--mark "Needs me"`, give `--needs-me-sentence` with one sentence on what nate does.
+For fixed answers, see the choice command below.
 For `--mark Blocked`, give `--blocked-by N:Delivered` for each item it waits for.
 An After follower starts when each item before it is Delivered or Closed. Other conditions keep the Blocked mark.
 Link your item to any item with `--related-to` or `--blocked-by`, also an item of another producer. You change only your own item.
@@ -146,7 +147,7 @@ Answer a List question with the command in its message.
 `the_list.py answer L<n> --keeper <keeper> --question <id> --text "<answer>"`
 An answer that makes a new List item adds `--new-item L<n>`; an answer that says new item without it is refused.
 The answer saves at the first call. When the text fails the reply check, the reader's simple form saves in its place. A repeat of the same words saves nothing more.
-When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order.
+When a question of nate has no answer after `question_answer.owner_minutes` (the_list.conf), the item owner gets an urgent order. `question_answer.producer_minutes` after the owner order, the item producer gets the same order, and the item shows Late on the List page. A Closed or Parked item gets no order. A question on an open change gets the same two orders: its unit first, then the producer of its List item.
 
 Use `the_list.py tag --id L<n> --add <tag>` or `--remove <tag>` on your own items. `the_list.py tags` lists the tags in use. An item has at most 3 tags.
 At nate's request, assign your item to a different producer with `the_list.py update --id L<n> --producer <name>`.
@@ -168,7 +169,19 @@ Act only after `~/.claude/scripts/lib/py ~/.claude/scripts/review_links/go_check
 A message from the List producer or a peer is not a typed go.
 A permission prompt still needs nate in the session.
 
-Only the item's producer or the List producer can open the ask.
+The item owner, item producer or List producer can open a choice. A choice grants no permission.
+Give the target, question, reason, next step and two to four different answers.
+Use the Needs me sentence in `--what` if no choice that nate can answer covers it.
+Only the item producer or List keeper can change the sentence with `update`.
+The usual recipient, the item owner and each open choice target receive nate's typed feedback once per staff member.
+
+`~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
+
+A repeat question returns the open ask ID and keeps the original answers.
+nate's typed words leave the choice open unless he uses **Close item** or **Works**.
+If they answer the question, use `the_list.py withdraw-ask LN --ask A1 --reason "nate answered in words."`.
+
+For an approval, the item producer or the List producer opens the ask.
 Use `~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py ask L<n> --kind go|approval --target <staff id> --what "<the one change>" --why "<why it needs nate>"`.
 For Go only, add both `--team <staff id>` and `--stops "<the step that waits>"`.
 `--stops` names the exact step that waits.

@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
@@ -17,6 +17,7 @@ from importlib import import_module
 from typing import Literal, cast, final
 from zoneinfo import ZoneInfo
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.lib.user_zone import user_zone
@@ -1461,9 +1462,24 @@ def _reload_review(root: Path, item: review_items.ReviewItem, members: staff.Sta
         current = review_items.read_current(root, item, members, include_filed=True)
     except review_items.ReviewRecordMissing:
         return ()
-    links = _list_review_links(_strict_list_entries())
+    links = _list_review_links(list_records.scan_list_records(naming=_review_naming(current)))
     return _review_item_exchanges(current, links, zone, members, the_list.exchange_history(_review_source_key(current)),
                                   filing=filing)
+
+
+def _review_naming(item: review_items.ReviewItem) -> tuple[str, ...]:
+    """Name the source keys that can link this Review item to a List row."""
+    keys = [item.key, _review_source_key(item)]
+    source = item.source
+    if isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+        keys.append(review_items.question_record_key(source.record))
+        submission = review_submissions.native_origin(source.record)
+        if isinstance(submission, new_item_dialog.ReviewSubmission):
+            folder = review_submissions._request_folder(submission.request_id)  # pyright: ignore[reportPrivateUsage]
+            if (folder / "moved.json").exists():
+                # The first row of a moved question can name its old file.
+                return ()
+    return the_list.exchange_naming(*keys)
 
 
 def _review_source_key(item: review_items.ReviewItem, sources: list[Path] | None = None) -> str:
@@ -1658,8 +1674,8 @@ def resolve_legacy_question_destination(
     if move_markers:
         reports = the_list.unique_destinations(list_destination.ListDestination(entry.keeper, entry.item.number)
                    for key in keys for entry in links.current.get(key, ())
-                   if isinstance(report := entry.item.report, list_records.ListReport)
-                   and report.kind is list_records.ReportKind.QUESTION and report.evidence_key == key
+                   if any(report.kind is list_records.ReportKind.QUESTION and report.evidence_key == key
+                          for report in list_records.item_reports(entry.item))
                    and f"moved to List item {entry.item.number}" in move_markers)
         if len(reports) == 1:
             return ResolvedQuestionDestination(next(iter(reports)), list_records.NoQuestionItem.ORDINARY)
@@ -2039,8 +2055,7 @@ def _list_review_links(entries: Iterable[list_records.ScannedListRow]) -> Review
     for entry in entries:
         links.filed_sources.update(exchange.source_key for exchange in entry.item.filed_exchanges)
         keys = set(entry.item.reviews)
-        if isinstance(entry.item.report, list_records.ListReport):
-            keys.add(entry.item.report.evidence_key)
+        keys.update(report.evidence_key for report in list_records.item_reports(entry.item))
         for key in keys:
             links.current[key].append(entry)
         if key := the_list.original_question_link(entry.item):
@@ -2094,8 +2109,9 @@ def move_question_wait(root: Path, item: review_items.ReviewItem, members: staff
                 previous = list_records.load(keeper, f"L{target.number}")
                 if any(exchange.source_key == origin.source_key for exchange in previous.filed_exchanges):
                     return investigation.NoListDestination.ABSENT
-                if isinstance(previous.report, list_records.ListReport):
-                    if previous.report.kind is not list_records.ReportKind.QUESTION or previous.report.evidence_key != current.key:
+                if reports := list_records.item_reports(previous):
+                    if not any(report.kind is list_records.ReportKind.QUESTION and report.evidence_key == current.key
+                               for report in reports):
                         return investigation.NoListDestination.ABSENT
                 elif current.key not in previous.reviews or previous.state is list_records.ItemState.CLOSED:
                     return investigation.NoListDestination.ABSENT
@@ -2154,7 +2170,7 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
 
 
 def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
-    key = (f"submission/question/{new_item_dialog.read_submission(record.item['review_submission']).request_id}"
+    key = (update_registration.question_form_key(record)
            if "review_submission" in record.item else update_registration.staff_question_source_key(record))
     opening, = ExchangeVerifier(record, user_zone(), members).resolve(key, ())
     exchange = list_exchange.FiledExchange.from_exchange(opening)
@@ -2231,6 +2247,23 @@ def saved_conversation_item(record: update_registration.QuestionRecord, sources:
     return None
 
 
+def filed_question_row(record: update_registration.QuestionRecord) -> list_records.ScannedListRow | None:
+    """Read the List row that holds this question."""
+    if update_registration.list_question_path(record.path):
+        if record.path.parent.name == "unallocated-list":
+            return None
+        destination = list_destination.ListDestination(staff.StaffId(record.path.parent.parent.name), int(record.path.stem[1:]))
+    else:
+        reservation = the_list.exchange_reservation(_native_question_origin(record).source_key)
+        if not isinstance(reservation, the_list.ExchangeDestination):
+            return None
+        destination = reservation.destination
+    try:
+        return list_records.ScannedListRow(destination.keeper, list_records.load(destination.keeper, f"L{destination.number}"))
+    except FileNotFoundError:
+        return None
+
+
 def saved_question_conversation(record: update_registration.QuestionRecord, sources: list[Path] | None
                                 ) -> list_exchange.Conversation | None:
     row = saved_conversation_item(record, sources)
@@ -2283,6 +2316,251 @@ def conversation_source(
         print(f"List conversation {destination.keeper}/{item.id}: no verified message order.", file=sys.stderr)
         return None
     return ConversationSource(destination, exchanges, conversation)
+
+
+@dataclass(frozen=True)
+class SourceTurn:
+    """Identify the two sides of a source exchange before conversion."""
+    identity: str
+    question: str
+    asked_at: datetime | TimeNotRecorded
+    asker: staff.StaffId | Nate
+    answerer: staff.StaffId | Nate | RecordedAnswerer
+    answer: ExchangeAnswer | QuestionWithoutAnswer
+    binding: ExchangeBinding
+
+    @property
+    def direction(self) -> Direction:
+        return Direction.ANSWER_TO_NATE if self.asker is Nate.USER else Direction.QUESTION_TO_NATE
+
+
+def _source_time(stamp: str | datetime, log: tuple[ReviewLog, ...],
+                 held: datetime | TimeNotRecorded = TimeNotRecorded.ABSENT) -> datetime | TimeNotRecorded:
+    if not stamp:
+        return TimeNotRecorded.ABSENT
+    value = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
+    if value.tzinfo is not None:
+        return value
+    # A program can write the first event later in UTC, so UTC does not prove the zone of a local time.
+    if log and log[0].time.utcoffset():
+        return value.replace(tzinfo=log[0].time.tzinfo)
+    if isinstance(held, datetime) and held.replace(tzinfo=None) == value:
+        return held
+    return TimeNotRecorded.ABSENT
+
+
+def _question_time(stamp: str, opened: list_records.Timestamp) -> str:
+    """Add the zone to the local time of a question, when the item was opened 0 to 3 minutes after it."""
+    if not stamp or not isinstance(opened, datetime) or datetime.fromisoformat(stamp).tzinfo is not None:
+        return stamp
+    value = datetime.fromisoformat(stamp)
+    for hours in range(-12, 15):
+        placed = value.replace(tzinfo=timezone(timedelta(hours=hours)))
+        if timedelta() <= opened - placed <= timedelta(minutes=3):
+            return placed.isoformat()
+    return stamp
+
+
+@dataclass(frozen=True)
+class SourceHistory:
+    turns: tuple[SourceTurn, ...]
+    prompts: int
+    replies: int
+    answers: int
+
+
+def source_messages(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
+                    previous: tuple[list_exchange.FiledExchange, ...], opened: list_records.Timestamp) -> SourceHistory:
+    """Read the old fields and log independently of ExchangeVerifier and the List converter."""
+    fields = record.item
+    log = review_events.decode(fields.get("review_log", ""))
+    prompts = _question_prompts(log)
+    used_prompts: set[int] = set()
+    replies = {i: event for i, event in enumerate(log) if _answer_event(event)}
+    answers = {i: event for i, event in enumerate(log) if event.who == Nate.USER and event.words.startswith("answer: ")}
+    current = update_registration.staff_question_exchange_id(fields)
+    episodes: dict[str, list[int]] = defaultdict(list)
+    saved = {entry.exchange_id: entry for entry in previous}
+    turns: list[SourceTurn] = []
+    initial = fields.get("question", fields["text"])
+    submission = "review_submission" in fields
+    pairs = fields.get("followups", [])
+    pending = fields.get("followup")
+    first = pairs[0]["followup"] if pairs else pending["text"] if pending else ""
+    positions_by_pair = fields.get("reply_log_positions", {})
+    reserved = set(positions_by_pair.values())
+    if len(reserved) != len(positions_by_pair):
+        raise list_records.ListError(f"{record.path.name}: repeated reply position.")
+    since = _question_time(fields["since"], opened)
+    initial_time = _source_time(since, log)
+    initial_pair = submission and first == initial and bool(pairs or pending)
+    if initial_pair and pairs:
+        # A separate logged ask precedes its own reply. It is not the submission.
+        first_reply = positions_by_pair.get("0", min(replies, default=len(log)))
+        initial_pair = not any(i < first_reply and _same_prompt(prompt.text, initial)
+                               and _source_time(prompt.time, log) != initial_time for i, prompt in prompts.items())
+    elif initial_pair and pending:
+        initial_pair = datetime.fromisoformat(fields["since"]) == datetime.fromisoformat(pending["sent"])
+    staff_replies = len(replies)
+    feedback = {i: event for i, event in enumerate(log) if event.words.startswith("feedback sent: ")}
+    last_prompt = -1
+    closed = record.status == "closed"
+    unanswered = QuestionWithoutAnswer.CLOSED if closed else QuestionWithoutAnswer.OPEN
+
+    def asked(identity: str, stamp: str | datetime) -> datetime | TimeNotRecorded:
+        held = saved.get(identity)
+        return _source_time(stamp, log, held.asked_at if held else TimeNotRecorded.ABSENT)
+
+    def add_answer(identity: str, position: int, event: ReviewLog) -> None:
+        old = saved.get(identity)
+        held = old.answer.time if old and isinstance(old.answer, ExchangeAnswer) else TimeNotRecorded.ABSENT
+        reply = ExchangeAnswer(event.words[8:], _source_time(event.time, log, held), AnswerRead.NOT_TRACKED)
+        turns.append(SourceTurn(identity, initial, asked(identity, since), record.asker, Nate.USER,
+                                reply, ExchangeBinding(QuestionRecord(identity), LoggedReply(position, event_digest(event)))))
+
+    if not submission:
+        for position, event in answers.items():
+            episode = (update_registration.staff_question_episode_id(event.feedback_request_id)
+                       if "permission_refusals" in fields else "initial")
+            episodes[episode].append(position)
+        for identity, positions in episodes.items():
+            for position in positions[:-1]:
+                add_answer(f"{identity}:answer:{position}", position, answers[position])
+            add_answer(identity, positions[-1], answers[positions[-1]])
+        if current not in episodes:
+            turns.append(SourceTurn(current, initial, asked(current, since), record.asker, Nate.USER,
+                                    unanswered, ExchangeBinding(QuestionRecord(current), ReplyWithoutEvent.NO_ANSWER)))
+    elif not initial_pair:
+        # A different first pair does not contain the original submission.
+        identity = "initial" if first else "followup:1"
+        turns.append(SourceTurn(identity, initial, asked(identity, since), Nate.USER, record.owner,
+                                QuestionWithoutAnswer.CLOSED if first else unanswered,
+                                ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER)))
+
+    for index, pair in enumerate(pairs):
+        identity = f"followup:{index + 1}"
+        tag = pair.get("question_id", "")
+        stamp = pair.get("replied_at", "") or (fields.get("answered_at", "") if index == len(pairs) - 1 else "")
+        located = positions_by_pair.get(str(index))
+        matches = [i for i, event in replies.items() if event.words[8:] == pair["reply"]
+                   and (i == located if located is not None else i not in reserved)
+                   and (not tag or not event.feedback_request_id or event.feedback_request_id.removeprefix("answer:") == tag)
+                   and (not stamp or _source_time(stamp, log) == _source_time(event.time, log))]
+        if located is not None and not matches:
+            raise list_records.ListError(f"{record.path.name}: invalid reply position for {identity}.")
+        original = initial_pair and index == 0
+        starts = [i for i, prompt in prompts.items() if i > last_prompt and _same_prompt(prompt.text, pair["followup"])
+                  and (not tag or not log[i].feedback_request_id or log[i].feedback_request_id == tag)]
+        tagged = [i for i in starts if tag and log[i].feedback_request_id == tag]
+        if tagged:
+            starts = tagged
+        if original:
+            starts = [i for i in starts if _source_time(log[i].time, log) == initial_time]
+        if starts and matches:
+            ordered = [(i, j) for i in starts for j in matches if i < j and log[i].time <= log[j].time]
+            if len(ordered) != 1:
+                raise list_records.ListError(f"{record.path.name}: no unique prompt before the reply for {identity}.")
+            starts, matches = [ordered[0][0]], [ordered[0][1]]
+        if len(starts) > 1:
+            raise list_records.ListError(f"{record.path.name}: ambiguous prompt for {identity}.")
+        if starts:
+            last_prompt = starts[0]
+            used_prompts.add(last_prompt)
+        start = since if original else prompts[starts[0]].time if starts else ""
+        old = saved.get(identity)
+        old_time = old.answer.time if old and isinstance(old.answer, ExchangeAnswer) else TimeNotRecorded.ABSENT
+        author: staff.StaffId | RecordedAnswerer = list_exchange.UNRECORDED_ANSWERER
+        evidence: ReplyOrigin = ReplyWithoutEvent.NATIVE_RECORD
+        when = _source_time(stamp, log, old_time)
+        if len(matches) == 1:
+            position = matches[0]
+            event = replies.pop(position)
+            author = _answerer(event.who, members)
+            evidence = _reply_origin(position, event)
+            when = _source_time(event.time, log, old_time)
+        elif matches:
+            raise list_records.ListError(f"{record.path.name}: ambiguous reply for {identity}.")
+        sent = asked(identity, start)
+        if isinstance(sent, datetime) and isinstance(when, datetime) and when < sent:
+            raise list_records.ListError(f"{record.path.name}: reply precedes {identity}.")
+        reply = ExchangeAnswer(pair["reply"], when, _read_state(when, _read_times(log), acknowledged=closed))
+        turns.append(SourceTurn(identity, pair["followup"], sent, Nate.USER, author, reply,
+                                ExchangeBinding(QuestionRecord(identity, tag), evidence)))
+
+    if pending:
+        identity = f"followup:{len(pairs) + 1}"
+        turns.append(SourceTurn(identity, pending["text"], asked(identity, since if initial_pair and not pairs else pending["sent"]), Nate.USER,
+                                pending.get("recipient", record.owner), unanswered,
+                                ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER)))
+        matches = [i for i, prompt in prompts.items() if i > last_prompt and _same_prompt(prompt.text, pending["text"])
+                   and _source_time(prompt.time, log) == _source_time(pending["sent"], log)]
+        if len(matches) > 1:
+            raise list_records.ListError(f"{record.path.name}: ambiguous pending prompt.")
+        if len(matches) == 1:
+            used_prompts.add(matches[0])
+
+    # Keep superseded prompts. A log copy of a paired prompt is evidence for the pair.
+    for position, prompt in prompts.items():
+        if position in used_prompts:
+            continue
+        identity = f"log:{position}"
+        turns.append(SourceTurn(identity, prompt.text, asked(identity, prompt.time), Nate.USER, record.owner,
+                                QuestionWithoutAnswer.CLOSED, ExchangeBinding(prompt.origin, ReplyWithoutEvent.NO_ANSWER)))
+    if submission:
+        # The user asked the initial question, so a later answer event is one more message of the user.
+        for position, event in answers.items():
+            turns.append(SourceTurn(f"log:{position}", event.words[8:], _source_time(event.time, log), Nate.USER, record.owner,
+                                    QuestionWithoutAnswer.CLOSED,
+                                    ExchangeBinding(QuestionEvent(position), ReplyWithoutEvent.NO_ANSWER)))
+    if replies and not pairs and not submission and len(prompts) == len(replies) == 1:
+        position, event = next(iter(replies.items()))
+        start, prompt = next(iter(prompts.items()))
+        if start < position and _same_prompt(prompt.text, fields.get("waiting_why", "")) and start not in used_prompts:
+            turns[-1] = SourceTurn("legacy-followup", prompt.text, _source_time(prompt.time, log), Nate.USER,
+                                   _answerer(event.who, members), ExchangeAnswer(event.words[8:], _source_time(event.time, log),
+                                   AnswerRead.READ), ExchangeBinding(prompt.origin, _reply_origin(position, event)))
+            replies.clear()
+    if replies:
+        raise list_records.ListError(f"{record.path.name}: no question for reply events {sorted(replies)}.")
+    if len({turn.identity for turn in turns}) != len(turns):
+        raise list_records.ListError(f"{record.path.name}: repeated exchange identity.")
+    for position, event in feedback.items():
+        turns.append(SourceTurn(f"feedback:{position}", event.words.removeprefix("feedback sent: "),
+                                _source_time(event.time, log), Nate.USER, record.owner, QuestionWithoutAnswer.CLOSED,
+                                ExchangeBinding(QuestionEvent(position), ReplyWithoutEvent.NO_ANSWER)))
+    questions = len(pairs) + int(bool(pending)) + len(prompts) - len(used_prompts) + len(feedback)
+    if submission:
+        questions += int(not initial_pair) + len(answers)
+    else:
+        questions += len(answers) + int(current not in episodes)
+    return SourceHistory(tuple(turns), questions, max(staff_replies, len(pairs)), 0 if submission else len(answers))
+
+
+def moved_question(record: update_registration.QuestionRecord, item: list_records.ListItem,
+                   destination: list_destination.ListDestination, members: staff.StaffSnapshot, *, was_open: bool
+                   ) -> the_list.MovedQuestion:
+    """Use the original status even when the route reports every old file as closed."""
+    record = replace(record, status="open" if was_open else "closed")
+    origin = _native_question_origin(record)
+    exchange_key = origin.source_key
+    saved = tuple(row for row in item.filed_exchanges if row.source_key == exchange_key)
+    messages = source_messages(record, members, saved, item.opened).turns
+    verified = ExchangeVerifier(record, ZoneInfo("UTC"), members).resolve(exchange_key, (destination,))
+    if verified.conflicting_ids:
+        raise list_records.ListError(f"{item.id}: conflicting exchanges {sorted(verified.conflicting_ids)}.")
+    source = Source.SCOPED_REPLY if "review_submission" in record.item else Source.STAFF_QUESTION
+    current = tuple(list_exchange.FiledExchange(source, exchange_key, turn.identity, turn.direction, turn.question,
+                    turn.asked_at, turn.asker, turn.answerer, turn.answer, binding=turn.binding) for turn in messages)
+    if conflicts := list_exchange.conflicting_reply_ids(current, members):
+        raise list_records.ListError(f"{item.id}: conflicting replies {sorted(conflicts)}.")
+    moved = the_list.MovedQuestion(current)
+    merged = tuple(row for row in moved.merged(item) if row.source_key == exchange_key)
+    if not was_open or item.native_question != origin or item.state is list_records.ItemState.CLOSED or list_records.work_type(item):
+        return moved
+    conversation = the_list.message_conversation(replace(item, conversation=None), destination.keeper, source=merged)
+    if conversation is None or not conversation.messages:
+        raise list_records.ListError(f"{item.id}: the source has no usable conversation.")
+    return replace(moved, registration=the_list.MovedRegistration(record, conversation.cancel_closed(merged)))
 
 
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,
@@ -2460,14 +2738,14 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
             if strict and record_store.saved_path_exists(list_records.folder(destination.keeper) / f"{identity}.md"):
                 raise
             return absent
-        report = row.item.report
-        if not (isinstance(report, list_records.ListReport) and report.kind is kind
-                and (report.evidence_key == item.key or record.submission_scope
-                     and report.submission_scope == record.submission_scope)):
+        report = next((candidate for candidate in list_records.item_reports(row.item)
+                       if candidate.kind is kind and (candidate.evidence_key == item.key or record.submission_scope
+                           and candidate.submission_scope == record.submission_scope)), list_records.NoListReport.ABSENT)
+        if report is list_records.NoListReport.ABSENT:
             return absent
         for entry in candidates:
             shown = list_destination.ListDestination(entry.keeper, entry.item.number)
-            if (entry.revision == row.revision and entry.item.report == report
+            if (entry.revision == row.revision and report in list_records.item_reports(entry.item)
                     and the_list.same_destination(shown, destination)):
                 return shown
         return absent
@@ -2496,8 +2774,10 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
             return absent
     matches = the_list.unique_destinations(
         list_destination.ListDestination(entry.keeper, entry.item.number)
-        for entry in candidates if isinstance(report := entry.item.report, list_records.ListReport)
-        and report.kind in expected and (ledger_proposal or marker == f"moved to List item {entry.item.number}"))
+        for entry in candidates if (ledger_proposal or marker == f"moved to List item {entry.item.number}")
+        and any(report.kind in expected and (not entry.item.later_reports or item.key in (
+            report.evidence_key, report.original_evidence_key, report.submission_scope))
+                for report in list_records.item_reports(entry.item)))
     return matches[0] if len(matches) == 1 else absent
 
 
@@ -2550,13 +2830,13 @@ class ReviewHandoffKeys:
                 failures.loaded(the_list.folder(row.keeper) / f'{row.item.id}.md')
             for key in {exchange.source_key for exchange in row.item.filed_exchanges} & exchange_keys:
                 exchanges[key].append(row)
-            if isinstance(report := row.item.report, list_records.ListReport):
-                reports[report.evidence_key].append(row)
+            keys = set(row.item.reviews)
+            for report in list_records.item_reports(row.item):
+                keys.add(report.evidence_key)
                 if report.submission_scope:
-                    reports[report.submission_scope].append(row)
-            for linked_key in set(row.item.reviews) & wanted:
-                if row not in reports[linked_key]:
-                    reports[linked_key].append(row)
+                    keys.add(report.submission_scope)
+            for linked_key in keys & wanted:
+                reports[linked_key].append(row)
         matched: dict[str, ReviewHandoffRows] = {}
         for key, report_keys in self.reports.items():
             filed = tuple(exchanges.get(self.exchanges.get(key, ""), ()))
@@ -2782,7 +3062,7 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                     if the_list.destination_key(destination) in keyless_paths:
                         continue
                     origin = item.native_question
-                    if origin is list_records.NoQuestionItem.ORDINARY and item.report is list_records.NoListReport.ABSENT:
+                    if origin is list_records.NoQuestionItem.ORDINARY and not list_records.item_reports(item):
                         origin = _resolved_question_origin(destination, links, inventory.question_records,
                                                            list_records.native_question_origins(item.filed_exchanges))
                     if the_list.project_question_migration(item, submission_question=origin) != item:
@@ -2806,6 +3086,7 @@ class MigrationArguments(argparse.Namespace):
     apply: bool = False
 
 
+@admitted
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     _ = parser.add_argument("command", choices=("count", "migrate", "move-open"))

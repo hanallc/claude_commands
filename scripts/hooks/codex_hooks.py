@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Literal, NamedTuple, NewType, NoReturn, TypedDict, cast
 
 from scripts.lib.agent_program import resolve_program
+from scripts.lib.berth_bound import SHELL_HOOK_SECONDS
 
 RETIRED_COMMAND = '"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/hooks/post-tool-use-mul-add.py"'
 
@@ -130,7 +131,8 @@ HOOKS: tuple[CodexHook, ...] = (
               "PostCompact", matcher="*"),
     CodexHook("turn-end", PythonHookScript("../herdr/turn_end.py"), "Stop", matcher="*"),
     # List 2818: check the files that a worker's shell command changed; cargo-berth's deadline is ten seconds.
-    CodexHook("berth-shell", PythonHookScript("post-tool-use-berth.py"), "PostToolUse", 30, "Bash"),
+    CodexHook("berth-shell", PythonHookScript("post-tool-use-berth.py"), "PostToolUse", SHELL_HOOK_SECONDS, "Bash"),
+    CodexHook("self-edit-watch", PythonHookScript("post-tool-use-self-edit-watch.py"), timeout=60),
 )
 
 PRIVATE_ROLE_HOOKS: tuple[CodexHook, ...] = (

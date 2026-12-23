@@ -515,9 +515,13 @@ class IneligibleMacStep:
 
 
 def workspace_has_linux_only(repo_root: Path, excluded: set[str]) -> bool:
+    # local_release_wait loads this module and must stay small.
+    from scripts.lib import cargo_target_config
+
     # Cargo adds in-tree path dependencies to workspace membership.
-    root = repo_root.resolve()
-    manifest = cargo_manifest.toml_table(root / "Cargo.toml")
+    path = cargo_target_config.cargo_workspace_manifest([], str(repo_root.resolve()))
+    root = path.parent.resolve()
+    manifest = cargo_manifest.toml_table(path)
     workspace = cargo_manifest.nested_table(manifest, "workspace")
     shared = cargo_manifest.nested_table(workspace, "dependencies")
     members = set(cargo_manifest.member_directories(root, manifest))
@@ -580,13 +584,13 @@ def linux_only_applies(kind: str) -> bool:
 
 
 def has_linux_only(repo_root: Path, package: str, excluded: set[str]) -> bool:
-    """Check a named package alone, or the whole workspace when no package is named.
+    """Check the named packages. Check the workspace if the command names no package.
 
     linux_only keeps a package's own steps off the Mac. A package that depends on
     one still builds there, because each linux_only crate has macOS dependencies.
     """
     if package:
-        return package in excluded
+        return not excluded.isdisjoint(package.split(","))
     return workspace_has_linux_only(repo_root, excluded)
 
 

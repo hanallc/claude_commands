@@ -163,6 +163,10 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "The uploader and cost calculation use the same fixed 128 MiB part size.",
     ),
     InternalLiteral(
+        "scripts/aws_target/cargo_box.py", "MAX_LOG_RECORD",
+        "The logger omits longer records to limit memory use for each record.",
+    ),
+    InternalLiteral(
         "scripts/aws_target/gate_fork_server.py", "REQUEST_LIMIT_BYTES",
         "Bound the size of one fork request from a waiter.",
     ),
@@ -335,10 +339,6 @@ LITERAL_INVENTORY: tuple[TunableLiteral | ExternalLiteral | InternalLiteral, ...
         "Show a fixed number of changes in the rebuild row.",
     ),
     InternalLiteral(
-        "scripts/statusline/rebuild_row.py", "SHORT_REASON_LIMIT",
-        "Keep each short reason to a fixed width in the status line.",
-    ),
-    InternalLiteral(
         "scripts/style/style_footprint.py", "FILE_CHANGED_LINE_LIMIT",
         "Check 5 of docs/style_production.md fixes the size threshold.",
     ),
@@ -385,9 +385,18 @@ KEY_FORM_FILES: tuple[FileException, ...] = (
 KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
     KeyException(f"config/{stem}.conf", key, reason, until)
     for stem, reason, until, keys in (
+        ("build_targets", "The registry omits cargo-aws until Nate enables the lane.", ExceptionLifetime.NO_REMOVAL_PHASE, (
+            "enabled.cargo-aws",
+            "kind.cargo-aws",
+            "platform.cargo-aws",
+            "settings.cargo-aws",
+        )),
         ("build_targets", "Lane keys use repository names as recorded.", ExceptionLifetime.PERMANENT, (
+            "cap.cargo-aws.cargo-liner",
+            "lanes.cargo-aws.cargo-liner",
             "lanes.mac.cargo-liner",
             "lanes.natedev.cargo-liner",
+            "needs.cargo-aws.cargo-liner",
         )),
         ("build_admission", "The build queue uses hyphenated program and repository names.", ExceptionLifetime.PERMANENT, (
             "peak_hold_seconds.test-affected",
@@ -416,7 +425,6 @@ KEY_FORM_KEYS: tuple[KeyException, ...] = tuple(
             "prefixes.linux-cache-stage",
             "prefixes.linux-step",
             "prefixes.merge-gate",
-            "prefixes.merge-gate-nightly",
             "prefixes.production-scratch",
             "prefixes.promotion-index",
             "prefixes.queue-place",

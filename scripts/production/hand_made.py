@@ -699,6 +699,7 @@ class NatedevRun:
         if bwrap is None:
             raise Refused(BWRAP_MISSING)
         environment = program_environment()
+        environment["MOLD_JOBS"] = "1"
         with ExitStack() as held:
             lock = hand_made_limit.held_output(self.program.argv, self.program.repo, environment, held,
                                                note_outside=True)
@@ -710,9 +711,10 @@ class NatedevRun:
             _ = held.callback(os.close, status_read)
             try:
                 command = hand_made_limit.limit_argv(bwrap, self.program, self.temp, environment, status_write)
+                mold = hand_made_limit.bind_mold_lock(command, environment.get("XDG_RUNTIME_DIR", ""), held)
                 process = self.place.popen(command, cwd=self.program.repo, env=environment, stdin=subprocess.DEVNULL,
                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                           pass_fds=(status_write, *lock))
+                                           pass_fds=(status_write, *lock, *mold))
             finally:
                 os.close(status_write)
             self.started_at = time.time()

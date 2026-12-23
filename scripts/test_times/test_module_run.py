@@ -8,6 +8,7 @@ from scripts.lib.checkout_test_support import (STANDALONE_TEST_STARTUP, copy_tes
 
 from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr
+import ctypes
 from io import StringIO
 from dataclasses import dataclass
 import errno
@@ -30,6 +31,7 @@ from unittest.mock import patch
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib import build_folders, conf, conf_fixture, conf_reads
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
+from scripts.lib.python_startup import message_guard_test_support as message_guard
 from scripts.lib.process_group import send_process_group
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.process_test_support import OwnedTestProcesses
@@ -673,6 +675,143 @@ config.write_text("expired")
         with patch.object(sys, "addaudithook", hooks.append):
             module_run.install_live_config_guard(str(root / "protected"), str(root / "violations"), str(RUNNER))
         return hooks[0]
+
+    def guard_pairs(self, root: Path) -> tuple[tuple[Callable[[str, tuple[object, ...]], None], ...], ...]:
+        """Give both guards of a test process in each order. Both protect root/protected."""
+        live = self.capture_guard(root)
+        message = cast(Callable[[str, tuple[object, ...]], None], getattr(message_guard, "_audit"))
+        _ = self.enterContext(patch.object(message_guard, "_live", (f"{root / 'protected'}/",)))
+        _ = self.enterContext(patch.object(message_guard, "_record"))
+        return (live, message), (message, live)
+
+    def test_two_guards_ask_the_kernel_once_for_one_write(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (root / "private").mkdir()
+        target = root / "private" / "file"
+        target.touch()
+        asked: list[str] = []
+        kernel_open = cast(Callable[[str, int, int], int], getattr(message_guard, "_open"))
+
+        def counted_open(path: str, flags: int, mode: int = 0o777) -> int:
+            asked.append(path)
+            return kernel_open(path, flags, mode)
+
+        with patch.object(os, "open", counted_open), patch.object(message_guard, "_open", counted_open):
+            pairs = self.guard_pairs(root)
+            for pair in pairs:
+                for event, arguments, paths in (
+                    ("open", (str(target), "w", os.O_WRONLY), [str(target)]),
+                    ("os.remove", (str(target), -1), [str(target.parent)]),
+                    ("os.rename", (str(target), str(root / "new"), -1, -1), [str(target.parent), str(root)]),
+                ):
+                    with self.subTest(event=event, first=pair[0]):
+                        asked.clear()
+                        for guard in pair:
+                            guard(event, arguments)
+                        self.assertEqual(asked, paths)
+
+    def test_guard_answers_end_with_their_write(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in ("private", "protected"):
+            (root / name).mkdir()
+            (root / name / "file").touch()
+        link = root / "link"
+        rename = cast(Callable[[bytes, bytes], int], ctypes.CDLL(None).rename)
+
+        def point_to(name: str) -> None:
+            # Another process can move a link, and this process then gets no audit event for that write.
+            self.assertEqual(rename(os.fsencode(root / f"next-{name}"), os.fsencode(link)), 0)
+
+        def writes() -> tuple[tuple[str, tuple[object, ...]], ...]:
+            return (("open", (str(link / "file"), "w", os.O_WRONLY)), ("os.remove", (str(link / "file"), -1)))
+
+        for first, second in self.guard_pairs(root):
+            for index in range(2):
+                with self.subTest(first=first, write=index):
+                    for name in ("private", "protected"):
+                        (root / f"next-{name}").symlink_to(root / name)
+                    point_to("private")
+                    # No second guard takes the answers of the first write.
+                    event, arguments = writes()[index]
+                    first(event, arguments)
+                    point_to("protected")
+                    event, changed = writes()[index]
+                    for guard in (second, first):
+                        with self.assertRaisesRegex(AssertionError, "write"):
+                            guard(event, changed)
+                    with self.assertRaisesRegex(AssertionError, "write"):
+                        first(event, arguments)
+                    # A refused write ends its answers, so the other guard resolves the path again.
+                    (root / "next-private").symlink_to(root / "private")
+                    event, refused = writes()[index]
+                    with self.assertRaisesRegex(AssertionError, "write"):
+                        first(event, refused)
+                    point_to("private")
+                    second(event, refused)
+
+    def test_second_guard_resolves_a_path_that_depends_on_the_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        private, protected = root / "private", root / "protected"
+        private.mkdir()
+        protected.mkdir()
+        resolved = cast(Callable[[str, dict[str, str]], str], getattr(message_guard, "_resolved"))
+        answers: dict[str, str] = {}
+        self.assertEqual(resolved(".", answers), os.getcwd())
+        self.assertEqual(answers, {})
+        self.addCleanup(os.chdir, Path.cwd())
+        handle = os.open(private, os.O_RDONLY)
+        self.addCleanup(os.close, handle)
+
+        def select(folder: Path) -> None:
+            os.chdir(folder)
+            descriptor = os.open(folder, os.O_RDONLY)
+            try:
+                _ = os.dup2(descriptor, handle)
+            finally:
+                os.close(descriptor)
+
+        for first, second in self.guard_pairs(root):
+            for event, arguments in (
+                ("os.mkdir", ("new", 0o700, -1)),
+                ("os.mkdir", (b"new", 0o700, -1)),
+                ("os.mkdir", ("new", 0o700, handle)),
+                ("os.rename", ("old", "new", handle, handle)),
+                ("os.truncate", ("new", 0)),
+            ):
+                with self.subTest(first=first, event=event, arguments=arguments):
+                    select(private)
+                    first(event, arguments)
+                    select(protected)
+                    with self.assertRaisesRegex(AssertionError, "write"):
+                        second(event, arguments)
+
+    def test_guard_checks_each_route_to_the_protected_folder(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        protected = root / "protected"
+        protected.mkdir()
+        target = protected / "file"
+        target.touch()
+        parent = root / "parent"
+        parent.symlink_to(protected)
+        link = root / "link"
+        link.symlink_to(target)
+        dangling = root / "dangling"
+        dangling.symlink_to(protected / "missing")
+        fd = os.open(protected, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        guard = self.capture_guard(root)
+        for path in (target, parent / "new", link, dangling):
+            with self.subTest(path=path), self.assertRaisesRegex(AssertionError, "write live configuration"):
+                guard("open", (str(path), "w", os.O_WRONLY | os.O_CREAT))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.rename", (str(root / "source"), str(target), -1, -1))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.mkdir", ("relative", 0o700, fd))
+        with self.assertRaisesRegex(AssertionError, "write live configuration"):
+            guard("os.truncate", (fd, 0))
+        self.assertNotEqual(protected.stat().st_dev, os.stat(os.devnull).st_dev)
+        guard("open", (os.devnull, "w", os.O_WRONLY))
+        self.assertEqual((root / "violations").read_text(), f"{target}\n")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux has O_PATH")
     def test_kernel_and_realpath_guards_agree(self) -> None:

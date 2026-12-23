@@ -147,7 +147,8 @@ class StyleProposalsTests(unittest.TestCase):
             if results:
                 for path, content in initial.items():
                     _ = path.write_bytes(content)
-            with self._ticket_path(source):
+            # The fixture shifts numeric settings. The verified reader uses protocol 1.
+            with self._ticket_path(source), mock.patch.object(style_config, "reader_protocol", return_value=1):
                 code, preview = self.follow("--dry-run")
                 self.assertEqual(code, 0, preview)
                 self.assertEqual({path: path.read_bytes() for path in initial}, initial)
@@ -3499,6 +3500,10 @@ class StyleProposalsTests(unittest.TestCase):
                     self.assertIsInstance(current, str)
                     self.assertNotEqual(current, previous)
                     previous = current
+
+            guard = self.root / "scripts/lib/python_startup/message_guard_test_support.py"
+            _ = guard.write_text("test guard change\n")
+            self.assertEqual(renumber_issues(remember=True), previous)
 
     def test_complete_reuses_unchanged_issue_and_ranking_checks(self) -> None:
         vault = self.root / "rust/hanadocs"

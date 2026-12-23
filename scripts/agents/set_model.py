@@ -53,7 +53,6 @@ ROLE_KINDS: dict[str, staff.Kind] = {
     "worker": "worker",
 }
 DESIGN_TASKS: dict[staff.WorkerRole, str] = {"astra-designer": "designer", "astra-reviewer": "reviewer"}
-ORDINARY_WORKER_ROLES = tuple(role for role in staff.WORKER_ROLES if role not in DESIGN_TASKS)
 
 
 @dataclass(frozen=True)
@@ -229,7 +228,7 @@ def _codex_model_labels(home: Path, model: str) -> set[str]:
 
 
 def _codex_footer_matches(footer: tuple[str, ...], labels: set[str], effort: str) -> bool:
-    fields = {field.strip() for line in footer for field in line.split(" · ")}
+    fields = {field.strip() for line in footer for field in line.split("|")}
     return any(f"{label} {effort}{tier}" in fields for label in labels for tier in ("", " fast", " standard", " flex"))
 
 
@@ -475,7 +474,7 @@ def _peer_results(rows: list[staff.StaffRow], command: list[str], allowed: tuple
     results: dict[staff.StaffId, SessionResult] = {}
     for row in rows:
         match payload.get(row.id):
-            case [str() as state, str() as reason, str() as account] if command[0] == "prove-profile" and state in allowed:
+            case [str() as state, str() as reason, str() as account] if command[0] in ("prove-profile", "move-account") and state in allowed:
                 results[row.id] = SessionResult(SessionState(state), reason, account)
             case [str() as state, str() as reason] if state in allowed:
                 results[row.id] = SessionResult(SessionState(state), reason)
@@ -488,7 +487,13 @@ def _peer_results(rows: list[staff.StaffRow], command: list[str], allowed: tuple
 def on_remote(arguments: list[str]) -> int:
     """Observe or update the specified conversations on this host."""
     prove = False
+    destination = operation = source = ""
     match arguments:
+        case ["move-account", "claude" | "codex" as family, model, effort, destination, operation, source,
+              identity, conversation]:
+            identities = [identity, conversation]
+            target = models_registry.LaunchSettings(family, model, effort, "")
+            prove = True
         case ["observe", *identities]:
             target = None
         case ["apply" | "prove-profile" as action, "claude" | "codex" as family, model, effort, *identities] if (
@@ -503,8 +508,7 @@ def on_remote(arguments: list[str]) -> int:
     for staff_id, conversation in zip(identities[::2], identities[1::2], strict=True):
         identity = staff.StaffId(staff_id)
         row = record.by_id(identity)
-        if (row is None or row.awaits_legacy_removal or row.current_session != conversation
-                or (prove and not is_test_kind(row.kind))):
+        if row is None or row.awaits_legacy_removal or row.current_session != conversation:
             results[identity] = SessionResult(SessionState.UNKNOWN, "the staff conversation changed or is unavailable")
         else:
             rows.append(row)
@@ -513,7 +517,10 @@ def on_remote(arguments: list[str]) -> int:
     for row in rows:
         owner = observed[row.id]
         if prove and target is not None:
-            results[row.id] = _prove_profile_pane(row, owner, target)
+            if destination and isinstance(owner, unit_lookup.LabeledSession):
+                results[row.id] = _move_peer_account(row, record, owner, target, destination, operation, source)
+            else:
+                results[row.id] = _prove_profile_pane(row, owner, target)
         elif isinstance(owner, unit_lookup.LabeledSession):
             results[row.id] = SessionResult(SessionState.PANE) if target is None else _apply_if_live(row, owner, target, checks)
         else:
@@ -599,7 +606,7 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
     if role.kind == "unit" and target.kind == "codex":
         raise ValueError("units and showrunners start only on Claude until the pilot ends")
     if role.kind == "worker":
-        passes = ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
+        passes = staff.ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
     owners: list[models_registry.RoleDefaultOwner] = []
     record = staff.StaffSnapshot(())
@@ -616,7 +623,7 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
                    revalidate: bool = False) -> int:
     rows = [row for row in role_rows(record, role) if not row.is_document_worker]
     if role.kind == "worker" and target.kind == "claude":
-        names = role.worker_roles or ORDINARY_WORKER_ROLES
+        names = role.worker_roles or staff.ORDINARY_WORKER_ROLES
         rows = [row for row in rows if isinstance(row.role, staff.KnownWorkerRole) and row.role.value in names]
     if role.kind in ("producer", "unit", "showrunner", "worker") and any(
             item.section == "roles" and models_registry.is_named_profile_key(item.key, role.kind)
@@ -654,8 +661,6 @@ def _apply_default(role_name: str, role: Role, model: str, target: models_regist
 
 def _has_named_profile(row: staff.StaffRow, record: staff.StaffSnapshot,
                        configuration: models_registry.RegistryEditBase) -> bool:
-    if not is_test_kind(row.kind):
-        return False
     if base_kind(row.kind) == "worker" and (not isinstance(row.role, staff.KnownWorkerRole) or row.role.value in DESIGN_TASKS):
         return False
     owner = models_registry.resolve_profile_owner(base_kind(row.kind), row.id, record)
@@ -704,6 +709,10 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
                 elif pilot and request.account and before_family != destination.kind:
                     _ = _pilot_profile_account(selected, destination, configuration)
                 account = selected
+            elif isinstance(owner, models_registry.EnrolledProfileOwner) and request.account:
+                if request.account != actual_account:
+                    _check_worker_account(role, routes, desired.kind, request.account)
+                account = _pilot_profile_account(request.account, destination, configuration)
             elif scheduled:
                 account = accounts.scheduled_profile_destination(request.account, destination.kind)
             elif pilot and request.account and before_family != destination.kind:
@@ -738,6 +747,11 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
     token = json.dumps(fields, sort_keys=True, separators=(",", ":"))
     preview["preview_id"] = sha256(token.encode()).hexdigest()
     return preview
+
+
+def _check_worker_account(role: Role, routes: role_map.RoleMap, family: staff.NativeFamily, label: str) -> None:
+    if role.kind == "worker" and family == "codex" and label != routes.workers:
+        raise accounts.AccountsError(moves.worker_account_refusal(label, routes.workers))
 
 
 def _pilot_profile_account(label: str, desired: models_registry.LaunchSettings,
@@ -864,8 +878,7 @@ class PreparedProfileMember:
 def _member_preview(row: staff.StaffRow, actual: models_registry.LaunchSettings,
                     target: models_registry.LaunchSettings, preview: ModelPreview) -> ProfileMemberResult:
     before = _profile_values(actual)
-    family = row.ownership.family if isinstance(row.ownership, staff.RecordedOwnership) else actual.kind
-    before["family"] = family
+    family = actual.kind
     actual_account = preview.get("actual_account", "") or _profile_member_account(row, family)
     keeps_account = not is_test_kind(row.kind) and family == target.kind and not preview["requested_account"]
     return ProfileMemberResult(member=row.name, owner=row.id,
@@ -916,17 +929,19 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     if not ad_hoc_role:
         _require_continuing_profile_member(record, member, role)
     owner = models_registry.resolve_profile_owner(profile_role, member, record)
-    if (isinstance(owner, models_registry.EnrolledProfileOwner) and not is_test_kind(owner.kind)
-            or isinstance(owner, models_registry.AdHocProfileOwner) and not is_test_member_name(owner.name, record)):
+    if isinstance(owner, models_registry.AdHocProfileOwner) and not is_test_member_name(owner.name, record):
         raise ValueError(f"{owner.name}: --member requires a test role")
     enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
-    actual = models_registry.resolve_owned_profile(owner, configuration)
+    requested_family = models_registry.member_family(enrolled) if enrolled else "assigned"
+    actual = models_registry.resolve_owned_profile(owner, configuration, requested_family=requested_family)
     request = ModelRequest(scope, model, effort, account, request_id, remove_override)
     edit = None
     already_removed = False
     if remove_override:
         removal = _removal_target(request, owner, configuration, preview_id)
-        edit = models_registry.prepare_profile_edit(profile_role, owner, "", configuration, removal)
+        inherited_family = actual.settings.kind if enrolled is not None and not is_test_kind(enrolled.kind) else "assigned"
+        edit = models_registry.prepare_profile_edit(profile_role, owner, "", configuration, removal,
+                                                    requested_family=inherited_family)
         target = edit.result.settings
         already_removed = isinstance(removal, models_registry.RemoveProfileOverride) and not any(
             row.section == "roles" and row.key == removal.key for row in configuration.rows)
@@ -940,8 +955,12 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
     source_key = edit.result.key if edit is not None else profile_key
     key = edit.rows.changes[-1].key if edit is not None else _preview_key(profile_key)
     source = key if source_key == profile_key else _preview_key(source_key)
-    native_family = (enrolled.ownership.family if enrolled is not None and
-                     isinstance(enrolled.ownership, staff.RecordedOwnership) else actual.settings.kind)
+    native_family = actual.settings.kind
+    if enrolled is not None and not is_test_kind(enrolled.kind):
+        if scheduled:
+            raise ValueError("Only test members can schedule a move.")
+        if native_family != target.kind:
+            raise ValueError(f"{enrolled.name} must stay in the {native_family} family.")
     actual_account = _profile_member_account(enrolled, native_family) if enrolled is not None else ""
     pin = (_profile_removal_pin(enrolled, target.kind) if remove_override and enrolled is not None
            and not is_test_kind(enrolled.kind) else "")
@@ -962,7 +981,8 @@ def _prepare_profile_move(selection: ProfileMoveScope, desired: ProfileMoveTarge
                 continue
             member_role = profile_role if pilot_role and not pilot_workers else "worker"
             member_owner = models_registry.resolve_profile_owner(member_role, row.id, record)
-            current = models_registry.resolve_owned_profile(member_owner, configuration)
+            current = models_registry.resolve_owned_profile(member_owner, configuration,
+                requested_family=models_registry.member_family(row))
             if saved_members is not None and row.id not in saved_members:
                 continue
             if pilot_role and not pilot_workers and saved_members is None and current.key == member_owner.key:
@@ -1001,7 +1021,7 @@ def preview_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id:
                  scheduled: bool = False) -> ModelPreview:
     """Read and bind the profile and account without changing saved state."""
     if not target.model and target.account and not target.remove_override:
-        return _preview_account_move(scope, target, request_id)
+        return _preview_account_move(scope, target, request_id, scheduled=scheduled)
     target = _with_default_effort(target)
     _validate_profile_target(scope, target)
     return _prepare_profile_move(scope, target, request_id, pilot=pilot, scheduled=scheduled).preview
@@ -1014,9 +1034,13 @@ def _account_member_state(row: staff.StaffRow, record: staff.StaffSnapshot,
     from scripts.agents import member_launch, restart
     from scripts.herdr import worker_panes
 
-    settings = member_launch.staff_launch_settings(row, record, configuration)
-    family = row.ownership.family if isinstance(row.ownership, staff.RecordedOwnership) else settings.kind
-    settings = settings._replace(kind=family)
+    requested = models_registry.member_family(row)
+    if is_test_kind(row.kind):
+        settings = member_launch.staff_launch_settings(row, record, configuration)
+    else:
+        owner = models_registry.resolve_profile_owner(base_kind(row.kind), row.id, record)
+        settings = models_registry.resolve_owned_profile(owner, configuration, requested_family=requested).settings
+    family = settings.kind if requested == "assigned" else requested
     home = row.home
     if isinstance(observation, unit_lookup.LabeledSession):
         client = herdr.Herdr(observation.place.session)
@@ -1026,17 +1050,18 @@ def _account_member_state(row: staff.StaffRow, record: staff.StaffSnapshot,
         variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
         home = staff.SessionHome(process_account_home(native.process.environment, variable, family))
         profile = _account_pane_profile(client, observation.place.pane, row.current_session, family, home.path)
-        settings = settings._replace(model=profile["model"], effort=profile["effort"])
+        settings = _settings_from_profile(profile, settings.service_tier)
     else:
         try:
-            family, environment, arguments = restart.session_launch(row.current_session, row.name)
+            saved_family, environment, arguments = restart.session_launch(row.current_session, row.name)
         except OSError:
             pass
         else:
-            settings = worker_panes.kept_settings(settings._replace(kind=family), arguments)
-            variable = "CODEX_HOME" if family == "codex" else "CLAUDE_CONFIG_DIR"
-            if value := environment.get(variable):
-                home = staff.SessionHome(Path(value))
+            if saved_family == settings.kind:
+                settings = worker_panes.kept_settings(settings, arguments)
+                variable = "CODEX_HOME" if saved_family == "codex" else "CLAUDE_CONFIG_DIR"
+                if value := environment.get(variable):
+                    home = staff.SessionHome(Path(value))
     if not isinstance(home, staff.SessionHome):
         return settings, ""
     label = accounts.codex_home_label(home.path) if settings.kind == "codex" else accounts.claude_config_label(home.path)
@@ -1059,7 +1084,8 @@ def _account_pane_profile(client: herdr.Herdr, pane: str, identity: str, family:
     return PreviewProfile(family=family, model=visible.model, effort=visible.effort)
 
 
-def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id: str) -> ModelPreview:
+def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id: str, *,
+                          scheduled: bool = False) -> ModelPreview:
     if target.effort:
         raise ValueError("an account move accepts no effort")
     role, ad_hoc = _profile_role(scope.role)
@@ -1068,12 +1094,15 @@ def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, re
     record = staff.initial_snapshot()
     if scope.member:
         member = record.by_path(scope.member) if "/" in scope.member else record.resolve_member_reference(scope.member)
-        if (not isinstance(member, staff.StaffRow) or member.awaits_legacy_removal
-                or base_kind(member.kind) != role.kind or not is_test_kind(member.kind)):
-            raise ValueError("an account submission requires a test member")
+        if not isinstance(member, staff.StaffRow) or not moves.is_profile_member(member, next(iter(role.worker_roles), role.kind)):
+            raise ValueError("Select a current member of this role.")
+        test_scope = is_test_kind(member.kind)
+        if scheduled and not test_scope:
+            raise ValueError("Only test members can schedule a move.")
         rows = [member]
     else:
-        rows = _test_role_rows(record, role)
+        test_scope = True
+        rows = [row for row in _test_role_rows(record, role) if moves.is_profile_member(row, role.kind)]
     configuration = models_registry.preview_snapshot()
     launch_configuration = models_registry.LaunchModelConfiguration(*configuration)
     observations = _observe(rows)
@@ -1081,9 +1110,13 @@ def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, re
     account = ""
     reason = ""
     try:
-        selected = accounts.profile_preview_account(accounts.read_authoritative_role_map(), family, "units",
-                                                    requested=target.account, test_role=True).label
-        _ = accounts.check_profile_switch_account(family, selected)
+        routes = accounts.read_authoritative_role_map()
+        if test_scope:
+            selected = accounts.profile_preview_account(routes, family, "units", requested=target.account, test_role=True).label
+            _ = accounts.check_profile_switch_account(family, selected)
+        else:
+            selected = target.account
+            _check_worker_account(role, routes, family, selected)
         account = selected
     except (accounts.AccountsError, ValueError) as error:
         reason = str(error)
@@ -1095,6 +1128,11 @@ def _preview_account_move(scope: ProfileMoveScope, target: ProfileMoveTarget, re
         if not scope.member and settings.kind != family:
             continue
         refusal = reason or (f"{row.name} uses {settings.kind}" if settings.kind != family else "")
+        if not refusal and not test_scope:
+            try:
+                _ = _pilot_profile_account(account, settings, configuration)
+            except accounts.AccountsError as error:
+                refusal = str(error)
         profile = _profile_values(settings)
         members.append(ProfileMemberResult(member=row.name, owner=row.id, account=account, actual_account=source,
             actual_profile=profile, profile=profile, eligible=not refusal, reason=refusal, revision=configuration.revision,
@@ -1181,6 +1219,24 @@ def _profile_account_proof(row: staff.StaffRow, settings: models_registry.Launch
     return local if peer.state is SessionState.ABSENT and local.state is not SessionState.ABSENT else peer
 
 
+def _move_peer_account(row: staff.StaffRow, record: staff.StaffSnapshot, owner: unit_lookup.LabeledSession,
+                       settings: models_registry.LaunchSettings, destination: str, operation: str,
+                       source: str) -> SessionResult:
+    from scripts.agents import stop_results
+
+    proof = _prove_profile_pane(row, owner, settings)
+    if (proof.state is SessionState.CONFIRMED and proof.account == destination
+            or _recorded_account_move(row, operation, destination)):
+        return proof
+    if not is_test_kind(row.kind):
+        _ = _pilot_profile_account(destination, settings, models_registry.preview_snapshot())
+    outcome = accounts.move_profile_account(row, record, destination, operation, source)
+    if not isinstance(outcome, stop_results.ClaudeUp):
+        return SessionResult(SessionState.FAILED, accounts.move_result_line(outcome))
+    current = staff.initial_snapshot().by_id(row.id) or row
+    return _prove_profile_pane(current, _observe([current])[current.id], settings)
+
+
 def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScope,
                         target: ProfileMoveTarget) -> ProfileMoveResult:
     from scripts.accounts import pane_moves
@@ -1217,15 +1273,31 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
             row = record.by_id(staff.StaffId(item["owner"]))
             original = item.get("native_session", "")
             applied_id = previous["applied_native"] if previous is not None else original
-            if row is None or not is_test_kind(row.kind) or row.current_session not in (original, applied_id):
+            if (row is None or not moves.is_profile_member(row, select_role(scope.role).kind)
+                    or not scope.member and not is_test_kind(row.kind) or row.current_session not in (original, applied_id)):
                 result["reason"] = "the account move owner changed"
                 continue
             try:
                 family: staff.NativeFamily = "codex" if item["profile"]["family"] == "codex" else "claude"
-                destination = accounts.check_profile_switch_account(family, target.account)
+                if base_kind(row.kind) != "worker" and isinstance(_observe([row])[row.id], SessionResult):
+                    peer = _peer_results([row], ["observe"], (SessionState.PANE, SessionState.ABSENT))[row.id]
+                    if peer.state is SessionState.PANE:
+                        profile = item["profile"]
+                        command = ["move-account", family, profile["model"], profile["effort"], target.account,
+                                   operation, item.get("actual_account", "")]
+                        proof = _peer_results([row], command, tuple(SessionState),
+                                              limit=remote.WhileLinkAlive(kind="while link alive"))[row.id]
+                        if proof.state is not SessionState.CONFIRMED or proof.account != target.account:
+                            raise ValueError(proof.reason or "the destination native account is unproved")
+                        result["observed_account"], result["observed_profile"] = proof.account, profile
+                        result["status"], result["reason"] = "confirmed", ""
+                        progress[row.id] = result
+                        submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
+                        continue
+                applied = previous is not None or (saved is not None and _recorded_account_move(row, operation, target.account))
+                destination = accounts.check_profile_switch_account(family, target.account, completed=applied)
                 home = destination.home if isinstance(destination, accounts.CodexWorkersAccount) else destination.dir
                 client = herdr.Herdr(herdr.shared_session())
-                applied = previous is not None or (saved is not None and _recorded_account_move(row, operation, target.account))
                 pane = previous["applied_pane"] if previous is not None else ""
                 if saved is not None and previous is None:
                     candidates = [entry["pane_id"] for entry in client.panes() if entry["session_id"] == applied_id]
@@ -1240,6 +1312,9 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         row.id, target.account, operation=operation):
                     raise ValueError("move completion unconfirmed")
                 if not applied:
+                    if saved is not None and not is_test_kind(row.kind):
+                        _ = _pilot_profile_account(target.account, _settings_from_profile(item["profile"]),
+                                                   models_registry.preview_snapshot())
                     outcome = accounts.move_profile_account(row, record, target.account, operation, item.get("actual_account", ""))
                     if isinstance(outcome, stop_results.ClaudeUp) and outcome.account == target.account:
                         pane = outcome.pane_id
@@ -1334,7 +1409,7 @@ def _save_pilot_role_default(prepared: PreparedProfileMove, target: ProfileMoveT
 
 def _profile_removal_pin(row: staff.StaffRow, family: staff.NativeFamily) -> str:
     group = role_map.member_account_role(moves.member_group(row), family)
-    pin = moves.member_pin(row.id, group, test_pin=True, test_role=is_test_kind(row.kind))
+    pin = moves.member_pin(row.id, group, test_member=is_test_kind(row.kind))
     return "" if isinstance(pin, moves.FollowMemberGroup) else pin.label
 
 
@@ -1549,17 +1624,19 @@ def _publish_paused_profile(member: PreparedProfileMember, expected: ProfileMemb
                             pilot: bool) -> str:
     row = member.row
     group = role_map.member_account_role(moves.member_group(row), member.edit.result.settings.kind)
-    action = moves.MemberPinAction.PROFILE if pilot else moves.MemberPinAction.MOVE
+    test_member = is_test_kind(row.kind)
+    profile_pin = pilot if test_member else group == "workers" and row.kind != "worker"
+    action = moves.MemberPinAction.PROFILE if profile_pin else moves.MemberPinAction.MOVE
     with staff.row_operation(row.id):
         current = staff.initial_snapshot().by_id(row.id)
         if (current is None or not isinstance(current.paused, staff.Paused)
                 or (current.current_session, current.ownership) != (row.current_session, row.ownership)):
             return "the paused member changed before publication"
-        if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action,
+        if not moves.pin_member(row.id, group, expected["account"], test_member=test_member, action=action,
                                 paused_profile=moves.PausedProfilePin(operation, stage=True)):
             return "the destination account changed"
         _ = _publish_named_edit(member.edit, member.profile_role)
-        if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action,
+        if not moves.pin_member(row.id, group, expected["account"], test_member=test_member, action=action,
                                 paused_profile=moves.PausedProfilePin(operation, stage=False)):
             return "the destination account changed"
     return ""
@@ -1587,6 +1664,8 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
             return result
         result.update(status="confirmed", reason="", observed_account=proof.account, observed_profile=expected["profile"])
         return result
+    keep_worker_account = (row.kind == "worker" and bool(target.account)
+                           and target.account == expected.get("actual_account"))
     paused = isinstance(row.paused, staff.Paused)
     test_switch = before.kind != settings.kind and is_test_kind(row.kind)
     if paused and test_switch:
@@ -1603,7 +1682,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                                     if claim.request.operation in (operation.id, operation.previous)
                                     else "the member has an admitted move")
                 return result
-        if target.account and before.kind == settings.kind:
+        if target.account and before.kind == settings.kind and not keep_worker_account:
             reason = _publish_paused_profile(member, expected, operation.id, pilot=prepared.pilot)
             if reason:
                 result["status"], result["reason"] = "pending", reason
@@ -1613,7 +1692,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         if target.account and before.kind != settings.kind:
             group = role_map.member_account_role(moves.member_group(row), settings.kind)
             action = moves.MemberPinAction.PROFILE if prepared.pilot else moves.MemberPinAction.MOVE
-            if not moves.pin_member(row.id, group, expected["account"], test_pin=True, action=action):
+            if not moves.pin_member(row.id, group, expected["account"], test_member=is_test_kind(row.kind), action=action):
                 result["status"], result["reason"] = "pending", "the destination account changed"
                 return result
         result["observed_profile"] = expected["actual_profile"]
@@ -1638,12 +1717,24 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
     else:
         if target.account and not idle_account_move:
             proof = _profile_account_proof(row, settings)
-            if proof.account != expected["account"]:
+            if (proof.state is SessionState.ABSENT and expected.get("actual_account") == expected["account"]
+                    and base_kind(row.kind) == "worker"):
+                if keep_worker_account:
+                    from scripts.agents import member_launch
+
+                    assert isinstance(row.role, staff.KnownWorkerRole)
+                    launch = member_launch.worker_launch(row.role.value, settings.kind, member=row,
+                        configuration=models_registry.proposed_profile_configuration(member.edit.rows))
+                    result["account"] = launch.account.label
+                _ = _publish_named_edit(member.edit, member.profile_role)
+                result["status"], result["reason"] = "scheduled", ""
+                return result
+            if not keep_worker_account and proof.account != expected["account"]:
                 proof = _profile_account_proof(row, before)
-            if proof.account != expected["account"]:
-                if prepared.pilot and settings.kind == "codex":
-                    selection = moves.member_move_revision("workers", member=row.id)
-                    if not selection or not moves.pin_member(row.id, "workers", expected["account"], test_pin=True,
+            if not keep_worker_account and proof.account != expected["account"]:
+                if prepared.pilot and settings.kind == "codex" and is_test_kind(row.kind):
+                    selection = moves.member_move_revision("workers", member=row.id, test_member=True)
+                    if not selection or not moves.pin_member(row.id, "workers", expected["account"], test_member=True,
                                                              action=moves.MemberPinAction.PROFILE, expected_revision=selection):
                         result["status"], result["reason"] = "pending", "the destination account changed"
                         return result
@@ -1677,7 +1768,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         if proof.state is not SessionState.CONFIRMED or proof.account != expected["account"]:
             result["status"], result["reason"] = "pending", proof.reason or "the native account is unconfirmed"
             return result
-        if target.account and base_kind(row.kind) == "worker" and not pane_moves.finish_worker_authority_claim(
+        if target.account and not keep_worker_account and base_kind(row.kind) == "worker" and not pane_moves.finish_worker_authority_claim(
                 row.id, expected["account"], operation=operation.id):
             result["status"], result["reason"] = "pending", "move completion unconfirmed"
             return result
@@ -1892,8 +1983,13 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
         for item in prepared.members:
             expected = expected_members[item.row.id]
             operation = operations.get(item.row.id, default_operation)
-            if ((item.result["profile"], item.result["account"]) != (expected["profile"], expected["account"])
-                    and not stop_resume.profile_switch_is_fenced(item.row, operation.id, previous_operation=operation.previous)):
+            if item.result["profile"] == expected["profile"]:
+                if item.result["account"] == expected["account"]:
+                    continue
+                if (isinstance(item.row.paused, staff.Paused) and target.account
+                        and moves.paused_profile_operation(item.row.id, moves.member_group(item.row)) == operation.id):
+                    continue
+            if not stop_resume.profile_switch_is_fenced(item.row, operation.id, previous_operation=operation.previous):
                 raise ValueError("the profile move target has changed")
     frozen = json.dumps(preview, sort_keys=True)
     with moves.claim_profile_submission(request_id, inputs, preview_id, frozen, operation_id=published_operation,
@@ -1914,6 +2010,8 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
             if len(outcomes) == 1:
                 only = outcomes[0]
                 report["status"], report["reason"] = only["status"], only["reason"]
+                if only["status"] == "scheduled":
+                    report["account"] = only["account"]
                 observed = only.get("observed_profile")
                 if observed is not None:
                     report["observed_profile"] = observed
@@ -1942,19 +2040,15 @@ def run(role_name: str, model: str, effort: str, *, member: str = "", account: s
     scope = ProfileMoveScope(role_name, member)
     requested = ProfileMoveTarget(model, effort, account, remove_override)
     submitting = bool(member and preview_id and request_id and not dry_run)
-    if submitting and account and moves.profile_submission_for_request(request_id) is not None:
+    if member and not model and account and dry_run:
+        print(json.dumps(preview_move(scope, requested, request_id), sort_keys=True))
+        return 0
+    if submitting:
         result = apply_move(preview_id, request_id, scope=scope, target=requested)
         print(json.dumps(result.report, sort_keys=True))
         return result.exit_code
     member_record = staff.initial_snapshot() if member else None
     test_member = is_test_member_name(member, member_record)
-    if test_member and not model and account and dry_run:
-        print(json.dumps(preview_move(scope, requested, request_id), sort_keys=True))
-        return 0
-    if test_member and submitting:
-        result = apply_move(preview_id, request_id, scope=scope, target=requested)
-        print(json.dumps(result.report, sort_keys=True))
-        return result.exit_code
     target = _with_default_effort(requested)
     _validate_profile_target(scope, target)
     if not (member or request_id or preview_id or dry_run):
@@ -1988,7 +2082,7 @@ def run(role_name: str, model: str, effort: str, *, member: str = "", account: s
         print(json.dumps(result.report, sort_keys=True))
         return result.exit_code
     if account:
-        raise ValueError("an account submission requires a test member")
+        raise ValueError("an account submission requires a request ID and preview ID")
     return _apply_prepared_profile(scope, target, prepared)
 
 
@@ -1997,8 +2091,17 @@ def report_error(error: Exception) -> int:
     return 2
 
 
+def is_account_member(role_name: str, member: str) -> bool:
+    """Accept account arguments for a continuing member of the requested role."""
+    role, ad_hoc = _profile_role(role_name)
+    record = staff.initial_snapshot()
+    row = record.by_path(member) if "/" in member else record.resolve_member_reference(member)
+    return (not ad_hoc and isinstance(row, staff.StaffRow)
+            and moves.is_profile_member(row, next(iter(role.worker_roles), role.kind)))
+
+
 def is_test_member_name(member: str, record: staff.StaffSnapshot | None = None) -> bool:
-    """Check the stored kind for the extended account syntax."""
+    """Check the stored kind for test profiles and family switches."""
     if not member:
         return False
     record = staff.initial_snapshot() if record is None else record

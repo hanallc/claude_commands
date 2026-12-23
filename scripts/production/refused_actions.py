@@ -19,6 +19,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import BinaryIO, NotRequired, TypedDict, cast
 
+from scripts.list_stop.admission import admitted
 from scripts.agents import staff_record
 from scripts.agents.remote import local_machine
 from scripts.lib import conf, file_lock, transcripts
@@ -928,7 +929,7 @@ def _job() -> RefusalScan:
     command_limits = RefusalCommandLimits(settings.whole("refusal_command_chars"), settings.whole("refusal_command_lines"))
     projects = Path(os.environ.get("STALL_WATCH_PROJECTS_DIR") or Path.home() / ".claude" / "projects")
     folder = _state_folder()
-    send = Path(os.environ.get("STALL_WATCH_SEND") or session_send.SEND_SCRIPT)
+    send = Path(os.environ.get("STALL_WATCH_SEND") or session_send.default_send_script())
     return RefusalScan(projects, folder, send, local_machine(), time.time(), time.monotonic() + seconds, seconds, command_limits)
 
 
@@ -978,6 +979,7 @@ def _unknown_refusal(discovery: Discovery) -> ValueError:
     return ValueError("Use pending to find a refusal ID for this staff row.")
 
 
+@admitted
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)

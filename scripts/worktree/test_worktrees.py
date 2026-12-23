@@ -227,6 +227,15 @@ class SessionTempMoveTests(unittest.TestCase):
             (process / "fd/3").symlink_to(opened)
             with self.assertRaisesRegex(ValueError, re.escape(str(opened)) + f": pid {pid} holds a file open"):
                 worktree_links.transcript_moves(self.old, self.new).apply()
+            (process / "fd/3").unlink()
+            for folder in (self.proc / "self", process):
+                (folder / "ns").mkdir(parents=True)
+                (folder / "ns/mnt").symlink_to(f"mnt:[{folder.name}]")
+            _ = (self.proc / "self/mountinfo").write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+            _ = (process / "mountinfo").write_text(f"2 1 8:1 {cwd} /box rw - ext4 disk rw\n")
+            reason = re.escape(str(cwd)) + f": pid {pid} has it mounted in a sealed program"
+            with self.assertRaisesRegex(ValueError, reason):
+                worktree_links.transcript_moves(self.old, self.new).apply()
         rename.assert_not_called()
 
         for field, path in (("cwd", cwd), ("3", opened)):
@@ -1162,6 +1171,71 @@ for path in paths:
                 self.assertEqual((new_tasks / "task.output").read_text(), former.name)
         self.assertEqual(list(shown.parent.iterdir()), [shown])
 
+    def test_unit_rename_keeps_only_the_live_directors_project_folders(self) -> None:
+        self.layout_fixture()
+        main = self.migration_main()
+        old = self.trees / "origin/fixture-unit/edit"
+        new = old.parent.with_name("renamed-unit") / old.name
+        sibling = old.with_name("test")
+        projects = self.home / ".claude/projects"
+        temp = self.root / f"session-root/fixture-unit/unit/tmp/claude-{os.getuid()}"
+        for checkout in (old, sibling):
+            _ = self.add_linked_tree(main, checkout, checkout.name)
+            for root in (projects, temp):
+                folder = root / worktree_links.project_folder(checkout)
+                folder.mkdir(parents=True)
+                _ = (folder / "data").write_text(checkout.name)
+        director = worktree_links.SessionStart("director", 102, (old,))
+        other = worktree_links.SessionStart("director", 103, (old,))
+        opened = temp / worktree_links.project_folder(old) / "data"
+        uses = tmp_sweep.ProcessUsesKnown([(str(opened), director.pid, tmp_sweep.HOLDS_FILE)])
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(tmp_sweep, "lsof_paths", return_value=uses),
+              patch.object(tmp_sweep, "process_paths", return_value=uses),
+              patch.object(worktree_links, "live_session_starts") as starts):
+            rename = worktrees.unit_folder_rename(old, new)
+            assert rename is not None
+            with rename.hold_copy_allocations(), rename.hold_outputs():
+                starts.return_value = worktree_links.SessionStarts((director, other), ())
+                with self.assertRaisesRegex(ValueError, "live session director"):
+                    rename.finish(director_pids=frozenset({director.pid}))
+                self.assertFalse(new.parent.exists())
+                for checkout in (old, sibling):
+                    self.assertEqual(self.git(checkout, "branch", "--show-current"), checkout.name)
+                    for root in (projects, temp):
+                        self.assertEqual((root / worktree_links.project_folder(checkout) / "data").read_text(), checkout.name)
+                starts.return_value = worktree_links.SessionStarts((director,), ())
+                rename.finish(director_pids=frozenset({director.pid}))
+        for checkout in (old, sibling):
+            current = new.with_name(checkout.name)
+            self.assertFalse(os.path.lexists(checkout))
+            self.assertEqual(self.git(current, "branch", "--show-current"), checkout.name)
+            for root in (projects, temp):
+                kept, absent = (checkout, current) if checkout == old else (current, checkout)
+                folder = root / worktree_links.project_folder(kept)
+                self.assertFalse(folder.is_symlink())
+                self.assertEqual((folder / "data").read_text(), checkout.name)
+                self.assertFalse(os.path.lexists(root / worktree_links.project_folder(absent)))
+
+        for root in (projects, temp):
+            folder = root / worktree_links.project_folder(new)
+            folder.mkdir()
+            _ = (folder / "data").write_text("new session")
+        with (patch.dict(os.environ, self.environment, clear=True),
+              patch.object(worktree_links, "live_session_starts", return_value=worktree_links.SessionStarts((), ())),
+              patch.object(tmp_sweep, "lsof_paths", return_value=tmp_sweep.ProcessUsesKnown([]))):
+            reverse = worktrees.unit_folder_rename(new, old)
+            assert reverse is not None
+            with reverse.hold_copy_allocations(), reverse.hold_outputs():
+                reverse.finish()
+        self.assertEqual(self.git(old, "branch", "--show-current"), old.name)
+        self.assertFalse(os.path.lexists(new))
+        for root in (projects, temp):
+            for checkout, content in ((old, old.name), (new, "new session")):
+                folder = root / worktree_links.project_folder(checkout)
+                self.assertFalse(folder.is_symlink())
+                self.assertEqual((folder / "data").read_text(), content)
+
     def test_unit_move_refuses_when_descendant_holds_move_lease(self) -> None:
         self.layout_fixture()
         old = self.make_layout("demo", "edit")
@@ -2021,12 +2095,15 @@ for path in paths:
         plans = worktree_links.transcript_moves
         checks = 0
 
-        def discover(source: Path, destination: Path) -> worktree_links.TranscriptMoves:
+        def discover(
+            source: Path, destination: Path, *,
+            existing: worktree_links.ExistingProjectFolder = worktree_links.ExistingProjectFolder.REFUSE,
+        ) -> worktree_links.TranscriptMoves:
             nonlocal checks
             checks += 1
             if checks == 3:
                 former.mkdir(parents=True)
-            return plans(source, destination)
+            return plans(source, destination, existing=existing)
 
         with (patch.dict(os.environ, self.environment, clear=True), build_folders.independent_publications()):
             with (patch.object(worktree_links, "transcript_moves", discover),
@@ -2242,7 +2319,8 @@ for path in paths:
             self.assertEqual(occupied.returncode, 1, occupied.stdout + occupied.stderr)
             self.assertIn("editable repository destination is occupied", occupied.stderr)
             # Both moved trees stay in use, so the idle-worktree refusal of make does not apply.
-            in_use = checkout_safety.ProcessDirectoriesRead(tuple(destinations / name for name in names))
+            in_use = checkout_safety.ProcessDirectoriesRead(tuple(
+                checkout_safety.ProcessDirectory(42, destinations / name) for name in names))
             snapshot = staff.StaffSnapshot.decode(Path(self.environment["STAFF_FILE"]).read_text())
             self.environment["CODEX_THREAD_ID"] = next(row.current_session for row in snapshot.rows
                                                         if row.name == "fixture-unit")
@@ -2334,6 +2412,303 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
         for repo, tip in ((self.repository, local), (self.origin, origin)):
             self.assertEqual(self.git(repo, "for-each-ref", "--format=%(objectname)", self.ref), tip)
 
+    def named_discard(self, *tips: str, branch: str = "old") -> subprocess.CompletedProcess[str]:
+        _ = write_config_fixture(self.root / "settings/build_folders.conf",
+                                 f"repo_word.claude_commands=claude\nmain_checkout.origin={self.repository}\n")
+        return self.run_branch("finish", "--discard", "--repo", "origin", "--branch", branch,
+                               *(arg for tip in tips for arg in ("--tip", tip)))
+
+    def check_named_refusal(self, reason: str, branch: str = "old") -> None:
+        before = self.repository_state()
+        result = self.named_discard(self.base, branch=branch)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(reason, result.stderr)
+        self.assertEqual(len(result.stderr.splitlines()), 1)
+        self.assertEqual(self.repository_state(), before)
+        self.assertFalse(self.log.exists())
+        self.assertEqual(self.git(self.repository, "for-each-ref", "refs/rescue/discarded"), "")
+
+    def test_named_discard_checks_arguments_and_both_tips(self) -> None:
+        args = ["--discard", "--repo=origin", "--branch=old", f"--tip={self.base}"]
+        for flags in [args[:i] + args[i+1:] for i in range(len(args))] + [args + ["old"]]:
+            with self.subTest(flags=flags):
+                result = self.run_branch("finish", *flags)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("full commit id", self.named_discard(self.base[:12]).stderr)
+        other = self.commit(self.repository, "later", "new work")
+        for repo, place in ((self.repository, "local"), (self.origin, "origin")):
+            with self.subTest(place=place):
+                if repo == self.origin:
+                    _ = self.git(self.repository, "push", "origin", f"{other}:{self.ref}")
+                else:
+                    _ = self.git(repo, "update-ref", self.ref, other)
+                self.check_named_refusal(f"{place} tip")
+                _ = self.git(repo, "update-ref", self.ref, self.base, other)
+        self.check_named_refusal("no local or origin branch", "missing")
+
+    def test_named_discard_protects_git_and_worktree_records(self) -> None:
+        self.check_named_refusal("protected branch", "main")
+        self.check_named_refusal("registered worktree", "integration")
+        _ = self.git(self.origin, "symbolic-ref", "HEAD", self.ref)
+        self.check_named_refusal("protected origin default")
+        _ = self.git(self.origin, "symbolic-ref", "HEAD", "refs/heads/main")
+        marker = self.repository / ".git/BISECT_START"
+        _ = marker.write_text("old\n")
+        self.check_named_refusal("Git operation")
+        marker.unlink()
+        updates = self.repository / ".git/rebase-merge/update-refs"
+        updates.parent.mkdir()
+        _ = updates.write_text(f"refs/heads/peer\n{self.base}\n{self.base}\n{self.ref}\n{self.base}\n{self.base}\n")
+        self.check_named_refusal("rebase --update-refs")
+        updates.unlink()
+        updates.parent.rmdir()
+        alternate = self.origin / "objects"
+        with patch.dict(self.environment, {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(alternate)}):
+            self.check_named_refusal("alternate object store")
+        stores = self.repository / ".git/objects/info/alternates"
+        _ = stores.write_text(f"{alternate}\n")
+        self.check_named_refusal("alternate object store")
+        stores.unlink()
+        folder = self.root / "recorded"
+        record = worktrees.new_record(folder, "old", self.repository, self.base, "fixture-unit", "main")
+        with patch.dict(os.environ, self.environment, clear=True):
+            worktrees.write_record(record)
+            with self.subTest(condition="existing folder"):
+                folder.mkdir()
+                self.check_named_refusal("worktree record")
+                folder.rmdir()
+            with self.subTest(condition="MAKING without a folder"):
+                worktrees.write_record(replace(record, stage=worktrees.MakeStage.MAKING))
+                self.check_named_refusal("worktree record")
+            with self.subTest(condition="Git still registers the missing detached worktree"):
+                worktrees.write_record(record)
+                _ = self.git(self.repository, "worktree", "add", "--detach", str(folder), self.base)
+                shutil.rmtree(folder)
+                self.check_named_refusal("worktree record")
+
+    def test_named_discard_protects_staff_and_production_branches(self) -> None:
+        path = Path(self.environment["STAFF_FILE"])
+        original = staff.StaffSnapshot.decode(path.read_text())
+        _ = path.write_text(replace(original, completeness=staff.StaffCompleteness.INCOMPLETE).encode())
+        self.check_named_refusal("incomplete")
+        _ = path.write_text(original.encode())
+        for machine in ("mac", "natedev"):
+            with self.subTest(machine=machine):
+                self.migration_unit("keeper", staff.RemovedWorktree(machine, self.root / "gone", staff.ParkedBranch("old")))
+                self.check_named_refusal("uses this unit branch")
+                _ = path.write_text(original.encode())
+        runner, = original.find(kind="showrunner")
+        unit, = original.find(kind="unit")
+        test_runner = replace(runner, kind="test_showrunner")
+        parked = staff.RemovedWorktree(host_name(), self.root / "gone", staff.ParkedBranch("old"))
+        test_unit = replace(unit, kind="test_unit", worktree=parked)
+        _ = path.write_text(replace(original, rows=(test_runner, test_unit)).encode())
+        self.check_named_refusal("uses this unit branch")
+        present = replace(test_unit, worktree=staff.PresentWorktree(host_name(), self.repository))
+        _ = path.write_text(replace(original, rows=(test_runner, present)).encode())
+        with patch.dict(os.environ, self.environment, clear=True):
+            worktrees.write_record(worktrees.new_record(self.repository, "old", self.origin,
+                                                        self.base, present.name, "main"))
+        self.check_named_refusal("uses this unit branch")
+        self.record_path(self.repository).unlink()
+        _ = path.write_text(original.encode())
+        other = self.other_main()
+        _ = self.git(other, "checkout", "-b", "old")
+        document = other / "docs/production.md"
+        document.parent.mkdir()
+        _ = document.write_text("# Fixture production\n- **Merge branch:** old\n")
+        _ = self.bind_showrunner_document(document)
+        self.check_named_refusal("production merge branch")
+
+    def test_both_discard_routes_refuse_a_present_unit_branch(self) -> None:
+        from scripts.agents import remote
+
+        other = self.other_main()
+        _ = self.git(other, "checkout", "-b", "old")
+        path = Path(self.environment["STAFF_FILE"])
+        original = path.read_text()
+        remote_state = self.root / "remote-records"
+        tools = self.root / "fake-remote"
+        tools.mkdir()
+        ssh = tools / "ssh"
+        _ = ssh.write_text("#!/bin/sh\nexport WORKTREES_STATE_DIR=" + shlex.quote(str(remote_state))
+                           + '\nexec /bin/sh -c "$4"\n')
+        ssh.chmod(0o755)
+        self.environment["PATH"] = str(tools) + os.pathsep + self.environment["PATH"]
+        for machine in (host_name(), remote.other_machine()):
+            with self.subTest(machine=machine):
+                preview = self.preview_branch()
+                self.migration_unit("keeper", staff.PresentWorktree(machine, other))
+                self.check_named_refusal("present worktree")
+                result = self.delete_branch(preview)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("present worktree", result.stderr)
+                self.check_tips(self.base, self.base)
+                self.assertFalse(self.log.exists())
+                _ = path.write_text(original)
+
+        preview = self.preview_branch()
+        self.migration_unit("keeper", staff.PresentWorktree(host_name(), other))
+        changed = path.rename(self.root / "updated-staff")
+        _ = path.write_text(original)
+        hook = self.origin / "hooks/post-receive"
+        _ = hook.write_text("#!/bin/sh\n" + shlex.join(["cp", str(changed), str(path)]) + "\n")
+        hook.chmod(0o755)
+        result = self.delete_branch(preview)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("present worktree", result.stderr)
+        self.check_tips(self.base, "")
+
+    def test_named_discard_protects_each_unit_in_a_running_group(self) -> None:
+        from scripts.production import land_queue, land_runs, merge_group_record
+
+        self.environment["GATE_STATE_DIR"] = str(self.root / "gate")
+        other = self.commit(self.repository, "next", "other unit")
+        with patch.dict(os.environ, self.environment, clear=True):
+            members = [merge_group_record.Member(land_queue.BatchCommit(unit, "phase", tip), "", "", "", "", "")
+                       for unit, tip in (("peer", other), ("old", self.base))]
+            group = merge_group_record.create(members, merge_group_record.Pinned("integration", "fixture", {}, other, other))
+            with land_runs.landing([other], group_id=group.group_id):
+                self.check_named_refusal("unfinished merge group")
+                record = land_runs.state_dir() / "groups" / f"{group.group_id}.json"
+                saved = record.read_bytes()
+                _ = record.write_text("broken")
+                self.check_named_refusal("cannot read the merge group")
+            self.check_named_refusal("cannot read the merge group")
+            _ = record.write_bytes(saved)
+            self.check_named_refusal("unfinished merge group", "peer-extra")
+            for repo in (self.repository, self.origin):
+                with self.subTest(repo=repo):
+                    _ = self.git(repo, "update-ref", "refs/heads/unrelated", self.base)
+                    self.check_named_refusal("unfinished merge group", "unrelated")
+                    _ = self.git(repo, "update-ref", "-d", "refs/heads/unrelated", self.base)
+
+    def test_named_discard_saves_each_tip_before_logging_and_removal(self) -> None:
+        for case in ("local", "origin", "same", "different", "old record"):
+            with self.subTest(case=case):
+                self.setUp()
+                folder = self.root / "gone"
+                if case == "old record":
+                    with patch.dict(os.environ, self.environment, clear=True):
+                        worktrees.write_record(worktrees.new_record(folder, "old", self.repository,
+                                                                    self.base, "fixture-unit", "main"))
+                records = self.repository_state().records
+                remote = self.base
+                if case in ("different", "origin"):
+                    remote = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Remote only")
+                    _ = self.git(self.origin, "update-ref", self.ref, remote)
+                if case == "local":
+                    _ = self.git(self.origin, "update-ref", "-d", self.ref)
+                if case == "origin":
+                    _ = self.git(self.repository, "update-ref", "-d", self.ref)
+                local = "-" if case == "origin" else self.base
+                pushed = "-" if case == "local" else remote
+                tips = sorted({local, pushed} - {"-"})
+                line = f"branch=old local={local} origin={pushed}"
+                _ = self.git(self.repository, "config", "branch.old.remote", "origin")
+                hook = self.repository / ".git/hooks/reference-transaction"
+                _ = hook.write_text(
+                    "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\n"
+                    + "while read before after ref; do\n"
+                    + f"case $ref in refs/rescue/*) test ! -e {shlex.quote(str(self.log))} || exit 1;;\n"
+                    + f"{self.ref}) grep -F {shlex.quote(line)} {shlex.quote(str(self.log))} || exit 1;; esac\ndone\n")
+                hook.chmod(0o755)
+                receive = self.origin / "hooks/pre-receive"
+                _ = receive.write_text("#!/bin/sh\n"
+                                       + f"grep -F {shlex.quote(line)} {shlex.quote(str(self.log))} || exit 1\n")
+                receive.chmod(0o755)
+                result = self.named_discard(*tips)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.repository_state().records, records)
+                self.check_tips("", "")
+                self.assertIn(line, self.log.read_text())
+                self.assertEqual(self.command(self.repository, ["git", "config", "--get", "branch.old.remote"]).returncode, 1)
+                retry = self.named_discard(*tips)
+                self.assertEqual(retry.returncode, 0, retry.stderr)
+                self.assertIn("no local or origin branch", retry.stdout)
+                restore = f"git push origin {remote}:{self.ref}"
+                for tip in tips:
+                    ref = f"refs/rescue/discarded/old/{tip[:12]}"
+                    self.assertIn(ref, result.stdout)
+                    self.assertEqual(self.git(self.repository, "rev-parse", ref), tip)
+                self.assertIn(restore, result.stdout)
+                _ = self.git(self.repository, *shlex.split(restore)[1:])
+                self.check_tips("", remote)
+
+    def test_named_discard_keeps_both_branches_when_rescue_fails(self) -> None:
+        other = self.commit(self.repository, "later", "different work")
+        ref = f"refs/rescue/discarded/old/{self.base[:12]}"
+        _ = self.git(self.repository, "update-ref", ref, other)
+        result = self.named_discard(self.base)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(ref, result.stderr)
+        self.assertEqual(self.git(self.repository, "rev-parse", ref), other)
+        self.check_tips(self.base, self.base)
+        self.assertFalse(self.log.exists())
+
+    def test_named_discard_keeps_both_branches_if_a_blob_is_missing(self) -> None:
+        blob = self.git(self.repository, "rev-parse", "old:code.txt")
+        (self.repository / ".git/objects" / blob[:2] / blob[2:]).unlink()
+        result = self.named_discard(self.base)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(blob, result.stderr)
+        self.check_tips(self.base, self.base)
+        self.assertFalse(self.log.exists())
+
+    def test_named_discard_resumes_after_origin_deletion(self) -> None:
+        lock = self.repository / ".git/refs/heads/old.lock"
+        lock.touch()
+        first = self.named_discard(self.base)
+        self.assertEqual(first.returncode, 1, first.stderr)
+        self.check_tips(self.base, "")
+        self.assertIn(f"branch=old local={self.base} origin={self.base}", self.log.read_text())
+        lock.unlink()
+        retry = self.named_discard(self.base)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.check_tips("", "")
+
+        self.setUp()
+        remote = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Remote only")
+        _ = self.git(self.origin, "update-ref", self.ref, remote)
+        lock.touch()
+        first = self.named_discard(self.base, remote)
+        self.assertEqual(first.returncode, 1, first.stderr)
+        self.check_tips(self.base, "")
+        lock.unlink()
+        retry = self.named_discard(self.base, remote)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.check_tips("", "")
+        unrelated = self.commit(self.repository, "other", "another repository")
+        with patch.dict(os.environ, self.environment, clear=True):
+            worktrees.record_discard("old", unrelated, "")
+        repeated = self.named_discard(self.base, remote)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr)
+        for tip in (self.base, remote):
+            for result in (retry, repeated):
+                self.assertIn(f"git push origin {tip}:{self.ref}", result.stdout)
+        missing = self.named_discard(self.base, unrelated)
+        self.assertEqual(missing.returncode, 1, missing.stderr)
+        self.assertIn("no local or origin branch", missing.stderr)
+
+        self.setUp()
+        _ = self.git(self.repository, "config", "branch.old.remote", "origin")
+        config = self.repository / ".git/config"
+        hook = self.repository / ".git/hooks/reference-transaction"
+        _ = hook.write_text(
+            "#!/bin/sh\n"
+            + 'if test "$1" = committed && grep -q " refs/heads/old$"; then\n'
+            + f"    echo '[broken' >> {shlex.quote(str(config))}\nfi\n")
+        hook.chmod(0o755)
+        failed = self.named_discard(self.base)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("bad config", failed.stderr)
+        _ = config.write_text(config.read_text().removesuffix("[broken\n"))
+        self.check_tips("", "")
+        self.assertEqual(self.git(self.repository, "config", "branch.old.remote"), "origin")
+        retry = self.named_discard(self.base)
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.command(self.repository, ["git", "config", "--get", "branch.old.remote"]).returncode, 1)
+
     def test_discard_logs_both_tips_before_origin_and_local_deletion(self) -> None:
         remote = self.commit(self.repository, "later", "remote work")
         _ = self.git(self.repository, "push", "origin", f"HEAD:{self.ref}")
@@ -2359,6 +2734,77 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"branch=old local={self.base} origin=-", self.log.read_text())
         self.check_tips("", "")
+
+    def test_discard_without_a_local_branch_requires_another_origin_holder(self) -> None:
+        unique = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", "Only on origin")
+        for case, refusal in (("missing", "no local or origin branch"), ("unique", "1 commit"),
+                              ("shared", ""), ("merged", ""), ("ancestor", ""), ("symbolic", "1 commit"),
+                              ("indirect", "protected origin default branch")):
+            with self.subTest(case=case):
+                ref = f"refs/heads/{case}"
+                tip = self.base if case == "merged" else unique
+                main_tip = self.base
+                if case in ("ancestor", "symbolic"):
+                    tip = self.git(self.origin, "commit-tree", "main^{tree}", "-p", self.base, "-m", case)
+                if case == "ancestor":
+                    main_tip = self.git(self.origin, "commit-tree", "main^{tree}", "-p", tip, "-m", "Later")
+                    _ = self.git(self.origin, "update-ref", "refs/heads/main", main_tip)
+                if case == "indirect":
+                    _ = self.git(self.origin, "update-ref", "refs/heads/holder", tip)
+                    _ = self.git(self.origin, "symbolic-ref", "HEAD", "refs/heads/peer")
+                if case in ("symbolic", "indirect"):
+                    _ = self.git(self.origin, "symbolic-ref", "refs/heads/peer", ref)
+                if case != "missing":
+                    _ = self.git(self.origin, "update-ref", ref, tip)
+                if case == "shared":
+                    _ = self.git(self.origin, "update-ref", "refs/heads/peer", tip)
+                if case == "symbolic":
+                    _ = self.git(self.repository, "config", "protocol.version", "0")
+                result = self.run_branch("branch-only-preview", self.repository, ref, self.previews, "600")
+                if refusal:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(refusal, result.stdout)
+                    if case == "indirect":
+                        # Local Git reports the final target of HEAD. Some servers report each link.
+                        for target, message in ((ref, refusal), ("refs/meta/alias", "default branch chain leaves refs/heads")):
+                            with self.subTest(target=target):
+                                output = (f"ref: refs/heads/peer\tHEAD\n{tip}\tHEAD\nref: {target}\trefs/heads/peer\n"
+                                          f"{tip}\trefs/heads/peer\n{tip}\t{ref}\n{tip}\trefs/heads/holder\n")
+                                with self.assertRaisesRegex(worktrees.Refused, message):
+                                    _ = worktrees.parse_branch_origin(str(self.origin), ref, output, all_heads=True)
+                        with self.subTest(case="Unicode separator"):
+                            neighbor = "refs/heads/release\u2028candidate"
+                            output = f"{tip}\t{ref}\n{self.base}\t{neighbor}\n"
+                            origin = worktrees.parse_branch_origin(str(self.origin), ref, output, all_heads=True)
+                            self.assertEqual(origin.heads, {ref: tip, neighbor: self.base})
+                    if case == "unique":
+                        _ = self.git(self.origin, "update-ref", "-d", ref, tip)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                fields = cast(dict[str, object], json.loads(result.stdout))
+                self.assertEqual(fields["origin_commit"], tip)
+                holder = "peer" if case == "shared" else "main"
+                self.assertEqual(fields["held_by"], {"branch": holder, "tip": tip if holder == "peer" else main_tip})
+                previews = {ref: cast(str, fields["preview_id"])}
+                if case == "shared":
+                    peer = self.run_branch("branch-only-preview", self.repository, "refs/heads/peer", self.previews, "600")
+                    self.assertEqual(peer.returncode, 0, peer.stdout)
+                    peer_fields = cast(dict[str, object], json.loads(peer.stdout))
+                    previews["refs/heads/peer"] = cast(str, peer_fields["preview_id"])
+                for branch, preview in previews.items():
+                    confirmed = self.run_branch("confirm-deletion", self.previews, preview)
+                    self.assertEqual(confirmed.returncode, 0, confirmed.stderr)
+                for branch, preview in previews.items():
+                    removed = self.run_branch("delete-branch-only", self.previews, preview, self.repository, branch)
+                    remaining = self.git(self.origin, "for-each-ref", "--format=%(objectname)", branch)
+                    if branch == ref:
+                        self.assertEqual(removed.returncode, 0, removed.stderr)
+                        self.assertEqual(remaining, "")
+                        self.assertIn(f"branch={case} local=- origin={tip}", self.log.read_text())
+                    else:
+                        self.assertEqual(removed.returncode, 1)
+                        self.assertIn("1 commit", removed.stderr)
+                        self.assertEqual(remaining, tip)
 
     def test_discard_refuses_changed_local_tip(self) -> None:
         preview = self.preview_branch()
@@ -2389,8 +2835,10 @@ class BranchOnlyDeletionTests(WorktreeLifecycleFixture):
 
     def test_discard_refuses_record_after_preview(self) -> None:
         preview = self.preview_branch()
+        folder = self.root / "recorded"
+        folder.mkdir()
         with patch.dict(os.environ, self.environment, clear=True):
-            worktrees.write_record(worktrees.new_record(self.root / "gone", "old", self.repository,
+            worktrees.write_record(worktrees.new_record(folder, "old", self.repository,
                                                         self.base, "fixture-unit", "main"))
         result = self.delete_branch(preview)
         self.assertEqual(result.returncode, 1)

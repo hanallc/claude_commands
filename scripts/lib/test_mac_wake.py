@@ -6,7 +6,9 @@ import fcntl
 import io
 import os
 import platform
+import socket
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -15,7 +17,9 @@ from pathlib import Path
 from typing import override
 from unittest import mock
 
-from scripts.lib import mac_wake, main_publish
+from scripts.lib import mac_wake, main_publish, process_stop
+
+_UNIT_START_SECONDS = 30
 
 
 def _done(code: int) -> subprocess.CompletedProcess[str]:
@@ -24,7 +28,8 @@ def _done(code: int) -> subprocess.CompletedProcess[str]:
 
 class MacWakeTests(unittest.TestCase):
     root: Path = Path()
-    launched: list[tuple[list[str], bool, object]] = []
+    launched: list[list[str]] = []
+    launch_result: subprocess.CompletedProcess[str] = subprocess.CompletedProcess([], 0, "", "")
 
     @override
     def setUp(self) -> None:
@@ -36,12 +41,13 @@ class MacWakeTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, environment, clear=True))
         _ = self.enterContext(mock.patch.object(platform, "system", return_value="Linux"))
         self.launched = []
+        self.launch_result = _done(0)
 
-        def launch(arguments: list[str], *, start_new_session: bool = False, cwd: object = None,
-                   **_: object) -> None:
-            self.launched.append((arguments, start_new_session, cwd))
+        def launch(arguments: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            self.launched.append(arguments)
+            return self.launch_result
 
-        _ = self.enterContext(mock.patch.object(subprocess, "Popen", side_effect=launch))
+        _ = self.enterContext(mock.patch.object(subprocess, "run", side_effect=launch))
 
     def queue_pull(self) -> None:
         main_publish.queue_pull_only("tune: accounts.conf", "ssh: connect to host mac port 22: No route to host")
@@ -50,8 +56,21 @@ class MacWakeTests(unittest.TestCase):
         self.queue_pull()
         os.environ["MAC_WAKE_PROGRAM"] = str(self.root / "watcher.py")
         self.assertEqual(mac_wake.start(), ["mac: a watcher sends the waiting pull as soon as the Mac answers"])
-        self.assertEqual([(arguments[1:], session, cwd) for arguments, session, cwd in self.launched],
-                         [([str(self.root / "watcher.py"), "watch"], True, self.root / "zone")])
+        [command] = self.launched
+        self.assertEqual(command[:3], ["systemd-run", "--user", "--collect"])
+        self.assertIn(f"--working-directory={self.root / 'zone'}", command)
+        self.assertIn(f"--setenv=ZONE_STATE={self.root / 'zone'}", command)
+        self.assertEqual(command[command.index("--") + 2:], [str(self.root / "watcher.py"), "watch"])
+
+    def test_start_reports_a_watcher_that_did_not_start(self) -> None:
+        self.queue_pull()
+        os.environ["MAC_WAKE_PROGRAM"] = str(self.root / "watcher.py")
+        self.launch_result = subprocess.CompletedProcess([], 1, "", "Failed to connect to user scope bus\n")
+        self.assertEqual(mac_wake.start(), [
+            "mac: the watcher for the waiting pull did not start: Failed to connect to user scope bus"])
+        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError(2, "No such file", "systemd-run")):
+            [line] = mac_wake.start()
+        self.assertIn("did not start", line)
 
     def test_start_runs_the_installed_watcher_for_the_live_queue(self) -> None:
         home = self.root / "home"
@@ -59,7 +78,7 @@ class MacWakeTests(unittest.TestCase):
         self.queue_pull()
         with mock.patch.object(mac_wake, "_home", return_value=home):
             self.assertEqual(mac_wake.start(), ["mac: a watcher sends the waiting pull as soon as the Mac answers"])
-        self.assertEqual([arguments[1:] for arguments, _, _ in self.launched],
+        self.assertEqual([command[command.index("--") + 2:] for command in self.launched],
                          [[str(home / ".claude/scripts/lib/mac_wake.py"), "watch"]])
 
     def test_start_runs_no_watcher_when_nothing_waits(self) -> None:
@@ -139,6 +158,35 @@ class MacWakeTests(unittest.TestCase):
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertEqual(mac_wake.watch(), 0)
         probe.assert_not_called()
+
+
+@unittest.skipUnless(sys.platform == "linux", "The watcher runs on Linux.")
+class WatcherUnitTests(unittest.TestCase):
+    def test_the_watcher_lives_after_its_starting_service_ends(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        watcher = root / "watcher.py"
+        listener = self.enterContext(socket.create_server(("127.0.0.1", 0)))
+        port = listener.getsockname()[1]  # pyright: ignore[reportAny]
+        listener.settimeout(_UNIT_START_SECONDS)
+        _ = watcher.write_text(
+            "import socket\nconnection = socket.create_connection(('127.0.0.1', "
+            + f"{port}))\nconnection.sendall(connection.recv(5))\n")
+        zone = {"ZONE_STATE": str(root / "zone"), "MAC_WAKE_PROGRAM": str(watcher)}
+        with mock.patch.dict(os.environ, zone):
+            main_publish.queue_pull_only("tune: accounts.conf", "No route to host")
+        service = subprocess.run(
+            ["systemd-run", "--user", "--wait", "--pipe", "--collect", "--quiet", "--property=Type=oneshot",
+             f"--working-directory={Path(__file__).resolve().parents[2]}",
+             f"--setenv=PATH={os.environ['PATH']}", *(f"--setenv={name}={value}" for name, value in zone.items()),
+             "--", sys.executable, "-c", "from scripts.lib import mac_wake; print(*mac_wake.start())"],
+            env=process_stop.user_systemd_environment(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            check=False)
+        self.assertEqual((service.returncode, service.stdout),
+                         (0, "mac: a watcher sends the waiting pull as soon as the Mac answers\n"), service.stderr)
+        connection = self.enterContext(listener.accept()[0])
+        connection.settimeout(_UNIT_START_SECONDS)
+        connection.sendall(b"alive")
+        self.assertEqual(connection.recv(5), b"alive")
 
 
 if __name__ == "__main__":

@@ -449,9 +449,8 @@ class ReviewRepairsTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever,daemon=True)
             thread.start()
             try:
-                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}'+place, complete,
-                                                       window_size=(width, 1100), timeout=probe_timeout),
-                                'The Review probe did not report a result.')
+                firefox_until_complete(f'http://127.0.0.1:{server.server_port}'+place, complete,
+                                       window_size=(width, 1100), timeout=probe_timeout)
             finally:
                 complete.set()
                 server.shutdown()

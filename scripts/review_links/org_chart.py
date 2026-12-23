@@ -2,7 +2,7 @@
 
 Each producer has a column. Its showrunners are under it, and their units are under them.
 A showrunner with units of two producers shows under each one, with only the units of that producer.
-The count of a person is its own queue: Working, Queued and New. A click opens the queue under the chart.
+Each person shows the count of their own queue. A click opens the queue under the chart.
 """
 from __future__ import annotations
 
@@ -17,15 +17,21 @@ from enum import Enum
 from pathlib import Path
 from typing import Literal, TypedDict, cast
 
-from scripts.production import list_records
 from scripts.lib.user_zone import user_zone
-from scripts.production import pause_tree, producer_map, staff, the_list
+from scripts.production import (
+    list_records, list_settings, owner_work, pause_tree, producer_map, queue_move, staff, the_list, workflow,
+)
+from scripts.production.work_read import WorkRow
 from scripts.review_links import change_page, list_page, page_frame, review_actions, setting_controls, staff_names, studio_page
 
 QUEUE_ACTIONS = frozenset(("queue-bottom", "queue-top", "queue-move", "queue-start"))
 _ITEM_ID = re.compile(r"L[1-9]\d*")
-_PARTS: tuple[tuple[Literal["Working", "Queued", "New"], str], ...] = (
-    ("Working", "Working"), ("Queued", "Queued"), ("New", "New"))
+_PARTS = (
+    list_records.ItemState.WORKING,
+    list_records.ItemState.QUEUED,
+    list_records.ItemState.SCHEDULED,
+    list_records.ItemState.NEW,
+)
 _CHEVRON = ('<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor"'
             ' stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>')
 _GRIP = ('<svg viewBox="0 0 10 16" aria-hidden="true">' + ''.join(
@@ -223,63 +229,83 @@ class QueueContext:
     members: staff.StaffSnapshot
     secret: str
     today: datetime
+    definition: workflow.Definition
 
 
-def _pills(row: QueueItem, item: list_records.ListSummary, today: datetime) -> str:
+def _pills(word: str | None, item: list_records.ListSummary, context: QueueContext) -> str:
     pills: list[str] = []
-    if (word := row["mark"]) is not None and word in list_records.ItemMark:
+    if word is not None and word in list_records.ItemMark:
         mark = list_records.ItemMark(word)
-        pills.append(f'<span class="list-state {list_page.MARK_TONES[mark]}">{mark.value}</span>')
+        label = html.escape(context.definition.word(mark))
+        pills.append(f'<span class="list-state {list_page.MARK_TONES[mark]}">{label}</span>')
     if item.has_unread_reply:
-        pills.append('<span class="list-state state-working">New answer</span>')
-    if the_list.parking_active(item.parked_until, today):
+        label = html.escape(context.definition.word(list_records.ItemMark.NEW_ANSWER))
+        pills.append(f'<span class="list-state state-working">{label}</span>')
+    if the_list.parking_active(item.parked_until, context.today):
         pills.append('<span class="list-state muted">Parked</span>')
     return ''.join(pills)
 
 
-def _row_html(row: QueueItem, context: QueueContext) -> str:
-    item = context.records[row["id"]]
-    number = row["id"].removeprefix("L")
+def _row_html(row: QueueItem | WorkRow[list_records.ListSummary], context: QueueContext) -> str:
+    if isinstance(row, WorkRow):
+        item = row.item
+        state, place = row.state, row.place
+        mark = next((word for word in list_records.ItemMark if word in item.marks), None)
+        producer_row = context.members.by_id(item.producer)
+        top = (producer_row is not None and isinstance(producer_row.top_item, staff.TopItem)
+               and producer_row.top_item.number == item.number)
+    else:
+        item = context.records[row["id"]]
+        state, place, mark, top = row["state"], row["place"], row["mark"], row["top"]
+    number = item.number
     parked = the_list.parking_active(item.parked_until, context.today)
     lead = ''
-    if row["state"] == "Queued":
+    if isinstance(place, int):
         lead = (f'<button type="button" class="org-grip" data-org-grip aria-label="Move item {number}">{_GRIP}</button>'
-                + f'<span class="org-place">{row["place"]}</span>')
+                + f'<span class="org-place">{place}</span>')
     number_html = f'<a class="org-num" href="{list_page.item_link(item.keeper, item.number)}">#{number}</a>'
     producer = (f'<span class="org-by"{context.names.style(item.producer)}>'
                 + html.escape(context.members.page_name(item.producer)) + '</span>')
-    kind = list_page.type_icon(item.kind, draw_icon=page_frame.icon_svg)
+    kind = list_page.type_icon(item.kind, draw_icon=page_frame.icon_svg, definition=context.definition)
     end = ''
-    if row["state"] == "Working":
+    if state == "Working":
         eta = list_page.item_eta_text(item, context.today)
         end = f'<span class="org-eta">{html.escape(eta)}</span>'
-    elif row["state"] == "New":
+    elif state == "Scheduled":
+        schedule = list_page.schedule_display(list_records.load(item.keeper, item.id))
+        if label := list_page.schedule_label(schedule, context.today):
+            end = f'<span class="org-eta org-when">{html.escape(label)}</span>'
+    elif state == "New":
         end = ''.join(f'<button type="button" data-org-action="{action}">{label}</button>' for action, label in (
             ("queue-bottom", "Bottom of queue"), ("queue-top", "Top of queue"), ("queue-start", "Start now")))
     request = secrets.token_hex(16)
     token = list_page.signed_token(context.secret, item.keeper, item.id, request)
     signed = f' data-key="{html.escape(item.key, quote=True)}" data-request="{request}" data-token="{token}"'
-    flag = list_page.TOP_ITEM_MARK if row["top"] else ''
-    return (f'<li class="org-row{" org-parked" if parked else ""}" data-org-row="{html.escape(row["id"], quote=True)}"{signed}>'
+    flag = list_page.TOP_ITEM_MARK if top else ''
+    return (f'<li class="org-row{" org-parked" if parked else ""}" data-org-row="{item.id}"{signed}>'
             + f'<span class="org-lead">{lead}</span>{number_html}{producer}'
-            + f'<span class="org-item">{flag}{kind}<span class="org-title">{html.escape(row["title"])}</span>'
-            + _pills(row, item, context.today) + f'</span><span class="org-end">{end}</span></li>')
+            + f'<span class="org-item">{flag}{kind}<span class="org-title">{html.escape(item.title)}</span>'
+            + _pills(mark, item, context) + f'</span><span class="org-end">{end}</span></li>')
 
 
-def queue_html(person: staff.StaffRow, queue: OwnerQueue, context: QueueContext, pictures: Path) -> str:
-    """Render the open queue: Working, then Queued in its order, then New."""
+def queue_html(person: staff.StaffRow, queue: OwnerQueue | tuple[WorkRow[list_records.ListSummary], ...],
+               context: QueueContext, pictures: Path) -> str:
+    """Keep the order of the read within each part of the queue."""
+    items = queue if isinstance(queue, tuple) else queue["items"]
     picture = (studio_page.picture_html(pictures, person.id, f"org-queue:{person.id}", 26) if person.kind == "producer" else ""
                ) or _initial(person.name)
     head = ('<div class="org-queue-head"><button type="button" class="org-fold" data-org-fold'
             + f' aria-label="Fold the queue of {html.escape(person.name, quote=True)}">{_CHEVRON}</button>{picture}'
             + f'<b{context.names.style(person.id)}>{html.escape(person.name)}</b>'
-            + f'<small>{_items_text(len(queue["items"]))}</small>'
+            + f'<small>{_items_text(len(items))}</small>'
             + '<p class="org-queue-error" data-org-error role="alert" hidden></p></div>')
     parts = ''
-    for state, label in _PARTS:
-        rows = [row for row in queue["items"] if row["state"] == state]
+    for part in _PARTS:
+        state = part.value
+        rows = [row for row in items if (row.state if isinstance(row, WorkRow) else row["state"]) == state]
         if not rows:
             continue
+        label = html.escape(context.definition.word(part))
         eta = '<span class="org-eta-head">ETA</span>' if state == "Working" else ''
         parts += (f'<section class="org-part" data-org-part="{state}"><header><h3>{label}</h3>'
                   + f'<span class="org-n">{len(rows)}</span>{eta}</header>'
@@ -289,24 +315,7 @@ def queue_html(person: staff.StaffRow, queue: OwnerQueue, context: QueueContext,
     return (f'<div class="org-queue" data-org-owner="{html.escape(person.id, quote=True)}">{head}{parts}</div>')
 
 
-def queues(items: Iterable[list_records.ListItem], owners: Iterable[str],
-           members: staff.StaffSnapshot) -> dict[str, OwnerQueue]:
-    """Read each owner's queue in the Phase 1 read format."""
-    mine: dict[str, list[list_records.ListItem]] = {}
-    for item in items:
-        mine.setdefault(str(item.owner), []).append(item)
-    found: dict[str, OwnerQueue] = {}
-    for owner in owners:
-        identity = staff.StaffId(owner)
-        rows = the_list.owner_queue(identity, mine.get(owner, ()), members)
-        found[owner] = cast(OwnerQueue, json.loads(the_list.queue_json(identity, rows)))
-    return found
-
-
-def fragment(root: Path, open_id: str) -> str:
-    """Read the chart counts and the selected owner's queue."""
-    members = staff.snapshot()
-    names = staff_names.StaffNames(members)
+def _old_counts(open_id: str) -> tuple[set[str], dict[str, int], dict[str, list_records.ListSummary]]:
     summaries = sorted((row.summary for row in the_list.list_projections().rows), key=the_list.order)
     owners = {str(row.owner) for row in summaries if row.state is not list_records.ItemState.CLOSED}
     open_rows = {(str(row.owner), row.id): row for row in summaries if row.state is not list_records.ItemState.CLOSED
@@ -319,23 +328,44 @@ def fragment(root: Path, open_id: str) -> str:
         counts[owner] = counts.get(owner, 0) + 1
         if owner == open_id:
             selected[identity] = row
+    return owners, counts, selected
+
+
+def fragment(root: Path, open_id: str) -> str:
+    """Read the chart counts and the selected owner's queue."""
+    members = staff.snapshot()
+    names = staff_names.StaffNames(members)
+    model = list_page.studio_model(members)
+    selected: dict[str, list_records.ListSummary] = {}
+    work: tuple[WorkRow[list_records.ListSummary], ...] | owner_work.UnreadableOrder = ()
+    if model is list_settings.Model.NEW:
+        counts: dict[str, int] = {}
+        identities = {row.id for kind in ("producer", "showrunner", "unit") for row in staff.active(members, kind)}
+        read = owner_work.read_many(identities)
+        owners = read.open_owners
+        for owner, result in read.by_owner.items():
+            rows = result.rows if isinstance(result, owner_work.UnreadableOrder) else result
+            shown = tuple(row for row in rows if row.state in _PARTS)
+            counts[owner] = len(shown)
+            if owner == open_id:
+                work = result if isinstance(result, owner_work.UnreadableOrder) else shown
+    else:
+        owners, counts, selected = _old_counts(open_id)
     columns = chart(members, counts, owners)
     pictures = studio_page.avatar_root()
     body = chart_html(columns, names, open_id, pictures)
     if (person := people(columns).get(open_id)) is not None:
-        rows = the_list.owner_queue(person.id, selected.values(), members)
-        queue = cast(OwnerQueue, json.loads(the_list.queue_json(person.id, rows)))
+        if model is list_settings.Model.NEW:
+            if isinstance(work, owner_work.UnreadableOrder):
+                raise work.error
+            queue = work
+        else:
+            rows = the_list.owner_queue(person.id, selected.values(), members)
+            queue = cast(OwnerQueue, json.loads(the_list.queue_json(person.id, rows)))
         context = QueueContext(selected, names, members, list_page.form_secret(root),
-                               the_list.now().astimezone(user_zone()))
+                               the_list.now().astimezone(user_zone()), workflow.read())
         body += queue_html(person, queue, context, pictures)
     return body
-
-
-def _start_words(keeper: staff.StaffId, item: list_records.ListItem, dated: bool) -> str:
-    if dated:
-        return f"Studio: nate started item {item.number} from your queue."
-    return (f"Studio: nate started item {item.number} from your queue. No ETA yet."
-            + f" Give it an ETA: `{the_list.start_eta_command(keeper, item.id)}`.")
 
 
 def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_page.NoMessageDelivery:
@@ -343,28 +373,20 @@ def save(root: Path, body: str) -> review_actions.ListFeedbackDelivery | change_
     fields = list_page.list_action_fields(body)
     address = list_page.ListActionRequest.read(root, fields)
     keeper, identity, action, words = address.keeper, address.identity, fields["action"][0], fields["words"][0]
-    if action == "queue-move":
-        if words and not _ITEM_ID.fullmatch(words):
+    if action in ("queue-move", "queue-bottom", "queue-top"):
+        request = list_records.PageRequest(address.request, action, words)
+        target = words if action == "queue-move" else ""
+        if target and not _ITEM_ID.fullmatch(target):
             raise list_records.ListError("Move the item onto a row of this queue.")
-        if words:
-            the_list.move_before(keeper, identity, words)
+        keepers: dict[str, staff.StaffId] = {}
+        if action in ("queue-move", "queue-bottom") and list_page.new_model(keeper):
+            keepers = queue_move.complete_order(keeper, identity, request)
+        if target:
+            the_list.move_before(keeper, identity, target, target_keeper=keepers.get(target, keeper), request=request)
         else:
-            _ = the_list.queue_item(keeper, identity, top=False, source=list_records.PAGE_SOURCE)
-        return change_page.NoMessageDelivery()
-    if action in ("queue-bottom", "queue-top"):
-        _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=list_records.PAGE_SOURCE)
+            _ = the_list.queue_item(keeper, identity, top=action == "queue-top", source=list_records.PAGE_SOURCE,
+                                    page=request)
         return change_page.NoMessageDelivery()
     if action != "queue-start":
         raise list_records.ListError("Use a button of the queue view.")
-    item = list_records.load(keeper, identity)
-    undated = item.eta is list_records.EtaStatus.NO_ETA_YET or the_list.working_without_person(item)
-    changes: the_list.ItemChanges = {"eta": list_records.EtaStatus.NO_ETA_YET} if undated else {}
-    started = the_list.start_item(keeper, identity, changes, source=list_records.PAGE_SOURCE)
-    if isinstance(started.owner, list_records.UnassignedOwner):
-        return change_page.NoMessageDelivery()
-    feedback = the_list.save_feedback(keeper, identity, list_records.PageFeedback(
-        address.request, _start_words(keeper, started, not undated), recipient=started.owner,
-        origin=list_records.PageNoticeOrigin.STUDIO))
-    if feedback.state != "pending":
-        return change_page.NoMessageDelivery()
-    return review_actions.ListFeedbackDelivery(keeper, identity, address.request)
+    return list_page.start(address, work_on_now=False)

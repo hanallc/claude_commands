@@ -8,6 +8,8 @@ except FileNotFoundError:
 
 import sys
 
+CAST_PRODUCER = "agents cast SESSION producer [NAME] [--job TEXT] [--dry-run]"
+CAST_UNIT = "agents cast SESSION unit [NAME] --showrunner SHOWRUNNER [--plan PATH] [--unit-type direct|merge|style] [--dry-run]"
 SET_MODEL_EXAMPLE = "agents {command} producers fable high"
 
 
@@ -38,7 +40,10 @@ def _usage() -> str:
   agents remove-stray NAME SESSION
   agents transfer NAME
   agents add-producer NAME [--job TEXT]
-  agents cast SESSION producer [NAME] [--job TEXT] [--dry-run]
+  {CAST_PRODUCER}
+  {CAST_UNIT}
+  agents promote UNIT [NEW_NAME] [--doc PATH] [--log PATH] [--dry-run]
+  agents demote SHOWRUNNER [--plan PATH] [--port N] [--unit-type direct|merge|style] [--dry-run]
   agents {set_model.COMMAND} {set_model.ARGUMENTS} [OPTIONS]   (example: {example})
 """
 
@@ -47,7 +52,52 @@ if __name__ == "__main__" and sys.argv[1:2] == ["status"]:
 
     raise SystemExit(status_entry.main(sys.argv[1:], usage=_usage))
 
+
+def _director_command(arguments: list[str]) -> bool:
+    return arguments == ["_scan-director-groups"] or (
+        len(arguments) == 2 and arguments[0] in ("_recover-director-groups", "_release-director-groups"))
+
+
+def _release_live_director(row: staff.StaffRow) -> int:
+    from scripts.message import send
+
+    result = send.recover_director_groups(row)
+    send.report_group_wait(f"director group for {row.id}", result)
+    if isinstance(result, send.DirectorBatchLockBusy):
+        return 1
+    if result.outcome not in ("sent", "queued", "kept", "skipped"):
+        raise OSError(result.detail)
+    return 0
+
+
+def _run_director_command(arguments: list[str]) -> int:
+    from scripts.message import review_hold
+
+    owner = arguments[1] if len(arguments) == 2 else ""
+    if arguments[0] != "_release-director-groups":
+        return review_hold.migrate_director_group_retry(review_hold.director_retry_unit(owner), owner)
+
+    from scripts.production import staff
+
+    try:
+        identity = staff.StaffId(owner)
+        record = staff.authority_snapshot()
+        row = record.by_id(identity)
+        if row is not None:
+            return _release_live_director(row)
+        from scripts.agents import shutdown
+
+        return shutdown.recover_director_groups(identity, record)
+    except Exception as error:
+        print(f"director group for {owner}: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__" and _director_command(sys.argv[1:]):
+    raise SystemExit(_run_director_command(sys.argv[1:]))
+
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -55,10 +105,12 @@ import shlex
 import signal
 import subprocess
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
+from threading import Thread
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from enum import Enum
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout, suppress
 from functools import partial
 from io import StringIO
 from zoneinfo import ZoneInfo
@@ -67,6 +119,7 @@ from typing import Literal, TypedDict, NamedTuple, NotRequired, cast
 from uuid import uuid4
 from urllib.parse import unquote, urlsplit
 
+from scripts.list_stop.admission import admitted
 from scripts.production import list_records
 from scripts.accounts import accounts, moves, next_moves, role_map
 from scripts.build_hold import override_guard
@@ -79,7 +132,7 @@ from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import (
-    process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
+    process_group, process_start, conf, berth_board, berth_release, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
     waiting_rows, models_registry, registry_rows,
 )
 from scripts.lib import names as display_names
@@ -90,6 +143,7 @@ from scripts.message.review_hold import retirement_journal_folder
 from scripts.production import (
     pause_tree,
     producer_map,
+    retired_units,
     staff,
     staff_sources,
     session_staff,
@@ -108,7 +162,7 @@ from scripts.production.production_doc import (
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD, NOTES_DIRECTORY
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.session_staff import production_merge_git
-from scripts.production.unit_move import RenameRefused, read_json, write_json
+from scripts.production.unit_move import RenameRefused, read_json, rename_notice_path as rename_notice_path, write_json
 from scripts.lib import finished_output, merged_branch, origin_deletion, scratch, time_limit
 from scripts.lib.atomic_file import sync_folder, write_bytes_atomic, write_text_atomic
 from scripts.worktree import worktree_records, worktrees
@@ -118,6 +172,7 @@ from scripts.agents import (
     producer_transfer,
     restart,
     restart_support,
+    shutdown_failures,
     shutdown_record,
     stop_resume,
     status_entry,
@@ -137,6 +192,10 @@ from scripts.whoami.account import (
 
 class CommandLine(argparse.Namespace):
     role: str = ""
+    showrunner: str | None = None
+    plan: str | None = None
+    unit_type: staff.UnitType | None = None
+    cast_job: str | None = None
     command: str = ""
     session: str = ""
     batch: str = ""
@@ -425,6 +484,7 @@ def finish_producer_cleanup(path: Path, cleanup: PendingProducerCleanup, admissi
             continue
         if current.get("tab_id") != pane.tab:
             raise ValueError(f"{pane.pane}: stray tab identity changed")
+        client.wait_for_shell_after_stop(pane.pane)
         _ = client.close_retained_pane(pane.pane, terminal=pane.terminal, target=cleanup.session)
         if not isinstance(client.pane_row(pane.pane), pane_reader.NoPane):
             raise ValueError(f"{pane.pane}: stray pane closure is incomplete")
@@ -437,6 +497,7 @@ def finish_producer_cleanup(path: Path, cleanup: PendingProducerCleanup, admissi
             sync_folder(transcript.parent)
         except FileNotFoundError:
             pass
+    _ = shutdown_failures.forget((cleanup.session,))
     cleanup = replace(cleanup, step=ProducerCleanupStep.COMPLETE)
     save_producer_cleanup(path, cleanup)
     path.unlink()
@@ -536,7 +597,8 @@ def remove_stray_producer(name: str, session: str) -> int:
             terminals.append(ProvedStrayTerminal(pane.pane, pane_reader.json_text(current.get("tab_id"), "stray tab"), pane.terminal))
         transcripts = tuple(sessions.transcript_locations(identity))
         if not processes and not panes and not transcripts and not admission_matches:
-            print(f"{identity}: unchanged")
+            forgotten = shutdown_failures.forget((identity,))
+            print(f"{identity}: {'removed the record of its failed start' if forgotten else 'unchanged'}")
             return 0
         cleanup = PendingProducerCleanup(name, identity, client.session, tuple(processes), tuple(terminals),
                                          admission_matches, saved, transcripts)
@@ -710,12 +772,39 @@ def _remote_keep_workers_check(identity: str, session: str) -> int:
     return 0
 
 
+def _check_paused_profile(row: staff.StaffRow) -> bool:
+    if not (isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending)):
+        return False
+    if not moves.is_profile_member(row, base_kind(row.kind)):
+        return False
+    if is_test_kind(row.kind) or role_map.is_role_map_host():
+        return True
+    # Only the host with the original receipt can finish a live publication.
+    for saved in moves.profile_submissions():
+        if saved.result:
+            continue
+        with suppress(ValueError):
+            match cast(object, json.loads(saved.preview)):
+                case {"owner": str(owner), "requested_account": str(account)} if owner == row.id and account:
+                    return True
+                case _:
+                    continue
+    return False
+
+
 def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
     group = moves.member_group(row)
     pending = moves.paused_profile_publication(row.id, group)
     if pending is None:
         return
     if pending.registry_host and pending.registry_host != next_moves.profile_registry_host():
+        machine = stop_resume.member_machine(row)
+        if not machine and base_kind(row.kind) == "worker" and isinstance(row.parent, staff.ReportsTo):
+            parent = staff.initial_snapshot().by_id(row.parent.id)
+            if parent is not None:
+                machine = stop_resume.member_machine(parent)
+        if machine and not unit_machine_is_local(machine):
+            return
         raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
     accounts.replay_paused_profile(row.id, group, pending)
 
@@ -762,7 +851,7 @@ def _lifecycle(options: CommandLine) -> int:
                 raise ValueError(found.reason(pause_tree.DIRECTORS))
         if row is None and options.command == "resume":
             named = [member for member in record.rows if member.name == options.session]
-            if len(named) == 1 and moves.is_test_profile_member(named[0], base_kind(named[0].kind)):
+            if len(named) == 1 and moves.is_profile_member(named[0], base_kind(named[0].kind)):
                 row = named[0]
         rows = [row] if row is not None else []
         if row is not None and options.command != "exit" and not options.here:
@@ -850,17 +939,11 @@ def _run_pause_tree(options: CommandLine, rows: list[staff.StaffRow], record: st
 
 def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: staff.StaffSnapshot) -> int:
     why = options.why
+    target = options.to
     code = 0
     for row in rows:
         if options.command == "resume":
-            if not isinstance(row.worktree, staff.RemovedWorktree):
-                forwarded = _forward_resume(row, options)
-                if forwarded is not None:
-                    code = max(code, forwarded)
-                    continue
-            if (not isinstance(row.worktree, staff.RemovedWorktree)
-                    and (isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
-                    and moves.is_test_profile_member(row, base_kind(row.kind))):
+            if not isinstance(row.worktree, staff.RemovedWorktree) and _check_paused_profile(row):
                 try:
                     _finish_paused_profile_publication(row)
                 except (OSError, ValueError, staff.StaffRefused, staff.StaffNotFound,
@@ -868,6 +951,11 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
                     reason = " ".join(str(error).splitlines())
                     print(f"{row.name}: {reason}", file=sys.stderr)
                     code = max(code, 1)
+                    continue
+            if not isinstance(row.worktree, staff.RemovedWorktree):
+                forwarded = _forward_resume(row, options)
+                if forwarded is not None:
+                    code = max(code, forwarded)
                     continue
             with ExitStack() as operation:
                 try:
@@ -889,8 +977,7 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
                           file=sys.stderr)
                     code = 2
                     continue
-                if ((isinstance(row.paused, staff.Paused) or isinstance(row.resume_pending, staff.ResumePending))
-                        and moves.is_test_profile_member(row, base_kind(row.kind))):
+                if _check_paused_profile(row):
                     try:
                         if moves.paused_profile_operation(row.id, moves.member_group(row)):
                             raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
@@ -901,7 +988,7 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
                 started: stop_resume.ClaudeUp | None = None
                 if isinstance(row.resume_pending, staff.ResumePending) and isinstance(row.paused, staff.Active):
                     if isinstance(row.exited, staff.Exited):
-                        result = stop_resume.resume(str(row.id), why=why, to=options.to)
+                        result = stop_resume.resume(str(row.id), why=why, to=target)
                         code = max(code, _result_code(result))
                         if not isinstance(result, stop_resume.ClaudeUp):
                             continue
@@ -915,7 +1002,7 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
                     takeover_pending = base_kind(row.kind) in ("unit", "showrunner") and isinstance(
                         stop_resume.pending_director_opening(row), code_mode.PendingDirectorOpening)
                     if takeover_pending or not _paused_resume_needs_message(row):
-                        result = stop_resume.resume(str(row.id), why=why, to=options.to, keep_workers=pause.keep_workers)
+                        result = stop_resume.resume(str(row.id), why=why, to=target, keep_workers=pause.keep_workers)
                         code = max(code, _result_code(result))
                         if base_kind(row.kind) in ("unit", "showrunner") or not isinstance(result, stop_resume.ClaudeUp):
                             continue
@@ -923,7 +1010,7 @@ def _lifecycle_rows(options: CommandLine, rows: list[staff.StaffRow], record: st
                     status = _deliver_pending_resume(staff.begin_resume(row.id, pause), started=started)
                     code = max(code, status)
                 else:
-                    result = stop_resume.resume(str(row.id), why=why, to=options.to)
+                    result = stop_resume.resume(str(row.id), why=why, to=target)
                     if isinstance(result, stop_resume.ClaudeUp) and base_kind(row.kind) != "producer" and isinstance(row.exited, staff.Exited):
                         _ = staff.resume(str(row.id))
                     code = max(code, _result_code(result))
@@ -1016,11 +1103,15 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session", metavar="SESSION")
     command = commands.add_parser("transfer")
     _ = command.add_argument("producer", metavar="NAME")
-    command = commands.add_parser("cast", description="Make a live session a producer. Resume its conversation on the role account.")
+    command = cast_parser = commands.add_parser("cast", usage=f"{CAST_PRODUCER}\n       {CAST_UNIT}",
+        description="Make a live session a producer or a unit. Resume its conversation on the role account.")
     _ = command.add_argument("session", metavar="SESSION", help="Herdr tab name or native session ID")
-    _ = command.add_argument("role", choices=("producer",))
+    _ = command.add_argument("role", choices=("producer", "unit"))
     _ = command.add_argument("producer", metavar="NAME", nargs="?", default="", help="The tab name is the default. An ID needs NAME.")
-    _ = command.add_argument("--job", default="", help="Job for the producer README")
+    _ = command.add_argument("--job", dest="cast_job", metavar="TEXT", help="Job for the producer README")
+    _ = command.add_argument("--showrunner")
+    _ = command.add_argument("--plan", metavar="PATH")
+    _ = command.add_argument("--unit-type", choices=staff.UNIT_TYPES)
     _ = command.add_argument("--dry-run", action="store_true", help="Show the request without changes")
     command = commands.add_parser("add-producer")
     _ = command.add_argument("producer", metavar="NAME")
@@ -1111,15 +1202,21 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--who", required=True)
     _ = command.add_argument("--session", dest="account", required=True)
     options = parser.parse_args(arguments, namespace=CommandLine())
+    if options.command == "cast":
+        if options.role == "producer":
+            if any(value is not None for value in (options.showrunner, options.plan, options.unit_type)):
+                cast_parser.error("--showrunner, --plan and --unit-type require the unit role. Use " + CAST_PRODUCER)
+        elif options.cast_job is not None or not options.showrunner:
+            cast_parser.error("A unit needs --showrunner and cannot take --job. Use " + CAST_UNIT)
     if options.command == set_model.COMMAND:
         extended_account = False
         if options.account and options.member and (not options.model or not options.dry_run):
             try:
                 if options.dry_run:
-                    extended_account = set_model.is_test_member_name(options.member)
+                    extended_account = set_model.is_account_member(options.role, options.member)
                 elif options.preview_id and options.request_id:
                     extended_account = (moves.profile_submission_for_request(options.request_id) is not None
-                                        or set_model.is_test_member_name(options.member))
+                                        or set_model.is_account_member(options.role, options.member))
             except (OSError, ValueError, conf.Unusable, staff.StaffRefused) as error:
                 model_command.error(str(error))
         if not options.model and not options.remove_override and not extended_account:
@@ -1168,11 +1265,9 @@ def _save_held_sessions(options: CommandLine) -> int:
 
 def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, *,
                                on_authority: bool = False) -> None:
-    """Clean the selected test members, or prune absent test members."""
-    if members is not None:
-        members = tuple(row for row in members if is_test_kind(row.kind))
-        if not members:
-            return
+    """Clean selected retired members or scan for absent test members."""
+    if members is not None and not members:
+        return
     try:
         if not staff.is_owner() or not role_map.is_role_map_host():
             if on_authority or other_machine() != role_map.ROLE_MAP_HOST:
@@ -1182,17 +1277,36 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
             if status:
                 raise OSError(output or "the staff and account authority is unavailable")
             return
-        pins = moves.test_pin_members() if members is None else frozenset(row.id for row in members)
+        test_pins = (moves.test_pin_members() if members is None else
+                     frozenset(row.id for row in members if is_test_kind(row.kind)))
+        live = frozenset(row.id for row in members or () if not is_test_kind(row.kind))
         from scripts.production import add_unit
 
-        models_registry.remove_retired_test_models(members, pins, pilot_reserved=add_unit.pilot_profile_reserved)
-        moves.remove_retired_test_pins(pins)
+        models_registry.remove_retired_models(members, test_pins, pilot_reserved=add_unit.pilot_profile_reserved)
+        moves.remove_retired_test_pins(test_pins, live_members=live)
     except (OSError, ValueError) as error:
-        recovery = "Run agents prune-test-state."
         reason = str(error).rstrip()
+        recovery = "Run agents prune-test-state."
+        if members and not is_test_kind(members[0].kind):
+            reason = reason.removesuffix(recovery).rstrip()
+            recovery = f"Run agents retire {members[0].id}."
+        else:
+            reason = f"test retirement cleanup is incomplete: {reason}"
         if not reason.endswith(recovery):
             reason = f"{reason.rstrip('.')}. {recovery}"
-        raise staff.StaffRefused(f"test retirement cleanup is incomplete: {reason}") from error
+        raise staff.StaffRefused(reason) from error
+
+
+def cleanup_without_retirement_journal(members: Sequence[staff.StaffRow]) -> None:
+    """Keep the rows for a retry if a worker or an old unit has no retirement journal."""
+    try:
+        cleanup_retired_test_state(members)
+    except staff.StaffRefused:
+        if not is_test_kind(members[0].kind):
+            path = retirement_journal_folder() / f"{members[0].id}.profiles"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(path, json.dumps([row.to_json() for row in members]) + "\n")
+        raise
 
 
 def _retire_member(options: CommandLine) -> int:
@@ -1204,12 +1318,19 @@ def _retire_member(options: CommandLine) -> int:
             or producer_lifecycle.lookup(options.session, record) is not None):
         return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to,
                                          cleanup_profile=cleanup_producer)
-    if "/" not in options.session and not any(options.session in (row.name, row.id, row.current_session)
-               for row in record.all_rows) and producer_lifecycle.finish_removed(
-                   options.session, record, cleanup_profile=cleanup_producer):
+    absent = "/" not in options.session and not any(
+        options.session in (row.name, row.id, row.current_session) for row in record.all_rows)
+    if absent and producer_lifecycle.finish_removed(options.session, record, cleanup_profile=cleanup_producer):
         return 0
     if options.to:
         raise ValueError("--to is only for producer retirement")
+    if absent:
+        path = retirement_journal_folder() / f"{options.session}.profiles"
+        if path.is_file():
+            rows = cast(list[object], json.loads(path.read_text()))
+            cleanup_retired_test_state([staff.StaffRow.from_json(row) for row in rows])
+            path.unlink()
+            return 0
     member = record.by_member_reference(options.session)
     if member is None:
         member = next((row for row in record.rows if base_kind(row.kind) == "showrunner" and row.name == options.session), None)
@@ -1327,9 +1448,9 @@ def main(argv: list[str] | None = None) -> int:
             return MIRROR_CHECK_PENDING if checked is RetirementResult.PENDING else checked.code
     if len(arguments) == 2 and arguments[0] == "_retired-retry-journal":
         return retry_retirement_journal_here(arguments[1])
-    if len(arguments) == 2 and arguments[0] == "_recover-director-groups":
-        return recover_director_groups(staff.StaffId(arguments[1]))
-    if arguments == ["_scan-director-groups"]:
+    if _director_command(arguments):
+        return _run_director_command(arguments)
+    if arguments == ["_retry-director-groups"]:
         return scan_director_group_recovery()
     if len(arguments) in (2, 3) and arguments[0] == "_pilot-intent-active":
         try:
@@ -1373,6 +1494,18 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
             print(error)
             return 2
+    if arguments[0] in ("promote", "demote"):
+        try:
+            if arguments[0] == "promote":
+                from scripts.production import promote_showrunner
+
+                return promote_showrunner.main(arguments[1:])
+            from scripts.production import demote_showrunner
+
+            return demote_showrunner.main(arguments[1:])
+        except herdr.RebootLockBusy as error:
+            print(error, file=sys.stderr)
+            return 1
     options = _parse_command(arguments)
     if options.command == set_model.COMMAND:
         try:
@@ -1384,6 +1517,12 @@ def main(argv: list[str] | None = None) -> int:
             return set_model.report_error(error)
     locks = ExitStack()
     try:
+        if options.command == "cast" and options.role == "unit":
+            from scripts.agents import cast as cast_command
+
+            assert options.showrunner
+            return cast_command.unit(options.session, options.producer, options.showrunner, options.plan,
+                                     options.unit_type, dry_run=options.dry_run)
         if options.command in ("resume", "restart", "add-producer", "cast", "transfer", "move", "clone") and not options.dry_run:
             locks.enter_context(herdr.reboot_lock())
         if options.command == "clone":
@@ -1401,7 +1540,7 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "cast":
             from scripts.agents import cast as cast_command
 
-            return cast_command.run(options.session, options.producer, job=options.job, dry_run=options.dry_run)
+            return cast_command.run(options.session, options.producer, job=options.cast_job or "", dry_run=options.dry_run)
         if options.command == "add-producer":
             return producer_lifecycle.add(options.producer, job=options.job)
         if options.command == "reboot":
@@ -1793,6 +1932,69 @@ def retirement_session_owns_process(pid: int, roots: set[int]) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class CheckoutTab:
+    client: herdr.Herdr
+    pane: str
+    terminal: str
+    title: str
+    refusal: str
+
+    def description(self) -> str:
+        return f'tab "{self.title}" ({self.client.session}:{self.pane})'
+
+    def retained(self, member: staff.StaffRow, reason: str = "") -> str:
+        reason = reason or self.refusal or "Herdr could not confirm closure"
+        return (f"{self.description()} stays open: {reason.rstrip('.')}."
+                + f" End its work or close the tab, then run agents retire {member.id}.")
+
+
+def retirement_checkout_tabs(processes: set[int], recorded: RetiringPane | pane_reader.NoPane
+                             ) -> tuple[dict[int, CheckoutTab], list[str]]:
+    """Match unexplained checkout processes to local shells without closing a pane."""
+    tabs: dict[int, CheckoutTab] = {}
+    unknown: list[str] = []
+    if not processes:
+        return tabs, unknown
+    try:
+        sessions_here = herdr.live_sessions()
+    except RETIREMENT_IO_ERRORS as error:
+        return tabs, [f"Cannot read Herdr sessions: {error}"]
+    for session in sessions_here:
+        name = session["name"]
+        try:
+            client = herdr.Herdr(name)
+            rows = client.panes()
+            titles = {item["tab_id"]: label for item in client.listed("tab")
+                      if "tab_id" in item and isinstance(label := item.get("label"), str)}
+        except RETIREMENT_IO_ERRORS as error:
+            unknown.append(f"Cannot read panes in {name}: {error}")
+            continue
+        for row in rows:
+            pane = row["pane_id"]
+            title = titles.get(row.get("tab_id", "")) or row.get("label") or pane
+            if isinstance(recorded, RetiringPane) and (name, pane) == (recorded.session, recorded.pane):
+                continue
+            try:
+                info = showrunner_pane_info(client, pane)
+                pid = info.get("shell_pid")
+                if type(pid) is not int or pid <= 0:
+                    raise ValueError("the shell PID is unknown")
+            except RETIREMENT_IO_ERRORS as error:
+                unknown.append(f'Cannot read tab "{title}" ({name}:{pane}): {error}')
+                continue
+            if pid not in processes:
+                continue
+            terminal = row.get("terminal_id", "")
+            refusal = ""
+            try:
+                client.check_empty_shell_pane(row, info, terminal=terminal)
+            except RETIREMENT_IO_ERRORS as error:
+                refusal = str(error) or "the pane state is unknown"
+            tabs[pid] = CheckoutTab(client, pane, terminal, title, refusal)
+    return tabs, unknown
+
+
 def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
                                pane: RetiringPane | pane_reader.NoPane, *, settings: conf.ConfigRead) -> None:
     inside = unit_move.processes_inside(unit.worktree) if unit.worktree.exists() else []
@@ -1826,10 +2028,14 @@ def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
                             owned.add(shell)
             except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
                 pass
-    for pid in inside:
-        if pid == os.getpid():
-            raise RetirementBeforeRemoval(f"Run retirement from outside {unit.worktree}.")
-        if pid in owned or retirement_idle_shell(pane, pid) or retirement_session_owns_process(pid, session_roots):
+    if os.getpid() in inside:
+        raise RetirementBeforeRemoval(f"Run retirement from outside {unit.worktree}.")
+    unexplained = [pid for pid in inside if pid not in owned and not retirement_idle_shell(pane, pid)
+                   and not retirement_session_owns_process(pid, session_roots)]
+    tabs, unknown = retirement_checkout_tabs(set(unexplained), pane)
+    for pid in sorted(unexplained, key=lambda pid: pid not in tabs):
+        tab = tabs.get(pid)
+        if pid in owned or (tab is not None and not tab.refusal):
             continue
         try:
             if not director_stopped or retirement_process_session(pid) != director:
@@ -1840,8 +2046,12 @@ def check_retirement_processes(unit: RetiringUnit, record: staff.StaffSnapshot,
         except ProcessLookupError:
             continue
         except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
-            description = retirement_process_description(pid, settings=settings)
-            raise RetirementBeforeRemoval(f"{description} works inside {unit.worktree}; stop it first: {error}") from error
+            if tab is not None:
+                reason = tab.retained(unit.staff_member)
+            else:
+                description = retirement_process_description(pid, settings=settings)
+                reason = f"{description} works inside {unit.worktree}; stop it first: {error}"
+            raise RetirementBeforeRemoval(" ".join([reason, *unknown])) from error
 
 def retirement_live_claims(claims: tuple[MacClaim, ...]) -> tuple[MacClaim, ...]:
     live: list[MacClaim] = []
@@ -2117,6 +2327,11 @@ def cleanup_retired_copies_here(request: staff.RetiredCopyCleanupRequest) -> sta
         return staff.finish_retired_copy_cleanup(request)
 
 
+def report_missing_retirement_record(identity: staff.StaffId) -> None:
+    if not any(item.staff_id == identity for item in retired_units.read_records().records):
+        print(f"{identity}: no retirement record. The old cleanup data has no unit names. Build folders stay.")
+
+
 def resume_retired_copy_cleanup(identity: staff.StaffId, receipt: staff.RetiredUnitCopyCleanup) -> RetirementResult:
     request = staff.RetiredCopyCleanupRequest(identity, receipt.token, receipt.machine)
     try:
@@ -2180,33 +2395,24 @@ def require_retired_record_unchanged(identity: staff.StaffId, branch: staff.Park
         raise staff.StaffRefused(f"origin branch {branch.value} changed before record removal. Run agents retire {identity} again.")
 
 
-def retired_tip_is_merged(run: git_merge_tree.GitRunner, tip: str, target: str) -> bool:
-    return merged_branch.is_ancestor(run, tip, target) or git_merge_tree.leaves_target_unchanged(run, tip, target)
-
-
 def retired_branch_refusals(unit: RetiringUnit, tips: merged_branch.BranchTips, targets: merged_branch.BranchTips,
-                           *, settings: conf.ConfigRead) -> list[str]:
-    run = partial(retirement_git, unit, settings=settings)
+                           *, settings: conf.ConfigRead, proof: merged_branch.RetirementTargets) -> list[str]:
     unreadable = [f"cannot read {source} branch {unit.branch}: {reason}"
                   for source, reason in tips.failures()]
     if commits := tips.commits():
         target = unit.production.merge_branch
         target_commits = tuple(dict.fromkeys(tip for _, tip in targets.commits()))
-        if not target_commits:
-            reasons = ", ".join(f"{source}: {reason}" for source, reason in targets.failures())
-            return [*unreadable, f"cannot check branch {unit.branch} against {target}: {reasons or 'merge branch is absent'}"]
         for source, tip in commits:
-            errors: list[str] = []
-            for target_tip in target_commits:
-                try:
-                    if retired_tip_is_merged(run, tip, target_tip):
-                        break
-                except (OSError, subprocess.SubprocessError) as error:
-                    errors.append(str(error))
-            else:
-                if not errors:
-                    return [f"unmerged commits on {unit.branch} ({source})"]
-                unreadable.append(f"cannot check {source} branch {unit.branch}: {errors[0]}")
+            try:
+                if merged_branch.is_merged(proof.run, tip, proof.with_main(target_commits), allow_unchanged=True):
+                    continue
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                unreadable.append(f"cannot check {source} branch {unit.branch}: {error}")
+                continue
+            if not target_commits and not proof.main:
+                reasons = ", ".join(f"{name}: {reason}" for name, reason in targets.failures())
+                return [*unreadable, f"cannot check branch {unit.branch} against {target}: {reasons or 'merge branch is absent'}"]
+            return [f"unmerged commits on {unit.branch} ({source})"]
     if unreadable:
         return unreadable
     if (rebasing := retirement_rebase(unit, settings=settings)) is not None:
@@ -2230,7 +2436,7 @@ def retirement_dirty_paths(worktree: Path, *, settings: conf.ConfigRead,
 
 
 def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> RetirementCheck:
-    """Keep uncommitted work and branch content missing from the merge branch."""
+    """Keep uncommitted work and work absent from both the merge branch and origin main."""
     present = unit.worktree.is_dir()
     tips = merged_branch.BranchTips()
     detached_commit = ""
@@ -2267,12 +2473,13 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
     merge_branch = unit.production.merge_branch
     merge_tips = retirement_branch_tips(unit, merge_branch, settings=settings)
     merge_refs = [tip for _, tip in merge_tips.commits()]
-    if not merge_refs:
-        raise OSError(f"merge branch {merge_branch} is absent from origin and this clone")
-    merge_target = merge_refs[-1]
     run_git = partial(retirement_git, unit, settings=settings)
-    for tip in dict.fromkeys(refs):
-        commits = run_git("rev-list", "--max-count=1", tip, "--not", *merge_refs)
+    proof = merged_branch.RetirementTargets(merged_branch.main_proof_git(run_git))
+    if not merge_refs and not (refs and proof.main):
+        raise OSError(f"merge branch {merge_branch} is absent from origin and this clone")
+
+    def missing_commit(run: git_merge_tree.GitRunner, tip: str, targets: list[str], *options: str) -> str:
+        commits = run("rev-list", "--max-count=1", *options, tip, "--not", *targets)
         if commits.returncode:
             raise OSError(retirement_failure(commits))
         merge_ref = f"refs/heads/{merge_branch}"
@@ -2280,16 +2487,27 @@ def retirement_check(unit: RetiringUnit, *, settings: conf.ConfigRead) -> Retire
                 and retirement_local_tip(unit, merge_ref, settings=settings) != merge_tips.local):
             raise retirement_race(unit.staff_member, "The production changed before retirement",
                                   retirement_checkout_retained(unit.worktree))
-        if commits.stdout.strip() and not git_merge_tree.leaves_target_unchanged(
-                run_git, tip, merge_target, failure=retirement_failure):
-            reason = f"unmerged commits on {unit.branch or 'HEAD'}: {commits.stdout.splitlines()[0]}"
-            main_commits = run_git("rev-list", "--max-count=1", "--no-merges", tip, "--not", *merge_refs)
-            if main_commits.returncode:
-                raise OSError(retirement_failure(main_commits))
-            if main_commits.stdout.strip():
-                found.append(reason)
-                break
-            kept_work = kept_work or reason
+        return commits.stdout.strip()
+
+    for tip in dict.fromkeys(refs):
+        missing = missing_commit(run_git, tip, merge_refs)
+        if not missing:
+            continue
+        if merge_refs and git_merge_tree.leaves_target_unchanged(run_git, tip, merge_refs[-1], failure=retirement_failure):
+            continue
+        targets = merge_refs
+        if proof.main:
+            if merged_branch.is_merged(proof.run, tip, (proof.main,), allow_unchanged=True):
+                continue
+            targets = [*merge_refs, proof.main]
+            missing = missing_commit(proof.run, tip, targets)
+            if not missing:
+                continue
+        reason = f"unmerged commits on {unit.branch or 'HEAD'}: {missing}"
+        if missing_commit(proof.run, tip, targets, "--no-merges"):
+            found.append(reason)
+            break
+        kept_work = kept_work or reason
     return RetirementCheck(found, tips, detached_commit, kept_work, protection)
 
 
@@ -2316,7 +2534,8 @@ def retirement_checkout_head(unit: RetiringUnit) -> git_files.OnBranch | git_fil
 def retirement_members(unit: RetiringUnit, record: staff.StaffSnapshot) -> list[staff.StaffRow]:
     return [unit.staff_member, *record.children(unit.staff_member.id, "worker")]
 
-def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings: conf.ConfigRead) -> list[str]:
+def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *,
+                      close_tabs: Callable[[], str], settings: conf.ConfigRead) -> list[str]:
     if checked.refusals:
         return checked.refusals
     if not unit.branch and not os.path.lexists(unit.worktree):
@@ -2363,6 +2582,8 @@ def retirement_remove(unit: RetiringUnit, checked: RetirementCheck, *, settings:
                     head = retirement_checkout_head(unit)
                     if isinstance(head, git_files.DetachedHead) and head.commit != checked.detached_commit:
                         raise retirement_branch_race(unit, "local")
+                if reason := close_tabs():
+                    return [reason]
                 result = retirement_git(unit, "worktree", "remove", *force, str(unit.worktree), settings=settings)
                 if result.returncode:
                     return [retirement_failure(result)]
@@ -2445,7 +2666,8 @@ def require_retirement_branch_tips(unit: RetiringUnit, tips: merged_branch.Branc
 def retirement_release_reservations(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
     for key in retirement_reservations(unit.worktree):
         result = retirement_run(["cargo-berth", "release", key, "--json"], cwd=unit.worktree, settings=settings)
-        if result.returncode and not (result.returncode == 5 and "already has a final disposition" in result.stdout + result.stderr):
+        if (result.returncode not in (0, berth_release.RELEASE_OPEN, berth_release.RELEASE_BLOCKED)
+                and not berth_release.ended_before(result.returncode, result.stdout, result.stderr)):
             print(f"anomaly: {retirement_failure(result)}")
 
 class LocalUnitOutcome(TypedDict):
@@ -2736,7 +2958,7 @@ def unit_local_command() -> int:
                     with build_folders.hold_publication_names(names):
                         if isinstance(saved, LegacyRetirementJournal) and not complete_legacy_retirement(row, record, saved):
                             raise RetirementRefused("pane cleanup is incomplete")
-                    result["publication_required"] = bool(names)
+                    result["publication_required"] = bool(names) or isinstance(saved, LegacyRetirementJournal)
                 elif isinstance(saved, LegacyRetirementJournal):
                     _ = forget_retirement_journal(row.id, row.name)
                 result["code"] = 0
@@ -2758,6 +2980,7 @@ def unit_local_command() -> int:
                     check_retired_checkout(location)
                     saved = read_legacy_retirement_journal(row, location)
                     check_peer_retired_branch(location, saved, merge_tips)
+                    retired_units.record_legacy_retirement(row)
                     result["retirement_removal"] = staff.remove_retired_unit(row, origin).to_json()
                 result["code"] = 0
             elif fields["action"] == "retire-complete":
@@ -3187,7 +3410,9 @@ ACTIVE_RETIREMENT_REQUIRED_FIELDS = (RETIREMENT_JOURNAL_SHARED_FIELDS - {"pane_t
     "cleanup_token", "completed_row", "qualified_name", "parent", "workers",
 }
 ACTIVE_RETIREMENT_FLAGS = frozenset({"pane_only", "checkout_cleanup_complete", "cleanup_complete"})
-ACTIVE_RETIREMENT_TEXT_FIELDS = LEGACY_RETIREMENT_JOURNAL_FIELDS | {"qualified_name", "shell_start", "kept_work"}
+ACTIVE_RETIREMENT_TEXT_FIELDS = LEGACY_RETIREMENT_JOURNAL_FIELDS | {
+    "qualified_name", "shell_start", "kept_work", "build_output",
+}
 ACTIVE_RETIREMENT_JOURNAL_FIELDS = ACTIVE_RETIREMENT_REQUIRED_FIELDS | ACTIVE_RETIREMENT_FLAGS | ACTIVE_RETIREMENT_TEXT_FIELDS | {
     "shell_pid",
 }
@@ -3249,6 +3474,7 @@ def forget_retirement_journal(identity: staff.StaffId, name: str) -> bool:
             return False
         if not isinstance(saved, LegacyRetirementJournal):
             raise ValueError("the journal does not contain old retirement facts")
+        report_missing_retirement_record(identity)
         journal.unlink()
     except FileNotFoundError:
         return False
@@ -3301,9 +3527,10 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
 
     settings = conf.read("production")
 
-    def run(*arguments: str) -> subprocess.CompletedProcess[str]:
+    def peer_git(*arguments: str) -> subprocess.CompletedProcess[str]:
         return retirement_run(["git", "-C", str(repository), *arguments], settings=settings)
 
+    run = merged_branch.main_proof_git(peer_git)
     ref = f"refs/heads/{branch}"
     if run("check-ref-format", ref).returncode:
         raise ValueError(f"invalid branch name {branch!r}")
@@ -3316,7 +3543,7 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
             if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", target):
                 raise ValueError("invalid merge commit")
             merged_branch.require_commit(run, target)
-            if retired_tip_is_merged(run, tip, target):
+            if merged_branch.is_merged(run, tip, (target,), allow_unchanged=True):
                 return
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             errors.append(str(error))
@@ -3324,6 +3551,19 @@ def check_peer_retired_branch(location: staff.RemovedWorktree, saved: NoRetireme
         reason = errors[0] if errors else "no readable merge branch tip"
         raise RetirementRefused(f"cannot check branch {branch} on {location.machine}: {reason}")
     raise RetirementRefused(f"unmerged commits on {branch} ({location.machine})")
+
+def retirement_empty_tabs(unit: RetiringUnit, pane: RetiringPane | pane_reader.NoPane) -> list[CheckoutTab] | str:
+    """Return the current empty tabs or the reason to keep the checkout."""
+    inside = unit_move.processes_inside(unit.worktree) if unit.worktree.exists() else []
+    processes = {pid for pid in inside if not retirement_idle_shell(pane, pid)}
+    tabs, unknown = retirement_checkout_tabs(processes, pane)
+    for tab in tabs.values():
+        if tab.refusal:
+            return " ".join([tab.retained(unit.staff_member), *unknown])
+    if processes.difference(tabs):
+        return " ".join([f"live processes remain in {unit.worktree}", *unknown])
+    return list(tabs.values())
+
 
 def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, record: staff.StaffSnapshot,
                              pane_workers: list[worker_panes.WorkerPane], pane: RetiringPane | pane_reader.NoPane,
@@ -3343,14 +3583,16 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
     classified = retirement_run_processes(row, inside, record=record, settings=settings)
     for reason in retirement_terminate(list(classified), classified, settings=settings):
         print(f"anomaly: {reason}")
-    for pid in inside:
-        if pid != os.getpid() and pid not in classified and not retirement_idle_shell(pane, pid):
+    unexplained = {pid for pid in inside if pid != os.getpid() and pid not in classified
+                   and not retirement_idle_shell(pane, pid)}
+    tabs, unknown = retirement_checkout_tabs(unexplained, pane)
+    if not unknown:
+        for pid in unexplained.difference(tabs):
             for reason in retirement_stop_orphan(unit, pid, row.current_session, settings=settings):
                 print(f"anomaly: {reason}")
-    processes = unit.worktree.exists() and any(
-        not retirement_idle_shell(pane, pid) for pid in unit_move.processes_inside(unit.worktree))
-    if processes:
-        report_retirement_cleanup(row, "Checkout retained", f"live processes remain in {unit.worktree}")
+    current = retirement_empty_tabs(unit, pane)
+    if isinstance(current, str):
+        report_retirement_cleanup(row, "Checkout retained", current)
         return RetirementResult.PENDING
     if retirement_holds({member.id for member in owned}) or retirement_live_claims(retirement_mac_claims(unit.worktree)):
         report_retirement_cleanup(row, "Checkout retained", f"live holds or claims remain in {unit.worktree}")
@@ -3386,7 +3628,28 @@ def retirement_clear_worktree(unit: RetiringUnit, *, settings: conf.ConfigRead, 
         except (staff.StaffRefused, staff.StaffUnreadable) as error:
             report_retirement_cleanup(row, "Session cleanup is incomplete", str(error))
             return RetirementResult.PENDING
-    failed = retirement_remove(unit, checked, settings=settings)
+
+    def close_tabs() -> str:
+        empty = retirement_empty_tabs(unit, pane)
+        if isinstance(empty, str):
+            return empty
+        for tab in empty:
+            try:
+                path = pane_launch.record_directory() / f"{tab.client.session}.json"
+                original = pane_launch.read_strict(path).get(tab.pane)
+                tab.client.require_empty_shell_close(tab.pane, terminal=tab.terminal)
+            except RETIREMENT_IO_ERRORS as error:
+                return tab.retained(row, str(error))
+            print(f"closed the empty {tab.description()}")
+            if original is not None:
+                try:
+                    pane_launch.retire_launch(path, tab.pane, original)
+                except RETIREMENT_IO_ERRORS as error:
+                    reason = " ".join(str(error).splitlines())
+                    print(f"anomaly: {tab.client.session}:{tab.pane}: {reason}")
+        return ""
+
+    failed = retirement_remove(unit, checked, close_tabs=close_tabs, settings=settings)
     if failed:
         report_retirement_cleanup(row, "Checkout cleanup is incomplete", ". ".join(failed))
         return RetirementResult.PENDING
@@ -3442,6 +3705,7 @@ def retirement_move_list_items(previous: staff.StaffId, owner: staff.StaffId) ->
     retirement_list_ownership(previous, owner, write=True)
 
 
+@admitted
 def retirement_list_ownership(previous: staff.StaffId, owner: staff.StaffId, *, write: bool) -> None:
     if sys.platform == "darwin":
         arguments = ["_retire-list-owner", previous, owner]
@@ -3563,6 +3827,15 @@ def publish_unit_retirement(unit: RetiringUnit, *, settings: conf.ConfigRead, re
     workers = record.children(row.id, "worker")
     if kept_work:
         saved["kept_work"] = kept_work
+    if row.kind == "test_unit":
+        try:
+            layout = worktrees.worktree_output(unit.worktree)
+            if isinstance(layout, worktrees.RecordedWorktreeOutput):
+                saved["build_output"] = str(worktrees.checked_output(layout))
+        except (ValueError, OSError) as error:
+            _ = saved.pop("build_output", None)
+            reason = " ".join(str(error).splitlines()).rstrip(".")
+            print(f"{row.name}: {reason}. The build output stays.")
     saved.update(cleanup_token=token, merge_branch=unit.production.merge_branch,
                  parent=parent.to_json(), workers=[worker.to_json() for worker in workers])
     save_retirement_completion(unit, saved)
@@ -3659,14 +3932,28 @@ def release_retirement_groups(row: staff.StaffRow) -> bool:
     return True
 
 
-def release_saved_retirement_groups(identity: staff.StaffId, record: staff.StaffSnapshot) -> None:
+def report_unowned_group(target: str, receipt: str, reason: str, record: staff.StaffSnapshot) -> None:
+    from scripts.message import send
+
+    key = f"missing-recipient:owner:director-group:{target}:{receipt}"
+    if send.once_accepted(key):
+        return
+    reader = staff.require_duty_holder(record, staff.Duty.MESSAGE_OWNER_NOTICES)
+    _ = send.queue_reader_notice(reader, record, key, target, "director group scan", reason,
+                                 "Check the saved group and restore its delivery route.")
+    print(f"director group scan: {target}: {reason}", file=sys.stderr, flush=True)
+
+
+def release_saved_retirement_groups(identity: staff.StaffId, record: staff.StaffSnapshot) -> int:
     """Retry only the group delivery from a local retirement journal."""
     from scripts.message import send
 
     try:
         row = retirement_receipt(identity, record)
         if isinstance(row, NoRetirementReceipt) or row.id != identity:
-            raise ValueError("the director's retirement journal is unavailable")
+            return report_missing_journal(identity, record)
+        if not send.retired_director_groups_pending(identity, str(row.current_session)):
+            return 0
         if base_kind(row.kind) == "showrunner":
             saved = read_showrunner_retirement(row)
             host = showrunner_retirement_machine(row)
@@ -3684,98 +3971,130 @@ def release_saved_retirement_groups(identity: staff.StaffId, record: staff.Staff
                 raise ValueError("the local retirement journal has no staff receipt")
             require_retirement_receipt(row, token)
         send.release_retired_director_groups(row)
+        return 0
     except (RetirementDeferred, RetirementRace) as error:
         raise ValueError(str(error)) from error
+
+
+def report_unowned_session(session: str, record: staff.StaffSnapshot) -> int:
+    key = review_hold.BatchRecipientKey.director(session)
+    saved = review_hold.reservation_snapshot(key).saved
+    if not saved:
+        return 0
+    first = saved[0]
+    report_unowned_group(f"session:{session}", first.message_id or str(first.sent),
+                         "No current director owns this group.", record)
+    return 1
+
+
+def report_missing_journal(identity: staff.StaffId, record: staff.StaffSnapshot) -> int:
+    from scripts.message import send
+
+    groups = review_hold.scan_director_batches()
+    groups.require_complete()
+    pending = 0
+    for session in groups.conversations_for(identity, ""):
+        pending |= report_unowned_session(session, record)
+    mailbox = send.retired_director_mailbox(identity)
+    if mailbox:
+        report_unowned_group(send.staff_queue_key(identity), mailbox[0][0],
+                             "The director's retirement journal is unavailable.", record)
+        return 1
+    return pending
 
 
 def scan_director_group_recovery() -> int:
     from scripts.message import send
 
-    errors: list[str] = []
+    deadline = worker_lifecycle.effective_deadline(time.monotonic() + review_hold.batch_retry_seconds())
+    failed = False
+
+    def report(message: str) -> None:
+        nonlocal failed
+        failed = True
+        print(f"director group scan: {message}", file=sys.stderr, flush=True)
+
     try:
-        scan = review_hold.scan_director_batches()
-        try:
-            scan.require_complete()
-        except review_hold.DirectorBatchScanIncomplete as error:
-            errors.append(str(error))
-        record = staff.authority_snapshot()
+        with send.recipient_release_budget(deadline):
+            scan = review_hold.scan_director_batches()
+            try:
+                scan.require_complete()
+            except review_hold.DirectorBatchScanIncomplete as error:
+                report(str(error))
+            record = staff.authority_snapshot()
         owners: set[staff.StaffId] = set()
         for session, owner in scan.groups.items():
             if isinstance(owner, review_hold.NoDirectorBatchOwner):
                 row = record.by_current_session(session)
                 if row is not None and row.kind in ("unit", "showrunner"):
                     owners.add(row.id)
+                elif row is None:
+                    try:
+                        with send.recipient_release_budget(deadline):
+                            if report_unowned_session(session, record):
+                                failed = True
+                    except RETIREMENT_IO_ERRORS as error:
+                        report(f"{session}: {error}")
             else:
                 owners.add(owner)
-        try:
-            journals = list(retirement_journal_folder().iterdir())
-        except FileNotFoundError:
-            journals = []
-        except OSError as error:
-            errors.append(str(error))
-            journals = []
-        for journal in journals:
-            if journal.suffix != ".json":
-                continue
-            identity = staff.StaffId(journal.stem)
-            receipt = record.retirement_cleanup.get(identity)
-            if not isinstance(receipt, (staff.RetirementCheckoutClaim, staff.ShowrunnerRetirementReceipt)):
-                continue
-            if not unit_machine_is_local(receipt.machine) or identity in owners:
-                continue
+        for folder, pattern, prefix in ((retirement_journal_folder(), "*.json", ""),
+                                        (send.STATE / "queue", "staff_*.jsonl", "staff_")):
             try:
-                saved = read_retirement_journal(journal)
-                if isinstance(saved, NoRetirementJournal):
-                    continue
-                row = staff.StaffRow.from_json(saved.get("completed_row"))
-                if row.id == identity and send.retired_director_groups_pending(identity, str(row.current_session)):
-                    owners.add(identity)
-            except RETIREMENT_IO_ERRORS as error:
-                errors.append(f"{identity}: {error}")
-        for identity in sorted(owners):
-            try:
-                review_hold.arm_director_group_retry(identity)
+                for path in review_hold.recovery_files(folder, pattern):
+                    identity = staff.StaffId(path.stem.removeprefix(prefix))
+                    if record.by_id(identity) is None:
+                        owners.add(identity)
             except OSError as error:
-                errors.append(str(error))
-        if not owners and not errors:
-            # Nothing waits, so the scan stops its own timer. Session start arms it again for a saved group.
-            review_hold.stop_director_group_scan()
+                report(f"{folder}: {error}")
     except RETIREMENT_IO_ERRORS as error:
-        errors.append(str(error))
-    for message in errors:
-        print(f"director group scan: {message}", file=sys.stderr)
-    return int(bool(errors))
+        report(str(error))
+        return 1
+
+    def retry(identity: staff.StaffId) -> None:
+        nonlocal failed
+        try:
+            with send.recipient_release_budget(deadline):
+                if recover_director_groups(identity, record):
+                    failed = True
+        except Exception as error:
+            report(f"{identity}: {error}")
+
+    jobs: dict[staff.StaffId, Thread] = {}
+    for identity in sorted(owners):
+        try:
+            job = Thread(target=copy_context().run, args=(retry, identity))
+            job.start()
+            jobs[identity] = job
+        except (RuntimeError, OSError) as error:
+            report(f"{identity}: {error}")
+    for identity, job in jobs.items():
+        job.join(max(0.0, deadline - time.monotonic()))
+        if job.is_alive():
+            report(f"{identity}: the retry is still running at the deadline")
+    for job in jobs.values():
+        job.join()
+    return int(failed)
 
 
-def recover_director_groups(identity: staff.StaffId) -> int:
+def recover_director_groups(identity: staff.StaffId, record: staff.StaffSnapshot) -> int:
     from scripts.message import send
 
     try:
-        record = staff.authority_snapshot()
         row = record.by_id(identity)
         if row is not None:
-            result = send.recover_director_groups(row)
-            send.report_group_wait(f"director group for {identity}", result)
-            if isinstance(result, send.DirectorBatchLockBusy):
-                return 1
-            if result.outcome not in ("sent", "queued", "kept", "skipped"):
-                raise OSError(result.detail)
-        else:
-            if identity in record.retirement_cleanup:
-                release_saved_retirement_groups(identity, record)
-            else:
-                journal = read_retirement_journal(retirement_journal_folder() / f"{identity}.json")
-                current = ""
-                if not isinstance(journal, NoRetirementJournal):
-                    retired = staff.StaffRow.from_json(journal.get("completed_row"))
-                    if retired.id != identity:
-                        raise ValueError("the director's retirement journal names another owner")
-                    current = str(retired.current_session)
-                if send.retired_director_groups_pending(identity, current):
-                    raise OSError("the staff record does not confirm retirement for the saved groups")
-            review_hold.stop_director_group_retry(identity)
+            return _release_live_director(row)
+        if identity in record.retirement_cleanup:
+            return release_saved_retirement_groups(identity, record)
+        journal = read_retirement_journal(retirement_journal_folder() / f"{identity}.json")
+        if isinstance(journal, NoRetirementJournal):
+            return report_missing_journal(identity, record)
+        retired = staff.StaffRow.from_json(journal.get("completed_row"))
+        if retired.id != identity:
+            raise ValueError("the director's retirement journal names another owner")
+        if send.retired_director_groups_pending(identity, str(retired.current_session)):
+            raise OSError("the staff record does not confirm retirement for the saved groups")
     except RETIREMENT_IO_ERRORS as error:
-        print(f"director group for {identity}: {error}", file=sys.stderr)
+        print(f"director group for {identity}: {error}", file=sys.stderr, flush=True)
         return 1
     return 0
 
@@ -3894,8 +4213,9 @@ def retirement_complete(row: staff.StaffRow) -> int:
         if outcome["code"] or outcome.get("cleanup_pending"):
             return outcome["code"]
         try:
+            retired_units.record_retirement(row)
             retirement_journal(row).unlink(missing_ok=True)
-        except OSError as error:
+        except (OSError, ValueError, staff.StaffRefused) as error:
             report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
             return 0
         if outcome.get("work_kept"):
@@ -3965,6 +4285,103 @@ def missing_retirement_journal(identity: staff.StaffId, record: staff.StaffSnaps
     return RetirementResult.COMPLETE
 
 
+def report_kept_folder(folder: Path, reason: str | Exception) -> None:
+    detail = reason if isinstance(reason, str) else " ".join(str(reason).splitlines()).rstrip(".")
+    print(f"Keeping {folder}. {detail}. It stays.")
+
+
+def unit_workspace_use(folder: Path, names: tuple[build_folders.PublicationName, ...]) -> str:
+    from scripts.agents import staff_folders
+
+    if reason := build_folders.publication_removal_use(names):
+        return reason
+    resolved = folder.resolve()
+    published = staff_folders.authority_published_folders()
+    for home in published.homes:
+        if home.is_relative_to(folder) or home.resolve().is_relative_to(resolved):
+            return "an active staff home uses this folder"
+    for checkout in published.retirements:
+        if checkout.is_relative_to(folder) or checkout.resolve().is_relative_to(resolved):
+            return "an open retirement holds this folder"
+    return ""
+
+
+def hold_retired_output_lock(output: Path, held: ExitStack) -> tuple[frozenset[str], Callable[[], None]]:
+    from scripts.lib import build_folder_lock, session_move
+
+    root = build_folders.build_root()
+    name = output.name + ".lock"
+    try:
+        directory = held.enter_context(build_folder_lock.open_folder_parent(output, root, create=False))
+        inode = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return frozenset(), lambda: None
+    if inode.st_nlink != 1 or not build_folder_lock.is_marked_lock(name, directory, inode):
+        return frozenset(), lambda: None
+
+    changed = session_move.UnexpectedEntry("the build folder lock changed")
+    descriptor = held.enter_context(build_folder_lock.hold_named_lock(
+        output, root, mode=fcntl.LOCK_EX, create=False,
+        busy=BlockingIOError("another process holds the build folder lock"), changed=changed))
+    if descriptor is None:
+        raise changed
+
+    def check_lock() -> None:
+        inode = os.fstat(descriptor)
+        if not (build_folder_lock.parent_current(output, directory)
+                and build_folder_lock.lock_current(output, directory, descriptor)
+                and inode.st_nlink == 1
+                and build_folder_lock.is_marked_lock(name, directory, inode)):
+            raise changed
+
+    return frozenset({name}), check_lock
+
+
+def remove_test_unit_folders(folders: tuple[Path, ...], *, kind: Literal["output", "workspace"]) -> None:
+    from scripts.lib import session_move
+
+    names = build_folders.publication_names(folders)
+    with build_folders.hold_publication_names(names), ExitStack() as held:
+        allowed: frozenset[str] = frozenset()
+        before_remove: Callable[[], None] = lambda: None
+        if kind == "output":
+            try:
+                allowed, before_remove = hold_retired_output_lock(folders[0], held)
+            except (BlockingIOError, session_move.UnexpectedEntry) as error:
+                report_kept_folder(folders[0], error)
+                return
+        for folder in folders:
+            try:
+                reason = (build_folders.staff_home_output_use(folder, build_folders.build_root())
+                          if kind == "output" else unit_workspace_use(folder, names))
+                if not reason:
+                    session_move.remove_retired_folder(
+                        folder.parent, folder.name, allowed=allowed if folder == folders[0].parent else frozenset(),
+                        before_remove=before_remove)
+                    continue
+            except session_move.UnexpectedEntry as error:
+                reason = error
+            report_kept_folder(folder, reason)
+            return
+
+
+def remove_test_unit_output(output: Path) -> None:
+    checked = worktrees.checked_output(worktrees.RecordedWorktreeOutput(output.parent.name, output.name, output))
+    remove_test_unit_folders((checked, checked.parent), kind="output")
+
+
+def remove_test_unit_workspace(checkout: Path, unit: str, folder: Path) -> None:
+    try:
+        managed = build_folders.worktree_path(build_folders.repo_word(checkout), unit, worktrees.UNIT_WORKTREE_NAME).parent
+    except (OSError, ValueError) as error:
+        report_kept_folder(folder, error)
+        return
+    # The removal helper refuses a linked parent, and the workspace root can be a link.
+    managed = managed.parent.resolve() / managed.name
+    if folder.resolve() == managed:
+        remove_test_unit_folders((managed,), kind="workspace")
+
+
 def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
     saved = cleanup_journal(row)
     if not saved:
@@ -4009,14 +4426,23 @@ def finish_retirement_from_journal(row: staff.StaffRow) -> RetirementResult:
             return RetirementResult.PENDING
         try:
             staff.finish_unit_retirement(row.id, token)
-            retirement_journal(row).unlink(missing_ok=True)
         except (OSError, staff.StaffRefused) as error:
             report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
             return RetirementResult.PENDING
-        if isinstance(reason := saved.get("kept_work"), str) and reason:
-            detail = " ".join(reason.splitlines()).rstrip(".")
-            print(f"Retirement kept {location.path} and its branch refs: {detail}.")
-            return RetirementResult.KEPT
+    try:
+        if row.kind == "test_unit" and not saved.get("kept_work"):
+            if "build_output" in saved:
+                remove_test_unit_output(Path(str(saved["build_output"])))
+            remove_test_unit_workspace(Path(str(saved["checkout"])), row.name, location.path.parent)
+        retired_units.record_retirement(row)
+        retirement_journal(row).unlink(missing_ok=True)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        report_retirement_cleanup(row, "Journal cleanup is incomplete", str(error))
+        return RetirementResult.PENDING
+    if isinstance(reason := saved.get("kept_work"), str) and reason:
+        detail = " ".join(reason.splitlines()).rstrip(".")
+        print(f"Retirement kept {location.path} and its branch refs: {detail}.")
+        return RetirementResult.KEPT
     return RetirementResult.COMPLETE
 
 
@@ -4190,6 +4616,7 @@ def remove_showrunner_retired_units(row: staff.StaffRow, record: staff.StaffSnap
             if resume_retired_copy_cleanup(identity, receipt) is not RetirementResult.COMPLETE:
                 print(f"{row.name}: cannot complete cleanup for retired unit {identity}.")
                 return False
+            report_missing_retirement_record(identity)
     if not retired:
         return True
     settings = conf.read("production")
@@ -4350,6 +4777,7 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
     if not groups_delivered:
         return False
     cleanup_retired_test_state((row, *members.workers))
+    _ = shutdown_failures.forget([member.current_session for member in (row, *members.workers)])
     restart_members = [row.id, *(worker.id for worker in members.workers)]
     if not staff.is_owner():
         shutdown_record.forget([str(member) for member in restart_members])
@@ -4365,19 +4793,12 @@ def finish_showrunner_retirement(saved: PendingShowrunnerCleanup | CompletedShow
         if authority.completeness is not staff.StaffCompleteness.COMPLETE or not unit_machine_is_local(
                 showrunner_retirement_machine(row)):
             raise ValueError("cannot verify the test showrunner retirement on this machine")
-        # Open the root without links. Use only the full staff ID below this descriptor.
-        with ExitStack() as stack:
-            try:
-                root = stack.enter_context(session_move.open_directory(showrunner_state.state_root()))
-                _ = os.stat(identity, dir_fd=root, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                if not confirmed:
-                    raise ValueError("the test showrunner state has no retirement receipt")
-                mount = session_move.mount_identity(root)
-                with session_move.child_directory(root, identity, mount=mount) as folder:
-                    session_move.remove_tree(root, identity, folder, mount)
+
+        def require_receipt() -> None:
+            if not confirmed:
+                raise ValueError("the test showrunner state has no retirement receipt")
+
+        session_move.remove_retired_folder(showrunner_state.state_root(), identity, allowed=None, before_remove=require_receipt)
     staff.finish_unit_retirement(row.id, members.token, restart_members=restart_members)
     if row.id in staff.authority_snapshot().retirement_cleanup:
         raise ValueError("the showrunner cleanup receipt remains")
@@ -4474,11 +4895,19 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
 
         run = partial(retirement_git, unit, settings=settings)
         tips = merged_branch.read_tips(run, unit.branch)
-        targets = (merged_branch.read_tips(run, unit.production.merge_branch)
+        branch = unit.production.merge_branch
+        # A peer can have the only copy of the unit branch. Send both targets in one request.
+        heads = merged_branch.AdvertisedHeads() if not local else None
+        proof = merged_branch.RetirementTargets(merged_branch.main_proof_git(run), heads=heads)
+        targets = (merged_branch.read_tips(proof.run, branch, heads=heads)
                    if tips.commits() or not local else merged_branch.BranchTips())
         merge_tips = tuple(dict.fromkeys(tip for _, tip in targets.commits()))
+        if heads:
+            main = heads.known_tip("refs/heads/main", "origin")
+            if main and main not in merge_tips:
+                merge_tips += (main,)
         peer = (unit_remote_command("retired-check", row, record, merge_tips=merge_tips) if not local else None)
-        refused = retired_branch_refusals(unit, tips, targets, settings=settings)
+        refused = retired_branch_refusals(unit, tips, targets, settings=settings, proof=proof)
         if refused:
             print("\n".join(f"refused: {reason}" for reason in refused))
         if refused or (peer is not None and peer["code"]):
@@ -4486,6 +4915,7 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
         origin = staff.RetiredUnitOrigin(local_machine(), unit.production.checkout,
                                         tips.origin.commit if isinstance(tips.origin, merged_branch.PresentTip)
                                         else staff.OriginBranchAbsent())
+        retired_units.record_legacy_retirement(row)
         if peer is not None and peer.get("publication_required"):
             outcome = unit_remote_command("retired-remove", row, record, origin=origin, merge_tips=merge_tips)
             if outcome["code"]:
@@ -4512,7 +4942,7 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
     if isinstance(removal, staff.RetiredUnitRemoved):
         print(f"{unit.name}: retired record removed")
         result = resume_retired_copy_cleanup(row.id, removal.cleanup)
-        cleanup_retired_test_state((row, *record.children(row.id, "worker")))
+        cleanup_without_retirement_journal((row, *record.children(row.id, "worker")))
         return result
     print(f"{unit.name}: staff record is absent")
     return RetirementResult.COMPLETE
@@ -4550,6 +4980,7 @@ def retirement_completion_for_reference(name: str, record: staff.StaffSnapshot) 
     if isinstance(receipt, staff.RetiredUnitCopyCleanup):
         result = resume_retired_copy_cleanup(identity, receipt)
         if result is RetirementResult.COMPLETE:
+            report_missing_retirement_record(identity)
             print(f"{identity}: copy cleanup complete. The staff record is absent.")
         return result.code
     if isinstance(receipt, staff.ShowrunnerRetirementReceipt):
@@ -5209,6 +5640,7 @@ def _review_rename_path(identity: staff.StaffId) -> Path:
     return rename_notice_path(identity).with_name("rename-review.json")
 
 
+@admitted
 def _finish_test_review_rename(row: staff.StaffRow) -> bool:
     from scripts.production import change_review
 
@@ -5425,26 +5857,28 @@ def rename_apply_unit(request: RenamePlan) -> RenamePlan:
         except (OSError, ValueError, herdr_types.HerdrFailure) as error:
             print(f"anomaly: display: {error}", file=sys.stderr)
             changed = True
+
+        try:
+            if pending is None and isinstance(request.move, UnitBranchMove):
+                if not isinstance(row.worktree, staff.WorktreeUnfilled):
+                    changed = unit_move.move_idle_folder(row.id, row.worktree.path, branch=request.move.branch) or changed
+            if pending is not None:
+                changed = unit_move.continue_rename(row, pending) or changed
+        except Exception:
+            try:
+                _ = rename_notify_unit(row)
+            except Exception as error:
+                detail = " ".join(str(error).splitlines())
+                print(f"anomaly: rename notice: {detail}", file=sys.stderr)
+            raise
         changed = rename_notify_unit(row) or changed
-        if pending is None and isinstance(request.move, UnitBranchMove):
-            if not isinstance(row.worktree, staff.WorktreeUnfilled):
-                changed = unit_move.move_idle_folder(row.id, row.worktree.path, branch=request.move.branch) or changed
-        if pending is not None:
-            changed = unit_move.continue_rename(row, pending) or changed
-            pending = unit_move.pending_rename(row.id)
         notice = rename_notice_path(row.id)
-        if notice.exists() and pending is None:
+        if notice.exists() and unit_move.pending_rename(row.id) is None:
             fields = unit_move.json_object(read_json(notice))
             if not fields.get("pending"):
                 notice.unlink()
         print("done" if changed or worker_names_changed or replaced_pending else "unchanged")
         return request
-
-
-def rename_notice_path(identity: staff.StaffId) -> Path:
-    """Select the delivery state for one unit."""
-    root = Path(os.environ.get("SHOWRUNNER_STATE_DIR") or Path.home() / ".local/state/showrunner")
-    return root / identity / "rename-notices.json"
 
 
 def rename_prepare_notice(row: staff.StaffRow, name: str) -> None:
@@ -5523,7 +5957,7 @@ def rename_notify_unit(row: staff.StaffRow) -> bool:
     if not path.exists():
         return False
     saved = unit_move.json_object(read_json(path))
-    fields = {key: saved[key] for key in ("key", "pending", "old_name", "name") if key in saved}
+    fields = {key: saved[key] for key in ("key", "pending", "old_name", "name", "moved_text") if key in saved}
     changed = fields != saved
     if changed:
         write_json(path, fields)
@@ -5531,7 +5965,9 @@ def rename_notify_unit(row: staff.StaffRow) -> bool:
     if not isinstance(pending, list):
         return False
     recipients = [recipient for recipient in cast(list[object], pending) if isinstance(recipient, str)]
-    text = f"The unit director is now named {row.name}. Continue the current work."
+    text = fields.get("moved_text")
+    if not isinstance(text, str):
+        text = f"The unit director is now named {row.name}. Continue the current work."
     for recipient in recipients.copy():
         try:
             rename_send_notice(recipient, str(fields["key"]), text)

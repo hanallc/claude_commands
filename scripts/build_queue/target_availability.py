@@ -87,7 +87,7 @@ def availability_rows(snapshots: Snapshots, labels: Mapping[str, unit_labels.Uni
             if isinstance(state, targets.Held):
                 identity = holder_labels(state, labels)
                 rows.append({"target": name, "state": "Blocked" if isinstance(snapshot.target, SshTarget) else "Held",
-                             "reason": " | ".join(part for part in (state.reason, hold_words.words_line(state.words)) if part),
+                             "reason": " | ".join(part for part in (state.reason, state.waiting, hold_words.saved_words(state.words)) if part),
                              "holder": state.holder, "unit": identity.unit,
                              "showrunner": identity.showrunner,
                              "since": targets.start_text(state.since, zone), "until": targets.end_text(state.end, zone)})
@@ -274,7 +274,7 @@ class MacRoutes:
             # The user, 2026-11-15: a block is a build hold that a unit put on the Mac, so say so.
             text = f"build hold by {self.owner(state)} {targets.end_text(state.end, self.zone)}"
             detail = f" — {state.reason}" if state.reason else ""
-            return text + detail + " | " + hold_words.words_line(state.words)
+            return text + detail + hold_words.saved_words(state.words, prefix=" | ")
         fit = self.state_fit(mac)
         return fit.note if isinstance(fit, Allowed) else ""
 
@@ -302,7 +302,7 @@ class MacRoutes:
         state = mac.states[0]
         if isinstance(state, targets.Held):
             return Allowed(f"blocked by {self.owner(state)} {targets.end_text(state.end, self.zone)}"
-                           + " | " + hold_words.words_line(state.words))
+                           + hold_words.saved_words(state.words, prefix=" | "))
         if isinstance(state, targets.Unreachable):
             return Allowed("unreachable, " + state.reason)
         if isinstance(state, targets.SwitchedOff):

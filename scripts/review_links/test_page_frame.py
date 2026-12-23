@@ -1,8 +1,10 @@
 """The shared page status keeps state, age and request timing together."""
 from __future__ import annotations
 
+import contextlib
 import gzip
 import html
+import io
 import json
 import os
 import re
@@ -22,9 +24,9 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
-from scripts.review_links import accounts_page, change_page, list_page, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
+from scripts.review_links import accounts_page, change_page, list_page, new_item_dialog, page_frame, record_table, review_items, review_page, review_submissions, serve, staff_names
 from scripts.review_links.browser_test_support import (STATUS_PAGES, chrome_page_dom, firefox_probe_results,
-                                                       firefox_until_complete, status_configuration)
+                                                       firefox_until_complete, status_configuration, write_workflow_fixture)
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 PAGE_OWNER = staff.StaffRow(staff.StaffId("owner"), "showrunner", "Page owner", staff.STAFF_ROOT,
@@ -105,8 +107,8 @@ class PageStatusTests(unittest.TestCase):
                 self.assertEqual(page_frame.template(source, page.title(), page).count(page_frame.BUTTON_STATES), 1)
 
     def test_a_change_in_a_shared_part_changes_the_version_of_each_page(self) -> None:
-        from scripts.review_links import (accounts_page, alerts_page, change_browser, images,
-                                          list_page, new_item_dialog, page_version, review_page)
+        from scripts.review_links import (accounts_page, alerts_page, change_browser, images, list_page,
+                                          page_version, review_page, schedule_controls)
         pages: tuple[tuple[str, tuple[str, ...], str], ...] = (
             ("accounts", accounts_page.VERSION_PARTS, accounts_page.SCRIPT_VERSION),
             ("alerts", alerts_page.VERSION_PARTS, alerts_page.SCRIPT_VERSION),
@@ -120,7 +122,9 @@ class PageStatusTests(unittest.TestCase):
                   "New item PAGE_STATE_STYLE": new_item_dialog.PAGE_STATE_STYLE, "STYLE": page_frame.STYLE,
                   "REFRESH_SCRIPT": page_frame.REFRESH_SCRIPT, "HEADING_STYLE": page_frame.HEADING_STYLE,
                   "OWNER_STYLE": page_frame.OWNER_STYLE, "PAGE_SCRIPT_ERRORS": page_frame.PAGE_SCRIPT_ERRORS,
-                  "CONSOLE_DIALOG_ASSETS": page_frame.CONSOLE_DIALOG_ASSETS}
+                  "CONSOLE_DIALOG_ASSETS": page_frame.CONSOLE_DIALOG_ASSETS,
+                  "date and time SCRIPT": record_table.DATE_TIME_FIELDS_SCRIPT,
+                  "schedule ASSETS": schedule_controls.ASSETS}
         for name, part in shared.items():
             index = page_version.SHARED_PARTS.index(part)
             changed = (*page_version.SHARED_PARTS[:index], part + "//", *page_version.SHARED_PARTS[index + 1:])
@@ -132,6 +136,7 @@ class PageStatusTests(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "console.conf"
         _ = write_config_fixture(root / "review_links.conf")
+        write_workflow_fixture(root)
         _ = config.write_text("page.list.owner=owner\nowner.default=default\n", encoding="utf-8")
         document = root / "remote" / "production.md"
         live = staff.LiveDoc("natedev", document)
@@ -676,6 +681,39 @@ class PageStatusTests(unittest.TestCase):
 })();</script>'''.replace(b'MAIN_PAGE', reference)
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the status line dots.")
+    def test_status_dots_are_centered_and_never_start_a_line(self) -> None:
+        probe = rb'''<script>(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok)failures.push(message)};
+ try{
+  const banner=document.querySelector('[data-page-status]').cloneNode(true);
+  banner.removeAttribute('data-page-status');
+  const part=name=>banner.querySelector('[data-status-'+name+']');
+  part('word').textContent='Live';
+  for(const [name,text] of [['age','3 s ago'],['trip','round trip 0.12 s'],['render','render 0.42 s']]){
+   part(name).hidden=false;part(name).textContent=text;
+  }
+  document.body.replaceChildren(banner);
+  const parts=[...banner.children].filter(node=>!node.hidden && !node.matches('[data-status-announcement]'));
+  const dot=node=>getComputedStyle(node,'::after');
+  check(parts.length===4 && parts.slice(0,-1).every(node=>dot(node).content.includes('\xb7')),'a dot follows each part but the last');
+  check(['none','normal'].includes(dot(parts.at(-1)).content),'no dot follows the last part');
+  check(parts.every(node=>['none','normal'].includes(getComputedStyle(node,'::before').content)),'no part starts with a dot');
+  check(parts.slice(0,-1).every(node=>parseFloat(getComputedStyle(node).columnGap)+parseFloat(dot(node).marginLeft)===
+   parseFloat(dot(node).marginRight)),'each dot has the same space on both sides');
+  const textLeft=node=>{const range=document.createRange();range.selectNodeContents(node);return range.getBoundingClientRect().left;};
+  const lines=()=>new Set(parts.map(node=>Math.round(node.getBoundingClientRect().top))).size;
+  banner.style.width='900px';
+  check(lines()===1,'a wide line has one row');
+  banner.style.width='220px';
+  const left=banner.getBoundingClientRect().left;
+  const starts=parts.filter((node,index)=>index && node.getBoundingClientRect().top>parts[index-1].getBoundingClientRect().bottom-1);
+  check(starts.length>0 && starts.every(node=>Math.abs(textLeft(node)-left)<1),'a wrapped row starts with its text');
+ }catch(error){failures.push(String(error));}
+ await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();</script>'''
+        self.assertEqual(firefox_probe_results(long_open_row_page().replace(b'</body>', probe + b'</body>')), [[]])
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required to check the owner under a sticky status.")
     def test_late_or_failed_status_never_covers_the_owner(self) -> None:
         probe = b'''<script>
@@ -907,6 +945,14 @@ class PageStatusTests(unittest.TestCase):
             page = serve.owned_document(content, "accounts")
         self.assertIn(b'>accounts</span></span>', page)
         self.assertNotIn(b'data-owner-new', page)
+
+        with (patch.object(staff, "local_snapshot", return_value=rows),
+              patch.object(new_item_dialog, "user_zone", side_effect=FileNotFoundError("user_zone.conf is missing")),
+              patch.dict(os.environ, {"CONF_DIR": str(root)}), contextlib.redirect_stderr(io.StringIO()) as log):
+            page = serve.owned_document(content, "accounts")
+        self.assertIn(b'>accounts</span></span>', page)
+        self.assertIn(b'data-owner-new', page)
+        self.assertIn("user_zone.conf is missing", log.getvalue())
 
     def test_accounts_moves_and_faults_actions_sit_between_the_owner_and_new_item(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -1311,8 +1357,11 @@ def window_probe_results(documents: dict[str, bytes], start: str, browser: str, 
         try:
             if browser == 'firefox':
                 # The shared Firefox keeps the tab open until the probe posts its results.
-                if not firefox_until_complete(url, complete, window_size=(1440, 900), timeout=60):
-                    raise AssertionError('firefox did not report the window probe')
+                try:
+                    firefox_until_complete(url, complete, window_size=(1440, 900), timeout=60)
+                except AssertionError as error:
+                    error.add_note(f'Firefox did not report the window probe for {start}.')
+                    raise
             else:
                 # The module's Chrome returns after the load event, and /complete holds that event for the results.
                 _ = chrome_page_dom('google-chrome', url, (1440, 900))

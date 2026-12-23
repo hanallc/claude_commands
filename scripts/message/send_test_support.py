@@ -33,13 +33,13 @@ from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.hooks import conversation_pause
 from scripts.lib.stop_injection_test_support import stop_in_child
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.message import escalate, review_hold, send
 from scripts.message import failed_lookup
 from scripts.message.relay_test_support import write_relay_record
 from scripts.lib import names, operation_deadline, process_start, models_registry
 from scripts.lib.conf_fixture import write_session_retries_fixture
-from scripts.production import session_staff, staff, the_list, unit_lookup
+from scripts.production import fake_unit_host, session_staff, staff, the_list, unit_lookup
 from scripts.lib.test_names import fixture_names
 from scripts.message import rca
 from scripts.notify import pushover, review
@@ -55,10 +55,11 @@ from scripts.accounts import accounts
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message.repeat_guard_test_support import install_guard_test_budget, run_guard_in_process
-from scripts.production.staff_test_support import duty_holder_fixture, fixture_runtime_id, isolated_staff_file
+from scripts.production.staff_test_support import duty_holder_fixture, fixture_runtime_id, guard_message_paths, isolated_staff_file
 
 
 RELAY = send.relay
+REQUEST_UNREAD_DELIVERY = review_hold.request_unread_delivery
 
 
 def setUpModule() -> None:
@@ -278,6 +279,15 @@ def codex_batch_transcript(home: Path, thread: str, text: str) -> None:
     _ = path.write_text("".join(json.dumps(record) + "\n" for record in records))
 
 
+def daemon_environment(root: Path) -> dict[str, str]:
+    """Give the daemon tests a private client. A test can replace its launch arguments."""
+    home = root / ".codex2"
+    home.mkdir(exist_ok=True)
+    environment = {"HERDR_PROC": str(root / "daemon-proc"), "HERDR_PLATFORM": "linux"}
+    fake_unit_host.process(environment, 1234, 1, ["codex"], {"CODEX_HOME": str(home)})
+    return environment
+
+
 class RecipientStaffFixture:
     staff_rows: dict[str, staff.StaffRow] = {}
 
@@ -371,9 +381,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
             _ = self.enterContext(mock.patch.object(staff, reader, side_effect=read_membership))
         for identity in ("absent", "gone", "id-1", "id-2", "restarted", "remote-thread", "missing", "recipient"):
             self.staff_member(identity, identity)
-        directory = short_socket_directory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(self.enterContext(shared_socket_directory()))
         # No test opens a real rca.py case: it would write the machine's cases and message its owner.
         _ = self.enterContext(mock.patch.object(rca, "open_case", self.open_case))
         # Use a fake review for the waits clause.
@@ -400,7 +408,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         _ = self.enterContext(mock.patch.object(review_hold, "_timer_output", self.timer_output))
         _ = self.enterContext(mock.patch.object(review_hold, "start_reply_timer_check"))
         _ = self.enterContext(cast(AbstractContextManager[object], mock.patch.dict(os.environ, {
-            "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
+            **daemon_environment(self.root), "HOME": str(self.root), "XDG_STATE_HOME": str(self.root / "state"),
             "PATH": f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}",
             "SSH_RECORD": str(self.root / "ssh.jsonl"),
             "SSH_SNAPSHOT": roster.RosterSnapshot(self.recipient_roster([], [])).encode(),
@@ -414,6 +422,9 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
         )
         (self.root / "config").mkdir()
         _ = write_send_config(self.root / "config/send.conf", "")
+        _ = self.enterContext(guard_message_paths(self.root))
+        # Send tests exercise the real request in their own guarded inbox.
+        _ = self.enterContext(mock.patch.object(review_hold, "request_unread_delivery", REQUEST_UNREAD_DELIVERY))
         _ = self.enterContext(mock.patch.object(staff, "runtime_id", return_value=""))
         _ = self.enterContext(mock.patch.object(unit_lookup, "checked_conversation", side_effect=self.checked_recipient))
         _ = self.enterContext(mock.patch.object(unit_lookup, "current_claude_record", side_effect=self.current_fixture_record))
@@ -431,8 +442,10 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
                 return None
             name = next(arg.removeprefix("--unit=") for arg in command if arg.startswith("--unit="))
             start = next(i for i, arg in enumerate(command[1:], 1) if not arg.startswith("--"))
-            (self.root / f"{name}.timer").touch()
+            _ = (self.root / f"{name}.timer").write_text(" ".join(command))
             _ = (self.root / f"{name}.service").write_text(" ".join(command[start:]))
+            settings = [arg.removeprefix("--setenv=") for arg in command if arg.startswith("--setenv=")]
+            _ = (self.root / f"{name}.environment").write_text(" ".join(settings))
             return ""
         unit = self.root / command[-1]
         match command[2]:
@@ -442,9 +455,17 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
                 unit.unlink(missing_ok=True)
                 return ""
             case "show":
+                if unit.suffix == ".timer":
+                    return "ActiveState=active" if unit.is_file() else "ActiveState=inactive"
                 state = "active" if unit.with_suffix(".running").exists() else "inactive"
                 argv = unit.read_text() if unit.is_file() else ""
-                return f"ActiveState={state}\nExecStart={{ path=fixture ; argv[]={argv} ; ignore_errors=no }}\n"
+                timer = self.root / command[-2]
+                active = "active" if timer.is_file() else "inactive"
+                prefix = f"ActiveState={active}\n\n" if timer.suffix == ".timer" else ""
+                environment = unit.with_suffix(".environment")
+                settings = environment.read_text() if environment.exists() else ""
+                return (f"{prefix}ActiveState={state}\nEnvironment={settings}\n"
+                        f"ExecStart={{ path=fixture ; argv[]={argv} ; ignore_errors=no }}\n")
             case _:
                 raise AssertionError(command)
 
@@ -611,8 +632,11 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
               mock.patch.object(escalate, "typed"),
               mock.patch.object(conversation_pause, "is_showrunner_or_unit_director", return_value=False),
               mock.patch.object(review_hold, "_start_release") as launch,
+              # The real activity program outlives the hook and writes in the folder that the test removes.
+              mock.patch.object(os, "posix_spawnp") as activity,
               redirect_stdout(output)):
             main()
+            self.assertEqual(activity.call_count, 1 if trigger == "typed-prompt" else 0)
             launch.assert_called_once()
             command = cast(list[str], launch.call_args.args[0])
             self.assertEqual(command[-2:], ["release-legacy-review", session])

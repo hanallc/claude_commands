@@ -21,7 +21,7 @@ from scripts.build_queue import placement, queue_view, target_availability
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_wait import public_queue_text
 from scripts.build_targets import target_config, targets
-from scripts.build_targets.execution_transport import HanaGpuNextestTransport
+from scripts.build_targets.execution_transport import BoxTransport, HanaGpuNextestTransport
 from scripts.buildlog import machine_facts, repository, store
 from scripts.lib import conf, git_files
 from scripts.lint.memory_admit import gpu_test_repository, gpu_test_reservation, repository_run_owner, reserved_repository_runs
@@ -569,8 +569,9 @@ def aws_routes() -> AwsRoutes | ReadingState:
             continue
         try:
             transport = target_config.read_execution_transport(target)
-            if isinstance(transport, HanaGpuNextestTransport):
+            if isinstance(transport, BoxTransport):
                 aws.add(target.name)
+            if isinstance(transport, HanaGpuNextestTransport):
                 total = target_config.enabled_lane_limit(settings, target.name, "hana")
                 parent_lane_closed = isinstance(total, target_config.ClosedLane)
                 limit = (total if parent_lane_closed else
@@ -1118,10 +1119,6 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         owner = repository_run_owner(reservation)
         waiter = reservation.get("queue_waiter")
         word = gpu_test_repository(reservation)
-        key = lane_key(word)
-        if key in local_limits and reservation["step"] in records.REPOSITORY_GATE_STEPS:
-            # A lane counts its gate steps.
-            admitted_lanes.setdefault(owner, set()).add(key)
         if gpu_test_reservation(reservation, gpu):
             count_key = gpu.count_key(word)
             gpu_used[count_key] += 1
@@ -1191,7 +1188,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             gpu_word = word or (next(iter(gpu.repositories)) if len(gpu.repositories) == 1 else "")
             destination = hana_gpu_waits if target_config.lane_repository_name(gpu_word) == "hana" else local_waits
         elif (key := lane_key(word)) in row_lanes and (
-                step.step in records.REPOSITORY_GATE_STEPS or not isinstance(step.verify, records.NotVerifyCall)):
+                step.step in records.REPOSITORY_RUN_STEPS and not step.ci_runner
+                or not isinstance(step.verify, records.NotVerifyCall)):
             destination = rows[key].natedev.waits
         elif isinstance(reason, (records.BuildSpaceLow, records.BuildSpaceUnreadable)):
             destination = metric_waits.setdefault("disk", {})

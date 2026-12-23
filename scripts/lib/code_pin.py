@@ -69,6 +69,11 @@ def pin_before_move(checkout: Path) -> PinnedCode | None:
     """Pin the running code before a promotion moves the checkout that it imports from."""
     if checkout.resolve() != CODE_ROOT.resolve():
         return None
+    return pin_code()
+
+
+def pin_code() -> PinnedCode | None:
+    """Pin later imports of the package one time: a second call keeps the first pin."""
     return next((finder for finder in sys.meta_path if isinstance(finder, PinnedCode)), None) or pin_running_code()
 
 

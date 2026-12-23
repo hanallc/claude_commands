@@ -12,7 +12,7 @@ only when its supervisor process is on the caller's chain.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -32,6 +32,11 @@ RESERVATION_WORDS = re.compile(
     r"(^|[^a-z])(reserve|reserved|reservation|hold|holds|held|blocked|claim|claims|busy|showrunner|ruling)([^a-z]|$)")
 # Codex names its processes codex and codex-code-mode; a worker runs below them.
 CODEX_PROCESS_PREFIX = "codex"
+PROC_ROOT = Path("/proc")
+# The program of the editor Zed. Its task terminals start the commands of the user (List 6096).
+ZED_PROGRAM = Path.home() / ".local/zed.app/libexec/zed-editor"
+# The kernel adds this text when an update replaced the program file of a live process.
+REPLACED_PROGRAM = " (deleted)"
 # detached_runs sets this in the command environment of each detached run.
 DETACHED_RECORD_ENVIRONMENT = "UNIT_DETACHED_RECORD"
 # The nightly timer's service. A session process is never in its cgroup.
@@ -86,6 +91,26 @@ class _ProcessStat:
     name: str
     parent: int
     start: str
+    tty: int
+
+
+@dataclass(frozen=True)
+class UserTerminal:
+    """A terminal with a complete process chain and no agent."""
+
+
+type HoldCaller = staff.StaffRow | UserTerminal | NotProducer
+
+
+def user_terminal(lineage: Iterable[tuple[str, Mapping[str, str], bool]]) -> bool:
+    markers = {"CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "UNIT_RUN_DIR", "UNIT_SESSION_DIR",
+               "PLAN_DELEGATE_BOARD_DIR", "PLAN_DELEGATE_SESSION_DIR", DETACHED_RECORD_ENVIRONMENT}
+    terminal = False
+    for command, environment, attached in lineage:
+        if command == "claude" or command.startswith(CODEX_PROCESS_PREFIX) or any(environment.get(key) for key in markers):
+            return False
+        terminal |= attached
+    return terminal
 
 
 # Each placement request sends its command kind (List 2760).
@@ -117,6 +142,9 @@ def field_route(request: wire.PlacementRequest) -> target_config.StepRoute:
     """
     if request.identity.gate_targets is not None:
         return target_config.ANY_ELIGIBLE_TARGET
+    if request.constraints.command_kind == placement.HAND_MADE_KIND and isinstance(request.route, target_config.LocalRequired):
+        # hand_made sends a local route when its checks found that no other machine can take the run (L5798).
+        return request.route
     candidates = request.constraints.candidates
     if ("linux-only" in request.identity.facts and candidates
             and all(candidate.destination.provider == "local" for candidate in candidates)):
@@ -236,7 +264,7 @@ def _process_stat(proc: Path, pid: int) -> _ProcessStat | None:
         if not separator:
             return None
         words = fields.split()
-        return _ProcessStat(head.partition(b"(")[2].decode(errors="replace"), int(words[1]), words[19].decode("ascii"))
+        return _ProcessStat(head.partition(b"(")[2].decode(errors="replace"), int(words[1]), words[19].decode("ascii"), int(words[4]))
     except (OSError, ValueError, IndexError, UnicodeDecodeError):
         return None
 
@@ -265,18 +293,8 @@ def _role(row: staff.StaffRow | None, missing: str) -> CallerRole:
     return ProducerCaller(row.name)
 
 
-def _environment_value(proc: Path, pid: int, name: str) -> str:
-    try:
-        entries = (proc / str(pid) / "environ").read_bytes().split(b"\0")
-    except OSError:
-        return ""
-    prefix = f"{name}=".encode()
-    return next((entry[len(prefix):].decode(errors="replace") for entry in entries if entry.startswith(prefix)), "")
-
-
-def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> CallerRole:
-    """The staff row of the detached run whose supervisor is on this chain."""
-    path = next(filter(None, (_environment_value(proc, pid, DETACHED_RECORD_ENVIRONMENT) for pid in chain)), "")
+def _detached_role(path: str, chain: dict[int, str], owner: MemberReader) -> staff.StaffRow | NotProducer:
+    """Check the supervisor and the run folder before accepting the staff ID."""
     if not path:
         return NotProducer("no Claude session on its process chain")
     try:
@@ -290,7 +308,7 @@ def _detached_role(proc: Path, chain: dict[int, str], owner: MemberReader) -> Ca
     row = owner(record["staff_id"])
     if row is not None and not _in_own_run_folder(Path(path), row, owner):
         return NotProducer("a detached run whose record is not in the run folder of its staff row")
-    return _role(row, "a detached run with no staff row")
+    return row or NotProducer("a detached run with no staff row")
 
 
 def _in_own_run_folder(path: Path, row: staff.StaffRow, owner: MemberReader) -> bool:
@@ -328,34 +346,105 @@ def caller_role(pid: int, *, proc: Path, sessions: Path, member: MemberReader, o
     `member` reads a row by its current session; `owner` reads a row by its staff id.
     A caller that is not a producer also gets the Mac job fact of its cgroup (List 2602).
     """
-    role, _ = _walk(pid, proc=proc, sessions=sessions, member=member, owner=owner)
+    caller = _walk(pid, proc=proc, sessions=sessions, member=member, owner=owner)
+    role = caller if isinstance(caller, NotProducer) else _role(
+        caller if isinstance(caller, staff.StaffRow) else None, "no Claude session on its process chain")
     if isinstance(role, NotProducer) and (in_service(pid, proc=proc)
                                            or in_service(pid, proc=proc, cgroup=FOLDER_SWEEP_CGROUP)):
         return replace(role, mac_job=True)
     return role
 
 
-def _walk(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader
-          ) -> tuple[CallerRole, dict[int, str]]:
+def _walk(pid: int, *, proc: Path, sessions: Path, member: MemberReader, owner: MemberReader,
+          check_terminal: bool = False) -> HoldCaller:
     current = pid
     chain: dict[int, str] = {}
-    # The walk ends at init; the chain stops a parent loop in an unreadable or changing tree.
+    lineage: list[tuple[str, Mapping[str, str], bool]] = []
+    detached = ""
+    caller_environment_readable = True
+    codex_thread = ""
     while current > 1 and current not in chain:
         process = _process_stat(proc, current)
         if process is None:
-            return NotProducer("a process that is gone or unreadable"), chain
+            return NotProducer("a process that is gone or unreadable")
         chain[current] = process.start
-        if process.name.startswith(CODEX_PROCESS_PREFIX):
-            return NotProducer("a Codex worker"), chain
+        codex = process.name.startswith(CODEX_PROCESS_PREFIX)
+        if codex and not check_terminal:
+            return NotProducer("a Codex worker")
         try:
-            session = _session_id(sessions, current, process.start)
+            session = "" if codex else _session_id(sessions, current, process.start)
         except (OSError, ValueError) as error:
-            # A failed read refuses this caller only; the service keeps serving.
-            return NotProducer(f"unproved: the session registry is unreadable ({error})"), chain
+            return NotProducer(f"unproved: the session registry is unreadable ({error})")
         if session:
-            return _role(member(session), "a session with no staff row"), chain
+            return member(session) or NotProducer("a session with no staff row")
+        folder = proc / str(current)
+        try:
+            entries = (folder / "environ").read_bytes().decode(errors="replace").split("\0")
+        except OSError:
+            # A login process or the user manager can hide its environment.
+            entries = []
+            if current == pid:
+                caller_environment_readable = False
+        environment: dict[str, str] = {}
+        for entry in entries:
+            name, separator, value = entry.partition("=")
+            if separator:
+                environment[name] = value
+        if check_terminal:
+            codex_thread = codex_thread or environment.get("CODEX_THREAD_ID", "")
+            if codex:
+                row = member(codex_thread) if codex_thread else None
+                return row or NotProducer("a Codex worker")
+        detached = detached or environment.get(DETACHED_RECORD_ENVIRONMENT, "")
+        if check_terminal:
+            lineage.append((process.name, environment, process.tty != 0))
         current = process.parent
-    return _detached_role(proc, chain, owner), chain
+    if check_terminal and caller_environment_readable and current == 1 and user_terminal(lineage):
+        return UserTerminal()
+    return _detached_role(detached, chain, owner)
+
+
+def hold_caller(members: staff.StaffSnapshot, *, proc: Path = PROC_ROOT) -> HoldCaller:
+    """Use the actual caller. The audit command's --proc-root cannot select this tree."""
+    return _walk(os.getpid(), proc=proc, sessions=sessions_directory(), member=members.by_current_session,
+                 owner=lambda key: members.by_id(staff.StaffId(key)), check_terminal=True)
+
+
+def _agent_process(name: str) -> bool:
+    return name.startswith(("claude", CODEX_PROCESS_PREFIX))
+
+
+def below_editor(pid: int, *, proc: Path, sessions: Path, editor: Path) -> bool:
+    """A process above this one runs the editor program, with no agent between them. A doubt gives False.
+
+    The check reads the program file and not the name, so a program with the same name is not the editor.
+    It reads no variable: an editor that an agent opened keeps the variables of that agent.
+    """
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        process = _process_stat(proc, pid)
+        if process is None or _agent_process(process.name):
+            return False
+        try:
+            if _session_id(sessions, pid, process.start):
+                return False
+            program = os.readlink(proc / str(pid) / "exe")
+        except (OSError, ValueError):
+            return False
+        if program.removesuffix(REPLACED_PROGRAM) == str(editor):
+            return True
+        pid = process.parent
+    return False
+
+
+def user_command(pid: int, start: str, *, proc: Path, sessions: Path, editor: Path = ZED_PROGRAM) -> bool:
+    """The user started this command at a terminal with no agent above it, or in the editor. A doubt gives False."""
+    process = _process_stat(proc, pid)
+    if process is None or process.start != start:
+        return False
+    caller = _walk(pid, proc=proc, sessions=sessions, member=lambda _: None, owner=lambda _: None, check_terminal=True)
+    return isinstance(caller, UserTerminal) or below_editor(pid, proc=proc, sessions=sessions, editor=editor)
 
 
 def local_caller_role(pid: int, proc: Path) -> CallerRole:

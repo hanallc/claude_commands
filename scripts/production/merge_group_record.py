@@ -361,6 +361,11 @@ class GroupRecord:
                             tuple(member.row for member in self.members) if rows is None else rows)
 
     @property
+    def finished_rows(self) -> frozenset[Row]:
+        """The rows that need no more work: each one merged or went back, and its receipt is saved."""
+        return frozenset(member.row for member in self.members if member.completion_receipt)
+
+    @property
     def counts(self) -> Counts:
         return Counts(
             changes=len(self.members),
@@ -460,9 +465,9 @@ class GroupRecord:
         """Save the return of a row whose own files failed the push validation (group 52, Dec 13)."""
         return self._begin_return(row, log, detail, requested=False)
 
-    def begin_requested_return(self, row: Row, log: str) -> GroupRecord:
+    def begin_requested_return(self, row: Row, log: str, detail: str = "The land line asked the group to return this row.") -> GroupRecord:
         """Save the return that the land line asked for before reporting it (group 8, Dec 12)."""
-        return self._begin_return(row, log, "The land line asked the group to return this row.", requested=True)
+        return self._begin_return(row, log, detail, requested=True)
 
     def _begin_return(self, row: Row, log: str, detail: str, *, requested: bool,
                       **changes: Unpack[_Update]) -> GroupRecord:
@@ -479,6 +484,12 @@ class GroupRecord:
             if (current.row != entry.row or entry not in current.returns
                     or not entry.input_refusal or not entry.receipt):
                 raise ValueError("The group has no receipt for this input refusal.")
+            if entry.requested and any(m.row == entry.row and m.outcome == bisect.Outcome.HELD_WITH_ANCESTOR
+                                       for m in current.members):
+                current = replace(current, members=tuple(
+                    replace(m, outcome=bisect.Outcome.PENDING) if m.row == entry.row else m for m in current.members))
+                if plan is not None:
+                    plan = replace(plan, decided=tuple(d for d in plan.decided if d.row != entry.row.commit))
             updated = current._with_outcome(entry.row, bisect.Outcome.SENT_BACK,
                                             {"log": entry.log, "completion_receipt": entry.receipt})
             if plan is None:

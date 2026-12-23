@@ -102,7 +102,8 @@ accounts_quota_urgent_percent=2
 # whole: 1..
 accounts_quota_same_window_seconds=3600
 """, encoding="utf-8")
-        _ = (config / "accounts.conf").write_text("""# whole: 1..60
+        _ = (config / "accounts.conf").write_text(f"""notes_directory={self.root / 'notes'}
+# whole: 1..60
 group_stop_drain_seconds=10
 # whole: 1..
 rate.lookback_minutes=60
@@ -659,10 +660,10 @@ status.accounts.age_limit_seconds=45
         shell_environment: dict[str, str] = {}
         _, directory = shutdown_record.launch_folder(source, staff.local_snapshot())
         if family == "codex":
-            expected_permissions = ["-C", str(directory), "-c", 'projects={' + json.dumps(str(directory))
+            expected_permissions = ["--no-daemon", "-C", str(directory), "-c", 'projects={' + json.dumps(str(directory))
                                     + '={trust_level="trusted"}}']
             if role == "workers":
-                expected_permissions = ["--no-daemon", *expected_permissions, "--sandbox", "read-only",
+                expected_permissions = [*expected_permissions, "--sandbox", "read-only",
                                         "--ask-for-approval", "never", "-c", "notice.hide_rate_limit_model_nudge=true"]
         elif role == "workers":
             stop_command = shlex.join([str(SCRIPTS / "lib/py"), str(SCRIPTS / "herdr/turn_end.py")])
@@ -787,6 +788,7 @@ status.accounts.age_limit_seconds=45
             _ = patches.enter_context(patch.object(restart, "profile_switch_pane", return_value="pilot-pane"))
             verify_screen = patches.enter_context(patch.object(restart, "verify_live_pane_profile"))
             _ = patches.enter_context(patch.object(herdr, "prepare_session_environment", side_effect=prepare))
+            _ = patches.enter_context(patch.object(worker_panes, "codex_start_session"))
             _ = patches.enter_context(patch.object(worker_panes, "worker_run", return_value=self.root / "run"))
             preview = accounts.preview_move(scope, target, request)
             self.assertEqual((preview["eligible"], preview["account"]), (True, account.label), preview)

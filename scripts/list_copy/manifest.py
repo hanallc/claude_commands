@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from enum import Enum
 from fnmatch import translate
 from functools import cache
 from pathlib import Path, PurePosixPath
@@ -52,19 +53,29 @@ class EmptyCheckout:
     worktrees: tuple[tuple[str, Path], ...] = ()
 
 
+class PrivateStores(Enum):
+    ALL = "copy all stores for each run"
+
+
+@dataclass(frozen=True)
+class BaseSettings:
+    folder: Path
+    max_age_minutes: float
+    stores: tuple[Store, ...]
+
+
 @dataclass(frozen=True)
 class CopySettings:
     library_address: str
     library_timeout: float
     stores: tuple[Store, ...]
     checkouts: tuple[EmptyCheckout, ...] = ()
+    base: BaseSettings | PrivateStores = PrivateStores.ALL
 
 
 @dataclass(frozen=True)
 class ProofSettings:
-    """The staff that the scripted roles of the proof use, and the real places that the box must not reach."""
-    producer: str
-    member: str
+    """The places the box must not reach and the time limits for the proof."""
     ssh_target: str
     internet_address: str
     wait_seconds: float
@@ -73,8 +84,7 @@ class ProofSettings:
 
 def read_proof() -> ProofSettings:
     settings = conf.read(CONFIG)
-    return ProofSettings(settings.text("proof_producer"), settings.text("proof_member"),
-                         settings.text("proof_ssh_target"), settings.text("proof_internet_address"),
+    return ProofSettings(settings.text("proof_ssh_target"), settings.text("proof_internet_address"),
                          settings.number("proof_wait_seconds"), settings.number("proof_limit_seconds"))
 
 
@@ -92,21 +102,68 @@ def read_stores(settings: conf.ConfigRead) -> tuple[Store, ...]:
         excluded, only = f"leave_out.{name}", f"only.{name}"
         stores.append(Store(name, path, settings.words(excluded) if excluded in keys else (),
                             settings.words(only) if only in keys else ()))
+    return checked_stores(tuple(stores))
+
+
+def checked_stores(stores: tuple[Store, ...]) -> tuple[Store, ...]:
     for store in stores:
         for other in stores:
             if store is not other and other.path.is_relative_to(store.path):
                 raise ValueError(f"store {store.name} holds store {other.name}: keep one of them")
-    return tuple(stores)
+    return stores
+
+
+def with_productions(settings: CopySettings, staff_file: Path) -> CopySettings:
+    """Read the copied staff file and the local merge checkouts before the box starts."""
+    from scripts.agents import remote
+    from scripts.production import session_staff, staff
+    from scripts.production.development_roles import base_kind
+
+    snapshot = staff.decode_authority_snapshot(staff_file.read_text(encoding="utf-8"))
+    machine = remote.local_machine()
+    documents = {row.doc.path: Store(f"document_{row.id}", row.doc.path) for row in snapshot.all_rows
+                 if base_kind(row.kind) == "showrunner" and isinstance(row.doc, staff.LiveDoc) and row.doc.machine == machine}
+    worktrees: dict[Path, dict[Path, str]] = {checkout.path.resolve(): {} for checkout in settings.checkouts}
+    stores = list(settings.stores)
+    for path, document in documents.items():
+        if ".." in path.parts:
+            raise ValueError(f"invalid production document path: {path}")
+        if not path.is_file():
+            raise FileNotFoundError(f"store {document.name} is missing: {path}")
+        if not any(path == store.path or (path.is_relative_to(store.path)
+                   and store.holds(PurePosixPath(path.relative_to(store.path)))) for store in settings.stores):
+            stores.append(document)
+        merge = session_staff.production_merge_git(path, path.read_text(encoding="utf-8").splitlines())
+        if merge.folder == merge.repository:
+            continue
+        if merge.repository not in worktrees:
+            raise ValueError(f"{path}: no checkout row for the main checkout {merge.repository}")
+        worktrees[merge.repository][merge.folder] = merge.branch
+    checkouts = tuple(EmptyCheckout(main, tuple((branch, folder) for folder, branch in branches.items()))
+                      for main, branches in worktrees.items())
+    return replace(settings, stores=checked_stores(tuple(stores)), checkouts=checkouts)
 
 
 def read() -> CopySettings:
     """Read the settings of the copy."""
     settings = conf.read(CONFIG)
-    return CopySettings(settings.text("library_address"), settings.number("library_timeout_seconds"), read_stores(settings),
-                        tuple(_checkout(settings.words(key)) for key in settings.keys() if key.startswith(CHECKOUT_PREFIX)))
+    stores = read_stores(settings)
+    checkouts = tuple(_checkout(settings.words(key)) for key in settings.keys() if key.startswith(CHECKOUT_PREFIX))
+    names = set(settings.words("shared_copy.stores") if "shared_copy.stores" in settings.keys() else ())
+    base: BaseSettings | PrivateStores = PrivateStores.ALL
+    if names:
+        shared = tuple(store for store in stores if store.name in names)
+        if missing := names.difference(store.name for store in shared):
+            raise ValueError(f"shared_copy.stores: no store row for {', '.join(sorted(missing))}")
+        folder = Path(settings.text("shared_copy.folder")).expanduser()
+        if not folder.is_absolute() or ".." in folder.parts:
+            raise ValueError("shared_copy.folder: use an absolute path or a path with ~")
+        base = BaseSettings(folder, settings.number("shared_copy.max_age_minutes"), shared)
+    return CopySettings(settings.text("library_address"), settings.number("library_timeout_seconds"), stores,
+                        checkouts, base)
 
 
 def _checkout(words: tuple[str, ...]) -> EmptyCheckout:
-    pairs = (word.partition(":") for word in words[1:])
-    return EmptyCheckout(Path(words[0]).expanduser(),
-                         tuple((branch, Path(path).expanduser()) for branch, _, path in pairs))
+    if len(words) != 1:
+        raise ValueError("each checkout row must name one main checkout")
+    return EmptyCheckout(Path(words[0]).expanduser())

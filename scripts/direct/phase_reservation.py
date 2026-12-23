@@ -30,7 +30,9 @@ same checkpoint commit and leaves `reservation_released`. A style ticket's check
 releases the reservation from that worktree and clears the record. Released phases take no part in edit
 attribution or lost-record repair while their plan review finishes. A recorder-open phase with no
 state file and no berth mapping of its own was never enrolled, as FinalGate's `final` phase, and is
-no lost record. The hook opens ad hoc work for edits in a folder with no open work.
+no lost record. A mapping to a reservation of another folder is no lost record either, and `repair` refuses it.
+A phase that waits for its first edit takes no edit while it has such a mapping. The ad hoc work of the folder takes it.
+The hook opens ad hoc work for edits in a folder with no open work.
 The release of that work removes its folder. The hook reads the recorder's
 state in process. `progress_history.py finish-phase` clears an inactive state when the
 phase completes. `start-phase` restores a finished phase's enrolled state from the kept board answer and removes the release marker.
@@ -61,7 +63,9 @@ except FileNotFoundError:
 
 import argparse
 import json
+import mmap
 import os
+import pwd
 import shlex
 import subprocess
 import sys
@@ -81,8 +85,10 @@ from uuid import UUID, uuid4
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 from scripts.lib.patch_text import patch_paths as patch_paths
 from scripts.lib.atomic_file import AtomicDurabilityUnconfirmed, create_text_atomic, write_bytes_atomic, write_text_atomic
-from scripts.lib import berth_board, build_folders, copy_record, git_files, session_folder, unit_runs
+from scripts.lib import berth_board, berth_release, build_folders, copy_record, git_files, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT as BOUND_PHASE_ENVIRONMENT
+from scripts.lib.process_failure import failure_detail
+from scripts.lib.verify_script_pin import VerifyScriptPin, from_code_root
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.agents import worker_lifecycle
@@ -136,6 +142,8 @@ LEDGER_UNREADABLE = "ledger_unreadable"
 # Answers that let an edit through unchecked, as the engine's own edit hook does: an unenrolled
 # repository, and a ledger it cannot read (a scratch clone has none), since ledger loss fails open.
 FAILS_OPEN = frozenset({UNCONFIGURED, LEDGER_UNREADABLE})
+# A claim overlaps other holders, and the caller lets it record no order with them.
+ORDER_NEEDED = "order_needed"
 SESSION_ENVIRONMENT = BERTH_SESSION_ENV
 PHASE_BINDINGS = "berth-owner-bindings"
 INSTANCE_NAMES_DIR = "berth_instances"
@@ -146,6 +154,10 @@ LEFT_UNMAPPED = "left_unmapped"
 LEDGER_DIRECTORY = "cargo-berth"
 SESSION_MAP_FILE = "session-identities.json"
 JOURNAL_FILE = "journal.ndjson"
+# A phase keeps the last folder answer here.
+RESERVATION_FOLDER_FILE = "reservation_folder.json"
+# The journal events that set the folder of a reservation, with the field that names the folder.
+FOLDER_EVENTS = {"claim": "worktree_root", "relocate_worktree": "current_root", "rebind_worktree": "current_worktree_root"}
 # A check over a phase's whole files list took 77 s on 2026-10-29, against a ten-second ledger deadline.
 CHECK_TIMEOUT_SECONDS = 90
 
@@ -282,6 +294,95 @@ def _mapped_reservation(identities: dict[str, object], session_id: str) -> tuple
     return (reservation, run) if reservation and run else None
 
 
+class _KeptFolder(NamedTuple):
+    """The last folder answer of a phase, with the journal file and the position that the read reached."""
+
+    folder: str = ""
+    journal: str = ""
+    end: int = 0
+
+
+def _read_kept_folder(directory: Path, reservation: str) -> _KeptFolder:
+    try:
+        saved = _object(cast(object, json.loads((directory / RESERVATION_FOLDER_FILE).read_text(encoding="utf-8"))))
+    except (OSError, ValueError):
+        return _KeptFolder()
+    end = saved.get("end")
+    if saved.get("reservation_id") != reservation or not isinstance(end, int):
+        return _KeptFolder()
+    return _KeptFolder(_string(saved.get("folder")), _string(saved.get("journal")), end)
+
+
+def _keep_folder(directory: Path, reservation: str, kept: _KeptFolder) -> None:
+    # Without a kept answer the next edit reads the full journal again.
+    if _live_run_refusal(directory):
+        return
+    with suppress(OSError):
+        write_text_atomic(directory / RESERVATION_FOLDER_FILE,
+                          json.dumps({"reservation_id": reservation, **kept._asdict()}) + "\n")
+
+
+def _journal_folder(journal: mmap.mmap, reservation: str, start: int) -> str:
+    """The last folder that the events after `start` give the reservation. A damaged line gives none."""
+    name = json.dumps(reservation).encode("utf-8")
+    folder = ""
+    found = journal.find(name, start)
+    while found >= 0:
+        end = journal.find(b"\n", found)
+        end = end if end >= 0 else len(journal)
+        with suppress(ValueError):
+            event = _object(cast(object, json.loads(journal[journal.rfind(b"\n", 0, found) + 1:end])))
+            if _string(event.get("reservation_id")) == reservation:
+                folder = _string(event.get(FOLDER_EVENTS.get(_string(event.get("op")), ""))) or folder
+        found = journal.find(name, end)
+    return folder
+
+
+def _reservation_folder(root: Path, reservation: str, directory: Path) -> Path | None:
+    """Read the folder that holds a reservation from the berth journal. Return None if no event names it.
+
+    The edit hook calls this. The full board of a large repository takes too long there. The phase keeps the
+    answer, so the next read takes only the events that berth added. A later event changes the answer.
+    """
+    result = _git_common_directory(root)
+    if result.returncode != 0 or not reservation:
+        return None
+    kept = answer = _read_kept_folder(directory, reservation)
+    try:
+        with (Path(result.stdout.strip()) / LEDGER_DIRECTORY / JOURNAL_FILE).open("rb") as source:
+            status = os.fstat(source.fileno())
+            identity = f"{status.st_dev}:{status.st_ino}"
+            start = kept.end if kept.journal == identity and kept.end <= status.st_size else 0
+            # cargo-berth compaction puts a new journal file in place without the claims of expired reservations.
+            # The folder from an earlier file ends there. A folder from the board has no journal and stays.
+            earlier = "" if kept.journal not in ("", identity) else kept.folder
+            with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as journal:
+                folder = _journal_folder(journal, reservation, start)
+                answer = _KeptFolder(str(Path(folder).resolve()) if folder else earlier, identity,
+                                     journal.rfind(b"\n") + 1)
+    except (OSError, ValueError):
+        pass  # An unreadable or empty journal changes no kept answer.
+    if answer != kept and (answer.folder or kept.folder):
+        _keep_folder(directory, reservation, answer)
+    return Path(answer.folder) if answer.folder else None
+
+
+def _board_folder(root: Path, reservation: str, directory: Path) -> Path | None:
+    """Read the folder from the full board for a repair, and keep it for the edit hook."""
+    board = berth_board.read_board(root)
+    if isinstance(board, berth_board.BoardUnavailable):
+        return None
+    holder = next((entry.holder_worktree_root.resolve() for entry in board.reservations()
+                   if entry.reservation_id == reservation), None)
+    if holder is not None:
+        _keep_folder(directory, reservation, _KeptFolder(str(holder)))
+    return holder
+
+
+def _maps_another_folder(root: Path, reservation: str, directory: Path) -> bool:
+    return _reservation_folder(root, reservation, directory) not in (None, root.resolve())
+
+
 def _own_acquisition(answer: CheckAnswer, root: Path, phases: list[OpenPhase], session_id: str,
                     phase: OpenPhase) -> Acquisition | _UnownedAcquisition | None:
     """Identify this phase's acquisition or the reason it cannot record it.
@@ -410,9 +511,14 @@ def _held_acquisition(root: Path, phase: OpenPhase, phase_session: str) -> Acqui
 
 
 def _held_reservation(root: Path, phase: OpenPhase, phase_session: str) -> tuple[Acquisition, dict[str, object]] | None:
-    """The live reservation berth's session map already names for this phase, with the phase baseline."""
+    """The live reservation berth's session map already names for this phase, with the phase baseline.
+
+    A phase that has no reservation on record can still have the mapping of its earlier folder. It does not hold that one here."""
     mapped = session_reservation(root, phase_session)
     if mapped is None:
+        return None
+    if (read_state(phase.directory).get("kind") not in HOLDS_RESERVATION
+            and _maps_another_folder(root, mapped[0], phase.directory)):
         return None
     board = _reservation_board_data(root, mapped[0])
     if _object(board.get("lifecycle")).get("status") != ACTIVE:
@@ -424,20 +530,33 @@ def _held_reservation(root: Path, phase: OpenPhase, phase_session: str) -> tuple
     return (Acquisition(*mapped, baseline), board) if baseline else None
 
 
+def _refuse_unavailable_hold(phase: OpenPhase, held: Acquisition | None) -> None:
+    """Refuse a bound edit when the phase's recorded reservation is not the one that it holds."""
+    if os.environ.get(BOUND_PHASE_ENVIRONMENT) != "1":
+        return
+    state = read_state(phase.directory)
+    kind = state.get("kind")
+    if isinstance(kind, str) and kind in HOLDS_RESERVATION:
+        fields = _object(state.get(PENDING_FIELD if kind == PENDING else "active_phase_reservation"))
+        if (held is None or (held.reservation_id, held.coordination_run_id)
+                != (fields.get("reservation_id"), fields.get("coordination_run_id"))):
+            raise StateRefused(f"{phase.directory}: the held reservation is unavailable")
+
+
+def verify_phase_edit(root: Path, session_id: str, phase: OpenPhase) -> None:
+    """Raise the refusals of `check_phase_edit` that need no claim."""
+    key = _require_work_name(run_directory(phase.directory), session_id, phase.phase)
+    if os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
+        _refuse_unavailable_hold(phase, _held_acquisition(root, phase, key))
+
+
 def phase_check(root: Path, scopes: list[str], session_id: str, phase: OpenPhase | None, *,
                 exact: bool = False) -> CheckAnswer:
     """Check the edited paths under the stored work name."""
     berth_session = _require_work_name(run_directory(phase.directory), session_id, phase.phase) if phase is not None else session_id
     reservation = _held_reservation(root, phase, berth_session) if phase is not None else None
-    held = reservation[0] if reservation is not None else None
-    if phase is not None and os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1":
-        state = read_state(phase.directory)
-        kind = state.get("kind")
-        if isinstance(kind, str) and kind in HOLDS_RESERVATION:
-            fields = _object(state.get(PENDING_FIELD if kind == PENDING else "active_phase_reservation"))
-            if (held is None or (held.reservation_id, held.coordination_run_id)
-                    != (fields.get("reservation_id"), fields.get("coordination_run_id"))):
-                raise StateRefused(f"{phase.directory}: the held reservation is unavailable")
+    if phase is not None:
+        _refuse_unavailable_hold(phase, reservation[0] if reservation is not None else None)
     if reservation is not None and not exact:
         acquisition, board = reservation
         extent = _object(board.get("race_extent"))
@@ -455,7 +574,7 @@ def phase_check(root: Path, scopes: list[str], session_id: str, phase: OpenPhase
 
 def check_phase_edit(root: Path, scopes: list[str], session_id: str,
                      phase: OpenPhase, phases: list[OpenPhase], *, exact: bool = False,
-                     owner: staff.StaffRow | None = None) -> CheckAnswer:
+                     owner: staff.StaffRow | None = None, may_order: bool = True) -> CheckAnswer:
     """Keep the phase checkout fixed while the hook checks and records the edit."""
     with phase_lock(phase.directory):
         current = phase_worktree(phase.directory).root.resolve()
@@ -467,7 +586,7 @@ def check_phase_edit(root: Path, scopes: list[str], session_id: str,
             if os.environ.get(BOUND_PHASE_ENVIRONMENT) != "1" and key != os.environ.get(SESSION_ENVIRONMENT):
                 key = _start_work_name(phase, owner=owner, session_id=session_id)
             if _uses_explicit_claim(phase, key, owner) and _held_acquisition(root, phase, key) is None:
-                claimed = _claim_work(phase, scopes, session_id, owner=owner)
+                claimed = _claim_work(phase, scopes, session_id, owner=owner, may_order=may_order)
                 if claimed.status != CLEAR:
                     return claimed
         answer = phase_check(root, scopes, session_id, phase, exact=exact)
@@ -730,6 +849,7 @@ def bind_phase_handoff(fenced: staff.StaffRow, destination: staff.StaffId, opera
     path = _binding_path(Path(handoff["run"]), destination, generation)
     binding = PhaseOwnerBinding(member=fenced.id, native_session=destination, generation=generation,
                                 operation=operation, work=handoff)
+    require_installed_code(path)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     if not create_text_atomic(path, json.dumps(binding, sort_keys=True)) and _read_release_state(path) != binding:
         raise StateRefused(f"{destination}: the Berth owner binding belongs to another switch")
@@ -788,6 +908,7 @@ def _instance_name_directory(directory: Path, instance: str) -> Path:
 def _save_instance_name(directory: Path, instance: str, key: str) -> None:
     from scripts.berth import work_name
 
+    require_installed_code(directory)
     target = _instance_name_directory(directory, instance)
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     if (not create_text_atomic(target / work_name.WORK_NAME_FILE, key + "\n")
@@ -926,6 +1047,7 @@ def _adopt_session_level_files(session_dir: Path) -> None:
     target = phase_directory(session_dir, phase)
     if (target / STATE_FILE).exists():
         return
+    require_installed_code(session_dir)
     target.mkdir(parents=True, exist_ok=True)
     for name in (BASELINE_FILE, BASELINE_STATUS_FILE, STATE_FILE):
         if (session_dir / name).exists():
@@ -1197,19 +1319,28 @@ def enrolled_phases(phases: list[OpenPhase], root: Path, session_id: str) -> lis
     """The open phases that hold a state file or a berth mapping of their own.
 
     A phase with neither was never enrolled. A phase with a mapping but no state file
-    is a lost record, which `repair` restores."""
+    is a lost record, which `repair` restores. A mapping to a reservation of another folder
+    is no lost record of this folder. A phase that waits for its first edit with such a mapping
+    takes no edit here, because berth refuses its work name in this folder (List 6018)."""
     from scripts.berth import work_name
 
     enrolled: list[OpenPhase] = []
     for phase in phases:
-        if (phase.directory / STATE_FILE).is_file():
+        recorded = (phase.directory / STATE_FILE).is_file()
+        # attribute leaves out a phase of another folder, so read the journal only for this folder.
+        here = phase.worktree.root.resolve() == root.resolve()
+        if recorded and not (here and read_state(phase.directory).get("kind") == AWAITING_FIRST_TOUCH):
             enrolled.append(phase)
             continue
         key = phase_berth_session(run_directory(phase.directory), session_id, phase.phase)
         # Detect a lost legacy record before migration. Only a stored name can authorize an edit.
         if not key:
             key = work_name.legacy_work_name(session_id, phase_name(phase.directory))
-        if session_reservation(root, key) is not None:
+        mapped = session_reservation(root, key)
+        if mapped is None:
+            if recorded:
+                enrolled.append(phase)
+        elif not (here and _maps_another_folder(root, mapped[0], phase.directory)):
             enrolled.append(phase)
     return enrolled
 
@@ -1277,6 +1408,45 @@ def _recorded(state: dict[str, object]) -> str:
     return _string(held.get("reservation_id")) if _string(state.get("kind")) == ACTIVE else ""
 
 
+def _code_root() -> Path:
+    """The checkout of this code. A script pin gives the checkout that it is a copy of."""
+    root = Path(__file__).resolve().parents[2]
+    pin = from_code_root(root)
+    return pin.repository.resolve() if isinstance(pin, VerifyScriptPin) else root
+
+
+def _live_run_refusal(path: Path) -> str:
+    """Tell why this code must not write to the path, or give an empty text.
+
+    Only the installed code writes to a live run folder. Code from another worktree can hold a fault (List 6018).
+    """
+    root = _code_root()
+    installed = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude"
+    if root == installed.resolve():
+        return ""
+    run = session_folder.live_run(path)
+    # The closed copy puts a layer on the run folder, and the layer ends with the program.
+    if run is None or run.is_mount():
+        return ""
+    from scripts.list_copy.box import REAL_CODE
+
+    if root == REAL_CODE:
+        return ""
+    python = str(installed / "scripts/lib/py")
+    script = Path(sys.argv[0]).resolve()
+    command = (f"Run `{shlex.join([python, str(installed / script.relative_to(root)), *sys.argv[1:]])}`."
+               if script.is_file() and script.is_relative_to(root) else f"Run the program from {installed}.")
+    probe = shlex.join([python, str(installed / "scripts/direct/closed_copy.py"), "--session-dir", str(run)])
+    return (f"{run} is a live run folder, and the code in {root} must not write there. {command}"
+            + f" To test this code, use `{probe} --repo <repository> -- <program>`.")
+
+
+def require_installed_code(path: Path) -> None:
+    """Refuse a write to a live run folder by code that is not installed."""
+    if refusal := _live_run_refusal(path):
+        raise StateRefused(refusal)
+
+
 @contextmanager
 def phase_lock(phase_dir: Path) -> Generator[None]:
     """Hold the phase's one lock across a read of its state or baseline and the write that follows."""
@@ -1286,6 +1456,7 @@ def phase_lock(phase_dir: Path) -> Generator[None]:
 
 def _open_phase_lock(phase_dir: Path) -> TextIO:
     """Lock the phase folder. The release of an edit claim can remove the folder during the wait, so lock its new one."""
+    require_installed_code(phase_dir)
     path = phase_dir / (BASELINE_FILE + ".lock")
     while True:
         phase_dir.mkdir(parents=True, exist_ok=True)
@@ -1311,6 +1482,7 @@ def _remove_released_edit(directory: Path) -> None:
 
 def _write_state(phase_dir: Path, state: dict[str, object]) -> None:
     """Replace the phase's state file atomically."""
+    require_installed_code(phase_dir)
     phase_dir.mkdir(parents=True, exist_ok=True)
     write_text_atomic(phase_dir / STATE_FILE, json.dumps(state, separators=(",", ":")) + "\n")
 
@@ -1623,14 +1795,20 @@ def _active_state(phase: str, acquisition: Acquisition, *,
 
 
 def _berth(root: Path, *arguments: str, session_key: str = "") -> dict[str, object]:
-    """cargo-berth's JSON answer to the command; empty when it cannot run or answers no JSON."""
+    """Return the cargo-berth answer or the reason the command failed."""
     try:
         environment = {**os.environ, SESSION_ENVIRONMENT: session_key} if session_key else None
         result = subprocess.run(["cargo-berth", *arguments, "--json"], cwd=root, env=environment, capture_output=True, text=True,
                                 check=False, stdin=subprocess.DEVNULL, timeout=CHECK_TIMEOUT_SECONDS)
-        return _object(cast(object, json.loads(result.stdout)))
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return {}
+    except (OSError, subprocess.TimeoutExpired, UnicodeError) as error:
+        return {"message": str(error)}
+    try:
+        answer = _object(cast(object, json.loads(result.stdout)))
+    except ValueError:
+        answer = {}
+    if not _string(answer.get("message")) and (result.returncode or not answer):
+        answer["message"] = failure_detail(result)
+    return answer
 
 
 def _reservation_board_data(root: Path, reservation_id: str) -> dict[str, object]:
@@ -2116,13 +2294,10 @@ def release_claim(root: Path, reservation: str, name: str, *, keep_work: bool) -
     result = subprocess.run(["cargo-berth", "release", "--json", *options, "--", reservation], cwd=root,
                             env=environment, capture_output=True, text=True, check=False, stdin=subprocess.DEVNULL,
                             timeout=CHECK_TIMEOUT_SECONDS)
-    try:
-        reply = _object(cast(object, json.loads(result.stdout))) if result.stdout else {}
-    except ValueError:
-        reply = {}
-    status = _string(reply.get("status"))
-    if result.returncode == 0 and reply.get("reservations") == [reservation] and status in ("integrated", "released"):
-        return status
+    reply = berth_release.read_reply(result.stdout)
+    if (reply.get("reservations") == [reservation]
+            and berth_release.read_result(result.returncode, reply) is berth_release.ReleaseResult.ENDED):
+        return "integrated" if reply.get("status") == "integrated" else "released"
     raise StateRefused(_string(reply.get("message")) or result.stderr.strip() or "Berth did not confirm release")
 
 
@@ -2226,24 +2401,23 @@ def _release_holder(checkout: Path, reservation: str, discard: str) -> bool:
                                     timeout=CHECK_TIMEOUT_SECONDS)
         except (OSError, subprocess.SubprocessError) as error:
             raise StateRefused(f"reservation {reservation}: {error}") from error
-        try:
-            reply = _object(cast(object, json.loads(result.stdout)))
-        except ValueError:
-            reply = {}
+        reply = berth_release.read_reply(result.stdout)
+        outcome = berth_release.read_result(result.returncode, reply)
         status = _string(reply.get("status"))
         payload = _object(reply.get("payload"))
         data = _object(payload.get("data"))
-        if (result.returncode == 0 and reply.get("verb") == "release" and reply.get("reservations") == [reservation]
+        if (reply.get("verb") == "release" and reply.get("reservations") == [reservation]
                 and payload.get("kind") == "release" and data.get("reservation_id") == reservation):
             disposition = _object(data.get("disposition"))
-            if status == "integrated":
+            if outcome is berth_release.ReleaseResult.ENDED and status != "released":
                 return False
-            if status == "released" and data.get("status") in ("released", "already_settled"):
+            if outcome is berth_release.ReleaseResult.ENDED and data.get("status") in ("released", "already_settled"):
                 if disposition.get("kind") == "abandoned":
                     return True
                 if disposition.get("kind") in ("unchanged_scopes", "kept_on_branch", "retired_orphan"):
                     return False
-            if status == "outstanding" and discard and not options and _pending_integration(data):
+            if (outcome is berth_release.ReleaseResult.OPEN and status == "outstanding" and discard and not options
+                    and _pending_integration(data)):
                 options = ["--abandon", "--why", discard]
                 continue
         detail = _string(reply.get("message")) or result.stderr.strip() or status or "Berth did not confirm release"
@@ -2398,11 +2572,15 @@ def release_bound_checkpoint(owner: staff.StaffRow, phase: str, checkpoint: str,
         if not root.is_dir():
             root = repository or home or root
         commit = commit_id(root, pending.checkpoint_commit)
-        if commit != commit_id(root, checkpoint):
-            raise StateRefused(f"{directory}: the pending release names a different checkpoint")
-        merged_commit = commit_id(root, merged)
+        merged_checkpoint = commit_id(root, checkpoint)
         reservation = pending.reservation_id
         found = _lifecycle(root, reservation)
+        if commit != merged_checkpoint:
+            if _is_ancestor(root, merged_checkpoint, commit) and found.get("status") == ACTIVE:
+                # The phase recorded a later checkpoint. The merge of that checkpoint releases the reservation.
+                return ""
+            raise StateRefused(f"{directory}: the pending release names a different checkpoint")
+        merged_commit = commit_id(root, merged)
         if (not _checkpoint_matches(root, found, commit, merged_commit)
                 or (original != root and found.get("status") not in CHECKPOINT_RELEASED)):
             if original != root:
@@ -2738,6 +2916,11 @@ def _repair_record(session_dir: Path, phase: str, directory: Path, root: Path) -
                               "--phase", phase, "--repo", str(root)]))
             return 0
         return _repair_refused(session_dir, phase, root, "no live mapped reservation")
+    folder = _reservation_folder(root, mapped[0], directory) or _board_folder(root, mapped[0], directory)
+    if folder is not None and folder != root.resolve():
+        print(f"phase reservation: mapped reservation {mapped[0]} belongs to {folder}, not to {root}; record unchanged",
+              file=sys.stderr)
+        return 2
     try:
         baseline = (directory / BASELINE_FILE).read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
@@ -3170,7 +3353,7 @@ def _order_arguments(unit: str, phase: str, order: ClaimOrder) -> list[str]:
 def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) -> str:
     if not reservation:
         return ""
-    unit = _run_unit(phase.directory.parent.parent, staff.snapshot())
+    unit = _run_unit(run_directory(phase.directory), staff.snapshot())
     entries = _phase_files(phase)
     files = _file_arguments([entry for entry in entries if not entry.endswith("/")])
     command = shlex.join(["cargo-berth", "claim", "--reservation", reservation,
@@ -3185,7 +3368,12 @@ def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) ->
 
 
 def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
-                owner: staff.StaffRow | None = None, order: ClaimOrder | None = None) -> CheckAnswer:
+                owner: staff.StaffRow | None = None, order: ClaimOrder | None = None,
+                may_order: bool = True) -> CheckAnswer:
+    """Claim the scopes. When other holders overlap, record this work after each holder that `order` does not name.
+
+    Without `may_order`, an overlap records no claim and no order, and the answer is ORDER_NEEDED with the holders.
+    """
     root = phase.worktree.root
     run = run_directory(phase.directory)
     key = _require_work_name(run, session_id, phase.phase)
@@ -3219,6 +3407,8 @@ def _claim_work(phase: OpenPhase, scopes: list[str], session_id: str, *,
         holders = tuple(dict.fromkeys(berth_claim_id(value, "cargo-berth claim") for value in cast(list[object], blockers)))
     except StateRefused as error:
         return CheckAnswer("malformed", str(error), None)
+    if not may_order:
+        return CheckAnswer(ORDER_NEEDED, f"Overlapping holders are {', '.join(holders)}.", None)
     requested: ClaimOrder = order or {}
     if missing := set(requested).difference(holders):
         return CheckAnswer("claim_refused", f"The order names nonholders {', '.join(sorted(missing))}. "
@@ -3320,17 +3510,26 @@ def _run_claim(root: Path, key: str, baseline: str, command: list[str]) -> tuple
     return CheckAnswer(CLEAR, message, Acquisition(reservation, coordination_run, baseline), mapping), {}
 
 
+def _refuse_pending_release(directory: Path) -> None:
+    if (directory / RELEASED_FILE).is_file() and (directory / STATE_FILE).is_file():
+        raise StateRefused(f"{directory}: confirm the pending release before editing")
+
+
+def verify_adhoc_edit(run: Path, root: Path) -> None:
+    """Raise the refusal of `check_adhoc_edit` that needs no claim."""
+    _refuse_pending_release(_adhoc_edit_phase(run, root).directory)
+
+
 def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, *,
-                     owner: staff.StaffRow | None = None) -> CheckAnswer:
+                     owner: staff.StaffRow | None = None, may_order: bool = True) -> CheckAnswer:
     """Claim the first edit in a folder with no open work."""
     from scripts.berth import work_name
 
     phase = _adhoc_edit_phase(run, root)
     with phase_lock(phase.directory):
+        _refuse_pending_release(phase.directory)
         marker = phase.directory / RELEASED_FILE
         if marker.is_file():
-            if (phase.directory / STATE_FILE).is_file():
-                raise StateRefused(f"{phase.directory}: confirm the pending release before editing")
             (phase.directory / work_name.WORK_NAME_FILE).unlink(missing_ok=True)
             marker.unlink()
         if not read_state(phase.directory):
@@ -3356,13 +3555,19 @@ def check_adhoc_edit(run: Path, root: Path, scopes: list[str], session_id: str, 
                 raise
             _write_state(phase.directory, {"kind": AWAITING_FIRST_TOUCH, "phase": phase.phase})
         _ = _start_work_name(phase, owner=owner, session_id=session_id)
-        answer = _claim_work(phase, scopes, session_id, owner=owner)
+        # Name the files before the claim. If the caller ends after the claim, the release still knows them.
+        earlier = _read_phase_files(phase.directory)
+        files = dict.fromkeys([*earlier, *scopes])
+        write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
+        answer = _claim_work(phase, scopes, session_id, owner=owner, may_order=may_order)
         if answer.status == CLEAR:
             answer = phase_check(root, scopes, session_id, phase, exact=True)
         if answer.status == CLEAR:
             _ = _record_own_acquisition_locked(answer, root, [phase], session_id, phase)
-            files = dict.fromkeys([*_read_phase_files(phase.directory), *scopes])
-            write_text_atomic(phase.directory / FILES_FILE, "\n".join(files) + "\n")
+        elif earlier:
+            write_text_atomic(phase.directory / FILES_FILE, "\n".join(earlier) + "\n")
+        else:
+            (phase.directory / FILES_FILE).unlink()
         return answer
 
 
@@ -3390,8 +3595,19 @@ def _adhoc_files_are_clean(root: Path, directory: Path) -> bool:
     return True
 
 
+def _require_adhoc_head(root: Path, checkpoint: str) -> None:
+    head = commit_id(root, "HEAD")
+    if head != checkpoint:
+        raise StateRefused(f"{root}: checkpoint {checkpoint} is not HEAD. Use --commit with HEAD {head}.")
+
+
 def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
     """Release the unit's ad hoc work at the checkpoint in this checkout, and remove its folder."""
+    def read_board(reservation: str) -> tuple[dict[str, object], str]:
+        answer = _berth(root, "board", "--reservation", reservation)
+        data = _object(_object(answer.get("payload")).get("data"))
+        return _object(data.get("lifecycle")), _string(answer.get("message"))
+
     phase = _adhoc_edit_phase(run, root)
     path = phase.directory / STATE_FILE
     if not phase.directory.is_dir():
@@ -3415,21 +3631,19 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
                 return ""
             state = _active_state(phase.phase, held)
             kind = ACTIVE
-        if kind in (ACTIVE, PENDING):
-            fields = _object(state.get("active_phase_reservation" if kind == ACTIVE else PENDING_FIELD))
-            reservation = _string(fields.get("reservation_id"))
-            # Berth can end the reservation first: the unit's phase release, or a reconciliation.
-            # Its session map then drops the key, so the record only needs to end.
-            if reservation and _string(_lifecycle(root, reservation).get("status")) in RELEASED_LIFECYCLES:
-                _forget_released_work_name(phase.directory)
-                _remove_released_edit(phase.directory)
-                return reservation
+        fields = _object(state.get("active_phase_reservation" if kind == ACTIVE else PENDING_FIELD))
+        reservation = _string(fields.get("reservation_id"))
+        if not reservation or kind not in (ACTIVE, PENDING):
+            raise StateRefused(f"{path}: the ad hoc reservation is unavailable")
+        board, detail = read_board(reservation)
+        # Berth removes the session mapping when it releases the reservation.
+        if board.get("status") in RELEASED_LIFECYCLES:
+            _forget_released_work_name(phase.directory)
+            _remove_released_edit(phase.directory)
+            return reservation
+        _require_adhoc_head(root, checkpoint)
         if kind == ACTIVE:
-            fields = _object(state.get("active_phase_reservation"))
             _validate_acquisition_fields(path, fields)
-            reservation = _string(fields["reservation_id"])
-            if commit_id(root, "HEAD") != checkpoint:
-                raise StateRefused(f"{root}: HEAD does not match checkpoint {checkpoint}")
             if session_reservation(root, key) != (reservation, fields["coordination_run_id"]):
                 raise StateRefused(f"{path}: the ad hoc reservation mapping changed")
             if not _adhoc_files_are_clean(root, phase.directory):
@@ -3439,22 +3653,29 @@ def release_adhoc_edit(run: Path, root: Path, checkpoint: str) -> str:
             _write_state(phase.directory, pending_state)
             state = pending_state
         pending_release = _pending_release_record(path, state)
-        if (not isinstance(pending_release, PendingPhaseRelease) or pending_release.ticket
-                or pending_release.checkpoint_commit != checkpoint):
+        if not isinstance(pending_release, PendingPhaseRelease) or pending_release.ticket:
             raise StateRefused(f"{path}: the pending release names different work")
-        reservation = pending_release.reservation_id
-        board = _lifecycle(root, reservation)
+        saved = pending_release.checkpoint_commit
+        if saved != checkpoint and not _is_ancestor(root, saved, checkpoint):
+            raise StateRefused(f"{path}: HEAD {checkpoint} does not contain the saved checkpoint {saved}")
+        if kind == ACTIVE and board.get("status") == ACTIVE:
+            # Berth can release the reservation while we write the pending record.
+            board, detail = read_board(reservation)
         if board.get("status") == ACTIVE:
-            fields = _object(state.get(PENDING_FIELD))
-            if (commit_id(root, "HEAD") != checkpoint
-                    or session_reservation(root, key) != (reservation, fields.get("coordination_run_id"))):
-                raise StateRefused(f"{path}: HEAD or the ad hoc reservation mapping changed")
+            if kind == ACTIVE:
+                _require_adhoc_head(root, checkpoint)
+            if session_reservation(root, key) != (reservation, fields.get("coordination_run_id")):
+                raise StateRefused(f"{path}: the ad hoc reservation mapping changed")
             if kind == PENDING and not _adhoc_files_are_clean(root, phase.directory):
                 return ""
-            _ = _berth(root, "release", reservation, session_key=key)
-            board = _lifecycle(root, reservation)
-        if board.get("status") not in CHECKPOINT_RECORDED or board.get("protected_tip") != checkpoint:
-            raise StateRefused(f"{path}: Berth did not confirm the release of {reservation} at {checkpoint}")
+            answer = _berth(root, "release", reservation, session_key=key)
+            board, detail = read_board(reservation)
+            release_message = _string(answer.get("message"))
+            if release_message:
+                detail = f"{release_message}. {detail}" if detail and not board else release_message
+        if board.get("status") not in RELEASED_LIFECYCLES and not _checkpoint_matches(root, board, saved, checkpoint):
+            raise StateRefused(f"{path}: Berth did not confirm the release of {reservation} at {checkpoint}: "
+                               + (detail or "no confirmation"))
         _forget_released_work_name(phase.directory)
         _remove_released_edit(phase.directory)
         return reservation
@@ -3755,6 +3976,12 @@ def main(argv: list[str]) -> int:
     _ = release.add_argument("--phase", required=True)
     args = parser.parse_args(argv)
     command = cast(str, args.command)
+    if command != "migrate-work-names" and command != "release-checkpoint":
+        try:
+            require_installed_code(Path(cast(str, args.session_dir)))
+        except StateRefused as refused:
+            print(f"phase_reservation: {refused}", file=sys.stderr)
+            return 2
     if command == "release-checkpoint":
         try:
             owner = staff.local_snapshot().by_current_session(staff.caller_identity())
@@ -3762,7 +3989,7 @@ def main(argv: list[str]) -> int:
                 raise StateRefused("the bound checkpoint owner is unavailable")
             commit = cast(str, args.commit)
             reservation = release_bound_checkpoint(owner, cast(str, args.phase), commit, commit)
-            print(f"released reservation {reservation}" if reservation else "no pending bound reservation")
+            print(f"released reservation {reservation}" if reservation else "no bound reservation released")
             return 0
         except (OSError, StateRefused) as refused:
             print(f"phase_reservation: {refused}", file=sys.stderr)

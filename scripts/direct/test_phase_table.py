@@ -25,7 +25,7 @@ from scripts.direct import phase_table
 from scripts.message import sessions
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import fake_showrunner, fake_unit_host, session_staff, showrunners, staff
 from scripts.production.staff_test_support import (
@@ -428,7 +428,7 @@ class PhaseTableTests(unittest.TestCase):
         pid = self.live_unit_pid
         fake_unit_host.place_process(self.environment(), pid, "w1:p1")
         self.live_record_number += 1
-        socket_path = Path(self.enterContext(short_socket_directory())) / f"live-{self.live_record_number}.sock"
+        socket_path = Path(self.enterContext(shared_socket_directory())) / f"live-{self.live_record_number}.sock"
         held = socket.socket(socket.AF_UNIX)
         held.bind(str(socket_path))
         self.addCleanup(held.close)
@@ -2822,6 +2822,20 @@ class PhaseTableTests(unittest.TestCase):
         text = note.read_text(encoding="utf-8")
         self.assertIn(f"unit: {unit.id}\n", text)
         self.assertIn(f"\n# {unit.name}\n", text)
+
+    def test_refresh_finds_the_unit_by_its_outside_plan(self) -> None:
+        self.plan = self.root / "outside.md"
+        self.write_plan(plan_text("# Delivery plan", "### Phase 1 — Outside work  · status: todo"))
+        self.write_state(None)
+        document = self.write_production()
+        _ = recorded_unit("show", "table", self.working_dir, document, plan=str(self.plan))
+        self.write_showrunner()
+        self.mark_unit("table")
+        result = self.run_refresh()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Outside work", (self.vault_root / "show" / "table.md").read_text())
+        _ = recorded_unit("show", "second", self.root / "second", document, plan=str(self.plan))
+        self.assertIsInstance(phase_table.plan_member(self.plan.resolve()), session_staff.NoSuchMember)
 
     def test_refresh_with_no_open_phase_writes_done_count_and_body_heading(self) -> None:
         self.write_production_plan()

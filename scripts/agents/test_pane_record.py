@@ -23,12 +23,12 @@ from unittest import mock
 from scripts.agents import pane_record
 from scripts.lib.models_registry import LaunchModelConfiguration, LaunchSettings
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file
 from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr.test_herdr import ClaudeForegroundSocket, codex_foreground_cases, native_process_commands
-from scripts.message import sessions
+from scripts.message import codex_daemon, sessions
 from scripts.message import sessions as runtime_sessions
 from scripts.agents.test_pane_record_recovery import FakeClient
 from scripts.whoami import account  # noqa: E402  Imported before a test sets the platform to the Mac: urllib checks it on import.
@@ -142,7 +142,7 @@ class PaneRecordTests(unittest.TestCase):
             return subprocess.run(command, input=payload, env=environment,
                                   capture_output=True, text=True, check=False, timeout=60)
 
-        with (short_socket_directory("h-") as config, socket.socket(socket.AF_UNIX) as listener,
+        with (shared_socket_directory() as config, socket.socket(socket.AF_UNIX) as listener,
               ThreadPoolExecutor(max_workers=1) as executor):
             environment["XDG_CONFIG_HOME"] = config
             session = environment["HERDR_SESSION"]
@@ -317,11 +317,18 @@ class PaneRecordTests(unittest.TestCase):
         arguments = ["codex"] if kind == "codex" else ["claude", "-n", "claude-name", "--model", "opus"]
         client.process_info = {"foreground_processes": [{"pid": 4242, "argv": arguments, "cwd": str(self.root)}]}
         foreground_test_support.write_argv(process.parent, 4242, arguments)
+        loaded: list[codex_daemon.DaemonSession] = []
+        if kind == "codex" and rows:
+            if not (process / "cwd").is_symlink():
+                (process / "cwd").symlink_to(self.root)
+            loaded.append(codex_daemon.DaemonSession(fixture_runtime_id("pane-record-codex"), str(self.root),
+                                                     "idle", user_thread=True))
         output = io.StringIO()
         with (mock.patch.dict(os.environ, {"HOME": str(self.root), "HERDR_PROC": str(process.parent),
                                           "HERDR_PLATFORM": "linux", "NOTIFIER_SESSIONS_DIR": str(registry)}),
               mock.patch.object(pane_record, "PROC", process.parent),
               mock.patch.object(pane_record, "RECORD_DIR", self.records),
+              mock.patch.object(codex_daemon, "loaded_sessions", return_value=loaded),
               native_process_commands(4242),
               mock.patch.object(runtime_sessions, "process_start", side_effect=generations if kind == "claude" else None,
                                 return_value="fixture-start"),

@@ -42,13 +42,13 @@ __STEP_TIP_STYLE__
   .tip[data-held-count] :is(dt, dd) { white-space: normal; overflow-wrap: anywhere; }
 }
 :where(.page-status) { position: relative; }
-.page-status { --measure-width: 7.75rem; padding-inline-end: calc(var(--measure-width) + 8px); }
+.page-status:has(#measure-now:not([hidden])) { --measure-width: 7.75rem; padding-inline-end: calc(var(--measure-width) + 8px); }
 .page-status > span[data-status-reason] { white-space: normal; overflow-wrap: anywhere; }
-#measure-now { position: absolute; inset-inline-end: 0; top: 50%; transform: translateY(-50%);
+#measure-now { position: absolute; inset-inline-end: 0; top: calc(0.75em + 1px); transform: translateY(-50%);
   display: inline-flex; align-items: center; justify-content: center; gap: 6px;
   inline-size: var(--measure-width); padding: 1px 6px; white-space: nowrap;
   font: inherit; line-height: 1; font-weight: 600;
-  border: 1px solid var(--line); border-radius: 4px; background: var(--card); color: var(--ink); cursor: pointer; }
+  border: 1px solid var(--ink-3); border-radius: 4px; background: var(--card); color: var(--ink); cursor: pointer; }
 #measure-now[hidden] { display: none; }
 #measure-now svg { width: 16px; height: 16px; }
 #measure-now:focus-visible { color: var(--accent); }
@@ -58,10 +58,10 @@ __STEP_TIP_STYLE__
 @media (prefers-reduced-motion: no-preference) {
   #measure-now[aria-busy="true"] svg { animation: measure-spin 1.2s linear infinite; }
 }
-.report-fault { margin: 0 0 16px; border-inline-start: 3px solid var(--error); padding: 13px 16px; }
+.report-note { margin: 0 0 16px; padding: 13px 16px; }
 .report-fault h2 { color: var(--error); }
-.report-fault p { margin: 4px 0; color: var(--ink-2); }
-.report-fault ol { margin: 8px 0 0; padding-inline-start: 1.4em; }
+.report-note p { margin: 7px 0 0; color: var(--ink-2); }
+.report-fault ol { margin: 8px 0 0; padding-inline-start: 0; list-style-position: inside; }
 h2 { font-size: 1.05rem; margin: 0; }
 h2 .path { font-size: 0.86rem; font-weight: 400; color: var(--ink-3); margin-left: 6px; }
 /* A card title with a definition: the info mark shows that a hover tells what the card holds. */
@@ -72,24 +72,28 @@ h2 .about svg { width: 15px; height: 15px; }
 .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 0 0 16px; align-items: start; }
 #drives { grid-template-columns: repeat(auto-fit, minmax(min(100%, 35rem), 1fr)); }
 #cards { grid-template-columns: minmax(0, 1fr); }
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 18px 14px; min-width: 0; container-type: inline-size; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 18px 14px; min-width: 0; container-type: inline-size; }
 .head { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 12px; flex-wrap: wrap; }
 .free { font-size: 1.05rem; font-weight: 600; }
 .free small { font-weight: 400; color: var(--ink-2); font-size: 0.86rem; }
-.bar { position: relative; height: 12px; border-radius: 6px; background: var(--track); margin: 12px 0 6px; }
+.bar { isolation: isolate; position: relative; height: 12px; border-radius: 6px; background: var(--track); margin: 12px 0 6px; }
+.bar::after, .walk .span::after { content: ""; position: absolute; inset: 0; border-radius: inherit; border: 1px solid var(--ink-3); }
 .bar .used { position: absolute; inset: 0 auto 0 0; border-radius: 6px; background: var(--accent); }
-.bar .floor { position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--floor); border-radius: 1px; }
+.bar .floor { z-index: 1; position: absolute; top: -4px; bottom: -4px; width: 2px; background: var(--floor); border-radius: 1px; }
 .note { color: var(--ink-2); font-size: 0.84rem; margin: 0 0 12px; }
+.card > :is(.note, .root-state):last-child { margin-bottom: 0; }
 .note .mark { display: inline-block; width: 2px; height: 11px; background: var(--floor); margin: 0 6px -1px 0; }
-.limit { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; font-size: 0.86rem; color: var(--ink-2); margin: 0 0 6px; }
-.limit .range { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 220px; }
-.limit input { flex: 1; min-width: 60px; accent-color: var(--accent); }
+.limit { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; font-size: 0.86rem; color: var(--ink-2); margin: 0 0 6px; }
+.limit .range { display: flex; align-items: baseline; gap: 10px; flex: 1; min-width: 220px; }
+.limit input { align-self: center; flex: 1; min-width: 60px; accent-color: var(--accent); }
 /* Fixed widths keep the slider the same width while its value text changes during a drag. */
 .limit output { width: 72px; flex: none; white-space: nowrap; text-align: right; color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
-.limit .end.low { text-align: right; }
-.limit .end { min-width: 52px; flex: none; white-space: nowrap; color: var(--ink-3); font-size: 0.78rem; font-variant-numeric: tabular-nums; }
+.limit .end.high { min-width: 52px; }
+.limit .end { flex: none; white-space: nowrap; color: var(--ink-3); font-size: 0.78rem; font-variant-numeric: tabular-nums; }
 table { border-collapse: collapse; width: 100%; font-size: 0.86rem; table-layout: fixed; }
 th, td { text-align: left; padding: 5px 0 5px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+tbody tr:last-child td { border-bottom: 0; padding-bottom: 0; }
+.card [data-empty-result] td.empty-result-cell { padding-bottom: 0; }
 th:first-child, td:first-child { padding-left: 0; }
 th { color: var(--ink-2); font-weight: 600; }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
@@ -98,56 +102,82 @@ td.dim, .dim { color: var(--ink-3); }
 tbody tr:not([aria-expanded]):hover td { background: var(--hover); }
 [aria-expanded]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .sessions col.who { width: 200px; }
-.session-age-mobile { display: none; }
+.mobile-age { display: none; }
 .sessions col.size { width: 132px; } .sessions col.share { width: 14%; } .sessions col.state { width: 96px; }
 .sessions .held .line { display: flex; gap: 10px; }
 .sessions .held .names { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sessions .held .count { flex: none; color: var(--ink-3); font-variant-numeric: tabular-nums; }
-.share i { display: block; height: 8px; min-width: 2px; border-radius: 3px; background: var(--accent); opacity: 0.7; }
+.share i { display: block; height: 8px; min-width: 2px; border-radius: 3px; background: var(--accent); }
 .tag { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 0.76rem; line-height: 18px; border: 1px solid var(--line); color: var(--ink-2); margin-right: 6px; }
 .tag.run { border-color: transparent; background: color-mix(in srgb, var(--room) 22%, transparent); color: var(--ink); }
 .tag.go { border-color: color-mix(in srgb, var(--floor) 60%, transparent); color: var(--floor); }
-.tree col.size { width: 126px; } .tree col.pct { width: 76px; }
-.tree col.age, .sessions col.age { width: 166px; }
+.tree col.size { width: 7.875rem; } .tree col.pct { width: 4.75rem; }
+.tree col.age { width: 10.375rem; }
+.sessions col.age { width: 166px; }
 .tree col.walk { width: 15%; }
+.tree td:not(.map) { vertical-align: baseline; }
 .tree :is(th, td):not(:first-child) { padding-inline-start: 8px; }
+.tree tr > :nth-child(3), .sessions .sample-age { padding-inline-start: 16px; }
+.folder-name { padding-left: calc(14px + var(--depth) * 16px); text-indent: -14px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  white-space: normal; overflow-wrap: anywhere; overflow: hidden; }
+#drives .head:not(:has(+ .bar)) { margin-bottom: 8px; }
 .root-state { margin: 0 0 8px; color: var(--ink-2); font-size: 0.86rem; overflow-wrap: anywhere; }
 .tree tr[aria-expanded] > td { cursor: pointer; }
 .twist { display: inline-flex; width: 14px; text-indent: 0; color: var(--ink-3); vertical-align: -2px; }
 .twist svg { width: 14px; height: 14px; }
 tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
-.walk { position: relative; height: 10px; }
-.walk .span { position: absolute; top: 0; bottom: 0; background: var(--track); border-radius: 3px; }
+.walk { isolation: isolate; position: relative; height: 10px; }
+.walk .span { position: absolute; top: 0; bottom: 0; min-width: 4px; background: var(--track); border-radius: 3px; }
+.walk .span::after { z-index: 1; }
 .walk .span.inner { background: var(--band); }
-.walk .seg { position: absolute; top: 1px; bottom: 1px; min-width: 2px; border-radius: 3px; background: var(--accent); opacity: 0.7; }
-.walk .seg.other { background: var(--ink-3); opacity: 0.45; }
+.walk .seg { position: absolute; top: 1px; bottom: 1px; min-width: 2px; border-radius: 3px; background: var(--accent); }
+.walk .seg.other { background: var(--ink-3); }
+:root[data-theme="contrast"] .walk .seg { background: var(--ink); }
+:root[data-theme="contrast"] .walk .seg.other { background: var(--ink-2); }
 .problem { color: var(--ink-2); font-size: 0.86rem; margin: 12px 0 0; }
 @media (max-width: 900px) { .grid { grid-template-columns: minmax(0, 1fr); } }
-@container (max-width: 620px) {
-  .tree col.walk { width: 12%; }
+@container (max-width: 38.75rem) {
+  .tree :is(.pct, .map, col.walk) { display: none; }
 }
-@media (max-width: 900px) {
-  .tree td:first-child { white-space: normal; overflow-wrap: anywhere; }
-}
-@container (max-width: 400px) {
-  .tree col.size { width: 94px; } .tree col.age { width: 86px; } .tree col.pct { width: 0; }
-  .tree .pct { display: none; }
+@container (max-width: 51.25rem) {
+  .tree col.size { width: 5.75rem; }
+  .tree col.age { width: 10.25rem; }
+  .tree col.walk { width: 6%; }
   .tree :is(td, th) { white-space: normal; }
+  .tree td.unread { font-size: 0.78rem; }
+  .sessions, .sessions :is(thead, tbody) { display: block; }
+  .sessions colgroup, .sessions th:nth-child(n+3), .sessions td.share, .sessions td.sample-age,
+  .sessions td:empty, .sessions .held:not(:has(.line)) { display: none; }
+  .sessions tr[role="row"] {
+    display: grid; grid-template-columns: minmax(min-content, 1fr) auto; gap: 2px 8px;
+    padding: 5px 0; border-bottom: 1px solid var(--line);
+  }
+  .sessions tbody tr:last-child { padding-bottom: 0; border-bottom: 0; }
+  .sessions tr[role="row"] > :is(th, td) {
+    padding: 0; border: 0; overflow: visible; white-space: normal; overflow-wrap: anywhere;
+  }
+  .sessions .path ~ td:last-child {
+    grid-area: 2 / 1 / auto / -1; display: flex; flex-wrap: wrap; align-items: start; gap: 2px 8px;
+  }
+  .sessions .mobile-age { display: block; margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; }
+  .sessions .mobile-age:empty { display: none; }
+  .sessions .tag { line-height: max(18px, 1.2em); }
+  .sessions .held { grid-column: 1 / -1; }
+  .sessions .held .names::before { content: "Held folders "; color: var(--ink-3); }
+  .sessions .held .names { overflow: visible; }
 }
+@media (width > 560px) { .folder-name wbr { display: none; } }
 @media (max-width: 560px) {
-  .card { padding: 14px 12px 10px; }
+  .card { padding: 6px 12px 10px; }
   .limit .range { flex-basis: 100%; min-width: 0; flex-wrap: wrap; gap: 4px 10px; }
-  .limit output { margin-inline-start: auto; }
-  .sessions td.n { white-space: normal; }
-  .sessions col.age { width: 0; }
-  .sessions .sample-age { display: none; }
-  .session-age-mobile { display: block; }
-  .sessions col.who { width: 24%; }
-  .sessions col.size { width: 64px; } .sessions col.share { width: 0; } .sessions col.state { width: 72px; }
-  .sessions .held .line { gap: 6px; }
-  .sessions .share { display: none; }
-  .sessions th { white-space: normal; }
-  .sessions :is(th, td):not(:first-child) { padding-left: 6px; }
+  .limit output { margin-inline-start: auto; width: max(72px, 5.5em); }
+  .folder-name { display: block; position: relative; text-indent: 0; -webkit-line-clamp: unset;
+    padding-left: calc(14px + min(var(--depth) * 16px, 48px)); white-space: pre-wrap; }
+  .tree col.size { width: min(7.5rem, 38cqi); }
+  .tree td.n { overflow-wrap: anywhere; }
+  .twist { position: absolute; margin-left: -14px; top: 0; height: 1.5em; align-items: center; }
+  .tree col.age, .tree .sample-age { display: none; }
+  .tree .mobile-age { display: block; }
 }
 </style>
 </head>
@@ -155,13 +185,19 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
 <main>
   __PAGE_TITLE__
   <p class="action-failure" id="measure-failure" role="alert" hidden></p>
-  <section class="card report-fault" id="disks-repair" aria-labelledby="report-fault-title" hidden>
-    <h2 id="report-fault-title">Size report missing on __REPORT_HOST__</h2>
-    <p>Disks cannot read a valid report. Disks keeps the last folder sizes when available.</p>
+  <section class="card report-note" id="disks-not-on" aria-labelledby="report-not-on-title" hidden>
+    <h2 id="report-not-on-title">Folder sizes are not on yet</h2>
+    <p>The program that measures folder sizes is not installed as a service on __REPORT_HOST__.</p>
+    <p>This is not a fault. You have nothing to repair.</p>
+    <p>The drive totals are correct. Folder sizes below, if any, come from an earlier measure.</p>
+  </section>
+  <section class="card report-note report-fault" id="disks-repair" aria-labelledby="report-fault-title" hidden>
+    <h2 id="report-fault-title">Cannot read the size report on __REPORT_HOST__</h2>
+    <p>This page shows the last folder sizes, if there are any.</p>
     <ol>
       <li>Check cargo-tonnage.service and its journal on __REPORT_HOST__.</li>
       <li>Correct the error in the journal and restart the service.</li>
-      <li>Check that the service writes a fresh version 2 report.</li>
+      <li>Check that the service writes a new report.</li>
     </ol>
   </section>
   <div class="grid" id="drives"></div>
@@ -355,6 +391,11 @@ function esc(text) {
   return String(text).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
 }
 
+function sizeAndAge(sample, measuredAt, style = "") {
+  const age = sampleAge(measuredAt);
+  return `<td class="n${style}">${sample}<span class="dim mobile-age">${age}</span></td><td class="dim sample-age">${age}</td>`;
+}
+
 function sessionSize(row) {
   if (row.size == null) return "—";
   return row.measured_at === null ? "not measured yet" : size(row.size);
@@ -386,10 +427,14 @@ function sessionRows(report, {shown, smaller}) {
   };
   const state = row => row.state === "ended" ? '<span class="tag go">ended</span>'
     : `<span class="dim">${row.state === "running" ? "running" : "—"}</span>`;
-  const sessionRow = row => `<tr data-tip="session:${esc(row.name)}"><td class="path">${stepTip.staffName(row.name)}</td><td class="n">${sessionSize(row)}`
-    + `<span class="dim session-age-mobile">${sampleAge(row.measured_at)}</span></td><td class="dim sample-age">${sampleAge(row.measured_at)}</td><td class="share">${row.size && largest ? `<i style="width:${(100 * row.size / largest).toFixed(1)}%"></i>` : ""}</td>`
-    + `<td class="held">${held(row)}</td><td>${state(row)}</td></tr>`;
-  const rest = smaller.length ? `<tr data-tip="smaller:sessions"><td class="dim">${smaller.length} smaller</td>`
+  const sessionRow = row => {
+    const age = sampleAge(row.measured_at);
+    return `<tr role="row" data-tip="session:${esc(row.name)}"><td class="path">${stepTip.staffName(row.name)}</td>`
+      + `<td class="n">${sessionSize(row)}</td><td class="dim sample-age">${age}</td>`
+      + `<td class="share">${row.size && largest ? `<i style="width:${(100 * row.size / largest).toFixed(1)}%"></i>` : ""}</td>`
+      + `<td class="held">${held(row)}</td><td>${state(row)}<span class="dim mobile-age">${age}</span></td></tr>`;
+  };
+  const rest = smaller.length ? `<tr role="row" data-tip="smaller:sessions"><td class="dim">${smaller.length} smaller</td>`
     + `<td class="n dim">${smallSessionSize(smaller)}</td><td class="sample-age"></td><td class="share"></td><td></td><td></td></tr>` : "";
   return shown.map(sessionRow).join("") + rest;
 }
@@ -423,24 +468,28 @@ let measuring = null;
 let measureTimer;
 
 // A walk bar: the parent's span as a band, and this row's part of it at its running offset, on one scale for the drive.
+// The least widths and the end limits keep a small fill visible between the 1 px outlines.
 function walk(row, scale) {
   const pct = bytes => (scale ? (100 * bytes / scale).toFixed(3) : 0) + "%";
-  return `<div class="walk"><div class="span${row.depth ? " inner" : ""}" style="left:${pct(row.parentStart)};width:${pct(row.parentSize)}"></div>`
-    + `<div class="seg${row.other ? " other" : ""}" style="left:${pct(row.start)};width:${pct(row.size)}"></div></div>`;
+  const fill = row.size > 0
+    ? `<div class="seg${row.other ? " other" : ""}" style="left:min(${pct(row.start)}, 100% - 3px);width:${pct(row.size)}"></div>`
+    : "";
+  return `<div class="walk"><div class="span${row.depth ? " inner" : ""}" style="left:min(${pct(row.parentStart)}, 100% - 4px);width:${pct(row.parentSize)}"></div>${fill}</div>`;
 }
 
 function rowHtml(row, scale) {
   // The twist hangs to the left, so a wrapped name lines up with its first line.
-  const indent = `style="padding-left:${row.depth * 16 + 14}px;text-indent:-14px"`;
+  const indent = `style="--depth:${row.depth}"`;
+  const name = esc(row.name).replaceAll("/", "/<wbr>");
   const twist = row.kind === "open" || row.kind === "shut" ? CHEVRON : "";
   const toggle = row.kind === "open" || row.kind === "shut"
     ? ` tabindex="0" aria-expanded="${row.kind === "open"}" data-path="${esc(row.path)}"` : "";
   const dim = row.other;
-  const place = dim ? `<td class="dim" ${indent}>` : `<td class="path" ${indent} title="${esc(row.path)}">`;
+  const place = dim ? `<td class="dim">` : `<td class="path" title="${esc(row.path)}">`;
   const unread = row.measured_at === null;
   const sample = unread ? "not measured yet" : size(row.size);
-  return `<tr${toggle}>${place}<span class="twist">${twist}</span>${esc(row.name)}</td>`
-    + `<td class="n${dim ? " dim" : ""}">${sample}</td><td class="dim sample-age">${sampleAge(row.measured_at)}</td>`
+  return `<tr${toggle}>${place}<span class="folder-name" ${indent}><span class="twist">${twist}</span><span>${name}</span></span></td>`
+    + sizeAndAge(sample, row.measured_at, `${dim ? " dim" : ""}${unread ? " unread" : ""}`)
     + `<td class="n dim pct">${unread ? "" : share(row.size, row.parentSize)}</td>`
     + `<td class="map">${unread ? "" : walk(row, scale)}</td></tr>`;
 }
@@ -485,6 +534,17 @@ function toggleOpen(set, key) {
   saveOpen();
 }
 
+function driveStateHtml(drive) {
+  if (drive.state === "walking") return '<p class="root-state">Folder sizes are being measured now.</p>';
+  if (drive.state !== "error") return "";
+  const hasSize = node => node.measured_at != null || node.children.some(hasSize);
+  const message = drive.tree && hasSize(drive.tree)
+    ? "The last measure failed. The sizes below are from an earlier measure."
+    : "Folder sizes are not available on this drive.";
+  const cause = drive.error?.split(/\r?\n/, 1)[0].trim().replace(/[.\s]+$/, "");
+  return `<p class="root-state">${message}${cause ? ` Cause: ${esc(cause)}.` : ""}</p>`;
+}
+
 function headHtml(drive) {
   const name = settings.names[drive.mount];
   const title = name ? `${esc(name)}<span class="path">${esc(drive.mount)}</span>` : esc(drive.mount);
@@ -492,14 +552,10 @@ function headHtml(drive) {
   let html = `<div class="head"><h2>${title}</h2>${free}</div>`;
   if (drive.total) {
     const mark = drive.floor == null ? "" : `<div class="floor" style="left:${(100 * (drive.total - drive.floor) / drive.total).toFixed(2)}%"></div>`;
-    html += `<div class="bar"><div class="used" style="width:${(100 * drive.used / drive.total).toFixed(2)}%"></div>${mark}</div>`
+    html += `<div class="bar"><div class="used" style="width:${(100 * (drive.total - drive.free) / drive.total).toFixed(2)}%"></div>${mark}</div>`
       + `<p class="note">${drive.floor == null ? "" : '<span class="mark"></span>'}${floorNote(drive)}</p>`;
   }
-  if (drive.state) {
-    const cause = drive.state === "error" && drive.error ? ` · ${esc(drive.error.split(/\r?\n/, 1)[0])}` : "";
-    html += `<p class="root-state">${drive.state}${cause}</p>`;
-  }
-  return html;
+  return html + driveStateHtml(drive);
 }
 
 // A row that opens and closes answers a click, Enter and space.
@@ -548,11 +604,11 @@ function driveView(card) {
   };
   const build = () => {
     // A div, not a label: a label around the slider can take the press that starts a drag.
-    card.innerHTML = `<div class="top"></div><div class="limit">Name top folders of at least<span class="range">`
-      + `<span class="end low">any</span><input type="range" min="0" max="${SLIDER_STEPS}" aria-label="Name top folders of at least">`
+    card.innerHTML = `<div class="top"></div><div class="limit">Show folders of at least<span class="range">`
+      + `<span class="end low">any</span><input type="range" min="0" max="${SLIDER_STEPS}" aria-label="Show folders of at least">`
       + `<span class="end high"></span><output></output></span></div>`
       + `<table class="tree"><colgroup><col class="place"><col class="size"><col class="age"><col class="pct"><col class="walk"></colgroup>`
-      + `<thead><tr><th>Place</th><th class="n">Size</th><th>Sample age</th><th class="n pct">Of parent</th><th class="map" aria-label="Place in the drive"></th></tr></thead>`
+      + `<thead><tr><th>Place</th><th class="n">Size</th><th class="sample-age">Sample age</th><th class="n pct">Of parent</th><th class="map" aria-label="Place in the drive"></th></tr></thead>`
       + `<tbody></tbody></table>`;
     slider = card.querySelector("input");
     slider.addEventListener("input", () => {
@@ -608,9 +664,9 @@ function sessionsView(card) {
     card.innerHTML = `<div class="top"></div><div class="limit">Show sessions of at least<span class="range">`
       + `<span class="end low">any</span><input type="range" min="0" max="${SLIDER_STEPS}" value="0" aria-label="Show sessions of at least">`
       + `<span class="end high"></span><output></output></span></div>`
-      + `<table class="sessions"><colgroup><col class="who"><col class="size"><col class="age"><col class="share"><col><col class="state"></colgroup>`
-      + `<thead><tr><th>Session</th><th class="n">Size</th><th class="sample-age">Sample age</th><th class="share" aria-label="Share of the largest session"></th>`
-      + `<th>Held folders</th><th>State</th></tr></thead><tbody></tbody></table>`;
+      + `<table class="sessions" role="table"><colgroup><col class="who"><col class="size"><col class="age"><col class="share"><col><col class="state"></colgroup>`
+      + `<thead role="rowgroup"><tr role="row"><th>Session</th><th class="n">Size</th><th class="sample-age">Sample age</th><th class="share" aria-label="Share of the largest session"></th>`
+      + `<th>Held folders</th><th>State</th></tr></thead><tbody role="rowgroup"></tbody></table>`;
     slider = card.querySelector("input");
     slider.addEventListener("input", () => {
       sessionLimit = sizeLimitAt(Number(slider.value), range);
@@ -850,19 +906,24 @@ async function loadDisks(supersede = false, current = () => true) {
   const reply = response.ok ? await readSizeReply(response) :
     [404, 503].includes(response.status) ? await readSizeReply(response).catch(() => null) : null;
   if (!current()) return;
-  if (!response.ok && response.status !== 404 && typeof reply?.size_report_fault !== "boolean")
+  const state = reply?.size_report_state;
+  if (!response.ok && response.status !== 404 && state !== "fault")
     throw new Error(`HTTP ${response.status}`);
   if (response.ok && reply?.version !== 2) throw new Error("Expected a version 2 size report.");
   const report = response.ok ? reply : null;
-  const capacityOnly = reply?.size_report_fault === false;
-  document.getElementById("measure-now").hidden = capacityOnly;
-  if (capacityOnly && measuring) setMeasuring(null);
-  const shown = capacityOnly ? null : report ?? (data?.version === 2 ? data : reply?.last_report);
+  const capacityOnly = state === "no_setting";
+  const notOn = state === "not_on_yet";
+  document.getElementById("disks-not-on").hidden = !notOn;
+  document.getElementById("measure-now").hidden = capacityOnly || notOn;
+  if ((capacityOnly || notOn) && measuring) setMeasuring(null);
+  const previous = data?.version === 2 ? data : null;
+  const fallback = notOn ? reply.last_report ?? previous : previous ?? reply?.last_report;
+  const shown = capacityOnly ? null : report ?? fallback;
   capacity = drives;
   show(shown);
   const fault = document.getElementById("disks-repair");
-  const reveal = fault.hidden && reply?.size_report_fault === true;
-  fault.hidden = reply?.size_report_fault !== true;
+  const reveal = fault.hidden && state === "fault";
+  fault.hidden = state !== "fault";
   if (reveal && location.hash === "#disks-repair") fault.scrollIntoView();
   finishMeasure(report);
   if (report && !measuring && Date.now() / 1000 - report.updated_at >= settings.cache_seconds) {

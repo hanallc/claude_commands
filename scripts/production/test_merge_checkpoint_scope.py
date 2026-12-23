@@ -233,18 +233,18 @@ raise SystemExit(1)
             self.assertEqual(os.environ["BUILDLOG_UNIT"], "fixture-merge-unit")
             self.assertEqual(self.git("rev-parse", "production", cwd=self.origin), original_tip)
             tip = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
-            self.assertEqual(command[2:16], [
+            self.assertEqual(command[2:17], [
                 "run", "--repo", str(self.gate_checkout), "--commit", tip, "--merge-test",
-                "env", "HERDR_BIN=/nonexistent/herdr", "--",
+                "env", "HERDR_BIN=/nonexistent/herdr", f"{checkpoint_gate.MAIN_GATE_ENV}=1", "--",
                 "python3", "scripts/production/gate.py", "--checkout", "{tree}", "--tests-only",
             ])
             _ = self.git("merge-base", "--is-ancestor", main, tip)
             tested.append(tip)
             if len(tested) < 3:
                 _ = self.git("merge-base", "--is-ancestor", checkpoint, tip)
-                self.assertEqual(command[16:], [])
+                self.assertEqual(command[17:], [])
                 return subprocess.CompletedProcess(command, 1, "--- lib/test_fixture.py exit=1 ---\n", "")
-            self.assertEqual(command[16:], ["--module", "lib/test_fixture.py"])
+            self.assertEqual(command[17:], ["--module", "lib/test_fixture.py"])
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)):
@@ -269,12 +269,13 @@ raise SystemExit(1)
             tested.append(command[command.index("--commit") + 1])
             return subprocess.CompletedProcess(command, 0, "", "")
 
-        def git(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        def git(checkout: Path, *args: str,
+                environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
             if args[:2] == ("push", "origin") and args[-1].endswith(":refs/heads/production"):
                 self.assertEqual(checkout, self.gate_checkout)
                 _ = self.git("commit", "--allow-empty", "-m", "Commit after testing", cwd=checkout)
                 untested.append(self.git("rev-parse", "HEAD", cwd=checkout))
-            return original_git(checkout, *args)
+            return original_git(checkout, *args, environment=environment)
 
         with (mock.patch.object(checkpoint_gate, "subprocess", mock.Mock(run=run)),
               mock.patch.object(merge_checkpoint, "git", side_effect=git)):
