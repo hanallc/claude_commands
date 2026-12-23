@@ -5063,7 +5063,8 @@ class AdmissionServer:
         if identity.gate_targets is not None:
             row["gate_targets"] = identity.gate_targets
         if isinstance(identity.run_kind, placement.MergeTestRun):
-            row["run_kind"] = identity.run_kind
+            # The request keeps the Merge first order. The row needs only its group.
+            row["run_kind"] = placement.MERGE_TEST_RUN
         if isinstance(request, ServiceEstimatedAdmission):
             row["ci_runner"] = request.runner
             if isinstance(request.job_start, records.JobStart):
@@ -6507,6 +6508,23 @@ class AdmissionServer:
         self.places[key] = place
         if isinstance(place.lost_launch_at, float):
             self.lost_move_ids.add(place.move_id)
+        kind = request.identity.run_kind
+        if (isinstance(kind, placement.MergeTestRun) and isinstance(kind.first, placement.MergeFirst)
+                and (previous is None or previous.episode != request.episode)):
+            self._record_first_place(place.move_id, row, kind.first)
+
+    def _record_first_place(self, step_key: str, row: records.Waiter, order: placement.MergeFirst) -> None:
+        """Record one approved move to place 1 for a new step of a Merge first run. The next pass applies it (List 408)."""
+        action = approved_moves.PersonAction(
+            uuid.uuid4().hex, approved_moves.MoveRun(step_key, 0, approved_moves.WordsApproval(), 1),
+            row.get("unit", ""), order.session, "", self.clock.now(), order.words)
+        try:
+            approved_moves.save_action(self.state_dir, action)
+        except OSError as error:
+            # The step keeps its usual place among the merge tests.
+            print(f"memory admission: cannot record the Merge first place: {error}", file=sys.stderr, flush=True)
+            return
+        self.pass_stale = True
 
     def _pin_lost_run(self, request: wire.PlacementRequest, consumed_at: float) -> None:
         """Insert the existing move ID in the head chain by its first lost authorization."""
