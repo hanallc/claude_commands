@@ -152,6 +152,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     KeptPlace("scripts/lib/test_container.py", "test_gate_parent_through_bwrap", Access.SERVICE,
               "Check the AWS gate fixture’s user manager before the test starts a private scope.", Effect.READ,
               'manager = subprocess.run(["systemctl", "--user", "show", "--property=Version", "--value"],'),
+    KeptPlace("scripts/lib/test_mac_wake.py", "test_the_watcher_lives_after_its_starting_service_ends", Access.SERVICE,
+              "Start the fixture watcher from a oneshot service that ends; both units use the temporary queue and end.",
+              Effect.PRIVATE_WRITE, "service = subprocess.run("),
     *kept_sites("scripts/notify/test_pushover.py", Access.PROCESS, Effect.READ,
                 "Expect the runner's parent PID that cancel names as its default source.", (
         ("test_cancel_posts_cancel_by_tag_with_the_token_and_logs",
