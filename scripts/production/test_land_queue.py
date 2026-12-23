@@ -2399,6 +2399,56 @@ class LandQueueTests(unittest.TestCase):
                 for label in order:
                     self.assertEqual(self.run_line("withdraw", label), (0, "", ""))
 
+    def test_the_time_limit_of_a_kept_place_starts_at_the_return(self) -> None:
+        self._keep_returned_places()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        for minutes_ago, kept in ((20, True), (40, False)):
+            with self.subTest(minutes_ago=minutes_ago):
+                self._add_approved("alpha p1", "a" * 40)
+                group = self._claim()
+                member, = group.members
+                returned = now - timedelta(minutes=minutes_ago)
+                entry = merge_group_record.ReturnEntry(member.row, member.item, (), "", returned.isoformat())
+                group = group.update(returns=(entry,))
+                _ = group.set_outcome(member.row, merge_bisect.Outcome.SENT_BACK, completion_receipt="a" * 40).close()
+                land_queue.release_group(group.group_id)
+                self.assertEqual([row.get("kept_until") for row in self._rows().values()],
+                                 [(returned + timedelta(minutes=30)).isoformat()] if kept else [])
+                if kept:
+                    self.assertEqual(self.run_line("withdraw", "alpha p1"), (0, "", ""))
+
+    def test_a_kept_place_gives_its_label_to_a_change_that_cannot_take_it(self) -> None:
+        self._keep_returned_places()
+        self._add_approved("alpha p1", "a" * 40)
+        self._return_first()
+        self._add_approved("beta p1", "b" * 40, item="L2")
+        self._add_approved("alpha p1", "c" * 40, branch="release")
+        rows = land_queue.read_items()
+        assert not isinstance(rows, land_queue.NoLine)
+        self.assertEqual([(row["label"], row["commits"]) for row in rows],
+                         [("beta p1", ["b" * 40]), ("alpha p1", ["c" * 40])])
+
+    def test_a_refused_claim_returns_between_the_rows_that_were_around_it(self) -> None:
+        self._private_list()
+        for label, commit in (("show before", "a"), ("show one", "b"), ("show after", "c")):
+            self._add_approved(label, commit * 40)
+        for gone, order in ((["show before"], ["show one", "show after"]),
+                            (["show after"], ["show before", "show one", "show new"])):
+            with self.subTest(gone=gone):
+                self._order("show one", "merge-first")
+                words = shlex.split(self.run_line("take-merge-first")[1])
+                for label in gone:
+                    self.assertEqual(self.run_line("withdraw", label), (0, "", ""))
+                if gone == ["show after"]:
+                    self._add_approved("show new", "e" * 40)
+                with (patch.object(land_queue, "_tell_owners"),
+                      land_queue.run_urgent_claim(words[3], words) as execution):
+                    execution.refuse("red")
+                self.assertEqual(list(self._rows()), order)
+                if gone == ["show before"]:
+                    self._add_approved("show before", "a" * 40)
+                    self._move("show before", 1)
+
     def test_a_kept_place_holds_back_no_row_and_ends_at_a_withdraw(self) -> None:
         self._keep_returned_places()
         self._add_approved("alpha p1", "a" * 40)
