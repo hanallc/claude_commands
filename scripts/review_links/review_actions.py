@@ -27,7 +27,7 @@ from scripts.review_links import list_question_delivery
 from scripts.production.issues import Issue
 from scripts.production.production_doc import Production
 from scripts.review_links import change_browser, change_page, decision_store, efficiency_reviews, new_item_dialog, review_items, review_later, review_submissions
-from scripts.review_links import page_frame, picture_links, question_path, question_record, reply_tokens, review_events
+from scripts.review_links import page_frame, picture_links, question_path, question_record, receipt_alert, reply_tokens, review_events
 from scripts.review_links.review_events import KeepMark, MarkChange, NoMark, ReviewMark
 from scripts.production.development_roles import base_kind
 
@@ -1482,7 +1482,12 @@ def retry_submission_deliveries(status: change_page.DeliveryStatus, review_path:
                     copy = claim_saved_assignee_copy(deliveries.assignee, status, claims=claims)
                     change_page.deliver(copy, status)
         except Exception as error:
-            keep_error(review_submissions.initial_marker(pending.address), error)
+            marker = review_submissions.initial_marker(pending.address)
+            keep_error(marker, error)
+            try:
+                receipt_alert.check_first_message(status, marker, pending.address.recipient_id)
+            except Exception as failure:
+                status.report_delivery_error(marker, failure)
 
 
 def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestionPage, owner: staff.StaffId,

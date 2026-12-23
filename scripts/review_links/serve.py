@@ -3292,14 +3292,14 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             self.json_response(200, {})
 
-    def for_you_clear_form(self, body: bytes, *, replay: bool = False) -> str:
+    def for_you_clear_form(self, body: bytes, *, token_checked: bool = False) -> str:
         """Read the signed Clear form for one card."""
         if not 0 < len(body) <= 1024 or self.headers.get_content_type() != "application/x-www-form-urlencoded":
             raise ValueError("Use the For you Clear button.")
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=2, errors="strict")
         if set(fields) != {"token", "card"} or any(len(values) != 1 for values in fields.values()):
             raise ValueError("Use the For you Clear button.")
-        if not replay and not self.valid_request_token(fields["token"][0]):
+        if not token_checked and not self.valid_request_token(fields["token"][0]):
             raise PermissionError("The clear token expired. Refresh For you.")
         return fields["card"][0]
 
@@ -3312,6 +3312,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         proof = self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")
+        token_checked = replay and server.send_holds.has_checked_token(proof)
         try:
             with server.send_holds.replay_handler(proof) if replay else nullcontext(True) as accepted:
                 if not accepted:
@@ -3325,7 +3326,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 body = self.rfile.read(length)
                 if len(body) != length:
                     raise ValueError("The clear request is incomplete.")
-                card = self.for_you_clear_form(body, replay=replay)
+                card = self.for_you_clear_form(body, token_checked=token_checked)
                 for_you.validate_clear_id(card)
                 if card.startswith("close-refusal/"):
                     owner, filename, _ = for_you.refusal_close_parts(card)
@@ -3839,7 +3840,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                             refusal=refusal,
                             capture_intent=deferred, capture_target=capture_target, initial_delivery=initial_delivery)
                 saved = created.saved
-                server.delivery_status.keep_first_message(review_submissions.initial_marker(saved.address))
                 details = saved.details
                 edited = isinstance(saved, review_submissions.EditedSubmission)
                 response: dict[str, object] = {"id": saved.id, "key": created.key, "version": created.version}
@@ -3874,13 +3874,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 status = server.delivery_status
 
                 def prepare_notices(stack: ExitStack) -> review_actions.SubmissionDeliveries:
-                    with exclusive(review_submissions.image_folder(saved).parent / ".lock"):
-                        try:
+                    try:
+                        with exclusive(review_submissions.image_folder(saved).parent / ".lock"):
                             return review_actions.prepare_submission_deliveries(
                                 saved, saved.words, status, evidence_page=evidence_page, members=created.members,
                                 claims=stack)
-                        except review_actions.SubmissionDeliveryPending:
-                            return review_actions.SubmissionDeliveries()
+                    except review_actions.SubmissionDeliveryPending:
+                        return review_actions.SubmissionDeliveries()
+                    except Exception:
+                        # The timer sends the first message only after this request could not claim it.
+                        status.keep_first_message(review_submissions.initial_marker(saved.address))
+                        raise
 
                 record = saved.record
                 report = isinstance(record, investigation.Investigation) and record.belongs_on_list
@@ -5360,6 +5364,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         replay = self.headers.get(send_hold.REPLAY_HEADER) == "1"
         proof = self.headers.get(send_hold.REPLAY_PROOF_HEADER, "")
+        token_checked = replay and server.send_holds.has_checked_token(proof)
         try:
             with server.send_holds.replay_handler(proof) if replay else nullcontext(True) as accepted:
                 if not accepted:
@@ -5374,20 +5379,20 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 body = self.rfile.read(length)
                 if len(body) != length:
                     raise ValueError("The tune request is incomplete.")
-                self.tune_save(self.tune_form(body, replay=replay))
+                self.tune_save(self.tune_form(body, token_checked=token_checked))
         except PermissionError as error:
             self.json_response(403, {"reason": str(error)})
         except ValueError as error:
             self.json_response(400, {"reason": str(error)})
 
-    def tune_form(self, body: bytes, *, replay: bool = False) -> dict[str, str]:
+    def tune_form(self, body: bytes, *, token_checked: bool = False) -> dict[str, str]:
         if self.headers.get_content_type() != "application/x-www-form-urlencoded":
             raise ValueError("Use the Go button on the console page.")
         if not 0 < len(body) <= 4096:
             raise ValueError("Invalid tune request size.")
         fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=5)
         tokens = fields.pop("token", [])
-        if len(tokens) != 1 or (not replay and not self.valid_request_token(tokens[0])):
+        if len(tokens) != 1 or (not token_checked and not self.valid_request_token(tokens[0])):
             raise PermissionError("The Go token expired. Confirm again.")
         expected = {"page", "key", "value"}
         builds = fields.get("page") == [console_tune.BUILDS_PAGE]
@@ -7860,12 +7865,12 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def check_studio_notices(self) -> None:
         with self.list_operation(wait=False) as entered:
             if entered is list_admission.Admission.STOPPED:
-                receipt_alert.check_approvals(self.send_holds, stopped=True)
+                receipt_alert.check_saves(self.send_holds, stopped=True)
             else:
                 self.retry_studio_notices()
 
     def retry_studio_notices(self) -> None:
-        receipt_alert.check_approvals(self.send_holds, stopped=False)
+        receipt_alert.check_saves(self.send_holds, stopped=False)
         receipt_alert.check_messages(self.delivery_status)
         self.retry_action_words()
         with reply_tokens.serving(self.store_folder):

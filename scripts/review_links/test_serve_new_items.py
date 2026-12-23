@@ -3613,6 +3613,46 @@ addEventListener('DOMContentLoaded', async () => {
             change_page.recover_pending(change_page.DeliveryStatus(case.root))
             send.assert_not_called()
 
+    def test_the_timer_gets_a_first_message_only_after_a_failed_claim(self) -> None:
+        case = self.review_fixture()
+        producer = fixture_member("producer", name="dwight")
+        keeper = self.map_list_recipient(producer.id)
+        _ = write_config_fixture(conf.path("console"), f"page.list.owner={keeper.id}\npage.review.owner={producer.id}\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=3600\n")
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        prepare = review_actions.prepare_submission_deliveries
+        for page in ("review", "list"):
+            for fails in (False, True):
+                with self.subTest(page=page, fails=fails):
+                    status = change_page.DeliveryStatus(case.root)
+                    kept: list[Path] = []
+                    before: list[int] = []
+                    ended = threading.Event()
+
+                    def claim(saved: review_submissions.SavedSubmission, words: str, current: change_page.DeliveryStatus, *,
+                              evidence_page: str, members: staff.StaffSnapshot | staff.ReadStaffAuthority,
+                              claims: ExitStack | None = None, seen: list[int] = before, failed: bool = fails,
+                              markers: list[Path] = kept, done: threading.Event = ended) -> review_actions.SubmissionDeliveries:
+                        seen.append(len(markers))
+                        done.set()
+                        if failed:
+                            raise OSError("The claim failed.")
+                        return prepare(saved, words, current, evidence_page=evidence_page, members=members, claims=claims)
+
+                    request = replace(case.submission_request(new_item_dialog.SubmissionKind.INVESTIGATION, producer.id),
+                                      page=page, request_id="r6-" + uuid4().hex, words=f"Check the {page} message {fails}.")
+                    with (patch.object(self.server, "review_cache", cache), patch.object(self.server, "delivery_status", status),
+                          patch.object(status, "keep_first_message", kept.append),
+                          patch.object(review_actions, "prepare_submission_deliveries", claim),
+                          capture_sender("send_message"), redirect_stderr(StringIO())):
+                        reply = self.new_item_http(self.new_item_body(request))
+                        self.assertEqual(reply.status, 202 if fails and page == "review" else 200, reply.body)
+                        self.assertTrue(ended.wait(TEST_HANG_GUARD_SECS))
+                        self.finish_new_item_posts()
+                        self.assertEqual(before, [0])
+                        self.assertEqual(len(kept), int(fails))
+
     def test_list_draft_retries_after_failed_delivery_setup(self) -> None:
         _ = self.enterContext(legacy_question_store())
         from scripts.review_links.test_review_submissions import PNG

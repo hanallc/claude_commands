@@ -5770,12 +5770,13 @@ A queue refusal returns HTTP 400. A stale move returns HTTP 409.
 Kill checks the original handle against the current run before it stops the process.
 
 The server scans for interrupted New item messages at startup.
-It keeps each marker path in memory until the claim saves.
-It then keeps the claim path until delivery ends.
+After that, the retry timer gets a marker only when its claim fails.
+It keeps the marker until the claim saves, and then the claim path until delivery ends.
 A retry uses the saved claim if the marker has gone.
 The server reports each error for a file once and continues to retry the file.
 
 All senders share the receipt watch for a server root.
+Each pass also reads the watch files that another process wrote.
 A tracked Review stores its held recipients and time in `review_dispatch`.
 Each other held Review or change message has a separate file for its attempt.
 The watch checks staff receipts without sending the message again.
@@ -5790,11 +5791,17 @@ If the producer has no route, the server uses the holder of `unrouted_alert_reci
 The server never sends this alert to nate.
 Before the first try, the server saves the alert key and recipient.
 It uses both for each retry until the sender confirms the alert or the staff receipt arrives.
+If the recipient has no staff row or the send fails finally, the server removes the route.
+The next pass finds the route again.
 
-An open `approve-plan` press uses the same time limit and route.
-The timer starts at the first check while the List accepts work.
+Each open save uses the same time limit and gives one alert.
+The alert goes to the producer of the item.
+A save without an item goes to the holder of `unrouted_alert_recipient`.
+Queue moves, Kill and settings are such saves.
+A first message of a New item whose claim fails also uses this limit.
+The timer of an open save starts at the first check while the List accepts work.
 After a List stop, the first such check starts a new hour.
-The hold keeps the alert key across a restart. The server continues to retry the press.
+The hold keeps the alert key across a restart. The server continues to retry the save.
 
 `scripts/review_links/save_receipts.check(path, headers, body, request_id)` reads the stored request and the published records.
 Pass the decoded body bytes and the Undo ID.

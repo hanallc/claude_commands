@@ -2696,10 +2696,17 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     self.assertEqual((status, json.loads(body)), (400, {"reason": reason, "live_value": live}))
             publish.assert_not_called()
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
+            # The test starts the repeat itself, so a slow machine cannot start it before the first answer.
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=3600\n")
             with patch.object(send_hold, "result_wait", return_value=0):
                 status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
             self.assertEqual(status, 202, body)
             hold = cast(dict[str, str], json.loads(body))["hold"]
+            publish.assert_called_once()
+            until = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not self.server.send_holds.send_now(hold):
+                self.assertLess(time.monotonic(), until, "The repeat timer did not start.")
+                time.sleep(0.01)
             result = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
             assert isinstance(result, send_hold.HeldResponse), result
             self.assertEqual((result.status, json.loads(result.body)), (200, {"state": "saved", "live_value": "1.50"}))

@@ -3872,13 +3872,16 @@ def _fail_review_question(status: DeliveryStatus, delivery: MessageDelivery, int
     return refusal
 
 
-def _watch_message(status: DeliveryStatus, delivery: MessageDelivery, recipients: tuple[staff.StaffId, ...]) -> None:
+def _watch_message(status: DeliveryStatus, delivery: MessageDelivery, recipients: tuple[staff.StaffId, ...]) -> bool:
+    """Return True when the watch is saved. Without it, no later alert occurs."""
     watch = cast(Callable[[DeliveryStatus, MessageDelivery, tuple[staff.StaffId, ...]], None],
                  import_module("scripts.review_links.receipt_alert").watch_message)
     try:
         watch(status, delivery, recipients)
     except (OSError, ValueError, TypeError, KeyError) as error:
         status.report_delivery_error(status.path(delivery.page, delivery.row), error)
+        return False
+    return True
 
 
 def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, intent: DeliveryIntent,
@@ -3930,7 +3933,7 @@ def deliver_review_question(delivery: MessageDelivery, status: DeliveryStatus, i
         except Exception as error:
             return DeliveryFailure(recipient, outbound.redact(str(error)))
         if isinstance(outcome, DeliveryUnconfirmed) and outcome.held and outcome.needs_staff_receipt:
-            _watch_message(status, delivery, (recipient,))
+            _ = _watch_message(status, delivery, (recipient,))
         return QuestionSendState.UNKNOWN if isinstance(outcome, DeliveryUnconfirmed) else QuestionSendState.SENT
 
     try:
@@ -4191,8 +4194,8 @@ def deliver_with_outcome(delivery: MessageDelivery | NoMessageDelivery, status: 
     if failures and tracked_review and all(isinstance(failure, UnconfirmedDelivery) and failure.held for failure in failures):
         waiting = tuple(failure.recipient for failure in failures if isinstance(failure.recipient, str))
         status.mark_review_held(replace(delivery, recipients=waiting))
-    elif held:
-        _watch_message(status, delivery, tuple(sorted(held)))
+    elif held and not _watch_message(status, delivery, tuple(sorted(held))):
+        held.clear()
     if (all(isinstance(failure, UnconfirmedDelivery) for failure in failures)
             and any(isinstance(failure, UnconfirmedDelivery) and failure.needs_staff_receipt for failure in failures)):
         status.release_owned_claims((delivery.attempt,))
