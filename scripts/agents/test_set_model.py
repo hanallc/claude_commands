@@ -3211,6 +3211,15 @@ unit.director=flex
                 ("showrunner", "native-showrunner", "/model gpt-6.2-sol --reasoning=high")
             ])
 
+    def test_a_plain_showrunner_default_keeps_the_live_session_on_claude(self) -> None:
+        row = self.row("showrunner", FakePane("claude", "Fixture history"), "showrunner")
+        with patch.object(stop_resume, "switch_profile", side_effect=AssertionError("The program changed.")):
+            code, output, _error = self.invoke("showrunners", "sol", "high", panes=(row,))
+        self.assertEqual((code, output), (1, "showrunner: the session runs Claude. gpt-6.2-sol requires Codex.\n"))
+        roles = models_registry.parse_registry(self.registry.read_text())["roles"]
+        self.assertEqual(roles["showrunner"], "codex:sol:high, claude:opus:medium")
+        self.assertEqual(FakeHerdr.calls, [])
+
     def test_retry_saved_producer_override_removal(self) -> None:
         cases = (
             ("codex:sol:high", ("/model gpt-6.1-sol --reasoning=high",), "gpt-6.1-sol high"),
