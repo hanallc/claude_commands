@@ -209,6 +209,10 @@ class WorktreeKeepReason(Enum):
     WORK_UNREADABLE = "the phase or worker task records cannot be read"
     UNSTARTED = "the worktree has no recorded commit of its own"
     AWAITING_MAIN = "the worktree has commits outside origin/main"
+    PRIVATE_STORE = "the copy does not share the main Git store"
+    RETIREMENT_CHANGED = "the retirement check failed"
+    RESCUE_FAILED = "Git could not preserve the commits"
+    HEAD_CHANGED = "the checkout HEAD changed after the save"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"
     DIRTY = "the worktree has tracked or untracked changes"
     IGNORED_FILES = "the worktree has ignored files that no build or tool makes again"
@@ -242,6 +246,21 @@ def checkout_keep_reason(path: Path, *,
                          read_directories: ProcessDirectoryScan = process_directories,
                          generated: tuple[str, ...] = ()) -> WorktreeKeepReason | None:
     """Keep a checkout when Git or the process scan cannot prove it safe to remove."""
+    result = inspect_checkout(path, read_directories=read_directories, generated=generated, retired=False)
+    return result if isinstance(result, WorktreeKeepReason) else None
+
+
+@dataclass(frozen=True)
+class CheckedRetiredHead:
+    commit: str
+    repository: Path
+    outside_main: bool
+
+
+def inspect_checkout(path: Path, *, read_directories: ProcessDirectoryScan, generated: tuple[str, ...],
+                     retired: bool) -> WorktreeKeepReason | CheckedRetiredHead | None:
+    head = "HEAD"
+    repository = path
     failure = WorktreeKeepReason.ANCESTRY_UNAVAILABLE
     try:
         with git_files.hold_checkout(path) as checkout:
@@ -251,18 +270,34 @@ def checkout_keep_reason(path: Path, *,
             command = ["git", "--no-optional-locks"]
             timeout = repository_git_timeout()
             with child.checked():
-                ancestor = subprocess.run([*command, "merge-base", "--is-ancestor", "HEAD", "refs/remotes/origin/main"],
+
+                def read_head() -> str:
+                    result = subprocess.run([*command, "rev-parse", "--verify", "HEAD^{commit}"],
+                                            cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
+                                            capture_output=True, timeout=timeout, check=True)
+                    return result.stdout.decode("ascii").strip()
+
+                if retired:
+                    head = read_head()
+                    common = git_files.directory_path(checkout.common)
+                    repository = common.parent
+                    if checkout.registration == checkout.common or common.name != ".git" or common.is_relative_to(path):
+                        return WorktreeKeepReason.PRIVATE_STORE
+                ancestor = subprocess.run([*command, "merge-base", "--is-ancestor", head, "refs/remotes/origin/main"],
                                           cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                           capture_output=True, timeout=timeout, check=False)
-                if ancestor.returncode == 1 and not ancestor.stderr:
+                outside = ancestor.returncode == 1 and not ancestor.stderr
+                if outside and not retired:
                     return WorktreeKeepReason.AWAITING_MAIN
-                if ancestor.returncode or ancestor.stderr:
+                if not outside and (ancestor.returncode or ancestor.stderr):
                     return failure
                 failure = WorktreeKeepReason.STATUS_UNAVAILABLE
                 status = subprocess.run([*command, "status", "--porcelain=v1", "-z", "--ignored=matching",
                                          "--untracked-files=all", "--ignore-submodules=none"],
                                         cwd=child.work_tree, env=env, pass_fds=checkout.descriptors,
                                         capture_output=True, timeout=timeout, check=False)
+                if retired and read_head() != head:
+                    return WorktreeKeepReason.HEAD_CHANGED
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return failure
     if status.returncode or status.stderr:
@@ -272,7 +307,10 @@ def checkout_keep_reason(path: Path, *,
         return WorktreeKeepReason.DIRTY
     if kept_ignored_files(entries, generated=generated):
         return WorktreeKeepReason.IGNORED_FILES
-    return checkout_use_reason(path, read_directories=read_directories)
+    use = checkout_use_reason(path, read_directories=read_directories)
+    if use is not None or not retired:
+        return use
+    return CheckedRetiredHead(head, repository, outside)
 
 
 def checkout_use_reason(path: Path, *,

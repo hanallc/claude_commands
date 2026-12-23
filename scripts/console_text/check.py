@@ -366,7 +366,8 @@ def _model_refused(held: HeldDraft) -> bool:
     return held.model_refusal and not held.model_unavailable
 
 
-def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: str = "") -> ConsoleRefusal:
+def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: str = "",
+                           name_fixed_rules: bool = True) -> ConsoleRefusal:
     findings: list[str] = []
     rewrite = ""
     for held in held_drafts:
@@ -381,7 +382,7 @@ def format_console_refusal(held_drafts: Sequence[HeldDraft], *, finding_hint: st
     message = "; ".join(findings)
     if finding_hint:
         message += f". {finding_hint}"
-    if any(map(_model_refused, held_drafts)):
+    if name_fixed_rules and any(map(_model_refused, held_drafts)):
         end = " " if message.endswith((".", "?", "!")) else ". "
         message = f"{message}{end}{FIXED_RULES}" if message else FIXED_RULES
     block = ("The Console check rewrote the draft.\n\n"
@@ -499,11 +500,11 @@ def settle(text: str, kind: Kind, *, key: review.QuestionKey,
     return Settled(rewrite)
 
 
-def refusal_reason(result: review.QuestionOutcome, kind: Kind) -> str:
-    """Return the feedback for a refused draft."""
+def refusal_reason(result: review.QuestionOutcome, kind: Kind, *, name_fixed_rules: bool = True) -> str:
+    """Return the feedback for a refused draft. A caller that names the fixed rules once for all its fields turns them off."""
     if not isinstance(result, (review.QuestionReviewFailed, review.QuestionAwaitingFacts)):
         return ""
-    message = str(format_console_refusal((result,)))
+    message = str(format_console_refusal((result,), name_fixed_rules=name_fixed_rules))
     return f"Revise the {kind} draft. " + (message or "Clarify the draft.")
 
 
