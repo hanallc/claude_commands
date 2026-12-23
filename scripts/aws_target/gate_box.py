@@ -1391,17 +1391,17 @@ log_push_pid=$!
 '''
 
 
-# A new disk loads each block from its snapshot at the first read. Read the Firefox files in parallel before the
-# first test starts Firefox. The log line has no stage, because a boot error names the last stage in the log.
-BROWSER_READ = '''read_browser() {
-    folder=$(dirname "$(readlink -f "$1")")/../lib/firefox
-    for name in libxul.so omni.ja browser/omni.ja; do
-        if [ ! -f "$folder/$name" ]; then continue; fi
-        seq 0 8 "$(($(stat -Lc %s "$folder/$name") / 1048576))" | sed "s|$| $folder/$name|"
-    done | xargs -r -P 16 -L 1 sh -c 'dd if="$1" of=/dev/null bs=1M count=8 skip="$0" status=none'
-    printf '%s browser files read\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
+# A new disk loads each block from its snapshot at the first read. Read the Chromium files in parallel before the
+# first test starts Chromium. The log line has no stage, because a boot error names the last stage in the log.
+BROWSER_READ = r'''read_browser() {
+    # The chromium command is a script that names the program file.
+    program=$(grep -o -m 1 '/[^" ]*/libexec/chromium/chromium' "$1")
+    folder=$(dirname "$program")
+    find "$folder" -type f -size +1M -printf '%s %p\n' | awk '{for (part = 0; part < $1 / 1048576; part += 8) print part, $2}' |
+        xargs -r -P 16 -L 1 sh -c 'dd if="$1" of=/dev/null bs=1M count=8 skip="$0" status=none'
+    printf '%s browser files read: %s MiB\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(du -sm "$folder" | cut -f 1)"
 }
-if browser=$(command -v firefox); then read_browser "$browser" & fi
+if browser=$(command -v chromium); then read_browser "$browser" & fi
 '''
 
 BWRAP_UNAVAILABLE_STAGE = 'bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial'

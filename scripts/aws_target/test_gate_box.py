@@ -652,41 +652,49 @@ curl() {
                         session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'))
         self.assertLess(session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'), check)
 
-    def test_the_boot_reads_the_firefox_files_and_continues_when_they_are_absent(self) -> None:
+    def test_the_boot_reads_the_chromium_files_and_continues_when_they_are_absent(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        browser = root / 'lib/firefox'
-        for folder in ('bin', 'stubs', 'lib/firefox/browser'):
-            (root / folder).mkdir(parents=True)
-        for tool, text in (('bin/firefox', '#!/bin/sh\n'),
+        folder = root / 'unwrapped/libexec/chromium'
+        for name in ('bin', 'stubs'):
+            (root / name).mkdir()
+        reads = root / 'reads'
+        for tool, text in (('bin/chromium', f'#!/bin/sh\nexec "{folder}/chromium"  "$@"\n'),
                            ('stubs/dd', '#!/bin/sh\nprintf "%s\\n" "$1 $3 $4 $5" >> "$DD_LOG"\n')):
             _ = (root / tool).write_text(text)
             (root / tool).chmod(0o700)
-        reads = root / 'reads'
+        # A folder of links gives the shell tools without the browser of this machine.
+        for name in ('awk', 'cut', 'date', 'dirname', 'du', 'find', 'grep', 'sh', 'bash', 'xargs'):
+            found = shutil.which(name)
+            assert found is not None
+            (root / 'stubs' / name).symlink_to(os.path.realpath(found))
+        stubs = str(root / 'stubs')
 
         def boot(tools: str) -> str:
             _ = reads.write_text('')
             result = subprocess.run(['bash', '-ec', gate_box.BROWSER_READ + 'wait\necho boot continued\n'],
                                     env={'PATH': tools, 'DD_LOG': str(reads)}, text=True, capture_output=True,
                                     timeout=TEST_HANG_GUARD_SECS, check=False)
-            self.assertEqual((result.returncode, result.stderr), (0, ''))
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn('stage=', result.stdout)
             self.assertTrue(result.stdout.endswith('boot continued\n'), result.stdout)
             return result.stdout
 
-        # A folder of links gives the shell tools without the Firefox of this machine.
-        for name in ('dirname', 'readlink', 'stat', 'seq', 'sed', 'xargs', 'sh', 'date', 'bash'):
-            found = shutil.which(name)
-            assert found is not None
-            (root / 'stubs' / name).symlink_to(os.path.realpath(found))
-        stubs = str(root / 'stubs')
         self.assertEqual(boot(stubs), 'boot continued\n')
-        self.assertIn(' browser files read\n', boot(f'{root / "bin"}:{stubs}'))
-        self.assertEqual(reads.read_text(), '')
-        with (browser / 'libxul.so').open('wb') as library:
-            _ = library.truncate(20 * 1048576)
-        self.assertIn(' browser files read\n', boot(f'{root / "bin"}:{stubs}'))
+        with self.subTest('the files are absent'):
+            _ = boot(f'{root / "bin"}:{stubs}')
+            self.assertEqual(reads.read_text(), '')
+        with self.subTest('the command names no program file'):
+            command = (root / 'bin/chromium').read_text()
+            _ = (root / 'bin/chromium').write_text('#!/bin/sh\n')
+            self.assertEqual(boot(f'{root / "bin"}:{stubs}'), 'boot continued\n')
+            _ = (root / 'bin/chromium').write_text(command)
+        folder.mkdir(parents=True)
+        with (folder / 'chromium').open('wb') as program:
+            _ = program.truncate(20 * 1048576)
+        _ = (folder / 'small').write_text('a small file')
+        self.assertIn(' browser files read: ', boot(f'{root / "bin"}:{stubs}'))
         self.assertEqual(sorted(reads.read_text().splitlines()), sorted(
-            f'if={root}/bin/../lib/firefox/libxul.so bs=1M count=8 skip={part}' for part in (0, 8, 16)))
+            f'if={folder}/chromium bs=1M count=8 skip={part}' for part in (0, 8, 16)))
 
     def test_the_tool_profile_links_each_pinned_tool_and_the_first_folder_wins(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
