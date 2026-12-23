@@ -25,6 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 import uuid
 
 from scripts.lib.process_group import send_process_group
+from scripts.lib.process_stop import scope_memory_args
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = "scripts/build_queue/memory_live.html"
@@ -228,8 +229,7 @@ def page_at(repo: Path, commit: str, work: Path) -> bytes:
         return template.encode()
     with tempfile.TemporaryDirectory(prefix="source-", dir=work) as folder:
         archive = Path(folder) / "source.tar"
-        _ = git(repo, "archive", "--format=tar", "-o", str(archive), commit, "scripts", "config",
-                ":(exclude,glob)scripts/**/test_*.py")
+        _ = git(repo, "archive", "--format=tar", "-o", str(archive), commit, "scripts", "config")
         source = Path(folder) / "source"
         with tarfile.open(archive) as files:
             files.extractall(source, filter="data")
@@ -283,10 +283,6 @@ def render(repo: Path, work: Path, args: Options) -> int:
 
 
 MEMORY_GIB = 8
-
-
-def scope_memory_args(memory_max: int) -> list[str]:
-    return ["-p", f"MemoryMax={memory_max}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill"]
 
 
 def start_scope(unit: str, work: Path, repo: Path, args: Options) -> subprocess.Popen[bytes]:
