@@ -54,6 +54,20 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_a_video_link_has_no_thumbnail(self) -> None:
+        root = self.root / "reviews"
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = image_store.register_file(video, image_store.images_root(root), "Movement", allow_video=True)
+        link = f"/console/images.html#image={record['id']}"
+        item = self.add("Check the video", evidence=link)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                             status=change_page.DeliveryStatus(root),
+                                             review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertIn(f'data-list-picture="{record["id"]}"', links)
+        self.assertIn(f'href="{link}"', links)
+        self.assertNotIn("<img", links)
+
     def test_item_log_shows_unit_values_as_owners(self) -> None:
         folder = list_records.folder(MORTY.id)
         other_unit = replace(OTHER, kind="unit")
@@ -725,12 +739,14 @@ class ListPageTests(ListPageFixture):
                 if words:
                     self.assertIn(words, cast(str, send.call_args_list[1].args[2]))
                 self.assertEqual(self.priority_number(item.producer), item.number)
-                log = list_records.load(MORTY.id, item.id).log
-                self.assertEqual(len(log), len(started.log) + int(bool(words)))
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(len(saved.log), len(started.log))
                 if words:
-                    receipt = log[-1].what
-                    assert isinstance(receipt, list_records.PageFeedback)
-                    self.assertEqual((receipt.state, receipt.form_words), ("sent", words))
+                    # The words keep their place in the log. The sent start notice can come after them.
+                    prepared, = (notice for notice in the_list.feedback_requests(started).values() if notice.typed_words)
+                    receipt = the_list.feedback_requests(saved)[prepared.request]
+                    self.assertEqual((prepared.state, receipt.state, receipt.form_words), ("pending", "sent", words))
+                    self.assertIsInstance(receipt.delivered_at, datetime)
 
     def test_work_requests_repair_an_interrupted_queue_write(self) -> None:
         root = self.root / "reviews"

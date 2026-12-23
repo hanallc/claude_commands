@@ -60,6 +60,7 @@ from scripts.whoami import agent_accounts, run_out, usage_store
 from scripts.review_links.review_links_test_support import (
     write_server_config, setUpModule as setUpModule, new_item_notice_log as new_item_notice_log,
     read_new_item_notices as read_new_item_notices, HandlerCalls as HandlerCalls, ReviewLinksServerFixture,
+    old_review_place,
 )
 
 
@@ -67,7 +68,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
 
     def test_old_review_reads_after_the_question_move(self) -> None:
-        from scripts.for_you.action import review_place
         from scripts.production import family_move, update_registration
 
         case, key, row = self.filed_studio_team_question()
@@ -84,7 +84,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         target = studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, row.item.number)
         self.assertEqual(change_page.questions_url(), studio_page.PAGE_PATH + "#type=question")
         self.assertEqual(change_page.page_url(), "/console/changes.html")
-        for link in (review_place(key), review_page.PAGE_PATH + "?" + urlencode({"item": key}),
+        for link in (old_review_place(key), review_page.PAGE_PATH + "?" + urlencode({"item": key}),
                      review_page.PAGE_PATH + "?" + urlencode({"jump": key})):
             with self.subTest(link=link):
                 reply = self.request(link + "&_review_fragment=1",
@@ -395,7 +395,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts, "stored_weekly_quotas", return_value=quotas),
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0})):
             self.assertEqual(nav(), {"level": "urgent", "name": "Urgent: 4% left"})
             for body in ("quota_account=codex1&quota_level=urgent",
                          "quota_account=codex1&quota_account=claude1&quota_level=urgent&quota_reset=",
@@ -438,7 +438,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(reply.status, 200)
                     payload = cast(dict[str, object], json.loads(reply.body))
                     self.assertEqual({key: value for key, value in payload.items() if key != "alerts"}, {
-                        "available": True, "count": 0, "entries": [],
+                        "available": True, "count": 0,
                         "accounts_quota": {"level": "none", "name": ""},
                     })
                     form = urlencode({"quota_account": "codex1", "quota_level": "urgent",
@@ -3223,6 +3223,30 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                 self.assertEqual(head.headers["content-length"], reply.headers["content-length"])
                 cached = self.request(path, headers={**encoding, "If-None-Match": reply.headers["etag"]})
                 self.assertEqual((cached.status, cached.body), (304, b""))
+
+    def test_mockups_video_ranges(self) -> None:
+        folder = images.images_root(self.root) / "0123456789ab"
+        folder.mkdir(parents=True)
+        for suffix, media in (("webm", "video/webm"), ("mp4", "video/mp4"), ("png", "image/png")):
+            file = folder / f"image.{suffix}"
+            data = b"0123456789"
+            _ = file.write_bytes(data)
+            url = "/" + file.relative_to(self.root).as_posix()
+            full = self.request(url)
+            self.assertEqual((full.status, full.content_type, full.body), (200, media, data))
+            if suffix == "png":
+                self.assertEqual(self.request(url, headers={"Range": "bytes=1-3"}), full)
+                continue
+            self.assertEqual(full.headers["accept-ranges"], "bytes")
+            for span, start, stop in (("0-1", 0, 2), ("3-6", 3, 7), ("8-", 8, 10), ("-3", 7, 10), ("6-20", 6, 10)):
+                reply = self.request(url, headers={"Range": "bytes=" + span})
+                self.assertEqual((reply.status, reply.content_type, reply.body), (206, media, data[start:stop]))
+                self.assertEqual(reply.headers["content-range"], f"bytes {start}-{stop-1}/10")
+                self.assertEqual(reply.headers["content-length"], str(stop-start))
+            for invalid in ("10-", "6-2", "-", "-0", "bad"):
+                reply = self.request(url, headers={"Range": "bytes=" + invalid})
+                self.assertEqual((reply.status, reply.body, reply.headers["content-range"]), (416, b"", "bytes */10"))
+            self.assertEqual(self.request(url, headers={"Range": "bytes=0-1,4-5"}), full)
 
     def test_mockups_static_requests_serve_only_picture_files(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
