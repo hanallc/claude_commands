@@ -33,6 +33,7 @@ On natedev, compiles and test threads share one jobserver pool, `/dev/steve`. Ea
 
 The Cargo wrapper in `scripts/build_hold/cargo` sets `MOLD_JOBS=1` for build commands when `CARGO_MAKEFLAGS` names a FIFO pool.
 `invoke.sh` also exports `MOLD_JOBS=1` so that `cargo doc` and `cargo clippy --fix` keep the limit when they leave the pool.
+On natedev, `/build:hand_made` sets `MOLD_JOBS=1` for every program and shares only the lock file from the runtime folder.
 Each mold process waits for `$XDG_RUNTIME_DIR/mold-lock`. Only one program links at a time for that user.
 The wrapper leaves `MOLD_JOBS` unchanged for other commands and pools.
 
