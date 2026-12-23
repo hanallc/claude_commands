@@ -219,6 +219,7 @@ class AttemptCase(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        (self.root / "runtime").mkdir()
         self.repo = self.root / "repo"
         self.repo.mkdir()
         _ = (self.repo / "check.py").write_text(SCRIPT)
@@ -229,7 +230,7 @@ class AttemptCase(unittest.TestCase):
         clear_build_variables(self)
         self.cli = write_hand_made_fixture(self.root / "config")
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {
-            **config_environment(self.cli.parent),
+            **config_environment(self.cli.parent), "XDG_RUNTIME_DIR": str(self.root / "runtime"),
             "BUILDLOG_DIR": str(self.root / "buildlog"), "BUILDLOG_TARGET": "natedev"})))
         _ = self.enterContext(mock.patch.object(review, "reviewer_environment", return_value=({}, "claude2")))
         _ = self.enterContext(mock.patch.object(
