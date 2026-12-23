@@ -1921,6 +1921,21 @@ def with_saved_link(content: bytes, target: str) -> bytes:
     return script + content
 
 
+def video_range(header: str, size: int) -> tuple[int, int]:
+    """Return the first and last byte of one HTTP range."""
+    match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", header, re.IGNORECASE)
+    if not match or not size:
+        raise ValueError("Invalid video range")
+    first, last = match.groups()
+    if not first:
+        start, end = max(0, size - int(last)), size - 1
+    else:
+        start, end = int(first), min(int(last), size - 1) if last else size - 1
+    if start > end:
+        raise ValueError("Empty video range")
+    return start, end
+
+
 class ReviewLinksHandler(SimpleHTTPRequestHandler):
     """Serve regular files within the snapshot root, without directory indexes."""
 
@@ -2442,7 +2457,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if any(part == reply_tokens.KEY_NAME or private_name(part) for part in resolved.parts):
                 raise FileNotFoundError("private publisher file")
             image_root = (image_store.IMAGES_FOLDER,)
-            if (requested.parts[:1] == image_root or resolved.parts[:1] == image_root) and (
+            video = (requested.parts[:1] == resolved.parts[:1] == image_root
+                     and requested.suffix.lower() == file.suffix.lower() in image_store.VIDEO_SUFFIXES)
+            if not video and (requested.parts[:1] == image_root or resolved.parts[:1] == image_root) and (
                 requested.suffix.lower() not in image_store.SUFFIXES or file.suffix.lower() not in image_store.SUFFIXES
             ):
                 raise FileNotFoundError("not a Mockups picture file")
@@ -2479,6 +2496,22 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             modified = stat.st_mtime_ns // 1_000_000_000
             unchanged = self.static_file_unchanged(etag)
             size = stat.st_size
+            status = 200
+            if video:
+                content_type = "video/" + file.suffix[1:].lower()
+                headers["Accept-Ranges"] = "bytes"
+                requested_range = self.headers.get("Range")
+                if (not unchanged and self.command == "GET" and requested_range is not None
+                        and "," not in requested_range and self.headers.get("If-Range", etag) == etag):
+                    try:
+                        first, last = video_range(requested_range, size)
+                    except ValueError:
+                        headers["Content-Range"] = f"bytes */{size}"
+                        status, size = 416, 0
+                    else:
+                        headers["Content-Range"] = f"bytes {first}-{last}/{size}"
+                        _ = stream.seek(first)
+                        status, size = 206, last - first + 1
             if (is_html or compressed) and not unchanged:
                 with stream:
                     body = stream.read()
@@ -2487,7 +2520,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 wire = gzip_content(body) if compressed else body
                 stream = BytesIO(wire)
                 size = len(wire)
-            self.send_response(304 if unchanged else 200)
+            self.send_response(304 if unchanged else status)
             self.send_header("ETag", etag)
             self.send_header("Last-Modified", self.date_time_string(modified))
             if unchanged:
@@ -2499,7 +2532,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             for name, value in headers.items():
                 self.send_header(name, value)
             self.end_headers()
-            if unchanged:
+            if status == 206:
+                while size and (chunk := stream.read(min(size, 64 * 1024))):
+                    _ = self.wfile.write(chunk)
+                    size -= len(chunk)
+            if unchanged or status != 200:
                 stream.close()
                 return None
         except BaseException:

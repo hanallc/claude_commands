@@ -4261,6 +4261,11 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   `config/review_links.conf` sets the wait, the terminal rows and the band height.
 - The owner is the staff id that made the image. The command refuses an id that is not in the staff record.
 - The command accepts `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files.
+- Use `--image` alone for one `.mp4` or `.webm` video. Pairs, sequences, two halves and change images require pictures.
+  The server streams the file and accepts one byte range for a seek.
+  The card shows the first frame. Press **Play** or **Pause** to control playback.
+  Move the time bar to select a time. Press the video to enlarge it. Press it again or press Escape to close the large view.
+  A refresh keeps the video, its size and its playback state for the same card and file.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
 - A sequence shows a workflow as two or more images in order. Give one `--name` for each `--image`, in the same order.
@@ -4429,6 +4434,7 @@ The page then hides the card unless a new question answer needs review.
 Delete creates the empty `removed_from_mockups` file in the picture folder while it holds `images/.review-link-images.lock`.
 The Mockups page and the waiting count skip records whose folders have this file.
 The server keeps the picture's record and files. Links in items still open the picture, even if the tab has a retry draft.
+The Links box shows a video link without a thumbnail.
 The Links box shows one thumbnail for a picture or two side by side for a pair.
 The Links box and change cards use the same 280-pixel thumbnails and click-to-zoom viewer.
 The Links box shows one row per picture. The first link to that picture supplies the row.

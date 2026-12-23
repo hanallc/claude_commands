@@ -54,6 +54,20 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_a_video_link_has_no_thumbnail(self) -> None:
+        root = self.root / "reviews"
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = image_store.register_file(video, image_store.images_root(root), "Movement", allow_video=True)
+        link = f"/console/images.html#image={record['id']}"
+        item = self.add("Check the video", evidence=link)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                             status=change_page.DeliveryStatus(root),
+                                             review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertIn(f'data-list-picture="{record["id"]}"', links)
+        self.assertIn(f'href="{link}"', links)
+        self.assertNotIn("<img", links)
+
     def test_workflow_words_and_fixed_values(self) -> None:
         root = self.root / "reviews"
         bug = self.add("Check the page", item_type=list_records.ItemType.BUG)

@@ -2535,6 +2535,8 @@ def linked_picture_version(pictures: PictureLinkStore, entry: ListRecord, today:
 
 
 def picture_thumbnails(record: image_store.ImageRecord) -> str:
+    if Path(record["file"]).suffix.casefold() in image_store.VIDEO_SUFFIXES:
+        return ""
     files = images.shown_files(record)
     thumbnails = ''.join(change_page.change_thumbnail(images.image_path(record, file),
                          f'{label} · {record["title"]}' if label else record["title"]) for label, file in files)
