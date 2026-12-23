@@ -1762,6 +1762,8 @@ unit.director=flex
 
             _ = stack.enter_context(patch.object(accounts, "profile_account_capacity", side_effect=capacity))
             _ = stack.enter_context(world.connected())
+            # These cases prove the switch to Codex, which the commands refuse until the hooks run.
+            _ = stack.enter_context(patch.object(set_model, "_refuse_codex_production"))
             yield world, key
 
     def model_row(self, key: str) -> str:
@@ -2803,6 +2805,19 @@ unit.director=flex
                                          for row, _ in panes[:2]])
         settings = models_registry.launch_settings("direct", "impl")
         self.assertEqual((settings.kind, settings.model, settings.effort), ("codex", "gpt-6.2-sol", "high"))
+
+    def test_a_live_unit_or_showrunner_cannot_move_to_codex(self) -> None:
+        for kind in ("unit", "showrunner"):
+            with self.subTest(kind=kind):
+                parent = self.member("parent", "showrunner")
+                row = self.row(kind, FakePane("claude", "Fixture history"), member=replace(
+                    self.member(kind, kind), parent=staff.ReportsTo(parent.id) if kind == "unit" else staff.StaffRoot()))
+                before = self.registry.read_text()
+                code, _output, error = self.invoke(kind + "s", "sol", "high", "--member", row[0].id,
+                                                   panes=(row,), absent=(parent,))
+                self.assertEqual(code, 2)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
+                self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
 
     def test_f007_update_live_codex_showrunners(self) -> None:
         with patch.object(state_backup_peer, "restore_for_switch", side_effect=AssertionError("Restored a live role.")):

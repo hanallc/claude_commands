@@ -17,6 +17,7 @@ The command reports each session that it cannot update.
 Use `--member NAME` to select one member, or a named test profile for design or review.
 Select a namesake unit by staff ID or `SHOWRUNNER/UNIT`.
 A producer, showrunner or unit director can change between Claude and Codex. A live worker keeps its program.
+Until the Codex pilot ends, a live unit or showrunner cannot move to Codex.
 Add `--account ACCOUNT` to move the member to that account. Without it, the account of its role applies.
 On `pending`, run the same command again.
 Use `agents set-model units --member STAFF_ID --remove-override` to remove an override. The member then takes the role default and its program.
