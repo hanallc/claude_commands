@@ -127,7 +127,7 @@ class UnitQueueListTests(unittest.TestCase):
     def test_queue_titles_in_the_new_model(self) -> None:
         list_settings.write_model(list_records.folder(self.keeper), list_settings.Model.NEW)
         titles = (("Design the report", ItemType.ENHANCEMENT),
-                  ("Should the page show it?", ItemType.QUESTION),
+                  ("Should the page show it?", ItemType.ENHANCEMENT),
                   ("Plan: the page", ItemType.ENHANCEMENT),
                   ("Investigate the page", ItemType.INVESTIGATION))
         for number, (title, kind) in enumerate(titles, start=1):

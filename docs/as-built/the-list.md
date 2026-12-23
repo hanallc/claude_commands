@@ -69,10 +69,11 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 8 entry with the current record stamp needs no record read.
-For version 6, version 7 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
-The reader can reuse a matching version 6 or 7 entry if the item is not a Plan and the record contains no `part_of:`, `Step started` or `Plan approved`.
-Version 6 also requires a record header without `design` or `later_reports`.
+A version 9 entry with the current record stamp needs no record read.
+For versions 6 to 8 or a different stamp, the reader checks the record against the saved SHA-256 revision.
+The reader reuses an older entry only if the record rules out a design, a `not_before` time and a Question.
+Versions 6 and 7 also require an item outside a Plan, with no step or Plan approval. The item cannot be a Plan.
+Version 6 also requires a header without `later_reports`.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
 The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
@@ -107,6 +108,7 @@ A List CLI `add` or `update` draft gets one refusal in total, over all fields of
 Each caller has its own draft, so the save of another caller does not clear the refusal.
 A refusal by a length limit, a fixed text rule or the model counts as that refusal.
 That refusal names the findings of all sent fields. Each finding starts with its field name.
+Its end names the length limit of each text field and each fixed rule, so the corrected call can keep them. A limit that cannot be read is left out.
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
 Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
@@ -117,7 +119,7 @@ After model feedback, repeat `/new_item`, List `add`, or Change `add` with the s
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
 The New item page and `/new_item` keep nate's words as the description. They skip the title limit and text review for his words.
 For a session's own words, `/new_item` skips both checks for a Bug, Enhancement or Feature.
-For other types, the model sees the title once. A refusal includes both the title limit and the model findings.
+For other types, the model sees the title once. A refusal includes the title findings, the model findings, the title limit and the fixed rules.
 A fixed-rule refusal also gives the model feedback, so one edit can fix all findings. The next call that keeps the limits and rules saves.
 The sentence count reads a quoted screen text as one word, so a "?" inside the quote ends no sentence.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
@@ -963,15 +965,30 @@ It raises `ListError` for other states. The work read calls it for Queued items.
 The caller supplies the whole List, the owner's queue order, the current time, the user zone and the style item numbers.
 The function reads no file or clock and takes no lock.
 With the new model, `scripts/production/owner_work.py` supplies these inputs for the queue and take commands.
-It supplies no style item numbers yet. The org chart keeps the old read.
+It takes the style item numbers from `scripts/style/style_item.py`.
+The work read uses saved List summaries. It reads a full record for a missing or pending index entry.
+It skips unreadable records. An unreadable root or List folder stops the read.
+Each summary includes the step, Plan membership, delivery within a Plan, Plan approval, design, earliest start time and tags.
+It identifies Questions even when an older item has no recorded type.
+One read for several owners groups items by owner and calculates the links and counted Plan states once.
 
-`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action` and `reasons`.
+With the new model, the org chart uses the same rows for each count and the open queue.
+It shows Working, Queued, Scheduled and New in order. A Plan has no queue place.
+A unit with only open Questions stays visible with a work count of zero.
+If an order file is unreadable, the chart counts the rows without that order.
+Only the open queue of that owner reports the error.
+With the old model, the org chart uses the original queue and its three parts.
+
+`the_list.py queue --owner <staff id> --json` keeps the old keys and adds `action`, `reasons` and `step`.
 The action uses lower case and hyphens. The reasons give the text of each reason in order.
-Without `--json`, the last two columns show the action and reasons.
+The `step` field gives the current step or `null` when the item has no step.
+Without `--json`, the last three columns show the action, reasons and step.
+The last column stays empty when the item has no step.
 
-`the_list.py take <item>` reads the caller's work before it takes the List write lock.
+`the_list.py take <item>` reads the full item before it reads the saved rows.
+Under the List write lock, the start compares the saved item with the full item from the first read.
 The take uses only records in the List folder of the keeper. Two names can refer to the same folder.
-Only TAKE permits a start. The command checks the item again under the lock.
+Only TAKE permits a start.
 If the item changed or a Task dependency opened again, it releases the lock and reads the work again.
 One write saves Working, the ETA, the first step, the Working count, the caller and the time.
 The start removes the item from the queue order.
@@ -1034,7 +1051,7 @@ It writes `<holder>.md` for each showrunner or producer that owns open items.
 - The Owner cell holds the name, or the path (`show/unit`) when two members have the same name.
 
 It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
-Each holder corrects its Owner and State cells. morty settles the producer rows.
+Each holder corrects its Owner and State cells. The producer of each item settles its producer row.
 
 `owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List producer.
 - It checks every row first. One bad owner or state refuses the write, and no record changes.
@@ -1043,8 +1060,84 @@ Each holder corrects its Owner and State cells. morty settles the producer rows.
 - A row can only keep its state or move New or Working to Queued. It skips a Closed item.
 - A state that changed after the dry run (the Now cell) stays as it is. The row sets only the owner, and the result names it.
 - In item number order, it sets each new owner and puts each Queued item at the bottom of its owner's queue.
-- It changes no producer field. morty changes a producer field on a producer's word.
+- It changes no producer field. The producer of an item changes it with `the_list.py update --producer`.
 - A rerun changes nothing.
+
+### Owner mapping
+
+Use `scripts/production/owner_mapping.py` before the owner moves work to the List.
+Use the staff name or ID for `<owner>`.
+
+1. Run `owner_mapping.py read <owner>`.
+2. Run `owner_mapping.py mark <owner> <key>... keep` for one or more entries to move.
+3. Run `owner_mapping.py mark <owner> <key>... drop --reason "<reason>"` for entries to omit.
+4. Run `owner_mapping.py show <owner>` to see the counts, reviews and results.
+
+The command reads the unit queue and plans with unfinished phases from the staff document and run history.
+It reads each `-next.md` file once and reads `next_items_pending.md` in the open run folder.
+It finds standing plans in `docs/style-production/units/` in the owner’s worktree.
+Only a standing plan uses the style item.
+If several phases name the same item in one read, each phase gets a new item unless you specify `--item`.
+Each later read includes the saved plan paths and add-on paths.
+The `mark` command applies the same options to all keys and uses the List facts from the last read.
+An unknown key stops the command before it saves any review.
+Use `--plan <path>` or `--add-ons <path>` with `read` for other files.
+The report lists missing files and open List items whose Unit names this owner while another role owns the item.
+
+- Use `--item <number>` for existing work or the item that holds a plan.
+- Use `--proof` for unfinished proof or `--approval "<sentence>"` for work that needs approval from nate.
+- Use `--working` for a phase in the merge line.
+- For an add-on, give the action, answer and target with `--action`, `--answer` and `--target`.
+  Use `--target L17` with `--answer current` to select the phase that uses L17.
+  A missing entry or an unavailable phase needs a new review.
+  Use `--same-as` for duplicate work and `--finished` for completed work.
+  Use `--ask-on`, `--recommend` and `--done-when` for a question.
+
+The mapping stores each source, order, text, After reference, review and result in `~/.local/state/owner-move/<staff ID>.json`.
+`OWNER_MOVE_STATE_DIR` selects another folder.
+A List restore keeps the mapping. These commands change no old source or List record.
+A second read keeps reviews for unchanged entries and reports new and missing keys.
+A change to the words or After reference replaces the old key with a new one.
+
+### Owner transfer
+
+1. Run `scripts/production/owner_transfer.py run <owner>` after the review.
+2. Review any entries that the command lists for review.
+3. Repeat the command after you mark those entries.
+4. Let simone read `<staff ID>-report.md` in the mapping folder.
+5. Use `release <owner>` to keep the move or `restore <owner>` to reverse it.
+
+The command locks the unit queue and stops the List.
+It reads the sources again and applies the mapping rules.
+Each queue entry needs a mark, even when a removal names it.
+Choose an open container for each Plan and an item with an owner for each question.
+If an entry needs review, the command releases the stop without a move.
+Otherwise, the command saves a backup before it changes the List.
+Each Plan gets a new `<plan stem>-list.md` document beside the old plan.
+The command preserves existing files and reports a name conflict for review.
+It stores a new or converted Plan as Queued. An existing Plan keeps its state unless it is New.
+The List calculates the displayed state from the lines.
+Each new Working line starts without an ETA.
+A Working Task stays Working. The Blocked mark and the next step identify open work that it needs.
+A queue entry with a question title becomes an Enhancement.
+Existing items keep their order, including items without a saved place.
+New Queued Plan lines precede new queue entries.
+The tool saves the queue map last.
+A second run reports the stop or gives the report path after release.
+
+The tool checks the items, queue map and work of the owner.
+It prints the report and saves Markdown and JSON copies.
+The List stays stopped until release or restore.
+Neither command takes the queue lock. A queue command can hold that lock while it waits for the List.
+A restore returns the old records and removes new documents and the new map.
+If the tool stops unexpectedly, use `scripts/list_stop/list_stop.py recover` before you try again.
+
+Use `owner_transfer.py answer <owner> <entry> --text "<answer>"` for a late answer.
+The command saves the full answer in `<staff ID>-answers.json` before it writes one line in the item log.
+A retry completes missing writes without duplicates.
+The log names the author and any open question. Nate decides the question.
+The item that holds the work receives the note, including a duplicate entry or work that Nate queued.
+An answer starts no work.
 
 ## Go requests
 
