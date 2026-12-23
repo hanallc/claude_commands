@@ -18,7 +18,7 @@ from unittest import mock
 
 from scripts.build_queue import placement
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.production import checkpoint_gate, land_queue, merge_bisect, merge_checkpoint, merge_group_record
+from scripts.production import checkpoint_gate, land_queue, merge_bisect, merge_checkpoint, merge_group_record, production_doc
 from scripts.production.cli_fixture import process_boundary
 from scripts.lib import build_folders
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -566,6 +566,22 @@ class CheckpointUrgentTests(MergeCheckpointFixture):
                 self.assertTrue(claimed.get("order"))
                 notice.assert_not_called()
                 self.assertEqual(shlex.split(land_queue.take_urgent(land_queue.OrderKind.FIRST)), words)
+
+    def test_a_fault_of_the_production_document_keeps_the_order(self) -> None:
+        self.prepare_after_merge_gate(blocked=False)
+        words = self.ordered_checkpoint(self.checkpoint(), land_queue.OrderKind.FIRST)
+        missing = production_doc.PromoteTo((self.root / "missing",), production_doc.NoMac())
+        with (mock.patch.object(land_queue, "send_merge_wake") as notice,
+              mock.patch.object(production_doc, "promotion_from_doc", return_value=missing)):
+            result = self.invoke(words)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, output)
+        self.assertIn("missing does not exist", output)
+        self.assertIn("the change keeps its claim; send nothing", output)
+        claimed, = land_queue.pending_urgents()
+        self.assertTrue(claimed.get("order"))
+        notice.assert_not_called()
+        self.assertEqual(shlex.split(land_queue.take_urgent(land_queue.OrderKind.FIRST)), words)
 
     def test_an_order_for_documents_only_runs_no_merge_tests(self) -> None:
         self.prepare_after_merge_gate(blocked=False)

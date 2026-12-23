@@ -1214,7 +1214,8 @@ class RetireUnitTests(RetireUnitFixture):
     def test_retirement_names_the_checkout_tab_that_has_work_or_unknown_facts(self) -> None:
         shell = self.checkout_tab()
         world = self.pane_world
-        for case, reason in (("editor", "foreground"), ("job", "background job"), ("agent", "agent runs"),
+        for case, reason in (("editor", f"a program runs in the foreground: vim (process {shell + 88})"),
+                             ("job", "background job"), ("agent", "agent runs"),
                              ("text", "unsent text"), ("screen", "cannot read the screen")):
             with self.subTest(case=case), ExitStack() as changes:
                 inside = [shell]
@@ -1235,7 +1236,7 @@ class RetireUnitTests(RetireUnitFixture):
                 self.assertEqual(code, 1, output)
                 self.assertIn('tab "notes" (agents:w1:p3) stays open', output)
                 self.assertIn(reason, output)
-                self.assertIn(f"agents retire {self.unit_staff_id}", output)
+                self.assertIn(f"End its work or close the tab, then run agents retire {self.unit_staff_id}.", output)
                 self.assertEqual(world.closed, [])
                 self.assertTrue(self.worktree.exists())
                 self.assertIsNotNone(staff.by_id(self.unit_staff_id))
@@ -1255,7 +1256,7 @@ class RetireUnitTests(RetireUnitFixture):
             code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertIn('tab "notes" (agents:w1:p3) stays open', output)
-        self.assertIn("a program runs in the foreground", output)
+        self.assertIn(f"a program runs in the foreground: vim (process {shell + 88})", output)
         self.assertIn(f"agents retire {self.unit_staff_id}", output)
         self.assertIn("Cleanup journal retained", output)
         self.assertIn("w1:p3", world.locations)

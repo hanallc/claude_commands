@@ -18,7 +18,7 @@ from scripts.list_stop.admission import admitted
 from scripts.production import list_records, list_settings
 from scripts.production import list_destination, issues, list_exchange, record_store, staff, the_list, update_registration
 from scripts.review_links import answer_sources, list_page, staff_names
-from scripts.review_links.browser_test_support import PageChrome
+from scripts.review_links.page_chrome import PageChrome
 
 
 def linked_questions(state: Path, keys: set[str]) -> dict[str, Path]:

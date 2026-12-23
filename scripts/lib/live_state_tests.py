@@ -152,6 +152,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     KeptPlace("scripts/lib/test_container.py", "test_gate_parent_through_bwrap", Access.SERVICE,
               "Check the AWS gate fixture’s user manager before the test starts a private scope.", Effect.READ,
               'manager = subprocess.run(["systemctl", "--user", "show", "--property=Version", "--value"],'),
+    KeptPlace("scripts/lib/test_mac_wake.py", "test_the_watcher_lives_after_its_starting_service_ends", Access.SERVICE,
+              "Start the fixture watcher from a oneshot service that ends; both units use the temporary queue and end.",
+              Effect.PRIVATE_WRITE, "service = subprocess.run("),
     *kept_sites("scripts/notify/test_pushover.py", Access.PROCESS, Effect.READ,
                 "Expect the runner's parent PID that cancel names as its default source.", (
         ("test_cancel_posts_cancel_by_tag_with_the_token_and_logs",
@@ -484,6 +487,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_test_chrome_writes_no_shared_memory_file_to_dev_shm",
          'for entry in Path("/proc").iterdir():'),
     )),
+    KeptPlace("scripts/review_links/test_console_shot.py", "test_term_stops_the_scope_and_removes_the_private_folder",
+              Access.SERVICE, "Read only the uniquely named scope that this test started.", Effect.READ,
+              'status = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True)'),
     *kept_sites("scripts/test_times/test_module_cost.py", Access.PROCESS, Effect.READ,
                 "Check the state of a child that the module cost fixture starts.", (
         ("test_command_leftover_limit_names_and_stops_a_live_orphan",

@@ -54,10 +54,10 @@ from scripts.alerts import aws_reads
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_files
-from scripts.message import send_result, session_send
+from scripts.message import review_hold, send, send_result, session_send
 from scripts.review_links.browser_test_support import (
     Chrome, firefox_probe_results, shared_chrome, FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, firefox_start_failure,
-    firefox_test_environment, shared_firefox, firefox_probe_failure, marionette_command, marionette_limit,
+    firefox_test_environment, shared_firefox, marionette_command, marionette_limit,
     USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
 from scripts.review_links.server_test_support import started_review_server
@@ -367,6 +367,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
         self.go_posts: HandlerCalls = HandlerCalls()
+        self.held_replies: HandlerCalls = HandlerCalls()
         self.new_item_deliveries: list[threading.Thread] = []
 
     @property
@@ -467,6 +468,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "REBUILD_NEEDS_DIR": str(temporary / "rebuild-needs"),
             "XDG_STATE_HOME": str(temporary / "key-state"),
             "STAFF_FILE": str(staff_file)})))
+        _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
         self.outside = temporary / "outside.txt"
         _ = self.outside.write_text("outside the served root", encoding="utf-8")
         # The startup tests exercise code scans and recovery separately.
@@ -482,6 +484,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
         go_posts = self.go_posts
+        held_replies = self.held_replies
         self.new_item_deliveries.clear()
         start_delivery = server.start_new_item_delivery
 
@@ -499,7 +502,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             def store_direct(self, route: SplitResult, apply: Callable[[], None], received: bytes | None = None) -> None:
                 # The next save of an item runs in its own request only after this call ends.
                 posts = (review_posts if route.path in serve.CARD_SAVE_PATHS else
-                         list_posts if route.path in serve.LIST_ACTION_PATHS else HandlerCalls())
+                         list_posts if route.path in serve.LIST_ACTION_PATHS else
+                         go_posts if route.path == go_ledger.GO_PATH else HandlerCalls())
                 with posts.running():
                     super().store_direct(route, apply, received)
 
@@ -535,6 +539,16 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 with go_posts.running():
                     super().go_post()
 
+            @override
+            def saved_reply(self, held: send_hold.HeldFields, *, stopped: bool = False) -> None:
+                with held_replies.running():
+                    super().saved_reply(held, stopped=stopped)
+
+            @override
+            def hold_result(self, hold_id: str) -> None:
+                with held_replies.running():
+                    super().hold_result(hold_id)
+
         server.RequestHandlerClass = ReviewFixtureHandler
         self.port = server.server_port
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -547,6 +561,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
         # A held send goes through this server, so each one finishes before the server stops, as in the live server.
         # A browser can still post after the stop. Such a post gets its answer at once, not after half the page limit.
         with patch.object(send_hold, "result_wait", return_value=0):
+            # A reply that began before the test end waits for its send. A stop first would keep that send unsent.
+            self.assertTrue(self.held_replies.wait_until_none_run(), "A reply to a held send did not finish.")
             self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
             # Finish writes before test cleanups restore the state folders.
             self.server.shutdown()
@@ -2578,26 +2594,17 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
     def post_go(self, body: str, *, client: str = "127.0.0.1",
                 send_error: Exception | Callable[..., change_page.DeliveryOutcome | None] | None = None
                 ) -> tuple[int, bytes, Mock]:
-        """Post one Go and wait until its delivery ends."""
-        delivered = threading.Event()
-        deliver = list_page.deliver_go
+        """Post one Go and wait until its delivery and its save end, so the next Go of the item runs in its own request."""
         go_post = serve.ReviewLinksHandler.go_post
 
         def post_from_client(handler: serve.ReviewLinksHandler) -> None:
             handler.client_address = (client, handler.client_address[1])
             go_post(handler)
 
-        def deliver_and_finish(ledger: Path, go_id: str) -> None:
-            try:
-                _ = deliver(ledger, go_id)
-            finally:
-                delivered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send_error) as delivery,
-              patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client),
-              patch.object(list_page, "deliver_go", side_effect=deliver_and_finish)):
+              patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client)):
             code, reply = self.post(go_ledger.GO_PATH, body)
-            if code == 200:
-                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(self.go_posts.wait_until_none_run(), "The Go POST did not finish.")
         return code, reply, delivery
 
     def sent_messages(self, delivery: Mock) -> dict[str, list[str]]:
@@ -4302,30 +4309,14 @@ STEPS
 
     def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                           route: str = '/') -> None:
-        self.run_probe_with_tab(handler, complete, route, self.firefox_commands)
-
-    @staticmethod
-    @contextmanager
-    def open_single_origin_tab(destination: str) -> Generator[Callable[..., object]]:
         browser = shared_firefox()
-        with browser.single_origin_page(destination, 1600, 1100):
-            yield browser.send
-
-    def run_single_origin_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
-                                route: str) -> None:
-        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab, shared_firefox().log)
-
-    def run_probe_with_tab(
-        self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, route: str,
-        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]], log: Path | None = None,
-    ) -> None:
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
             try:
-                with open_tab(f'http://127.0.0.1:{server.server_port}{route}') as command:
+                with browser.single_origin_page(f'http://127.0.0.1:{server.server_port}{route}', 1600, 1100):
                     if not complete.wait(TEST_HANG_GUARD_SECS):
-                        self.fail(firefox_probe_failure('The browser did not post the probe result.', command, log))
+                        self.fail(browser.probe_failure('The browser did not post the probe result.'))
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
@@ -4334,14 +4325,6 @@ STEPS
     def firefox_probe_results(self, page: bytes, *, width: int | None = None,
                               reload_page: bytes = b'', image: bytes = b'',
                               legacy_pages: Mapping[str, bytes] | None = None) -> list[list[str]]:
-        return self.probe_results(self.run_browser_probe, page, width=width, reload_page=reload_page,
-                                  image=image, legacy_pages=legacy_pages)
-
-    def probe_results(
-        self, run_probe: Callable[[type[BaseHTTPRequestHandler], threading.Event, str], None], page: bytes, *,
-        width: int | None = None, reload_page: bytes = b'', image: bytes = b'',
-        legacy_pages: Mapping[str, bytes] | None = None,
-    ) -> list[list[str]]:
         results: list[list[str]] = []
         complete = threading.Event()
         frame = b'<iframe src="/accounts"></iframe>' if width is None else (
@@ -4383,7 +4366,7 @@ STEPS
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        run_probe(Probe, complete, '/')
+        self.run_browser_probe(Probe, complete)
         return results
 
     def check_owner_refresh(self, page: str, initial: dict[str, object], fresh: dict[str, object],

@@ -2900,7 +2900,8 @@ class Herdr(pane_reader.HerdrReader):
             raise HerdrFailure("the terminal changed or has no ID")
         foreground = pane_reader.pane_foreground(HerdrPlace(self.session, pane), info)
         if isinstance(foreground, pane_reader.PaneWithNonAgentForeground):
-            raise HerdrFailure("a program runs in the foreground")
+            programs = ", ".join(f"{process.command} (process {process.pid})" for process in foreground.processes)
+            raise HerdrFailure(f"a program runs in the foreground: {programs}")
         if isinstance(foreground, pane_reader.UnknownPaneOwner):
             raise HerdrFailure(f"the foreground process is unknown: {foreground.reason}")
         if not isinstance(foreground, pane_reader.ObservedEmpty):

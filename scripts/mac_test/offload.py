@@ -2625,7 +2625,13 @@ def release_claim(
     if isinstance(result, CommandOutput) and result.status == 0:
         pending_start_path(target, identity, scope_key=controller.claim_scope_key).unlink(missing_ok=True)
         return ClaimReleaseConfirmed()
-    return ClaimReleaseUnconfirmed("the provider did not confirm exact release")
+    if isinstance(result, CommandOutput):
+        cause = " ".join(result.stderr.split()) or f"the release ended with status {result.status}"
+    elif isinstance(result, command_capture.CommandTimedOut):
+        cause = "the release reached its time limit"
+    else:
+        cause = "the release could not start"
+    return ClaimReleaseUnconfirmed(f"the provider did not confirm exact release: {cause}")
 
 
 def give_back_claim(controller: ProcessController, target: str = "") -> None:
@@ -5272,6 +5278,10 @@ def leased_offload(controller: ProcessController, config: OffloadConfig, request
             return result
         return MacCleanupUnconfirmed(elapsed_seconds(started), "the fixed build folder clearance is unconfirmed")
     if isinstance(released, ClaimReleaseUnconfirmed):
+        if isinstance(result, (PassedOnMac, FailedOnMac)):
+            # The claim stays. The watcher releases it after it proves that the Mac is clear.
+            print(f"mac_test: {released.reason}", file=sys.stderr, flush=True)
+            return result
         return MacCleanupUnconfirmed(elapsed_seconds(started), released.reason)
     if isinstance(result, MacSetupFailurePendingCleanup):
         print("mac_test: nextest setup failed", file=sys.stderr, flush=True)

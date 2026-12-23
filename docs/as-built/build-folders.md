@@ -141,6 +141,11 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
   If a prior copy stopped before it recorded the stage identity, a retry reports that stage and makes a fresh copy.
   A managed unit rename uses `unit_folder_rename` to move the unit's source and build folders together.
   It removes the lease and lock files for the checkout and output names that it clears.
+  It removes the old source folder and the old build folder of the unit when both of these are true:
+  - The folder is empty.
+  - The folder is the one that this rename moved. The rename journal saves its device and inode at the first try.
+
+  Each other old folder stays, and the rename prints `kept for a manual removal list: …` for it.
 - `worktrees.py next-flat` lists one old path with its kind, staff owner, fix command, and the count of other items.
   It lists old links first, old flat checkouts second, and unused folders last. It sorts paths within each kind.
   A folder with no checkout, model path, staff location, or live session start path is unused.
@@ -523,6 +528,7 @@ A part of a fixed folder holds only the folder's own lease (`form_folder_locks(c
 `FixedFolderPartProofTests` proves report mode, remove mode and a held build in bubblewrap.
 On the Mac, the use check reads only the Mac's own claims (`floor_claims.read_claims(local_only=True)`). The Mac sweep runs while natedev is offline.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
+Before the folder locks and the walks, `removal_guard.refuse_near_git` keeps a folder with `.git` at its top or below its `tmp` folder. The full walk checks each other place.
 `sweep.py hand-check <path>` runs the same checks on one path before a removal by hand, and removes nothing.
 For a kept target folder, it also lists the parts that no later build reads, from `target_leftovers` (`docs/as-built/removal-by-hand.md`, check 5).
 The removal guard, the worktree maker and the phase reservation read the approved repository names from `build_folders.verified_main_checkouts()`.
