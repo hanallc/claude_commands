@@ -32,9 +32,6 @@ PAGE = "scripts/build_queue/memory_live.html"
 # The program and shared files that make the Builds page from its template.
 PAGE_CODE = (PAGE, "scripts/build_queue/memory_feed.py", "scripts/review_links/page_frame.py",
              "scripts/review_links/console_theme.py", "scripts/review_links/setting_controls.py")
-# Four seconds are longer than one feed cycle, which can separate a new report from its version.
-LIVE_READ_ATTEMPTS = 9
-LIVE_READ_PAUSE_SECONDS = 0.5
 SIDES = ("before", "after")
 Failure = Literal["page absent", "part absent on this side", "memory limit", "stopped", "render failed"]
 
@@ -125,23 +122,23 @@ def read_data(memory: bytes, report: bytes) -> Reading:
     return Reading(memory, report, stamp, json.dumps(kill).encode())
 
 
-def live_reading(folder: Path) -> Reading:
+def live_reading(folder: Path, interval_seconds: float) -> Reading:
     from scripts.build_queue.memory_feed import published_report
 
     path = folder / "memory.json"
-    for attempt in range(LIVE_READ_ATTEMPTS):
-        if attempt:
-            time.sleep(LIVE_READ_PAUSE_SECONDS)
+    # One feed cycle can separate a new report from its version. Read again after each cycle, for two cycles.
+    deadline = time.monotonic() + 2 * interval_seconds
+    while True:
         memory = path.read_bytes()
         version = cast(dict[str, object], json.loads(memory)).get("report_version")
         report = (folder / "report.json").read_bytes()
-        if version != cast(dict[str, object], json.loads(path.read_bytes())).get("report_version"):
-            continue
+        same_version = version == cast(dict[str, object], json.loads(path.read_bytes())).get("report_version")
         # The feed writes the new report before it publishes the new version.
-        if version and version != published_report(report.decode(), "").version:
-            continue
-        return read_data(memory, report)
-    raise ValueError(f"The live report did not match the queue reading after {LIVE_READ_ATTEMPTS} attempts.")
+        if same_version and (not version or version == published_report(report.decode(), "").version):
+            return read_data(memory, report)
+        if time.monotonic() >= deadline:
+            raise ValueError("The live report did not match the queue reading for two feed cycles.")
+        time.sleep(interval_seconds)
 
 
 def readings(data: str) -> tuple[Reading, Reading]:
@@ -149,7 +146,8 @@ def readings(data: str) -> tuple[Reading, Reading]:
     from scripts.lib import conf
 
     if not data:
-        reading = live_reading(configured_output_folder(conf.read("memory_feed")))
+        settings = conf.read("memory_feed")
+        reading = live_reading(configured_output_folder(settings), settings.number("interval_seconds"))
         print("Data from one private copy of the published page.", flush=True)
         return reading, reading
     folder = Path(data)
