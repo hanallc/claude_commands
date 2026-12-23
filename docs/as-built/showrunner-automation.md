@@ -1465,7 +1465,7 @@ Saved progress state uses the fixed staff reference instead of a copied session 
   A replaced session therefore keeps its peer-wait classification.
   Registry display names do not select these peers.
 
-`agents cast` selects an idle Claude session by tab title or native ID. An ID requires a unit name.
+`agents cast` selects an idle Claude or Codex session by tab title or native ID. An ID requires a unit name.
 `agents promote UNIT [NEW_NAME]` and `agents demote SHOWRUNNER` read the parent from staff.
 Promotion records the parent name in the child launch receipt, including when a terminal starts the command.
 A retry uses the original unit name for the promotion journal and the new showrunner name for the staff row.

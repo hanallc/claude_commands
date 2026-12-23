@@ -997,7 +997,7 @@ The cast saves this row before the stop. The default unit profile stays the same
 The cast saves a record for the showrunner and unit before it writes the profile.
 The terminal prints `agents cast SESSION unit NAME --showrunner SHOWRUNNER` with the conversation ID and options before the stop.
 Repeat that command after an interruption. The cast removes its record after it clears the opening and launch intent.
-Retirement keeps production rows. Only test members accept `agents set-model units --member STAFF_ID --remove-override`.
+Retirement removes this row. For a live or test unit, `agents set-model units --member STAFF_ID --remove-override` also removes it.
 The attach path in `add_unit.py` stops the source and proves that the process ended.
 It resumes the same conversation in its original folder on the units account.
 A new unit waits on standby without a plan.
