@@ -7731,8 +7731,12 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  return queue.tail;
 }
 async function readTagResult(response){
- const result=await response.json();
+ let result=await response.json();
  if(response.status===202 && result.reason) return {held:result.reason};
+ if(response.headers?.get('X-Send-Hold')==='held'){
+  response=await heldFetch.resume(result.hold,{requestTimeoutSeconds:listRequestSeconds()});
+  result=await response.json();
+ }
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
   throw new Error('The response has no saved tags.');
@@ -7748,7 +7752,8 @@ async function saveListTag(key,edit,draft,undo){
   const {token}=signed;
   request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
-  result=await readTagResult(await fetch(location.pathname,{method:'POST',body,signal:listRequestSignal()}));
+  const headers={'X-Undo-Request':heldFetch.newId()};
+  result=await readTagResult(await fetch(location.pathname,{method:'POST',body,headers,signal:listRequestSignal()}));
   if(result.held){
    if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
    return true;
@@ -9817,9 +9822,9 @@ async function markDeliveredSeen(){
   const keys=[...pendingDeliveries];
   try{
    const body=JSON.stringify({token:content.dataset.deliverySeenToken,keys});
-   const response=await fetch(content.dataset.listPath+'?''' + DELIVERED_SEEN_QUERY + r'''',{
+   const response=await heldFetch(content.dataset.listPath+'?''' + DELIVERED_SEEN_QUERY + r'''',{
     method:'POST',headers:{'Content-Type':'application/json'},body,keepalive:body.length<60000,
-    signal:listRequestSignal(),
+    signal:listRequestSignal(),repeatable:true,requestTimeoutSeconds:listRequestSeconds(),
    });
    if(!response.ok) throw Error();
    for(const key of keys){
@@ -10809,7 +10814,7 @@ function bindFeedbackForm(form,view=tableView){
     const requestTimeoutSeconds=listRequestSeconds();
     const response=await (action==='works' || usesWords || heldSave
      ? hold.post(actionPath,{...options,requestTimeoutSeconds},saveAction || asksQuestion ? null : receiver)
-     : fetch(actionPath,{...options,signal:listRequestSignal()}));
+     : heldFetch(actionPath,{...options,signal:listRequestSignal(),repeatable:true,requestTimeoutSeconds}));
     if(!questionRead){
      refused=!priorityWithWords && !(clearsPriority && retried) && !response.ok && (response.status<500 ||
       (!carriesActionWords && !asksQuestion && !parkingReceipt && !clearsPriority && action!=='remove'));
@@ -11377,7 +11382,9 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
  }
  let result={},error='';
  try{
-  const response=await fetch(path,options);
+  const response=await (go || retry
+   ? heldFetch(path,{...options,repeatable:true,requestTimeoutSeconds:listRequestSeconds()})
+   : fetch(path,options));
   const payload=await response.json();
   if(!payload || typeof payload!=='object' || Array.isArray(payload))
    throw new Error('The saved words status is unavailable.');
@@ -12865,14 +12872,9 @@ function signedSequence(section){
  return {request:section.dataset.unlinkRequest,token:section.dataset.unlinkToken};
 }
 async function postListAction(body){
- let response=await fetch(actionPath,{method:'POST',body,signal:listRequestSignal()});
- let result=await response.json();
- // The server has the save, but an earlier save of the item goes first.
- if(response.headers?.get('X-Send-Hold')==='held'){
-  response=await heldFetch.resume(result.hold,{requestTimeoutSeconds:listRequestSeconds()});
-  result=await response.json();
- }
- return {response,result};
+ const response=await heldFetch(actionPath,{method:'POST',body,signal:listRequestSignal(),
+  repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
+ return {response,result:await response.json()};
 }
 async function postListEdit(body,failure,refused){
  // The request receipt makes a retry safe when the reply is lost.

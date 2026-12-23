@@ -5217,6 +5217,7 @@ The following actions wait so the user can undo them.
 The browser marks the send with `X-Undo-Hold: 1` and sets `X-Undo-Request` to a new request ID.
 If the browser loses the response, a retry of the same action uses the same request ID.
 The browser allows POST retries for two minutes after the first POST. After two minutes, it shows a failure.
+A List action that never offers Undo, a Go and a No have no such limit. Their body names the action, so a late repeat is safe.
 The server uses this ID for the hold. A repeated POST returns the same hold and the remaining Undo time.
 The server saves the body, with the Content-Type, Origin, Host and Accept headers, in `<root>/.review-link-holds/<id>.json`.
 Only the owner can read the folder and its files. The server answers 202 with `X-Send-Hold: held`.
@@ -5227,11 +5228,14 @@ The page sets the countdown start time to the time it shows the toast. A busy pa
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 The result reads and retry delays share the request timeout from the page or dialog settings.
 A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
-A pending answer gives the next read a new request timeout, because the server is still sending. The reads stop at the 300 s replay limit.
+Each pending answer gives the next read a new timeout.
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 The server stores the request immediately. It waits for the Undo time to end before it applies the action.
 When `undo_seconds` is zero, the server stores the request and applies it immediately.
-The original handler gives the page its usual response. Go and No use the same store.
+Go and No use the same store.
+If a stored List, Go or No request has an ID and needs a retry, the server returns the result or the hold.
+The page follows the hold until it gets the result.
+A request with no ID ends with its reply. The server does not repeat it, because its next press is a new save.
 In a List stop (`docs/as-built/list-stop.md`), the server also saves a List POST that has no Undo hold, with no Undo time.
 It answers 202 with the hold ID and the reason "The server saved your action. It applies when the List is released."
 Each held request stays pending until the release, also after a server restart, and then applies one time.
