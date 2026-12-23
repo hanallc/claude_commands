@@ -185,7 +185,7 @@ The work is on branch `dopey-p3` in `/home/natepiano/worktrees/claude/dopey/p3` 
 
 **Acceptance gate:** the proof of Phase 3 passes with these writers. A new change, a verdict, a question and a picture save on the sealed copy after the move. A completed request keeps its result across the move and the restore. A partial request sends only its missing message. The full test passes.
 
-### Phase 5 — The scan as a daily Scheduled item, off (step 28B)  · status: todo
+### Phase 5 — The scan as a daily Scheduled item, off (step 28B)  · status: done
 
 **Depends on:** Phase 1. Outside this plan: steps 23B and 25 on main, for the merge only.
 

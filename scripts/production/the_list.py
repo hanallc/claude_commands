@@ -6406,6 +6406,10 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
 def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, moment: datetime,
                          normal_window: timedelta) -> bool:
     """Return whether the item has notices deferred by a deadline."""
+    run_scan = cast(Callable[[staff.StaffId, str, datetime], bool],
+                    import_module("scripts.production.workflow_scan_job").run_due)
+    if run_scan(store.owner, identity, moment):
+        return False
     with exclusive(store.lock_path(), wait=False) as lock:
         if lock is LockResult.BUSY:
             return False
