@@ -20,7 +20,7 @@ from unittest import mock
 from scripts.agents import worker_lifecycle
 from scripts.agents.shutdown import retirement_production_of
 from scripts.copies import copies
-from scripts.herdr import pane_reader, pane_launch, worker_panes
+from scripts.herdr import herdr, herdr_types, pane_reader, pane_launch, worker_panes
 from scripts.herdr.herdr import HerdrPlace
 from scripts.lib import build_folder_lock, build_folders, conf, merged_branch, origin_deletion, process_group, process_start
 from scripts.lib import session_move
@@ -1141,6 +1141,87 @@ class RetireUnitTests(RetireUnitFixture):
                     self.assertEqual(left, [])
                     send.assert_called_once_with(child.pid, signal.SIGTERM)
                 self.assertIsNone(child.poll(), "the test patches the signal; the child still runs")
+
+    def checkout_tab(self) -> int:
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        world = self.pane_world
+        world.add(row, "w1:p3", live=False, label="notes", tab="w1:t3")
+        world.screens["w1:p3"] = "previous command\ncheckout % "
+        _ = self.enterContext(mock.patch.object(herdr, "live_sessions", return_value=[{"name": "agents"}]))
+        return pane_record.pane_shell_pid(HerdrPlace("agents", "w1:p3"))
+
+    def test_retirement_closes_only_empty_tabs_inside_the_checkout_after_the_check(self) -> None:
+        shell = self.checkout_tab()
+        row = staff.by_id(self.unit_staff_id)
+        assert row is not None
+        world = self.pane_world
+        world.add(row, "w1:p4", live=False, label="outside", tab="w1:t4")
+        world.screens["w1:p4"] = "elsewhere % "
+        unit = shutdown.retirement_find_unit("alpha", "alpha")
+        with mock.patch.object(unit_move, "processes_inside", return_value=[shell]):
+            result = shutdown.retire_local_unit(unit, settings=conf.read("production"), record=staff.snapshot(),
+                                                saved={}, run=shutdown.RetirementRun.CHECK)
+            self.assertEqual(result, shutdown.RetirementResult.COMPLETE)
+            self.assertEqual(world.closed, [])
+            self.assertTrue(self.worktree.exists())
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertFalse(self.worktree.exists(), output)
+        self.assertIn('closed the empty tab "notes" (agents:w1:p3)', output)
+        self.assertIn(("w1:p3", "terminal-w1:p3"), world.closed)
+        self.assertIn("w1:p4", world.locations)
+        self.assertNotIn("outside", output)
+
+    def test_retirement_names_the_checkout_tab_that_has_work_or_unknown_facts(self) -> None:
+        shell = self.checkout_tab()
+        world = self.pane_world
+        for case, reason in (("editor", "foreground"), ("job", "background job"), ("agent", "agent runs"),
+                             ("text", "unsent text"), ("screen", "cannot read the screen")):
+            with self.subTest(case=case), ExitStack() as changes:
+                inside = [shell]
+                if case == "editor":
+                    world.foreground["w1:p3"] = (shell + 88, "vim", ["vim"])
+                    inside.insert(0, shell + 88)
+                if case == "agent":
+                    world.activate("TEST-visitor", "w1:p3", "claude")
+                if case == "job":
+                    _ = changes.enter_context(mock.patch.object(herdr, "_startup_processes",
+                                                               return_value=herdr.PaneRunning(("sleep",))))
+                if case == "text":
+                    changes.enter_context(mock.patch.dict(world.screens, {"w1:p3": "checkout % echo hello"}))
+                if case == "screen":
+                    _ = changes.enter_context(mock.patch.object(world, "read", side_effect=herdr_types.HerdrFailure("offline")))
+                _ = changes.enter_context(mock.patch.object(unit_move, "processes_inside", return_value=inside))
+                code, output = self.retire()
+                _ = world.foreground.pop("w1:p3", None)
+                self.assertEqual(code, 1, output)
+                self.assertIn('tab "notes" (agents:w1:p3) stays open', output)
+                self.assertIn(reason, output)
+                self.assertIn(f"agents retire {self.unit_staff_id}", output)
+                self.assertEqual(world.closed, [])
+                self.assertTrue(self.worktree.exists())
+                self.assertIsNotNone(staff.by_id(self.unit_staff_id))
+
+    def test_retirement_keeps_the_checkout_when_a_program_starts_after_the_check(self) -> None:
+        shell = self.checkout_tab()
+        world = self.pane_world
+
+        def inside(folder: Path) -> list[int]:
+            self.assertEqual(folder, self.worktree)
+            if self.unit_staff_id in staff.authority_snapshot().retirement_cleanup:
+                world.foreground["w1:p3"] = (shell + 88, "vim", ["vim"])
+                return [shell + 88, shell]
+            return [shell]
+
+        with mock.patch.object(unit_move, "processes_inside", side_effect=inside):
+            code, output = self.retire()
+        self.assertEqual(code, 0, output)
+        self.assertIn('tab "notes" (agents:w1:p3) stays open', output)
+        self.assertIn(f"agents retire {self.unit_staff_id}", output)
+        self.assertIn("Cleanup journal retained", output)
+        self.assertIn("w1:p3", world.locations)
+        self.assertTrue(self.worktree.exists())
 
     def test_unowned_or_live_sessions_process_is_named_and_never_signalled(self) -> None:
         unit = shutdown.retirement_find_unit("alpha", "alpha")
