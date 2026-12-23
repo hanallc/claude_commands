@@ -232,21 +232,19 @@ def order(entries: Iterable[Entry[Item]], current: str = "", by: str = URGENT,
     placed: set[int] = set()
     out: list[Entry[Item]] = []
 
-    def place(at: int, path: frozenset[int]) -> None:
-        if at in placed or at in path:
-            return
-        before = index.get(ranked[at].after)
-        if before is not None:
-            place(before, path | {at})
-        if at not in placed:
-            placed.add(at)
-            out.append(ranked[at])
-
     if current in index:
         placed.add(index[current])
         out.append(ranked[index[current]])
-    for at in range(len(ranked)):
-        place(at, frozenset())
+    for first in range(len(ranked)):
+        # Follow the prerequisites to a placed item, to the end or around a cycle. Then place the last one first.
+        waiting: dict[int, None] = {}
+        at: int | None = first
+        while at is not None and at not in placed and at not in waiting:
+            waiting[at] = None
+            at = index.get(ranked[at].after)
+        for ready in reversed(waiting):
+            placed.add(ready)
+            out.append(ranked[ready])
     return out
 
 

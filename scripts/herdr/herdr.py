@@ -6375,6 +6375,10 @@ def _launch_prepared_agent(name: str, destination: NewTab | ForkTab | SplitPane 
             owner = membership.by_member_reference(session_id or agent) or membership.by_path(agent)
             if owner is not None:
                 session_id = owner.current_session
+            elif isinstance(destination, ProfileSwitchPaneLaunch):
+                # Staff has no session yet for the new Claude destination of a profile switch.
+                owner = membership.by_member_reference(agent)
+            if owner is not None:
                 member = owner.id
                 folder_member = session_folder.member_for(owner, membership)
                 if (owner.kind == "session" and kind == "claude" and "--resume" in agent_arguments

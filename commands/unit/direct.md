@@ -29,6 +29,11 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - `single` and `verbose` are mutually exclusive.
 
 
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py format` to identify the owner's work source.
+If it prints `sequenced`, follow “Found work” in `~/.claude/docs/direct_plan_format.md` even for a phased plan.
+After the move, skip every instruction to use `NEXT_ITEMS_PATH` or `NEXT_ITEMS_PENDING`, including handoffs and commits.
+Apply the same rule to late showrunner answers.
+
 After restart, compaction, move, or rename, apply <RestartTakeover/> before new dispatches.
 
 State:
@@ -223,10 +228,10 @@ Apply it throughout the run when your staff row has a parent showrunner. It chan
 - it runs independent phases in parallel, mapped at plan start and at each
   <PhaseEnd/> (item 3);
 - it adds a landing rule to the repair rounds in <FixDispatch/>;
-- it sends design choices, Pending decisions about how something is built and
-  add-ons to the showrunner, whose answer settles them (item 2). Only an
-  action that cannot be undone, or a choice only the user knows the answer
-  to, still reaches the user.
+- it sends design choices and Pending decisions about implementation to the showrunner (item 2).
+  Before the move, the showrunner also decides add-ons.
+  After the move, use “Found work” for add-ons.
+  Other questions reach the user only for irreversible actions or choices only the user can make.
 </ProductionUnit>
 
 <TurnEndGate>
@@ -721,14 +726,14 @@ In loop and verbose, apply it at <PhaseEnd/>'s point. In `single`, use
 <ConsiderNextItems>
 Read `~/.claude/commands/unit/add_ons.md` in full and apply it at
 <PhaseEnd/>'s point in loop or verbose; in `single`, use <ExecutionSteps/>
-step 9. Phased plans only; the unit director performs the assessment and never
-launches another agent for it. It writes `apply`
-corrections, accumulates every add-on in `${NEXT_ITEMS_PENDING}`, and asks
-nothing. Never work from memory of an earlier read — `Class` obedience and the
-single-line reporting rule are what drift.
+step 9. The unit director performs the assessment without another agent.
+- After the move, ask about each candidate under “Found work” for either plan format.
+- Before the move, assess phased plans only. Write `apply` corrections and collect each add-on in `${NEXT_ITEMS_PENDING}`.
+  Ask nothing during this assessment. Follow the `Class` and single-line reporting rules on each read.
 </ConsiderNextItems>
 
 <ReviewPendingAddOns>
+Skip this step after the owner moves.
 Defined in `~/.claude/commands/unit/add_ons.md`; read it in full before
 each run. It walks accumulated add-ons through `/adhoc_review` with
 `current / next / drop`, only at an interactive point and only when

@@ -18,7 +18,7 @@ from typing import NamedTuple, cast
 
 from scripts.production import live_units
 from scripts.style import rules, style_config
-from scripts.style import style_ledger
+from scripts.style import style_ledger, style_reader
 from scripts.production import display_cells
 from scripts.production import staff, session_staff, unit_lookup
 from scripts.production.issues import Issue, frontmatter
@@ -130,45 +130,60 @@ def read_snapshot(database: Path, now: datetime, decision_folder: Path,
     with closing(connection):
         # Map read pages to avoid one system call for each ledger page.
         _ = connection.execute("PRAGMA mmap_size=536870912")
-        ticket_columns = columns(connection, "tickets")
-        finding_columns = columns(connection, "held_findings")
-        if ticket_columns:
-            rows = cast(list[tuple[str, str, str, str, str, str, str, str, str, str]], connection.execute(
-                "SELECT id,unit,kind,rule,crate,files,sites,rules,finding_ids,state FROM tickets "
-                + "WHERE state IN ('assigned','checkpointed') ORDER BY created_at,id").fetchall())
-            for row in rows:
-                ticket = Ticket(*row)
-                _ = snapshot.tickets.setdefault(ticket.unit, ticket)
-        if columns(connection, "refill_results"):
-            rows_refill = cast(list[tuple[str, str, str]], connection.execute(
-                "SELECT unit,at,outcome FROM refill_results").fetchall())
-            snapshot.refills = {row[0]: Refill(row[1], row[2])
-                                for row in rows_refill if row[2]}
-            rows_split = cast(list[tuple[str, int, int, int, int, str]], connection.execute(
-                "SELECT unit,ready,changed,structure,other,split_at FROM refill_results "
-                + "WHERE split_at != ''").fetchall())
-            snapshot.splits = {
-                row[0]: style_ledger.RecordedSplit(row[1], row[2], row[3], row[4], row[5]) for row in rows_split
-            }
-        if not finding_columns:
-            return snapshot
+        if style_config.ticket_source() is style_config.ReaderSource.RUST:
+            writer = style_reader.TicketWriter(connection)
+            report = cast(dict[str, object], writer.write("decide-shared", ("unit_report",))["result"])
+            tickets = cast(list[tuple[str, str, str, str, str, str, str, str, str, str]], report["tickets"])
+            snapshot.tickets = {item[1]: Ticket(*item) for item in tickets}
+            refills = cast(list[tuple[str, str, str]], report["refills"])
+            snapshot.refills = {unit: Refill(at, outcome) for unit, at, outcome in refills}
+            splits = cast(list[tuple[str, int, int, int, int, str]], report["splits"])
+            snapshot.splits = {unit: style_ledger.RecordedSplit(ready, changed, structure, other, at)
+                               for unit, ready, changed, structure, other, at in splits}
+            if "findings" not in report:
+                return snapshot
+            ticket_families = dict(cast(list[tuple[str, str]], report["families"]))
+            grouped = cast(list[tuple[str, str, str, str, int]], report["findings"])
+        else:
+            ticket_columns = columns(connection, "tickets")
+            finding_columns = columns(connection, "held_findings")
+            if ticket_columns:
+                rows = cast(list[tuple[str, str, str, str, str, str, str, str, str, str]], connection.execute(
+                    "SELECT id,unit,kind,rule,crate,files,sites,rules,finding_ids,state FROM tickets "
+                    + "WHERE state IN ('assigned','checkpointed') ORDER BY created_at,id").fetchall())
+                for row in rows:
+                    ticket = Ticket(*row)
+                    _ = snapshot.tickets.setdefault(ticket.unit, ticket)
+            if columns(connection, "refill_results"):
+                rows_refill = cast(list[tuple[str, str, str]], connection.execute(
+                    "SELECT unit,at,outcome FROM refill_results").fetchall())
+                snapshot.refills = {row[0]: Refill(row[1], row[2])
+                                    for row in rows_refill if row[2]}
+                rows_split = cast(list[tuple[str, int, int, int, int, str]], connection.execute(
+                    "SELECT unit,ready,changed,structure,other,split_at FROM refill_results "
+                    + "WHERE split_at != ''").fetchall())
+                snapshot.splits = {
+                    row[0]: style_ledger.RecordedSplit(row[1], row[2], row[3], row[4], row[5]) for row in rows_split
+                }
+            if not finding_columns:
+                return snapshot
+            built_at = "h.built_at" if "built_at" in finding_columns else "h.updated_at"
+            if "built_at" not in finding_columns and ticket_columns and "build_ticket" in finding_columns:
+                built_at = style_ledger.legacy_built_at_sql("h")
+            build_ticket = "build_ticket" if "build_ticket" in finding_columns else "''"
+            ticket_families = {}
+            if ticket_columns:
+                ticket_families = dict(cast(list[tuple[str, str]], connection.execute(
+                    "SELECT id,family FROM tickets").fetchall()))
+            grouped = cast(list[tuple[str, str, str, str, int]], connection.execute(
+                f"SELECT h.proposal,h.state,{build_ticket},{built_at},count(*) FROM held_findings h "
+                + f"WHERE h.state IN ('built','filed') GROUP BY h.proposal,h.state,{build_ticket},{built_at}"
+            ).fetchall())
         pinned = cast(list[tuple[str, bytes]], connection.execute("SELECT blob,text FROM rule_texts").fetchall())
         rule_families: dict[str, rules.Family] = {
             blob: family for blob, text in pinned
             if isinstance(family := rules.pinned_family(text.decode(errors="replace")), str)
         }
-        built_at = "h.built_at" if "built_at" in finding_columns else "h.updated_at"
-        if "built_at" not in finding_columns and ticket_columns and "build_ticket" in finding_columns:
-            built_at = style_ledger.legacy_built_at_sql("h")
-        build_ticket = "build_ticket" if "build_ticket" in finding_columns else "''"
-        ticket_families: dict[str, str] = {}
-        if ticket_columns:
-            ticket_families = dict(cast(list[tuple[str, str]], connection.execute(
-                "SELECT id,family FROM tickets").fetchall()))
-        grouped = cast(list[tuple[str, str, str, str, int]], connection.execute(
-            f"SELECT h.proposal,h.state,{build_ticket},{built_at},count(*) FROM held_findings h "
-            + f"WHERE h.state IN ('built','filed') GROUP BY h.proposal,h.state,{build_ticket},{built_at}"
-        ).fetchall())
         for row in grouped:
             finding = FindingGroup(*row)
             if finding.state == "filed":
