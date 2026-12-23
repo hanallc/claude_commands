@@ -206,8 +206,8 @@ The worker exits after two idle retry intervals if no notice is due later.
 The director release waits for the shared message lock before it takes the conversation locks.
 Director and producer releases try the shared lock without a wait while they hold a conversation lock.
 If the shared lock is busy, the worker releases the conversation locks before it waits for the shared lock.
-The worker allows up to `release_request_attempts` attempts, including the first attempt.
-It reserves one equal share of the remaining release interval for the lock waits.
+The worker retries until the batch retry interval ends or the caller reaches its deadline, whichever comes first.
+If the release finds the shared lock busy again, the worker pauses before the next lock check.
 Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
@@ -376,6 +376,8 @@ Send retries a valid native address after a temporary lookup or socket error.
 A known staff member keeps the timer while offline.
 Send requires at least three absence checks over `session_batch_minutes` before it reports a missing recipient.
 Each check requires complete staff data, both machine rosters and no live session.
+The release worker reads both rosters once for all absence checks in a release cycle.
+Each mailbox keeps its own deadline. If one mailbox stops waiting, the read continues for the others.
 An incomplete read or an unreachable peer resets the observation window.
 Send checks the original peer address after SSH recovers. The peer reports socket errors separately from absence.
 An incomplete staff read cannot consume a notice attempt for a missing row.
