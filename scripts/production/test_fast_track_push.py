@@ -9,9 +9,12 @@ from unittest.mock import patch
 import hashlib
 import io
 import json
+import sys
 import unittest
 
 from scripts.lib import conf
+from scripts.lib.checkout_test_support import copy_runtime
+from scripts.lib.process_supervisor import run as managed_run
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import checkpoint_gate, fast_track, merge_checkpoint
@@ -45,6 +48,55 @@ class FastTrackTests(FastTrackFixture):
         checks = self.observations("check")
         self.assertEqual(len(checks), 2, checks)
         self.assertFalse(any(row["lock_held"] for row in checks))
+        self.assertEqual(len(self.records()), 1)
+
+    def test_a_checked_fix_reaches_main_when_main_and_the_installed_code_change_during_the_wait(self) -> None:
+        installed = self.root / "installed-code"
+        installed.mkdir()
+        copy_runtime(installed)
+        _ = self.git("init", "-q", "-b", "main", cwd=installed)
+        _ = self.git("add", "--all", "--force", cwd=installed)
+        _ = self.git("commit", "-q", "-m", "installed code", cwd=installed, fixture_trailer=False)
+        old = self.git("rev-parse", "HEAD", cwd=installed)
+        # The push loads both modules only after the check. Their new versions need a name that the running code has not.
+        late = ("the_list", "merge_checkpoint")
+        for name in late:
+            self.write(installed, f"scripts/production/{name}.py", "from scripts.production.change_review import NewName\n")
+        _ = self.git("commit", "-q", "-a", "-m", "new code", cwd=installed, fixture_trailer=False)
+        new = self.git("rev-parse", "HEAD", cwd=installed)
+        _ = self.git("reset", "-q", "--hard", old, cwd=installed)
+        concurrent = self.move_main_during_check()
+        self.change_module()
+        command = installed / "scripts/production/fast_track.py"
+        launcher = f"""import runpy
+import subprocess
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(installed)!r})
+from scripts.copies import copies
+
+def wait(start):
+    move = Path({str(self.control / "move-origin")!r})
+    if move.exists():
+        assert not [name for name in {late!r} if "scripts.production." + name in sys.modules]
+        move.unlink()
+        subprocess.run(["git", "-C", {str(self.control / "writer")!r}, "push", "-q", "origin", "HEAD:main"], check=True)
+        subprocess.run(["git", "-C", {str(installed)!r}, "reset", "-q", "--hard", {new!r}], check=True)
+    print("fixture check passed", flush=True)
+    return 0
+
+copies.wait_command_child = wait
+sys.argv[0] = {str(command)!r}
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        result = managed_run([sys.executable, "-IB", "-c", launcher, "--unit", "alpha", "--production", self.production_name,
+                              "--why", "List 1: repair the sample", "scripts/sample/item.py"],
+                             cwd=self.unit, env=self.env, timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.count("fixture check passed"), 2, result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD", cwd=installed), new)
+        tip = self.git("rev-parse", "refs/heads/main", cwd=self.origin)
+        self.assertEqual(self.git("rev-parse", f"{tip}^", cwd=self.origin), concurrent)
         self.assertEqual(len(self.records()), 1)
 
     def test_push_attempt_limit_stops_after_the_configured_number_of_checks(self) -> None:
