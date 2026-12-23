@@ -446,6 +446,7 @@ class AwsReportTests(MeasurementFixture):
 
     def test_gate_fallback_lines_show_one_short_reason_per_event_in_the_window(self) -> None:
         events: list[dict[str, object]] = [
+            {'time': NOW, 'attempt': 'gpu', 'mode': 'gpu-size-trial', 'result': 'fallback'},
             {'time': NOW, 'attempt': 'fixture-attempt', 'mode': 'test-affected', 'result': 'fallback',
              'reason': 'The checkout changed after the test selection\nfixture traceback'},
             {'time': NOW - 1, 'attempt': '', 'mode': 'gate', 'result': 'fallback',

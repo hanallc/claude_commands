@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from queue import Queue
 from typing import final
@@ -42,8 +43,14 @@ class MergeCheckpointBatchTests(MergeCheckpointBatchFixture):
             "promotion changes review code", "review code already moved", "stop during review publication",
             "publisher exits before writing", "stop before staff delivery",
         )
+        # In these cases the installed code of the publisher writes the lines of the units after the push, so the
+        # lines do not fill the entries before it (List 6034).
+        publisher_writes = ("second directory sync fails", "promotion changes review code", "review code already moved",
+                            "stop during review publication")
         for outcome in self.batch_cases(outcomes):
-            with self.subTest(outcome=outcome):
+            lines_wait = (patch.object(change_review, "_valid_unit_commits", return_value=[])
+                          if outcome in publisher_writes else nullcontext())
+            with self.subTest(outcome=outcome), lines_wait:
                 self.push = "git"
                 self.promotions = str(self.promote)
                 review = Path(self.env["HOME"]) / "rust/hanadocs/change-review/change-review - example.md"
@@ -320,11 +327,10 @@ print("still waiting for memory: src/alpha.txt", file=sys.stderr, flush=True)
                     self.assertIn("alpha phase 2", self.log.read_text())
                     self.assertIn("beta phase 2", beta_log.read_text())
                     if outcome == "separate lists":
-                        lines = [line for line in result.stdout.splitlines() if "row(s) added to" in line]
-                        self.assertEqual(len(lines), 2, result.stdout)
+                        self.assertIn("changes: ok — 2 change(s) added to their items before main moved", result.stdout)
                         for path, change in ((review, "Alpha changes"), (beta_review, "Beta changes")):
-                            self.assertTrue(any(f"1 row(s) added to {path}; | C1 | {change} |" in line
-                                                for line in lines), lines)
+                            self.assertEqual([(row["#"], row["Change"]) for row in change_review.pending(path)],
+                                             [("C1", change)])
 
     @patch.object(merge_checkpoint, "subprocess", subprocess)
     def test_checkout_moves_wait_for_review_publication(self) -> None:

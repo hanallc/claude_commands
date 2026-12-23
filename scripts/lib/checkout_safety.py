@@ -17,8 +17,18 @@ MAC_SCAN_SECONDS = 1
 
 
 @dataclass(frozen=True)
+class ProcessDirectory:
+    pid: int
+    path: Path
+
+    def inside(self, checkout: Path) -> bool:
+        return self.path.is_relative_to(checkout) or (
+            self.path.name.endswith(" (deleted)") and Path(str(self.path).removesuffix(" (deleted)")).is_relative_to(checkout))
+
+
+@dataclass(frozen=True)
 class ProcessDirectoriesRead:
-    paths: tuple[Path, ...]
+    paths: tuple[ProcessDirectory, ...]
 
 
 @dataclass(frozen=True)
@@ -48,7 +58,7 @@ def thread_in_exit(stat: Path) -> bool:
 
 
 def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDirectoriesUnreadable:
-    paths: list[Path] = []
+    paths: list[ProcessDirectory] = []
     uid = os.getuid()
     try:
         for process in proc.iterdir():
@@ -88,7 +98,7 @@ def linux_process_directories(proc: Path) -> ProcessDirectoriesRead | ProcessDir
                     return ProcessDirectoriesUnreadable()
                 if not cwd.is_absolute():
                     return ProcessDirectoriesUnreadable()
-                paths.append(cwd)
+                paths.append(ProcessDirectory(int(process.name), cwd))
             # Each thread is in exit. The process is in exit too, unless its own stat shows a live process.
             if len(paths) == before and not permission_denied and not thread_in_exit(process / "stat"):
                 state = process_start.proc_table_start(int(process.name), proc)
@@ -105,7 +115,7 @@ def mac_process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnre
                                 text=True, errors="surrogateescape", timeout=MAC_SCAN_SECONDS, check=False)
         if result.returncode not in (0, 1) or result.stderr or not result.stdout.startswith("p"):
             return ProcessDirectoriesUnreadable()
-        paths: list[Path] = []
+        paths: list[ProcessDirectory] = []
         for process in result.stdout[1:].rstrip("\n").split("\np"):
             pid, *fields = process.split("\n")
             if not pid.isdecimal() or not fields or len(fields) % 2:
@@ -113,7 +123,7 @@ def mac_process_directories() -> ProcessDirectoriesRead | ProcessDirectoriesUnre
             for descriptor, name in zip(fields[::2], fields[1::2], strict=True):
                 if descriptor != "fcwd" or not name.startswith("n/") or "\\" in name:
                     return ProcessDirectoriesUnreadable()
-                paths.append(Path(name[1:]))
+                paths.append(ProcessDirectory(int(pid), Path(name[1:])))
         return ProcessDirectoriesRead(tuple(paths))
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -166,9 +176,7 @@ def _regenerated_ignored_entry(name: str) -> bool:
 
 def occupied(path: Path, directories: ProcessDirectoriesRead) -> bool:
     """Tell if a process works in the checkout; a removed working folder reads "<path> (deleted)"."""
-    deleted_paths = tuple(Path(str(cwd).removesuffix(" (deleted)"))
-                          for cwd in directories.paths if cwd.name.endswith(" (deleted)"))
-    return any(cwd.is_relative_to(path) for cwd in (*directories.paths, *deleted_paths))
+    return any(entry.inside(path) for entry in directories.paths)
 
 
 def checkout_keep_reason(path: Path, *,

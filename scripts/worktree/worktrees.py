@@ -1343,6 +1343,9 @@ def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Adver
             if record.completeness is staff.StaffCompleteness.INCOMPLETE:
                 return Kept(path, "the staff authority snapshot is incomplete")
             return end_absent_record(pending, heads, keep_without_own_work=keep_without_own_work, discard=discard)
+    except WorktreeMoveLockHeld:
+        # end_landed reports this refusal. Only the finish command retries it.
+        raise
     except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
         return Kept(path, " ".join(str(error).splitlines()))
 

@@ -7,7 +7,7 @@ Show its output in a `text` block.
 Use `/build:page` for the Builds page.
 
 `--words` carries the user's command as the reason for the bump.
-When the merge unit uses nate's standing permission, pass `--words "the merge unit can bump at will"`.
+No session has a standing permission. A bump by a session needs nate's words for that one run.
 A session must supply `--words` for a bump or clear.
 A plain shell without `--words` records "typed by nate in a plain shell".
 
