@@ -54,7 +54,7 @@ from scripts.style import finding_sites
 from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingEligibleWithoutHistory,
                            FindingAnchor as FindingAnchor, NeedsJudgment as NeedsJudgment,
                            SiteEvidence as SiteEvidence, UnchangedSite as UnchangedSite)
-from scripts.style import style_rules
+from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
@@ -2395,6 +2395,7 @@ class Ledger:
                 raise
             if access == LedgerAccess.READ_ONLY:
                 return
+        self.style_counts: style_item.TicketCounts = style_item.TicketCounts(self._connection)
         try:
             _ = self._connection.execute("PRAGMA foreign_keys=ON")
             _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -2410,7 +2411,7 @@ class Ledger:
     @contextmanager
     def selection_write(self) -> Generator[None]:
         """Hold the write lock and commit completed effects even if a later effect fails."""
-        with self._write_transaction(immediate=True):
+        with self.style_counts.selection(), self._write_transaction(immediate=True):
             self._publishing_selection = True
             try:
                 yield
@@ -4257,6 +4258,8 @@ class Ledger:
                 result = retry_on_change(attempt)
         else:
             result = retry_on_change(attempt)
+        if target in ("assigned", "merged", "dropped"):
+            self.style_counts.changed(staff.StaffId(self._ticket(id)["unit"]))
         if target == "dropped":
             if _decision(self._ticket_writer, "pipeline-cleanup", id, required_state == "queued"):
                 self._drop_ticket_phases(self._ticket(id))
@@ -4631,7 +4634,7 @@ class Ledger:
             now = _now()
             self._apply_rust_ticket("restore-checkpoint", {"id": id, "revision": self.revision(), "recorded_at": now})
             self._check_ticket_pipelines(ticket["unit"])
-            return
+        self.style_counts.changed(staff.StaffId(ticket["unit"]))
 
     def _check_restorable_checkpoint(self, ticket: TicketRecord) -> None:
         """Check the retained ticket and its rule withdrawal evidence."""
@@ -5835,7 +5838,7 @@ class Ledger:
             return {name: (rule.tier, rule.input_scope, rule.family)
                     for name, rule in catalog.items() if name in names}
 
-        def attempt() -> Withdrawal:
+        def attempt() -> tuple[Withdrawal, tuple[str, ...]]:
             catalog = {rule.rule_id: rule for rule in self._load_rules()}
             reply = self._withdrawal_proof(definitions)
             plan, generations = read(reply)
@@ -5843,7 +5846,7 @@ class Ledger:
                 raise ChangedBeforeLock("the ledger writer disagrees with the withdrawal proof")
             identities = tuple(map(text, json_list(reply["cancelled"])))
             if not plan.withdrawn and not identities and not generations:
-                return plan
+                return plan, identities
             with self._proof_write():
                 if json_object(reply["observed"])["ledger_revision"] != {"revision": self.revision()}:
                     raise ChangedBeforeLock("the ledger changed during withdrawal")
@@ -5869,12 +5872,14 @@ class Ledger:
                                               else {"rule_body_changed": item.verdict.rule_blob})}
                                   for item in plan.withdrawn],
                 })
-                return plan
+                return plan, identities
 
         # Read the catalog again under the lock through the same process.
         writer = self._ticket_writer
         with _rule_request.session(_requirements(writer)):
-            plan = retry_on_change(attempt)
+            plan, cancelled_ids = retry_on_change(attempt)
+        for unit in {self._ticket(identity)["unit"] for identity in cancelled_ids}:
+            self.style_counts.changed(staff.StaffId(unit))
         if self._has_berth_table("pending_ticket_drops"):
             pending = cast(list[tuple[str]], self._connection.execute(
                 "SELECT ticket FROM pending_ticket_drops ORDER BY ticket").fetchall())

@@ -24,7 +24,7 @@ from unittest import mock
 
 from scripts.lib import berth_board
 from scripts.production.issues import Issue
-from scripts.production import record_store, staff
+from scripts.production import record_store, session_staff, staff
 from scripts.style import rules, unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, LedgerTestCase, PARENT_FILE, ticket_owner_id
@@ -983,7 +983,14 @@ class InstalledBinaryTests(StylePlanFixture):
                              change: Callable[[], None] = lambda: None,
                              error: str = "decision reads differ from the current inputs") -> None:
         pending = style_ledger.publication_path(self.unit, "pending-sync")
-        refill = style_plan._next_phase  # pyright: ignore[reportPrivateUsage]
+        resolver = session_staff.RowResolver(staff.snapshot())
+        config = style_config.config_for_unit("names", resolver.record)
+        row = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
+
+        def refill() -> style_plan.NextPhase:
+            return style_plan._next_phase(  # pyright: ignore[reportPrivateUsage]
+                row, self.plan, self.repo, style_plan.NoWorkerDispatch(), resolver, config)
+
         board = berth_board.BoardUnavailable("test board unavailable")
 
         def select(_command: str, repo: Path, database: Path, _unit: str,
@@ -1002,13 +1009,13 @@ class InstalledBinaryTests(StylePlanFixture):
         with (mock.patch.object(style_next_adapter, "run_cargo_style", side_effect=select) as reader,
               mock.patch.object(berth_board, "read_board", return_value=board) as board_read):
             if matches:
-                result = refill("names", self.plan, self.repo, style_plan.NoWorkerDispatch())
+                result = refill()
                 self.assertEqual(result, style_plan.Resumed("1"))
                 self.assertEqual(pending.read_text(), self.tip + "\n")
             else:
                 reason = error if "decisions_read" in fields else "cargo style next omitted its decision reads"
                 with self.assertRaisesRegex(StaleSelection, reason):
-                    _ = refill("names", self.plan, self.repo, style_plan.NoWorkerDispatch())
+                    _ = refill()
                 self.assertFalse(pending.exists())
         reader.assert_called_once()
         board_read.assert_called_once()

@@ -57,6 +57,11 @@ def placed(order: tuple[str, ...], identity: str, *, top: bool) -> tuple[str, ..
     return (identity, *rest) if top else (*rest, identity)
 
 
+def on_top(order: tuple[str, ...], identities: tuple[str, ...]) -> tuple[str, ...]:
+    """Put the selected items first in the given order."""
+    return tuple(dict.fromkeys((*identities, *order)))
+
+
 def before(order: tuple[str, ...], identity: str, target: str) -> tuple[str, ...]:
     """Put the item just before the target item."""
     rest = [entry for entry in order if entry != identity]

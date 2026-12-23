@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from uuid import uuid4
 
+from scripts.buildlog.repository import checkout_git_environment
 from scripts.lib import (
     build_folder_lock, build_folders, cancellation, checkout_safety, conf, conf_reads, copy_record, file_lock,
     finished_output, git_exclude, git_files, merged_branch, origin_branches, session_folder,
@@ -1019,11 +1020,20 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
                        retiring: staff.StaffId | None = None, removing: Path | None = None,
                        local_only: bool = False) -> str:
     """Check staff and Git for worktrees that use the branch."""
+    for name, reason in branch_holds(checkout, snapshot, retiring=retiring, removing=removing, local_only=local_only):
+        if not name or name == branch:
+            return reason
+    return ""
+
+
+def branch_holds(checkout: Path, snapshot: staff.StaffSnapshot, *,
+                 retiring: staff.StaffId | None = None, removing: Path | None = None,
+                 local_only: bool = False) -> Generator[tuple[str, str]]:
+    """Yield checks in order. An empty name protects all branches."""
     from scripts.agents import remote
     from scripts.production import development_roles, session_staff, staff
 
-    if branch == "main":
-        return "main is long-lived"
+    yield "main", "main is long-lived"
     resolver = session_staff.RowResolver(snapshot)
     local_machine = remote.local_machine()
     remote_units: dict[str, list[tuple[str, Path]]] = {}
@@ -1040,35 +1050,33 @@ def branch_keep_reason(checkout: Path, branch: str, snapshot: staff.StaffSnapsho
                     continue
             owner_branch = resolver.unit_branch(row)
             if not isinstance(owner_branch, session_staff.Branch):
-                return f"{row.name}: owner branch is unreadable"
-            if owner_branch.name == branch:
-                return f"{row.name} has a present worktree on this branch"
+                yield "", f"{row.name}: owner branch is unreadable"
+                return
+            if owner_branch.name:
+                yield owner_branch.name, f"{row.name} has a present worktree on this branch"
             if kind == "unit":
                 if row.worktree.machine == local_machine:
                     saved = checkout_record(row.worktree.path)
-                    if saved is not None and saved.branch == branch:
-                        return f"{row.name} uses this unit branch"
+                    if saved is not None and saved.branch:
+                        yield saved.branch, f"{row.name} uses this unit branch"
                 else:
                     remote_units.setdefault(row.worktree.machine, []).append((row.name, row.worktree.path))
         if (kind == "unit" and isinstance(row.worktree, staff.RemovedWorktree)
-                and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value == branch):
-            return f"{row.name} uses this unit branch"
+                and isinstance(row.worktree.branch, staff.ParkedBranch) and row.worktree.branch.value):
+            yield row.worktree.branch.value, f"{row.name} uses this unit branch"
     for path, name in worktree_branches(checkout).items():
-        if name == branch and path != removing:
-            return f"worktree {path} uses this branch"
-    try:
-        reject_branch_in_use(git_files.at(checkout).common_dir, branch)
-    except Refused as error:
-        return str(error)
+        if path != removing:
+            yield name, f"worktree {path} uses this branch"
+    yield from operation_branches(git_files.at(checkout).common_dir)
     for machine, units in remote_units.items():
         try:
             saved = remote_saved_branches(machine, [path for _, path in units])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            return f"{machine}: cannot read saved unit branches: {error}"
+            yield "", f"{machine}: cannot read saved unit branches: {error}"
+            return
         for (name, _), saved_branch in zip(units, saved, strict=True):
-            if saved_branch == branch:
-                return f"{name} uses this unit branch"
-    return ""
+            if saved_branch:
+                yield saved_branch, f"{name} uses this unit branch"
 
 
 def check_landed_record(record: WorktreeRecord, snapshot: staff.StaffSnapshot,
@@ -1342,6 +1350,9 @@ def finish_absent_record(pending: PendingWorktreeEnd, heads: merged_branch.Adver
             if record.completeness is staff.StaffCompleteness.INCOMPLETE:
                 return Kept(path, "the staff authority snapshot is incomplete")
             return end_absent_record(pending, heads, keep_without_own_work=keep_without_own_work, discard=discard)
+    except WorktreeMoveLockHeld:
+        # end_landed reports this refusal. Only the finish command retries it.
+        raise
     except (Refused, OSError, ValueError, KeyError, TypeError, staff.StaffRefused, subprocess.SubprocessError) as error:
         return Kept(path, " ".join(str(error).splitlines()))
 
@@ -5298,6 +5309,12 @@ def branch_only_identity(path: Path | None, repository: Path, ref: str) -> Delet
 
 
 def reject_branch_in_use(common: Path, branch: str) -> None:
+    for name, reason in operation_branches(common):
+        if name == branch:
+            raise Refused(1, reason)
+
+
+def operation_branches(common: Path) -> Generator[tuple[str, str]]:
     """Check Git operations that detach HEAD while they hold a branch."""
     try:
         linked = tuple((common / "worktrees").iterdir())
@@ -5308,15 +5325,17 @@ def reject_branch_in_use(common: Path, branch: str) -> None:
             updates = (git_dir / "rebase-merge/update-refs").read_text().splitlines()
         except FileNotFoundError:
             updates = []
-        if f"refs/heads/{branch}" in updates[::3]:
-            raise Refused(1, f"{branch}: a Git operation holds this branch for rebase --update-refs")
+        for ref in updates[::3]:
+            if ref.startswith("refs/heads/"):
+                branch = ref.removeprefix("refs/heads/")
+                yield branch, f"{branch}: a Git operation holds this branch for rebase --update-refs"
         for marker in ("rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"):
             try:
                 saved_branch = (git_dir / marker).read_text().strip().removeprefix("refs/heads/")
             except FileNotFoundError:
                 continue
-            if saved_branch == branch:
-                raise Refused(1, f"{branch}: a registered worktree holds this branch for a Git operation")
+            if saved_branch:
+                yield saved_branch, f"{saved_branch}: a registered worktree holds this branch for a Git operation"
 
 
 def preview_origin(repo: Path, urls: tuple[str, ...], ref: str) -> tuple[
@@ -5594,39 +5613,54 @@ def discarded_ref(branch: str, tip: str) -> str:
     return f"refs/rescue/discarded/{branch}/{tip[:12]}"
 
 
+def rescue_git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    """Keep rescue refs and object checks in the selected repository."""
+    environment = checkout_git_environment()
+    environment.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull, GIT_NO_LAZY_FETCH="1")
+    return git(repo, *arguments, check=check, env=environment)
+
+
 def check_discard_ref(repo: Path, branch: str, tip: str) -> None:
     ref = discarded_ref(branch, tip)
-    if (git(repo, "symbolic-ref", "-q", ref, check=False).returncode != 1
-            or git(repo, "show-ref", "--verify", "--hash", ref).stdout.strip() != tip):
+    if (rescue_git(repo, "symbolic-ref", "-q", ref, check=False).returncode != 1
+            or rescue_git(repo, "show-ref", "--verify", "--hash", ref).stdout.strip() != tip):
         raise Refused(1, f"{ref} does not hold {tip}")
-    environment = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull,
-                   "GIT_NO_LAZY_FETCH": "1"}
-    if git(repo, "cat-file", "-t", tip, env=environment).stdout.strip() != "commit":
+    if rescue_git(repo, "cat-file", "-t", tip).stdout.strip() != "commit":
         raise Refused(1, f"{tip} is not a commit")
-    _ = git(repo, "rev-list", "--objects", "--quiet", "--missing=error", tip, "--", env=environment)
+    _ = rescue_git(repo, "rev-list", "--objects", "--quiet", "--missing=error", tip, "--")
 
 
 def save_discard_tips(repo: Path, branch: str, tips: tuple[str, ...], url: str) -> None:
     from scripts.lib import origin_deletion
 
     def run(*args: str) -> subprocess.CompletedProcess[str]:
-        return git(repo, *args)
+        return rescue_git(repo, *args)
 
     for tip in tips:
-        if git(repo, "--no-lazy-fetch", "cat-file", "-e", tip, check=False).returncode:
+        if rescue_git(repo, "--no-lazy-fetch", "cat-file", "-e", tip, check=False).returncode:
+            if not url:
+                raise Refused(1, f"the repository lacks commit {tip}")
             _ = origin_deletion.fetch_without_refs(run, url, tip)
     for tip in tips:
         ref = discarded_ref(branch, tip)
         if not ref_exists(repo, ref):
-            _ = git(repo, "update-ref", "--no-deref", ref, tip, "0" * len(tip))
+            _ = rescue_git(repo, "update-ref", "--no-deref", ref, tip, "0" * len(tip))
         check_discard_ref(repo, branch, tip)
 
 
 def ref_exists(repo: Path, ref: str) -> bool:
-    result = git(repo, "show-ref", "--exists", ref, check=False)
+    result = rescue_git(repo, "show-ref", "--exists", ref, check=False)
     if result.returncode not in (0, 2):
         raise Refused(1, failure_detail(result))
     return result.returncode == 0
+
+
+def require_complete_store(repo: Path) -> None:
+    if rescue_git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
+        raise Refused(1, "cannot verify the full history in a shallow repository")
+    if os.environ.get("GIT_ALTERNATE_OBJECT_DIRECTORIES") or any(
+            line.startswith("alternate:") for line in rescue_git(repo, "count-objects", "-v").stdout.splitlines()):
+        raise Refused(1, "cannot preserve the commits in a repository with an alternate object store")
 
 
 def discard_branch(word: str, branch: str, approved: set[str]) -> None:
@@ -5648,10 +5682,7 @@ def discard_branch(word: str, branch: str, approved: set[str]) -> None:
                 raise Refused(1, f"{branch}: the {place} tip {commit} is not approved")
         tips = tuple(dict.fromkeys(tip for tip in (local, origin.tip) if tip))
         require_unused_branch(repo, branch, tips)
-        if git(repo, "rev-parse", "--is-shallow-repository").stdout.strip() != "false":
-            raise Refused(1, "cannot verify the full history in a shallow repository")
-        if any(line.startswith("alternate:") for line in git(repo, "count-objects", "-v").stdout.splitlines()):
-            raise Refused(1, "cannot preserve the commits in a repository with an alternate object store")
+        require_complete_store(repo)
         saved: list[str] = []
         for tip in sorted(approved.difference(tips)):
             if ref_exists(repo, discarded_ref(branch, tip)):

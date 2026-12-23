@@ -391,7 +391,8 @@ def report_anomaly(message: str) -> None:
 
 
 def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
-             record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL) -> str:
+             record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL,
+             read: Callable[[Path], dict[str, object]] = read_run_fields, quiet: bool = False) -> str:
     """Read the run owner's current session from staff. A retired owner directs no run."""
     from scripts.production import staff
 
@@ -401,17 +402,18 @@ def director(run: Path, *, dependencies: Callable[[Path], None] | None = None,
     try:
         snapshot = staff.local_snapshot() if isinstance(record, RunStaffAtUse) else record
         try:
-            fields = read_run_fields(run)
+            fields = read(run)
         except json.JSONDecodeError as error:
             raise ValueError(f"{run / STATE_FILE}: {error}") from error
         owner = recorded_run_owner(fields, snapshot)
         if isinstance(owner, staff.StaffRow):
             return owner.current_session
-        if isinstance(owner, RunOwnerUnrecorded) and _has_resumable_workers(run, fields, snapshot):
+        if not quiet and isinstance(owner, RunOwnerUnrecorded) and _has_resumable_workers(run, fields, snapshot):
             report_anomaly(f"anomaly: {run}: this run has no owner because {STATE_FILE} names no staff row")
         return ""
     except (OSError, ValueError) as error:
-        report_anomaly(f"anomaly: {run}: {error}")
+        if not quiet:
+            report_anomaly(f"anomaly: {run}: {error}")
         return ""
 
 
@@ -465,6 +467,7 @@ def _has_resumable_workers(run: Path, state: dict[str, object], snapshot: staff.
 
 def held_by_session(root_override: str | Path | None = None, *,
                     record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL,
+                    read: Callable[[Path], dict[str, object]] = read_run_fields, quiet: bool = False,
                     additional_roots: Sequence[Path] = ()) -> dict[str, list[str]]:
     """Read each run's director once, in root and name order."""
     found: dict[str, list[str]] = {}
@@ -474,23 +477,24 @@ def held_by_session(root_override: str | Path | None = None, *,
             _ = folders.setdefault(folder.resolve(), folder)
     for folder in folders.values():
         if (folder / STATE_FILE).is_file():
-            found.setdefault(director(folder, record=record), []).append(str(folder))
+            found.setdefault(director(folder, record=record, read=read, quiet=quiet), []).append(str(folder))
     return found
 
 
 def held(session_id: str, root_override: str | Path | None = None,
          *,
+         read: Callable[[Path], dict[str, object]] = read_run_fields, quiet: bool = False,
          scanned: dict[str, list[str]] | None = None,
          record: staff.StaffSnapshot | RunStaffAtUse = RunStaffAtUse.LOCAL) -> list[str]:
     """List directed folders with the verified open run first."""
     if not session_id:
         return []
-    folders = held_by_session(root_override, record=record) if scanned is None else scanned
+    folders = held_by_session(root_override, record=record, read=read, quiet=quiet) if scanned is None else scanned
     @cache
     def resolve(path: str) -> Path:
         return Path(path).resolve()
     return _held(session_id, folders, record, resolve, lambda target: next(
-        (owner for owner, paths in folders.items() if any(resolve(path) == target for path in paths)), None))
+        (owner for owner, paths in folders.items() if any(resolve(path) == target for path in paths)), None), read=read, quiet=quiet)
 
 
 def held_lookup(folders: dict[str, list[str]], *,
@@ -514,7 +518,8 @@ def held_lookup(folders: dict[str, list[str]], *,
 
 
 def _held(session_id: str, folders: dict[str, list[str]], record: staff.StaffSnapshot | RunStaffAtUse,
-          resolve: Callable[[str], Path], find_owner: Callable[[Path], str | None]) -> list[str]:
+          resolve: Callable[[str], Path], find_owner: Callable[[Path], str | None], *,
+          read: Callable[[Path], dict[str, object]] = read_run_fields, quiet: bool = False) -> list[str]:
     if not session_id:
         return []
     target = open_run(session_id, record=record)
@@ -522,7 +527,7 @@ def _held(session_id: str, folders: dict[str, list[str]], record: staff.StaffSna
     if target is not None:
         owner = find_owner(resolve(str(target)))
         if owner is None:
-            owner = director(target, record=record)
+            owner = director(target, record=record, read=read, quiet=quiet)
             if owner == session_id:
                 folders.setdefault(owner, []).append(str(target))
         if owner == session_id:

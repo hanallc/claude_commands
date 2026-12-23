@@ -147,9 +147,18 @@ def remove_clone_targets(path: Path, removing: bool, *,
     """Keep unsaved source. Delete only build output from its independent clones."""
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
-    saved = scratch.save_cargo_outputs(path) if removing else ()
     targets = [repo / "target" for repo in scratch.repos(path, scratch_settings=scratch_settings)
                if (repo / "target").is_dir() and not (repo / "target").is_symlink()]
+    # clean_cargo_outputs only lists external outputs. Only targets are deleted.
+    unsaved_target = False
+    for repo, result in tmp_sweep.git_checks(path):
+        if result is tmp_sweep.GitWork.UNREADABLE:
+            return result.value
+        if result is tmp_sweep.GitWork.UNSAVED and any(repo.is_relative_to(target) for target in targets):
+            unsaved_target = True
+    if unsaved_target:
+        return tmp_sweep.GitWork.UNSAVED.value
+    saved = scratch.save_cargo_outputs(path) if removing else ()
     if not targets and not saved:
         return tmp_sweep.GitWork.UNSAVED.value
     if not removing:

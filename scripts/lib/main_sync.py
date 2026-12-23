@@ -9,8 +9,9 @@ with an incoming path.
 
 Each run appends a JSON line to SYNC_LOG. Each blocked run with --notify calls
 send.py with a key for the host and state. send.py limits delivery to one message
-per main_sync_repeat_minutes window from send.conf. A successful run changes no
-notification state. Fetch failures advise github-warmup only when
+per main_sync_repeat_minutes window from send.conf. A successful run keeps the sync notice state.
+On the Mac, each run also checks GitHub sign-in when the agent is warm.
+After a fetch failure, the job recommends github-warmup only if
 github-warm-status fails, times out, or is missing.
 
 Exit 0 means the checkout is at origin/main. Exit 1 means the run is blocked.
@@ -303,6 +304,21 @@ def notify(name: str, outcome: Outcome) -> None:
                        check=False, capture_output=True)
 
 
+def check_github_sign_in() -> None:
+    """The Mac has no CI poll. Use its request and alert rules after the sync."""
+    if sys.platform != "darwin":
+        return
+    try:
+        # The checkout can contain an old or broken module, even after a successful sync.
+        from scripts.buildlog.ci import gh_get, warm
+
+        if warm():
+            _ = gh_get("rate_limit", {})
+    except (Exception, SystemExit):
+        # The optional check must preserve the sync result.
+        return
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="main_sync.py", description="Fast-forward a main checkout to origin/main.")
     _ = parser.add_argument("--checkout", default="~/.claude")
@@ -315,6 +331,7 @@ def main(argv: list[str]) -> int:
     record(outcome, checkout, time.time())
     if outcome.blocked and notify_name:
         notify(notify_name, outcome)
+    check_github_sign_in()
     return 1 if outcome.blocked else 0
 
 

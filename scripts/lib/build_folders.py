@@ -2273,8 +2273,15 @@ def worktree_removed(form: WorktreeOutput, workspace: Path) -> bool:
     from scripts.lib import removal_guard
 
     repository = workspace / form.repo
-    return (not form.unit.startswith(".") and removal_guard.is_real_directory(repository)
-            and not os.path.lexists(repository / form.unit / form.short_name))
+    if form.unit.startswith(".") or not removal_guard.is_real_directory(repository):
+        return False
+    try:
+        _ = (repository / form.unit / form.short_name).lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
 
 
 class TestRunPlacement(Enum):
@@ -6878,7 +6885,12 @@ def _form_children(parent: Path) -> Iterator[Path]:
     """Skip links and removal stages during the ordinary output scan."""
     if _HIDDEN_REMOVAL.fullmatch(parent.name):
         return
-    with os.scandir(parent) as entries:
+    try:
+        listing = os.scandir(parent)
+    except FileNotFoundError:
+        # A test run removes its own folder at its end, also between the listing of the root and this read (List 2901).
+        return
+    with listing as entries:
         for entry in entries:
             if not _HIDDEN_REMOVAL.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False):
                 yield Path(entry.path)
@@ -7833,7 +7845,12 @@ def sweep_temporary_build_folders(parent: Path, *, wait: bool = True,
                 if _HIDDEN_REMOVAL.fullmatch(name) is not None:
                     _ = _recover_staged_folder(path, authorized, wait=wait)
                 else:
-                    _ = remove_build_folder(path, parent=authorized.for_target(path), wait=wait)
+                    try:
+                        _ = remove_build_folder(path, parent=authorized.for_target(path), wait=wait)
+                    except PermissionError as error:
+                        # Keep a folder with a part that this user cannot change, and go on to the next folder.
+                        if error.errno != errno.EACCES:
+                            raise
     except (FileNotFoundError, RemovalTreeChanged, NotADirectoryError):
         pass
 

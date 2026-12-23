@@ -408,6 +408,7 @@ If that record ends with the start of a known credential, it replaces that part 
 During nextest, it writes each complete stderr record to the log once.
 The parser reads the original output.
 One `cargo nextest run` tests the selection in private folders.
+The tests can use the systemd user session through D-Bus.
 Only the box reads `cargo_test.debug_info` in `cloud_gate.conf`.
 The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0`. Set `on` to keep the project profile.
 
@@ -479,8 +480,10 @@ The submission, cleanup submission, and stop use one lock in the attempt folder.
 Successful cleanup saves the invocation ID in its receipt.
 An invocation that started needs a matching receipt even after systemd collects its unit.
 An ended invocation without a receipt preserves the record.
-The stop reports the missing receipt and gives the unit name.
-For gate runs, the stop also gives the controller log path.
+If the launch region of a gate run reports no machine and the booking is still open, the stop gives its end time in the user's zone.
+It says “No machine was found. The booking stays until HH:MM.”
+Otherwise, the stop reports the missing receipt and gives the unit name.
+For gate runs with this warning, the stop also gives the controller log path.
 The controller and its cleanup command append output to this log.
 Cleanup closes a booking as absent when its launch record has no send arguments and identifies no instance.
 When the launch record is missing, cleanup can use the booked client token to look up the instance.
@@ -697,6 +700,10 @@ Queue recovery makes no AWS call.
 A booking without a saved launch request can close while the journal lock excludes workers.
 A request has one current AWS dispatch across worktrees.
 A second caller waits in its own process and uses the current caller's verified result.
+The claim file stores the absolute path to the result in the build log store.
+If the import fails or keeps no result, the claim file stores the full verdict.
+After the build log store keeps the result, the caller removes `source.bundle`, `guest.py` and `module_seconds.json` from its own run.
+Recovery and `--import-saved` keep these files.
 The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
 It releases the request lock and waits outside the checkout controller lock.
 `cloud_gate_run.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
@@ -1686,6 +1693,13 @@ The worker ignores invalid Spot price evidence when it resumes a box.
 A fallback records the offer in `launch_unknown` if an inconclusive EC2 reply prevents a retry before the deadline.
 Every launch, refusal, fallback, and finish row in this file includes `gate_job`.
 It uses the queue's tagged `StepJob` record with `step`, `unit`, `branch`, and `modules`.
+For AWS tests, `unit` contains the name of the unit that starts the run.
+If the run has no unit, the gate uses the caller's name from the staff list.
+For example, a merge test can have the name of the showrunner that starts it.
+If the caller has no unit and no entry in the staff list, the gate leaves `unit` empty.
+CPU trials, including Cargo trials, save the name in `cpu-gate-trial-launches.jsonl`. GPU trials and other Cargo runs save it in `cloud-gate-launches.jsonl`.
+The daily cost report reads both files and groups charges by this name.
+The gate leaves unknown branches empty.
 When the job is unknown, the field contains `{"kind":"GateJobNotRecorded"}`.
 Readers accept rows with missing or unreadable `gate_job` values.
 The controller saves the job with the attempt ID in `current.json`.
@@ -2078,6 +2092,11 @@ Preparation, its worker, the service launcher, and the online worker hold folder
 The locks and cleanup receipts stay in `.locks` under the trial root.
 New trials store inputs in `<build root>/claude/.aws/trial-<id>`.
 The target folder stays available after preparation ends.
+After AWS confirms that no machine remains open, the stop step removes the assigned Hana run's input folder.
+If preparation stops, the runner ends the preparation program and starts a removal service.
+The service waits for the runner to end and removes the input folder for this trial.
+If the service cannot start, the runner removes the folder.
+If SIGKILL stops the runner before it starts the service, the input folder stays.
 Manifest schema 3 uses the trial ID to find the inputs.
 Manifest schema 2 reads the inputs from the state folder.
 
@@ -2421,6 +2440,8 @@ The guest adds `--locked` and `--offline`. It sets `RUSTDOCFLAGS=-D warnings` fo
 The box refuses repair flags and path overrides such as `--manifest-path`, `--config` and `--target-dir`.
 
 The Hana GPU worker selects a box from the configured types and regions for the step.
+The worker checks the daily and monthly limits before it creates an input bucket or uploads files.
+It checks these limits and the trial limit when it books the box with the transfer and archive costs.
 The Builds page can read `--box-type` and `--region` from older `run-hana-gpu` commands.
 `run-hana-gpu` ignores both options when it runs the assignment.
 `gpu_size_trial.py archive-run` uses the region in the archive receipt.

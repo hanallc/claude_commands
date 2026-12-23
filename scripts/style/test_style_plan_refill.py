@@ -26,7 +26,7 @@ from scripts.style import style_ledger
 
 from scripts.production import staff
 
-from scripts.style.style_plan_test_support import StylePlanFixture
+from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector
 
 
 @final
@@ -35,6 +35,7 @@ class StylePlanTests(StylePlanFixture):
         rule = self.rule("read")
         self.sync()
         refill = ("next-phase", "--unit", "names", "--plan", str(self.plan))
+        require_installed_selector()
         run = run_import_check(self.repo, *refill)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         ledger = self.ledger()
