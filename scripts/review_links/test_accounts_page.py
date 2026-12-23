@@ -3927,6 +3927,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(staff, "local_snapshot",
                            return_value=staff.StaffSnapshot((configured, launched, standard, paused))),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(accounts, "_local_codex_processes", return_value={}),
               patch.object(accounts, "account_dir", return_value=directory),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(pane_reader, "process_environment",
