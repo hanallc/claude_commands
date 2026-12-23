@@ -799,12 +799,107 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                              for entry in saved.log[len(before.log):]), 1)
         self.assertEqual(list(the_list.feedback_requests(saved)), [fields["request"]])
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for Studio.")
-    def test_browser_saves_title_after_a_failed_secret_read(self) -> None:
+    def repeat_direct_save(self, path: str, body: bytes, *, attempt: str = "", crash: bool = False) -> None:
+        key = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: key, "Content-Type": "application/x-www-form-urlencoded"}
+        if attempt:
+            headers[review_page.SAVE_ATTEMPT_HEADER] = attempt
+        error = RuntimeError("The handler stopped.") if crash else OSError("The item is unavailable.")
+        replies: list[int] = []
+        respond = serve.ReviewLinksHandler.send_response
+
+        def count_reply(handler: serve.ReviewLinksHandler, code: int, message: str | None = None) -> None:
+            if handler.headers.get(send_hold.REQUEST_HEADER) == key and not handler.headers.get(send_hold.REPLAY_HEADER):
+                replies.append(code)
+            if handler.headers.get(send_hold.REPLAY_HEADER) and handler.path == path and code == 200:
+                replies.append(code)
+            respond(handler, code, message)
+
+        with (patch.object(serve.ReviewLinksHandler, "send_response", count_reply), ExitStack() as stack):
+            _ = stack.enter_context(patch.object(send_hold, "result_wait", return_value=0))
+            if list_page.DELIVERED_SEEN_QUERY in path:
+                headers["Content-Type"] = "application/json"
+                read = stack.enter_context(patch.object(the_list, "display_list_records", side_effect=error))
+            else:
+                read = stack.enter_context(patch.object(list_records, "load", side_effect=error))
+            for press in range(2):
+                status, marker, reply = self.held_http("POST", path, body, headers=headers)
+                self.assertEqual((status, marker, reply.get("hold")), (202, "held", key), (press, reply))
+                self.assertTrue(read.called)
+            stack.close()
+            result = self.server.send_holds.result(key, wait=TEST_HANG_GUARD_SECS)
+        self.assertEqual(replies, [202, 202, 200])
+        assert isinstance(result, send_hold.HeldResponse), result
+        self.assertEqual(result.status, 200, result.body)
+        if attempt:
+            outcome = self.server.review_attempts.outcome(attempt, self.server.delivery_status)
+            self.assertIsInstance(outcome, serve.SavedReviewAttempt)
+
+    def test_direct_list_save_retries_after_a_failed_read(self) -> None:
         keeper = self.configure_list_keeper()
         self.server.verified_tailscale_address = self.server.bound_address
-        item = the_list.add(keeper.id, "Read the page", owner=keeper.id, source="nate",
-                            changes={"state": list_records.ItemState.WORKING})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
+        for action, words in (("tell", "Check the menu."), ("question", "Which menu?"),
+                              ("edit-title", json.dumps(["The menu", "New menu"])),
+                              ("edit-description", json.dumps(["", "The top row."])), ("add-tag", "red"),
+                              ("park", ""), ("read", ""), ("top", "Start here."), ("remove", ""),
+                              ("delivered-seen", ""), ("exception", "Check the form."), ("no ID", "Check again.")):
+            with self.subTest(action=action), capture_sender("send_to_staff"):
+                item = the_list.add(keeper.id, "The menu", owner=keeper.id, source="nate",
+                                    changes={"state": list_records.ItemState.WORKING})
+                if action == "delivered-seen":
+                    item = the_list.update(keeper.id, item.id, {"state": list_records.ItemState.DELIVERED}, source="morty")
+                    assert isinstance(item.state_entered, datetime)
+                    key = f"{keeper.id}/{item.id}/{item.state_entered.isoformat()}"
+                    body = json.dumps({"token": self.server.new_item_token, "keys": [key]}).encode()
+                    self.repeat_direct_save(f"{studio_page.PAGE_PATH}?{list_page.DELIVERED_SEEN_QUERY}", body)
+                    self.assertFalse(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, frozenset({key})))
+                    continue
+                fields = list_page.signed_tag_request(self.root, keeper.id, item.id)
+                body = urlencode(dict(keeper=keeper.id, id=item.id, **fields, words=words,
+                                      action="tell" if action in ("exception", "no ID") else action,
+                                      until="2099-12-02" if action == "park" else "")).encode()
+                if action == "no ID":
+                    with patch.object(list_records, "load", side_effect=OSError("The item is unavailable.")):
+                        status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body,
+                            headers={"Content-Type": "application/x-www-form-urlencoded"})
+                    self.assertEqual(status, 503, reply)
+                    self.assertEqual(self.server.send_holds.active_bodies(studio_page.PAGE_PATH), ())
+                    self.assertEqual(list_records.load(keeper.id, item.id), item)
+                    continue
+                self.repeat_direct_save(studio_page.PAGE_PATH, body, crash=action == "exception",
+                                        attempt=uuid4().hex if action == "read" else "")
+                saved = list_records.load(keeper.id, item.id)
+                if action in ("tell", "exception"):
+                    self.assertEqual([note.words for note in the_list.feedback_requests(saved).values()], [words])
+                elif action == "edit-title":
+                    self.assertEqual(saved.title, "New menu")
+                elif action == "edit-description":
+                    self.assertEqual(saved.description, "The top row.")
+                elif action == "remove":
+                    self.assertEqual(saved.state, list_records.ItemState.CLOSED)
+                elif action == "add-tag":
+                    self.assertEqual(saved.tags, (list_records.Tag(words),))
+                elif action == "park":
+                    self.assertNotEqual(saved.parked_until, item.parked_until)
+                elif action != "read":
+                    self.assertNotEqual(saved, item)
+
+    def test_direct_go_retries_with_the_same_words(self) -> None:
+        keeper, unit, item, ask, body = self.go_fixture()
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
+        words = "Merge the changes."
+        with capture_sender("send_to_staff") as sent:
+            self.repeat_direct_save(go_ledger.GO_PATH, (body + "&" + urlencode({"words": words})).encode())
+        saved = list_records.load(keeper.id, item.id)
+        go_id = next(row.go_id for row in saved.asks if row.ask_id == ask.ask_id)
+        self.assertEqual([path.stem for path in self.go_ledger_records()], [go_id])
+        self.assertEqual(go_ledger.read(self.root, go_id).get("feedback"), words)
+        self.assertCountEqual([call.args[0] for call in sent.call_args_list], [unit.id, keeper.id])
+        for call in sent.call_args_list:
+            self.assertEqual(cast(str, call.args[2]).count(words), 1)
+
+    def open_save_form(self, item: list_records.ListItem) -> Callable[[str], object]:
         browser = shared_chrome(self)
         browser.navigate(f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}")
 
@@ -815,6 +910,27 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             return cast(dict[str, object], answer["result"]).get("value")
 
         _ = evaluate("""
+window.pressAction=(action)=>{
+ const form=recordDetails(titleRow())?.querySelector('[data-feedback-form]');
+ const button=form?.querySelector('[value="'+action+'"]');
+ if(!button || !button.getClientRects().length) return;
+ form.elements.words.value='Check the page.';
+ form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ button.click();
+};
+window.watchPost=send=>new Promise((resolve,reject)=>{
+ const post=window.fetch;
+ window.fetch=async(url,options)=>{
+  const response=await post(url,options);
+  if(options?.method==='POST'){
+   window.fetch=post;
+   resolve([response.status,response.headers.get('X-Send-Hold')]);
+  }
+  return response;
+ };
+ send();
+ setTimeout(()=>reject(Error('The save did not reply.')),8000);
+});
 window.titleRow=()=>document.querySelector('[data-list-item][data-number="NUMBER"]');
 window.titleWait=ready=>new Promise((resolve,reject)=>{
  const observer=new MutationObserver(read);
@@ -826,6 +942,115 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
 titleRow().querySelector('.list-toggle').click();
 titleWait(()=>recordDetails(titleRow())?.querySelector('[data-feedback-form]'))
 """.replace("NUMBER", str(item.number)))
+        return evaluate
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for Studio.")
+    def test_browser_waits_for_direct_saves(self) -> None:
+        keeper = self.configure_list_keeper()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
+        item = the_list.add(keeper.id, "Read the page", owner=keeper.id, source="nate",
+                            changes={"state": list_records.ItemState.WORKING})
+        evaluate = self.open_save_form(item)
+        _ = evaluate("""
+window.refused=false;
+window.changes=new MutationObserver(()=>{if(document.body.innerText.includes('Not saved')) refused=true;});
+changes.observe(document.body,{childList:true,subtree:true,characterData:true});
+""")
+        with capture_sender("send_to_staff") as sent, patch.object(send_hold, "result_wait", return_value=0.1):
+            with patch.object(list_records, "load", side_effect=OSError("The item is unavailable.")):
+                self.assertEqual(evaluate("watchPost(()=>pressAction('tell'))"), [202, "held"])
+                _ = evaluate("pressAction('tell')")
+            self.assertEqual(evaluate("""
+titleWait(()=>recordDetails(titleRow())?.textContent.includes('Check the page.')).then(()=>{
+ changes.disconnect();
+ return refused;
+})
+"""), False)
+            sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+            sent.assert_called_once()
+        saved = list_records.load(keeper.id, item.id)
+        self.assertEqual([note.words for note in the_list.feedback_requests(saved).values()], ["Check the page."])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for Studio.")
+    def test_browser_shows_direct_save_refusals(self) -> None:
+        keeper = self.configure_list_keeper()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        for action, status in (("tell", 400), ("top", 409)):
+            with self.subTest(action=action):
+                item = the_list.add(keeper.id, "Read the page", owner=keeper.id, source="nate",
+                                    changes={"state": list_records.ItemState.WORKING})
+                evaluate = self.open_save_form(item)
+                with patch.object(list_page, "save_action", side_effect=ValueError("No words.") if status == 400 else None,
+                                  return_value=(list_page.RefusedPriorityWords.NOT_SAVED, None)):
+                    self.assertEqual(evaluate(f"watchPost(()=>pressAction('{action}')).then(reply=>reply[0])"), status)
+                    self.assertTrue(evaluate("titleWait(()=>document.body.innerText.includes('Not saved'))"))
+                self.assertEqual(list_records.load(keeper.id, item.id), item)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for Studio.")
+    def test_browser_follows_tag_and_delivered_holds(self) -> None:
+        keeper = self.configure_list_keeper()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=1\n")
+        item = the_list.add(keeper.id, "Read the page", owner=keeper.id, source="nate",
+                            changes={"state": list_records.ItemState.WORKING})
+        _ = list_page.delivered_seen(self.root)
+        delivery = the_list.add(keeper.id, "Review the menu", owner=keeper.id, source="nate", changes={})
+        delivery = the_list.update(keeper.id, delivery.id, {"state": list_records.ItemState.DELIVERED}, source="morty")
+        evaluate = self.open_save_form(item)
+        _ = evaluate("""
+window.tagPending=()=>titleRow().querySelector('[data-open-tag-editor] [data-tag-pending]:not([hidden])');
+window.deliveryMark=()=>document.querySelector('#filter-show-delivered .new-mark');
+""")
+        with patch.object(send_hold, "result_wait", return_value=0.1):
+            with patch.object(list_records, "load", side_effect=OSError("The item is unavailable.")):
+                self.assertEqual(evaluate("""
+watchPost(()=>{
+ const input=titleRow().querySelector('[data-open-tag-editor] input');
+ input.focus();
+ input.value='red';
+ input.dispatchEvent(new Event('input',{bubbles:true}));
+ input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+})
+"""), [202, "held"])
+                self.assertTrue(evaluate("!!tagPending()"))
+            self.assertEqual(evaluate("""
+titleWait(()=>!tagPending()).then(()=>[titleRow().dataset.tags,
+ !!titleRow().querySelector('[data-tag-error]:not([hidden])')])
+"""), ['["red"]', False])
+            self.assertTrue(evaluate("!!deliveryMark()"))
+            with patch.object(the_list, "display_list_records", side_effect=OSError("The List is unavailable.")):
+                self.assertEqual(evaluate("""
+window.deliveryResult=new Promise((resolve,reject)=>{
+ const fetchPage=window.fetch;
+ window.fetch=async(url,options)=>{
+  const response=await fetchPage(url,options);
+  if(String(url).includes('/send-hold/') && response.status!==202){
+   window.fetch=fetchPage;
+   resolve(response.status);
+  }
+  return response;
+ };
+ setTimeout(()=>reject(Error('The page did not read the delivery result.')),8000);
+});
+watchPost(()=>document.querySelector('#filter-show-delivered').click())
+"""), [202, "held"])
+            self.assertEqual(evaluate("deliveryResult"), 200)
+            self.assertTrue(evaluate("""
+titleWait(()=>!deliveryMark() && document.querySelector('#delivered-seen-failure').hidden)
+"""))
+        assert isinstance(delivery.state_entered, datetime)
+        key = f"{keeper.id}/{delivery.id}/{delivery.state_entered.isoformat()}"
+        self.assertFalse(console.item_news(self.root, list_page.DELIVERED_NEWS_SCOPE, frozenset({key})))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for Studio.")
+    def test_browser_saves_title_after_a_failed_secret_read(self) -> None:
+        keeper = self.configure_list_keeper()
+        self.server.verified_tailscale_address = self.server.bound_address
+        item = the_list.add(keeper.id, "Read the page", owner=keeper.id, source="nate",
+                            changes={"state": list_records.ItemState.WORKING})
+        evaluate = self.open_save_form(item)
         with self.unavailable_signature() as resume:
             self.assertEqual(evaluate("""
 new Promise((resolve,reject)=>{
@@ -932,6 +1157,7 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
     def test_a_held_tag_edit_shows_only_the_server_reason(self) -> None:
         probe = """<template id="list-value-picker"></template><script>
 const submit=fetch.bind(window);
+const heldFetch={newId:()=> 'a'.repeat(24)};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>null, recordDetails=()=>null, listRequestSignal=()=>undefined;

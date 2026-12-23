@@ -166,9 +166,18 @@ class DirectSave:
     """The original HTTP handler owns this request until it finishes."""
     hold: str
     result: HeldResponse | HoldState = field(default_factory=lambda: HoldState.PENDING)
+    # A request with no ID ends with its reply. Its next press is a new save.
+    repeats_failure: bool = True
+    follow_hold: bool = False
+    reply_started: bool = False
+
+    def defer_reply(self, response: HeldResponse) -> bool:
+        self.result = response
+        return self.follow_hold and response.needs_retry()
 
     def finished(self) -> bool:
-        return isinstance(self.result, HeldResponse) and not self.result.needs_retry()
+        return (isinstance(self.result, HeldResponse)
+                and not (self.repeats_failure and self.result.needs_retry()))
 
 
 @dataclass(frozen=True)
@@ -449,7 +458,7 @@ class Holds:
             yield action
         finally:
             try:
-                if isinstance(action.result, HeldResponse) and not action.result.needs_retry():
+                if isinstance(action.result, HeldResponse) and action.finished():
                     self._record_replay(key, action.result)
                 else:
                     with self._lock:
@@ -920,7 +929,7 @@ class Holds:
                 self._unwritten[hold_id] = released
                 self._retrying.add(hold_id)
         state: save_log.State = ("kept by rule 3" if outcome.kept else
-                                 "refused" if 400 <= response.status < 500 else "applied")
+                                 "refused" if response.status >= 400 else "applied")
         save_log.record(self._folder.parent, hold_id, self._targets[hold_id], state, saved["due"])
 
     def confirm(self, hold_id: str) -> None:
