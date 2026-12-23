@@ -46,7 +46,7 @@ def validate(copy: SealedCopy, folder: Path) -> int:
     revision = subprocess.check_output(["git", "-C", str(copy.code), "rev-parse", "HEAD"], text=True).strip()
     command = copy.validation_command([str(REAL_CODE / "scripts/lib/py"), str(REAL_CODE / "scripts/list_copy/validation.py"),
                                        revision], START)
-    limit = conf.read(manifest.CONFIG).number("validation_limit_seconds")
+    limit = conf.read(manifest.CONFIG).number("validation.limit_seconds")
     try:
         return subprocess.run(command, stdin=subprocess.DEVNULL, timeout=limit, check=False).returncode
     finally:
@@ -619,7 +619,7 @@ def main(revision: str) -> int:
         for row in staff.local_snapshot().rows:
             if row.id == keeper:
                 validation.names.roles[row.current_session] = "keeper"
-        limit = conf.read(manifest.CONFIG).whole("validation_operation_seconds")
+        limit = conf.read(manifest.CONFIG).whole("validation.operation_seconds")
         _ = signal.signal(signal.SIGALRM, operation_timeout)
         for index, operation in enumerate(OPERATIONS):
             start = time.monotonic()

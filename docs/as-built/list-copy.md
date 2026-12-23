@@ -120,7 +120,7 @@ A read failure names its part. The other parts and later operations continue.
 
 The driver requests a current Studio render before it opens a tab.
 The browser uses the open card for the next press. It reads the saved item in a new tab because a press can close the card.
-In `config/list_copy.conf`, `validation_operation_seconds` limits each operation. The full run uses `validation_limit_seconds`.
+In `config/list_copy.conf`, `validation.operation_seconds` limits each operation. The full run uses `validation.limit_seconds`.
 If the run reaches the limit, the report keeps the completed operations.
 It starts a new browser after a page failure.
 It waits for the current card and the saved log entry before it reads the badges.
