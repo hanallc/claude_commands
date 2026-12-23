@@ -298,7 +298,7 @@ def record_active(state: WatchState) -> None:
         else:
             lines: list[str] = []
             for key, cause, delivery in causes:
-                last = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(cause["last_at"]))
+                last = active.time_mark(cause["last_at"])
                 lines.append(f'{_description(cause)} · {cause["count"]} · {last} · {delivery} · {key[:8]}')
             active.record(ALERT, active.ActiveAlert(happened="AWS did not start a test run.",
                 since=min(cause["first_at"] for _, cause, _ in causes), action="Clear each cause after the fix.",

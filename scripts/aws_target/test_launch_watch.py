@@ -121,7 +121,7 @@ class LaunchWatchTests(unittest.TestCase):
         self.assertIn("Cause: Private diagnostic.", unknown.text)
         self.assertEqual(len({notice.key for notice in self.journal.notices}), 4)
         self.assertEqual(active.active()[70].notice.splitlines()[0],
-                         f"Private diagnostic (Blocked) · 4 · 1970-01-01 00:01:54 UTC · Sent to staff:{NOTICE_HOLDER.id} · {key[:8]}")
+                         f"Private diagnostic (Blocked) · 4 · [time:114] · Sent to staff:{NOTICE_HOLDER.id} · {key[:8]}")
 
     def test_both_journals_share_the_refusal_and_fallback_cause(self) -> None:
         for index, code in enumerate(("UnauthorizedOperation", "NewServiceError", "Blocked"), 1):
