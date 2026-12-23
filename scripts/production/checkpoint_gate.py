@@ -43,6 +43,7 @@ from scripts.production.production_doc import ProductionDocument
 
 CHANGED_CRATES_AND_DEPENDENTS = ("changed crates and their dependents",)
 TREE_CHANGED_STATUS = 77
+MAIN_GATE_ENV = "CLAUDE_MAIN_GATE"
 _TEST_RUN_KIND = ContextVar[placement.RunKind]("checkpoint_test_run_kind", default=placement.STANDARD_RUN)
 
 
@@ -406,6 +407,15 @@ def gate_copy_command(command: Sequence[str]) -> list[str]:
     return arguments
 
 
+def main_gate_command(command: Sequence[str]) -> list[str]:
+    """Give only the test gate the mark. Copies saves the env prefix with the child command."""
+    start = copies.gate_program_start(command)
+    if not copies.is_test_gate(command[start:]):
+        return list(command)
+    prefix = command[:start] or ["env"]
+    return [*prefix, f"{MAIN_GATE_ENV}=1", *command[start:]]
+
+
 def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> list[str]:
     """Place a gate in its prepared checkout and keep the existing copy leases.
 
@@ -583,6 +593,8 @@ def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ..
 def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                      raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
     command = fail_fast_command(command)
+    if isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun):
+        command = main_gate_command(command)
     locks = copies.COMMAND_LOCKS.get()
     submitted = command
     scripts = Path(__file__).resolve().parents[1]
