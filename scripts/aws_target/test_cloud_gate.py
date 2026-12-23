@@ -665,6 +665,17 @@ class GuestResultTests(unittest.TestCase):
                                          self.kept_fields(whole), text)
         self.assertGreater(refused, 2 * len(cut))
 
+    def test_gate_result_reader_accepts_a_number_at_each_read_boundary(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        result = {**self.gate_result(), 'gate_s': 12.5, 'small': 1.5e-7, 'large': 1e+30, 'negative': -0.25}
+        raw = json.dumps(result)
+        _ = path.write_text(raw, encoding='utf-8')
+        for characters in range(1, len(raw) + 2):
+            with (self.subTest(characters=characters),
+                  mock.patch.object(cloud_gate, 'RESULT_READ_CHARACTERS', characters)):
+                self.assertEqual(cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result),
+                                 self.kept_fields(result))
+
     def test_gate_result_reader_refuses_a_damaged_compressed_result(self) -> None:
         path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
         raw = json.dumps(self.gate_result()).encode()

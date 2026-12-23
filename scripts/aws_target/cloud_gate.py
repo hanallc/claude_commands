@@ -324,8 +324,8 @@ class _GateResultReader:
             except json.JSONDecodeError as error:
                 damage = error
             else:
-                # A number at the end of the text can continue in the next read.
-                if end < len(self._text):
+                # A number can continue in the next read, also after a point or an exponent mark.
+                if end < len(self._text) and self._text[end] in ' \t\r\n,:]}':
                     self._at = end
                     return value
             if not self._fill():
