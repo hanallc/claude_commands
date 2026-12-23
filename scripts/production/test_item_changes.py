@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
+from threading import Barrier
 from typing import cast, override
 from unittest.mock import patch
 
@@ -67,6 +69,56 @@ class ItemWrites(ListPageFixture):
         snapshot = review.review_snapshot(self.path)
         self.assertEqual({r["#"] for r in snapshot.pending}, {"C1", native})
         self.assertEqual([r["#"] for r in snapshot.reviewed], ["C2"])
+
+    def test_each_index_reads_only_changed_items(self) -> None:
+        """One press makes many indexes. The full List was read from the files for each of them."""
+        other = self.add("Check the other switch")
+        first = item_changes.index()
+        first.entries[self.path.name][KEY]["Change"] = "Words of one command."
+        with patch.object(records, "read_item", wraps=records.read_item) as reads:
+            second = item_changes.index()
+            self.assertEqual(reads.call_count, 0)
+            self.assertEqual(second.entries[self.path.name][KEY], item_changes.cells(self.saved(), KEY))
+            reads.reset_mock()
+            # A write of another process changes only the file.
+            store = records.item_store(MORTY.id)
+            saved = store.read(self.identity)
+            path = store.path(self.identity)
+            words = second.entries[self.path.name][KEY]["Change"]
+            _ = path.write_text(path.read_text().replace(words, "Words of another process."))
+            self.assertNotEqual(store.read(self.identity), saved)
+            third = item_changes.index()
+            self.assertEqual([call.args[1] for call in reads.call_args_list], [self.identity])
+            self.assertEqual(third.entries[self.path.name][KEY]["Change"], "Words of another process.")
+            store.path(other.id).unlink()
+            self.assertEqual(item_changes.index().items.keys(), third.items.keys() - {other.id})
+
+    def test_indexes_of_two_threads_share_one_read(self) -> None:
+        _ = self.native()
+        expected = item_changes.index()
+        path = records.item_store(MORTY.id).path(self.identity)
+        # The new state of the file makes each index read the item again.
+        path.touch()
+        start = Barrier(2)
+
+        def read(_: int) -> item_changes.Index:
+            _ = start.wait(10)
+            return item_changes.index()
+
+        with patch.object(records, "read_item", wraps=records.read_item) as reads, ThreadPoolExecutor(2) as pool:
+            for index in pool.map(read, range(2)):
+                self.assertEqual((index.items, index.entries, index.holders), (expected.items, expected.entries, expected.holders))
+        self.assertEqual(reads.call_count, 1)
+
+    def test_index_shows_a_write_of_its_own_process(self) -> None:
+        before = item_changes.index()
+        review.record_review_log(self.path, "C1", REPLY.words, self.root, REPLY.who,
+                                 feedback_request_id=REPLY.feedback_request_id, event_time=REPLY.time)
+        after = item_changes.index()
+        self.assertEqual(after.items[self.identity].item, self.saved())
+        self.assertEqual(after.entries[self.path.name][KEY], item_changes.cells(self.saved(), KEY))
+        self.assertNotEqual(after.entries[self.path.name][KEY], before.entries[self.path.name][KEY])
+        self.assertNotIn(REPLY.words, before.entries[self.path.name][KEY]["Review log"])
 
     def test_events(self) -> None:
         store = records.item_store(MORTY.id)

@@ -3118,6 +3118,31 @@ def held_list_items() -> Generator[None]:
         _held_items.reset(token)
 
 
+_kept_items: dict[str, _HeldItem] = {}
+_kept_items_lock = threading.Lock()
+
+
+def read_kept_items(read: Callable[[], dict[str, ScannedListRow]]) -> dict[str, ScannedListRow]:
+    """Read the full List. Keep its items in this process for the next full read.
+
+    One press reads the full List many times, and the detail cache keeps only a part of it. Threads that read
+    at the same time wait for one read of the files. Each read still looks at each file.
+    """
+    if _held_items.get() is not None:
+        return read()
+    with _kept_items_lock:
+        token = _held_items.set(_kept_items)
+        try:
+            rows = read()
+        finally:
+            _held_items.reset(token)
+        if len(_kept_items) > len(rows):
+            present = {id(row.item) for row in rows.values()}
+            for path in [path for path, held in _kept_items.items() if id(held.item) not in present]:
+                del _kept_items[path]
+        return rows
+
+
 def _held_item(held: Mapping[str, _HeldItem], path: str, zone: ZoneInfo | None) -> ListItem | None:
     """The held item, or None when the scan did not read it or its file or the user zone changed."""
     if (saved := held.get(path)) is not None and saved.zone == zone and saved.stamp == _file_stamp(path):

@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Generator, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cached_property, wraps
 from hashlib import sha256
@@ -197,11 +197,30 @@ def open_questions(item: ListItem) -> Iterator[tuple[str, question_record.Questi
         yield key, question_record.Question(message.source_slot, asked, message.words)
 
 
+@dataclass(frozen=True)
+class _ItemChanges:
+    """The rows and the merge checks of one item as it was read."""
+    item: ListItem
+    rows: tuple[tuple[str, dict[str, str]], ...]
+    proving: frozenset[str]
+
+
+_kept_changes: dict[str, _ItemChanges] = {}
+
+
+def _item_changes(item: ListItem) -> _ItemChanges:
+    """Decode the changes of an item again only when the item is a new object."""
+    kept = _kept_changes.get(item.id)
+    if kept is None or kept.item is not item:
+        kept = _kept_changes[item.id] = _ItemChanges(item, tuple(item_rows(item)), frozenset(_proving_steps(item)))
+    return kept
+
+
 class Index:
     """Read the List once. Include each write in the remaining work of the same command."""
 
     def __init__(self) -> None:
-        self.items: dict[str, ScannedListRow] = _api().change_item_records()
+        self.items: dict[str, ScannedListRow] = list_records.read_kept_items(_api().change_item_records)
         self.entries: dict[str, dict[str, dict[str, str]]] = {}
         self.requests: dict[str, str] = {}
         self.holders: dict[str, str] = {}
@@ -213,8 +232,8 @@ class Index:
     def update(self, saved: ScannedListRow) -> None:
         item = saved.item
         self.items[item.id] = saved
-        proving: set[str] | None = None
-        for key, row in item_rows(item):
+        changes = _item_changes(item)
+        for key, row in changes.rows:
             holder = self.holders.get(key)
             if holder and holder != item.id:
                 other = self.items[holder]
@@ -222,12 +241,10 @@ class Index:
                     continue
             details = cast(ChangeDetails, item.record_details[key])
             self.holders[key] = item.id
-            self.entries.setdefault(details["listing"], {})[key] = row
+            self.entries.setdefault(details["listing"], {})[key] = row.copy()
             if native(key) and not details.get("withdrawn"):
-                if proving is None:
-                    proving = _proving_steps(item)
                 merge = details["merge"]
-                if f"change:{merge}:{key}" in proving:
+                if f"change:{merge}:{key}" in changes.proving:
                     self.proving.setdefault(merge, {})[item.id] = key
             if details["request"]:
                 for request in details["request"].split(", "):
