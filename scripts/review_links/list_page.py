@@ -12278,9 +12278,16 @@ async function readListCounts(source){
 async function refreshListCounts(source){
  const pendingRows=()=>[...content.querySelectorAll('[data-list-review-version]')];
  const versions=new Map(pendingRows().map(row=>[row.dataset.key,row.dataset.listReviewVersion]));
- const saveVersion=reviewSaveVersion;
- const wasRequested=row=>saveVersion===reviewSaveVersion &&
-  versions.get(row.dataset.key)===row.dataset.listReviewVersion;
+ const saveVersion=reviewSaveVersion,listVersion=listSaveVersion,savingAtStart=saving;
+ let updates=new Map();
+ const covers=row=>{
+  if(saveVersion!==reviewSaveVersion) return false;
+  const {key,listReviewVersion:version}=row.dataset;
+  if(versions.get(key)===version) return true;
+  // A row that came during the read takes the answer for its version if no save ran.
+  return !savingAtStart && !saving && listVersion===listSaveVersion &&
+   updates.get(key)?.dataset.listReviewVersion===version;
+ };
  try{
   const markup=await readListCounts(source);
   await waitForStudioPointerHold();
@@ -12288,17 +12295,17 @@ async function refreshListCounts(source){
   if(markup===undefined) return;
   // A refresh during a slow read replaces the source. Show the status that the read found and read again.
   const latest=source===listCountsSource();
-  const rows=pendingRows().filter(wasRequested);
   const failure=content.querySelector('[data-list-linked-read-failure]');
   tableView.preserveRecordRowTop(()=>{
-   const updates=fillListCounts(source,markup);
+   updates=fillListCounts(source,markup);
+   const rows=pendingRows().filter(covers);
    if(latest && failure) failure.hidden=!rows.length || !source.querySelector('[data-list-review-read-error]');
    updateLinkedRows(rows,updates,latest);
   });
   return latest;
  }catch(_){}finally{
   listCounts=null;
-  if(source!==listCountsSource() || pendingRows().some(row=>!wasRequested(row))) await loadListCounts();
+  if(source!==listCountsSource() || pendingRows().some(row=>!covers(row))) await loadListCounts();
  }
 }
 function fillListCounts(footer,markup){
