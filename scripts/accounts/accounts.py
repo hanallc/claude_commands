@@ -10224,10 +10224,6 @@ def _worker_transcript_records(source: Path, started: datetime, *, thread: str =
                 raise ValueError("the Codex rollout has an undated record")
 
 
-def _codex_footer_is_cut(footer: tuple[str, ...]) -> bool:
-    return any(line.rstrip().endswith("…") for line in footer)
-
-
 class SessionModelReader:
     """Read a live footer, a saved pair, or the launch arguments."""
 
@@ -10280,6 +10276,14 @@ class SessionModelReader:
 
     def codex(self, home: Path, identity: str, *, staff_pane: str = "",
               process: CodexRoleProcess | None = None) -> SessionModel:
+        launch = None
+        if process is not None and process.started and not staff_pane and identity not in self._panes:
+            pane = self._codex_process_pane(identity, process)
+            if pane:
+                launch = self._worker_launch(identity, "codex", pane, None)
+                if launch is None or launch.pid != process.pid or launch.started != process.started:
+                    return SessionModelUnknown()
+                staff_pane = pane
         footer = self._footer(identity, codex=True, staff_pane=staff_pane)
         if footer:
             if home not in self._codex_catalogs:
@@ -10291,14 +10295,31 @@ class SessionModelReader:
                     return ObservedSessionModel(current.model, current.effort)
             if shown:
                 return SessionModelUnknown()
-        if process is not None and process.started and _codex_footer_is_cut(footer):
+        if process is not None and process.started:
             key = WorkerModelKey(str(home), identity, "codex", process.pid, process.started, strict_codex=True)
             if self._recorder is not None:
                 self._recorder.observe(key)
             saved = self._saved_worker_models if self._recorder is None else self._recorder.models
             if (model := saved.get(key)) and _full_session_model(model.model) and model.effort in MODEL_EFFORTS:
                 return model
+            if launch is None:
+                pane = self._panes.get(identity, staff_pane)
+                launch = self._worker_launch(identity, "codex", pane, None if pane else process.pid)
+            if launch is not None and launch.pid == process.pid and launch.started == process.started:
+                return self._launch_model("codex", launch)
         return SessionModelUnknown()
+
+    @staticmethod
+    def _codex_process_pane(identity: str, process: CodexRoleProcess) -> str:
+        from scripts.herdr import pane_reader
+
+        try:
+            native = pane_reader.native_process(process.pid, "codex")
+            if native.started == process.started and native.current_identity == identity:
+                return native.environment.get("HERDR_PANE_ID", "")
+        except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return ""
 
     def worker(self, home: Path, identity: str, kind: Literal["claude", "codex"], *,
                staff_pane: str = "", pid: int | None = None) -> SessionModel:
@@ -10321,6 +10342,10 @@ class SessionModelReader:
         saved = (self._saved_worker_models if self._recorder is None else self._recorder.models).get(key)
         if saved:
             return saved
+        return self._launch_model(kind, launch)
+
+    @staticmethod
+    def _launch_model(kind: Literal["claude", "codex"], launch: WorkerModelLaunch) -> SessionModel:
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
         settings = worker_panes.kept_settings(models_registry.LaunchSettings(kind, "", "", ""), launch.arguments)
         if _full_session_model(settings.model) and settings.effort in MODEL_EFFORTS:
