@@ -587,5 +587,9 @@ On main, a send can still fail and require manual recovery.
 ## Phase l6131 — a hook test leaves no program behind (List 6131)  · status: done (on main c13097efda)
 1. The shared message test fixture (postmaster-hookchild-r1 c0c0eb8f16) starts no detached sound program. That program wrote into the test folder during its removal and made the test fail.
 
-## Phase unread4 — open points of kept and late messages (List 5985)  · status: first part in test (postmaster-busynotice-r1 751d9f4f07)
-1. First part: a late notice that meets a busy lock goes to the mailbox of the sender. An absence notice uses the saved sender IDs to find its reader.
+## Phase unread4 — open points of kept and late messages (List 5985)  · status: in work, first part on main 6d5e9735e8
+1. First part (postmaster-busynotice-r7 d83d250c40): a late notice that meets a busy lock goes to the mailbox of the sender. An absence notice uses the saved sender IDs to find its reader. A notice without a reachable sender goes to the holder of the message notices.
+2. Next part: remove the import cycles of `send.py` and `staff.py` in a separate commit.
+
+## Phase nowatcher — a notice for each message without a reader (List 6152)  · status: in test (postmaster-nowatcher-r3 c6ae65e940)
+1. An open pause file without a staff member, a late result in a pause transfer and a late message without a known sender each give one notice. If the holder of the message notices cannot get it, the holder of the unrouted alerts gets it.
