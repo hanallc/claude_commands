@@ -230,6 +230,7 @@ A sender timeout shows that the item was saved and delivery is unconfirmed.
 A definite delivery failure shows the sender's reason.
 When the row leaves the selected chip, Studio shows pending delivery, a timeout, or a refusal below the chips.
 Confirmed delivery clears the draft if it still contains the unchanged submitted words.
+The page reads the delivery of a typed Tell again until the server confirms it, also when the card is closed. After five faster reads, it reads every 15 seconds.
 When Tell or Ask clears the draft, the browser also clears its stored copy.
 Server recovery retries pending notices with the same delivery key.
 Review and Changes use Does not work for a change verdict.
