@@ -7,7 +7,7 @@ from types import MappingProxyType
 from typing import Literal
 
 from scripts.lib import cancellation, conf
-from scripts.production.list_records import ItemMark, ItemState, ItemType
+from scripts.production.item_words import ItemMark, ItemState, ItemType
 
 type Section = Literal["states", "marks", "types"]
 type Member = ItemState | ItemMark | ItemType

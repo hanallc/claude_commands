@@ -30,7 +30,7 @@ from urllib.parse import urlencode
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from scripts.production import list_design, list_destination, list_settings
+from scripts.production import list_design, list_destination
 from scripts.review_links import console_paths, settings_page
 from scripts.console_text.test_support import ConsoleEditingReviewer, accepting_console_text, using_console_reviewer
 from scripts.agents import remote
@@ -41,7 +41,7 @@ from scripts.lib.garbage_test_support import loop_objects
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
-from scripts.production import list_records, producer_map, unrouted_alert
+from scripts.production import list_records, list_settings, plan_state, producer_map, readiness, unrouted_alert
 from scripts.production.list_records import ItemState, ItemType, NoStep, StepStarted, WorkStep, shown_step
 from scripts.production import change_review, change_routing, delivery_state, go_notice, investigation, list_exchange, new_item_answer, queue_order, record_store, repeat_rule, session_pane, staff, the_list, update_registration
 from scripts.production.staff_test_support import legacy_producer_fixture
@@ -6903,6 +6903,207 @@ the_list.fire_scheduled(timedelta(minutes=2))
                 self.assertEqual((converted.item_type, converted.state), (expected, list_records.ItemState.WORKING))
                 self.assertIs(converted.closed, list_records.NoTimestamp.UNSET)
                 self.assertEqual(converted.filed_exchanges, question.filed_exchanges)
+
+    def test_make_plan_with_and_without_a_sequence(self) -> None:
+        def container(kind: ItemType, state: ItemState) -> list_records.ListItem:
+            if kind is not ItemType.QUESTION:
+                return self.add("Improve the layout", changes={"item_type": kind, "state": state})
+            key = "submission/question/layout"
+            exchange = list_exchange.Exchange(list_exchange.Source.SCOPED_REPLY, key, "followup:1",
+                list_exchange.Direction.ANSWER_TO_NATE, "Which layout?", START, list_exchange.Nate.USER, RUNNER.id,
+                list_exchange.ExchangeAnswer("Use the wide layout.", START, list_exchange.AnswerRead.UNREAD))
+            with the_list.lock_exchange_source(key) as source:
+                row = the_list.file_exchanges(source, (exchange,), exchange.question,
+                                              linked=the_list.NextNumber.AVAILABLE, owner=RUNNER.id, members=staff.snapshot())
+            return list_records.load(row.keeper, f"L{row.number}")
+
+        for kind, state in ((ItemType.QUESTION, ItemState.ANSWERED), (ItemType.INVESTIGATION, ItemState.DELIVERED),
+                            (ItemType.PROPOSAL, ItemState.QUEUED), (ItemType.ENHANCEMENT, ItemState.WORKING)):
+            for with_items in (False, True):
+                folder = self.root / f"{kind.name}-{with_items}"
+                with (self.subTest(kind=kind, with_items=with_items),
+                      patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(folder)})):
+                    list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+                    source = container(kind, state)
+                    working = self.add("Build the page", changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+                    waiting = self.add("Review the page", changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+                    _ = the_list.wait_after(MORTY.id, waiting.id, (working.number,), "", source="morty")
+                    queued = self.add("Check the page", changes={"item_type": ItemType.BUG, "owner": source.producer})
+                    _ = the_list.queue_item(MORTY.id, queued.id, top=False, source="nate")
+                    _ = the_list.mark_read(MORTY.id, queued.id, source="nate")
+                    delivered = self.add("Publish the page", changes={"item_type": ItemType.BUG,
+                                                                      "state": ItemState.DELIVERED, "owner": OWNER.id})
+                    closed = self.add("Read the page", changes={"item_type": ItemType.BUG})
+                    _ = the_list.close(MORTY.id, closed.id, "Complete.", source="nate")
+                    other = self.add("Other work", changes={"item_type": ItemType.BUG})
+                    _ = the_list.queue_item(MORTY.id, other.id, top=False, source="nate")
+                    if not with_items and state is ItemState.WORKING:
+                        _ = the_list.wait_after(MORTY.id, waiting.id, (source.number,), "", source="morty")
+                    members = tuple(list_records.load(MORTY.id, item.id)
+                                    for item in (working, queued, waiting, delivered, closed))
+                    numbers = tuple(item.number for item in members) if with_items else ()
+                    queues = {queue_order.path(owner): queue_order.path(owner).read_bytes()
+                              for owner in (RUNNER.id, MORTY.id)}
+                    places = [row for row in self.queue_rows(source.producer) if row[0] is ItemState.QUEUED]
+                    self.assertEqual(places, [(ItemState.QUEUED, 1, queued.id, None)])
+                    plan = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+                    self.assertEqual(plan, list_records.load(MORTY.id, source.id))
+                    self.assertEqual((plan.number, plan.item_type, plan.owner), (source.number, ItemType.PLAN, source.producer))
+                    if with_items:
+                        self.assertIs(plan.state, ItemState.QUEUED)
+                        self.assertEqual([row for row in self.queue_rows(source.producer) if row[0] is ItemState.QUEUED], places)
+                        expected = tuple(replace(item, part_of=plan.number) for item in members)
+                        count = plan_state.PlanCount(ItemState.WORKING, False, 1, 5)
+                    else:
+                        self.assertIs(plan.state, ItemState.NEW)
+                        self.assertIsInstance(plan.design, list_records.DesignNeeded)
+                        expected = members
+                        count = plan_state.PlanCount(ItemState.NEW, False, 0, 0)
+                    saved = tuple(list_records.load(MORTY.id, item.id) for item in members)
+                    self.assertEqual(saved, expected)
+                    self.assertEqual(plan_state.counted(plan, saved), count)
+                    if with_items:
+                        _ = the_list.close(MORTY.id, plan.id, "Complete.", source="nate")
+                        self.assertEqual(tuple(list_records.load(MORTY.id, item.id) for item in members), expected)
+                    self.assertEqual({path: path.read_bytes() for path in queues}, queues)
+
+    def test_make_plan_removes_only_the_wait_for_its_own_plan(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        source = self.add("Improve the layout", changes={"item_type": ItemType.ENHANCEMENT})
+        delivered = self.add("First draft", changes={"item_type": ItemType.BUG, "state": ItemState.DELIVERED})
+        working = self.add("Second draft", changes={"item_type": ItemType.BUG, "state": ItemState.WORKING})
+        blocked = frozenset({list_records.ItemMark.BLOCKED})
+
+        def follower(before: list_records.ListItem) -> list_records.ListItem:
+            return self.add(f"Review {before.title}", changes={
+                "item_type": ItemType.BUG, "state": ItemState.QUEUED, "marks": blocked,
+                "blocked_by": (list_records.ItemDependency(source.number, the_list.AFTER_CONDITION),
+                               list_records.ItemDependency(before.number, the_list.AFTER_CONDITION)),
+            })
+
+        ready, waiting = follower(delivered), follower(working)
+        plan = the_list.make_plan(MORTY.id, source.id, (ready.number, waiting.number), "convert")
+        for member, before, marks in ((ready, delivered, list_records.NO_ITEM_MARKS), (waiting, working, blocked)):
+            with self.subTest(before=before.state):
+                saved = list_records.load(MORTY.id, member.id)
+                self.assertEqual(saved.part_of, plan.number)
+                self.assertIs(saved.state, ItemState.QUEUED)
+                self.assertEqual(saved.marks, marks)
+                self.assertEqual(saved.blocked_by, (list_records.ItemDependency(before.number, the_list.AFTER_CONDITION),))
+                self.assertEqual(saved.log[:-1], member.log)
+                note = saved.log[-1].what
+                assert isinstance(note, str)
+                self.assertIn("removed", note.lower())
+                self.assertIn(f"After item {source.number}", note)
+                self.assertIn("part of", note)
+                self.assertIn("Plan", note)
+                if before.state is ItemState.DELIVERED:
+                    result = readiness.readiness(saved, {before.number: before.state},
+                                                 {saved.number: the_list.after_numbers(saved)},
+                                                 saved.not_before, START, user_zone())
+                    self.assertIsInstance(result, readiness.Ready)
+
+    def test_make_plan_resumes_after_each_write(self) -> None:
+        class Stopped(BaseException):
+            """The process stopped after a durable List write."""
+
+        save = the_list.save_item
+
+        def convert(stop: int | Literal["queue"], *, queued: bool = False) -> tuple[list_records.ListItem, ...]:
+            list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+            source = self.add("Improve the layout", changes={"item_type": ItemType.ENHANCEMENT})
+            first = self.add("First result", changes={"item_type": ItemType.BUG})
+            second = self.add("Second result", changes={"item_type": ItemType.BUG})
+            if queued:
+                _ = the_list.queue_item(MORTY.id, source.id, top=False, source="nate")
+                self.assertEqual(queue_order.read(RUNNER.id), (source.id,))
+            numbers = (second.number, first.number)
+            writes: list[tuple[int, ItemState]] = []
+
+            def save_then_stop(store: record_store.NumberedRecords, item: list_records.ListItem, *,
+                               previous_producer: staff.StaffId | None = None) -> None:
+                save(store, item, previous_producer=previous_producer)
+                writes.append((item.number, item.state))
+                if len(writes) == stop:
+                    raise Stopped
+
+            converted_at = START + timedelta(minutes=10)
+            with (patch.object(the_list, "save_item", save_then_stop),
+                  patch.object(the_list, "now", return_value=converted_at)):
+                if stop == "queue":
+                    with patch.object(queue_order, "write", side_effect=Stopped), self.assertRaises(Stopped):
+                        _ = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+                    self.assertIs(list_records.load(MORTY.id, source.id).state, ItemState.NEW)
+                    self.assertEqual(queue_order.read(RUNNER.id), (source.id,))
+                elif stop:
+                    with self.assertRaises(Stopped):
+                        _ = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+                    partial = list_records.load(MORTY.id, source.id)
+                    self.assertIs(partial.state, ItemState.NEW if stop < 4 else ItemState.QUEUED)
+                plan = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+            self.assertEqual(writes, [(source.number, ItemState.NEW), (second.number, ItemState.NEW),
+                                      (first.number, ItemState.NEW), (source.number, ItemState.QUEUED)])
+            self.assertEqual(plan, list_records.load(MORTY.id, source.id))
+            self.assertEqual(plan.state_entered, converted_at)
+            return tuple(list_records.load(MORTY.id, item.id) for item in (source, first, second))
+
+        expected = convert(0)
+        for stop in range(1, 5):
+            with (self.subTest(stop=stop),
+                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / f"stop-{stop}")})):
+                self.assertEqual(convert(stop), expected)
+
+        with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "queued")}):
+            complete = convert(0, queued=True)
+            self.assertEqual(queue_order.read(RUNNER.id), ())
+            order = queue_order.path(RUNNER.id).read_bytes()
+        with patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "queue-stop")}):
+            self.assertEqual(convert("queue", queued=True), complete)
+            self.assertEqual(queue_order.path(RUNNER.id).read_bytes(), order)
+
+    def test_make_plan_retry_after_another_edit(self) -> None:
+        class Stopped(BaseException):
+            """The first member now names the Plan."""
+
+        save = the_list.save_item
+        for edit in ("queue", "bug", "reopen"):
+            with (self.subTest(edit=edit),
+                  patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / edit)})):
+                list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+                source = self.add("Improve the page", changes={"item_type": ItemType.ENHANCEMENT})
+                first = self.add("First result", changes={"item_type": ItemType.BUG})
+                second = self.add("Second result", changes={"item_type": ItemType.BUG})
+                numbers = (first.number, second.number)
+
+                def stop_after_member(store: record_store.NumberedRecords, item: list_records.ListItem, *,
+                                      previous_producer: staff.StaffId | None = None) -> None:
+                    save(store, item, previous_producer=previous_producer)
+                    if item.number == first.number:
+                        raise Stopped
+
+                def records() -> tuple[list_records.ListItem, ...]:
+                    return tuple(list_records.load(MORTY.id, item.id) for item in (source, first, second))
+
+                if edit == "reopen":
+                    _ = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+                    _ = the_list.close(MORTY.id, source.id, "Complete.", source="nate")
+                    _ = the_list.reopen(MORTY.id, source.id, source="nate")
+                else:
+                    with patch.object(the_list, "save_item", stop_after_member), self.assertRaises(Stopped):
+                        _ = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+                    if edit == "queue":
+                        _ = the_list.queue_item(MORTY.id, source.id, top=False, source="nate")
+                    else:
+                        _ = the_list.update(MORTY.id, source.id, {"item_type": ItemType.BUG}, source="nate")
+                before = records()
+                retry = the_list.make_plan(MORTY.id, source.id, numbers, "convert")
+                if edit == "queue":
+                    self.assertEqual(records()[1:], (replace(first, part_of=source.number),
+                                                     replace(second, part_of=source.number)))
+                    self.assertIs(retry.state, ItemState.QUEUED)
+                else:
+                    self.assertEqual(retry, before[0])
+                    self.assertEqual(records(), before)
 
     def test_every_new_item_gets_a_type(self) -> None:
         picked: the_list.ItemChanges = {"item_type": list_records.ItemType.TASK}

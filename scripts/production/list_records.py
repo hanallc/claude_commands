@@ -28,6 +28,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
+from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
@@ -39,25 +40,6 @@ class ListError(ValueError):
 
 class ActionChanged(ListError, question_record.AnswerRefused):
     """The item no longer permits the action on the signed form."""
-
-
-class ItemState(StrEnum):
-    NEW = "New"
-    # List 1103: the item has an owner and a place in that owner's queue.
-    QUEUED = "Queued"
-    WORKING = "Working"
-    ANSWERED = "Answered"
-    SCHEDULED = "Scheduled"
-    DELIVERED = "Delivered"
-    CLOSED = "Closed"
-
-
-class ItemMark(StrEnum):
-    NEEDS_ME = "Needs me"
-    WAITING_ON_QUESTION = "Waiting on question"
-    NEW_ANSWER = "New answer"
-    BLOCKED = "Blocked"
-    PAUSED = "Paused"
 
 
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
@@ -83,20 +65,6 @@ class ReportKind(StrEnum):
     PROPOSAL = "Proposal"
     EFFICIENCY = "Efficiency"
     TASK = "Task"
-
-
-class ItemType(StrEnum):
-    """Item 941: each item has exactly one type."""
-
-    BUG = "Bug"
-    ENHANCEMENT = "Enhancement"
-    FEATURE = "Feature"
-    INVESTIGATION = "Investigation"
-    PROPOSAL = "Proposal"
-    QUESTION = "Question"
-    TASK = "Task"
-    PLAN = "Plan"
-    SCHEDULED = "Scheduled"
 
 
 OFFERED_TYPES = tuple(kind for kind in ItemType if kind not in (ItemType.PLAN, ItemType.SCHEDULED))
@@ -3505,7 +3473,7 @@ def scan_list_records(*, require_root: bool = False,
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
     rows: list[ScannedListRow] = []
-    path = record_store.state_root()
+    path = record_store.list_root()
     seen: set[Path] = set()
     held = _held_items.get()
     zone = kept_zone() if held is not None else None
