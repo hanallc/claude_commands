@@ -715,6 +715,7 @@ The POST requires a same-origin Origin header and the current request token.
 A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
 The console saves a held request when the hold ends. Undo cancels it before the save.
 The console refuses a held request from any other page with HTTP 400.
+The server checks the token before it stores a request that waits for an earlier save. Clear in For you and Kill use the same check.
 A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
@@ -1831,6 +1832,35 @@ Approve or Send feedback sets the mark to `done`.
 
 Hana console, Accounts (`/console/accounts.html`) shows the accounts board.
 The console lists it as **Accounts**, with the Lucide `users` icon.
+
+The page loads **Role profiles** between **Roles** and **Models** from `?view=move-data`.
+The address `?view=move-form` shows the same form.
+Select a role with members to show or hide their names.
+The tab keeps open roles across refreshes.
+If the read fails, the card shows a warning and keeps any previous rows.
+The next successful read clears the warning.
+Each live worker name includes the parent name, for example `gomez/impl`.
+If two members have the same display name, the page shows their full staff paths.
+Document jobs keep their saved profiles.
+
+1. Select **Move** beside a member.
+2. Select a model and effort within the current family.
+3. Select an account with capacity or **Keep current account**.
+4. Select **Save** to move the live member immediately.
+
+A live Codex worker can move to the workers account or keep its current account for a profile change.
+The window shows each choice only if that account has capacity for the selected model.
+The page shows **Move** if any Codex model has at least one choice.
+**Remove** stays available for a worker with its own profile.
+The row shows **Pending** while the request runs or the result stays unknown.
+The row shows **Failed** if the server refuses the move or reports a failed member.
+A failed save keeps the choices in the dialog.
+Select **Remove** to restore the role default.
+A later group move replaces the account pin.
+A role default change keeps each member’s own profile.
+The pilot registry keeps role moves for test members.
+Test members keep both model families and the timing choices.
+
 The **GitHub access** card shows one line per machine that needs attention.
 Each refresh uses the saved check time for each machine.
 The local check is late after 15 minutes.
@@ -5200,6 +5230,17 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   The kernel holds connections that arrive during the restart, and the new process answers them, so no request is refused.
   A failed process replacement or new start exits 1, and the service manager starts the service again.
 - The server percent-decodes the path and removes the query. A path with a `..` segment gets 404. The server resolves the path under the root and follows symlinks. The result must be a regular file under the root. Folders and targets outside the root get 404. Index names, the `.review-link-` prefix, and atomic temporary names get 404. The server never lists a folder.
+- The live server starts no automatic full memory cleanup (`full_cleanup.py`, List 6017).
+  A full cleanup of Python stops each thread while it reads each object of the process. The smaller cleanups stay automatic.
+  Every 0.5 s, the serve loop checks if a full cleanup is due. The interval constants are in `full_cleanup.py`.
+  - Quiet moment: no request and no page build is in progress, and the last one ended 2 seconds ago or earlier.
+    A cleanup then runs if the process holds 1.1 times the memory blocks that stayed after the last cleanup.
+  - No quiet moment: a cleanup runs at 2 times those memory blocks, so the memory has a limit.
+  Each full cleanup writes one journal line with its seconds, the number of removed objects and the memory blocks that stay.
+  The server does not use `gc.freeze`, because it does not make the smaller cleanups shorter.
+  In page code, do not write an inner function that calls itself. Its objects stay until a full cleanup.
+  Python 3.14.0 to 3.14.4 ignore the third value of `gc.set_threshold`, which stops the automatic full cleanup. Python 3.14.5 uses it again.
+  After each Python update, run `test_no_full_cleanup_starts_by_itself`. It fails when that value has no effect.
 - `/console/` is rendered at each request, as [Hana console](#hana-console) states. Older console, browser and rebuild links get a 303 to the fixed address.
 - The server renders a published `changes.html` with a private manifest from the review record. A published console page, such as `memory_live.html`, gets HTTP 200 with no validator. For other regular files, it sends `ETag` and `Last-Modified` with HTTP 200 or 304. A matching `If-None-Match` gives HTTP 304. HTTP 200 also includes `Content-Type`, `Content-Length` and `X-Content-Type-Options: nosniff`.
 - Content types: `.html` and `.htm`, in any case, go out as `text/html; charset=utf-8`. A type that Python's `mimetypes` lists under `image/` keeps that type. All other files, `.md`, `.txt`, `.json` and `.pdf` included, go out as `text/plain; charset=utf-8`.

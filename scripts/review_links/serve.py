@@ -67,7 +67,7 @@ from scripts.review_links import stop_view
 from scripts.review_links import accounts_ready
 from scripts.review_links.accounts_ready import ModuleStampUnavailable, ReadyProgram
 from scripts.review_links import accounts_page, alerts_page, branch_page, change_page, change_browser, console, for_you, image_store, images, list_page, review_items, review_page
-from scripts.review_links import console_tune, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
+from scripts.review_links import console_tune, full_cleanup, go_ledger, new_item, new_item_dialog, page_frame, pasted_image, placement_disk, question_record, reply_tokens, review_actions, review_link, review_save_bug, review_submissions, send_hold, settings_page, studio_cache, studio_page, unapplied_saves, workflow_page
 from scripts.review_links.review_link import private_name, tailscale_ip as tailscale_ip
 from scripts.review_links import for_you_page, moved_saves, old_addresses, org_chart, pause_actions, record_table, refusal_answer_index, settings_zone
 from scripts.whoami import agent_accounts, usage_store
@@ -84,6 +84,8 @@ CARD_SAVE_PATHS = frozenset((review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH))
 ATTACHMENT_PATHS = frozenset((review_page.ATTACHMENT_PATH, review_page.SAVED_ATTACHMENT_PATH))
 HELD_SEND_PATHS = CARD_SAVE_PATHS | NEW_ITEM_PATHS | frozenset((
     list_page.PAGE_PATH, studio_page.PAGE_PATH, images.PAGE_PATH, for_you_page.CLEAR_PATH, console_tune.PAGE_PATH))
+# These forms carry the console token in a field. Their stored sends replay with no other token check.
+CONSOLE_TOKEN_FORMS = frozenset((kill_action.PATH, for_you_page.CLEAR_PATH, console_tune.PAGE_PATH))
 SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
@@ -1015,6 +1017,7 @@ class AccountsPageCache:
         self.rendering = True
         return attempt
 
+    @full_cleanup.PAGE_SERVER.work()
     def _render(self, attempt: AccountsRenderAttempt) -> bytes:
         try:
             page = self._replace(attempt)
@@ -2782,6 +2785,17 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.flush()
 
+    @override
+    @full_cleanup.PAGE_SERVER.work()
+    def do_GET(self) -> None:
+        super().do_GET()
+
+    @override
+    @full_cleanup.PAGE_SERVER.work()
+    def do_HEAD(self) -> None:
+        super().do_HEAD()
+
+    @full_cleanup.PAGE_SERVER.work()
     def do_POST(self) -> None:
         route = urlsplit(self.path)
         request_id = ''
@@ -6582,9 +6596,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if len(body) != size:
                 apply()
                 return
-            token = self.json_token(body)
-            if route.path == kill_action.PATH:
-                token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
+            token = self.console_token(route.path, body)
             if token is not None and not self.valid_request_token(token):
                 apply()
                 return
@@ -6705,11 +6717,11 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(size)
             if len(body) != size:
                 raise ValueError("The send is incomplete.")
-            token = self.json_token(body)
-            if token is not None and not self.valid_request_token(token):
-                raise PermissionError("The console token expired. Refresh the page.")
             if route.path == for_you_page.CLEAR_PATH:
                 _ = self.for_you_clear_form(body)
+            token = self.console_token(route.path, body)
+            if token is not None and not self.valid_request_token(token):
+                raise PermissionError("The console token expired. Refresh the page.")
             with server.send_holds.answering(), server.send_holds.admission_lock:
                 request = self.name_older_form(body)
                 if request and not send_hold.valid_hold_id(request):
@@ -6750,8 +6762,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             self.json_response(202, {**held, "reason": LIST_STOP_WAIT}, hold=send_hold.HoldHeader.HELD)
 
-    def json_token(self, body: bytes) -> object:
-        """Read the console token of a JSON send. A send of another form has none."""
+    def console_token(self, path: str, body: bytes) -> object:
+        """Read the console token of a send. A form whose records carry their own signature has none."""
+        if path in CONSOLE_TOKEN_FORMS:
+            return parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [""])[0]
         if self.headers.get_content_type() != "application/json":
             return None
         try:
@@ -6801,9 +6815,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 self.hold_admission_refusal(route.path, 400, str(error))
                 return
         original = body
-        token = self.json_token(original)
-        if route.path == kill_action.PATH:
-            token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
+        token = self.console_token(route.path, original)
         if token is not None and not self.valid_request_token(token):
             if route.path in NEW_ITEM_PATHS:
                 self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})
@@ -8264,6 +8276,9 @@ class ReviewLinksServer(ThreadingHTTPServer):
     def service_actions(self) -> None:
         if isinstance(self.accounts_program, ReadyProgram):
             self.accounts_program.reap()
+        cleaned = full_cleanup.PAGE_SERVER.run_if_due()
+        if cleaned is not None:
+            journal_line(cleaned.text())
         now = time.monotonic()
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
@@ -8367,6 +8382,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
 
 def main(arguments: list[str]) -> int:
     reap_children_from_previous_image()
+    full_cleanup.PAGE_SERVER.start()
     sys.setswitchinterval(conf.read_or_repository("review_links", missing_keys_from_repository=True).number(
         "thread_switch_seconds"))
     parser = argparse.ArgumentParser(description=__doc__)

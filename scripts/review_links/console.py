@@ -1,6 +1,7 @@
 """Render one navigation shell for the administrative pages."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -20,7 +21,7 @@ from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
-from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
+from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows, session_footer
 from scripts.production import list_records, list_settings, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
@@ -174,6 +175,13 @@ def _move_profile(profile: moves.PreviewProfile) -> str:
     return f"{profile['family']}:{profile['model']}:{profile['effort']}" if profile["model"] else ""
 
 
+def _same_profile(left: moves.PreviewProfile, right: moves.PreviewProfile) -> bool:
+    if left["family"] != "claude" or right["family"] != "claude":
+        return left == right
+    return (left["effort"] == right["effort"]
+            and session_footer.claude_model_key(left["model"]) == session_footer.claude_model_key(right["model"]))
+
+
 def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", admitted: bool = False,
                         request_id: str = "", target: moves.ProfileMoveTarget | None = None,
                         preview: moves.ModelPreview | None = None,
@@ -213,8 +221,8 @@ def accounts_move_reply(report: moves.ModelPreview, *, profile_key: str = "", ad
                 # The controller checks the destination home before it confirms a family switch.
                 observed_account = observed_account or account
             proved = (bound is not None and expected_revision == revision
-                      and bound["profile"] == item["profile"] and bound["account"] == account
-                      and status == "confirmed" and observed is not None and _move_profile(observed) == desired
+                      and _same_profile(bound["profile"], item["profile"]) and bound["account"] == account
+                      and status == "confirmed" and observed is not None and _same_profile(observed, item["profile"])
                       and bool(account) and observed_account == account and bool(revision))
             state = ("proved" if proved else "saved" if (profile_key and status == "confirmed") or status == "scheduled"
                      else "failed" if status == "rolled back" else "pending")
@@ -317,8 +325,8 @@ def accounts_move(request: AccountsMoveRequest) -> dict[str, object]:
                     raise ValueError("The named profile must belong to a test role.")
             else:
                 row = record.by_id(staff.StaffId(request.scope.member))
-                if row is None or not moves.is_test_profile_member(row, request.scope.role):
-                    raise ValueError("Select a current test member by its ID.")
+                if row is None or not moves.is_profile_member(row, request.scope.role):
+                    raise ValueError("Select a current member by its ID.")
         if isinstance(request, AccountsMoveSubmission) and not request.profile_key:
             result = accounts.apply_move(request.preview_id, request.request_id, scope=request.scope, target=request.target,
                                          digest=True, family=request.family, pilot=True)
@@ -435,27 +443,49 @@ def accounts_move_data() -> dict[str, object]:
     members: list[dict[str, object]] = []
     role_defaults: list[dict[str, object]] = []
     pilot_registry = moves.is_profile_pilot_registry(snapshot.path)
+
+    def display_name(row: staff.StaffRow) -> str:
+        if row.kind == "worker" and (parent := record.parent_of(row)) is not None:
+            return f"{parent.name}/{row.name}"
+        return row.name
+
+    cache: models_registry.ProfileSettingsCache = {}
+    by_role = {role: [row for row in record.rows if moves.is_profile_member(row, role)]
+               for role, group, _, _ in moves.PROFILE_ROLES if group}
+    member_names = {row.id: display_name(row) for rows in by_role.values() for row in rows}
+    counts = Counter(member_names.values())
+    for rows in by_role.values():
+        for row in rows:
+            if counts[member_names[row.id]] > 1:
+                member_names[row.id] = record.qualified_name(row)
     needs_capacity = False
     for role, group, member_role, title in moves.PROFILE_ROLES:
         owner = models_registry.resolve_profile_owner(role, "", record)
         try:
-            profile = models_registry.resolve_owned_profile(owner, snapshot)
+            profile = models_registry.resolve_owned_profile(owner, snapshot, cache=cache)
         except ValueError:
             value = ""
         else:
             value = profile.triple.value()
-        for row in record.rows:
-            if not group or not moves.is_test_profile_member(row, role):
-                continue
+        for row in sorted(by_role.get(role, ()), key=lambda row: member_names[row.id]):
             member_owner = models_registry.resolve_profile_owner(role, row.id, record)
-            profile = models_registry.resolve_owned_profile(member_owner, snapshot)
+            live = not is_test_kind(row.kind)
+            family: models_registry.ProfileFamily = models_registry.member_family(row) if live else "assigned"
+            try:
+                profile = models_registry.resolve_owned_profile(member_owner, snapshot, requested_family=family, cache=cache)
+            except models_registry.MissingRoleModel:
+                profile = None
+            if not live and isinstance(row.ownership, staff.RecordedOwnership):
+                family = row.ownership.family
+            elif profile:
+                family = profile.settings.kind
             home = row.home
             account = Path(home.path).name.lstrip(".") if isinstance(home, staff.SessionHome) else ""
-            override = profile.key == member_owner.key
-            members.append(dict(id=row.id, name=row.name, group=group, account=account, profile=profile.triple.value(),
-                                role=role, role_label=member_role, source=profile.key, override=override, revision=revision,
-                                family=row.ownership.family if isinstance(row.ownership, staff.RecordedOwnership)
-                                else profile.settings.kind))
+            override = profile is not None and models_registry.is_named_profile_key(profile.key, "worker" if group == "workers" else role)
+            members.append(dict(id=row.id, name=member_names[row.id], group=group, live=live,
+                                account=account, profile=profile.triple.value() if profile else "",
+                                role=role, role_label=member_role, source=profile.key if profile else "", override=override, revision=revision,
+                                family=family))
         editable = pilot_registry and bool(value)
         needs_capacity |= bool(group) and editable
         role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable))
@@ -470,9 +500,9 @@ def accounts_move_data() -> dict[str, object]:
         names = ("", *sorted(key.components[0] for key in model_keys if key.role == role and key.components))
         for name in names:
             owner = models_registry.resolve_profile_owner(role, name, record)
-            profile = models_registry.resolve_owned_profile(owner, snapshot)
+            profile = models_registry.resolve_owned_profile(owner, snapshot, cache=cache)
             key = owner.key.removesuffix(".model")
-            members.append(dict(id=key, name=key, group=role, profile_key=key, account="", profile=profile.triple.value(),
+            members.append(dict(id=key, name=key, group=role, live=False, profile_key=key, account="", profile=profile.triple.value(),
                                 source=profile.key, override=profile.key == owner.key, revision=revision,
                                 editable=_test_named_profile(record, name)))
     profiles = _accounts_profile_choices(snapshot)
