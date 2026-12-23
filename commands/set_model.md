@@ -14,15 +14,18 @@ A staff worker uses `worker.staff-id`. The command puts the requested family fir
 The next designer or reviewer job uses the selected profile. An active job keeps its launch profile.
 The command reports each session that it cannot update.
 
-Use `--member NAME` for a test role or a named test profile for design or review.
-Select a namesake test unit by staff ID or `SHOWRUNNER/UNIT`.
-Use `agents set-model units --member STAFF_ID --remove-override` to remove an override and show the inherited profile.
+Use `--member NAME` to select one member, or a named test profile for design or review.
+Select a namesake unit by staff ID or `SHOWRUNNER/UNIT`.
+A producer, showrunner or unit director can change between Claude and Codex. A live worker keeps its program.
+Add `--account ACCOUNT` to move the member to that account. Without it, the account of its role applies.
+On `pending`, run the same command again.
+Use `agents set-model units --member STAFF_ID --remove-override` to remove an override. The member then takes the role default and its program.
 
 Add `--dry-run` to preview a change without saving it.
-Use `--account` with `--dry-run` to check the selected numbered account in a group preview.
+Without `--member`, use `--account` with `--dry-run` to check the account in a group preview, or with the `--request-id` and `--preview-id` of a saved move.
 `--request-id` identifies the request.
 Use the same request ID with `--preview-id` to submit or retry a model change.
-Use `agents move` for an account change.
+Use `agents move` to change only the account.
 
 ```sh
 agents set-model units sol high --account codex2 --request-id R --dry-run

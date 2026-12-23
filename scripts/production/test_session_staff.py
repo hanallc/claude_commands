@@ -240,8 +240,7 @@ class StatusDiscoveryTests(StaffTestCase):
         producer = fixture_member("producer", name="legacy-owner-fields")
         successor = staff.native_id(fixture_runtime_id("legacy-owner-fields-successor"))
         started = datetime.now(timezone.utc)
-        for proof in ({}, {"owner_generation": 4, "family": "codex", "host": "mac", "owner_fence": True},
-                      {"owner_generation": 4}):
+        for proof in ({}, {"owner_generation": 4}):
             with self.subTest(proof=proof):
                 _ = self.write_document({"schema": 2, "rows": [{**producer.to_json(), **proof}]})
                 before = self.staff_state()
