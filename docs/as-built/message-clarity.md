@@ -272,7 +272,7 @@ Send uses the caller’s clock to check for old event keys.
 The modification time of the empty file `keys.pruned` beside `keys.json` records the last check.
 Send checks when this file is missing, its time is at least 24 hours old or its time is in the future.
 Send converts large files with the old layout even when the check is not due.
-Only keys with the prefixes `worker-completion:`, `producer-batch:` and `detached-run:` can expire.
+Only keys with the prefixes `worker-completion:`, `producer-batch:`, `detached-run:` and `switched-input:` can expire.
 Send requires at least one time in `last`. Every time must have a time zone and exceed seven days in age.
 Send permits `pending` only when it contains an empty object. It keeps even resolved entries in `pending`.
 Send also permits `once_accepted` and `once_confirmed`. Each flag must be true if present.
