@@ -1306,10 +1306,19 @@ class WaitingMachines:
 
     switches: Mapping[str, limits_view.TargetSwitch]
     probes: Mapping[str, WaitingRestriction]
+    gate_scalers: tuple[str, ...]
+
+    def switch_value(self, name: str) -> Literal["on", "off", "unknown"]:
+        """One enabled scaler can take a gate. Every scaler must be off to disable the label."""
+        names = self.gate_scalers if name == placement.SCALER_GATE_REASON_LABEL else (name,)
+        switches = (self.switches.get(target) for target in names)
+        values = {switch.value if switch else None for switch in switches}
+        if "on" in values:
+            return "on"
+        return "off" if values == {"off"} else "unknown"
 
     def restriction(self, name: str, saved: str = "") -> str:
-        switch = self.switches.get("claude-aws" if name == "aws" else name)
-        value = switch.value if switch else None
+        value = self.switch_value(name)
         probe = self.probes.get(name)
         prior = waiting_restriction(saved)
         if value == "off" or (value != "on" and probe is WaitingRestriction.OFF):
@@ -1343,7 +1352,7 @@ class WaitingMachines:
                 if reason:
                     candidate = replace(candidate, eligibility=placement.TemporaryExclusion(reason))
                 elif (waiting_restriction(saved) is WaitingRestriction.OFF
-                      or (saved == gate_targets.AWS_FIRST_REASON and self.restriction("aws"))):
+                      or (saved == gate_targets.AWS_FIRST_REASON and self.restriction(placement.SCALER_GATE_REASON_LABEL))):
                     candidate = replace(candidate, eligibility=placement.AllowedHost())
             candidates.append(candidate)
         current = tuple(candidates)
@@ -1351,10 +1360,9 @@ class WaitingMachines:
             if isinstance(cause, placement.AllTargetsExcluded):
                 cause = placement.all_targets_excluded(current) or admission_records.MachineChoiceWait()
             waiter = replace(waiter, placement_candidates=current, reason=cause)
-        if isinstance(waiter.aws_gate_refusal, admission_records.AwsGateOff):
-            switch = self.switches.get("claude-aws")
-            if switch and switch.value == "on":
-                waiter = replace(waiter, aws_gate_refusal=admission_records.NoAwsGateRefusal())
+        if (isinstance(waiter.aws_gate_refusal, admission_records.AwsGateOff)
+                and self.switch_value(placement.SCALER_GATE_REASON_LABEL) == "on"):
+            waiter = replace(waiter, aws_gate_refusal=admission_records.NoAwsGateRefusal())
         return waiter, excluded
 
     def available(self, names: Sequence[str], excluded: Mapping[str, str]) -> RunsOn:
@@ -1370,7 +1378,8 @@ class WaitingMachines:
         return RunsOn(tuple(kept), " · ".join(reasons))
 
 
-def waiting_machines(settings: limits_view.LaneTableSettings, snapshots: target_availability.Snapshots) -> WaitingMachines:
+def waiting_machines(settings: limits_view.LaneTableSettings, snapshots: target_availability.Snapshots,
+                     registry: conf.ConfigRead) -> WaitingMachines:
     probes: dict[str, WaitingRestriction] = {}
     if not isinstance(snapshots, target_availability.SnapshotsUnreadable):
         for snapshot in snapshots:
@@ -1379,7 +1388,11 @@ def waiting_machines(settings: limits_view.LaneTableSettings, snapshots: target_
                 probes[snapshot.target.name] = WaitingRestriction.NO_ANSWER
             elif any(isinstance(state, targets.SwitchedOff) for state in snapshot.states):
                 probes[snapshot.target.name] = WaitingRestriction.OFF
-    return WaitingMachines(settings.switches, probes)
+    try:
+        scalers = tuple(target.name for target in gate_targets.gate_scalers(registry))
+    except (OSError, conf.Unusable):
+        scalers = ()
+    return WaitingMachines(settings.switches, probes, scalers)
 
 
 def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMacTarget) -> RunsOn:
@@ -4521,7 +4534,8 @@ def read_lane_table_settings() -> limits_view.LaneTableSettings:
 @lru_cache(maxsize=1)
 def configured_lane_table_settings(path: Path, stamp: conf.ConfigurationStamp) -> limits_view.LaneTableSettings:
     """Build the map from the stamped version of the live file."""
-    config = conf.read(path, load=conf.read_bytes)
+    with conf.report_key_changes():
+        config = target_config.read_registry(path)
     if config.stamp != stamp or not isinstance(config.settings, dict):
         raise conf.Unusable("The lane settings file is unavailable or changed during the read.")
     return limits_view.lane_table_settings(config)
@@ -5525,6 +5539,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     started = time.perf_counter()
     if isinstance(configuration, conf.UseConfiguredValue):
         configuration = read_configuration()
+    lane_read_at = time.time()
+    with conf.report_key_changes():
+        registry = target_config.read_registry(repository_if_fixture_missing=True)
+    settings = read_lane_table_settings()
     names = read_step_names()
     staff_display = staff_source()
     admission = root() / "admission"
@@ -6048,9 +6066,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     waiters: dict[int, MemoryWaitRow] = {}
     unnamed_targets: dict[int, tuple[str, ...]] = {}
     wait_reasons: dict[int, dict[str, str]] = {}
-    lane_read_at = time.time()
-    settings = read_lane_table_settings()
-    waiting_hosts = waiting_machines(settings, snapshots)
+    waiting_hosts = waiting_machines(settings, snapshots, registry)
     held_places = parsed.numbered_held_places(gate.waiter_order)
     kept_positions = {place.position for place in held_places}
     waiting_position = 0
@@ -6175,7 +6191,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["show_reason"] = True
             if mac_only_route(route, note_routes):
                 waiters[place]["why"] = "target"
-        elif not waiting_hosts.restriction("aws") and (wait_lines := aws_first_lines(waiter)):
+        elif not waiting_hosts.restriction(placement.SCALER_GATE_REASON_LABEL) and (wait_lines := aws_first_lines(waiter)):
             waiters[place]["wait_lines"] = list(wait_lines)
         elif candidate_reasons := waiting_candidate_reasons(waiter):
             waiters[place]["candidate_reasons"] = candidate_reasons
@@ -6324,7 +6340,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if gate_reasons:
                 values["because"] = gate_reasons
             if isinstance(cloud.wait, wire.CloudSlotWait):
-                cloud_targets = waiting_hosts.available(("aws",), {})
+                cloud_targets = waiting_hosts.available((placement.SCALER_GATE_REASON_LABEL,), {})
                 if not cloud_targets.targets:
                     values["chart_status"] = ""
                 fallback = "" if waiting_hosts.restriction(LOCAL_TARGET) else "natedev when AWS cannot start"
@@ -6410,7 +6426,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         break
     for wait_row in waiting_rows:
         wait_row["key"] = step_key(wait_row)
-    registry = target_config.read_registry(repository_if_fixture_missing=True)
     providers = gate_targets.caller_gate_registry(registry)
     scalers = {target.name for target in providers if isinstance(target, target_config.ScalerTarget)}
     scalers.add(placement.SCALER_GATE_REASON_LABEL)
