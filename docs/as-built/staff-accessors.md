@@ -342,6 +342,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/copies/copy_order_test_support.py` | write | `caller_identity` identifies the caller. `fixture_member` calls `ensure` in the private staff file. |
 | `scripts/copies/remote_copy_records.py` | read | `RetiredCopyCleanupRequest` records the staff row, retirement token, and machine for mirror removal. |
 | `scripts/build_queue/build_queue.py` | read | caller_identity |
+| `scripts/build_queue/build_move.py` | read | `local_snapshot` and `by_member_reference` give the staff id of the caller of a move and check the agent of a grant (List 408). |
 | `scripts/build_queue/admission_alerts.py` | read | `Duty.BUILD_QUEUE_ALERTS` selects the recipient for a source refusal. |
 | `scripts/build_queue/admission_records.py` | read | caller_identity; `land_runs.merge_unit` gives the current name of the lane exempt unit |
 | `scripts/build_queue/admission_client.py` | read | snapshot, by_id, StaffId; resolve BUILDLOG_OWNER_STAFF_ID only when the caller has no session identity |

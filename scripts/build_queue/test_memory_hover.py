@@ -1200,6 +1200,23 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual(notices[0][0].get("data-color-text"), "role.unit-director")
         self.assertEqual("".join(notices[1].itertext()), "Bumps not applied: <reason>")
 
+    def test_move_notices_use_the_unit_color_and_escape_the_detail(self) -> None:
+        data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "move_notices": [
+            {"unit": "builder", "detail": "Move saved at 16:30 PST, waiting for the queue"},
+            {"unit": "", "detail": "Not applied: <reason>"},
+        ]}
+        body, shown, hidden = cast(tuple[str, bool, bool], self.page_expression("(() => {" + self.role_setup()
+            + "renderWalk(data);const notices = $('move-notices');"
+            + "const body = notices.innerHTML, shown = !notices.hidden;"
+            + "renderWalk({...data, move_notices: []});return [body, shown, notices.hidden];})()", data, walk=True))
+        self.assertTrue(shown)
+        self.assertTrue(hidden)
+        notices = ElementTree.fromstring(f"<root>{body}</root>")
+        self.assertEqual([notice.tag for notice in notices], ["div", "div"])
+        self.assertEqual("".join(notices[0].itertext()), "builder: Move saved at 16:30 PST, waiting for the queue")
+        self.assertEqual(notices[0][0].get("data-color-text"), "role.unit-director")
+        self.assertEqual("".join(notices[1].itertext()), "Not applied: <reason>")
+
     def test_the_tables_have_no_moved_column_even_for_a_row_with_a_saved_move(self) -> None:
         # nate, 11-30 (List 919): the Moved column is removed; a saved move shows nothing.
         move = {"kind": "bump", "who": "nate <test>", "from_place": 31, "to_place": 1, "at": "12:22 PST"}

@@ -306,7 +306,7 @@ def _require_idle_temp_folders(sources: tuple[Path, ...]) -> None:
         raise ValueError(f"{sources[0]}: cannot check for live processes that use the session temp folders")
     for name, pid, how in uses.paths:
         path = Path(name.removesuffix(tmp_sweep.DELETED_SUFFIX))
-        if how in (tmp_sweep.WORKS_IN, tmp_sweep.HOLDS_FILE, tmp_sweep.WRITES_FILE) and any(
+        if how in (tmp_sweep.WORKS_IN, tmp_sweep.SEALED_MOUNT, tmp_sweep.HOLDS_FILE, tmp_sweep.WRITES_FILE) and any(
                 path.is_relative_to(source) for source in sources):
             raise ValueError(f"{name}: pid {pid} {how}")
 
