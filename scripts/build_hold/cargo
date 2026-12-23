@@ -372,6 +372,28 @@ wrapper_path=$(readlink -f -- "${BASH_SOURCE[0]}") || {
     exit 1
 }
 wrapper_dir=${wrapper_path%/*}
+
+# Give the compiler to shared_keys/sccache when the Cargo config names sccache. The nearest config that sets
+# rustc-wrapper decides, as in Cargo. A wrapper that the caller chose stays.
+share_sccache_keys() {
+    [[ ! ${RUSTC_WRAPPER+x} && ! ${CARGO_BUILD_RUSTC_WRAPPER+x} && "$*" != *rustc-wrapper* ]] || return 0
+    local folder config text configs=() shared="$wrapper_dir/shared_keys/sccache"
+    folder=$(pwd -P)
+    while [[ -n "$folder" ]]; do
+        configs+=("$folder/.cargo/config" "$folder/.cargo/config.toml")
+        folder=${folder%/*}
+    done
+    configs+=("${CARGO_HOME:-$HOME/.cargo}/config" "${CARGO_HOME:-$HOME/.cargo}/config.toml")
+    for config in "${configs[@]}"; do
+        [[ -f "$config" && -r "$config" ]] || continue
+        IFS= read -r -d '' text < "$config"
+        [[ $'\n'"$text" =~ [$'\n'{,.][[:space:]]*rustc-wrapper[[:space:]]*=[[:space:]]*([^[:space:]]*) ]] || continue
+        [[ "${BASH_REMATCH[1]}" != '"sccache"' || ! -x "$shared" ]] || export RUSTC_WRAPPER=$shared
+        return 0
+    done
+}
+share_sccache_keys "$@"
+
 if (( in_build_scope )); then
     # A fast-path miss must not start Python or send this step to the queue.
     if [[ "$subcommand" != install ]]; then
