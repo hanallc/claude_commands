@@ -370,9 +370,7 @@ class OldNumbersEndTests(unittest.TestCase):
 
     def style_proposal(self, cleanup: ExitStack) -> tuple[staff.StaffId, staff.StaffId, Path, str]:
         from scripts.style import style_proposals, test_style_proposals
-        from scripts.style.style_reader_test_support import python_reader
 
-        _ = cleanup.enter_context(python_reader())
         fixture = test_style_proposals.StyleProposalsTests()
         _ = cleanup.callback(fixture.doClassCleanups)
         fixture.setUpClass()

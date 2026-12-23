@@ -380,9 +380,7 @@ def _ticket_actions(sql: str) -> set[str]:
 
 @contextmanager
 def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Generator[None]:
-    """Trace new writers and both memory writers even when a prior test filled the cache."""
-    from scripts.style import style_next_adapter
-
+    """Trace new writers and the memory writer even when a prior test filled the cache."""
     connections: set[sqlite3.Connection] = set()
     initialize = style_reader.TicketWriter.__init__
 
@@ -410,8 +408,7 @@ def _ticket_trace(statements: list[str], observe: Callable[[str], None]) -> Gene
         return get
 
     with (mock.patch.object(style_reader.TicketWriter, "__init__", load),
-          mock.patch.object(style_ledger, "_inventory_writer", cached(style_ledger, "_inventory_writer")),
-          mock.patch.object(style_next_adapter, "_selection_writer", cached(style_next_adapter, "_selection_writer"))):
+          mock.patch.object(style_ledger, "_inventory_writer", cached(style_ledger, "_inventory_writer"))):
         try:
             yield
         finally:

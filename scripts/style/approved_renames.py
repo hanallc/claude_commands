@@ -1739,7 +1739,7 @@ def stated_split_destinations(kind: str, path: str, after: str) -> tuple[str, ..
 
 def edits_module_owners(kind: str, path: str, after: str) -> bool:
     """Whether a finding changes the module of its Rust file, so it edits each file that declares that module: a
-    restructure, or a rename of its own file in any words, also one that file_rename does not approve."""
+    restructure, or a rename of its own file in any words, also one that is not an approved file rename."""
     if kind == "restructure":
         return path.endswith(".rs")
     return kind == "rename" and any(path == match[1] or path.endswith("/" + match[1])

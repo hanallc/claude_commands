@@ -317,7 +317,6 @@ The final busy-file filter and publication checks always use current inputs.
 Reuse `refill_tables` and `refill_rows` for source versions and changed-row keys.
 The existing `refill_changed_rows(source_table,version)` index supports incremental reads.
 Do not use `PRAGMA data_version` as a cursor across processes.
-The existing `selection_version()` value serves one connection, not a persistent cache.
 
 Audit every authoritative table read by selection and publication validation.
 Current version triggers cover 18 tables.

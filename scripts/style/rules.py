@@ -21,6 +21,7 @@ from typing import Literal, TypedDict, cast, final
 from scripts.lib import git_files
 
 from scripts.style import _rule_request, style_rules
+from scripts.style.git_process import CheckCouldNotRun
 from scripts.style.style_reader import ReaderError, json_list, json_object, json_text
 from scripts.style._rule_family import Family as Family
 from scripts.style.candidate_generators import CandidatesSpec
@@ -332,9 +333,13 @@ def load_rules(repo_root: Path | None, *, catalog: dict[str, object] | None = No
     this registry includes tool-enforced and Bevy rules for every repository.
     """
     global_root = style_rules.NATE_STYLE_DIR.resolve()
-    reply = catalog if catalog is not None else _rule_request.read("rule_catalog", global_root=str(global_root),
-                               repository=str(repo_root.expanduser().resolve()) if repo_root else None)
-    return selected_rules(reply)
+    try:
+        reply = catalog if catalog is not None else _rule_request.read(
+            "rule_catalog", global_root=str(global_root),
+            repository=str(repo_root.expanduser().resolve()) if repo_root else None)
+        return selected_rules(reply)
+    except ReaderError as error:
+        raise CheckCouldNotRun(f"style reader: {error}") from error
 
 
 class RuleListing(TypedDict):
@@ -360,7 +365,7 @@ def main() -> None:
     args = parser.parse_args(namespace=ListArguments())
     try:
         rules = load_rules(Path(args.repo) if args.repo else None)
-    except (RuleValidationError, OSError) as error:
+    except (CheckCouldNotRun, RuleValidationError, OSError) as error:
         parser.exit(2, f"rules: {error}\n")
     rows: list[RuleListing] = [
         {

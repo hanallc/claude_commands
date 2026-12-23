@@ -1,4 +1,4 @@
-"""Tests for the adapter that applies a `cargo style next` reply with the Python ledger writers."""
+"""Tests for the adapter that applies a `cargo style next` reply with the ledger writers."""
 
 from __future__ import annotations
 
@@ -192,7 +192,7 @@ class OutcomeTests(unittest.TestCase):
         # Only a selected ticket reads the refill, and no case here selects one.
         return style_plan._rust_outcome(reply, cast(style_plan.RustRefill, cast(object, None)))  # pyright: ignore[reportPrivateUsage]
 
-    def test_each_wait_maps_to_its_python_result(self) -> None:
+    def test_each_wait_maps_to_its_refill_result(self) -> None:
         families = [{"family": "names", "reason": "waiting for sync"}]
         reasons = (style_plan.FamilyIdleReason("names", "waiting for sync"),)
         cases: list[tuple[dict[str, object], style_plan.NextPhase]] = [
@@ -225,7 +225,7 @@ class OutcomeTests(unittest.TestCase):
 
 
 class NoteTests(unittest.TestCase):
-    def test_notes_print_in_the_python_selection_form(self) -> None:
+    def test_notes_print_in_the_selection_form(self) -> None:
         note_line = style_plan._note_line  # pyright: ignore[reportPrivateUsage]
         rank = {"kind": "rank_wait", "path": "a.rs", "higher_family": "types"}
         self.assertEqual(note_line(rank), "waiting: a.rs has open types work")
@@ -273,7 +273,7 @@ class NoteTests(unittest.TestCase):
 
 
 class EffectTests(LedgerTestCase):
-    def test_ticket_add_assign_and_sync_wait_use_the_python_writers(self) -> None:
+    def test_ticket_add_assign_and_sync_wait_use_the_ledger_writers(self) -> None:
         rule = self.rule("adapter-rule")
         ledger = self.ledger()
         ledger.set_tip(self.initial_tip)
@@ -441,16 +441,16 @@ class FollowEffectTests(LedgerTestCase):
                                      "finding_ids": [row["finding_id"] for row in claims]}
         return ledger, effect, (move_id, rename_id, remove_id, site.finding_id)
 
-    def test_a_mixed_reply_rechecks_only_mutations_and_matches_the_python_writer(self) -> None:
+    def test_a_mixed_reply_rechecks_only_mutations_and_matches_the_ledger_writer(self) -> None:
         ledger, effect, mutations = self.mixed_follow()
-        baseline = self.root / "python.sqlite"
+        baseline = self.root / "reference.sqlite"
         style_ledger.backup_ledger(ledger.database, baseline)
         before = {row[0]: row for row in self.held_rows(ledger.database)}
         identities = tuple(map(style_reader.json_text, style_reader.json_list(effect["finding_ids"])))
         tip = style_reader.json_text(effect["tip"])
         with mock.patch.object(style_ledger, "_now", return_value="2026-12-05T15:00:00+00:00"):
-            with style_ledger.Ledger(self.repo, baseline) as python:
-                reading = python.follow_declarations(identities, tip, style_proposals.approved_decision)
+            with style_ledger.Ledger(self.repo, baseline) as reference:
+                reading = reference.follow_declarations(identities, tip, style_proposals.approved_decision)
             self.assertEqual(tuple(type(item) for item in reading.outcomes),
                              (style_ledger.DeclarationMoved, style_ledger.DeclarationInPlace, style_ledger.DeclarationRenamed,
                               style_ledger.DeclarationRemoved, style_ledger.FindingSite))

@@ -18,7 +18,7 @@ from typing import NamedTuple, cast
 
 from scripts.production import live_units
 from scripts.style import rules, style_config
-from scripts.style import style_ledger, style_reader
+from scripts.style import style_ledger
 from scripts.production import display_cells
 from scripts.production import staff, session_staff, unit_lookup
 from scripts.production.proposal_issue import read_proposal, ApprovedDecision, decision_answer
@@ -123,7 +123,7 @@ def read_snapshot(database: Path, now: datetime, decision_folder: Path,
     with closing(connection):
         # Map read pages to avoid one system call for each ledger page.
         _ = connection.execute("PRAGMA mmap_size=536870912")
-        writer = style_reader.TicketWriter(connection)
+        writer = style_ledger._open_ticket_writer(connection)  # pyright: ignore[reportPrivateUsage]
         report = cast(dict[str, object], writer.write("decide-shared", ("unit_report",))["result"])
         tickets = cast(list[tuple[str, str, str, str, str, str, str, str, str, str]], report["tickets"])
         snapshot.tickets = {item[1]: Ticket(*item) for item in tickets}
@@ -271,7 +271,11 @@ def table(units: list[live_units.LiveUnit], records: dict[str, object], *, doc: 
         for path in paths.values():
             path = path.resolve()
             if path not in snapshots:
-                snapshots[path] = read_snapshot(path, now, decision_folder, decisions)
+                try:
+                    snapshots[path] = read_snapshot(path, now, decision_folder, decisions)
+                except style_ledger.LedgerError as error:
+                    session_staff.report_anomaly(str(error))
+                    snapshots[path] = LedgerSnapshot()
         open_steps = steps.result()
     machines = display_cells.machine_column([unit.machine for unit in units])
     headers = ("Unit", "Status", *(("Machine",) if machines else ()), "Ticket", "Step", "ETA", "Findings built", "Last 24 h", "Findings left")

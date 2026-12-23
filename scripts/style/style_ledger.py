@@ -2165,9 +2165,6 @@ class GitReadCache:
         except LedgerError:
             return ""
 
-    def crate_directories(self, commit: str) -> tuple[str, ...]:
-        return self.tip(commit).crate_dirs
-
     def file(self, commit: str, path: str) -> bytes | Folder | MissingFile:
         tip = self.tip(commit)
         blob = _file_blob(tip, path)
@@ -2316,7 +2313,6 @@ class Ledger:
         self._loaded_site_findings: set[str] = set()
         self._loaded_site_holders: set[tuple[str, str]] = set()
         self._judgment_objects: dict[str, bool] = {}
-        self._refill_changes: int = 0
         self._git_common_directories: dict[Path, Path] = {}
         if isinstance(common_directory, Path):
             self._git_common_directories[repo.resolve()] = common_directory
@@ -2629,11 +2625,7 @@ class Ledger:
         status = objects.stat()
         store = input_identity((str(common), status.st_dev, status.st_ino))
         writes = self._refill_write_batches[-1] if self._refill_write_batches else ImmediateRefillWrites()
-        return RefillFacts(self._connection, store, "",
-                           on_derived_write=self._note_refill_changes, writes=writes)
-
-    def _note_refill_changes(self, changes: int) -> None:
-        self._refill_changes += changes
+        return RefillFacts(self._connection, store, "", writes=writes)
 
     def _finding_results(self) -> FindingResults:
         if self._finding_result_stores:
@@ -2987,7 +2979,6 @@ class Ledger:
     ) -> None:
         holder = self.unit_row(unit)
         writer = self._ticket_writer
-        combined = False
         unit = str(holder.id)
         finding_ids = tuple(sorted(set(finding_ids)))
         decisions = tuple(sorted(set((Path(proposal), *proposals)))) if proposal else ()
@@ -5287,11 +5278,6 @@ class Ledger:
                 return self._held(identity)
             return finding
 
-    def selection_version(self) -> tuple[int, int, bool]:
-        """Identify local writes, external commits, and transaction boundaries."""
-        return (cast(tuple[int], self._connection.execute("PRAGMA data_version").fetchone())[0],
-                self._connection.total_changes - self._refill_changes, self._connection.in_transaction)
-
     def _held_rows(self, where: str = "", parameters: tuple[str, ...] = (), *,
                    order_by: str = "h.created_at,h.finding_id") -> tuple[HeldFindingRow, ...]:
         """Read finding states, withdrawal reasons, and rename dispositions in one query."""
@@ -7019,11 +7005,7 @@ class Ledger:
                                   datetime.fromisoformat(stamp), self._tip(tip).commit)
 
     def _refresh_sites(self, tip: RepositoryTip) -> None:
-        before = self._connection.total_changes
-        try:
-            retry_on_change(lambda: self._refresh_candidate_sites(tip))
-        finally:
-            self._refill_changes += self._connection.total_changes - before
+        retry_on_change(lambda: self._refresh_candidate_sites(tip))
 
     def _candidate_snapshot(self, decision: dict[str, object]) -> dict[str, object]:
         request = {"operation": "candidates", "decision": decision}

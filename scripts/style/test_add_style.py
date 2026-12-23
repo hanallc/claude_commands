@@ -42,7 +42,6 @@ from scripts.production.staff_test_support import fixture_runtime_id, isolated_s
 from scripts.worktree import worktree_records, worktrees
 
 
-_COMPARISON_BINARY = Path(os.environ.get("STYLE_TEST_FINDING_BINARY", ""))
 SCRIPT = Path(add_style.__file__)
 STUB = '''import json
 import os
@@ -659,7 +658,6 @@ class AddStyleTests(unittest.TestCase):
 
         self.assertEqual(self.sync(), before)
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_setup_and_second_setup_match(self) -> None:
         observations: list[list[str]] = []
         for _ in ("first", "repeat"):
@@ -667,7 +665,7 @@ class AddStyleTests(unittest.TestCase):
             try:
                 case.setUp()
                 case.add_workspace_packages()
-                with (mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY) as starts):
+                with mock.patch.object(style_reader, "reader_binary", wraps=style_reader.reader_binary) as starts:
                     invalid = case.run_bootstrap("--pilot", "types=unknown", success=False)
                     self.assertEqual(invalid.returncode, 2)
                     pilot = ("--pilot", "names=cargo-handler", "--pilot", "types")
@@ -1101,7 +1099,6 @@ class AddStyleTests(unittest.TestCase):
         ]))
         return doc, log, plan
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_legacy_setup_routes_match(self) -> None:
         legacy, log, plan = self.legacy_bootstrap()
         live_log = self.repo / log.relative_to(legacy.parent.parent)
@@ -1114,9 +1111,8 @@ class AddStyleTests(unittest.TestCase):
                 live_log.unlink()
             results: list[tuple[int, str, str]] = []
             for _ in ("first", "repeat"):
-                with (mock.patch.object(style_reader, "reader_binary", return_value=_COMPARISON_BINARY),
-                      mock.patch.object(showrunners, "timer_names",
-                                        return_value={"sample-style"} if state == "timer" else set())):
+                with mock.patch.object(showrunners, "timer_names",
+                                       return_value={"sample-style"} if state == "timer" else set()):
                     result = self.run_bootstrap("--check", success=False)
                     results.append((result.returncode, result.stdout, result.stderr))
             self.assertEqual(results[0][0], 2 if state in ("conflict", "missing") else 0, results)

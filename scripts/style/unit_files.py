@@ -42,11 +42,6 @@ def git(repo: Path, *arguments: str) -> str:
     return run_git(("git", "-C", str(repo), *arguments)).stdout.decode().replace("\r\n", "\n").replace("\r", "\n")
 
 
-def file_text(repo: Path, commit: str, path: str) -> str:
-    """Read a Git blob, replacing non-UTF-8 bytes with U+FFFD."""
-    return run_git(("git", "-C", str(repo), "cat-file", "blob", f"{commit}:{path}")).stdout.decode(errors="replace")
-
-
 def unit_worktrees(doc: Path, *, resolver: session_staff.RowResolver | None = None) -> tuple[UnitWorktree, ...]:
     resolver = session_staff.RowResolver(staff.snapshot()) if resolver is None else resolver
     return tuple(row for row in _unit_file_sources(unit_lookup.doc_owner(doc, resolver.record), resolver)

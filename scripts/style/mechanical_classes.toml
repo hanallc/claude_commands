@@ -3,8 +3,9 @@
 # ticket gate and the "Big changes" part of docs/style_production.md follow it.
 #
 # name: the class name that the unit text and the doc use.
-# proof: the proof that clears the change: `item_move` (`style_footprint.moved_files`) or `lint_removal`
-#   (`style_footprint.lint_removal_files`), or `binding_rename` (`approved_renames.binding_rename_check`).
+# proof: the proof that clears the change: `item_move` (`style_footprint.prove_item_moves`), `lint_removal`
+#   (`style_footprint.stale_lint_removal`) or `binding_rename` (`approved_renames.binding_rename_check`).
+#   `style_plan.py` sends the proof results to `cargo style ticket-work`, which clears or holds each file.
 # rules: the catalog rule names whose findings the class covers.
 # summary: one sentence in Simplified Technical English that the unit reads.
 

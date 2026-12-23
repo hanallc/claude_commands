@@ -1,4 +1,4 @@
-"""Decode cargo-style finding proofs for the Python ledger and proposal commands."""
+"""Decode cargo-style finding proofs for the ledger and proposal commands."""
 
 from __future__ import annotations
 

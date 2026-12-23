@@ -1664,7 +1664,7 @@ An unstaffed session requires an explicit native id and an explicit unit name.
     `style_units.table` sums `FamilyCounts` across those families for each unit row.
     Findings built counts all built findings; Last 24 h counts findings first built in the last 24 hours.
     These columns and Findings left align right; text columns align left.
-    The recent count uses `built_at`, with `style_ledger.legacy_built_at_sql` for ledgers before schema 25 (`style-showrunner.md`).
+    The recent count uses `built_at`, which the Rust operation `unit_report` returns (`style-showrunner.md`).
     Findings left (`left_cell(approved, filed, split, now)`) counts filed findings with approved decisions.
     `FamilyCounts.filed` counts every filed finding in one family.
     Equal counts show `<approved>`; unequal counts show `<approved> approved of <filed> filed`.

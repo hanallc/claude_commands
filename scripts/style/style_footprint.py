@@ -3985,29 +3985,6 @@ def judge(finding: Finding, before: RevisionTree,
     return judge_changes(finding.changes, before, prove_item_moves(finding.changes, before), approved_documentation)
 
 
-def moved_files(changes: tuple[FileChange, ...], before: RevisionTree) -> frozenset[str]:
-    """The files of the change that a proven item move explains, when `judge` finds the change mechanical: each file
-    with a span of the move. A file with no span is not the move's, and any edit that judge refuses keeps them all out.
-    """
-    moves = prove_item_moves(changes, before)
-    if isinstance(moves, NoItemMoves) or isinstance(judge_changes(changes, before, moves), Review):
-        return frozenset()
-    return frozenset(change.path for change in changes
-                     if moves.spans(change.path, False) or moves.spans(change.path, True))
-
-
-def lint_removal_files(changes: tuple[FileChange, ...], before: RevisionTree) -> frozenset[str]:
-    """The files of the change whose whole edit is a proven lint name removal (`prove_lint_removals`), when `judge`
-    finds the whole change mechanical. A file that adds an allow or changes code is not one, and neither is a file
-    of a crate that `crate_emits_unread_code` finds."""
-    if isinstance(judge_changes(changes, before, prove_item_moves(changes, before)), Review):
-        return frozenset()
-    crates = {before.crate(change.path) for change in changes}
-    unread = {crate for crate in crates if crate_emits_unread_code(before, crate, changes)}
-    return frozenset(change.path for change in changes
-                     if before.crate(change.path) not in unread and stale_lint_removal(change, before))
-
-
 # The words that can put code the generator does not read into an allow's scope, and a text prefilter for them.
 UNREAD_CODE_WORDS = frozenset({"include", "macro", "macro_rules"})
 UNREAD_CODE_PATTERN = re.compile(r"\b(?:include|macro(?:_rules)?)\b")

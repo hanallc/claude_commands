@@ -32,7 +32,7 @@ from scripts.review_links import review_actions, review_items, review_link, revi
 from scripts.review_links.test_review_submissions import PNG
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
 from scripts.review_links.list_page_test_support import MORTY, NOW, OTHER, OWNER, ListPageFixture
-from scripts.style import style_config, style_proposals
+from scripts.style import style_proposals
 
 FAMILY = Family.PROPOSALS
 UNIT = staff.StaffId("df641d78-71ed-410e-9647-a66393b405dd")
@@ -568,8 +568,7 @@ class ProposalMoveTests(ListPageFixture):
             sources[name] = path, item
 
         def decisions() -> list[tuple[str, str]]:
-            with (patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.PYTHON),
-                  patch.object(style_proposals, "owned_decision_rules", return_value=frozenset(sources))):
+            with patch.object(style_proposals, "owned_decision_rules", return_value=frozenset(sources)):
                 return [(issue.path.stem, issue.value("date_created"))
                         for issue in style_proposals.approved_decisions(self.folder, "names")]
 

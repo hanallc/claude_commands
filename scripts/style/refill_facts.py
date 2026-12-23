@@ -12,11 +12,6 @@ from typing import cast
 from scripts.style.refill_inputs import UnstoredFact, input_identity
 
 
-def ignore_derived_writes(changes: int) -> None:
-    """The caller does not use a connection-local source revision."""
-    _ = changes
-
-
 @dataclass(frozen=True)
 class ImmediateRefillWrites:
     """Publish each operation before its caller returns."""
@@ -31,18 +26,13 @@ class RefillWriteBatch:
     def __init__(self) -> None:
         self.operations: list[Callable[[], None]] = []
         self.inputs: dict[tuple[str, str, str, int], str] = {}
-        self.writing: bool = False
 
     def flush(self, facts: RefillFacts) -> None:
         if not self.operations:
             return
         with facts.publication():
-            self.writing = True
-            try:
-                for operation in self.operations:
-                    operation()
-            finally:
-                self.writing = False
+            for operation in self.operations:
+                operation()
         self.operations.clear()
         self.inputs.clear()
 
@@ -51,12 +41,10 @@ class RefillFacts:
     """Share input facts and source versions across ledger reads."""
 
     def __init__(self, connection: sqlite3.Connection, object_store: str, catalog: str, *,
-                 on_derived_write: Callable[[int], None] = ignore_derived_writes,
                  writes: RefillWriteBatch | ImmediateRefillWrites = _IMMEDIATE_REFILL_WRITES) -> None:
         self.connection: sqlite3.Connection = connection
         self.object_store: str = object_store
         self.catalog: str = catalog
-        self.on_derived_write: Callable[[int], None] = on_derived_write
         self.writes: RefillWriteBatch | ImmediateRefillWrites = writes
         self._source_versions: tuple[tuple[str, int], ...] = ()
 
@@ -70,26 +58,20 @@ class RefillFacts:
     @contextmanager
     def publication(self) -> Generator[None]:
         """Publish derived facts without committing a caller's source transaction."""
-        before = self.connection.total_changes
-        account = not isinstance(self.writes, RefillWriteBatch) or not self.writes.writing
-        try:
-            if not self.connection.in_transaction:
-                with self.connection:
-                    # Take the write lock before a source version read starts a read transaction.
-                    _ = self.connection.execute("BEGIN IMMEDIATE")
-                    yield
-                return
-            _ = self.connection.execute("SAVEPOINT refill_publication")
-            try:
+        if not self.connection.in_transaction:
+            with self.connection:
+                # Take the write lock before a source version read starts a read transaction.
+                _ = self.connection.execute("BEGIN IMMEDIATE")
                 yield
-                _ = self.connection.execute("RELEASE refill_publication")
-            except BaseException:
-                _ = self.connection.execute("ROLLBACK TO refill_publication")
-                _ = self.connection.execute("RELEASE refill_publication")
-                raise
-        finally:
-            if account:
-                self.on_derived_write(self.connection.total_changes - before)
+            return
+        _ = self.connection.execute("SAVEPOINT refill_publication")
+        try:
+            yield
+            _ = self.connection.execute("RELEASE refill_publication")
+        except BaseException:
+            _ = self.connection.execute("ROLLBACK TO refill_publication")
+            _ = self.connection.execute("RELEASE refill_publication")
+            raise
 
     def publish(self, operation: Callable[[], None]) -> None:
         """Queue one operation, or publish it immediately outside a maintained read."""

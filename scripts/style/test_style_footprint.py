@@ -2021,7 +2021,6 @@ class StyleFootprintTests(unittest.TestCase):
                     tree = style_footprint.RevisionTree(case.repo, base)
                     result = style_footprint.prove_item_moves(changes, tree)
                     self.assertIsInstance(result, style_footprint.NoItemMoves, result)
-                    self.assertEqual(style_footprint.moved_files(changes, tree), frozenset())
                     if not edit and name == "widget_tests":
                         _ = case.assert_review(base, head)
                 finally:

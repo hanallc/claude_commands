@@ -14,7 +14,7 @@ from unittest import mock
 
 
 from scripts.style import mechanical_classes
-from scripts.style import style_footprint
+from scripts.style import style_footprint, style_plan, style_reader
 from scripts.style.style_plan_test_support import private_class_catalog
 
 DOC = Path(__file__).resolve().parents[2] / "docs/style_production.md"
@@ -168,10 +168,17 @@ class MechanicalProofTests(unittest.TestCase):
         return self.git("rev-parse", "HEAD")
 
     def judged(self) -> tuple[frozenset[str], style_footprint.Mechanical | style_footprint.Review]:
-        changes = style_footprint.changes_between(self.repo, self.base, self.commit())
-        before = style_footprint.RevisionTree(self.repo, self.base)
-        finding = style_footprint.Finding(style_footprint.WholeDiff(), changes)
-        return style_footprint.lint_removal_files(changes, before), style_footprint.judge(finding, before)
+        """The files whose lint removal the gate evidence proves, and the verdict for the whole change."""
+        snapshot = self.commit()
+        _ = self.git("reset", "-q", "--soft", self.base)
+        rules = frozenset(rule for item in mechanical_classes.classes() if item.proof == "lint_removal" for rule in item.rules)
+        evidence = style_plan._mechanical_evidence(  # pyright: ignore[reportPrivateUsage]
+            self.repo, snapshot, rules, {})
+        proven = frozenset(style_reader.json_text(row["path"]) for row in cast(list[dict[str, object]], evidence["changes"])
+                           if row["kind"] == "lint_removal" and row["stale_only"])
+        finding = style_footprint.Finding(style_footprint.WholeDiff(),
+                                          style_footprint.changes_between(self.repo, self.base, snapshot))
+        return proven, style_footprint.judge(finding, style_footprint.RevisionTree(self.repo, self.base))
 
     def test_a_stale_lint_name_removal_is_applied(self) -> None:
         removed = TESTS.replace("clippy::panic, ", "")

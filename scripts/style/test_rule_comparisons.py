@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import io
-import os
 import subprocess
 import tempfile
 import unittest
@@ -15,7 +14,7 @@ from unittest import mock
 from scripts.style.test_rules import same_judgment, identity_at
 from scripts.style.ledger_test_support import LedgerTestCase
 from scripts.style import style_admin, style_ledger
-from scripts.style import _rule_request, rules, style_reader, style_rules
+from scripts.style import _rule_request, rules, style_rules
 
 
 def metadata(path: Path) -> dict[str, object]:
@@ -23,7 +22,6 @@ def metadata(path: Path) -> dict[str, object]:
 
 
 @final
-@unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
 class RuleComparisons(unittest.TestCase):
     root: Path = Path()
 
@@ -32,8 +30,6 @@ class RuleComparisons(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         _ = self.enterContext(mock.patch.object(_rule_request, "_history_reader", None))
         _ = self.enterContext(mock.patch.object(_rule_request, "_history_lifetime", self.enterContext(contextlib.ExitStack())))
-        _ = self.enterContext(mock.patch.object(style_reader, "reader_binary",
-                                                return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])))
 
     def catalog(self, repo: Path | None) -> tuple[rules.Rule, ...]:
         expected = rules.load_rules(repo)
@@ -217,7 +213,6 @@ class RuleComparisons(unittest.TestCase):
 
 
 @final
-@unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
 class RuleAdminComparisons(LedgerTestCase):
     def compare_change(self, *, delete: bool = False, conflict: bool = False) -> None:
         outputs: list[tuple[str, dict[Path, bytes]]] = []
@@ -237,8 +232,7 @@ class RuleAdminComparisons(LedgerTestCase):
                 '{"reviewed_units":[{"guideline_id":"rust/old.md"}]}\n'
                 + '{"reviewed_units":[{"guideline_id":"rust/other.md"},{"guideline_id":"rust/old.md"}]}\n')
             out = io.StringIO()
-            with (mock.patch.object(style_reader, "reader_binary", return_value=Path(os.environ["STYLE_TEST_FINDING_BINARY"])),
-                  mock.patch.object(style_admin, "NATE_STYLE_DIR", root),
+            with (mock.patch.object(style_admin, "NATE_STYLE_DIR", root),
                   mock.patch.object(style_admin, "RUST_STYLE_DIR", directory),
                   mock.patch.object(style_admin, "HISTORY_DIR", history),
                   contextlib.redirect_stdout(out)):

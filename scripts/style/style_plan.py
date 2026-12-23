@@ -549,8 +549,6 @@ class GlobImport:
 TYPE_ITEM_KEYWORDS = frozenset({"mod", "struct", "enum", "union", "trait", "type"})
 # The words after a `use` leaf.
 USE_LEAF_ENDS = frozenset({";", ",", "}", "as"})
-# A path in a comment that starts at `crate`, as in an intra-doc link `[`crate::ledger::lock`]`.
-CRATE_PATH = re.compile(r"(?<![\w:$])crate(?:::[A-Za-z_][A-Za-z0-9_]*)+")
 # A `path` word, then `=` and a string the scan cannot read with certainty: a raw string, or a string with an escape,
 # with whitespace or comments between them. Such a string can name any module file without its name as a word.
 UNREAD_PATH_STRING = re.compile(r'(?<![\w])path(?:\s|/\*.*?\*/|//[^\n]*)*=(?:\s|/\*.*?\*/|//[^\n]*)*(?:r#*"|"[^"\\]*\\)',
@@ -2196,25 +2194,6 @@ def synced_style_branch(ledger: style_ledger.Ledger) -> str:
     return rows[0][0] if rows else ""
 
 
-@dataclass(frozen=True)
-class BatchLimits:
-    files: int
-    lines: int
-    floor: int
-
-
-_READ_LIMITS = BatchLimits(25, 5000, 10)
-_STRUCTURE_LIMITS = BatchLimits(6, 3000, 5)
-
-
-@dataclass(frozen=True)
-class UnstoredLineCounts:
-    """A standalone slice read has no ledger for stored counts."""
-
-
-_UNSTORED_LINE_COUNTS = UnstoredLineCounts()
-
-
 def _is_name_bindings_rule(rule_id: str) -> bool:
     return PurePosixPath(rule_id.removesuffix("#uncovered")).name == "name-bindings-to-match-parameters.md"
 
@@ -2963,7 +2942,7 @@ class EditedFiles:
             self.texts[unread[label]] = content.decode(errors="replace")
 
     def module_readings(self, moved: FileRename) -> tuple[tuple[str, ModuleSiteReading | NoRenamedText | UncertainModulePath], ...]:
-        """`module_site_readings` of moved in each Rust file at either commit that `declaring` gives for its old stem, the
+        """The module sites of moved in each Rust file at either commit that `declaring` gives for its old stem, the
         renamed file included, kept for the refill. The first reading also reads the `pending` moves, so each file version
         is tokenized once for all of them.
 
@@ -3573,7 +3552,7 @@ def _family_reasons(outcome: Mapping[str, object]) -> tuple[FamilyIdleReason, ..
 
 def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
                   write: Callable[[Path, bytes], None] = atomic_write) -> NextPhase:
-    """The Python refill result for one reply outcome; a selected ticket gets its phase written."""
+    """The next phase for one reply outcome; a selected ticket gets its phase written."""
     text, number = style_reader.json_text, style_reader.json_integer
     families = _family_reasons(reply)
     match text(reply["status"]):

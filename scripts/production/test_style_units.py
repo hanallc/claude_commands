@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from scripts.agents import remote
 
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast, override
@@ -22,7 +23,7 @@ from scripts.production import live_units
 from scripts.production import proposal_issue
 from scripts.production.issues import frontmatter
 from scripts.production import style_units
-from scripts.style import style_ledger, style_config
+from scripts.style import style_ledger, style_config, style_reader
 from scripts.style.ledger_test_support import write_style_units
 from scripts.production import unit_lookup
 from scripts.herdr.herdr import HerdrPlace
@@ -135,6 +136,14 @@ class StyleUnitsTests(unittest.TestCase):
         selected = [live_unit("names", "names")] if units is None else units
         return style_units.table(selected, {} if records is None else records, doc=self.doc, now=NOW, zone=ZONE,
                                  ledger_paths={unit.unit: self.database for unit in selected})
+
+    def test_a_missing_ticket_extension_keeps_the_rows_and_names_the_install_command(self) -> None:
+        with (patch.object(style_reader, "TicketWriter", side_effect=style_reader.ReaderError("no ticket extension")),
+              redirect_stderr(io.StringIO()) as errors):
+            output = self.render([live_unit("names"), live_unit("types")])
+        for unit in ("names", "types"):
+            self.assertIn(f"| {unit} |", output)
+        self.assertIn("no ticket extension. Run scripts/install-cargo-style.sh in cargo-liner.", errors.getvalue())
 
     def test_same_named_unit_in_another_production_keeps_its_own_ticket(self) -> None:
         _ = self.ticket(number="14")

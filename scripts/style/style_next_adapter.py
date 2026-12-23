@@ -6,7 +6,6 @@ import hashlib
 import io
 import json
 import os
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -26,7 +25,6 @@ from scripts.production.proposal_issue import read_proposal, Refusal, require_ge
 from scripts.style import declarations, rules, style_ledger, style_proposals, style_stage_times
 from scripts.style.live_proposals import LiveProposals, ProposalFiles
 from scripts.style.refill_findings import encode_proof
-from scripts.style.style_reader import TicketWriter
 from scripts.style.unit_plans import PilotCrates, PilotScope
 from scripts.style.style_reader import ReaderError, json_integer, json_list, json_object, json_text, reader_binary
 
@@ -222,19 +220,9 @@ def live_observation(repo: Path, ledger: style_ledger.Ledger, branch_point: str,
                        pins, NoLedgerRevision() if revision is None else _revision_number(revision))
 
 
-@cache
-def _selection_writer() -> TicketWriter:
-    """Check selection values without a ledger or a reader process."""
-    connection = sqlite3.connect(":memory:", check_same_thread=False)
-    try:
-        return TicketWriter(connection)
-    except BaseException:
-        connection.close()
-        raise
-
-
 def _selection_check(action: str, *inputs: object) -> dict[str, object]:
-    row = cast(tuple[str], _selection_writer().connection.execute(
+    writer = style_ledger._inventory_writer()  # pyright: ignore[reportPrivateUsage]
+    row = cast(tuple[str], writer.connection.execute(
         "SELECT style_ticket_write(?,?)", ("decide-follow-" + action, json.dumps(inputs))).fetchone())
     result = json_object(cast(object, json.loads(row[0])))
     if "refused" in result:
@@ -312,7 +300,7 @@ def _digest_matches(path: Path, expected: str) -> bool:
 
 
 def decisions_match(value: object, inputs: Sequence[DecisionInput], *, digests: DecisionDigests | None = None) -> bool:
-    """Compare the decision paths, owners, sources, and bytes with the Python inputs."""
+    """Compare the decision paths, owners, sources, and bytes with the expected inputs."""
     reported: dict[str, tuple[str | None, str | None, str, str]] = {}
     try:
         for item in json_list(value):

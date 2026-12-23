@@ -33,7 +33,6 @@ from scripts.style.ledger_test_support import (remove_generation_schema, LedgerT
 
 @final
 class StyleLedgerFindingsTests(LedgerTestCase):
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_held_built_proofs_match_at_checkpoint_after_revert(self) -> None:
         original = "fn run(old: usize, other: usize) { take(old); take(other); }\n"
         ledger, issue, _ = self.binding_ticket(original, ((1, "old", "first"), (1, "other", "second")))
@@ -65,7 +64,6 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                 self.assertEqual(readings[1], readings[0])
                 self.assertTrue(all(isinstance(finding.state, style_ledger.Built) for finding in readings[0]))
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_held_built_proofs_match_before_a_first_sync(self) -> None:
         ledger, identity, _, _ = self.checkpointed_type_findings()
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
@@ -210,7 +208,6 @@ class StyleLedgerFindingsTests(LedgerTestCase):
                             case.tearDown()
                             case.doCleanups()
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_bulk_release_matches_local_rename_refusals(self) -> None:
         from scripts.style.test_approved_renames import PARAMETER_CHANGES
         for label, original, current, blocked in PARAMETER_CHANGES:

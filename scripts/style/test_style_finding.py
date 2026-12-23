@@ -1,7 +1,6 @@
 """Check the order and scope of approval requests for the ticket reader."""
 
 import json
-import os
 import sqlite3
 import unittest
 from collections.abc import Sequence
@@ -74,7 +73,6 @@ class ApprovalRounds(unittest.TestCase):
         self.check_rounds({"b": ("one",)}, [("a", "b", "c")], scope="batch")
 
 
-@unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
 class ProofRetries(LedgerTestCase):
     def renamed_finding(self) -> tuple[str, str]:
         ledger = self.ledger()

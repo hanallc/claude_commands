@@ -906,9 +906,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     self.assertEqual(result.returncode, 0 if tip == self.initial_tip else 2)
                     replies[-1].append((result.returncode, result.stdout, result.stderr))
             self._check_writer_rollback(copy, "UPDATE ON sync", lambda: copy.set_tip(self.initial_tip))
-            self.assertFalse(copy.selection_version()[2])
+            self.assertFalse(copy._connection.in_transaction)  # pyright: ignore[reportPrivateUsage]
             with copy.selection_write():
-                self.assertTrue(copy.selection_version()[2])
+                self.assertTrue(copy._connection.in_transaction)  # pyright: ignore[reportPrivateUsage]
                 self.assertEqual(copy.selection_revision(), copy.revision())
             with self.assertRaises(style_ledger.LedgerError) as refusal, copy.git_operation("outer"), copy.git_operation("inner read"):
                 raise self.git_read_failure()
@@ -5901,7 +5901,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
             return cast(subprocess.CompletedProcess[bytes], original(command, **kwargs))
 
         def approved() -> frozenset[str]:
-            _ = unit_files.file_text(self.repo, "HEAD", "decision.md")
+            _ = unit_files.git(self.repo, "cat-file", "blob", "HEAD:decision.md")
             return frozenset()
 
         with mock.patch.object(subprocess, "run", side_effect=fail_callback):

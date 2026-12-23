@@ -954,12 +954,9 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertTrue(records["clippy"].passed)
 
     def compare_lint(self, read: Callable[[], object]) -> None:
-        binary = Path(os.environ["STYLE_TEST_FINDING_BINARY"])
         expected = read()
-        with (mock.patch.object(style_reader, "reader_binary", return_value=binary)):
-            self.assertEqual(read(), expected)
+        self.assertEqual(read(), expected)
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_workspace_lint_results_match(self) -> None:
         def run() -> object:
             records = lint_records(output, self.repo)
@@ -993,7 +990,6 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
             with self.subTest(output=output, rewritten=rewritten, status=status):
                 self.compare_lint(run)
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_lint_start_failures_match(self) -> None:
         def run() -> object:
             start = mock.Mock()
@@ -1008,7 +1004,6 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
             with self.subTest(lines=lines):
                 self.compare_lint(run)
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_lint_owner_and_verifier_liveness_match(self) -> None:
         owner = lint_dir.OwnerRecord(321, self.repo)
         owner.write(self.root)
@@ -1050,7 +1045,6 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertEqual(send.call_args_list, [mock.call(signal.SIGTERM), mock.call(signal.SIGKILL)])
         stop.assert_called_once_with(456, 1.0)
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_lint_stop_deadline_matches(self) -> None:
         _ = (self.root / lint_dir.VERIFIER_FILE).write_text("456")
 
@@ -1171,9 +1165,8 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         copy = self.standing_target().parent
         return original + f"\n\nworktree {copy}\nHEAD {self.tip}\ndetached"
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_cleanup_reader_failures_keep_the_folder_and_continue(self) -> None:
-        binary = Path(os.environ["STYLE_TEST_FINDING_BINARY"])
+        binary = style_reader.reader_binary()
         for case in ("missing", "early", "failed"):
             with self.subTest(case=case):
                 directory = self.stale_dir("first", 321, registered=False)
@@ -1212,7 +1205,6 @@ if arguments[:2] == ["+nightly", "fmt"] and "--version" not in arguments:
         self.assertEqual(len(report.getvalue().splitlines()), 1)
         self.assertIn("ticket-work closed the rule stream", report.getvalue())
 
-    @unittest.skipUnless(os.environ.get("STYLE_TEST_FINDING_BINARY"), "requires the verified cargo-style binary")
     def test_cleanup_decisions_match(self) -> None:
         def run() -> object:
             directory = self.stale_dir("trial", 321, registered=True)
