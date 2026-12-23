@@ -9930,7 +9930,7 @@ function bindLinkedChange(card,view){
   };
   await saveReviewAction(data,{
    url:studioCardPath,form,hold,button,saveOnly:!button,
-   confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,
+   confirmItemWords:thumbDown ? ()=>itemWords?.clear() : undefined,itemDraft:itemWords,
    sending:stored=>{
     if(stored){pendingChangeVerdicts.set(key,action);showAll();}
     setChangeSaving(card,true);
@@ -11423,7 +11423,20 @@ function bindFeedbackForm(form,view=tableView){
   form.captureWords=()=>{
    retainDraft();
    const stamp=draftStamp,sent=words.value;
-   return {words:sent,clear:()=>clearSavedDraft(stamp,sent)};
+   let requestId;
+   const returned=()=>{
+    const latest=drafts.get(key);
+    if(requestId && latest?.requestId===requestId) delete latest.requestId;
+   };
+   return {words:sent,returned,
+    // A reload follows the sent words. It does not show them as unsent.
+    sending:id=>{
+     const latest=drafts.get(key);
+     if(!sent.trim() || latest?.stamp!==stamp || latest.words!==sent) return;
+     requestId=id;
+     latest.requestId=id;
+    },
+    clear:()=>{returned();clearSavedDraft(stamp,sent);}};
   };
   words.addEventListener('input',edit);until.addEventListener('input',edit);
   const parkToggle=form.querySelector('[data-later-toggle]');
@@ -12745,6 +12758,7 @@ document.addEventListener('submit',async event=>{
  try{
   result=await sendGoAnswer(path,data,()=>{},(reason,refused)=>{
    finish(false);
+   if(refused) draft?.returned();
    refreshListToken=refused && (reason===listTokenRefusal || reason==='This question changed. Your answer was not sent.');
    const message=data.has('answer') && refused && !data.get('words').trim() ? reason :
     'Not sent: '+unsentListWords(reason,data.get('words'));
@@ -12756,9 +12770,15 @@ document.addEventListener('submit',async event=>{
    if(!refused && data.get('words').trim())
     void checkActionWords(item,submission,data,{path,go:true,unknown:true});
   },message=>answerNotice(item,message,true,ask,true),listItemName(key),
-   pressed?.textContent.trim() || data.get('answer'));
+   pressed?.textContent.trim() || data.get('answer'),draft?.sending);
   if(!result) return;
-  if(result.applied===false){finish(false);tableView.applyAction();return;}
+  if(result.applied===false){
+   finish(false);
+   // The item holds the words of an action that did not apply.
+   if(result.words_saved) draft?.clear();else draft?.returned();
+   tableView.applyAction();
+   return;
+  }
   const state=finish(true);
   const confirmed=()=>{
    draft?.clear();

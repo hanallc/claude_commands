@@ -615,11 +615,12 @@ function goDeliveryNotice(result,message){
  return goDeliveryFailed(result) ?
   'Not sent: '+message : message;
 }
-async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName){
+async function sendGoAnswer(path,data,hide,restore,notice,itemName,buttonName,onRequestId){
  hide();
  let response,result;
  try{
-  response=await heldFetch(path,{method:'POST',body:data,allowUndo:false,itemName,buttonName,headers:{'X-Review-Delivery-Result':'go'}});
+  response=await heldFetch(path,{method:'POST',body:data,allowUndo:false,itemName,buttonName,onRequestId,
+   headers:{'X-Review-Delivery-Result':'go'}});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  }catch(error){
