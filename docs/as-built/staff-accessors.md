@@ -350,7 +350,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/buildlog/mac_idle.py` | read | Duty selects the Mac idle and repair notices. |
 | `scripts/buildlog/mac_idle_test_support.py` | read | snapshot |
 | `scripts/buildlog/machine_watch.py` | read | Duty selects the machine outage and idle block notices. |
-| `scripts/buildlog/memory_stop.py` | read | Duty selects the memory stop notices; an agent pane stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
+| `scripts/buildlog/memory_stop.py` | read | Duty selects the memory stop notices; an agent pane or direct test stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
 | `scripts/buildlog/vault_pull.py` | read | snapshot, showrunner_rows, StaffRoot, LiveDoc; a vault stop goes to the root showrunner whose production document is in this repository |
 | `scripts/copies/copies.py` | read | `local_snapshot`, `caller_identity`, and `by_id` resolve copy owners. `snapshot` checks cleanup permission. `mirror_authority_snapshot` verifies the retirement receipt. |
 | `scripts/copies/copy_order_test_support.py` | write | `caller_identity` identifies the caller. `fixture_member` calls `ensure` in the private staff file. |
