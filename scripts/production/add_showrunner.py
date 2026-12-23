@@ -62,6 +62,21 @@ SESSION_NOT_READY = 3
 
 
 @dataclass(frozen=True)
+class CallerParent:
+    """Use the session that runs the script."""
+
+
+@dataclass(frozen=True)
+class StaffParent:
+    name: str
+    retry: str
+
+
+CALLER = CallerParent()
+type Parent = CallerParent | StaffParent
+
+
+@dataclass(frozen=True)
 class EndingUnitTab:
     """The unit's tab that closes before the child's showrunner starts."""
 
@@ -412,7 +427,7 @@ def showrunner_appeared(production_name: str) -> bool:
 
 
 
-def _main(argv: list[str]) -> int:
+def _main(argv: list[str], parent_source: Parent) -> int:
     parser = argparse.ArgumentParser(description="Start and attach a child showrunner in herdr. "
                                      + "A test producer can start a root showrunner.")
     _ = parser.add_argument("--production", required=True)
@@ -433,7 +448,7 @@ def _main(argv: list[str]) -> int:
     model, effort = cast(str, args.model), cast(str, args.effort)
     if bool(model) != bool(effort):
         parser.error("--model and --effort go together")
-    caller = showrunners.own_name()
+    caller = parent_source.name if isinstance(parent_source, StaffParent) else showrunners.own_name()
     try:
         from scripts.accounts import accounts
 
@@ -645,8 +660,8 @@ def _main(argv: list[str]) -> int:
                         place.pane, herdr.OpeningPrompt(prompt, transcript, may_type=False), identity.started_at, 90_000)
         else:
             launch_options: ShowrunnerLaunchOptions = {"test_role": True} if test_role else {}
-            if producer is not None:
-                launch_options["receipt_caller"] = producer.id
+            if producer is not None or isinstance(parent_source, StaffParent):
+                launch_options["receipt_caller"] = receipt_caller
             if (owner is not None and development_roles.is_test_kind(owner.kind)
                     and isinstance(owner.run, staff.OpenRun) and owner.current_session == identity.session_id):
                 launch_options["retained_owner"] = owner
@@ -676,8 +691,8 @@ def _main(argv: list[str]) -> int:
     print(f"started {child.name}: {attach}")
     if producer is not None:
         return 0
-    later = (f"Its session is still running: look at it with `{attach}`, then run "
-             + f"`showrunners.py attach {child.name} {caller}` once it has an update timer.")
+    retry = parent_source.retry if isinstance(parent_source, StaffParent) else f"showrunners.py attach {child.name} {caller}"
+    later = f"Its session is still running: look at it with `{attach}`, then run `{retry}` once it has an update timer."
     try:
         appeared = showrunner_appeared(child.name)
     except OSError as error:
@@ -686,17 +701,13 @@ def _main(argv: list[str]) -> int:
     if not appeared:
         print(f"{child.name} has no running showrunner after {WAIT_S:g} s, so it is not attached. {later}")
         return 1
-    # A resumed child keeps the parent recorded for its stable staff id.
-    if showrunner_tree.parent_of(child.name) == caller:
-        print(f"{child.name} already reports to {caller}")
-        return 0
     return showrunners.main(["attach", child.name, caller])
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str], *, parent: Parent = CALLER) -> int:
     def run() -> int:
         with staff.operation():
-            return _main(argv)
+            return _main(argv, parent)
     return staff.cli_result(run)
 
 

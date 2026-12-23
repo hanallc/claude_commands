@@ -2239,8 +2239,7 @@ A step that waits on a lane of 0 shows "the <repository> lane on <machine> is 0"
 A natedev lane of 0 is not an available place when the step has another place that is not excluded for good.
 Placement then excludes natedev with "the <repository> lane on natedev is 0", and the step does not stand in the natedev line.
 A step with no other place keeps its wait on the closed lane.
-`lanes.natedev.hana` permits one Hana Verify run at a time on natedev.
-`lanes.natedev.cargo-liner` permits one cargo-liner Verify run at a time on natedev.
+`lanes.natedev.hana` permits one Hana build run at a time on natedev. `lanes.natedev.cargo-liner` does the same for cargo-liner.
 A run limit holds only candidates on that machine.
 A wait for the run limit, the GPU test slot, or a busy Cargo folder names each holder as session and step (List 2862).
 `RunLimitWait.holders`, `GpuSlotWait.holders` and `CargoFolderWait.holders` carry the names, for example `1 of 1 hana runs on natedev (p45-merge nextest)`.
@@ -2280,8 +2279,26 @@ A step that waits for memory while a GPU test slot is free, or that needs no slo
 The service saves the resolved slot owner with each local grant.
 The service uses this owner after a child exits and restores the owner watches after restart.
 If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
-Local `gate` and `test-affected` runs count while they hold a reservation.
-`lanes.natedev.claude_commands` permits one run at a time and applies this rule to the repository's `gate` and `test-affected` steps.
+Each other local run counts while it holds a memory reservation: `gate`, `test-affected`, `/build:hand_made`, and each Cargo command that builds (List 6096).
+`REPOSITORY_RUN_STEPS` lists these steps. The queue knows a Cargo command by its step, so a script, a detached run, and a direct `cargo` call count too.
+`cargo run`, `cargo fmt`, and commands that build nothing do not count. A CI job of GitHub does not count.
+A Cargo command below a Verify run that holds a slot uses that slot. It does not count a second time and does not wait for its parent.
+Cargo inside a step that the queue started makes no queue row, so the step counts one time.
+`lanes.natedev.claude_commands` applies the same rule to its repository.
+
+A command that nate starts himself counts and does not wait for the run limit (`named_machines.user_command`):
+
+- At a terminal: the process chain passes the check of a user terminal, and no Claude or Codex process is above the command.
+- In the editor Zed: a process above the command runs the program file `ZED_PROGRAM`, with no Claude or Codex process between them.
+
+If the service cannot prove one of these, the command waits as an agent's command.
+The check of Zed reads the program file and no variables, because an agent can open the editor for nate.
+Three commands of an agent look like commands of nate. bob accepted these gaps (Dec 23):
+
+- `herdr pane run` types a command into a shell that nate opened.
+- The agent inside Zed starts commands from the Zed program itself.
+- An agent that controls the screen or the keyboard types as nate does.
+
 The admission service uses the Git repository name when a gate profile supplies an absolute path.
 The unit in `lanes.exempt_unit` can start above the limit. Its gate reservations count toward the limit.
 A value that matches no staff row, a name that matches more than one row, or an unreadable staff file gives no exempt unit.

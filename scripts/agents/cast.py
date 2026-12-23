@@ -1,4 +1,4 @@
-"""Give a live conversation a producer role without changing its native identity."""
+"""Give a live conversation a producer or unit role without changing its native identity."""
 from __future__ import annotations
 
 import shlex
@@ -13,8 +13,9 @@ from scripts.accounts import accounts
 from scripts.agents import producer_creation, producer_lifecycle, stop_resume, worker_lifecycle
 from scripts.claude_to_codex.sync import command_for_family
 from scripts.herdr import herdr, herdr_types, pane_launch, pane_reader
-from scripts.lib import models_registry, registry_rows
+from scripts.lib import git_files, models_registry, registry_rows
 from scripts.lib.transcripts import transcript_paths
+from scripts.message import sessions
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.whoami import agent_accounts
@@ -49,8 +50,8 @@ class Target:
         role = "workers" if self.settings.kind == "codex" else "producer"
         return f"{self.account} -> {destination} ({role} account); same conversation {self.identity}"
 
-    def model_row(self, name: str) -> registry_rows.RowChange:
-        key = "producer." + registry_rows.encode_component(name)
+    def model_row(self, name: str, *, unit_key: str = "") -> registry_rows.RowChange:
+        key = unit_key.removesuffix(".model") if unit_key else "producer." + registry_rows.encode_component(name)
         settings = self.settings
         return registry_rows.RowChange("roles", key, f"{key}={settings.kind}:{settings.model}:{settings.effort}")
 
@@ -78,7 +79,7 @@ class NoLiveConversation(ValueError):
     """The selector has no live match."""
 
 
-def resolve(client: herdr.Herdr, session: str, by_id: bool) -> tuple[str, str, str]:
+def resolve(client: herdr.Herdr, session: str, by_id: bool, form: str = "producer NAME") -> tuple[str, str, str]:
     panes = client.panes()
     titles = {tab["tab_id"]: tab.get("label") for tab in client.listed("tab")}
     matches: list[tuple[str, str, str]] = []
@@ -95,16 +96,17 @@ def resolve(client: herdr.Herdr, session: str, by_id: bool) -> tuple[str, str, s
     if not matches:
         raise NoLiveConversation(f"{session}: no live conversation. Run agents status.")
     if len(matches) > 1:
-        choices = "\n".join(f"pane {pane}, session {identity}: agents cast {identity} producer NAME"
+        choices = "\n".join(f"pane {pane}, session {identity}: agents cast {identity} {form}"
                             for pane, identity, _ in matches)
         raise ValueError(f"{session}: several tabs match. Choose one session and give NAME.\n{choices}")
     return matches[0]
 
 
-def _claude_registry_key(version: str, home: Path, destination: accounts.ClaudeLaunchAccount) -> str:
+def _claude_registry_key(version: str, home: Path, destination: accounts.ClaudeLaunchAccount, *, role: str = "producer") -> str:
     from scripts.agents import restart
 
-    keys = [row.key for row in models_registry.current_launch_snapshot().rows if row.section == "claude.agents" and row.key]
+    snapshot = models_registry.preview_snapshot() if role == "unit" else models_registry.current_launch_snapshot()
+    keys = [row.key for row in snapshot.rows if row.section == "claude.agents" and row.key]
     same_home = home.resolve() == destination.dir.resolve()
     account = accounts.claude_config_label(home)
     for key in keys:
@@ -116,15 +118,19 @@ def _claude_registry_key(version: str, home: Path, destination: accounts.ClaudeL
                 return key
         except ValueError:
             continue
-    raise ValueError(f"The producer row accepts only {', '.join(keys)}. No matching key selects {version} on {account}. "
+    raise ValueError(f"The {role} row accepts only {', '.join(keys)}. No matching key selects {version} on {account}. "
                      + "Use /model to change the session model first.")
 
 
-def observe(client: herdr.Herdr, pane: str, identity: str, tab: str) -> Target:
+def observe(client: herdr.Herdr, pane: str, identity: str, tab: str, *, unit: bool = False, test_role: bool = False) -> Target:
     entry = stop_resume.producer_adoption_launch(identity, pane, client)
     settings, home = stop_resume.producer_conversation_profile(client, entry)
     if settings.kind == "claude":
-        settings = settings._replace(model=_claude_registry_key(settings.model, home, accounts.role_account("producer")))
+        if unit:
+            destination = accounts.account_for_group_launch("unit", resume=True, target="", prepare=False, test_role=test_role)
+            settings = settings._replace(model=_claude_registry_key(settings.model, home, destination, role="unit"))
+        else:
+            settings = settings._replace(model=_claude_registry_key(settings.model, home, accounts.role_account("producer")))
     account = accounts.claude_config_label(home) if settings.kind == "claude" else agent_accounts.codex_home_role_label(home)
     return Target(pane, tab, identity, settings, home, account, client.command_terminal(pane))
 
@@ -230,15 +236,120 @@ def _close_source(client: herdr.Herdr, target: Target, producer_pane: str) -> No
         print(f"Kept the source pane {target.pane}. {error}")
 
 
-def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
+def _by_id(session: str, name: str, form: str) -> bool:
     try:
         _ = staff.native_id(session)
     except staff.StaffRefused:
-        by_id = False
+        return False
+    if not name:
+        raise ValueError(f"{session}: give NAME. Run agents cast {session} {form}.")
+    return True
+
+
+def unit(session: str, name: str, showrunner: str, plan: str | None, unit_type: staff.UnitType | None,
+         *, dry_run: bool) -> int:
+    from scripts.production import add_unit, production_doc
+
+    form = f"unit NAME --showrunner {shlex.quote(showrunner)}"
+    by_id = _by_id(session, name, form)
+    name = name or session
+    client = herdr.Herdr(herdr.shared_session())
+    path = producer_creation.unit_cast_path(showrunner, name)
+    saved = producer_creation.read_record(path)
+    if saved:
+        identity = pane_reader.json_text(saved.get("identity"), "cast conversation")
+        tab = pane_reader.json_text(saved.get("tab"), "cast tab")
+        pane = pane_reader.json_text(saved.get("pane"), "cast pane")
+        requested = session
+        if not by_id:
+            try:
+                _, requested, _ = resolve(client, session, False, form)
+            except NoLiveConversation:
+                if session == tab:
+                    requested = identity
+        if (requested != identity or saved.get("unit") != name or saved.get("showrunner") != showrunner
+                or (unit_type and saved.get("unit_type") != unit_type) or (plan and saved.get("plan") != str(Path(plan)))):
+            raise ValueError(f"Cast {identity} to {saved.get('showrunner')}/{saved.get('unit')} is pending. "
+                             + f"The request for {requested} as {showrunner}/{name} differs.")
+        if dry_run:
+            print(f"Finish the pending opening for unit {name} under {showrunner}.")
+            return 0
     else:
-        by_id = True
-        if not name:
-            raise ValueError(f"{session}: give NAME. Run agents cast {session} producer NAME.")
+        pane, identity, tab = resolve(client, session, by_id, form)
+    record = staff.initial_snapshot()
+    owner = record.by_current_session(identity)
+    if owner is not None:
+        if base_kind(owner.kind) == "unit" and owner.parent != staff.ReportsTo(staff.showrunner_owner(showrunner, record).id):
+            raise ValueError(f"Unit {owner.name} has another showrunner. Use /showrunner:transfer_unit first.")
+        if base_kind(owner.kind) != "unit" or owner.name != name:
+            raise ValueError(f"{identity} is already {owner.kind} {owner.name}. Choose a plain session.")
+    try:
+        production = production_doc.read_production(showrunner, record=record)
+    except production_doc.Refusal as error:
+        raise ValueError(str(error)) from error
+    kind = owner.kind if owner is not None else staff.admission_kind("unit", name, parent_kind=production.owner.kind)
+    pending = add_unit.pending_opening(production, name, identity, unit_kind=kind)
+    if not saved and pending:
+        print(f"Unit {showrunner}/{name} has a pending opening. Repeat the original add_unit.py command.")
+        return 2
+    if owner is not None and not saved:
+        print(f"{identity} is already unit {name} under {showrunner}.")
+        return 0
+
+    launch: herdr.ForegroundLaunch | herdr.StoppedConversation = herdr.StoppedConversation()
+    attach = not saved
+    if saved:
+        target = _recover(saved)
+        folder = Path(pane_reader.json_text(saved.get("folder"), "cast folder"))
+        unit_type = add_unit.saved_unit_type({"unit_type": pane_reader.json_text(saved.get("unit_type"), "unit type")})
+        plan = str(saved["plan"]) or None
+        if owner is None:
+            if target.settings.kind == "codex":
+                observed = herdr.read_conversation(identity, "codex")
+                if isinstance(observed, herdr.UnknownConversation):
+                    raise ValueError(observed.reason)
+                attach = isinstance(observed, herdr.LiveConversation)
+            else:
+                state = sessions.session_liveness(identity)
+                if isinstance(state, sessions.SessionLivenessUnknown):
+                    raise ValueError(state.reason)
+                attach = isinstance(state, sessions.LiveSessionProcess)
+            if attach:
+                pane, _, _ = resolve(client, identity, True, form)
+    else:
+        target = observe(client, pane, identity, tab, unit=True, test_role=is_test_kind(kind))
+        folder = Path(target.home)
+    if attach:
+        launch = client.foreground_launch(pane, target.settings.kind)
+        if launch.process.current_identity != identity or (saved and Path(launch.cwd) != folder):
+            raise ValueError(f"Pane {pane} now runs another conversation. Run agents status.")
+        folder = Path(launch.cwd)
+    try:
+        same_repo = git_files.locate(folder).common_dir == git_files.locate(production.checkout).common_dir
+    except git_files.GitFilesError:
+        same_repo = False
+    if not same_repo:
+        raise ValueError(f"Choose a session in the repository for {showrunner} at {production.checkout}.")
+
+    action = "--attach" if attach else "--resume"
+    arguments = [f"--production={showrunner}", f"{action}={identity}", f"--cwd={folder}"]
+    if unit_type:
+        arguments.append(f"--unit-type={unit_type}")
+    if plan is not None:
+        arguments.append(f"--plan={plan}")
+    arguments.extend(["--", name])
+
+    def unit_row(key: str) -> registry_rows.RowChange:
+        return target.model_row(name, unit_key=key)
+
+    source = add_unit.UnitCast(tab, pane, target.account, target.settings, unit_row, save_profile, launch, dry_run,
+                              path, saved, target.home)
+    with nullcontext() if dry_run else herdr.reboot_lock():
+        return add_unit.main(arguments, source=source)
+
+
+def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
+    by_id = _by_id(session, name, "producer NAME")
     name = name or session
     producer_lifecycle.check_request(name, job)
     client = herdr.Herdr(herdr.shared_session())
@@ -260,7 +371,9 @@ def run(session: str, name: str, *, job: str, dry_run: bool) -> int:
         if stage is CastStage.RESUMED:
             if own is None:
                 raise ValueError(f"{identity}: the producer changed. Run agents status.")
-            if not dry_run:
+            if dry_run:
+                print(f"Finish the saved cast for producer {name} and send the List notice.")
+            else:
                 with _report_interruption(journal, name, folder):
                     destination = choice.journal_record.get("producer_pane")
                     if isinstance(destination, str) and destination:

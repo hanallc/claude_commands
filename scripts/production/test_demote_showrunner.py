@@ -21,7 +21,7 @@ from uuid import uuid4
 from scripts.herdr import foreground_test_support
 from scripts.accounts import accounts
 from scripts.herdr import pane_reader, herdr
-from scripts.lib import build_folders, conf, conf_fixture, models_registry, output_sweep_request, registry_rows
+from scripts.lib import build_folders, conf, conf_fixture, main_publish, models_registry, output_sweep_request, registry_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
@@ -240,6 +240,64 @@ class DemoteShowrunnerTests(StaffTestCase):
         result = subprocess.run(["zsh", str(Path(__file__).parents[1] / "message/notifier.sh"), *args],
                                 capture_output=True, text=True, check=True)
         return result.stdout
+
+    def agents_demote(self, *flags: str) -> tuple[int, str, str]:
+        with (mock.patch.object(showrunners, "own_name", return_value=""),
+              mock.patch.object(herdr, "reboot_lock_path", return_value=self.root / "reboot.lock"),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            code = shutdown.main(["demote", self.child_name, *flags])
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_agents_demote_recovers_the_detached_and_converted_child(self) -> None:
+        _ = unit_config.write(self.child_tree, unit_config.UnitConfig(unit_config.PlanFile(self.plan_relative), self.port, ()))
+        self.stop.side_effect = None
+        self.stop.return_value = False
+        code, _, err = self.agents_demote()
+        self.assertEqual(code, 1, err)
+        self.assertIn("stop is not proved", err)
+
+        def stop_saved_child(name: str, marked: unit_lookup.LabeledSession, claude: unit_lookup.LiveClaude) -> bool:
+            saved = unit_lookup.LabeledSession(self.child_name, self.claude, self.marked.place)
+            self.assertEqual((name, marked, claude), (self.child_name, saved, self.claude))
+            self.events.append("stop")
+            return True
+
+        self.stop.side_effect = stop_saved_child
+        self.start.side_effect = None
+        self.start.return_value = 2
+        code, _, err = self.agents_demote()
+        self.assertEqual(code, 1, err)
+        self.assertIn(demote.restore_line(self.journal()), err)
+        self.start.side_effect = self.start_unit
+        code, out, err = self.agents_demote()
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(self.journal().exists())
+        self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
+        row = staff.by_id(self.child.id)
+        assert row is not None
+        self.assertEqual((row.kind, row.parent, row.current_session),
+                         ("unit", staff.ReportsTo(self.parent.id), self.child.current_session))
+
+    def test_agents_demotion_preview_keeps_a_finished_journal(self) -> None:
+        journal = self.journal()
+        demote.save(journal, {"source": self.child.to_json()}, demote.Step.PLACED)
+        before = self.staff_state(), journal.read_bytes(), self.git("show-ref"), self.child_doc.read_bytes()
+        code, out, err = self.agents_demote("--plan", str(self.plan_relative), "--port", "8124", "--unit-type", "style", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, f"Showrunner {self.child_name}, parent {self.parent_name}, unit type style\n"
+                         + f"Plan {self.plan}, port 8124\nBranch {self.child_branch}, worktree {self.child_tree}\n")
+        self.assertEqual((self.staff_state(), journal.read_bytes(), self.git("show-ref"), self.child_doc.read_bytes()), before)
+        self.assertFalse((self.root / "reboot.lock").exists())
+        self.assertEqual(self.events, [])
+
+    def test_agents_demotion_publication_retry_works_in_a_terminal(self) -> None:
+        _ = unit_config.write(self.child_tree, unit_config.UnitConfig(unit_config.PlanFile(self.plan_relative), self.port, ()))
+        with mock.patch.object(add_unit, "commit_paths", side_effect=main_publish.Refusal("push failed")):
+            code, _, err = self.agents_demote("--plan", str(self.plan_relative), "--unit-type", "direct")
+        self.assertEqual(code, 2, err)
+        self.assertIn("agents demote: Cannot publish to origin/main: push failed", err)
+        self.assertIn(f"agents demote {self.child_name} --plan {self.plan_relative} --unit-type direct", err.splitlines())
+        self.assertTrue(self.journal().exists())
 
     def test_finish_demotion_publishes_the_changed_document_on_main(self) -> None:
         child = replace(read_production(self.child), checkout=self.checkout, merge_branch="main",

@@ -2283,12 +2283,15 @@ def folder_holder_names(holders: Mapping[str, Sequence[str]], folder: placement.
 
 
 def reserved_repository_runs(inputs: QueueInputs, limits: records.RepositoryRunLimits) -> dict[str, set[str]]:
-    """Count distinct runs from local reservations and Verify slots."""
+    """Count distinct runs from local reservations and Verify slots. A slot counts each step of its Verify run."""
     runs = {repository: set(owners) for repository, owners in inputs.verify_run_owners.items()}
     for row in inputs.reservations:
         waiter = row.get("queue_waiter")
+        if row.get("uses_verify_slot") or waiter is not None and "verify" in waiter:
+            continue
         repository = waiter.get("repository_name", row["repo"]) if waiter is not None else row["repo"]
-        if isinstance(limits.for_step(inputs.local_machine, repository, row["step"]), records.RepositoryRunLimit):
+        ci_job = waiter is not None and bool(waiter.get("ci_runner"))
+        if isinstance(limits.for_step(inputs.local_machine, repository, row["step"], ci_job=ci_job), records.RepositoryRunLimit):
             runs.setdefault(repository, set()).add(repository_run_owner(row))
     return runs
 
@@ -2416,11 +2419,11 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         limit: records.RepositoryRunLimit | records.NoRepositoryRunLimit = records.NoRepositoryRunLimit()
         if local and not remote_start_pending:
             limit = (limits.for_repository(inputs.local_machine, repository) if verify_owner is not None
-                     else limits.for_step(inputs.local_machine, repository, row.get("step", "")))
+                     else limits.for_step(inputs.local_machine, repository, row.get("step", ""), ci_job=bool(row.get("ci_runner"))))
         runs = repository_runs.setdefault(repository, set()) if isinstance(limit, records.RepositoryRunLimit) else None
         run_owner = verify_owner if verify_owner is not None else repository_run_owner(row)
-        exempt = bool(limits.exempt_unit and
-                      (row.get("unit") == limits.exempt_unit or owner in inputs.run_limit_exempt_owners))
+        exempt = owner in inputs.user_command_owners or bool(limits.exempt_unit and
+            (row.get("unit") == limits.exempt_unit or owner in inputs.run_limit_exempt_owners))
         # A run that already holds a place does not wait behind a new run of its repository (rule 7).
         follows_run_limit = runs is not None and not exempt and run_owner not in runs
         run_wait: records.RunLimitFree | records.RunLimitWait = records.RunLimitFree()

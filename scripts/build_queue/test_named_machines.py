@@ -162,6 +162,50 @@ class CallerRoleTests(unittest.TestCase):
             (parent / "stat").unlink()
             self.assertIsInstance(named_machines.hold_caller(members, proc=chain.proc), named_machines.NotProducer)
 
+    def test_a_command_below_the_editor_is_a_command_of_the_user(self) -> None:
+        editor = Path("/home/fixture/zed-editor")
+        for name, programs, shell_name, allowed in (
+            ("the editor", {SUPERVISOR_PID: str(editor)}, "zsh", True),
+            ("an editor with a newer program on disk", {SUPERVISOR_PID: f"{editor} (deleted)"}, "zsh", True),
+            ("another program with the name of the editor", {SUPERVISOR_PID: "/tmp/zed-editor"}, "zsh", False),
+            ("a Claude session between them", {SUPERVISOR_PID: str(editor)}, "claude", False),
+            ("a Codex worker between them", {SUPERVISOR_PID: str(editor)}, "codex-code-mode", False),
+            ("a program that the check cannot read", {SHELL_PID: None, SUPERVISOR_PID: str(editor)}, "zsh", False),
+        ):
+            with self.subTest(name):
+                chain = self.chain()
+                for pid, parent, process in ((TOOL_PID, SHELL_PID, "cargo"), (SHELL_PID, SUPERVISOR_PID, shell_name),
+                                             (SUPERVISOR_PID, 1, "zed-editor")):
+                    write_process(chain.proc, pid, parent=parent, name=process)
+                    program = programs.get(pid, "/usr/bin/fixture")
+                    if program is not None:
+                        (chain.proc / str(pid) / "exe").symlink_to(program)
+                    # An agent can open the editor, so its variables prove nothing.
+                    _ = (chain.proc / str(pid) / "environ").write_text("CLAUDE_CODE_SESSION_ID=agent")
+
+                def user(start: str) -> bool:
+                    return named_machines.user_command(TOOL_PID, start, proc=chain.proc, sessions=chain.sessions,
+                                                       editor=editor)
+
+                self.assertEqual(user(str(TOOL_PID)), allowed)
+                self.assertFalse(user("another start"))
+
+    def test_a_command_at_a_terminal_is_a_command_of_the_user(self) -> None:
+        for name, marker, allowed in (("zsh", "", True), ("zsh", "CLAUDE_CODE_SESSION_ID=agent", False),
+                                      ("claude", "", False)):
+            with self.subTest(name=name, marker=marker):
+                chain = self.chain()
+                write_process(chain.proc, TOOL_PID, parent=SHELL_PID, name="cargo")
+                write_process(chain.proc, SHELL_PID, parent=SUPERVISOR_PID, name=name)
+                write_process(chain.proc, SUPERVISOR_PID, name="sshd-session")
+                stat = chain.proc / str(SHELL_PID) / "stat"
+                _ = stat.write_text(stat.read_text().replace(" 0 0 0 ", " 0 0 9 ", 1))
+                for pid in (TOOL_PID, SHELL_PID, SUPERVISOR_PID):
+                    _ = (chain.proc / str(pid) / "environ").write_text(marker)
+                    _ = (chain.proc / str(pid) / "cgroup").write_text("0::/user.slice/session-1.scope")
+                self.assertEqual(named_machines.user_command(TOOL_PID, str(TOOL_PID), proc=chain.proc,
+                                                             sessions=chain.sessions), allowed)
+
     def test_a_producer_session_on_the_chain_is_proved(self) -> None:
         chain = self.chain()
         chain.claude(PRODUCER_SESSION)
