@@ -9,6 +9,8 @@ It includes showrunners, unit directors, workers and freestanding sessions.
 It finds the user's Codex sessions in Herdr panes and account daemons.
 `scripts/message/roster.py` only lists. `send.py` selects identity from staff and checks transport through the roster. It reaches a staff member on either machine. `broadcast.py` selects roles, a production's unit directors, or a unit's workers on both machines. Each kind of session lists its own kind natively where it can and uses the roster for the rest; the instruction texts say which tool to use. Every message to the user passes one gate, `scripts/notify/pushover.py`, which refuses a message that neither states the user's action (`--action`) nor says none is needed (`--no-action`). A headless reviewer then checks each push for clarity before it is posted (`docs/as-built/message-clarity.md`). Shutdown tests run under a guard that fails a test, instead of sending, when it reaches a real send.
 
+Outside tests, `session_send.send_argv` defaults to `~/.claude/scripts/message/send.py` when available. Tests and hosts without that file use the checkout sender.
+
 ### Data flow
 
 ```

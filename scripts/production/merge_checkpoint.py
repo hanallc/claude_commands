@@ -6681,7 +6681,7 @@ def _notify_publish_owners(shared: MergeRequest, tip: str,
 def send_showrunner_message(recipient: str, sender: str, message: str, failure_label: str, *,
                             urgent: bool = False) -> bool:
     try:
-        script = checkpoint_gate.tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
+        script = checkpoint_gate.tool("send.py", session_send.default_send_script(), "MERGE_CHECKPOINT_SEND")
         address = child_runner("address", recipient)
         if not address:
             raise Refusal(f"no address for {recipient}")

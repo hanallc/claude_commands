@@ -1370,7 +1370,7 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
             return
         text = (f"Bump gate {current['result']}: {current['unit']}; tip {current['tip']}; "
                 + f"{current['detail']}; log {current['log']}")
-        script = tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
+        script = tool("send.py", session_send.default_send_script(), "MERGE_CHECKPOINT_SEND")
         recipients: tuple[Literal["unit", "showrunner"], ...] = (
             ("showrunner",) if current["result"] == "green" else ("unit", "showrunner"))
         delivered = current.get("delivered_to", [])
