@@ -23,12 +23,10 @@ import sys
 import tempfile
 import unittest
 from collections.abc import Callable, Iterable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
-from threading import Event
 from typing import cast, final, override
 from unittest import mock
 
@@ -43,7 +41,6 @@ from scripts.style import unit_plans
 from scripts.style import add_style, style_config
 from scripts.style.ledger_test_support import write_style_units
 from scripts.style import approved_renames
-from scripts.style import refill_facts
 from scripts.style import style_rules
 from scripts.production import footer_counts
 from scripts.production import proposal_issue
@@ -743,58 +740,6 @@ class StyleProposalsTests(unittest.TestCase):
     def file(self, ledger: style_ledger.Ledger) -> tuple[Path, ...]:
         with redirect_stdout(io.StringIO()):
             return style_proposals.file_proposals(ledger, self.proposals, "parent").filed
-
-    def test_filing_waits_for_a_refill_writer_before_publishing_finding_results(self) -> None:
-        with self.ledger() as ledger, ThreadPoolExecutor(max_workers=1) as workers:
-            path = "docs/commands.md"
-            text = "Use the old command."
-            _ = self.commit_tip(ledger, {path: text + "\n"})
-            blob = next(rule.blob for rule in rules.load_rules(self.repo) if rule.rule_id == self.rename)
-            finding = ledger.hold(self.rename, path, 1, text, "restructure", text, "Use the new command.", blob, "outside")
-            # Keep the immutable inputs. The next reading only publishes the finding result.
-            _ = ledger.declaration_reading((finding.finding_id,), lambda _: False)
-            with closing(sqlite3.connect(ledger.database)) as setup, setup:
-                _ = setup.execute("DELETE FROM refill_findings WHERE finding_id=? AND view='synced'", (finding.finding_id,))
-            writer_ready, publication_started = Event(), Event()
-
-            def refill_write() -> None:
-                with closing(sqlite3.connect(ledger.database)) as writer, writer:
-                    _ = writer.execute("BEGIN IMMEDIATE")
-                    _ = writer.execute("UPDATE refill_tables SET applied_version=-1 WHERE source_table='held_findings'")
-                    writer_ready.set()
-                    _ = publication_started.wait(timeout=5)
-
-            def release_writer(statement: str) -> None:
-                if statement.startswith(("BEGIN IMMEDIATE", "INSERT OR REPLACE INTO refill_findings")):
-                    publication_started.set()
-
-            flush = refill_facts.RefillWriteBatch.flush
-
-            def flush_with_writer(batch: refill_facts.RefillWriteBatch, facts: refill_facts.RefillFacts) -> None:
-                if not batch.operations or writer_ready.is_set():
-                    flush(batch, facts)
-                    return
-                writer = workers.submit(refill_write)
-                try:
-                    self.assertTrue(writer_ready.wait(timeout=5))
-                    facts.connection.set_trace_callback(release_writer)
-                    flush(batch, facts)
-                    self.assertTrue(publication_started.is_set())
-                finally:
-                    facts.connection.set_trace_callback(None)
-                    publication_started.set()
-                    writer.result()
-
-            with mock.patch.object(refill_facts.RefillWriteBatch, "flush", flush_with_writer):
-                issue, = self.file(ledger)
-            self.assertTrue(writer_ready.is_set())
-            filed, = ledger.proposal_findings(issue)
-            self.assertEqual(filed.finding_id, finding.finding_id)
-            with closing(sqlite3.connect(ledger.database)) as reader:
-                saved = cast(tuple[str] | None, reader.execute(
-                    "SELECT finding_id FROM refill_findings WHERE finding_id=? AND view='follow_outcome'",
-                    (finding.finding_id,)).fetchone())
-            self.assertEqual(saved, (finding.finding_id,))
 
     def assign_ticket(self, ledger: style_ledger.Ledger, unit: str) -> str:
         ticket = ledger.next_ticket_id()

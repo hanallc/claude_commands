@@ -68,8 +68,7 @@ from scripts.style.refill_facts import RefillFacts, RefillWriteBatch, ImmediateR
 from scripts.style import refill_findings
 from scripts.style.refill_findings import FindingFootprint, FindingResults, StoredFindingProof, encode_proof, decode_proof
 from scripts.style.refill_cells import CellState as CellState, JudgmentCells, JUDGMENT_READER_VERSION
-from scripts.style.declarations import (BlockScopedImpl, Declaration, DeclaredFile, FileLevelImpl, ImplPosition,
-                                        UnprovedImplPosition, read_declarations)
+from scripts.style.declarations import Declaration, DeclaredFile, read_declarations
 from scripts.style.rules import Family, InputScope, MemberReach, Rule, Tier
 
 
@@ -1169,68 +1168,6 @@ class DeclarationGoneFromFile:
 
 
 @dataclass(frozen=True)
-class UnqualifiedName:
-    """A rename's before is one name, or a type finding's item head: it can name any item of that name."""
-
-
-@dataclass(frozen=True)
-class ModuleQualified:
-    """A rename's before is a path whose last qualifier is a module (it does not start upper case): it names a module
-    item of a file of that module."""
-
-    module: str
-
-
-@dataclass(frozen=True)
-class SelfQualified:
-    """A rename's before is a `Self::` path: its owner must be read at the built finding's line."""
-
-
-@dataclass(frozen=True)
-class TypeQualified:
-    """A rename's before is a path whose last qualifier is a type or trait: it names an item of that impl or trait, or a
-    variant of that enum."""
-
-    type_name: str
-
-
-RenameScope = UnqualifiedName | ModuleQualified | SelfQualified | TypeQualified
-
-
-@dataclass(frozen=True)
-class ItemRename:
-    """The old and new name of one item, as a built rename or type finding gives them, and the items its old name can
-    name."""
-
-    old: str
-    new: str
-    scope: RenameScope
-
-
-@dataclass(frozen=True)
-class NoItemRename:
-    """The finding does not rename one item: its before and after are not one name pair, its qualifier is not one name,
-    or a type finding changes more than one name."""
-
-
-@dataclass(frozen=True)
-class BuiltRename:
-    """A built rename with its read site, its build site, and its decision.
-
-    The before name resolves at before_commit; the after name resolves at commit.
-    """
-
-    rename: ItemRename
-    path: str
-    commit: str
-    before_path: str
-    before_commit: str
-    proposal: Path
-    before_position: ImplPosition
-    position: ImplPosition
-
-
-@dataclass(frozen=True)
 class KeptForOpenBuild:
     """A finding whose declaration is gone from its file, kept because a ticket that is not final builds it.
 
@@ -1331,20 +1268,6 @@ def _rust_outside(value: object) -> OutsideRenameProven | OutsideRenameNotProven
     return OutsideRenameProven(style_finding.declaration(row["declaration"]), text(row["path"]), number(row["line"]), evidence)
 
 
-def _built_endpoint(row: dict[str, object]) -> BuiltRename:
-    def position(value: object) -> ImplPosition:
-        if value == "file":
-            return FileLevelImpl()
-        return UnprovedImplPosition() if value == "unproved" else BlockScopedImpl(number(value))
-
-    owner = json_object(row["scope"])
-    scope: RenameScope = (TypeQualified(text(owner["type"])) if "type" in owner else
-                          ModuleQualified(text(owner["module"])) if "module" in owner else UnqualifiedName())
-    return BuiltRename(ItemRename(text(row["old"]), text(row["new"]), scope), text(row["path"]),
-                       text(row["commit"]), text(row["before_path"]), text(row["before_commit"]),
-                       Path(text(row["proposal"])), position(row["before_position"]), position(row["position"]))
-
-
 def _rust_finding_anchor(value: Mapping[str, object]) -> FindingAnchor:
     return FindingAnchor(text(value["commit"]), text(value["path"]), number(value["line"]))
 
@@ -1409,18 +1332,6 @@ def _rust_declaration_outcome(finding: HeldFinding, answer: Mapping[str, object]
                                                       declarations.StatementRefusal(text(row["reason"])))
         case _:
             raise LedgerError(f"cargo style finding returned unknown declaration proof {status!r}")
-
-
-@dataclass(frozen=True)
-class QuietFollowProof:
-    """Inputs that let a quiet declaration result survive a new tip."""
-
-    witness: str
-    in_place: bool
-    ancestry: tuple[tuple[str, bool], ...]
-    explicit_paths: tuple[str, ...]
-    scope: tuple[CellInputScope, str] | None
-    site_inputs: str
 
 
 @dataclass(frozen=True)
@@ -2336,7 +2247,6 @@ class Ledger:
         self._rust_codes: dict[str, RustCode | NotTokenized] = {}
         self._reader_blob_facts: dict[str, style_reader.BlobFacts | style_reader.UnreadableFact] = {}
         self._follow_source_facts: style_reader.SourceFactCache | None = None
-        self._quiet_follow_inputs: dict[tuple[str, tuple[str, ...], tuple[CellInputScope, str] | None], str] = {}
         self.reader_module_declarations: dict[str, approved_renames.ModuleDeclarations | approved_renames.UnreadableDeclarationText] = {}
         self.crate_root_folders: dict[PurePosixPath, bool] = {}
         self._reader_prepared_commits: set[str] = set()
@@ -2894,9 +2804,6 @@ class Ledger:
     def _is_ancestor(self, commit: str, tip: str) -> bool:
         if self._maintaining_findings:
             self._finding_objects.update((commit, tip))
-        return self._read_ancestry(commit, tip)
-
-    def _read_ancestry(self, commit: str, tip: str) -> bool:
         key = (commit, tip)
         if key not in self._ancestors:
             result = _git_bytes(self.repo, "merge-base", "--is-ancestor", commit, tip, answers=GitExitAnswers(frozenset({0, 1})))
@@ -3347,7 +3254,7 @@ class Ledger:
         action = "yield-findings" if operation == "yield_findings" else "checkpoint"
         try:
             request: dict[str, object] = {"operation": operation, **inputs}
-            if (operation in ("recheck_merged", "quiet_follow") or (operation == "rename_proofs" and "applied_only" in inputs)
+            if (operation == "recheck_merged" or (operation == "rename_proofs" and "applied_only" in inputs)
                     or (operation == "reservation" and (inputs["change"] == "assign" or "checkpoint" in inputs))):
                 writer = self._ticket_writer
                 with _ticket_session(writer) if not _rule_request.in_setup() else nullcontext():
@@ -6208,27 +6115,15 @@ class Ledger:
             missing = tuple(dict.fromkeys(finding.finding_id for finding in requested
                                           if (finding, tip.commit) not in self._follow_evidence))
             if missing:
-                with self._finding_observation():
-                    _ = self._declaration_reading(missing, tip, lambda _: False)
+                _ = self._declaration_reading(missing, tip, lambda _: False)
         return {finding.finding_id: self._follow_evidence.get((finding, tip.commit),
                                                              NeedsJudgment("finding changed while reading"))
                 for finding in requested}
 
-    @staticmethod
-    def _file_rename_sources(finding: HeldFinding) -> tuple[str, ...]:
-        judged_path = (finding.follow.from_path if isinstance(finding.follow, FollowedDeclaration)
-                       and finding.follow.from_path else finding.path)
-        return approved_renames.file_rename_sources(judged_path, finding.before, finding.after)
-
-    def _missing_file_rename_source(self, finding: HeldFinding, tip: RepositoryTip) -> str | None:
-        if finding.kind != "rename":
-            return None
-        return next((path for path in self._file_rename_sources(finding) if path not in tip.blobs), None)
-
     def _declaration_reading(self, finding_ids: tuple[str, ...], tip: RepositoryTip,
                              approved: Callable[[Path], bool]) -> DeclarationReading:
         try:
-            return self._read_declaration_groups(finding_ids, tip, approved)
+            return self._compute_declaration_groups(finding_ids, tip, approved)
         finally:
             self._release_declaration_sources()
 
@@ -6241,276 +6136,10 @@ class Ledger:
         self._inputs.clear()
         style_footprint.tokenized_text.cache_clear()
 
-    def _read_declaration_groups(self, finding_ids: tuple[str, ...], tip: RepositoryTip,
-                                 approved: Callable[[Path], bool]) -> DeclarationReading:
-        if self._maintaining_findings:
-            return self._rust_maintained_follow(self._ticket_writer, finding_ids, tip, approved)
-        return self._compute_declaration_groups(finding_ids, tip, approved)
-
     def _requested_findings(self, finding_ids: tuple[str, ...]) -> tuple[HeldFinding, ...]:
         rows = self._held_rows("WHERE h.finding_id IN (SELECT value FROM json_each(?))", (json.dumps(finding_ids),))
         findings = {row[0]: self._held_from(row) for row in rows}
         return tuple(findings[identity] if identity in findings else self._held(identity) for identity in finding_ids)
-
-    @staticmethod
-    def _follow_identity(finding: HeldFinding, tip: RepositoryTip, catalog: str,
-                         locale: tuple[str, ...]) -> tuple[str, str, str, tuple[str, ...], *tuple[str, ...]]:
-        version = ("file-rename-follow",) if finding.kind == "rename" else ()
-        return encode_proof(finding), tip.commit, catalog, locale, *version
-
-    def _unchanged_follow_identity(self, finding: HeldFinding, tip: RepositoryTip, encoded: str,
-                                   catalog: str, locale: tuple[str, ...]) -> tuple[object, ...]:
-        entry = tip.entries.get(finding.path)
-        # Include the mode, since the declaration reader treats a mode change as a path change.
-        mode, object_id = (entry.mode, entry.object) if entry is not None else ("", "")
-        identity = (encoded, catalog, locale, mode, object_id)
-        if finding.kind != "rename":
-            return identity
-        presence = tuple((path, path in tip.blobs) for path in self._file_rename_sources(finding))
-        return (*identity, "file-rename-follow", presence)
-
-    def _quiet_follow_site_inputs(self, tip: RepositoryTip, paths: tuple[str, ...],
-                                  scope: tuple[CellInputScope, str] | None) -> str:
-        if not paths and scope is None:
-            return ""
-        key = (tip.commit, paths, scope)
-        if key not in self._quiet_follow_inputs:
-            selected = (_inputs(tip, *scope) if scope is not None else
-                        {path: tip.entries[path] for path in paths if path in tip.entries})
-            self._quiet_follow_inputs[key] = input_identity(tuple(
-                (path, entry.mode, entry.kind, entry.object) for path, entry in sorted(selected.items())))
-        return self._quiet_follow_inputs[key]
-
-    def _rust_follow_groups(self, findings: tuple[HeldFinding, ...], tip: RepositoryTip,
-                            proofs: dict[str, QuietFollowProof], outcomes: dict[str, DeclarationOutcome],
-                            quiet: Callable[[DeclarationInPlace | DeclarationNotRead, tuple[str, ...]], None],
-                            revision: int) -> tuple[tuple[str, ...], ...]:
-        available = [item for item in findings if self._missing_file_rename_source(item, tip) is None]
-        answers: dict[str, dict[str, object]] = {}
-        if available:
-            reply = self._ticket_read("quiet_follow", tip=tip.commit, ids=[item.finding_id for item in available],
-                                      proofs={key: {"witness": proof.witness, "ancestry": proof.ancestry,
-                                                    "in_place": proof.in_place} for key, proof in proofs.items()})
-            if revision != reply["revision"] or revision != self.revision():
-                raise ChangedBeforeLock("the ledger changed during follow")
-            answers = {item.finding_id: json_object(row) for item, row in
-                       zip(available, json_list(reply["answers"]), strict=True)}
-        groups: dict[tuple[str, ...], list[str]] = {}
-        for item in findings:
-            key = item.finding_id
-            answer = answers.get(key, {"group": []})
-            if "reuse" in answer:
-                outcomes[key] = DeclarationInPlace(item) if answer["reuse"] else DeclarationNotRead(item)
-            elif "not_read" in answer:
-                quiet(DeclarationNotRead(item), tuple(map(text, json_list(answer["not_read"]))))
-            elif "in_place" in answer:
-                objects = tuple(map(text, json_list(answer["in_place"])))
-                blob = tip.blobs.get(item.path)
-                quiet(DeclarationInPlace(item), (*objects, blob) if blob else objects)
-            else:
-                groups.setdefault(tuple(map(text, json_list(answer["group"]))), []).append(key)
-        return tuple(tuple(group) for group in groups.values())
-
-    def _stored_follow(self, writer: style_reader.TicketWriter, results: FindingResults,
-                       inputs: Mapping[str, object], view: str, presence: Mapping[str, tuple[bool, ...]],
-                       tip: RepositoryTip, approved: Callable[[Path], bool]) -> dict[str, str]:
-        """Read one cache view for all candidates. Rust checks the observed inputs together."""
-        if not inputs:
-            return {}
-        requests = [{"id": key, "key": results.key(key, view),
-                     "fingerprint": input_identity((refill_findings.FINDING_RESULT_VERSION, identity)),
-                     "presence": presence.get(key, ())} for key, identity in inputs.items()]
-        rows = json_object(_decision(writer, "follow-cache", self._follow_outcomes_only, requests))
-        checks: list[dict[str, object]] = []
-        proofs: dict[str, str] = {}
-        for key, value in rows.items():
-            row = json_object(value)
-            proof = text(row["result"])
-            proofs[key] = proof
-            available = self._judgment_objects_available(tuple(map(text, json_list(row["objects"]))))
-            approvals = cast(list[tuple[str, bool]], row["approvals"])
-            answers = [(answer, approved(Path(path))) for path, answer in approvals] if available else []
-            check: dict[str, object] = {"id": key, "available": available, "approvals": answers,
-                                        "inputs": ["", ""], "witness": True}
-            if available and view == "follow_unchanged":
-                check["witness"] = self._read_ancestry(text(cast(object, json.loads(proof))), tip.commit)
-            if available and view == "follow_quiet":
-                quiet = cast(QuietFollowProof, self._decode_finding_proof(proof))
-                try:
-                    check["inputs"] = [quiet.site_inputs, self._quiet_follow_site_inputs(tip, quiet.explicit_paths, quiet.scope)]
-                except GitReadFailed:
-                    raise
-                except LedgerError:
-                    check["available"] = False
-            checks.append(check)
-        if not checks:
-            return {}
-        accepted = json_list(_decision(writer, "follow-reuse", checks))
-        return {key: proofs[key] for key in map(text, accepted)}
-
-    def _rust_maintained_follow(self, writer: style_reader.TicketWriter, finding_ids: tuple[str, ...],
-                                tip: RepositoryTip, approved: Callable[[Path], bool]) -> DeclarationReading:
-        self._refresh_site_rows()
-        results = self._finding_results()
-        versions = results.facts.source_versions()
-        revision = self.revision()
-        findings = {f.finding_id: f for f in self._requested_findings(finding_ids)}
-        built = {f.finding_id: f for f in self.held_findings(HeldFindingsInState("built"))}
-        catalog = input_identity(tuple((rule.rule_id, rule.blob, rule.judgment_identity, encode_proof(rule.reach))
-                                       for rule in self._catalog))
-        locale = self._search_locale()
-        summary = self._follow_outcomes_only
-        decisions: dict[Path, bool] = {}
-
-        def observe(path: Path) -> bool:
-            if path not in decisions:
-                decisions[path] = approved(path)
-            return decisions[path]
-
-        identities = {key: self._follow_identity(f, tip, catalog, locale) for key, f in findings.items()}
-        presence = {key: tuple(path in tip.blobs for path in self._file_rename_sources(f))
-                    for key, f in findings.items() if f.kind == "rename"}
-        results.prepare(finding_ids, "synced", self._judgment_objects_available)
-        built_inputs = {key: (encode_proof(f), locale) for key, f in built.items()}
-        cached_built = self._stored_follow(writer, results, built_inputs, "built", {}, tip, observe)
-        saved = self._stored_follow(writer, results, identities, "synced", presence, tip, observe)
-        outcomes: dict[str, DeclarationOutcome] = {}
-        portable = {key: self._unchanged_follow_identity(f, tip, identities[key][0], catalog, locale)
-                    for key, f in findings.items() if key not in saved}
-        if summary:
-            saved.update(self._stored_follow(writer, results, {key: identities[key] for key in portable},
-                                             "follow_outcome", presence, tip, observe))
-        for key, proof in saved.items():
-            finding = findings[key]
-            if summary:
-                if proof == "in_place":
-                    outcomes[key] = DeclarationInPlace(finding)
-                elif proof == "not_read":
-                    outcomes[key] = DeclarationNotRead(finding)
-                else:
-                    outcome = cast(DeclarationOutcome, self._decode_finding_proof(proof))
-                    outcomes[key] = _follow_outcome_summary(replace(outcome, finding=finding))
-                continue
-            outcome, evidence, anchor, metadata = cast(tuple[DeclarationOutcome, SiteEvidence,
-                FindingAnchor | NeedsJudgment, tuple[tuple[str, str], ...]], self._decode_finding_proof(proof))
-            outcomes[key] = outcome
-            self._follow_evidence[(finding, tip.commit)] = evidence
-            self._finding_anchors[finding] = anchor
-
-        sources: dict[tuple[bool, str], dict[str, object]] = {}
-        objects: dict[tuple[bool, str], tuple[str, ...]] = {}
-        details: dict[tuple[bool, str], dict[str, object]] = {}
-
-        def prepare(finding: HeldFinding, reads: dict[str, object], required: tuple[str, ...],
-                    searches: tuple[tuple[str, str], ...], *, endpoint: bool = False) -> None:
-            key = (endpoint, finding.finding_id)
-            details[key] = reads
-            objects[key] = required
-            sources[key] = {"source": {"finding": finding.finding_id, "ticket": finding.ticket, "rule_blob": finding.rule_blob,
-                "build_tickets": [finding.build_ticket.ticket] if isinstance(finding.build_ticket, BuildTicket) else [],
-                "built": endpoint, "rule": finding.rule}, "searches": searches,
-                "unchanged": reads.get("unchanged", False), "save_synced": reads.get("save_synced", True)}
-
-        def quick(result: DeclarationInPlace | DeclarationNotRead, required: tuple[str, ...]) -> None:
-            if not self._judgment_objects_available(required):
-                for oid in required:
-                    if not self._judgment_objects_available((oid,)):
-                        _ = _git_bytes(self.repo, "cat-file", "-p", oid)
-            outcomes[result.finding.finding_id] = result
-            prepare(result.finding, {"unchanged": isinstance(result, DeclarationInPlace), "save_synced": False,
-                                     "save_quiet": True, "approvals": [], "portable": False}, required, ())
-
-        pending = tuple(f for key, f in findings.items() if key not in outcomes)
-        if summary and pending:
-            unchanged = self._stored_follow(writer, results, {f.finding_id: portable[f.finding_id] for f in pending},
-                                            "follow_unchanged", presence, tip, observe)
-            for key in unchanged:
-                outcomes[key] = DeclarationInPlace(findings[key])
-            pending = tuple(f for f in pending if f.finding_id not in unchanged)
-            scoped = self._stored_follow(writer, results, {f.finding_id: portable[f.finding_id] for f in pending},
-                                         "follow_quiet", presence, tip, observe)
-            proofs = {key: cast(QuietFollowProof, self._decode_finding_proof(value)) for key, value in scoped.items()}
-            groups = self._rust_follow_groups(pending, tip, proofs, outcomes, quick, revision)
-            pending = tuple(findings[key] for group in groups for key in group)
-
-        endpoints: dict[str, object] = {}
-        if pending or built.keys() - cached_built.keys():
-            rows = self._rust_follow_rows(pending, tip.commit, revision, observe, endpoints=endpoints)
-            for finding, row in zip(pending, rows, strict=True):
-                key = finding.finding_id
-                reads = json_object(row["dependencies"])
-                outcome = _rust_declaration_outcome(finding, row)
-                outcomes[key] = _follow_outcome_summary(outcome) if summary else outcome
-                self._follow_evidence[(finding, tip.commit)] = _rust_site_evidence(row["site_evidence"])
-                required, searches = self._follow_dependencies(reads)
-                prepare(finding, reads, required, searches)
-            for key, value in endpoints.items():
-                if key not in cached_built:
-                    reads = json_object(value)
-                    required, searches = self._follow_dependencies(reads)
-                    prepare(built[key], reads, required, searches, endpoint=True)
-
-        if sources:
-            _ = self._judgment_objects_available(tuple(dict.fromkeys(oid for group in objects.values() for oid in group)))
-            for index, source in sources.items():
-                source["available"] = self._judgment_objects_available(objects[index])
-            # A missing blob prevents proof reuse. Other blobs still have valid declarations.
-        for endpoint in (False, True):
-            batch = [source for (is_endpoint, _), source in sources.items() if is_endpoint == endpoint]
-            if not batch:
-                continue
-            selected = json_object(_decision(writer, "follow-publication", batch))
-            for key, value in selected.items():
-                edges = tuple(tuple(map(text, json_list(edge))) for edge in json_list(value)) if value is not None else ()
-                links = cast(tuple[tuple[str, str, str], ...], edges)
-                reads = details[endpoint, key]
-                if endpoint:
-                    endpoints_read = tuple(_built_endpoint(json_object(item)) for item in json_list(reads["endpoints"]))
-                    rename = endpoints_read[0].rename if endpoints_read else NoItemRename()
-                    results.store(key, "built", built_inputs[key], endpoints_read, versions, links, objects[endpoint, key], (),
-                                  crate=tip.crate(built[key].path), old_name=rename.old if isinstance(rename, ItemRename) else "",
-                                  new_name=rename.new if isinstance(rename, ItemRename) else "",
-                                  owner=encode_proof(rename.scope) if isinstance(rename, ItemRename) else "")
-                    continue
-                finding = findings[key]
-                outcome = outcomes[key]
-                approvals = tuple((path, value) for path, value in cast(list[tuple[str, bool]], reads["approvals"]))
-                if reads["save_quiet"]:
-                    if reads["unchanged"]:
-                        results.store(key, "follow_unchanged", portable[key], tip.commit, versions,
-                                      (("held_findings", key, ""), ("tickets", finding.ticket, "")), objects[endpoint, key], ())
-                    else:
-                        kind = "in_place" if isinstance(outcome, DeclarationInPlace) else "not_read"
-                        results.store(key, "follow_outcome", identities[key], kind, versions, links, objects[endpoint, key], approvals)
-                    if reads["portable"]:
-                        scope_value = reads["scope"]
-                        scope = None
-                        if scope_value is not None:
-                            mode, path = map(text, json_list(scope_value))
-                            scope = (CellInputScope(mode), path)
-                        explicit = tuple(map(text, json_list(reads["explicit"])))
-                        ancestry = tuple(sorted(cast(dict[str, bool], reads["ancestry"]).items()))
-                        quiet = QuietFollowProof(tip.commit, isinstance(outcome, DeclarationInPlace), ancestry, explicit,
-                                                 scope, self._quiet_follow_site_inputs(tip, explicit, scope))
-                        results.store(key, "follow_quiet", portable[key], quiet, versions, links, objects[endpoint, key], approvals)
-                if reads["save_synced"]:
-                    metadata = tuple(sorted(cast(dict[str, str], reads["metadata"]).items()))
-                    results.store(key, "synced", identities[key],
-                                  (outcome, self._follow_evidence[(finding, tip.commit)], self._finding_anchors[finding], metadata),
-                                  versions, links, objects[endpoint, key], approvals, crate=tip.crate(finding.path))
-        self._flush_refill_writes()
-        return DeclarationReading(tip.commit, tuple(outcomes[key] for key in finding_ids))
-
-    def _follow_dependencies(self, reads: dict[str, object]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
-        required = set(map(text, json_list(reads["objects"])))
-        for commit in map(text, json_list(reads["trees"])):
-            required.add(self._tip_group(self._tip(commit)))
-        searches: set[tuple[str, str]] = set()
-        for commit, _ in cast(list[tuple[str, str]], reads.get("searches", [])):
-            domain = self._search_domain(commit, ("*.rs",))
-            required.add(domain.group)
-            searches.add((domain.group, commit))
-        return tuple(sorted(required)), tuple(sorted(searches))
 
     @contextmanager
     def _finding_sources(self) -> Generator[None]:
@@ -6570,7 +6199,6 @@ class Ledger:
                 self._follow_outcomes_only = False
                 self._follow_words = None
                 self._follow_source_facts = None
-                self._quiet_follow_inputs.clear()
                 self._clear_site_proofs()
                 self._site_maps.clear()
                 self._reader_blob_facts.clear()
@@ -6588,13 +6216,12 @@ class Ledger:
         ids = tuple(finding_ids)
         if self._ticket_snapshot_available():
             return retry_on_change(lambda: self._proposal_declarations(ids, self.synced_commit(), approved))
-        with self.on_demand_tip_facts(), self._finding_observation():
+        with self.on_demand_tip_facts():
             return self._declaration_reading(ids, self._synced_tip(), approved)
 
     def _rust_follow_rows(self, findings: tuple[HeldFinding, ...], at: str, revision: int | None,
                           approved: Callable[[Path], bool], *,
                           recheck: tuple[Path, ...] = (),
-                          endpoints: dict[str, object] | None = None,
                           changes: dict[str, object] | None = None) -> tuple[dict[str, object], ...]:
         ids = tuple(finding.finding_id for finding in findings)
         pins: dict[str, set[str]] = defaultdict(set)
@@ -6615,8 +6242,6 @@ class Ledger:
                 "operation": "follow", "ids": pending, "tip": at, "rules": str(rules),
                 "approvals": str(approvals), "outcomes_only": self._follow_outcomes_only, "revalidate": locked,
             }
-            if endpoints is not None:
-                request["maintain"] = True
             if source is not None:
                 request["source"] = {"transaction": source}
             try:
@@ -6626,8 +6251,6 @@ class Ledger:
                 raise LedgerError(str(error)) from error
             if reply.get("status") == "changed":
                 raise ChangedBeforeLock(text(reply["message"]))
-            if endpoints is not None:
-                endpoints.update(json_object(reply["built"]))
             if changes is not None:
                 for key in ("moves", "renames", "removals", "reservations", "changed", "renamed"):
                     changes[key] = reply[key]
@@ -6636,7 +6259,7 @@ class Ledger:
         try:
             reply = style_finding.follow_proofs(ids, self._catalog, pins, approved,
                                                 recheck=recheck, follow=follow,
-                                                scope="batch" if endpoints is not None or changes is not None else "rows",
+                                                scope="batch" if changes is not None else "rows",
                                                 changed=ChangedBeforeLock)
         except ChangedBeforeLock:
             raise
@@ -6717,8 +6340,7 @@ class Ledger:
                 if tip is None:
                     plan = self._proposal_declarations(ids, at, check, changes=changes if ticket_read else None)
                 else:
-                    with self._finding_observation():
-                        plan = self._declaration_reading(ids, tip, check)
+                    plan = self._declaration_reading(ids, tip, check)
             else:
                 plan, reading = reading, None
             validate(plan)

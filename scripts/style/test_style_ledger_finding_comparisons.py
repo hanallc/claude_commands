@@ -242,7 +242,7 @@ class FindingComparisons(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise, proves=("lookup-footprint", "save-footprint",
             "lookup-footprint-valid", "lookup-footprint-dependencies", "lookup-footprint-edges",
-            "lookup-footprint-paths", "decide-search-identity", "decide-search-maintain", "lookup-input", "save-input"))
+            "lookup-footprint-paths", "decide-search-identity", "decide-search-maintain", "save-input"))
 
     def test_follow(self) -> None:
         seed = self.ledger()
@@ -256,7 +256,7 @@ class FindingComparisons(LedgerTestCase):
             after = copy.named_held((identity,))
             return before, moved, after, self.follow_approved(copy, [identity])
 
-        self.compare_ticket_writers(seed, ("follow",), exercise, proves=("follow", "decide-follow-effects"))
+        self.compare_ticket_writers(seed, ("follow",), exercise, proves=("follow",))
 
     def test_active_follow(self) -> None:
         seed = self.ledger()
@@ -640,40 +640,19 @@ class FindingComparisons(LedgerTestCase):
         self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
             "save-footprint", "lookup-footprint", "lookup-footprint-objects", "lookup-footprint-valid"))
 
-    def test_summary(self) -> None:
-        seed, _, finding = self.site_fixture()
-        identity = finding.finding_id
-
-        def read(copy: ledger.Ledger) -> object:
-            with closing(sqlite3.connect(copy.database)) as db:
-                _ = style_reader.TicketWriter(db)
-                facts = refill_facts.RefillFacts(db, "store", "catalog")
-                results = refill_findings.FindingResults(facts, refill_findings.SearchIndex())
-
-                def load() -> object:
-                    return observed.stored_outcome(results, identity)
-
-                before = load()
-                with db:
-                    results.store(identity, "synced", (), (ledger.DeclarationInPlace(finding),),
-                                  facts.source_versions(), (), (), ())
-                return before, load()
-
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("save-footprint",))
-
     def test_reuse(self) -> None:
         seed = self.ledger()
         identity = self.renamed_parent(seed)
         tip = self.commit_tip(seed, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
 
         def exercise(copy: ledger.Ledger) -> object:
-            with copy.follow_outcomes():
+            # A selection effect reads the rows of its own open transaction.
+            with copy.follow_outcomes(), copy.selection_write(), copy.selection_effect():
                 first = copy.declaration_reading([identity], lambda _: True)
                 second = copy.declaration_reading([identity], lambda _: True)
                 return first, second, copy.follow_declarations([identity], tip, lambda _: True, reading=second)
 
-        self.compare_ticket_writers(seed, ("follow",), exercise, proves=(
-            "decide-follow-cache", "decide-follow-reuse", "decide-follow-publication"))
+        self.compare_ticket_writers(seed, ("follow",), exercise, proves=("decide-follow-effects",))
 
     def test_binding(self) -> None:
         source = "fn work() {\n    let old = 1;\n    consume(old);\n}\n"

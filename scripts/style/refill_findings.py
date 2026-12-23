@@ -120,14 +120,6 @@ class FindingResults:
     def key(self, finding: str, view: str) -> str:
         return json.dumps((self.facts.catalog, finding, view), separators=(",", ":"), ensure_ascii=False)
 
-    def prepare(self, findings: tuple[str, ...], view: str, available: Callable[[tuple[str, ...]], bool]) -> None:
-        """Verify the observation's required objects in one Git batch."""
-        rows = cast(list[tuple[str]], self.facts.connection.execute(
-            "SELECT DISTINCT objects.value FROM refill_findings f,json_each(f.objects) objects "
-            + "WHERE f.catalog=? AND f.view=? AND f.finding_id IN (SELECT value FROM json_each(?))",
-            (self.facts.catalog, view, json.dumps(findings))).fetchall())
-        _ = available(tuple(name for (name,) in rows))
-
     def prepare_footprints(self, available: Callable[[tuple[str, ...]], bool]) -> None:
         """Verify the source objects for the footprint observation together."""
         _ = available(tuple(cast(list[str], self.facts.rust("lookup-footprint-objects", self.facts.catalog))))
@@ -151,7 +143,6 @@ class FindingResults:
     def store(self, finding: str, view: str, identity: object, result: object,
               versions: tuple[tuple[str, int], ...], edges: tuple[tuple[str, str, str], ...],
               objects: tuple[str, ...], approvals: tuple[tuple[str, bool], ...], *,
-              crate: str = "", old_name: str = "", new_name: str = "", owner: str = "",
               footprint: tuple[str, ...] = ()) -> None:
         key = self.key(finding, view)
         encoded = encode_proof(result)
@@ -161,7 +152,7 @@ class FindingResults:
                 "consumer_key": key, "catalog": self.facts.catalog, "finding_id": finding, "view": view,
                 "input_identity": input_identity((FINDING_RESULT_VERSION, identity)), "dirty_version": 0,
                 "result": digest, "objects": json.dumps(objects), "approvals": json.dumps(approvals, ensure_ascii=False),
-                "crate": crate, "old_name": old_name, "new_name": new_name, "owner": owner,
+                "crate": "", "old_name": "", "new_name": "", "owner": "",
                 "footprint": json.dumps(footprint, ensure_ascii=False)}
             _ = self.facts.rust("save-footprint", {"versions": versions, "values": row, "edges": edges}, encoded)
         self.facts.publish(publish)

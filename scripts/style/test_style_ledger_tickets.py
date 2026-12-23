@@ -34,7 +34,7 @@ from dataclasses import replace
 from typing import cast, final, override
 from unittest import mock
 from scripts.style import _rule_request, approved_renames, rules
-from scripts.style import refill_facts, refill_findings, refill_inputs
+from scripts.style import refill_findings, refill_inputs
 from scripts.style import style_config
 from scripts.style import style_ledger
 from scripts.style import style_reader, style_sync
@@ -2361,22 +2361,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         replies: list[tuple[style_ledger.DeclarationOutcome, ...]] = []
 
         def exercise(copy: style_ledger.Ledger) -> object:
-            finding, = copy.named_held((identity,))
-            with closing(sqlite3.connect(copy.database)) as db:
-                _ = style_reader.TicketWriter(db)
-                facts = refill_facts.RefillFacts(db, "store", "catalog")
-                results = refill_findings.FindingResults(facts, refill_findings.SearchIndex())
-                for outcome, expected in ((style_ledger.DeclarationInPlace(finding), "in_place"),
-                                          (style_ledger.DeclarationNotRead(finding), "not_read")):
-                    with db:
-                        results.store(identity, "synced", (), (outcome,), facts.source_versions(), (), (), ())
-                        saved = observed.stored_outcome(results, identity)
-                        assert isinstance(saved, refill_findings.StoredFindingProof)
-                        self.assertEqual(saved.result, expected)
             with copy.follow_outcomes():
                 with self.assertRaisesRegex(style_ledger.LedgerError, "synced tip moved"):
                     _ = copy.follow_declarations([identity], self.initial_tip, lambda _: True)
-                # The first read commits refill facts before the write transaction starts.
                 reading = copy.declaration_reading([identity], lambda _: True)
                 self._check_writer_rollback(copy, "UPDATE ON held_findings", lambda: copy.follow_declarations(
                     [identity], reading.tip, lambda _: True, reading=reading))
@@ -2397,22 +2384,15 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         outside = self.commit_tip(ledger, {MOVED_FILE: PARENT.replace("Parent", "External")})
         renamed = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed"), MOVED_FILE: None})
         comparisons: list[list[style_ledger.DeclarationReading]] = []
-        refills: list[list[tuple[str, str, str]]] = []
 
         def exercise(copy: style_ledger.Ledger) -> object:
             comparisons.append([])
-            refills.append([])
-            with closing(sqlite3.connect(copy.database)) as cache:
-                for approved, expected in ((False, style_ledger.RenameAwaitingApproval),
-                                           (True, style_ledger.DeclarationRenamed)):
-                    reading = copy.declaration_reading([identity], lambda _: approved)
-                    self.assertIsInstance(reading.outcomes[0], expected)
-                    comparisons[-1].append(reading)
-                    rows = cast(list[tuple[str, str, str]], cache.execute(
-                        "SELECT result,objects,approvals FROM refill_findings WHERE finding_id=? AND view='synced'",
-                        (identity,)).fetchall())
-                    self.assertEqual(rows, [])
-                    self.assertEqual(copy.declaration_reading([identity], lambda _: approved), reading)
+            for approved, expected in ((False, style_ledger.RenameAwaitingApproval),
+                                       (True, style_ledger.DeclarationRenamed)):
+                reading = copy.declaration_reading([identity], lambda _: approved)
+                self.assertIsInstance(reading.outcomes[0], expected)
+                comparisons[-1].append(reading)
+                self.assertEqual(copy.declaration_reading([identity], lambda _: approved), reading)
             stale = style_next_adapter.StaleSelection
             context = style_next_adapter.EffectContext(copy, self.repo)
             observed = style_next_adapter.Observation(initial, renamed, None, {}, style_next_adapter.NoLedgerRevision())
@@ -2470,10 +2450,9 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertTrue(first)
             _ = self.follow_approved(copy, [identity])
             self.assertEqual(self.built_time(copy, identity), first)
-            return comparisons[-1], refills[-1]
+            return comparisons[-1]
 
         comparisons.clear()
-        refills.clear()
         self.compare_ticket_writers(ledger, ("follow",), exercise,
                                     proves=("follow",))
 
@@ -2489,10 +2468,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             result = copy.declaration_reading([identity], lambda _: True)
             self.assertIsInstance(result.outcomes[0], style_ledger.DeclarationRenamed)
             readings.append(result)
-            with closing(sqlite3.connect(copy.database)) as db:
-                saved = cast(tuple[int] | None, db.execute(
-                    "SELECT 1 FROM refill_findings WHERE finding_id=? AND view='synced'", (identity,)).fetchone())
-                self.assertIsNone(saved)
             return readings[-1]
 
         held_blob = blob.rename(self.root / "unrelated-blob")
@@ -2528,7 +2503,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return replies[-2:]
 
         self.compare_ticket_writers(seed, ("follow", "follow"), exercise,
-                                    proves=("follow", "decide-follow-effects"))
+                                    proves=("follow",))
         self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -4264,7 +4239,7 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
         finding, = ledger.named_held((identity,))
         with (mock.patch.object(style_config, "reader_protocol", return_value=1),
               closing(style_ledger.Ledger(self.repo, ledger.database)) as copy,
-              copy.git_operation("fixture"),
+              copy.selection_write(),
               mock.patch.object(style_ledger, "_rust_outside", return_value=style_ledger.NoOutsideEvidence()),
               self.assertRaisesRegex(style_ledger.LedgerError, "missing outside rename evidence")):
             _ = copy.finding_sites((finding,), tip)
@@ -4278,7 +4253,6 @@ with (patch.object(style_reader, "reader_binary", return_value=Path(os.environ["
             read = cast(Callable[..., object], getattr(copy, "_ticket_read"))
             for command, check in (
                     ("ticket-work", lambda: copy.check_ticket_pipeline("1002")),
-                    ("ticket-work", lambda: read("quiet_follow")),
                     ("checkpoint", lambda: read("files_naming"))):
                 with (mock.patch.object(style_reader, "reader_binary", return_value=self.root / "absent-reader"),
                       copy.git_operation("fixture"), self.assertRaises(style_ledger.GitReadFailed) as failure):

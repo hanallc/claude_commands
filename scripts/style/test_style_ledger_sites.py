@@ -598,18 +598,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         self.assertEqual({finding.finding_id: finding.path for finding in ledger.named_held(ids)},
                          {quiet: TWIN_FILE, moving: MOVED_FILE})
 
-    def test_follow_reads_a_stored_quiet_result_without_decoding_its_proof(self) -> None:
-        ledger = self.ledger()
-        _ = self.commit_tip(ledger, {PARENT_FILE: PARENT})
-        _, identities = self.judge_parent(ledger, ((1, PARENT.splitlines()[0]),))
-        reading = ledger.declaration_reading(identities, lambda _: True)
-        self.assertIsInstance(reading.outcomes[0], style_ledger.DeclarationInPlace)
-        reader = self.ledger()
-        with (reader.follow_outcomes(), mock.patch.object(reader, "_decode_finding_proof") as decode):
-            self.assertEqual(reader.declaration_reading(identities, lambda _: True), reading)
-        decode.assert_not_called()
-
-    def test_follow_reuses_an_unchanged_file_at_a_later_tip(self) -> None:
+    def test_follow_reads_the_same_outcome_until_the_file_moves(self) -> None:
         ledger = self.ledger()
         _ = self.commit_tip(ledger, {PARENT_FILE: PARENT})
         _, (identity,) = self.judge_parent(ledger, ((1, PARENT.splitlines()[0]),))
@@ -619,10 +608,8 @@ class StyleLedgerSitesTests(LedgerTestCase):
         self.assertIsInstance(first.outcomes[0], style_ledger.DeclarationInPlace)
         later = self.commit_tip(ledger, {"notes.md": "Unrelated change.\n"})
         reader = self.ledger()
-        with (reader.follow_outcomes(),
-              mock.patch.object(reader, "_rust_follow_rows") as sources):
+        with reader.follow_outcomes():
             second = reader.declaration_reading(ids, lambda _: True)
-        sources.assert_not_called()
         self.assertEqual(second, style_ledger.DeclarationReading(later, first.outcomes))
         _ = self.commit_tip(ledger, {PARENT_FILE: None, MOVED_FILE: PARENT})
         with reader.follow_outcomes():
@@ -645,19 +632,14 @@ class StyleLedgerSitesTests(LedgerTestCase):
         # The original file stays absent. A new destination changes the earlier move result.
         _ = self.commit_tip(ledger, {"crates/alpha/src/extra.rs": move_source + "\n"})
         full = self.ledger()
-        with mock.patch.object(full, "_maintain_findings", False):
-            expected = full.declaration_reading(ids, lambda _: True)
+        expected = full.declaration_reading(ids, lambda _: True)
         changed = self.ledger()
-        with (changed.follow_outcomes(),
-              mock.patch.object(changed, "_compute_declaration_groups",
-                                wraps=getattr(changed, "_compute_declaration_groups")) as detailed):
+        with changed.follow_outcomes():
             actual = changed.declaration_reading(ids, lambda _: True)
         self.assertEqual(actual, expected)
         self.assertIsInstance(actual.outcomes[1], style_ledger.DeclaredInSeveralFiles)
-        detailed.assert_called_once()
-        self.assertEqual(detailed.call_args.args[0], (moving,))
 
-    def test_follow_reuses_a_quiet_result_until_its_explicit_input_changes(self) -> None:
+    def test_follow_in_place_result_matches_a_full_read_when_its_explicit_input_changes(self) -> None:
         ledger, rule, finding = self.site_fixture("modules", kind="restructure", tier="D", scope="crate",
                                                   keep_ticket_open=True)
         dependency = self.sources[1]
@@ -673,24 +655,18 @@ class StyleLedgerSitesTests(LedgerTestCase):
 
         tip = self.commit_tip(ledger, {"notes.md": "Unrelated change.\n"})
         reader = self.ledger()
-        with reader.follow_outcomes(), mock.patch.object(reader, "_compute_declaration_groups") as detailed:
+        with reader.follow_outcomes():
             same = reader.declaration_reading(ids, lambda _: True)
-        detailed.assert_not_called()
         self.assertEqual(same, style_ledger.DeclarationReading(tip, first.outcomes))
 
         _ = self.commit_tip(ledger, {dependency: original})
         full = self.ledger()
-        with mock.patch.object(full, "_maintain_findings", False):
-            expected = full.declaration_reading(ids, lambda _: True)
-        with (reader.follow_outcomes(),
-              mock.patch.object(reader, "_compute_declaration_groups",
-                                wraps=getattr(reader, "_compute_declaration_groups")) as detailed):
+        expected = full.declaration_reading(ids, lambda _: True)
+        with reader.follow_outcomes():
             actual = reader.declaration_reading(ids, lambda _: True)
-        detailed.assert_called_once()
-        self.assertEqual(detailed.call_args.args[0], ids)
         self.assertEqual(actual, expected)
 
-    def test_follow_reuses_an_unproved_owner_while_its_source_stays_the_same(self) -> None:
+    def test_follow_unproved_owner_matches_a_full_read_when_its_source_changes(self) -> None:
         source = "fn bad() {\n    let old = 791;\n    unknown::<T> fn hidden() {}\n}\n"
         ledger, _, finding = self.site_fixture(source=source)
         ids = (finding.finding_id,)
@@ -701,37 +677,28 @@ class StyleLedgerSitesTests(LedgerTestCase):
 
         tip = self.commit_tip(ledger, {"notes.md": "Unrelated change.\n"})
         reader = self.ledger()
-        with reader.follow_outcomes(), mock.patch.object(reader, "_compute_declaration_groups") as detailed:
+        with reader.follow_outcomes():
             same = reader.declaration_reading(ids, lambda _: True)
-        detailed.assert_not_called()
         self.assertEqual(same, style_ledger.DeclarationReading(tip, first.outcomes))
 
         _ = self.commit_tip(ledger, {PARENT_FILE: source.replace("    unknown::<T> fn hidden() {}\n", "")})
         full = self.ledger()
-        with mock.patch.object(full, "_maintain_findings", False):
-            expected = full.declaration_reading(ids, lambda _: True)
-        with (reader.follow_outcomes(),
-              mock.patch.object(reader, "_compute_declaration_groups",
-                                wraps=getattr(reader, "_compute_declaration_groups")) as detailed):
+        expected = full.declaration_reading(ids, lambda _: True)
+        with reader.follow_outcomes():
             actual = reader.declaration_reading(ids, lambda _: True)
-        detailed.assert_called_once()
         self.assertEqual(actual, expected)
 
-    def test_follow_reads_an_unavailable_anchor_each_time(self) -> None:
+    def test_follow_does_not_read_a_declaration_without_its_anchor_commit(self) -> None:
         ledger = self.ledger()
         _ = self.commit_tip(ledger, {PARENT_FILE: PARENT})
         _, identities = self.judge_parent(ledger, ((1, PARENT.splitlines()[0]),))
         with closing(sqlite3.connect(ledger.database)) as connection, connection:
             _ = connection.execute("UPDATE held_findings SET anchor_commit=? WHERE finding_id=?",
                                    ("f" * 40, identities[0]))
-        for _attempt in range(2):
-            reader = self.ledger()
-            with (reader.follow_outcomes(),
-                  mock.patch.object(reader, "_compute_declaration_groups",
-                                    wraps=getattr(reader, "_compute_declaration_groups")) as detailed):
-                result = reader.declaration_reading(identities, lambda _: True)
-            self.assertIsInstance(result.outcomes[0], style_ledger.DeclarationNotRead)
-            detailed.assert_called_once()
+        reader = self.ledger()
+        with reader.follow_outcomes():
+            result = reader.declaration_reading(identities, lambda _: True)
+        self.assertIsInstance(result.outcomes[0], style_ledger.DeclarationNotRead)
 
     def test_site_follow_rechecks_rows_under_lock_and_never_overwrites_new_text(self) -> None:
         ledger, _, finding = self.site_fixture()
@@ -1242,7 +1209,7 @@ class StyleLedgerSitesTests(LedgerTestCase):
         self.assertEqual((withdrawn.path, withdrawn.state),
                          (parent, style_ledger.Withdrawn(self.root / "decision.md", style_ledger.DeclarationGone(tip))))
 
-    def test_removing_a_companion_rename_source_invalidates_a_quiet_result(self) -> None:
+    def test_removing_a_companion_rename_source_changes_the_follow_outcome(self) -> None:
         ledger = self.ledger()
         source = "crates/alpha/src/quotas.rs"
         _ = self.commit_tip(ledger, {PARENT_FILE: PARENT, source: TWIN})
@@ -1254,10 +1221,6 @@ class StyleLedgerSitesTests(LedgerTestCase):
         with ledger.follow_outcomes():
             initial = ledger.declaration_reading(ids, lambda _: True)
         self.assertIsInstance(initial.outcomes[0], style_ledger.DeclarationInPlace)
-        with closing(sqlite3.connect(ledger.database)) as connection:
-            stored = cast(tuple[int] | None, connection.execute(
-                "SELECT 1 FROM refill_findings WHERE finding_id=? AND view='follow_unchanged'", ids).fetchone())
-        self.assertEqual(stored, (1,))
         tip = self.commit_tip(ledger, {source: None})
         reader = self.ledger()
         finding, = reader.named_held(ids)
@@ -1305,6 +1268,32 @@ class StyleLedgerSitesTests(LedgerTestCase):
         built, = self.follow_approved(ledger, [finding_id])
         self.assertEqual(type(built), style_ledger.DeclarationRenamed)
 
+    def test_a_raw_identifier_that_an_open_build_ticket_holds_is_kept(self) -> None:
+        ledger = self.ledger()
+        _ = self.commit_tip(ledger, {PARENT_FILE: "pub fn r#type() {}\n"})
+        rule, (finding_id,) = self.judge_parent(ledger, ((1, "pub fn r#type() {}"),), before="r#type", after="fresh")
+        ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "crates/alpha", [PARENT_FILE], [rule],
+                          proposal=str(self.root / "decision.md"), finding_ids=(finding_id,))
+        ledger.ticket_assign("1", "main")
+        _ = self.commit_tip(ledger, {PARENT_FILE: "pub fn fresh() {}\n"})
+        finding, = ledger.named_held((finding_id,))
+        self.assertEqual(self.follow_approved(ledger, [finding_id]), (style_ledger.KeptForOpenBuild(finding, "1"),))
+
+    def test_follow_refuses_a_missing_source_blob(self) -> None:
+        ledger = self.ledger()
+        finding_id = self.renamed_parent(ledger)
+        tip = self.commit_tip(ledger, {PARENT_FILE: PARENT.replace("Parent", "Renamed")})
+        oid = self.git("rev-parse", f"{tip}:{PARENT_FILE}")
+        blob = self.repo / self.git("rev-parse", "--git-path", f"objects/{oid[:2]}/{oid[2:]}")
+        before = self.held_rows(ledger.database)
+        hidden = blob.rename(self.root / "missing-blob")
+        try:
+            # The error names the blob that Git cannot read.
+            with self.assertRaisesRegex(style_ledger.LedgerError, oid):
+                _ = self.follow_approved(ledger, [finding_id])
+        finally:
+            _ = hidden.rename(blob)
+        self.assertEqual(self.held_rows(ledger.database), before)
 
     def test_a_filed_rename_whose_after_name_its_file_already_declared_is_left(self) -> None:
         ledger = self.ledger()

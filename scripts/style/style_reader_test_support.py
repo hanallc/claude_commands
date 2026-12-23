@@ -6,7 +6,7 @@ import subprocess
 import sys
 from typing import cast
 
-from scripts.style import refill_cells, refill_findings, refill_inputs, rules, style_ledger, style_reader
+from scripts.style import refill_cells, rules, style_ledger, style_reader
 
 
 def fixed_reader(root: Path, fixture: str, *, version: str = "", calls: Path | None = None) -> Path:
@@ -123,23 +123,6 @@ def repeated(ledger: style_ledger.Ledger, cells: tuple[style_ledger.Cell, ...], 
     result = ledger._ticket_coverage(history={"history": history, "query": {"repeated": base}})  # pyright: ignore[reportPrivateUsage]
     stale = tuple(cell for cell in cells if cell.state == "stale")
     return tuple(stale[i] for i in cast(list[int], result["repeated"]))
-
-
-def stored_outcome(results: refill_findings.FindingResults, identity: str) -> refill_findings.StoredFindingProof | refill_inputs.UnstoredFact:
-    fingerprint = refill_inputs.input_identity((refill_findings.FINDING_RESULT_VERSION, ()))
-    # The stored proofs use the original Python type names.
-    row = cast(tuple[str, str, str] | None, results.facts.connection.execute(
-        "SELECT CASE json_extract(r.result,'$.tuple[0].type') "
-        + "WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place' "
-        + "WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read' "
-        + "ELSE json_extract(r.result,'$.tuple[0]') END,f.objects,f.approvals "
-        + "FROM refill_findings f JOIN refill_finding_results r ON r.digest=f.result "
-        + "WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
-        (results.key(identity, "synced"), fingerprint)).fetchone())
-    if row is None:
-        return refill_inputs.UnstoredFact()
-    return refill_findings.StoredFindingProof(row[0], tuple(cast(list[str], json.loads(row[1]))),
-                                              tuple((p, a) for p, a in cast(list[tuple[str, bool]], json.loads(row[2]))))
 
 
 def _cell_key(cells: refill_cells.JudgmentCells, path: str) -> str:
