@@ -79,7 +79,7 @@ the record in the log. Before the sweep lists an idle entry, a Git check searche
 every folder level without following links. A dirty work tree, a stash, or a failed Git check keeps the entry.
 Every own commit must be reachable from the main branch of a named remote, or master if that remote has no main.
 For a file remote, use the source branch.
-Ignore a file remote if the folder under review contains its source or its common Git directory.
+Ignore a file remote if its source, Git directories or object stores depend on the folder under review.
 Git commands have a timeout and never fetch.
 Timed and manual cleanup use the same checks. The roots stay.
 Staff records each director's open run.
@@ -248,6 +248,7 @@ TASK_OPEN = "its task is open and it changed in the last 7 days"
 SMALL_IN_LIVE_SESSION = "under 1 GiB in a running session's folder"
 UNLISTED_REASONS = (RECENT, RECENT_WIDE, SMALL_IN_LIVE_SESSION, TASK_OPEN,
                     *(reason.value for reason in ended_work.WorkKeepReason if reason not in ended_work.FAULTS))
+LIST_COPY = "no record proves that the run of this List copy ended"
 UNREADABLE = "it cannot be read"
 PHASE_OPEN = "its phase is open"
 HOLDS_CLAIM = "it holds a file claim"
@@ -1607,9 +1608,13 @@ def repo_git_work(repo: Path, removal_folder: Path) -> GitWork:
     own_tags = {ref: oid for ref, oid in refs.items() if ref.startswith("refs/tags/")}
     source_objects: list[str] = []
     main: list[str] = []
-    boundary = removal_folder.resolve(strict=True)
     for remote in checked_git(repo, "remote").split("\n")[:-1]:
         url = checked_git(repo, "remote", "get-url", remote).rstrip("\n")
+        storage = scratch.remote_storage(removal_folder, repo, remote, url, time.monotonic() + GIT_TIMEOUT_SECONDS)
+        if isinstance(storage, scratch.RemoteInsideRemovalTree):
+            continue
+        if isinstance(storage, scratch.RemoteStorageUnproven):
+            return GitWork.UNREADABLE
         source = local_git_source(repo, url)
         if isinstance(source, RemoteHistory):
             if tip := main_tip(refs, f"refs/remotes/{remote}/"):
@@ -1625,16 +1630,15 @@ def repo_git_work(repo: Path, removal_folder: Path) -> GitWork:
             clone = repo.resolve()
             if source.is_relative_to(clone) or clone.is_relative_to(source):
                 return GitWork.UNREADABLE
+            storage = scratch.remote_storage(removal_folder, repo, remote, str(source.absolute()),
+                                             time.monotonic() + GIT_TIMEOUT_SECONDS)
+            if isinstance(storage, scratch.RemoteInsideRemovalTree):
+                continue
+        if storage is not scratch.RemoteStorage.INDEPENDENT:
+            return GitWork.UNREADABLE
         source = source.resolve(strict=True)
-        if source.is_relative_to(boundary):
-            continue
         if checked_git(source, "rev-parse", "--show-prefix").strip():
             return GitWork.UNREADABLE
-        common = checked_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").removesuffix("\n")
-        if not os.path.isabs(common):
-            return GitWork.UNREADABLE
-        if Path(common).resolve(strict=True).is_relative_to(boundary):
-            continue
         source_refs = git_refs(source, "refs/heads/main", "refs/heads/master", "refs/tags/")
         if tip := main_tip(source_refs, "refs/heads/"):
             main.append(tip)
@@ -2087,6 +2091,9 @@ def judge_entries(roots: Roots, now: float, proc: str, *,
                 continue
             if entry.path in recorded:
                 continue
+            if scratch.LIST_COPY_NAME.fullmatch(entry.name):
+                yield KeptEntry(entry.path, LIST_COPY)
+                continue
             reason = owner_reason(entry, root, roots, temp_live,
                                   record=pane_use.record if isinstance(pane_use, PaneRunUse) else pane_use,
                                   scratch_settings=scratch_settings)
@@ -2296,6 +2303,8 @@ def remove_run_data(entry: RetiredRun | EndedWorkFolder | EndedScratch, now: flo
 
     def recheck(tree: build_folders.CheckedRemovalTree) -> None:
         nonlocal current_size
+        if reason := scratch.borrower_reason(path):
+            raise ValueError(reason)
         if isinstance(entry, EndedScratch):
             entries = judge_entries(default_roots(), now, proc, scope=entry,
                                     ignored_self_fds=frozenset(tree.child_lease_fds))

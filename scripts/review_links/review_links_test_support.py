@@ -287,7 +287,7 @@ print("SENT: recorded by the fixture")
 
     def send_notice(recipient: str, sender: str, message: str, *, key: str = "",
                     recipient_key: str = "", purpose: Literal["console words", "alert"] = "console words"
-                    ) -> Literal["skipped", "pending", "kept"] | None:
+                    ) -> change_page.DeliveryUnconfirmed | Literal["skipped", "pending", "kept"] | None:
         try:
             return _SEND_REVIEW_MESSAGE(recipient, sender, message, key=key, recipient_key=recipient_key, purpose=purpose)
         finally:
@@ -458,6 +458,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 _ = path.write_text(text, encoding="utf-8")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {
             "CONF_DIR": str(configuration), "USER_ZONE": "America/New_York",
+            "REVIEW_LINKS_ROOT": str(self.root),
             "MODELS_CONFIG_FILE": str(configuration / "models.conf"),
             "SHOWRUNNER_STATE_DIR": str(temporary / "investigations-state"),
             "CHANGE_REVIEW_DIR": str(temporary / "change-reviews"),
@@ -2037,7 +2038,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
             return
         self.assertEqual(log, source[1])
         current = list_records.load(note.keeper, note.identity)
-        self.assertEqual(current.log[-1].what, replace(note.feedback(), state='sent'))
+        sent = note.feedback()
+        self.assertEqual(current.log[-1].what, replace(
+            sent, state='sent', confirmed_recipients=(sent.recipient_id(note.keeper),)))
         if isinstance(listed, list_records.ListItem):
             self.assertEqual(replace(current, updated=listed.updated, log=current.log[:-1]), listed)
 

@@ -4566,6 +4566,12 @@ def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, cost
 SPENDING_ALERT = 21
 
 
+def _limit_notice(event: LimitEvent, applies: str) -> str:
+    """Write the notice. The message names the period, and the Alerts page names the end of the period."""
+    return (f"The AWS spending guard refused new work. The {event.period} limit {applies}. "
+            + f"Drain the target. Estimate ${event.estimate_usd:.2f}. Limit ${event.limit_usd:.2f}.")
+
+
 def send_limit_event(event: LimitEvent) -> bool:
     """Use the existing message interface after persisting the event identity."""
     from scripts.alerts import switch
@@ -4573,10 +4579,9 @@ def send_limit_event(event: LimitEvent) -> bool:
     from scripts.production import duty_alert
 
     _, _, period_key = event.event_id.partition(":")
-    notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
-              + f"Drain the target. Estimate ${event.estimate_usd:.2f}. Limit ${event.limit_usd:.2f}.")
+    notice = _limit_notice(event, f"for {period_key} applies")
     if not switch.allowed(SPENDING_ALERT):
-        record_limit_alert(event, notice)
+        record_limit_alert(event)
         return True
     try:
         recipient = duty_alert.recipient(duty_alert.parse("notification_recipient", event.recipient))
@@ -4593,7 +4598,7 @@ def send_limit_event(event: LimitEvent) -> bool:
         delivered = (isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"
                      and outcome.header.detail.startswith("durable acceptance. "))
     if delivered:
-        record_limit_alert(replace(event, recipient=recipient.address), notice)
+        record_limit_alert(replace(event, recipient=recipient.address))
     return delivered
 
 
@@ -4610,7 +4615,7 @@ class _SpendingAlertReplacementRefused(Exception):
     """The alert period ended or an active monthly alert has priority."""
 
 
-def record_limit_alert(event: LimitEvent, notice: str) -> None:
+def record_limit_alert(event: LimitEvent) -> None:
     """Show the spending limit as active on the Alerts page until its period ends."""
     from scripts.alerts import active
     from scripts.lib import machines
@@ -4629,7 +4634,7 @@ def record_limit_alert(event: LimitEvent, notice: str) -> None:
         number = SPENDING_ALERT
         record = active.ActiveAlert(
             happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd:.2f} of ${event.limit_usd:.2f}.",
-            since=event.at, action=action, notice=notice,
+            since=event.at, action=action, notice=_limit_notice(event, f"applies until {active.time_mark(until)}"),
             sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
             until=until)
 
