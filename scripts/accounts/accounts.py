@@ -5153,13 +5153,13 @@ def restart_workers(restart: Mapping[staff.StaffId, str], target: str, *, why: s
     workers = [row for row in rows if row.kind == "worker"]
     sessions = [row for row in rows if row.kind != "worker"]
     with _worker_moves_run():
-        outcomes = _move_in_parallel(workers, move)
+        outcomes = move_in_parallel(workers, move)
         # Session moves use the caller's lock and reporting context.
         outcomes += [move(row) for row in sessions]
     return dict(zip((row.id for row in (*workers, *sessions)), outcomes, strict=True))
 
 
-def _move_in_parallel[Outcome](workers: list[staff.StaffRow], move: Callable[[staff.StaffRow], Outcome]) -> list[Outcome]:
+def move_in_parallel[Outcome](workers: list[staff.StaffRow], move: Callable[[staff.StaffRow], Outcome]) -> list[Outcome]:
     if len(workers) < 2:
         return [move(row) for row in workers]
     with ThreadPoolExecutor(max_workers=conf.read("shutdown").whole("restart.start_parallel")) as pool:
@@ -5370,7 +5370,7 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
             # Session moves and test roles use the caller's lock and reporting context.
             workers = [row for row in pending_rows if row.kind == "worker"]
             if len(workers) > 1:
-                for row, (destination_label, outcome) in zip(workers, _move_in_parallel(workers, move), strict=True):
+                for row, (destination_label, outcome) in zip(workers, move_in_parallel(workers, move), strict=True):
                     attempted[row.id], results[row.id] = destination_label, outcome
                 pending_rows = [row for row in pending_rows if row.kind != "worker"]
             for row in pending_rows:

@@ -12,7 +12,7 @@ from contextvars import copy_context
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from typing import cast, override
 from unittest.mock import patch
 
@@ -21,6 +21,7 @@ from scripts.agents import detached_runs, member_launch, set_model, stop_results
 from scripts.agents.test_set_model import OPUS_ID, SetModelTests
 from scripts.direct import progress_history
 from scripts.herdr import herdr, pane_reader, pass_notices, turn_end, worker_panes
+from scripts.lib import models_registry
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import write_registry
@@ -134,6 +135,20 @@ class WorkerSwitchCommandTests(unittest.TestCase):
               patch.object(world, "submit_opening_prompt", side_effect=claude_prompt)):
             yield
 
+    @contextmanager
+    def codex_refuses(self) -> Generator[None]:
+        """Start each Claude session, and no Codex session."""
+        launch = cast(Callable[..., herdr.AgentLaunched], herdr.launch_prepared_agent)
+
+        def start(name: str, destination: herdr.ProfileSwitchPaneLaunch, prepared: herdr.PreparedAgentEnvironment,
+                  kind: str, *arguments: object, **options: object) -> herdr.AgentLaunched:
+            if kind == "codex":
+                return herdr.AgentLaunched(destination.pane, herdr.AgentNotStarted("Fixture agent did not start."))
+            return launch(name, destination, prepared, kind, *arguments, **options)
+
+        with patch.object(herdr, "launch_prepared_agent", side_effect=start):
+            yield
+
     def move(self, row: staff.StaffRow, family: staff.NativeFamily, request: str) -> set_model.ProfileMoveResult:
         scope = moves.ProfileMoveScope("worker", row.id)
         target = moves.ProfileMoveTarget("opus" if family == "claude" else "gpt-test", "high")
@@ -245,6 +260,106 @@ class WorkerSwitchCommandTests(unittest.TestCase):
         runs.assert_called_once_with(self.fixture.run_dir / detached_runs.DETACHED_RUNS_DIR, source.id)
         self.assertIn("Detached run gate-1 remains live.\nContinue this task.", self.prompts[0])
 
+    def role_workers(self) -> dict[str, staff.StaffRow]:
+        """Give the director a running worker on each program, one without a task and one with its own setting."""
+        rows: dict[str, staff.StaffRow] = {}
+        state = self.fixture.run_dir / "progress_history_state.json"
+        passes: dict[str, object] = {}
+        cases: tuple[tuple[str, staff.NativeFamily, str], ...] = (("free", "claude", "completed"), ("writer", "claude", "active"),
+            ("coder", "codex", "active"), ("own", "claude", "active"))
+        for name, family, status in cases:
+            row = self.fixture.worker(name, family=family)
+            self.fixture.dispatch(row, status=status)
+            passes.update(cast(dict[str, dict[str, object]], json.loads(state.read_text()))["pass"])
+            rows[name] = staff.set_home(row.id, staff.SessionHome(
+                self.fixture.account_home("claude1" if family == "claude" else "codex1")))
+        saved = cast(dict[str, object], json.loads(state.read_text()))
+        _ = state.write_text(json.dumps({**saved, "pass": passes}))
+        _ = write_registry(self.registry, {"roles": {
+            "worker.implement": "claude:opus:high, codex:gpt-test:high", f"worker.{rows['own'].id}": "claude:opus:high"}}, update=True)
+        at = datetime.now(timezone.utc).isoformat()
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Fixture pool.", at))
+        role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude1", "Fixture pool.", at))
+        return rows
+
+    def save_role(self, model: str, account: str, request: str) -> tuple[list[str], set_model.ProfileMoveResult]:
+        scope, target = moves.ProfileMoveScope("impl"), moves.ProfileMoveTarget(model, "high", account)
+        preview = accounts.preview_move(scope, target, request, pilot=True)
+        self.assertTrue(preview["eligible"], preview)
+        return ([member["member"] for member in preview.get("members", [])],
+                accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True))
+
+    def check_role_save(self, model: str, account: str, moved: str, restarted: str) -> None:
+        rows = self.role_workers()
+        line = progress_history.dispatch_delivery(worker_panes.worker_pass(rows[moved], self.fixture.run_dir)).line
+        with (self.connected(rows[moved]), patch.object(accounts, "restart_workers", return_value={}) as restarts):
+            named, result = self.save_role(model, account, "role-save")
+        statuses = {member["member"]: member["status"] for member in result.report.get("members", [])}
+        self.assertEqual((sorted(named), statuses.get(moved)), (sorted((moved, restarted)), "confirmed"), result.report)
+        self.assertEqual(list(cast(dict[staff.StaffId, str], restarts.call_args.args[0])), [rows[restarted].id])
+        current = self.current(rows[moved])
+        self.assertEqual(models_registry.member_family(current), "codex" if account == "codex1" else "claude")
+        passed = worker_panes.worker_pass(current, self.fixture.run_dir)
+        self.assertEqual((passed["status"], passed["submitted_worker_thread"]), ("active", current.current_session))
+        self.assertEqual([prompt.count(line) for prompt in self.prompts], [1])
+        self.assertNotIn(f"worker.{current.id}=", self.registry.read_text())
+        for name in ("free", "own"):
+            self.assertEqual(self.current(rows[name]).current_session, rows[name].current_session, name)
+
+    def test_a_role_save_to_codex_changes_each_running_claude_worker(self) -> None:
+        self.check_role_save("gpt-test", "codex1", "writer", "coder")
+
+    def test_a_role_save_to_claude_changes_each_running_codex_worker(self) -> None:
+        self.check_role_save("opus", "claude1", "coder", "writer")
+
+    def test_a_failed_change_at_a_role_save_keeps_the_task_and_the_old_setting(self) -> None:
+        rows = self.role_workers()
+        source = rows["writer"]
+        with self.connected(source), self.codex_refuses(), patch.object(accounts, "restart_workers", return_value={}):
+            _, result = self.save_role("gpt-test", "codex1", "failed-role-save")
+        statuses = {member["member"]: member["status"] for member in result.report.get("members", [])}
+        self.assertEqual(statuses["writer"], "rolled back", result.report)
+        current = self.current(source)
+        self.assertEqual(current.current_session, source.current_session)
+        self.assertEqual(self.task(current)["status"], "active")
+        self.assertIn(f"worker.{source.id}=claude:opus:high", self.registry.read_text())
+
+    def test_a_task_that_ends_before_the_change_leaves_the_worker(self) -> None:
+        rows = self.role_workers()
+
+        def select(_prepared: object) -> None:
+            self.end_task(rows["writer"])
+
+        with (patch.object(accounts, "restart_workers", return_value={}), patch.object(stop_resume, "switch_profile") as switch,
+              patch.object(set_model, "_select_account_of_role", side_effect=select)):
+            named, result = self.save_role("gpt-test", "codex1", "ended-task")
+        self.assertIn("writer", named)
+        self.assertEqual({member["member"]: member["status"] for member in result.report.get("members", [])}["writer"], "scheduled")
+        switch.assert_not_called()
+
+    def end_task(self, row: staff.StaffRow) -> None:
+        state = self.fixture.run_dir / "progress_history_state.json"
+        saved = cast(dict[str, dict[str, dict[str, object]]], json.loads(state.read_text()))
+        saved["pass"][row.name]["status"] = "completed"
+        _ = state.write_text(json.dumps(saved))
+
+    def test_a_role_save_changes_its_workers_at_the_same_time(self) -> None:
+        rows = self.role_workers()
+        _ = self.registry.write_text(self.registry.read_text().replace(f"worker.{rows['own'].id}=claude:opus:high", ""))
+        both = Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+
+        def switch(row: staff.StaffRow, *_values: object, **_options: object) -> stop_resume.ProfileSwitchResult:
+            _ = both.wait()
+            if row.id == rows["own"].id:
+                raise ValueError("The record is not readable.")
+            return stop_resume.ProfileSwitchConfirmed(row)
+
+        with (patch.object(accounts, "restart_workers", return_value={}),
+              patch.object(stop_resume, "switch_profile", side_effect=switch)):
+            _, result = self.save_role("gpt-test", "codex1", "parallel")
+        found = {member["member"]: (member["status"], member["reason"]) for member in result.report.get("members", [])}
+        self.assertEqual((found["writer"][0], found["own"]), ("confirmed", ("pending", "The record is not readable.")))
+
     def test_a_restore_after_a_pause_changes_the_program_and_keeps_the_task(self) -> None:
         source = self.worker("claude")
         line = progress_history.dispatch_delivery(worker_panes.worker_pass(source, self.fixture.run_dir)).line
@@ -289,15 +404,7 @@ class WorkerSwitchCommandTests(unittest.TestCase):
     def test_a_failed_start_puts_the_old_session_back_on_its_task(self) -> None:
         source = self.worker("claude")
         with self.connected(source):
-            launch = cast(Callable[..., herdr.AgentLaunched], herdr.launch_prepared_agent)
-
-            def refuse_codex(name: str, destination: herdr.ProfileSwitchPaneLaunch, prepared: herdr.PreparedAgentEnvironment,
-                             kind: str, *arguments: object, **options: object) -> herdr.AgentLaunched:
-                if kind == "codex":
-                    return herdr.AgentLaunched(destination.pane, herdr.AgentNotStarted("Fixture agent did not start."))
-                return launch(name, destination, prepared, kind, *arguments, **options)
-
-            with patch.object(herdr, "launch_prepared_agent", side_effect=refuse_codex):
+            with self.codex_refuses():
                 result = self.move(source, "codex", "failed-start")
         self.assertEqual(result.report.get("status"), "rolled back", result.report)
         self.assertEqual(self.current(source).current_session, source.current_session)

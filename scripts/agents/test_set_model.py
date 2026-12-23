@@ -1603,9 +1603,7 @@ unit.director=flex
               patch.object(set_model, "_profile_account_proof", return_value=set_model.SessionResult(
                   set_model.SessionState.CONFIRMED, account="codex2"))):
             preview = accounts.preview_move(scope, target, request, pilot=True)
-            self.assertEqual([call.args[1:] for call in selected.call_args_list],
-                             [("codex2", {writer.id}), ("claude1", {writer.id})])
-            self.assertEqual(preview.get("next_task"), ["writer"])
+            self.assertEqual([call.args[1:] for call in selected.call_args_list], [("codex2", {writer.id})])
             result = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True)
         self.assertEqual(order, ["workers:codex2:none", "moved"])
         self.assertEqual([(item["member"], item["status"]) for item in result.report.get("members", [])],

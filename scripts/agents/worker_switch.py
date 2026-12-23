@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
+from functools import cache
 from pathlib import Path
 
 from scripts.agents import detached_runs
@@ -82,6 +83,23 @@ def saves_setting_only(row: staff.StaffRow, record: staff.StaffSnapshot) -> bool
     """A live worker with no open task changes its program at its next assignment."""
     return row.kind == "worker" and isinstance(
         open_task(row, worker_panes.worker_run(row, record=record), record), NoOpenWorkerTask)
+
+
+def with_open_task(rows: list[staff.StaffRow], record: staff.StaffSnapshot) -> list[staff.StaffRow]:
+    """Select the workers that have an open task. One scan of the runs serves all of them."""
+    if not rows:
+        return []
+    read = cache(worker_panes.run_state)
+    scanned = worker_panes.parent_run_index(record, read=read)
+
+    def has_task(row: staff.StaffRow) -> bool:
+        try:
+            run = worker_panes.worker_run(row, record=record, read=read, scanned=scanned)
+            return not isinstance(open_task(row, run, record), NoOpenWorkerTask)
+        except (OSError, ValueError, staff.StaffRefused):
+            return False
+
+    return [row for row in rows if has_task(row)]
 
 
 def settle_finished_task(source: staff.StaffRow, run: Path, record: staff.StaffSnapshot) -> None:

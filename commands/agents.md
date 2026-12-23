@@ -177,7 +177,8 @@ Add `--account ACCOUNT` to move the member to that account. Without it, the acco
 Use `agents set-model units --member STAFF_ID --remove-override` to remove the override of a live or test unit.
 The member then takes the role default and its program. The command reports the inherited profile.
 
-A producer, showrunner or unit director can change between Claude and Codex. A live worker keeps its program.
+A producer, showrunner, unit director or worker can change between Claude and Codex.
+A worker keeps its open task. A worker with no open task changes at its next task.
 The change does not wait for the end of a turn.
 A new conversation starts, reads the old one and continues its work. The staff ID, run, worktree and workers stay.
 If the new session cannot start, the old session returns with its old model.

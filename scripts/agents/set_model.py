@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from contextlib import AbstractContextManager
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum, StrEnum
@@ -1117,6 +1117,8 @@ def _role_preview_id(role: Role, target: ProfileMoveTarget, request_id: str) -> 
 def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, request_id: str, *,
                        scheduled: bool = False) -> PreparedRoleMove:
     """Name each live session that restarts when the role default changes."""
+    from scripts.agents import worker_switch
+
     role, _ = _profile_role(scope.role)
     configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
     settings = models_registry.requested_model(target.model, target.effort, configuration)
@@ -1124,11 +1126,9 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
     owner = owners[0]
     actual = models_registry.resolve_owned_profile(owner, configuration).settings
     record = staff.initial_snapshot()
-    account, current, reason, other = target.account, "", "", ""
+    account, current, reason = target.account, "", ""
     try:
         role_accounts = accounts.read_authoritative_role_map()
-        if role.kind == "worker":
-            other = accounts.role_accounts(role_accounts)["workers"].get("claude" if settings.kind == "codex" else "codex", "")
         try:
             current = accounts.profile_preview_account(role_accounts, settings.kind, _role_group(role),
                                                        claude_worker=role.kind == "worker").label
@@ -1151,13 +1151,13 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
     inherits = frozenset(row.id for row in rows)
     if role.kind == "worker":
         # A new account moves all workers. The same account restarts only the workers of this role.
-        rows = [row for row in accounts.workers_to_restart(record, account, inherits)
-                if account != current or row.id in inherits] if account else []
+        # A worker of this role changes its program now only if it has an open task.
+        other = [row for row in rows if models_registry.member_family(row) not in ("assigned", settings.kind)]
+        switched = worker_switch.with_open_task(other, record) if account else []
+        restarted = accounts.workers_to_restart(record, account, inherits) if account else ()
+        rows = [*(row for row in restarted if (account != current or row.id in inherits) and row not in switched), *switched]
     preview["members"] = [_role_member_preview(row, preview, record, configuration, inherits=row.id in inherits)
                           for row in rows]
-    if other:
-        # A worker in work on the other program keeps it until its next task.
-        preview["next_task"] = [row.name for row in accounts.workers_to_restart(record, other, inherits) if row.id in inherits]
     return PreparedRoleMove(preview, role, settings, configuration, record, current)
 
 
@@ -1271,7 +1271,7 @@ def _role_rollback_rows(prepared: PreparedRoleMove, waiting: list[ProfileMemberR
     rows: dict[str, ProfileRowRollback] = {}
     for member in waiting:
         row = prepared.record.by_id(staff.StaffId(member["owner"]))
-        if row is None or prepared.role.kind == "worker" or not _profile_family_changes(member):
+        if row is None or not _profile_family_changes(member):
             continue
         before = settings_from_profile(member["actual_profile"])
         owner = models_registry.resolve_profile_owner(base_kind(row.kind), row.id, prepared.record)
@@ -1346,9 +1346,33 @@ def _restart_role_members(prepared: PreparedRoleMove, waiting: list[ProfileMembe
     for row in rows.values():
         if not _record_restart(row, results[row.id], outcomes.get(row.id)) and row.id not in progress["restarted"]:
             progress["restarted"].append(row.id)
-    for row in switched:
-        results[row.id] = _switch_role_member(prepared, row, results[row.id], operation, progress["rollback_rows"][row.id])
+
+    def switch(row: staff.StaffRow) -> ProfileMemberResult:
+        return _switch_role_member(prepared, row, results[row.id], operation, progress["rollback_rows"][row.id])
+
+    if prepared.role.kind == "worker":
+        results.update((member["owner"], member) for member in accounts.move_in_parallel(
+            switched, partial(_switch_role_worker, switch, results, operation)))
+    else:
+        results.update((row.id, switch(row)) for row in switched)
     return list(results.values())
+
+
+def _switch_role_worker(switch: Callable[[staff.StaffRow], ProfileMemberResult], results: Mapping[str, ProfileMemberResult],
+                        operation: str, row: staff.StaffRow) -> ProfileMemberResult:
+    """Change the program of one worker, unless its task ended before the change started."""
+    from scripts.agents import stop_resume, worker_switch
+
+    result = results[row.id]
+    try:
+        if (isinstance(moves.read_member_move_claims(row.id).admitted, moves.NoAdmittedMemberMove)
+                and worker_switch.saves_setting_only(row, staff.authority_snapshot())
+                and not stop_resume.profile_switch_is_terminal(row, operation)):
+            result["status"], result["reason"] = "scheduled", ""
+            return result
+        return switch(row)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        return _profile_switch_outcome(result, stop_resume.ProfileSwitchPending(str(error)))
 
 
 def _select_workers_account(family: staff.NativeFamily, account: str, why: str) -> None:
@@ -1411,8 +1435,9 @@ def _switch_role_member(prepared: PreparedRoleMove, row: staff.StaffRow, result:
 
     before, settings = settings_from_profile(result["actual_profile"]), prepared.settings
     account = result["account"]
-    # The Codex account of all workers stays, so another Codex account belongs to this session only.
-    selected = ProfileMoveTarget(account=account if settings.kind == "codex" and account != prepared.current_account else "")
+    # A producer does not change the Codex account of the workers, so another Codex account belongs to this session only.
+    own_account = row.kind != "worker" and settings.kind == "codex" and account != prepared.current_account
+    selected = ProfileMoveTarget(account=account if own_account else "")
 
     def verify_profile() -> None:
         member = models_registry.resolve_profile_owner(base_kind(row.kind), row.id, staff.authority_snapshot())

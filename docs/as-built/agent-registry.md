@@ -439,11 +439,11 @@ The next designer or reviewer job uses the selected profile.
 An active job keeps its launch profile.
 
 `agents set-model ROLE MODEL [EFFORT] --member NAME [--account ACCOUNT]` moves one member at once.
-A live producer, showrunner or unit director can move between Claude and Codex through the [program change](shutdown-and-restart.md#program-change).
-A live worker keeps its program. Only test members can schedule a move.
+A live producer, showrunner, unit director or worker can move between Claude and Codex through the [program change](shutdown-and-restart.md#program-change).
+A worker keeps its open task. A worker with no open task changes at its next task.
+Only a role or a test member can schedule a move.
 Without `--account`, the member uses the account of its role. For Codex, this is the workers account.
-`--member NAME --remove-override` gives the member the role default. If the default has the other program, a producer, showrunner or unit director moves to it.
-A live worker takes the role model for its current program.
+`--member NAME --remove-override` gives the member the role default. If the default has the other program, the member moves to it.
 
 `--dry-run` prints a preview without changes.
 With `--remove-override`, it also says when a new conversation starts.
