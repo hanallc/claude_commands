@@ -403,7 +403,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(len(recovered), 1)
             self.assertIn("Not sent to morty.", list_page.render(self.root).decode())
             list_page.recover_notices(self.root, startup=True)
-            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit] * 5 + [None])
+            self.assertEqual([call.kwargs["timeout"] for call in wire.call_args_list], [limit] * 6)
             self.assertEqual(wire.call_args_list[-1].args, wire.call_args_list[0].args)
             alert.assert_called_once()
             for item in (first, second):

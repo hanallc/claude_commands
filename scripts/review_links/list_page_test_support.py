@@ -311,6 +311,7 @@ class ListPageFixture(unittest.TestCase):
         config = cls.browser_root / "config"
         config.mkdir()
         _ = write_config_fixture(config / "the_list.conf", "series_run_limit=730\nmax_tags=3\n")
+        _ = write_config_fixture(config / "send.conf")
         _ = write_config_fixture(config / "production.conf", "# whole: 20..\nquestion_title_max_chars=100\n")
         write_workflow_fixture(config)
         _ = (config / "statusline.conf").write_text(
