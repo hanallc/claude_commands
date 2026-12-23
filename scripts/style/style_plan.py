@@ -1375,9 +1375,23 @@ def approved_ticket(
     return ApprovedTicket(findings, reservation.moves, reservation.editable_paths)
 
 
+@contextmanager
+def _publication_command(repo: Path) -> Generator[style_ledger.Ledger]:
+    """Open the ticket reader before the command takes a publication lock."""
+    if style_config.ticket_source() is style_config.ReaderSource.PYTHON:
+        with style_ledger.open_ledger(repo) as ledger:
+            yield ledger
+        return
+    try:
+        with _rule_request.session(), style_ledger.open_ledger(repo) as ledger:
+            yield ledger
+    except style_reader.ReaderError as error:
+        raise style_ledger.CheckCouldNotRun(str(error)) from error
+
+
 def widen(repo: Path, ticket_id: str, paths: tuple[str, ...], reason: str, by: str, *, session_dir: str = "") -> None:
     """Allow paths outside the findings of an approved proposal ticket, and print the ticket's widened paths."""
-    with style_ledger.open_ledger(repo) as ledger:
+    with _publication_command(repo) as ledger:
 
         def allowed() -> frozenset[str]:
             origin = ledger.ticket_origin(ticket_id)
@@ -1551,7 +1565,7 @@ def ticket_source(ledger: style_ledger.Ledger, repo: Path, ticket_id: str) -> Ge
 
 def verify_ticket(repo: Path, ticket_id: str) -> int:
     """Run the existing verification stages against the selected source view."""
-    with style_ledger.open_ledger(repo) as ledger, ticket_source(ledger, repo, ticket_id) as view:
+    with _publication_command(repo) as ledger, ticket_source(ledger, repo, ticket_id) as view:
         return verify_source(ledger, repo, ticket_id, view)
 
 
@@ -1742,7 +1756,7 @@ def checkpoint_source(ledger: style_ledger.Ledger, repo: Path, ticket: style_led
 def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str, message: str) -> str:
     """Publish the gated candidate and release its reservation before another publication."""
     repo = repo.resolve()
-    with style_ledger.open_ledger(repo) as ledger:
+    with _publication_command(repo) as ledger:
         with publication_lock(repo):
             _ = recover_publication(repo, ledger)
             ticket = ledger.ticket_get(ticket_id)
@@ -1770,8 +1784,8 @@ def publish_checkpoint(repo: Path, ticket_id: str, session_dir: Path, phase: str
         with publication_lock(repo):
             _ = recover_publication(repo, ledger)
             current = ticket_snapshot(ledger, ticket, repo) if isolated else style_footprint.worktree_commit(repo)
-            if (git(repo, "rev-parse", "HEAD").strip() != parent
-                    or git(repo, "rev-parse", current + "^{tree}").strip()
+            head = git(repo, "rev-parse", "HEAD").strip()
+            if (head != parent or git(repo, "rev-parse", current + "^{tree}").strip()
                     != git(repo, "rev-parse", snapshot + "^{tree}").strip()):
                 raise style_ledger.LedgerError("ticket source changed during verification; repeat checkpoint")
             tree = git(repo, "rev-parse", snapshot + "^{tree}").strip()
@@ -1848,7 +1862,7 @@ def approved_documentation_sites(ledger: style_ledger.Ledger, ticket_id: str,
 def gate(repo: Path, ticket_id: str) -> int:
     """Run the existing gate against the selected source view."""
     try:
-        with style_ledger.open_ledger(repo) as ledger:
+        with _publication_command(repo) as ledger:
             ledger.check_ticket_pipeline(ticket_id)
             with ticket_source(ledger, repo, ticket_id) as view:
                 return gate_source(ledger, view.repo, ticket_id, git(repo, "rev-parse", view.commit + "^").strip() if view.isolated else "")
@@ -3871,6 +3885,14 @@ def _discard_finished_phases(ledger: style_ledger.Ledger, plan: Path, original: 
     return text
 
 
+def _plan_read(operation: str, inputs: object, ledger: style_ledger.Ledger) -> object:
+    writer = cast(style_reader.TicketWriter, getattr(ledger, "_ticket_writer"))
+    reply = writer.write("decide-plan", {operation: inputs})
+    if "refused" in reply:
+        raise style_ledger.LedgerError(str(reply["refused"]))
+    return reply["result"]
+
+
 def _next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch) -> NextPhase:
     plan, repo = plan.expanduser().resolve(), repo.expanduser().resolve()
     resolver = session_staff.RowResolver(staff.snapshot())
@@ -4018,8 +4040,13 @@ def _rust_next_phase(refill: RustRefill, record: staff.StaffSnapshot, *, at_capa
             repeated_refusal = next((refused_new_work[work] for work in added.values() if work in refused_new_work), None)
             try:
                 if times is None:
-                    return _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
-                return times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
+                    result = _publish_rust_reply(refill, reply, observed, repeated_refusal=repeated_refusal)
+                else:
+                    result = times.call("publication", _publish_rust_reply, refill, reply, observed, repeated_refusal=repeated_refusal)
+                if state.wait_registered or not style_next_adapter.BoardNotRead().required_by(reply):
+                    return result
+                # The wait must commit before the board read. A failed read leaves the wait in place.
+                state = replace(state_with_board(), wait_registered=True)
             except style_next_adapter.RefillNeedsReselection as refusal:
                 if refusal.ticket in added:
                     refused_new_work[added[refusal.ticket]] = str(refusal)
@@ -4061,7 +4088,7 @@ def _publish_rust_reply(refill: RustRefill, reply: dict[str, object], observed: 
                       if ticket["family"] in families and ticket["kind"] == "proposal" and ticket["finding_ids"]
                       for issue in ledger.ticket_proposals(ticket["id"]))
             try:
-                _refill_decisions(style_config.proposals_folder(refill.doc), ledger.unit_name(unit),
+                _refill_decisions(style_config.proposals_folder(refill.doc), unit,
                                   reads=reads, direct=direct)
             except (OSError, Refusal, UnicodeError) as error:
                 raise style_next_adapter.StaleSelection(f"stale selection: cannot verify cargo style decision reads: {error}") from error
@@ -4248,7 +4275,8 @@ def _note_line(note: Mapping[str, object]) -> str:
     value = style_reader.json_text
     match value(note["kind"]):
         case "rank_wait":
-            return f"waiting: {value(note['path'])} has open {value(note['higher_family'])} work"
+            family = " " + value(note["family"]) if "family" in note else ""
+            return f"waiting{family}: {value(note['path'])} has open {value(note['higher_family'])} work"
         case "unsynced_change":
             return (f"waiting for sync: {value(note['ticket'])}: {value(note['path'])} changed in "
                     + f"{value(note['commit'])[:7]}, not in the synced tip {value(note['synced_tip'])[:7]}")
@@ -4256,12 +4284,11 @@ def _note_line(note: Mapping[str, object]) -> str:
             return f"waiting {value(note['ticket'])}: {value(note['reason'])}"
         case "follow":
             return _follow_note_line(note)
-        case "decision_skip":
-            return f"skipped {value(note['issue'])}: {value(note['reason'])}"
-        case "decision_close":
-            return f"closed {value(note['issue'])}: {value(note['reason'])}"
-        case "decision_wait":
-            return f"waiting {value(note['issue'])}: {value(note['reason'])}"
+        case "decision_skip" | "decision_close" | "decision_wait" as kind:
+            verb = {"decision_skip": "skipped", "decision_close": "closed", "decision_wait": "waiting"}[kind]
+            issue = value(note["issue"])
+            reason = value(note["reason"]).removeprefix(f"{issue}: ")
+            return f"{verb} {issue}: {reason}"
         case "finding_wait":
             count = style_reader.json_integer(note["count"])
             return (f"waiting {value(note['issue'])}: {value(note['path'])} {value(note['reason'])} "
@@ -4292,7 +4319,7 @@ def _rust_outcome(reply: Mapping[str, object], refill: RustRefill, *,
             identity = text(ticket["id"])
             write_rust_phase(refill.ledger, refill.ledger.ticket_get(identity), refill.plan, refill.text,
                              style_reader.json_object(ticket["phase"]), write=write)
-            return PhaseWritten(identity)
+            return PhaseWritten(identity, number(reply.get("count", 0)))
         case "resume":
             return Resumed(text(reply["ticket"]))
         case "merge_wait":
@@ -4406,6 +4433,10 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
                    busy: BusyFiles, definitions: Mapping[str, rules.Rule], cache: style_ledger.GitReadCache,
                    measured_at: str) -> style_ledger.RecordedSplit:
     """Partition approved filed findings without applying any refill transition."""
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+    if rust and not _rule_request.in_setup():
+        with _rule_request.session():
+            return classify_split(ledger, unit, doc, base, scope, busy, definitions, cache, measured_at)
     config = style_config.config_for_unit(unit, ledger.staff_resolver().record)
     name = next(row.name for row in ledger.staff_resolver().record.find(kind="unit")
                 if row.name == unit or row.id == unit)
@@ -4427,6 +4458,8 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
         selected = style_proposals.approved_decisions(folder, name)
     population: list[tuple[style_ledger.HeldFinding, Path]] = []
     decisions: dict[Path, bool] = {}
+    filed: list[dict[str, object]] = []
+    findings: dict[str, style_ledger.HeldFinding] = {}
     for finding in ledger.held_findings(style_ledger.HeldFindingsInState("filed")):
         if not isinstance(finding.state, style_ledger.Filed):
             continue
@@ -4437,15 +4470,32 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
             else:
                 issue = Issue(path, frontmatter(path))
                 decisions[path] = isinstance(decision_answer(issue), ApprovedDecision)
+        if rust:
+            filed.append({"id": finding.finding_id, "rule": finding.rule, "resolved": str(path),
+                          "proposal": str(finding.state.proposal),
+                          "unbuilt": isinstance(finding.build_ticket, style_ledger.NoBuildTicket)})
+            findings[finding.finding_id] = finding
+            continue
         definition = catalog_definition(definitions, finding.rule)
         if decisions[path] and definition is not None and definition.family in families:
             population.append((finding, path))
     opened = ledger.open_build_finding_ids()
-    # Match the stored proposal key exactly as refill does. A merged build still holds its findings.
-    unbuilt = {finding.finding_id: issue for issue in selected if catalog_definition(definitions, issue.value("style_rule")) is not None
-               for finding in _unbuilt_findings(ledger, issue.path)}
-    pending = tuple(finding for finding, _path in population
-                    if finding.finding_id not in opened and finding.finding_id in unbuilt)
+    ready = other = 0
+    requested: list[tuple[str, rules.Family, str]] = []
+    unbuilt: dict[str, Issue] = {}
+    if rust:
+        ready, other, requested = cast(tuple[int, int, list[tuple[str, rules.Family, str]]], _plan_read(
+            "population", {"filed": filed, "families": list(families), "opened": sorted(opened),
+                           "rules": {key: item.family for key, item in definitions.items()},
+                           "approved": [str(key) for key, approved in decisions.items() if approved],
+                           "selected": {str(issue.path): issue.value("style_rule") for issue in selected}}, ledger))
+        pending = tuple(findings[identity] for identity, _, _ in requested)
+    else:
+        # Match the stored proposal key exactly as refill does. A merged build still holds its findings.
+        unbuilt = {finding.finding_id: issue for issue in selected if catalog_definition(definitions, issue.value("style_rule")) is not None
+                   for finding in _unbuilt_findings(ledger, issue.path)}
+        pending = tuple(finding for finding, _path in population
+                        if finding.finding_id not in opened and finding.finding_id in unbuilt)
     reading = (ledger.declaration_reading((finding.finding_id for finding in pending), style_proposals.approved_decision)
                if pending else style_ledger.DeclarationReading(tip, ()))
     outcomes = {outcome.finding.finding_id: outcome for outcome in reading.outcomes}
@@ -4460,6 +4510,68 @@ def classify_split(ledger: style_ledger.Ledger, unit: str, doc: Path, base: Unit
                 _ = style_proposals.decision_parent(path)
             except (style_ledger.LedgerError, Refusal):
                 skipped.add(path.resolve())
+    if rust:
+        observations: dict[str, dict[str, bool]] = {}
+        candidates: list[dict[str, object]] = []
+        policies: dict[str, tuple[rules.Family, rules.Rule]] = {}
+        for identity, family, key in requested:
+            finding = findings[identity]
+            assert isinstance(finding.state, style_ledger.Filed)
+            outcome = outcomes[identity]
+            if isinstance(outcome, style_ledger.DeclarationMoved):
+                findings[identity] = replace(finding, path=outcome.path, line=outcome.line,
+                                             follow=style_ledger.FollowedDeclaration(finding.path, finding.line, tip))
+            observations[identity] = {}
+            policies[identity] = family, definitions[key]
+            candidates.append({"id": identity, "path": findings[identity].path,
+                               "proposal": str(finding.state.proposal.expanduser().resolve()),
+                               "declaration": type(outcome).__name__, "facts": observations[identity]})
+        while True:
+            requests, available, changed, structure, excluded = cast(
+                tuple[dict[str, list[tuple[str, str]]], int, int, int, int], _plan_read("classify", {
+                    "crates": directories, "scope": None if isinstance(scope, AllCrates) else sorted(scope.members),
+                    "candidates": candidates, "ready": ready, "other": other,
+                    "unsynced": sorted(unsynced), "skipped": sorted(map(str, skipped)),
+                }, ledger))
+            if not requests:
+                return style_ledger.RecordedSplit(available, changed, structure, excluded, measured_at)
+            for fact, batch in requests.items():
+                targets = tuple(findings[identity] for identity, _ in batch)
+                if fact == "relocated":
+                    moved = sites.destinations(targets)
+                    for identity, _ in batch:
+                        observations[identity][fact] = identity in moved
+                    continue
+                if fact == "current":
+                    evidence = ledger.finding_sites(targets, tip)
+                    for identity, _ in batch:
+                        observations[identity][fact] = isinstance(evidence[identity], (
+                            style_ledger.UnchangedSite, style_ledger.FilingEligibleWithoutHistory))
+                    continue
+                for identity, member in batch:
+                    finding = findings[identity]
+                    family, definition = policies[identity]
+                    match fact:
+                        case "exists":
+                            value = bool(cache.blob(tip, finding.path))
+                        case "ranked":
+                            value = style_proposals.ranked_below_unit(family, member, scopes)
+                        case "superseded":
+                            value = isinstance(ledger.judged_again_without(finding, definition),
+                                               style_ledger.SupersedingJudgment)
+                        case "waits":
+                            value = finding.path in ranked_work.waits(family)
+                        case "exempt":
+                            value = exemptions.allows(finding, family)
+                        case "busy":
+                            value = busy.contains(finding.path)
+                        case "uncertain":
+                            value = bool(edits.uncertain(finding))
+                        case "blocked_edit":
+                            value = any(busy.contains(path) for path in edits.of(finding))
+                        case _:
+                            raise style_ledger.LedgerError(f"unknown split observation {fact}")
+                    observations[identity][fact] = value
     counts: Counter[SplitCategory] = Counter()
     for finding, path in population:
         if finding.finding_id in opened:
