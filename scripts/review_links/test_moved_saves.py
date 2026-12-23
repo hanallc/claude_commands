@@ -267,7 +267,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                  for outcome in ("works", "not works")]
         case, row, keys = self.filed_changes(len(cases))
         path = case.fixture.review_list
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=600\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
         row = self.link_changes(case, row, tuple(key for key, (kind, _, _) in zip(keys, cases, strict=True) if kind == "studio"))
         original = path.read_bytes()
         origin = f"http://127.0.0.1:{self.port}"
