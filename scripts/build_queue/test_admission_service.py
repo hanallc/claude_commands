@@ -16499,6 +16499,113 @@ class VerifyRunSlotTests(unittest.TestCase):
                 slot, = fixture.server.verify_run_slots.values()
                 self.assertEqual(slot.owner, original)
 
+    def mac_step(self, fixture: AdmissionFixture, first: wire.PlacementRequest, *, natedev: bool) -> wire.PlacementRequest:
+        """Give the next step of a Verify run. The Mac is one place for it, and natedev can be the other place."""
+        from scripts.build_queue.placement_test_support import placement_request
+
+        owner = wire.Owner(first.owner.pid, first.owner.start_time)
+        step = self.verify_step(fixture, owner=owner, episode="verify-mac")
+        mac = placement_request(fixture).constraints.candidates
+        local = step.constraints.candidates if natedev else ()
+        return replace(step, constraints=replace(step.constraints, candidates=(*mac, *local)))
+
+    def test_a_run_that_waits_only_for_the_mac_gives_back_its_slot(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            first = self.verify_step(fixture)
+            owner = wire.Owner(first.owner.pid, first.owner.start_time)
+            fixture.release(self.grant(fixture, first).grant)
+            slot = admission_state.VerifyRunSlot("fixture", owner)
+            self.assertEqual(list(fixture.server.verify_run_slots.values()), [slot])
+            peer = self.verify_step(fixture)
+            fixture.allow_next_start()
+            self.assertIsInstance(fixture.connect(peer).replies()[0], wire.PlacementWait)
+
+            step = self.mac_step(fixture, first, natedev=False)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.connect(step).replies()[0], wire.PlacementWait)
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertIn(peer.episode, fixture.server.reservations)
+            self.assertNotIn(slot.key, fixture.server.verify_run_slots)
+
+            # The place does not go back to the first run while the peer has it, in later passes or after a restart.
+            peer_slot = admission_state.VerifyRunSlot("fixture", wire.Owner(peer.owner.pid, peer.owner.start_time))
+            for _ in range(2):
+                _ = fixture.run_pass()
+                self.assertEqual(list(fixture.server.verify_run_slots), [peer_slot.key])
+            fixture.restart()
+            self.assertEqual(list(fixture.server.verify_run_slots), [peer_slot.key])
+
+    def test_a_later_natedev_step_takes_a_slot_in_the_usual_order(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, publish_candidate
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            first = self.verify_step(fixture)
+            owner = wire.Owner(first.owner.pid, first.owner.start_time)
+            fixture.release(self.grant(fixture, first).grant)
+            step = self.mac_step(fixture, first, natedev=False)
+            _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))
+            self.assertIsInstance(fixture.connect(step).replies()[0], wire.PlacementWait)
+            _ = fixture.run_pass()
+            self.assertFalse(fixture.server.verify_run_slots)
+            fixture.clock.advance(1)
+            peer = self.verify_step(fixture)
+            peer_grant = self.grant(fixture, peer)
+            fixture.clock.advance(1)
+            younger = self.verify_step(fixture)
+            self.assertIsInstance(fixture.connect(younger).replies()[0], wire.PlacementWait)
+
+            cancel = wire.CancelPlacement("cancel-mac", step.episode, step.owner, "the Mac step ended")
+            self.assertEqual(fixture.connect(cancel).replies(), [wire.Ok()])
+            fixture.clock.advance(1)
+            later = replace(self.verify_step(fixture, owner=owner, episode="verify-later"), since=first.since)
+            waiting, = fixture.connect(later).replies()
+            assert isinstance(waiting, wire.PlacementWait) and isinstance(waiting.wait, wire.Wait), waiting
+            reason = waiting.wait.reason
+            self.assertEqual(reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason,
+                             records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+            fixture.release(peer_grant.grant)
+            fixture.end_owner(wire.Owner(peer.owner.pid, peer.owner.start_time))
+            fixture.allow_next_start()
+            _ = fixture.run_pass()
+            self.assertIn(later.episode, fixture.server.reservations)
+            self.assertNotIn(younger.episode, fixture.server.reservations)
+
+    def test_a_step_that_can_use_natedev_keeps_the_slot_of_its_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture, publish_candidate
+
+        for hold in ("memory", "switch", "second step"):
+            with self.subTest(hold=hold), PlacementFixture(private_child_starts=True) as fixture:
+                self.configure(fixture, 1)
+                first = self.verify_step(fixture)
+                owner = wire.Owner(first.owner.pid, first.owner.start_time)
+                fixture.release(self.grant(fixture, first).grant)
+                slot = admission_state.VerifyRunSlot("fixture", owner)
+                # The memory of the first step goes back. The Mac is busy, and natedev is only full or off now.
+                fixture.clock.advance(61)
+                if hold == "switch":
+                    _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                             "lanes.natedev.fixture=1\nenabled.natedev=off\n")
+                else:
+                    fixture.free(0)
+                    fixture.hold_starts()
+                step = self.mac_step(fixture, first, natedev=hold != "second step")
+                mac = replace(step, constraints=replace(step.constraints, candidates=step.constraints.candidates[:1]))
+                _ = publish_candidate(fixture, mac, placement.TemporaryExclusion("busy"))
+                if hold == "second step":
+                    child = fixture.proc.spawn()
+                    write_process(fixture.proc.path, child.pid, parent=owner.pid, start=child.start_time)
+                    local = self.verify_step(fixture, owner=child, episode="verify-local")
+                    self.assertIsInstance(fixture.connect(local).replies()[0], wire.PlacementWait)
+                self.assertIsInstance(fixture.connect(step).replies()[0], wire.PlacementWait)
+                for _ in range(2):
+                    _ = fixture.run_pass()
+                    self.assertEqual(list(fixture.server.verify_run_slots.values()), [slot])
+
     def test_remote_step_keeps_the_slot_of_a_live_scope_after_its_child_verify_exits(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture, authorize_mac, placement_request
 

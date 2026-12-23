@@ -2173,7 +2173,7 @@ On 2026-11-15 a natedev hold stopped two gates whose builds waited for or ran on
 The drain also keeps each run that natedev took, also between its steps (`hold_enforcer.taken_runs`).
 A kept run is its run controller process. A later step under that process is kept.
 A taken run is one of these:
-- the owner of a verify run slot, which holds natedev from the first local grant to the end of the outer verify call;
+- the owner of a verify run slot, which holds natedev from the first local grant until the queue releases the slot or the outer verify call ends. A run that gave its slot back is not a taken run by this rule;
 - the run of a live local reservation;
 - the owner of a live local reservation with no run.
 The drain keeps the run and the outermost working process of its step, so a step stays kept when its run controller exits.
@@ -2242,6 +2242,9 @@ A Verify run takes its natedev repository slot with its first local memory grant
 The slot belongs to the outer Verify process.
 If the caller returns all local grants before any step starts, the service releases the slot.
 The run keeps its slot between local steps.
+When the waiting steps of the run can use only another machine, the queue releases the slot in its next pass (List 5996).
+Only a fixed exclusion of natedev counts: a Mac fact, a pin to another machine, or a closed lane.
+A busy Mac, a full or switched-off natedev, or a wait for memory does not release the slot.
 When the queue authorizes a remote step, it releases the run's natedev slot if no local step uses it.
 If a local grant still uses the slot, the queue checks again when that grant ends.
 The slot becomes free when the last local grant ends during the remote step.

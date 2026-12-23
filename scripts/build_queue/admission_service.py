@@ -4506,6 +4506,41 @@ class AdmissionServer:
                 or not owner_may_be_live(self.proc.owner_start(slot.owner.pid), slot.owner.start_time)):
             del self.verify_run_slots[slot.key]
 
+    def _placement_can_use_natedev(self, request: wire.PlacementRequest) -> bool:
+        """A fixed exclusion closes natedev to the step. A busy target or a full lane does not."""
+        candidates = self.placement_eligibility.get(request.episode, request.constraints.candidates)
+        return any(candidate.destination.provider == "local" and not isinstance(candidate.eligibility, placement.FixedExclusion)
+                   for candidate in candidates)
+
+    def _release_verify_slots_of_remote_waits(self) -> None:
+        """Take back the slot of a run whose waiting steps can all run only on another machine (List 5996).
+
+        A later natedev step of the run takes a slot again with its local grant, in the usual order.
+        """
+        if not self.verify_run_slots:
+            return
+        requests = [request for request in self.placement_requests.values()
+                    if request.owner.host == self.host and self._placement_waiting(request)]
+
+        def slot_key(owner: wire.Owner | placement.SubmittingOwner, run: wire.RunIdentity | wire.NoRun, repository: str) -> str:
+            first, = self._verify_slot_owners(wire.Owner(owner.pid, owner.start_time), run, repository)
+            return VerifyRunSlot(repository, first).key
+
+        released = {slot_key(request.owner, request.run, profile_repository_name(request.profile))
+                    for request in requests if not self._placement_can_use_natedev(request)}
+        released &= self.verify_run_slots.keys()
+        if not released:
+            return
+        kept = {slot_key(request.owner, request.run, profile_repository_name(request.profile))
+                for request in requests if self._placement_can_use_natedev(request)}
+        kept.update(slot_key(waiting.request.owner, waiting.request.run, waiting.row.get("repository_name", ""))
+                    for episode, waiting in self.waiters.items()
+                    if episode not in self.placement_requests and isinstance(waiting.request, wire.AdmitRequest)
+                    and isinstance(waiting.request.place, wire.LocalPlace))
+        for key in released - kept:
+            if not self._verify_slot_in_use(self.verify_run_slots[key]):
+                del self.verify_run_slots[key]
+
     def _verify_slot_requests(self, inputs: records.QueueInputs, limits: records.RepositoryRunLimits
                               ) -> dict[str, VerifyRunSlot]:
         slots: dict[str, VerifyRunSlot] = {}
@@ -5625,6 +5660,7 @@ class AdmissionServer:
         mac_busy_refusals = self._prepare_placements(evidence_keys, remote_start_hold_seconds, slots_used)
         self._refresh_direct_landing_tests()
         self._mark_gpu_claims()
+        self._release_verify_slots_of_remote_waits()
         self.local_holds = self._local_hold_reasons()
         held_owners = self._held_owners()
         captured = self._inputs(config, self.configuration.progress_profile_rank, self.configuration.peak_history_share_percent,
