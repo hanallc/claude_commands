@@ -337,8 +337,10 @@ class UnappliedTests(ReviewLinksServerFixture):
                     after = review_items.read_reply_target(case.root, key, staff.snapshot())
                     self.assertEqual(before.state, after.state)
                     self.assertEqual([event.words for event in after.log if "Keep the old note." in event.words],
-                                     [note.feedback().words])
+                                     [note.message("The item changed.")])
+                    self.assertIn("Reason: The item changed.", note.message(note.reason))
                     send.assert_called_once()
+                    self.assertIn("Reason: The item changed.", str(send.call_args))
                     self.assertIn(before.owner, str(send.call_args))
 
     def test_review_words_go_to_the_producer_after_a_restart(self) -> None:

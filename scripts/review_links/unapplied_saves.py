@@ -51,11 +51,13 @@ class Note:
             reply["not_fixed_receipt"] = {"request": self.request, "state": "delivered"}
         return reply
 
+    def message(self, reason: str = "") -> str:
+        lines = (f"nate pressed {self.action} on {self.identity}. The action was not applied.",
+                 f"Reason: {reason}" if reason else "", self.words)
+        return "\n".join(line for line in lines if line)
+
     def feedback(self) -> list_records.PageFeedback:
-        message = f"nate pressed {self.action} on {self.identity}. The action was not applied."
-        if self.words:
-            message += "\n" + self.words
-        return list_records.PageFeedback(self.request, message, action="not-applied",
+        return list_records.PageFeedback(self.request, self.message(), action="not-applied",
                                          form_words=self.words, recipient=self.producer)
 
 
@@ -254,12 +256,14 @@ def _review_comment(note: Note) -> bool:
         item = review_items.read_reply_target(root, note.row, staff.snapshot())
         title = item.title
     except review_items.ReviewRecordMissing:
-        item, title = None, note.reason or note.row
+        item, title = None, note.row
+    if note.reason:
+        title += f"\nReason: {note.reason}"
 
     def comment(delivery: review_actions.ReviewActionWordsDelivery | review_actions.NoReviewActionWordsDelivery) -> str:
         del delivery
         if item is not None:
-            review_actions.record_action(item, words, root=root)
+            review_actions.record_action(item, note.message(note.reason), root=root)
         return ""
 
     delivery, _ = review_actions.save_unapplied_words(note.row, note.producer, title, note.action, words,
