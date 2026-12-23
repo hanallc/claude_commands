@@ -2387,7 +2387,12 @@ The result names the type and assignee.
 It includes the List number if the server filed a row.
 For a new filing to a showrunner or unit, it also names the producer.
 
-The columns are #, Owner, Producer, ETA, Item, State, and Next step (List 2263).
+The old model shows #, Owner, Producer, ETA, Item, State and Next step (List 2263).
+The new model adds Rank after Owner. It shows the place of each Queued item in its owner's queue.
+Plans and items without a place have an empty Rank cell.
+Both sort directions put empty ranks last and sort equal ranks by owner name from A to Z.
+For Queued items except Plans, the state shows Ready or the reasons for a wait.
+The marks already show some reasons. The text omits those reasons and keeps any start delay.
 The Producer cell shows the name of the record's producer.
 The item title in the row omits the unit name (List 2265).
 A one-time Scheduled row shows its start below the state.
@@ -2401,9 +2406,11 @@ The state pill returns when the item has neither mark.
 A work item with the Needs me mark shows **You:** and its sentence below the pills.
 The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
-A Blocked row shows **Waits for item N** below the mark in the Blocked color.
-Two dependencies show as **items N and M**.
-With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
+In the new model, a Queued item except a Plan shows **After item N** for each open dependency.
+Other Blocked rows show **Waits for item N** below the mark in the Blocked color.
+Two dependencies on that line show as **items N and M**.
+A start delay shows **Starts 2 days after item N is complete** (List 1126).
+The readiness text omits only the items that the delay names.
 A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
 The title line shows the next step once. Its links open in a new tab and keep the row open or closed.
 Two cases show — in the title line and put the next step below Description.

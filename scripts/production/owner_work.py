@@ -1,14 +1,15 @@
 """Read an owner's work and take one ready item."""
 
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, tzinfo
 from enum import Enum, auto
 
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_records, queue_order, record_store, staff, the_list, work_read
+from scripts.production import list_records, queue_order, readiness, record_store, staff, the_list, work_read
 from scripts.production.list_records import AllItems, ItemMark, ListItem, ListSummary
-from scripts.production.work_read import WorkAction, WorkRow
+from scripts.production.work_read import NoPlace, WorkAction, WorkCase, WorkRow
 
 
 @dataclass(frozen=True)
@@ -27,7 +28,7 @@ class NotTaken:
 
 @dataclass(frozen=True)
 class UnreadableOrder:
-    error: OSError | ValueError
+    error: OSError | ValueError | RecursionError
     rows: tuple[WorkRow[ListSummary], ...]
 
 
@@ -50,18 +51,60 @@ def read_many(owners: Collection[staff.StaffId], *, keeper: staff.StaffId | AllI
         items: list[ListSummary] = the_list.display_projected_list_records(
             lambda row: row.summary, lambda source, item, _: the_list.list_summary(source, item),
             only_keeper=keeper, require_current=True)
-    work = work_read.prepare(items)
-    now, zone = the_list.now(), user_zone()
+    return _from_items(owners, work_read.prepare(items), the_list.now(), user_zone())
+
+
+def _from_items(owners: Collection[staff.StaffId], work: work_read.WorkList[ListSummary],
+                now: datetime, zone: tzinfo) -> OwnerWork:
     results: dict[staff.StaffId, tuple[WorkRow[ListSummary], ...] | UnreadableOrder] = {}
     for owner in owners:
         try:
             order = queue_order.read(owner)
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             rows = work_read.owner_rows(owner, work, order=(), now=now, zone=zone)
             results[owner] = UnreadableOrder(error, rows)
         else:
             results[owner] = work_read.owner_rows(owner, work, order=order, now=now, zone=zone)
     return OwnerWork(results, work.open_owners)
+
+
+@dataclass(frozen=True)
+class QueuedWork:
+    place: int | NoPlace
+    ready: bool
+    reasons: tuple[readiness.Reason, ...]
+
+    def text(self, *, delay_items: Collection[int] = ()) -> str:
+        if self.ready:
+            return "Ready"
+        return ", ".join(reason.text for reason in self.reasons
+                         if not isinstance(reason, readiness.HoldingMark)
+                         and not (isinstance(reason, readiness.OpenAfterItem) and reason.number in delay_items))
+
+
+def queued_work(items: Sequence[ListSummary], now: datetime, zone: tzinfo, *,
+                closed_imports: Iterable[int] = ()) -> dict[str, QueuedWork]:
+    """Use the page's List scan. Read orders only for owners with Queued work."""
+    work = work_read.prepare(items)
+    for number in closed_imports:
+        _ = work.states.setdefault(number, list_records.ItemState.CLOSED)
+    owners = {owner for owner, rows in work.by_owner.items()
+              if any(row.state is list_records.ItemState.QUEUED and row.kind is not list_records.ItemType.PLAN
+                     for row in rows)}
+    queued: dict[str, QueuedWork] = {}
+    for group in _from_items(owners, work, now, zone).by_owner.values():
+        rows = group.rows if isinstance(group, UnreadableOrder) else group
+        for row in rows:
+            if isinstance(row.place, int):
+                place = NoPlace.NOT_IN_QUEUE if isinstance(group, UnreadableOrder) else row.place
+                queued[row.item.key] = QueuedWork(place, row.case is WorkCase.READY, row.reasons)
+    # Questions and items without an owner have no queue place.
+    for item in items:
+        if item.state is list_records.ItemState.QUEUED and item.kind is not list_records.ItemType.PLAN and item.key not in queued:
+            result = readiness.readiness(item, work.states, work.after, item.not_before, now, zone)
+            queued[item.key] = QueuedWork(NoPlace.NOT_IN_QUEUE, isinstance(result, readiness.Ready),
+                                          result.reasons if isinstance(result, readiness.NotReady) else ())
+    return queued
 
 
 def take(keeper: staff.StaffId, identity: str, owner: staff.StaffId, *, source: str) -> Taken | NotTaken:

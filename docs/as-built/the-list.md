@@ -785,6 +785,16 @@ Each summary includes the step, Plan membership, delivery within a Plan, Plan ap
 It identifies Questions even when an older item has no recorded type.
 One read for several owners groups items by owner and calculates the links and counted Plan states once.
 
+With the new model, Rank follows Owner on the List page.
+Rank shows the place of a Queued item in its owner's queue. A Plan has no rank.
+The page uses the summaries from the same scan. It reads an order file only for an owner with Queued work.
+An unreadable order file leaves that owner's ranks empty. The page still shows readiness.
+Both sort directions put empty ranks last and sort equal ranks by owner name from A to Z.
+
+For Queued items except Plans, the page shows Ready or the reasons for a wait below the state.
+The page omits reasons that the marks already show. An item with no owner shows No owner.
+A start delay replaces the After reason with the delay and the items that must finish.
+
 With the new model, the org chart uses the same rows for each count and the open queue.
 It shows Working, Queued, Scheduled and New in order. A Plan has no queue place.
 A unit with only open Questions stays visible with a work count of zero.
