@@ -10415,14 +10415,20 @@ def _remove_queue_place(owner: staff.StaffId, identity: str) -> None:
         queue_order.write(owner, tuple(entry for entry in order if entry != identity))
 
 
+class TargetKeeper(Enum):
+    SAME_AS_DRAGGED_ITEM = "the keeper of the item that moves"
+
+
 def move_before(keeper: staff.StaffId, identity: str, target: str, *,
+                target_keeper: staff.StaffId | TargetKeeper = TargetKeeper.SAME_AS_DRAGGED_ITEM,
                 request: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> None:
     """Move a Queued item to just before another Queued item of the same owner."""
     item = list_records.load(keeper, identity)
     owner = _queue_owner(item)
 
     def move(current: ListItem) -> ListItem:
-        for row in (current, list_records.load(keeper, target)):
+        folder_owner = keeper if target_keeper is TargetKeeper.SAME_AS_DRAGGED_ITEM else target_keeper
+        for row in (current, list_records.load(folder_owner, target)):
             if row.state is not ItemState.QUEUED or _queue_owner(row) != owner:
                 raise ListError(f"Both items must be Queued for {owner}. {row.id} is {row.state} for {row.owner}.")
         queue_order.write(owner, queue_order.before(queue_order.read(owner), identity, target))
