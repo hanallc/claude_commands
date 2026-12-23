@@ -5150,9 +5150,9 @@ $("kill-form").addEventListener("submit", async event => {
     kill_number: String(item.number)});
   const pictures = window.selectPastedPictures?.($("kill-words"));
   killItems.set(reference, item);
-  closeKillDialog();
   showKillResults();
   let reason = "";
+  let wordsStay = false;
   // The server holds the Kill for the Undo time. Undo stops it, and the run keeps going.
   const held = value => () => {
     item.held = value;
@@ -5160,9 +5160,15 @@ $("kill-form").addEventListener("submit", async event => {
   };
   try {
     const reply = window.heldFetch
-      ? window.heldFetch(KILL_PATH, {method: "POST", body, onRequestId: id => window.stagePastedPictures?.(id, pictures), undoText: `Kill ${offer.step}.`},
+      ? window.heldFetch(KILL_PATH, {method: "POST", body, onRequestId: id => window.stagePastedPictures?.(id, pictures), undoText: `Kill ${offer.step}.`,
+          // Without a browser copy, the words stay in view until the server has them.
+          onStored: stored => {
+            wordsStay = !stored;
+            if (stored) closeKillDialog(); else $("kill-submit").disabled = true;
+          }},
         undefined, held(true), undefined, held(false))
       : fetch(KILL_PATH, {method: "POST", body});
+    if (!window.heldFetch) closeKillDialog();
     void refreshKill();
     const response = await reply;
     item.held = false;
@@ -5176,7 +5182,10 @@ $("kill-form").addEventListener("submit", async event => {
       return;
     }
     reason = "The request failed.";
+  } finally {
+    if (wordsStay) $("kill-submit").disabled = false;
   }
+  if (wordsStay && !reason && killConfirmation?.offer === offer) closeKillDialog();
   if (killItems.get(reference) !== item) return;
   if (reason) {
     item.error = reason;

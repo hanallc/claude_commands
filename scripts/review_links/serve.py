@@ -3658,9 +3658,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if (query or self.headers.get_content_type() != "application/x-www-form-urlencoded"
                     or self.headers.get_all("Transfer-Encoding") or len(lengths) != 1):
                 raise ValueError
-            limit = conf.read_or_repository("review_links").whole("kill.request_bytes")
             length = int(lengths[0])
-            if not 0 < length <= limit:
+            if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError
             body = self.rfile.read(length)
             if len(body) != length:
@@ -6109,7 +6108,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         commit = self.headers.get(send_hold.LIST_COMMIT_HEADER)
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= the_list.LIST_POST_MAX_BYTES:
+            if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError("invalid List request size")
             body = (self.rfile.read(length) if received is None else received).decode("utf-8")
         except ValueError as error:
@@ -6418,7 +6417,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         fields: dict[str, list[str]] = {}
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 100000:
+            if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError("invalid List Go size")
             body = self.rfile.read(length).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
@@ -6488,7 +6487,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         body = ""
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 100000:
+            if not 0 < length <= self.save_limit(capture=False):
                 raise ValueError("invalid List No size")
             body = self.rfile.read(length).decode("utf-8")
             with server.list_store_access(), server.staff_save_scope():
@@ -6890,16 +6889,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             apply()
             return
         size = int(lengths[0])
-        if route.path == kill_action.PATH:
-            limit = conf.read_or_repository("review_links").whole("kill.request_bytes")
-        elif route.path == QUEUE_MOVE_PATH:
+        if route.path == QUEUE_MOVE_PATH:
             limit = conf.read_or_repository("build_queue").whole("move_request_bytes")
         elif route.path in SETTING_PATHS:
             limit = 512 if route.path == alerts_page.PAGE_PATH else 4096
-        elif route.path in LIST_ACTION_PATHS and not route.query:
-            limit = the_list.LIST_POST_MAX_BYTES
-        elif route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
-            limit = 100000
         else:
             limit = self.save_limit(capture=route.path in NEW_ITEM_PATHS)
         if not 0 < size <= limit:
@@ -7190,8 +7183,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         original = self.save_identity(route.path, body, token)
 
         def list_body() -> str:
-            if size > the_list.LIST_POST_MAX_BYTES:
-                raise ValueError("invalid List request size")
             return original.decode("utf-8")
 
         signature = ListSignature.NOT_REQUIRED

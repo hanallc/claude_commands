@@ -266,11 +266,20 @@ def save_zone(root: Path, name: str, seconds: int, *, report: Callable[[str], No
         raise ValueError("Choose a city from the time zone menu.")
     with file_lock.exclusive(ZONE_UNDO.lock_path(root)):
         previous = user_zone.configured_zone_name()
-        receipt = ZONE_UNDO.read(root)
+        receipt = earlier = ZONE_UNDO.read(root)
         if previous != name and seconds:
             receipt = UndoReceipt.start(name, previous, seconds)
             ZONE_UNDO.write(root, receipt)
-        change = zone.change_zone(name, report=report, expected=previous, defer=defer)
+        try:
+            change = zone.change_zone(name, report=report, expected=previous, defer=defer)
+        except (zone.Refusal, OSError):
+            # A stop after the zone write keeps the receipt, so a repeat can still give its Undo.
+            if receipt is not earlier and user_zone.configured_zone_name() != name:
+                if isinstance(earlier, (UndoReceipt, UndoneReceipt)):
+                    ZONE_UNDO.write(root, earlier)
+                else:
+                    (root / ZONE_FILE).unlink(missing_ok=True)
+            raise
         if change.delivered is None:
             reason = "Saved. The Mac gets it when it is on."
         elif change.delivered:

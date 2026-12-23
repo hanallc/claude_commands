@@ -2351,11 +2351,11 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual((status, json.loads(reply)), (400, {"reason": "The move is invalid."}))
             self.assertEqual(self.server.send_holds.active_bodies(serve.QUEUE_MOVE_PATH), ())
 
-    def test_build_kill_requires_origin_operator_token_and_bounded_body(self) -> None:
+    def test_build_kill_requires_origin_operator_token_and_valid_words(self) -> None:
         settings = self.root.parent / "kill-config"
         settings.mkdir()
         _ = write_config_fixture(settings / "review_links.conf",
-                                 "page_refresh_seconds=17\n# whole: 1024..65536\nkill.request_bytes=4096")
+                                 "page_refresh_seconds=17\n")
         _ = cast(object, self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(settings)})))
         origin = f"http://127.0.0.1:{self.port}"
         token = self.server.new_item_token
@@ -2404,7 +2404,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                 ("", form, 403),
                 ("http://wrong.invalid", form, 403),
                 (origin, {**form, "token": "wrong"}, 403),
-                (origin, {**form, "words": "x" * 4097}, 400),
+                (origin, {**form, "words": "\0"}, 400),
             ):
                 with self.subTest(origin=sent_origin, status=expected):
                     self.assertEqual(self.post(kill_action.PATH, urlencode(values), origin=sent_origin)[0], expected)
@@ -2445,7 +2445,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
     def test_build_kill_waits_for_undo_and_undo_keeps_the_run(self) -> None:
         """List 281: a confirmed Kill waits for the Undo time. Undo stops it; undo_seconds 0 sends it at once."""
         _ = write_config_fixture(conf.path("review_links"),
-                                 "undo_seconds=1\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+                                 "undo_seconds=1\n")
         reference, handle = "a" * 64, "b" * 64
         form = urlencode({"token": self.server.new_item_token, "reference": reference, "handle": handle,
                           "words": "Use the next slot.", "kill_number": "0"}).encode()
@@ -2478,7 +2478,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             stop.assert_called_once()
             operator.return_value = True
             _ = write_config_fixture(conf.path("review_links"),
-                                     "undo_seconds=0\n# whole: 1024..65536\nkill.request_bytes=4096\n")
+                                     "undo_seconds=0\n")
             self.assertEqual(self.held_http("POST", kill_action.PATH, form, headers=marked),
                              (200, "", {"result": result}))
             self.assertEqual(stop.call_count, 2)

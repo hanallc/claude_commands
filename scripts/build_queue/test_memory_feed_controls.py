@@ -5,7 +5,7 @@ from scripts.build_queue.test_memory_feed_render import BuildsPageProofFixture, 
 
 
 KILL_CELLS = ("A1", "A2", "A3", "B1", "B2", "B3", "B3-no-offer", "C1", "C2", "C3", "D1", "D2", "D2-retry", "D3",
-              "U1", "U2")
+              "S1", "S2", "U1", "U2")
 
 
 class BuildsPageProofTests(BuildsPageProofFixture):
@@ -120,6 +120,12 @@ class BuildsPageProofTests(BuildsPageProofFixture):
 
     def test_new_saved_kill_hides_the_refused_post_error(self) -> None:
         self.check_kill_cell("D3")
+
+    def test_a_refused_kill_keeps_its_words_when_the_browser_cannot_store_them(self) -> None:
+        self.check_kill_cell("S1")
+
+    def test_a_kill_shows_its_words_until_the_server_has_them_when_the_browser_cannot_store_them(self) -> None:
+        self.check_kill_cell("S2")
 
     def test_undo_of_a_held_kill_keeps_the_run(self) -> None:
         self.check_kill_cell("U1")

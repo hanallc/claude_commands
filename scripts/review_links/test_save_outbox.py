@@ -74,6 +74,8 @@ class SaveOutboxTests(unittest.TestCase):
         self.uploads: dict[str, list[tuple[str, str, bytes, str]]] = {}
         self.hanging = threading.Event()
         self.without_storage = False
+        self.pending_reads = 0
+        self.refuse_pictures = False
 
     def apply(self, request: str, body: bytes) -> None:
         with self.lock:
@@ -109,7 +111,9 @@ class SaveOutboxTests(unittest.TestCase):
                         case.reading.set()
                         _ = case.release.wait(30)
                         return
-                    if request in case.completed:
+                    if case.reads <= case.pending_reads:
+                        self.reply('{"pending":true}', 202, "pending")
+                    elif request in case.completed:
                         self.reply("{}", 404, outcome="confirmed")
                     elif request not in case.replies:
                         self.reply(json.dumps({"keep_seconds": send_hold.result_keep_seconds()}), 404, outcome="missing")
@@ -178,7 +182,10 @@ class SaveOutboxTests(unittest.TestCase):
                     identity, name = query["number"][0], query["name"][0]
                     attempts = case.uploads.setdefault(name, [])
                     attempts.append((query["hold"][0], identity, body, self.headers.get("X-Picture-Too-Large", "")))
-                    if name == "screen & view.png" and not case.without_storage:
+                    if case.refuse_pictures and len(case.posts) < 2:
+                        self.reply('{"result":"refused"}', 403)
+                        return
+                    if name == "screen & view.png" and not case.without_storage and not case.refuse_pictures:
                         if len(attempts) == 1:
                             case.hanging.set()
                             _ = case.release.wait(30)
@@ -329,9 +336,14 @@ return failures.length===48 && failures.every(f=>f.failedAt===failures[0].failed
                     _ = self.browser.command("WebDriver:Navigate", {"url": self.origin + "/frame"})
                     self.assertTrue(self.first.wait(10))
                 else:
-                    self.open_sender(framed=True)
+                    self.open_sender("""
+const send=window.fetch.bind(window);
+window.fetch=(url,options)=>{top.firstSend ??= options;return send(url,options);};
+""", framed=True)
                 self.assertEqual(self.browser.script("return localStorage.length;", []), 0 if denied else 1)
                 _ = self.browser.script("document.querySelector('iframe').remove();", [])
+                self.assertEqual(self.browser.script("return [firstSend.keepalive,firstSend.signal.aborted];", []),
+                                 [True, False], "The browser can complete the first request.")
                 self.check_result()
                 self.assertEqual(self.browser.script("return window.failures;", []), 0)
 
@@ -434,6 +446,37 @@ again.then(response=>response.json()).then(reply=>{if(reply.saved) document.titl
         self.until("document.title==='joined' && !document.querySelector('textarea').value")
         self.check_result()
         self.assertEqual((len(self.posts), self.reads, len(self.confirmations)), (2, 3, 2))
+
+    def test_result_reads_wait_longer_while_the_delivery_waits(self) -> None:
+        self.pending_reads = 4
+        self.open_sender("""
+const send=window.fetch.bind(window);
+window.resultReads=[];
+window.fetch=(url,options)=>{
+ if(String(url).startsWith('/send-hold/') && !options.method) resultReads.push(performance.now());
+ return send(url,options);
+};
+""")
+        self.check_result()
+        gaps = cast(list[float], self.browser.script("return resultReads.slice(1).map((at,index)=>at-resultReads[index]);", []))
+        self.assertEqual(len(gaps), 4)
+        for gap, least in zip(gaps, (250, 500, 1000, 1000), strict=True):
+            self.assertGreaterEqual(gap, least - 5, gaps)
+
+    def test_a_refused_picture_stays_while_a_later_save_goes_out(self) -> None:
+        self.refuse_pictures = True
+        self.open_picture_sender()
+        self.until("!document.querySelector('textarea').value && saveOutbox.active.size===1")
+        _ = self.browser.script("""
+void heldFetch('/answer?item=7',{method:'POST',body:new URLSearchParams({words:'Later words.'}),
+ headers:{'X-Action':'answer'},itemName:'L7',buttonName:'Answer'},null);
+""", [])
+        self.assertTrue(self.second.wait(10))
+        self.until("!saveOutbox.active.size && !localStorage.length")
+        self.assertEqual(list(self.applications.values()), [[b"words=These+words+must+survive."], [b"words=Later+words."]])
+        sent = self.uploads["screen & view.png"]
+        self.assertGreater(len(sent), 1)
+        self.assertEqual(set(sent), {(self.posts[0][0], "1", b"image", "")})
 
     def test_second_choice_survives_reload(self) -> None:
         self.block_first = True

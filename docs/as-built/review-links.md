@@ -5534,7 +5534,7 @@ The server returns 403 when the host or origin check fails.
 
 The Builds Kill action uses `GET /console/build-kill` for current handles and stop results.
 `POST /console/build-kill` requires the matching Origin and request token.
-The server limits the form to `kill.request_bytes`, initially 4096 bytes.
+The form has the same size limit as each other save: the size of the largest New item.
 Both requests require the Tailscale login in `operator_login`.
 The default admits the user ID that owns the untagged local Tailscale node.
 The server checks the socket peer with Tailscale WhoIs.
@@ -5860,6 +5860,7 @@ Undo returns to a skipped question if the user stays at the next question.
 The page tracks the request from the first POST until the server confirms the result or Undo.
 The action POST uses `keepalive` for bodies of 64 KiB or less. Larger bodies use a regular POST.
 After a failed `keepalive` POST, the page retries without `keepalive` with the same request ID.
+The first `keepalive` POST can end after its page closes.
 When the console page or the card frame closes, the page removes the toast and posts `/send-hold/<id>/send`.
 The server sends the request at once. If the release arrives first, the server records it until the POST arrives.
 A failed Undo leaves release on close active.
@@ -5885,6 +5886,7 @@ The browser retries after 1, 2, 5 and 10 seconds, then every 15 seconds.
 It also retries when the browser comes online, restores the page or shows it again.
 The outer console resumes the entries when a frame closes or the console reloads.
 A stored hold ID resumes the result read. A completed read resumes confirmation.
+While a delivery waits, the outbox reads the result after 250 ms, then after 500 ms, then each second.
 The browser removes the entry after Undo or after confirmation and any picture uploads.
 When storage fails, the page sends at once and keeps the words in the box until the final reply.
 A 202 or a server error keeps the entry. Only a marked result ends a result read.
@@ -5936,10 +5938,12 @@ After confirmation of an applied result, a read returns 404 and a repeated POST 
 Another tab uses the stored reply or reports success without details. It does not send the action again.
 After `save.result_keep_days` (30 days), the sweep replaces an unread applied result with a confirmation mark. It removes a refusal after two such periods.
 The sweep removes a confirmation mark or an Undo mark after 30 days from its creation.
+The sweep keeps each file that the server cannot read.
 
 ### Pictures after the words
 
 The browser sends the picture count in `X-Save-Pictures` with the words.
+A picture that the server refuses stays in the browser. The outbox sends it again. A later save does not wait for it.
 The server files the words and starts delivery before any picture arrives.
 The hold keeps the count, destination and results by picture number after the browser confirms the words.
 The same sweep removes missing picture entries and completed receipts with the hold.

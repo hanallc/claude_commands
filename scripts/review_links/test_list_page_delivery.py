@@ -3383,6 +3383,37 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
             finally:
                 release.set()
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_reload_follows_the_words_of_a_tell_that_waits_for_delivery(self) -> None:
+        words = "Check the date too."
+        item = self.add("Run the check", number=1)
+        delivered = threading.Event()
+
+        def unconfirmed(*_args: object, **_options: object) -> change_page.DeliveryUnconfirmed:
+            delivered.set()
+            return change_page.DeliveryUnconfirmed()
+
+        field = """recordDetails(document.querySelector('[data-list-item][data-number="1"]'))
+ .querySelector('[data-feedback-form]').elements.words.value"""
+        with (patch.object(change_page, "send_to_staff", side_effect=unconfirmed),
+              self.studio_review_server() as origin):
+            self.open_studio_review_fixture(origin, "?show=all#show=all")
+            self.studio_review_check("""
+ const detail=await openRow(row(1)),form=detail.querySelector('[data-feedback-form]'),field=form.elements.words;
+ field.value=WORDS;field.dispatchEvent(new Event('input',{bubbles:true}));
+ form.querySelector('[value="tell"]').click();
+""".replace("WORDS", json.dumps(words)))
+            self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            self.studio_wait("!Object.keys(localStorage).some(key=>key.startsWith('console-save:'))")
+            self.studio_wait(field + "===" + json.dumps(words))
+            self.reload_studio()
+            self.studio_review_check("""
+ const detail=await openRow(row(1));
+ check(detail.querySelector('[data-feedback-form]').elements.words.value==='','The box shows no sent words.');
+""")
+            saved, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
+            self.assertEqual(saved.words, words)
+
     def test_signed_feedback_logs_words_and_uses_the_shared_sender(self) -> None:
         root = self.root / "reviews"
         item = self.add("The feedback row", number=106)

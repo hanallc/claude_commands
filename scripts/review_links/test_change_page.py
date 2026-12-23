@@ -6354,6 +6354,31 @@ class ChangePageTests(unittest.TestCase):
                 self.assertEqual(firefox_probe_results(markup.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_an_answer_stays_in_view_until_the_reply_when_the_browser_cannot_store_it(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],realFetch=window.fetch.bind(window);
+ Storage.prototype.setItem=()=>{throw new DOMException('Full','QuotaExceededError');};
+ try{
+  const row=current,form=row.querySelector('form'),field=form.elements.feedback;
+  field.value='Keep my words.';
+  let reply;
+  window.fetch=url=>String(url).endsWith('/confirm') ? Promise.resolve(Response.json({})) :
+   new Promise(resolve=>{reply=resolve;});
+  const saving=save(row,form,'feedback');
+  await motion.settled();
+  if(current!==row || form.hidden || field.value!=='Keep my words.') failures.push('The words left before the reply.');
+  reply(Response.json({answer:''}));
+  await saving;
+  if(current===row || waiting().includes(row)) failures.push('The answer did not advance after the reply.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        markup = self.browser("changes")[2].replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(markup.encode()), [[]])
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_retry_hides_the_source_failure_until_the_read_fails(self) -> None:
         markup = self.browser()[2].replace(
             '<div data-showrunner-filter>', '<p role="status">Source unavailable. '

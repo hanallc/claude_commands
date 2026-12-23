@@ -1339,10 +1339,14 @@ async function save(row,form,outcome){
  if(skip) data.set('feedback','');
  form.querySelectorAll('button[name=outcome]').forEach(b=>b.setAttribute('aria-pressed',String(b.value===outcome)));
  showActionFailure(state);
- row.dataset.pending='false';
- if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
- else show();
- motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
+ let left=false;
+ function leave(){
+  left=true;
+  row.dataset.pending='false';
+  if(current===row && (tab==='' || tab===row.dataset.tab) && navigation===position) advance(row);
+  else show();
+  motion.settled().then(()=>{if(row.dataset.pending==='false') form.hidden=true;});
+ }
  function restore(undone,reason){
   showActionFailure(state,reason);
   row.dataset.pending='true';form.hidden=false;
@@ -1382,16 +1386,18 @@ async function save(row,form,outcome){
   };
  }
  try{
-  const options={onUndo,itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
+  // Without a browser copy, the words stay in view until the server has them.
+  const options={onUndo,onStored:stored=>{if(stored) leave();},itemName:row.dataset.shown || row.dataset.key,buttonName:button?.textContent.trim() || outcome,
    method:'POST',body:data,headers:{Accept:'application/json'},requestTimeoutSeconds:pageRequestSeconds()};
   const response=await heldFetch(form.action,options,receiver);
   const reply=await response.json();
   if(!response.ok){
    changedReceiver=reply.reason==='This item changed. Check it again before saving.';
-   throw new Error(reply.reason || 'The answer could not be saved. Try again.');
+   throw new Error(reply.reason || 'The answer could not be saved.');
   }
   if(reply.applied===false){restore(false,'');return;}
   saved=true;
+  if(!left) leave();
   showMovedItem(reply);
   if(skip){
    const stillNext=navigation===skipPosition;
@@ -1403,7 +1409,7 @@ async function save(row,form,outcome){
   }
  }catch(error){
   const undone=error instanceof SendUndone;
-  const reason=error instanceof SyntaxError ? 'The answer could not be saved. Try again.' : error.message;
+  const reason=error instanceof SyntaxError ? 'The answer could not be saved.' : error.message;
   if(!undone || !restored) restore(undone,reason);
  }finally{
   if(changedReceiver) await refreshReceivers(row,form).catch(()=>{});

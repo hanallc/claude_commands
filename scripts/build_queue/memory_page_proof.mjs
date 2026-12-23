@@ -2510,6 +2510,23 @@ try {
                 assert.deepEqual(await display(), [`Killed by you at ${killTime} · worker impl3 informed`, false, ''], name);
                 return;
               }
+              if (row === 'S') {
+                // The browser stores no copy. S1 refuses the Kill; S2 accepts it.
+                await evaluate(`Storage.prototype.setItem = () => {throw new DOMException('Full', 'QuotaExceededError');}`);
+                await evaluate(`${cell}.querySelector('.kill-run').click()`);
+                await evaluate(`document.querySelector('#kill-words').value = 'Use the next slot.'`);
+                const dialog = () => evaluate(`[document.querySelector('#kill-dialog').open,
+                  document.querySelector('#kill-words').value, document.querySelector('#kill-submit').disabled]`);
+                const started = new Promise(resolve => server.once('kill-post', resolve));
+                await evaluate(`document.querySelector('#kill-submit').click()`);
+                await started;
+                assert.deepEqual(await dialog(), [true, 'Use the next slot.', true], name);
+                killPostReply(column === '1' ? refusal : stoppingResult);
+                await evaluate('window.killSubmit');
+                if (column === '1') assert.deepEqual(await dialog(), [true, 'Use the next slot.', false], name);
+                else assert.equal((await dialog())[0], false, name);
+                return;
+              }
               if (retry) {
                 const firstReply = await submit();
                 killResults = [oldRecord];

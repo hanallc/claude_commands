@@ -12184,7 +12184,8 @@ function bindFeedbackForm(form,view=tableView){
     const submitted=drafts.get(key);
     if(submitted?.stamp===stampAtSubmit){
      if(action==='schedule' && submitted.schedule) delete submitted.schedule.requestId;
-     else delete submitted.requestId;
+     // A reload must still follow a Tell that waits for its delivery.
+     else if(!saved || !typedTell) delete submitted.requestId;
     }
     if(!rejectsRepair && (saved || refused)) unconfirmed.delete(attempt);
     view.preserveRecordRowTop(()=>{
@@ -12404,7 +12405,7 @@ function confirmTell(key,record){
   if(clear) detail?.querySelector('[data-review-draft]')?.closest('label')?.remove();
  }
  if(!clear) return;
- drafts.set(key,{...draft,words:''});
+ drafts.set(key,{...draft,words:'',requestId:undefined});
  // The unsent words kept this row on the page.
  queueMicrotask(()=>{releaseDraftRows();tableView.apply(false);});
  try{repairRequests.rememberDraft(key,drafts.get(key));}

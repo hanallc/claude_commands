@@ -698,7 +698,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    void refresh();
   }catch(error){
    if(!(error instanceof SendUndone)){
-    notice.textContent=(closing ? 'Could not close ' : 'Could not clear ')+title+'. '+(error.message || 'Try again.');
+    notice.textContent=(closing ? 'Could not close ' : 'Could not clear ')+title+'. '+error.message;
     notice.hidden=false;
    }
   }finally{
