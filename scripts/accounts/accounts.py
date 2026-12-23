@@ -53,7 +53,7 @@ from scripts.production.development_roles import base_kind
 from scripts.whoami import account  # noqa: E402
 from scripts.herdr import herdr_types  # noqa: E402
 from scripts.whoami.account import ResolvedHistoryLabel as ResolvedHistoryLabel, HistoricalAccountUnresolved as HistoricalAccountUnresolved  # noqa: E402
-from scripts.lib import atomic_file, boot_identity, conf, file_lock, machines, models_registry, operation_deadline, process_start, registry_rows, session_folder, session_footer  # noqa: E402
+from scripts.lib import atomic_file, boot_identity, conf, file_lock, machines, models_registry, operation_deadline, peer_reach, process_start, registry_rows, session_folder, session_footer  # noqa: E402
 from scripts.lib.agent_program import resolve_program as resolve_program
 from scripts.lib.process_failure import failure_detail
 from scripts.lib.probe_session import PROBE_ENV  # noqa: E402
@@ -2407,10 +2407,10 @@ def _run_queued_profile_move(entry: next_moves.ProfileNextMove) -> subprocess.Co
 def run_profile_on_registry_host(host: str, *arguments: str) -> subprocess.CompletedProcess[str]:
     seconds = conf.read("accounts").whole("role_map_timeout_seconds")
     command = "~/.claude/scripts/lib/py ~/.claude/scripts/accounts/accounts.py " + shlex.join(arguments)
-    return subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={seconds}", "-o", f"ServerAliveInterval={seconds}",
-         "-o", "ServerAliveCountMax=1", host, command],
-        stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False)
+    ssh = ("ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={seconds}", "-o", f"ServerAliveInterval={seconds}",
+           "-o", "ServerAliveCountMax=1", host)
+    return peer_reach.confirmed_process(host, ssh, command, lambda argv: subprocess.run(
+        argv, stdin=subprocess.DEVNULL, text=True, capture_output=True, check=False))
 
 
 def _run_profile_with_registry(entry: next_moves.ProfileNextMove) -> subprocess.CompletedProcess[str]:

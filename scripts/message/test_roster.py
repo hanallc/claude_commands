@@ -45,6 +45,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
 from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.mac_test.mac_ssh_test_support import real_exit_codes
 from scripts.message import review_hold, unit_labels
 
 SCRIPTS = Path(__file__).parents[1]
@@ -132,6 +133,7 @@ class RosterTests(unittest.TestCase):
     def setUp(self) -> None:
         clear_runtime_names()
         self.addCleanup(clear_runtime_names)
+        _ = self.enterContext(real_exit_codes())
         _ = self.enterContext(mock.patch.object(names, "load_names", return_value=fixture_names()))
         # Fixture processes run as this test's own pid: never read the real account it runs on.
         _ = self.enterContext(mock.patch.object(account, "process_config_dir", return_value=None))

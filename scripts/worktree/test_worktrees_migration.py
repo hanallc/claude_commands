@@ -540,6 +540,24 @@ class WorktreeLifecycleTests(WorktreeLayoutFixture):
         self.assertIn(f"main output {other} -> {self.root}/build/other/main", result.stdout)
         self.assertEqual((other / "target").readlink(), self.root / "build/other/main")
 
+    def test_a_mac_migration_gives_the_exit_code_of_the_mac_and_prints_its_lines(self) -> None:
+        """SSH ends with 0 for each command, as on the Mac."""
+        binaries = self.root / "mac-bin"
+        binaries.mkdir()
+        ssh = binaries / "ssh"
+        for answer, work, expected, printed, reason in (
+                ('sh -c "$work"', "echo one; echo; echo two; exit 3", 3, "one\n\ntwo\n", ""),
+                ('sh -c "$work"', "printf last", 0, "last", ""),
+                ("echo one", "exit 0", 1, "one\n", "migrate on ")):
+            with (self.subTest(answer=answer, work=work), redirect_stdout(StringIO()) as output,
+                  redirect_stderr(StringIO()) as errors,
+                  patch.dict(os.environ, {"PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}"})):
+                _ = ssh.write_text(f'#!/bin/sh\nfor work; do :; done\n{answer}\nexit 0\n', encoding="utf-8")
+                ssh.chmod(0o755)
+                self.assertEqual(worktrees._run_on_mac(work), expected)  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(output.getvalue().rstrip("\n"), printed.rstrip("\n"))
+                self.assertTrue(errors.getvalue().startswith(reason), errors.getvalue())
+
     def test_run_ssh_waits_for_ssh_to_end_on_sigterm(self) -> None:
         marker = self.root / "ended"
         # The fake ssh sends SIGTERM to the caller, sleeps briefly, and then records whether it leads its own session.

@@ -37,6 +37,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.stop_injection_test_support import stop_in_child
 from scripts.lib.socket_test_support import short_socket_directory
+from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed, real_exit_codes
 from scripts.message import review_hold, send, send_later
 from scripts.message import failed_lookup
 from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT
@@ -2071,6 +2072,23 @@ class SendTests(SendFixture):
                     for folder in ("queue", "undelivered-messages"):
                         self.assertFalse(list((root / folder).glob("*.jsonl")))
 
+    def test_the_answer_of_the_mac_decides_the_message_although_ssh_ends_with_zero(self) -> None:
+        command = ["--machine", "mac", "--from", "job", "--text", "Read the report."]
+        for name, answer, errors, expected, kept in (
+                ("unknown", printed(2, "REFUSED: no recipient\n"), "SEND_RECIPIENT_MISSING\n", "REFUSED: ", 0),
+                ("ambiguous", printed(2, "REFUSED: more than one\n"), "SEND_RECIPIENT_AMBIGUOUS\n", "REFUSED: ", 0),
+                ("sent", printed(0, "SENT: recipient\n"), "", "SENT: ", 0),
+                ("no exit code", "SENT: recipient\n", "", "KEPT: ", 1)):
+            with (self.subTest(name=name), hidden_exit_codes(), mock.patch.object(review_hold, "request_kept_delivery"),
+                  mock.patch.object(send, "run", return_value=(0, answer, errors)) as submit,
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+                code = send.main([*command, "--to", "session:" + name.replace(" ", "-")])
+                self.assertTrue(output.getvalue().startswith(expected), output.getvalue())
+                self.assertEqual(code, 2 if expected == "REFUSED: " else 0)
+                submit.assert_called_once()
+                self.assertEqual(submit.call_args.args[1], "Read the report.")
+                self.assertEqual(len(list((self.root / "queue").glob("*.jsonl"))), kept)
+
     def test_unknown_peer_name_refuses_the_send_and_releases_the_key(self) -> None:
         peer = self.root / "peer"
         peer.mkdir()
@@ -2423,6 +2441,7 @@ class PeerSendTests(RecipientStaffFixture, ShutdownTestCase):
     @override
     def setUp(self) -> None:
         super().setUp()
+        _ = self.enterContext(real_exit_codes())
         self.staff_rows: dict[str, staff.StaffRow] = {}
         reader = duty_holder_fixture(staff.Duty.MESSAGE_OWNER_NOTICES)
         _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=reader))

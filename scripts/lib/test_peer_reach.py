@@ -13,7 +13,8 @@ from unittest.mock import Mock, patch
 
 from scripts.accounts import role_map
 from scripts.agents import remote
-from scripts.lib import conf, peer_reach
+from scripts.lib import conf, machines, peer_reach
+from scripts.mac_test.mac_ssh_test_support import answer
 from scripts.message import roster
 
 
@@ -61,8 +62,8 @@ class PeerReachTests(unittest.TestCase):
             self.assertEqual(remote.run_remote(["status"]), (255, ""))
         self.assertEqual(run.call_count, 1)
         self.assertIn("ConnectTimeout=", " ".join(cast(list[str], run.call_args.args[0])))
-        for answer in (first, second):
-            self.assertIsInstance(answer, roster.PeerNotReached)
+        for snapshot in (first, second):
+            self.assertIsInstance(snapshot, roster.PeerNotReached)
         assert isinstance(second, roster.PeerNotReached)
         self.assertIn("Connection timed out", second.reason)
         record = cast(dict[str, object], json.loads((self.state / peer_reach.RECORD_FOLDER / f"{host}.json").read_text()))
@@ -71,12 +72,49 @@ class PeerReachTests(unittest.TestCase):
 
     def test_role_map_calls_skip_ssh_while_the_record_lasts(self) -> None:
         failed = subprocess.CompletedProcess(["ssh"], 255, "", "ssh: connect to host mac port 22: Connection timed out\n")
+        mac = machines.workstations()
         with (patch.object(conf, "read", return_value=Mock(whole=Mock(return_value=30))),
+              patch.object(machines, "workstations", return_value=mac),
               patch.object(subprocess, "run", return_value=failed) as run):
             for _ in range(2):
                 with self.assertRaisesRegex(OSError, "Connection timed out"):
                     _ = role_map.ssh_role_map(("status", "--stored", "--json"), machine="mac")
         self.assertEqual(run.call_count, 1)
+
+    def test_the_mac_exit_code_replaces_the_zero_of_ssh(self) -> None:
+        """Tailscale SSH on the Mac ends with 0 for each command."""
+        def ssh(command: list[str]) -> peer_reach.Reply:
+            done = subprocess.run(["sh", "-c", command[-1]], input="body", capture_output=True, text=True, check=False)
+            return 0, done.stdout, done.stderr
+
+        for work, reply in (("echo out; echo why >&2; exit 3", (3, "out\n", "why\n")), ("printf abc", (0, "abc", "")),
+                            ("exit 255", (255, "", "")), ("cat", (0, "body", "")), (":", (0, "", "")),
+                            ('(exit 4); printf "rc=%s\\n" $?', (0, "rc=4\n", ""))):
+            with self.subTest(work=work):
+                self.assertEqual(peer_reach.run("mac", [work], ssh), reply)
+
+    def test_an_answer_with_no_exit_code_is_a_lost_connection(self) -> None:
+        for reply, expected in (((0, "SENT: x\n", "why\n"), (255, "SENT: x\n", "why\n" + peer_reach.NO_EXIT_CODE)),
+                                ((255, "", "closed\n"), (255, "", "closed\n")), ((None, "", ""), (None, "", ""))):
+            with self.subTest(reply=reply):
+                self.assertEqual(peer_reach.run("mac", ["work"], lambda _command, reply=reply: reply), expected)
+        self.assertIsNone(peer_reach.recent_not_reached("mac"))
+
+    def test_an_accounts_command_that_fails_on_the_mac_raises_its_reason(self) -> None:
+        mac = machines.workstations()
+        for reply, refused, reason in ((answer(1, "", "the group is busy\n"), True, "the group is busy"),
+                                       (subprocess.CompletedProcess(["ssh"], 0, "{}", ""), False, peer_reach.NO_EXIT_CODE)):
+            with (self.subTest(reason=reason), patch.object(subprocess, "run", return_value=reply),
+                  patch.object(conf, "read", return_value=Mock(whole=Mock(return_value=30))),
+                  patch.object(machines, "workstations", return_value=mac),
+                  self.assertRaisesRegex(OSError, reason) as raised):
+                _ = role_map.ssh_role_map(("group-move-retry-start", "units"), machine="mac")
+            self.assertEqual(isinstance(raised.exception, role_map.RemoteCommandRefused), refused)
+
+    def test_a_call_from_the_mac_keeps_the_exit_code_of_ssh(self) -> None:
+        call = Mock(return_value=(7, "out", "why"))
+        self.assertEqual(peer_reach.run("natedev", ["work"], call), (7, "out", "why"))
+        self.assertEqual(cast(list[str], call.call_args.args[0])[-2:], ["natedev", "work"])
 
 
 if __name__ == "__main__":

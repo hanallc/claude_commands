@@ -30,6 +30,8 @@ from unittest import mock
 from uuid import uuid4
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.stop_injection_test_support import InjectedStop, stop_once, stop_in_child
+from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed
+from scripts.notify.push_reference import PushIdentity
 from scripts.message import review_hold, send, send_budget
 from scripts.message import failed_lookup
 from scripts.message.send_result import SEND_CLOSED_EXIT
@@ -2172,6 +2174,16 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 budgets.append((delivery, retirement))
             self.assertEqual(budgets[1][0] - budgets[0][0], 60)
             self.assertEqual(budgets[1][1] - budgets[0][1], 60)
+
+    def test_a_failed_retirement_on_the_mac_says_that_the_push_can_repeat(self) -> None:
+        identity = PushIdentity("Sender", "mac-push")
+        for output, expected in ((printed(0, "RETIRED: mac-push\n"), 0), (printed(1, "FAILED: no network\n"), send.EXIT["failed"]),
+                                 ("RETIRED: mac-push\n", send.EXIT["failed"])):
+            with (self.subTest(output=output), hidden_exit_codes(),
+                  mock.patch.object(send, "run", return_value=(0, output, ""))):
+                code, line = send.retire_record(identity, "fixture-peer")
+            self.assertEqual(code, expected, line)
+            self.assertEqual("may still repeat" in line, expected != 0)
 
     def test_unconfirmed_ssh_without_a_key_logs_unconfirmed(self) -> None:
         message = send.Message("codex:remote", "session:origin", "Report", "Report.", None)

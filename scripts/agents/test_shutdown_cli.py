@@ -19,7 +19,7 @@ from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, cast, final
+from typing import Literal, cast, final, override
 from unittest import mock
 from scripts.accounts import accounts, role_map
 from scripts.agents import set_model, shutdown_failures, shutdown_record, status_entry, test_stop_resume
@@ -33,6 +33,7 @@ from scripts.lib import live_settings, main_push_lock, session_move
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.test_models_registry import unchanged_profile, write_registry
+from scripts.mac_test.mac_ssh_test_support import real_exit_codes
 from scripts.message import roster, sessions
 from scripts.production import showrunners, staff, staff_test_support, unit_config, add_unit, the_list, update_registration
 from scripts.production.cli_fixture import ImmutableGitSeed
@@ -51,6 +52,10 @@ from scripts.agents.shutdown_cli_test_support import (
 
 
 class AgentsUsageTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        _ = self.enterContext(real_exit_codes())
+
     def test_resume_forwards_a_mac_staff_row_through_ssh(self) -> None:
         for kind in ("unit", "showrunner"):
             with self.subTest(kind=kind):

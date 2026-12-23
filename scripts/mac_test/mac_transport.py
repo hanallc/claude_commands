@@ -31,7 +31,10 @@ class CommandOutput:
 
 class MacStatusMarker(Enum):
     RC = "rc="
+    PEER_EXIT = "peer_exit="
     APPEND_RC = "append rc"
+    # The work of a peer call can print its own rc= line, so the peer call uses a different marker.
+    APPEND_PEER_EXIT = "append peer_exit"
 
 
 class MacReceiptEvidence(Enum):
@@ -66,9 +69,9 @@ def run_mac_command[CaptureFailure](
     *, marker: MacStatusMarker = MacStatusMarker.APPEND_RC, final_marker: bool = False,
 ) -> MacCommandExited | MacCommandUnconfirmed | CaptureFailure:
     """Get the command status from one complete marker in the SSH output."""
-    if marker is MacStatusMarker.APPEND_RC:
-        work = f"(\n{work}\n)\nprintf '\\nrc=%s\\n' \"$?\""
-        marker = MacStatusMarker.RC
+    if marker in (MacStatusMarker.APPEND_RC, MacStatusMarker.APPEND_PEER_EXIT):
+        marker = MacStatusMarker.RC if marker is MacStatusMarker.APPEND_RC else MacStatusMarker.PEER_EXIT
+        work = f"(\n{work}\n)\nprintf '\\n{marker.value}%s\\n' \"$?\""
     reply = capture([*ssh, work])
     if isinstance(reply, subprocess.CompletedProcess):
         completed = cast(subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes], reply)

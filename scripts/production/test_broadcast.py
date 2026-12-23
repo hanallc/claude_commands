@@ -32,6 +32,7 @@ from scripts.agents import remote
 from scripts.herdr import herdr
 from scripts.herdr.place import HerdrPlace
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, real_exit_codes
 from scripts.message import codex_daemon, review_hold, send, test_roster
 from scripts.message import process_table
 from scripts.message import roster
@@ -139,6 +140,7 @@ class BroadcastTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         _ = self.enterContext(patch.object(names, "load_names", return_value=fixture_names()))
+        _ = self.enterContext(real_exit_codes())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         _ = (self.root / "send.py").write_text(SEND_STUB, encoding="utf-8")
         _ = (self.root / "ps").write_text("", encoding="utf-8")
@@ -151,10 +153,11 @@ class BroadcastTests(unittest.TestCase):
             + "import base64, gzip, json, os, shlex, sys\n"
             + "from pathlib import Path\n"
             + "with open(os.environ['SSH_RECORD'], 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            + "if code := os.environ.get('SSH_PEER_EXIT'): import atexit; atexit.register(print, '\\npeer_exit=' + ('0' if 'roster.py' in sys.argv[-1] else code))\n"
             + "if os.environ.get('SSH_FAIL'): print('ssh: connection refused', file=sys.stderr); raise SystemExit(255)\n"
             + "if 'roster.py' in sys.argv[-1]: print(base64.b64encode(gzip.compress(os.environ['SSH_SNAPSHOT'].encode())).decode() if '--gzip' in sys.argv[-1] else os.environ['SSH_SNAPSHOT']); raise SystemExit(0)\n"
             + "if 'SSH_LEGACY_STAFF_FAILURE' in os.environ: print(os.environ['SSH_LEGACY_STAFF_FAILURE']); raise SystemExit(1)\n"
-            + "arguments = shlex.split(sys.argv[-1])\n"
+            + "arguments = shlex.split(sys.argv[-1].removeprefix('(\\n').rsplit('\\n)\\n', 1)[0])\n"
             + "index = next(i for i, item in enumerate(arguments) if item.endswith('/broadcast.py'))\n"
             + "for item in arguments[:index]:\n"
             + "    if item.startswith('BROADCAST_') and '=' in item: key, value = item.split('=', 1); os.environ[key] = value\n"
@@ -1560,6 +1563,16 @@ class BroadcastTests(unittest.TestCase):
                 self.assertEqual(len([line for line in output.splitlines() if "mac:" in line and "NOT sent" in line]), 1)
                 self.assertEqual([line for line in output.splitlines() if line.startswith(broadcast.NOT_REACHED_SUMMARY)],
                                  summary)
+
+    def test_a_broadcast_that_fails_on_the_mac_or_gives_no_exit_code_reports_the_mac(self) -> None:
+        self.peer_rows = [replace(entry("Mac Claude", "session:mac-id"), machine="mac")]
+        for peer_exit, expected, reason in (("0", 0, ""), ("4", 1, "NOT sent: exit 4"),
+                                      ("", 1, f"NOT sent: {peer_reach.NO_EXIT_CODE}")):
+            with self.subTest(peer_exit=peer_exit), hidden_exit_codes():
+                result, output, errors = self.run_main("--all", "all", here=False, SSH_PEER_EXIT=peer_exit)
+                self.assertEqual(result, expected, output + errors)
+                self.assertIn(reason, output)
+                self.assertNotIn("peer_exit=", output + errors)
 
     def test_recording_sender_is_forwarded_only_when_selected_in_the_environment(self) -> None:
         for selected in (True, False):

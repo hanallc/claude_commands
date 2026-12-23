@@ -34,7 +34,7 @@ from scripts.whoami import account  # noqa: E402
 from scripts.production.development_roles import base_kind
 from scripts.production import staff  # noqa: E402
 from scripts.agents import code_mode, member_launch, remote
-from scripts.lib import claude_flags, models_registry
+from scripts.lib import claude_flags, models_registry, peer_reach
 from scripts.lib import names as display_names  # noqa: E402
 
 USAGE = "usage: herdr_sessions.py list [--on <host>] | sort-tabs | attach <name> | focus <name> | attach-remote <host> <name> | start [--name N] [--cwd D] [-- <claude args>] | resume <name> --session-id ID --cwd D [--config-dir D] [--restore] [--prompt-file P] [--attach] [-- <claude args>]"
@@ -54,10 +54,9 @@ class RemoteHost:
 
 def _remote_list(host: RemoteHost) -> int:
     try:
-        result = subprocess.run(
-            ["ssh", host.target, "~/.claude/scripts/lib/py", "~/.claude/scripts/herdr/herdr_sessions.py", "list"],
-            capture_output=True, text=True, check=False, timeout=REMOTE_LIST_TIMEOUT,
-        )
+        result = peer_reach.confirmed_process(
+            host.target, ("ssh", host.target), "~/.claude/scripts/lib/py ~/.claude/scripts/herdr/herdr_sessions.py list",
+            lambda argv: subprocess.run(argv, capture_output=True, text=True, check=False, timeout=REMOTE_LIST_TIMEOUT))
     except subprocess.TimeoutExpired:
         print(f"herdr_sessions: {host.target}: remote list timed out after {REMOTE_LIST_TIMEOUT} seconds", file=sys.stderr)
         return 1

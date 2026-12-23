@@ -23,6 +23,7 @@ from scripts.accounts.home_test_support import clear_notes_directory_cache
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import conf, conf_fixture, machines
 from scripts.lib.conf import UseConfiguredValue
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes, real_exit_codes
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.production.showrunner_registry_test_support import scratch_showrunner_registry
 from scripts.whoami import agent_accounts, note_file, run_out, usage_store
@@ -726,7 +727,7 @@ class NextMovesTests(unittest.TestCase):
         with (patch.object(role_map, "ssh_role_map", side_effect=ssh),
               patch.object(accounts, "read_status", return_value=reading) as status,
               patch.object(accounts, "_apply_queued_profile_move", side_effect=apply),
-              patch.object(subprocess, "run", side_effect=run),
+              patch.object(subprocess, "run", side_effect=run), real_exit_codes(),
               patch.object(conf, "read", return_value=config)):
             next_moves.add_profile_next_move(entry)
             _ = accounts.run_queued_profile_moves(NOW, account_config=config)
@@ -740,6 +741,19 @@ class NextMovesTests(unittest.TestCase):
         self.assertEqual(remote_results, [False, True])
         self.assertEqual(next_moves.read_profile_next_moves(include_finished=True),
                          (replace(entry, started=True, outcome="completed"),))
+
+    def test_a_profile_move_that_fails_on_the_mac_saves_no_receipt(self) -> None:
+        """SSH ends with 0 for a move that failed on the Mac."""
+        entry = replace(self.profile_entry(next_moves.TargetReset(NOW)), registry_host="mac", started=True)
+        with patch.object(role_map, "is_role_map_host", return_value=True):
+            next_moves.add_profile_next_move(entry)
+            for reply, reason in ((answer(1, "", "the quota is unavailable\n"), "the quota is unavailable"),
+                                  (CompletedProcess(["ssh"], 0, "", ""), "The Mac printed no exit code.")):
+                with self.subTest(reason=reason), hidden_exit_codes(), patch.object(subprocess, "run", return_value=reply):
+                    _ = accounts.run_queued_profile_moves(NOW, account_config=conf.read("accounts"))
+                saved, = next_moves.read_profile_next_moves()
+                self.assertEqual(saved.outcome, entry.outcome)
+                self.assertIn(reason, saved.reason)
 
     def test_legacy_log_defaults_to_all_models_and_fable_round_trips(self) -> None:
         legacy = {"id": "old", "group": "units", "at_percent": 7, "to": "claude2", "added_at": NOW.isoformat()}

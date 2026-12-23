@@ -17,17 +17,18 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from scripts.lib import autocompact, models_registry
+from scripts.lib import autocompact, models_registry, peer_reach
 from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.script_envelope import script_prompt
 
 from datetime import datetime, timezone
 from typing import TypedDict, cast, override
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 from scripts.herdr import pane_reader, herdr, pane_launch
 from scripts.herdr import herdr_sessions
 from scripts.herdr.test_herdr import codex_foreground_cases
+from scripts.mac_test.mac_ssh_test_support import answer
 from scripts.message import sessions, codex_daemon
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.herdr.fake_herdr import CommandResponse
@@ -526,20 +527,22 @@ class HerdrSessionsTests(unittest.TestCase):
 
     def test_remote_list_runs_the_hosts_cli_and_preserves_its_output(self) -> None:
         output = "writing\tstandalone\tmy conversation\nunit\tunit production/unit\tdirector\n"
-        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
-                ["ssh"], 0, output, "")) as remote:
+        with patch.object(subprocess, "run", return_value=answer(0, output)) as remote:
             self.assertEqual(self.call("list", "--on", "user@mac"), (0, output, ""))
-        remote.assert_called_once_with(
-            ["ssh", "user@mac", "~/.claude/scripts/lib/py", "~/.claude/scripts/herdr/herdr_sessions.py", "list"],
-            capture_output=True, text=True, check=False, timeout=15,
-        )
+        remote.assert_called_once_with(ANY, capture_output=True, text=True, check=False, timeout=15)
+        command = cast(list[str], remote.call_args.args[0])
+        self.assertEqual(command[:-1], ["ssh", "user@mac"])
+        self.assertIn("~/.claude/scripts/lib/py ~/.claude/scripts/herdr/herdr_sessions.py list", command[-1])
         self.assertEqual(self.commands(), [])
 
     def test_remote_list_failures_name_the_host_and_return_one_line(self) -> None:
-        for status, reason in ((255, "ssh: host unreachable\nConnection closed\n"),
-                               (1, "herdr_sessions: cannot read sessions\n"), (3, "")):
-            with (self.subTest(status=status), patch.object(subprocess, "run", return_value=
-                    subprocess.CompletedProcess(["ssh"], status, "partial output", reason))):
+        unreachable = "ssh: host unreachable\nConnection closed\n"
+        unread = "herdr_sessions: cannot read sessions\n"
+        for status, reason, reply in (
+                (255, unreachable, subprocess.CompletedProcess(["ssh"], 255, "partial output", unreachable)),
+                (255, peer_reach.NO_EXIT_CODE, subprocess.CompletedProcess(["ssh"], 0, "partial output", "")),
+                (1, unread, answer(1, "partial output", unread)), (3, "", answer(3, "partial output"))):
+            with self.subTest(status=status, reason=reason), patch.object(subprocess, "run", return_value=reply):
                 code, output, error = self.call("list", "--on", "mac")
             self.assertEqual((code, output), (1, ""))
             self.assertEqual(len(error.splitlines()), 1)
