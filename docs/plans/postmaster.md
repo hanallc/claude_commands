@@ -555,3 +555,12 @@ On main, a send can still fail and require manual recovery.
 ## Phase waittest — release log rows of two recipients are not lost (List 5857)  · status: done (on main 8ef48ad90c)
 1. Cut (postmaster-waittest-r1 0b3db76c3a, main 8ef48ad90c): log_release_wait writes under one lock; the test gives each thread its own clock.
 2. Second row (phase waittest2, postmaster-waittest2-r3 c2f9e3dc40) is on main d76c4ea928: each message log row is one os.write to an O_APPEND file with no lock and no time limit; a short write is completed and a broken row boundary repaired.
+
+## Phase keylog — a shorter wait for the message lock (List 3153)  · status: second part waits for its merge
+1. First part (row 1a, main adb7ff9518): the key file has one line for each key, and the tools can also read a file of changes. No tool writes that file yet.
+2. Second part (postmaster-keylog-r10 963ea4d5a2): once each day the tool removes finished event keys that are more than 7 days old.
+3. The step that writes only the changed keys starts after one day of records shows no program from an older copy.
+
+## Phase stopname — one name for a stopped run (List 5828)  · status: first part done (on main cd6087130d)
+1. First part: the tools read the old and the new name, and write only the old name.
+2. The second part writes only the new name. It starts when no program from before the first part runs.
