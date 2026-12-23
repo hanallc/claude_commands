@@ -1183,14 +1183,20 @@ A refused row lock preserves the entry.
 A partial liveness read prints an anomaly and prunes nothing.
 Recorded stopped rows remain pending.
 Each stop holder saves its selected rows while it holds their row locks.
-A refused stop removes its provisional entry before the row lock releases.
+After a refused stop, `agents stop` removes the provisional entry for a non-worker before it releases the row lock.
 No command clears the whole record.
 It starts nothing.
 `stop --all --only ID[,ID...]` and `stop --all --account ACCOUNT` merge selected rows into the record.
 These scoped stops preserve other saved rows.
 A live session without a staff row prints one anomaly line. Stop does not save it.
 `agents restart --all` uses the same selection and stop loop, then resumes the selected rows.
-It keeps only the row IDs whose starts failed.
+Restart keeps the saved entry after a failed or unconfirmed stop.
+If restart ends before the start step, a later `agents restart` can resume the session.
+After worker recovery, restart checks the original stop target again before it removes the entry.
+Without a stop target, restart uses the existing live conversation check.
+For a worker selected by ID, the current conversation must also run in the target process.
+If either check fails, restart keeps the entry. Each restored worker leaves the list independently.
+An earlier worker entry stays on the list until worker recovery resolves it.
 Before it stops a worker, restart checks the settings for that worker's assigned role.
 If the settings are invalid or unreadable, restart reports the role error and leaves the worker running.
 Restart checks the worker's current role under its row lock. If the role changed, restart leaves the worker running.

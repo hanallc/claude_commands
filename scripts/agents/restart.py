@@ -3333,6 +3333,9 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                     role_changes_by_holder[holder.id] = changed
                 if holder.id in changed:
                     return True, ()
+                if (after_stop is AfterStop.RESTART and base_kind(holder.kind) == "worker"
+                        and holder.id in shutdown_record.read()):
+                    saved_before.add(holder.id)
                 shutdown_record.update(started=[], pending=[member for member in saved_by_holder[holder.id]
                                         if staff.StaffId(member) not in changed])
                 recorded.set()
@@ -3370,7 +3373,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                 if stopped and operation is not None and after_stop is AfterStop.RESTART:
                     operation.claim_rows([member for member in saved_by_holder[holder.id]
                                           if staff.StaffId(member) not in changed and staff.StaffId(member) not in workers])
-                if not stopped and base_kind(holder.kind) != "worker":
+                if not stopped and after_stop is AfterStop.KEEP_STOPPED and base_kind(holder.kind) != "worker":
                     if previous_hold is not None:
                         _ = staff.set_hold(str(holder.id), previous_hold)
                     if holder.id not in saved_before:
@@ -3454,7 +3457,26 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
             report.issues[member] = (FollowUp(report.targets[member], reason, step, operator=True) if issue is None else
                 replace(issue, reason=f"{issue.reason.rstrip('.')}. {reason}", step=f"{issue.step} {step}", operator=True))
 
-    def remove_started(holder: staff.StaffRow, blocked_workers: set[staff.StaffId]) -> None:
+    def original_is_live(holder: staff.StaffRow) -> bool:
+        assert report is not None
+        worker = base_kind(holder.kind) == "worker"
+        if worker and holder.id in saved_before:
+            return False
+        target = report.stop_targets.get(holder.id)
+        if target is None:
+            # With no signal target, the conversation check already proved this session live.
+            return True
+        try:
+            if worker:
+                live = herdr.read_conversation(str(holder.current_session))
+                if not isinstance(live, herdr.LiveConversation) or target.pid not in live.pids:
+                    return False
+            return isinstance(sessions.process_liveness(target.pid, target.start), sessions.LiveSessionProcess)
+        except errors:
+            return False
+
+    def remove_started(holder: staff.StaffRow, blocked_workers: set[staff.StaffId], *,
+                       original_still_running: bool = False) -> None:
         if (base_kind(holder.kind) == "producer"
                 and (isinstance(holder.exited, staff.Exited) or isinstance(holder.paused, staff.Paused))):
             _ = staff.resume(str(holder.id))
@@ -3468,9 +3490,11 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                     else:
                         report.issues[member] = FollowUp(report.targets[member], "Work stays on hold",
                                                          "The director resumes the session when ready.")
+        if original_still_running and holder.id not in resolved and original_is_live(holder):
+            resolved.add(holder.id)
         done = [member for member in members_by_holder[holder.id]
                 if (member_id := staff.StaffId(member)) not in blocked_workers
-                and (member_id in resolved or base_kind(record.rows_by_id[member_id].kind) != "worker")]
+                and (member_id in resolved or not original_still_running and base_kind(record.rows_by_id[member_id].kind) != "worker")]
         if done:
             try:
                 shutdown_record.remove_started(done)
@@ -3576,7 +3600,7 @@ def _restart(pane_evidence: ExitStack, operation: shutdown_record.RestartActivit
                         _ = _restore_workers(current, current_record, observed=holder_observed,
                                              reports=resume_checks.worker_restores, owner_restarted=False)
                 finally:
-                    remove_started(current, blocked_workers)
+                    remove_started(current, blocked_workers, original_still_running=True)
                 return RestartDisposition.DID_NOT_STOP
 
             def check_failed_stop() -> herdr.LiveConversation | herdr.StoppedConversation | RestartDisposition:
