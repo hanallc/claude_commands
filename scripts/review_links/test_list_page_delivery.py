@@ -193,8 +193,8 @@ class ListPageDeliveryTests(ListPageFixture):
  check(result.result==='stored' && sends.length===1 && uploads.length===1 &&
   uploads[0].get('hold')===sends[0] && uploads[0].get('number')==='1' &&
   uploads[0].get('name')==='gate.png','The picture uses the Tell request once.');
- await until(()=>!form.dataset.sending);
- check(words.value==='' && !document.hasUnresolvedImagePaste(words),'The saved Tell clears the box and picture.');
+ await until(()=>!form.dataset.sending && words.value==='');
+ check(!document.hasUnresolvedImagePaste(words),'The delivered Tell clears the box and picture.');
 """.replace("PNG_DATA", PNG))
         saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
         self.assertEqual([entry.words for entry in saved.values() if entry.action == "tell"], ["Image:"])

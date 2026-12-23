@@ -15,7 +15,7 @@ import time
 import threading
 import unittest
 from collections.abc import Buffer, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 from functools import partial
 from http.server import BaseHTTPRequestHandler
@@ -346,7 +346,9 @@ class ReviewPageTests(ReviewPageFixture):
         with patch.object(cache, "_build_from_stores", side_effect=build):
             cache.start()
             try:
-                self.assertTrue(retry.wait(TEST_HANG_GUARD_SECS))
+                with suppress(ValueError):
+                    cache.await_first_build()
+                self.assertTrue(retry.wait(TEST_HANG_GUARD_SECS), "A page read must start the next build.")
                 with self.assertRaisesRegex(ValueError, "The Review snapshot is not available"):
                     cache.await_first_build()
             finally:

@@ -12178,8 +12178,23 @@ function confirmTell(key,record){
  }
  if(!clear) return;
  drafts.set(key,{...draft,words:''});
+ // The unsent words kept this row on the page.
+ queueMicrotask(()=>{releaseDraftRows();tableView.apply(false);});
  try{repairRequests.rememberDraft(key,drafts.get(key));}
  catch(error){if(notice) showActionFailure(notice,error.message);}
+}
+const followedTells=new Set();
+// The server can deliver the words after the first status read, also when the card is closed.
+function followTell(item,key,identity,reads=0){
+ if(!reads && followedTells.has(identity)) return;
+ followedTells.add(identity);
+ setTimeout(async()=>{
+  const record=unresolvedActionWords.get(key)?.get(identity);
+  if(!record || record.failed?.length){followedTells.delete(identity);return;}
+  if(!record.sending && !pageRefresh.pageHidden())
+   await restoreSavedWordsRetries(rowIn(content,key) ?? item,undefined,record);
+  followTell(item,key,identity,reads+1);
+ },[500,1000,2000,5000,10000][reads] ?? 15000);
 }
 async function restoreSavedWordsRetries(item,source,retry){
  const key=item.dataset.key;
@@ -12328,7 +12343,10 @@ async function checkActionWords(item,submission,data,{path=actionPath,go=false,c
   if(!keep){
    confirmTell(key,checking);
    refreshAfterListSave(true);
-  }else if(error) view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:error});
+  }else{
+   if(error) view.showActionResult(active,submission,'Item '+item.dataset.number,{kind:'failure',message:error});
+   followTell(item,key,identity);
+  }
   return;
  }
  if(go){

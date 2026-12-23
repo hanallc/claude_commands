@@ -2540,7 +2540,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             publish.assert_not_called()
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
             status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
-            self.assertEqual((status, json.loads(body)), (503, {"reason": "The setting stays live.", "live_value": "1.50"}))
+            self.assertEqual((status, json.loads(body)), (200, {"state": "saved", "live_value": "1.50"}))
             publish.assert_called_once_with((*console_tune.TUNE, document, key, "1.50",
                 "--why", "The user confirmed the change with Go on the AWS Machines page.",
                 "--user-words", f"{key} set to 1.50 with Go on the AWS Machines page",

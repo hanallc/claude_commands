@@ -2664,7 +2664,7 @@ window.fetch=async(_path,options={})=>{
             browser = self.chrome()
             root = self.root / "reviews"
             with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-                  patch.object(change_page, "send_to_staff", return_value=None),
+                  patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
                   serve.ReviewLinksServer(("127.0.0.1", 0), root) as server):
                 thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
                 thread.start()
@@ -2691,6 +2691,7 @@ window.fetch=async(_path,options={})=>{
  form.querySelector('[value="tell"]').click();
  if(!form.dataset.sending) throw new Error('Tell did not submit.');
  await finished;
+ for(const end=Date.now()+15000;!row.hidden && Date.now()<end;) await new Promise(resolve=>setTimeout(resolve,20));
  return {before,after:[row.hidden,Number(chip.dataset.filterCount),row.dataset.state],
   sameRow:row===document.querySelector('[data-number="ITEM_NUMBER"]')};
 })()""".replace("STUDIO_FORM", AWAIT_STUDIO_FORM).replace("ITEM_NUMBER", str(item.number)),

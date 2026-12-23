@@ -2095,6 +2095,8 @@ class ReviewSnapshotCache:
         """Allow a short first build to finish before the browser needs a retry."""
         with self._condition:
             if isinstance(self._snapshot, SnapshotUnavailable) and self._thread.is_alive() and self.initialize_on_start:
+                # A failed build waits for the idle deadline until a page reads.
+                self.readers.review.read()
                 if not self._condition.wait_for(
                         lambda: isinstance(self._snapshot, ReviewSnapshot) or self._first_build_failed
                         or not (self._busy or self._wake.is_set()),
