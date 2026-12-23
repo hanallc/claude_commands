@@ -57,7 +57,7 @@ class NotBefore:
     @property
     def text(self) -> str:
         day = "" if self.same_day else f"{self.local_time:%b} {self.local_time.day} "
-        return f"Not before {day}{self.local_time:%H:%M}"
+        return f"Not before {day}{self.local_time:%H:%M %Z}"
 
 
 type Reason = NoOwner | HoldingMark | OpenAfterItem | MissingAfterItem | AfterCycle | NotBefore

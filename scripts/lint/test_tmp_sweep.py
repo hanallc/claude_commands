@@ -11,7 +11,7 @@ import io
 import fcntl
 import json
 import os
-from errno import EACCES, EIO
+from errno import EACCES, EINVAL, EIO
 import select
 import signal
 import subprocess
@@ -39,7 +39,7 @@ from scripts.message import sessions
 from scripts.production import list_records, staff, the_list
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file
 
-from scripts.lib import conf, removal_proof, unit_runs
+from scripts.lib import checkout_safety, conf, removal_proof, unit_runs
 from scripts.herdr import worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
@@ -958,6 +958,17 @@ class ProcessUseTests(TmpSweepCase):
                 self.assertEqual(sorted(used.paths), [(str(cwd), 17, tmp_sweep.WORKS_IN) for cwd in targets])
                 self.assertEqual(used.unreadable_process_pids, ())
 
+        for folder in (self.proc / "self", process, process / "task/18", process / "task/19"):
+            (folder / "ns").mkdir()
+            (folder / "ns/mnt").symlink_to(f"mnt:[{folder.name}]")
+            _ = (folder / "mountinfo").write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+        for tid in ("18", "19"):
+            _ = (process / "task" / tid / "mountinfo").write_text(f"2 1 8:1 {self.tmp} /box rw - ext4 disk rw\n")
+        used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual([row for row in used.paths if row[2] == tmp_sweep.SEALED_MOUNT],
+                         [(str(self.tmp), 17, tmp_sweep.SEALED_MOUNT)])
+
     def test_process_scan_reads_a_live_threads_own_root_and_descriptors(self) -> None:
         fake_caller_capabilities(self.proc)
         folder = self.tmp / "old"
@@ -1213,6 +1224,45 @@ class ProcessUseTests(TmpSweepCase):
             assert isinstance(used, tmp_sweep.ProcessUsesKnown)
             self.assertEqual(used.unreadable_process_pids, unreadable)
             self.assertEqual(used.kernel_hidden, ())
+        for folder in (self.proc / "self", process):
+            (folder / "ns").mkdir()
+            (folder / "ns/mnt").symlink_to(f"mnt:[{folder.name}]")
+        _ = (self.proc / "self/mountinfo").write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+        table = process / "mountinfo"
+        _ = (process / "stat").write_text("17 (box) S " + "0 " * 18 + "42 0 0\n")
+        (process / "exe").symlink_to("/bin/tool")
+        (process / "root").symlink_to("/")
+        _ = table.write_text(f"2 1 8:1 {self.tmp} /box rw - ext4 disk rw\n" +
+                             "3 1 0:4 net:[4026532000] /net rw - nsfs nsfs rw\n")
+        used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        with self.subTest("nsfs"):
+            self.assertEqual(used.paths, [(str(self.tmp), 17, tmp_sweep.SEALED_MOUNT)])
+        (process / "task").mkdir()
+        (process / "task/17").symlink_to(process)
+        read_bytes = Path.read_bytes
+
+        def exiting_process(path: Path) -> bytes:
+            if path == table:
+                raise OSError(EINVAL, "no namespace")
+            return read_bytes(path)
+
+        with mock.patch.object(Path, "read_bytes", exiting_process):
+            with self.subTest("checkout EINVAL"):
+                self.assertEqual(checkout_safety.linux_process_directories(self.proc),
+                                 checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(17, Path("/")),)))
+            with self.subTest("sweep EINVAL"):
+                used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+                self.assertEqual(used, tmp_sweep.ProcessUsesKnown([]))
+
+        _ = table.write_text("broken mount table\n")
+        used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(used.unreadable_process_pids, (17,))
+        _ = table.write_bytes(b"")
+        self.assertEqual(tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True),
+                         tmp_sweep.ProcessUsesKnown([]))
+        table.unlink()
         (process / "maps").unlink()
         (process / "maps").mkdir()
         used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
