@@ -14,6 +14,7 @@ from scripts.review_links import (
     test_review_page,
 )
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.list_stop import admission
 import base64
 import hashlib
 import html
@@ -1311,6 +1312,27 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
             self.assertFalse(go_ledger.read(self.root, entry.stem)["used"])
         self.assertEqual(self.request(path).status, 200)
         self.assertTrue(go_ledger.read(self.root, entry.stem)["used"])
+
+    def test_the_list_stop_fixture_waits_for_an_operation_in_flight(self) -> None:
+        started, seen = threading.Event(), threading.Event()
+        holders = admission.holders
+
+        def work() -> None:
+            with admission.operation():
+                started.set()
+                _ = seen.wait(TEST_HANG_GUARD_SECS)
+
+        def read_holders(root: Path) -> tuple[int, ...]:
+            found = holders(root)
+            seen.set()
+            return found
+
+        thread = threading.Thread(target=work)
+        thread.start()
+        self.assertTrue(started.wait(TEST_HANG_GUARD_SECS))
+        with patch.object(admission, "holders", side_effect=read_holders), self.list_stop():
+            self.assertEqual(self.request(f"{go_ledger.GO_CHECK_PATH}?id=none&caller=none").status, 503)
+        thread.join(TEST_HANG_GUARD_SECS)
 
     def test_a_list_stop_defers_review_moves_until_before_delivery_recovery(self) -> None:
         order: list[str] = []

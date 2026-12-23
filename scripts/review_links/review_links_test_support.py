@@ -72,7 +72,7 @@ from scripts.review_links import (
     decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     settings_page, studio_page, staff_names,
 )
-from scripts.lib import atomic_file, conf, models_registry, conf_reads
+from scripts.lib import atomic_file, conf, file_lock, models_registry, conf_reads
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
 from scripts.list_stop import admission
@@ -688,10 +688,17 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     @contextmanager
     def list_stop(self) -> Generator[None]:
-        """Keep the List stopped until the block ends."""
+        """Keep the List stopped until the block ends. As in a real stop, each operation in flight ends first."""
         folder = state_root()
         admission.prepare()
-        admission.write(admission.StopRecord("test", admission.StopState.STOPPED, folder / "backup"))
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        # The server is in this process. If this process took the admission lock, each server operation would be part of it.
+        with file_lock.exclusive_within(folder / admission.GATE_LOCK, TEST_HANG_GUARD_SECS) as gate:
+            self.assertIs(gate, file_lock.LockResult.ACQUIRED)
+            while admission.holders(folder):
+                self.assertLess(time.monotonic(), deadline, "An operation in flight did not end.")
+                time.sleep(0.01)
+            admission.write(admission.StopRecord("test", admission.StopState.STOPPED, folder / "backup"))
         try:
             yield
         finally:
