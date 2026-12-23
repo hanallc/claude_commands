@@ -767,6 +767,22 @@ class BuildLimitsTests(unittest.TestCase):
         self.assertEqual(row.mac.waits, {})
         self.assertEqual(shown.mac.waits, {})
 
+    def test_each_wait_of_a_cargo_build_command_shows_in_the_lane_of_its_repository(self) -> None:
+        base = head_reading()
+        policy = base.explanation.policy
+        base = replace(base, explanation=replace(base.explanation, policy=replace(policy,
+            repository_runs=replace(policy.repository_runs, by_machine_and_repository={"natedev.hana": 1}))))
+        saved = limits_view.Background(frozenset({"hana"}), limits_view.Metric("money", None, None),
+            origins=limits_view.Origins(mac_scopes={}))
+        for name, ci_runner, counted in (("nextest", "", True), ("mend", "", True), ("run", "", False),
+                                         ("nextest", "runner-a", False)):
+            with self.subTest(step=name, ci_runner=ci_runner):
+                step = replace(base.view.waiting[0], project="hana", step=name, ci_runner=ci_runner,
+                               verify=records.NotVerifyCall())
+                wait = limits_view.VisibleWait(queue_view.WaitingBuild(1, step), "Cargo")
+                row, = limits_view.build_limits(base, (), (wait,), {}, {}, saved, UTC).repositories
+                self.assertEqual(list(wait_names(row.natedev.waits).values()), [["Cargo"]] if counted else [])
+
     def test_mac_claim_and_wait_use_the_source_repository_scope(self) -> None:
         base = head_reading()
         with tempfile.TemporaryDirectory() as directory:
