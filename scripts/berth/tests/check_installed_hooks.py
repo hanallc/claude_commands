@@ -107,8 +107,10 @@ class HookWrapperTests(InstalledFrontEndFixture):
         self.assertEqual(len(cast(list[object], claimed)), 1)
         # The released file is still changed. A read must not claim it again.
         for reservation in cast(list[str], claimed):
-            _ = self.engine_command(repository, ["release", reservation, "--json"],
-                                    expected_exit_codes=(0, berth_release.RELEASE_OPEN), session_id="fixture-worker")
+            reply = self.engine_command(repository, ["release", reservation, "--json"],
+                                        expected_exit_codes=(0, berth_release.RELEASE_OPEN), session_id="fixture-worker")
+            if reply["exit_code"] == berth_release.RELEASE_OPEN:
+                self.assertGreaterEqual(cast(int, reply["output_contract_version"]), berth_release.RELEASE_STATE_CONTRACT)
         released = reservations()
         self.assertEqual((after_command(), reservations()), ({}, released))
         # A write after the release is claimed again, also when a read came first.
