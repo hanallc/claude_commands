@@ -833,6 +833,22 @@ class BerthHookTests(unittest.TestCase):
                                  [["hook", "post-tool-use"], ["board", "--json"], ["check", "src/module/new.rs", "--json"]])
         self.assertEqual(self.state(), AWAITING)
 
+    def test_a_file_name_that_is_not_utf_8_keeps_the_stop_for_a_blocked_file(self) -> None:
+        # List 5974: Git prints the bytes of the file name, and the hook must read the other paths too.
+        new = "src/module/new.rs"
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope()))
+        self.answer(envelope("blocked_by_overlap", f"{new} is held by reservation product-1"))
+        (self.repo / "src" / "module").mkdir()
+        _ = (self.repo / new).write_text("fn b() {}\n")
+        _ = (self.repo / "src" / os.fsdecode(b"bad\xff.rs")).write_text("fn b() {}\n")
+        self.assert_board_stop(new)
+        # The recorded name is the same at the next command.
+        self.answer(envelope("clear", acquisition=acquired()))
+        self.assertEqual(self.shell_hook().stdout, "")
+        calls = len(self.berth_calls())
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.assertEqual([call["argv"] for call in self.berth_calls()][calls:], [["hook", "post-tool-use"]])
+
     def quiet_answer(self) -> None:
         """The real answer without its message: a newer cargo-berth has nothing new to report."""
         answer = cast(dict[str, object], json.loads(ENGINE_ANSWER.read_text()))
