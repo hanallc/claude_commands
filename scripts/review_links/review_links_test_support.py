@@ -545,10 +545,12 @@ class ReviewLinksServerFixture(unittest.TestCase):
     @override
     def tearDown(self) -> None:
         # A held send goes through this server, so each one finishes before the server stops, as in the live server.
-        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
-        # Finish writes before test cleanups restore the state folders.
-        self.server.shutdown()
-        self.finish_background_writes()
+        # A browser can still post after the stop. Such a post gets its answer at once, not after half the page limit.
+        with patch.object(send_hold, "result_wait", return_value=0):
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
+            # Finish writes before test cleanups restore the state folders.
+            self.server.shutdown()
+            self.finish_background_writes()
 
     def review_fixture(self, *, changes: int = 0, feature_project: bool = False,
                        list_keeper: bool = True, use_git: bool = False) -> ReviewPageFixture:
@@ -686,6 +688,13 @@ class ReviewLinksServerFixture(unittest.TestCase):
         finally:
             connection.close()
             self.finish_new_item_posts()
+
+    def held_result(self, path: str) -> tuple[int, str, dict[str, object]]:
+        """Read the result of a held send again until the server has finished the send."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while (reply := self.held_http("GET", path))[0] == 202:
+            self.assertLess(time.monotonic(), deadline, "The server did not finish the held send.")
+        return reply
 
     @contextmanager
     def list_stop(self) -> Generator[None]:
