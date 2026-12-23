@@ -591,7 +591,9 @@ The build log records each removal with the cause `finished worktree`. The next 
 Task and expired folder checks ignore tracking branches from file remotes that depend on storage inside the folder.
 The checks follow Git directories, symbolic links and alternate object stores.
 An unreadable local remote keeps the folder.
-Tracking branches still count for network remotes and absent local remotes.
+The checks inspect all fetch and push URLs. One internal URL makes the remote internal.
+If an internal remote fetches into another namespace, neither check counts tracking branches.
+The task check can count tracking branches for an absent local source. The expired check keeps the folder if the source is absent.
 If the folder contains a linked worktree's common Git directory, the check covers its local branches and tags.
 The expired folder check also ignores source branches and tags from internal remotes.
 It ignores alternate refs if any alternate object store lies inside the folder.

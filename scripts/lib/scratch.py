@@ -2591,19 +2591,76 @@ class RemovalWorkCheck(Enum):
     LANDED = "landed"
 
 
+@dataclass(frozen=True)
+class _RemoteEvidence:
+    """Git arguments for tracking refs and source URLs outside the removal tree."""
+
+    tracking: list[str]
+    sources: list[str]
+
+
+def _remote_evidence(root: Path, repo: Path, remotes: list[str], timeout: float,
+                     query: Callable[..., subprocess.CompletedProcess[str]], *, require_source: bool
+                     ) -> _RemoteEvidence | LocalRemoteKeptFolder:
+    inside: list[str] = []
+    outside: list[str] = []
+    sources: list[str] = []
+    for remote in remotes:
+        fetch = query("remote", "get-url", "--all", remote)
+        push = query("remote", "get-url", "--push", "--all", remote)
+        if fetch.returncode or push.returncode or not fetch.stdout or not push.stdout:
+            return RemoteStorageUnproven(root, f"{repo}: cannot resolve URLs for remote {remote!r}")
+        urls = fetch.stdout.splitlines()
+        internal = False
+        for url in dict.fromkeys([*urls, *push.stdout.splitlines()]):
+            storage = remote_storage(root, repo, remote, url, time.monotonic() + timeout)
+            if isinstance(storage, RemoteInsideRemovalTree):
+                internal = True
+            elif isinstance(storage, LocalRemoteKeptFolder):
+                return storage
+            elif require_source and url == urls[0] and storage is RemoteStorage.ABSENT:
+                return RemoteStorageUnproven(root, f"{repo}: missing local source for remote {remote!r}")
+        if internal:
+            inside.append(remote)
+        else:
+            outside.append(remote)
+            sources.append(urls[0])
+
+    if not inside:
+        return _RemoteEvidence(["--remotes"], sources)
+    for remote in inside:
+        rules = query("config", "--get-all", f"remote.{remote}.fetch")
+        if rules.returncode not in (0, 1):
+            return RemoteStorageUnproven(root, f"{repo}: cannot read fetch rules for remote {remote!r}")
+        for rule in rules.stdout.splitlines():
+            destination = rule.partition(":")[2]
+            if destination and not destination.startswith(f"refs/remotes/{remote}/"):
+                return _RemoteEvidence([], sources)
+
+    # Each --remotes consumes the exclusions. Remote names can overlap.
+    exclusions = [f"--exclude={name}/*" for name in inside]
+    tracking: list[str] = []
+    for name in outside:
+        tracking.extend([*exclusions, f"--remotes={name}/*"])
+    return _RemoteEvidence(tracking, sources)
+
+
 def _expired_checked_repo_is_saved(repo: build_folders.AuthorizedRemovalParent, root: Path, timeout: float) -> bool:
     """Check expired work against branches, tags and alternate stores outside the folder."""
     environment = _git_read_environment()
     with held_git_checkout(repo) as held:
         paths = held.child_paths()
 
-        def query(*arguments: str, source: Path = repo.path) -> str:
+        def run(*arguments: str, source: Path = repo.path) -> subprocess.CompletedProcess[str]:
             checked = source == repo.path
             cwd, env, descriptors = ((paths.work_tree, {**environment, **paths.environment()}, held.descriptors)
                                      if checked else (source, environment, ()))
             with paths.checked():
-                result = subprocess.run(["git", "-C", str(cwd), *arguments], env=env, pass_fds=descriptors,
-                                        capture_output=True, text=True, check=False, timeout=timeout)
+                return subprocess.run(["git", "-C", str(cwd), *arguments], env=env, pass_fds=descriptors,
+                                      capture_output=True, text=True, check=False, timeout=timeout)
+
+        def query(*arguments: str, source: Path = repo.path) -> str:
+            result = run(*arguments, source=source)
             if result.returncode:
                 raise ValueError(f"{source}: git {arguments[0]} failed")
             return result.stdout
@@ -2622,17 +2679,10 @@ def _expired_checked_repo_is_saved(repo: build_folders.AuthorizedRemovalParent, 
                     return True
         sources: list[str] = []
         source_tags: set[str] = set()
-        exclusions: list[str] = []
-        for remote in query("remote").splitlines():
-            url = query("remote", "get-url", remote).removesuffix("\n")
-            storage = remote_storage(root, repo.path, remote, url, time.monotonic() + timeout)
-            if isinstance(storage, RemoteInsideRemovalTree):
-                exclusions.append(f"--exclude={remote}/*")
-                continue
-            if isinstance(storage, LocalRemoteKeptFolder):
-                raise ValueError(storage.reason)
-            if storage is RemoteStorage.ABSENT:
-                continue
+        evidence = _remote_evidence(root, repo.path, query("remote").splitlines(), timeout, run, require_source=True)
+        if isinstance(evidence, LocalRemoteKeptFolder):
+            raise ValueError(evidence.reason)
+        for url in evidence.sources:
             if url.startswith("file://"):
                 parsed = urlsplit(url)
                 if parsed.netloc not in ("", "localhost"):
@@ -2657,7 +2707,7 @@ def _expired_checked_repo_is_saved(repo: build_folders.AuthorizedRemovalParent, 
         except _RemovalTreeDependency:
             alternates.clear()
         return not query("-c", "core.alternateRefsPrefixes=refs/heads/", "rev-list", "-n1",
-                         *tips, "--not", *exclusions, "--remotes", *alternates, *sources).strip()
+                         *tips, "--not", *evidence.tracking, *alternates, *sources).strip()
 
 
 def check_removal_work(path: Path, request: TaskRemoval | SelectedCopyRemoval | FolderRemoval | ExpiredFolderRemoval,
@@ -3728,8 +3778,8 @@ def _review_path(folder: Path) -> Path:
         return folder.resolve(strict=True) if tree is None else git_files.directory_path(tree.directory)
 
 
-def remote_storage(root: Path, repo: Path, remote: str, url: str, deadline: float
-                   ) -> RemoteStorage | LocalRemoteKeptFolder:
+def remote_storage(root: Path, repo: Path, remote: str, url: str, deadline: float, *,
+                   limit: float | None = None) -> RemoteStorage | LocalRemoteKeptFolder:
     """Check whether the URL depends on storage in the folder under review. Use only local Git data."""
     try:
         if not url:
@@ -3743,6 +3793,10 @@ def remote_storage(root: Path, repo: Path, remote: str, url: str, deadline: floa
         return _check_local_remote(repo, locations, _review_path(root), deadline)
     except _RemovalTreeDependency as error:
         return RemoteInsideRemovalTree(root, f"{repo}: local remote {remote!r} points inside the removal tree: {error}")
+    except subprocess.TimeoutExpired as error:
+        seconds = error.timeout if limit is None else limit
+        reason = f"{repo}: cannot verify local remote {remote!r} storage: inspection timed out (limit {seconds} s)"
+        return RemoteStorageUnproven(root, reason)
     except (OSError, RuntimeError, ValueError) as error:
         return RemoteStorageUnproven(root, f"{repo}: cannot verify local remote {remote!r} storage: {error}")
 
@@ -3771,7 +3825,7 @@ def _read_advertisements(root: Path, repo: Path, remotes: list[str], timeout: in
             url = configured.stdout.removesuffix("\n")
             if configured.returncode or not url:
                 return RemoteStorageUnproven(root, f"{unverified}: cannot resolve its URL")
-            storage = remote_storage(root, repo, remote, url, deadline)
+            storage = remote_storage(root, repo, remote, url, deadline, limit=timeout)
             if isinstance(storage, LocalRemoteKeptFolder):
                 return storage
             if storage is RemoteStorage.ABSENT:
@@ -3908,15 +3962,10 @@ def _repo_problem(repo: Path, root: Path, *, publication: PublicationCheck,
         tips += ("--branches", "--tags")
     saved = ["--branches"] if linked else []
     timeout = conf.read("scratch").whole("removal_remote_timeout_seconds") if remotes else 0
-    for remote in remotes:
-        configured = query("remote", "get-url", remote)
-        url = configured.stdout.removesuffix("\n") if not configured.returncode else ""
-        storage = remote_storage(root, repo, remote, url, time.monotonic() + timeout)
-        if isinstance(storage, RemoteInsideRemovalTree):
-            saved.append(f"--exclude={remote}/*")
-        elif isinstance(storage, LocalRemoteKeptFolder):
-            return storage
-    saved.append("--remotes")
+    evidence = _remote_evidence(root, repo, remotes, timeout, query, require_source=False)
+    if isinstance(evidence, LocalRemoteKeptFolder):
+        return evidence
+    saved.extend(evidence.tracking)
     # Git reads tips in order. Only the exclusions may have missing objects.
     unpushed = query("rev-list", "-n1", *tips, "--not", "--ignore-missing", *saved)
     if unpushed.returncode:

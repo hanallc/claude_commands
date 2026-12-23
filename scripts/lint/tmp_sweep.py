@@ -1609,6 +1609,11 @@ def repo_git_work(repo: Path, removal_folder: Path) -> GitWork:
     main: list[str] = []
     for remote in checked_git(repo, "remote").split("\n")[:-1]:
         url = checked_git(repo, "remote", "get-url", remote).rstrip("\n")
+        storage = scratch.remote_storage(removal_folder, repo, remote, url, time.monotonic() + GIT_TIMEOUT_SECONDS)
+        if isinstance(storage, scratch.RemoteInsideRemovalTree):
+            continue
+        if isinstance(storage, scratch.RemoteStorageUnproven):
+            return GitWork.UNREADABLE
         source = local_git_source(repo, url)
         if isinstance(source, RemoteHistory):
             if tip := main_tip(refs, f"refs/remotes/{remote}/"):
@@ -1624,10 +1629,10 @@ def repo_git_work(repo: Path, removal_folder: Path) -> GitWork:
             clone = repo.resolve()
             if source.is_relative_to(clone) or clone.is_relative_to(source):
                 return GitWork.UNREADABLE
-        storage = scratch.remote_storage(removal_folder, repo, remote, str(source.absolute()),
-                                         time.monotonic() + GIT_TIMEOUT_SECONDS)
-        if isinstance(storage, scratch.RemoteInsideRemovalTree):
-            continue
+            storage = scratch.remote_storage(removal_folder, repo, remote, str(source.absolute()),
+                                             time.monotonic() + GIT_TIMEOUT_SECONDS)
+            if isinstance(storage, scratch.RemoteInsideRemovalTree):
+                continue
         if storage is not scratch.RemoteStorage.INDEPENDENT:
             return GitWork.UNREADABLE
         source = source.resolve(strict=True)

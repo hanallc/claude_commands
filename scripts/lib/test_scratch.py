@@ -665,7 +665,8 @@ class ScratchTests(unittest.TestCase):
         self.assertTrue(root.is_dir())
 
     def test_storage_for_task_and_expired_folders(self) -> None:
-        for case in ("pair", "bare", "linked", "alternate", "nested", "outside", "network", "absent", "unreadable"):
+        for case in ("pair", "bare", "linked", "linked-saved", "alternate", "nested", "outside", "network",
+                     "absent", "unreadable", "custom", "push", "second-fetch", "inside-child", "outside-child"):
             with self.subTest(case=case):
                 root = self.base / case
                 outside = self.base / f"{case}.git"
@@ -682,18 +683,22 @@ class ScratchTests(unittest.TestCase):
                 else:
                     root.mkdir()
                     repo = root / "checkout"
-                    source = inside if case in ("bare", "nested", "linked", "alternate") else outside
+                    source = inside if case in ("bare", "nested", "linked", "linked-saved", "alternate") else outside
                     self.git(root, "init", "--bare", "-q", "-b", "main", str(source))
                     seed = self.base / f"{case}-seed"
                     self.git(root, "clone", "-q", str(source), str(seed))
                     self.git(seed, "commit", "--allow-empty", "-qm", "Local")
                     branch = "feature/x" if case == "nested" else "main"
                     self.git(seed, "push", "origin", "HEAD:" + branch)
-                    if case == "linked":
+                    if case in ("linked", "linked-saved"):
+                        self.git(seed, "clone", "--bare", str(seed), str(outside))
+                        self.git(source, "remote", "add", "backup", str(outside))
+                        self.git(source, "fetch", "backup")
                         self.git(source, "worktree", "add", "--detach", str(repo), "main")
-                        self.git(repo, "switch", "-c", "private")
-                        self.git(repo, "commit", "--allow-empty", "-qm", "Private")
-                        self.git(repo, "switch", "--detach", "main")
+                        if case == "linked":
+                            self.git(repo, "switch", "-c", "private")
+                            self.git(repo, "commit", "--allow-empty", "-qm", "Private")
+                            self.git(repo, "switch", "--detach", "main")
                     elif case == "alternate":
                         self.git(root, "clone", "--shared", str(source), str(repo))
                         self.git(repo, "remote", "remove", "origin")
@@ -703,18 +708,41 @@ class ScratchTests(unittest.TestCase):
                             self.git(repo, "commit", "--allow-empty", "-qm", "Only here")
                             self.git(repo, "push", "origin", "main")
                             self.git(repo, "fetch", "origin")
-                        elif case == "network":
+                        elif case in ("network", "push", "second-fetch", "custom", "inside-child", "outside-child"):
+                            if case != "network":
+                                self.git(repo, "clone", "--bare", str(seed), str(inside))
                             self.git(repo, "remote", "set-url", "origin", "ssh://example.invalid/repo")
+                            if case == "push":
+                                self.git(repo, "remote", "set-url", "--add", "--push", "origin", str(outside))
+                                self.git(repo, "remote", "set-url", "--add", "--push", "origin", str(inside))
+                            elif case == "second-fetch":
+                                self.git(repo, "remote", "set-url", "--add", "origin", str(inside))
+                            elif case == "custom":
+                                self.git(repo, "remote", "add", "backup", str(inside))
+                                self.git(repo, "config", "remote.backup.fetch", "+refs/heads/*:refs/remotes/origin/*")
+                            elif case in ("inside-child", "outside-child"):
+                                self.git(repo, "remote", "rename", "origin", "team/backup")
+                                self.git(repo, "config", "remote.team.url", str(inside))
+                                if case == "inside-child":
+                                    self.git(repo, "remote", "set-url", "team", "ssh://example.invalid/team")
+                                    self.git(repo, "remote", "set-url", "team/backup", str(inside))
                         elif case == "absent":
                             _ = outside.rename(self.base / "moved")
                         elif case == "unreadable":
                             os.mkfifo(outside / "objects/info/alternates")
-                saved = case in ("network", "outside", "absent")
+                saved = case in ("network", "outside", "linked-saved")
                 reason = scratch.unsaved_work(root)
                 result = scratch.remove_folder(root, scratch.ExpiredFolderRemoval(time.time()))
-                self.assertEqual((reason is None, isinstance(result, scratch.RemovedCopy)), (saved, saved),
-                                 (reason, result))
+                self.assertEqual(reason is None, saved or case == "absent", reason)
+                self.assertEqual(isinstance(result, scratch.RemovedCopy), saved, result)
                 self.assertEqual(root.exists(), not saved)
+
+    def test_remote_storage_timeout_keeps_the_folder(self) -> None:
+        repo, remote = self.copy_with_published_head("storage-timeout")
+        with mock.patch.object(scratch, "_run_git", side_effect=subprocess.TimeoutExpired("git", 2)):
+            result = scratch.remote_storage(repo, repo, "origin", str(remote), time.monotonic() + 2)
+        assert isinstance(result, scratch.RemoteStorageUnproven)
+        self.assertIn("timed out (limit 2 s)", result.reason)
 
     def test_local_remote_storage_must_survive_removal(self) -> None:
         for dependency in ("git directory", "common directory", "alternate", "nested alternate", "unreadable alternate",
