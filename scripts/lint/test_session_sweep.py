@@ -10,12 +10,13 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Generator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import final, override
 from unittest import mock
 
-from scripts.lib import cargo_output, finished_output, removal_guard, scratch, session_folder
+from scripts.lib import build_folder_lock, build_folders, cargo_output, finished_output, removal_guard, scratch, session_folder
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
@@ -461,6 +462,69 @@ class EndedFolderTests(unittest.TestCase):
 
     def test_a_clean_repo_with_all_commits_on_origin_main_can_go(self) -> None:
         self.saved_repo()
+        self.assertIsInstance(self.ended(), int)
+
+    @contextmanager
+    def held_copy(self) -> Generator[Path]:
+        """Make a saved clone in a folder of the copy tool, and hold its lock."""
+        with build_folders.leased_build_folder(build_folders.UniqueBuildFolder(
+                "clone-owner.", build_folders.ExplicitBuildParent(self.folder))) as copy:
+            for arguments in (("init", "-q", "--initial-branch=main"), ("commit", "-qm", "saved", "--allow-empty"),
+                              ("remote", "add", "origin", "https://example.invalid/repo.git"),
+                              ("update-ref", "refs/remotes/origin/main", "HEAD")):
+                self.git("-C", str(copy), *arguments)
+            yield copy
+
+    def assert_copy_files_keep(self, copy: Path) -> None:
+        files = copy.with_name(copy.name + ".lock"), build_folders.lease_path(copy)
+        kept = [f"{REASON.LOOSE_FILE.value} ({path})" for path in files]
+        self.assertIn(self.ended(), kept)
+        self.assertIn(self.remove(), kept)
+        self.assertTrue(all(path.is_file() for path in files))
+
+    def test_the_lock_and_lease_files_of_a_free_saved_copy_go_with_the_folder(self) -> None:
+        with self.held_copy() as copy:
+            pass
+        self.assertTrue(build_folders.lease_path(copy).is_file())
+        self.assertIsInstance(self.ended(), int)
+        self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertFalse(self.folder.exists())
+
+    def test_a_held_copy_keeps_the_folder(self) -> None:
+        with self.held_copy() as copy:
+            self.assert_copy_files_keep(copy)
+
+    def test_the_removal_holds_the_copy_lock_after_the_file_check(self) -> None:
+        with self.held_copy() as copy:
+            pass
+        states: list[str] = []
+
+        def read_lock(_folder: Path) -> str:
+            states.append(build_folder_lock.probe(copy, copy.parent, lambda: build_folder_lock.NO_WAIT))
+            return ""
+
+        with mock.patch.object(scratch, "borrower_reason", side_effect=read_lock):
+            self.assertIsInstance(self.remove(), session_sweep.Removed)
+        self.assertEqual(states, ["held"])
+
+    def test_the_lock_and_lease_files_of_an_unsaved_copy_keep_the_folder(self) -> None:
+        with self.held_copy() as copy:
+            shutil.rmtree(copy / ".git")
+        self.assert_copy_files_keep(copy)
+
+    def test_a_file_that_the_copy_tool_did_not_write_keeps_the_folder(self) -> None:
+        with self.held_copy() as copy:
+            pass
+        lock, lease = copy.with_name(copy.name + ".lock"), build_folders.lease_path(copy)
+        other = self.write(copy.name + ".notes")
+        self.assert_kept(REASON.LOOSE_FILE, other)
+        other.unlink()
+        for path in (lock, lease):
+            with self.subTest(path=path.suffix):
+                saved = path.read_text()
+                _ = path.write_text(CANARY)
+                self.assert_copy_files_keep(copy)
+                _ = path.write_text(saved)
         self.assertIsInstance(self.ended(), int)
 
     def test_removal_checks_for_a_loose_file_under_the_folder_lock(self) -> None:

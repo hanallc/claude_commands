@@ -18,7 +18,8 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    A folder with a valid CACHEDIR.TAG exempts its files. The first line must be the standard signature.
    A cache exemption stops at a repository root. Git metadata directories ignore cache exemptions.
    A bad tag keeps the folder. A Git ignored file also keeps the folder outside a valid cache.
-   An unreadable folder stays.
+   An unreadable folder stays. Exempt the lock file and the lease file of a saved copy, by their exact names beside
+   the copy, when no process holds the lock (nate, Dec 23, List 6062). The removal holds that lock.
 8. No repository outside the folder uses its Git objects. A borrower check that cannot read each candidate keeps the folder.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
@@ -44,7 +45,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
-from scripts.lib import conf, finished_output, git_files, removal_guard, removal_proof, scratch, session_folder
+from scripts.lib import build_folder_lock, build_folders, conf, finished_output, git_files, removal_guard, removal_proof, scratch, session_folder
 from scripts.lint import tmp_sweep
 from scripts.message import session_records
 from scripts.production import staff
@@ -284,11 +285,31 @@ class SavedSessionGit:
         return cached or path in self.tracked or path in self.markers
 
 
+def free_copy_files(directory: SessionDirectory, git: SavedSessionGit, held: ExitStack) -> frozenset[str]:
+    """The lock and the lease file that the copy tool wrote beside each saved copy. The stack holds each lock."""
+    names: set[str] = set()
+    for name, info in directory.entries.items():
+        copy = directory.path / name.removesuffix(".lock")
+        if copy.name == name or copy / GIT not in git.markers:
+            continue
+        if not build_folder_lock.is_marked_lock(name, directory.descriptor, info):
+            continue
+        lease = held.enter_context(build_folders.folder_removal_lease(copy, wait=False))
+        if not isinstance(lease, build_folders.HeldFolderRemovalLease):
+            continue
+        try:
+            _ = build_folders.gate_folder_lease_fields(copy, copy.parent)
+        except (OSError, ValueError):
+            continue
+        names.update(lease.sidecar_identities())
+    return frozenset(names)
+
+
 def loose_file_reason(path: Path) -> str:
     return f"{SessionKeepReason.LOOSE_FILE.value} ({removal_guard.single_line(str(path))})"
 
 
-def folder_size_or_loose_file(folder: Path, git: SavedSessionGit) -> str | int:
+def folder_size_or_loose_file(folder: Path, git: SavedSessionGit, held: ExitStack) -> str | int:
     seen: set[tuple[int, int]] = set()
     caches: set[Path] = set()
     total = 0
@@ -304,10 +325,12 @@ def folder_size_or_loose_file(folder: Path, git: SavedSessionGit) -> str | int:
                 cached = not repository
             if cached:
                 caches.add(path)
+            copy_files = free_copy_files(directory, git, held)
             for name, info in directory.entries.items():
                 if stat.S_ISDIR(info.st_mode):
                     continue
-                if stat.S_ISREG(info.st_mode) and not git.exempts(path / name, cached=cached):
+                if (stat.S_ISREG(info.st_mode) and name not in copy_files
+                        and not git.exempts(path / name, cached=cached)):
                     return loose_file_reason(path / name)
                 identity = info.st_dev, info.st_ino
                 if identity not in seen:
@@ -316,8 +339,8 @@ def folder_size_or_loose_file(folder: Path, git: SavedSessionGit) -> str | int:
     return total
 
 
-def ended_folder_contents(folder: Path, *, bare_only: bool = False) -> str | int:
-    """Check for bare repositories. For session storage, also apply rules 6 and 7."""
+def ended_folder_contents(folder: Path, held: ExitStack, *, bare_only: bool = False) -> str | int:
+    """Check for bare repositories. For session storage, also apply rules 6 and 7. The stack holds the lock of each copy."""
     git = SavedSessionGit()
     possible_bare: list[Path] = []
     has_entries = False
@@ -344,7 +367,7 @@ def ended_folder_contents(folder: Path, *, bare_only: bool = False) -> str | int
         for here in possible_bare:
             if here not in git.metadata_dirs:
                 return f"{SessionKeepReason.GIT_WORK.value} (a bare repository at {here})"
-        return folder_size_or_loose_file(folder, git) if has_entries and not bare_only else 0
+        return folder_size_or_loose_file(folder, git, held) if has_entries and not bare_only else 0
     except (OSError, RecursionError, git_files.GitFilesError):
         return tmp_sweep.UNREADABLE
 
@@ -360,7 +383,8 @@ def ended_folder(folder: Path, owners: SessionOwners, uses: tmp_sweep.ProcessUse
         return reason.value
     if use := finished_output.path_use(uses, folder):
         return f"{SessionKeepReason.IN_USE.value} ({use})"
-    size = ended_folder_contents(folder)
+    with ExitStack() as held:
+        size = ended_folder_contents(folder, held)
     return scratch.borrower_reason(folder) or size if isinstance(size, int) else size
 
 
@@ -423,14 +447,14 @@ def remove_ended_folder(folder: Path, cutoff: float) -> Removed | str:
     guard = removal_guard_for(folder)
     if isinstance(guard, str):
         return guard
-    with session_folder.ended_folder_hold(folder, create=True) as free:
+    with ExitStack() as held, session_folder.ended_folder_hold(folder, create=True) as free:
         if not free:
             return SessionKeepReason.FOLDER_HELD.value
         if (reason := SessionOwners.read().keep(folder, cutoff)) is not None:
             return reason.value
         if use := finished_output.live_use(folder):
             return f"{SessionKeepReason.IN_USE.value} ({use})"
-        size = ended_folder_contents(folder)
+        size = ended_folder_contents(folder, held)
         if isinstance(size, str):
             return size
         if reason := scratch.borrower_reason(folder):

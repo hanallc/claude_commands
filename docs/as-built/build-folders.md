@@ -642,6 +642,8 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    The first line of the tag must be exactly `Signature: 8a477f597d28d172789f06886806bc55`.
    A cache exemption stops at a repository root. Only the metadata list applies inside Git directories.
    An invalid tag is loose. A Git ignored file is loose outside a valid cache.
+   The copy tool writes `<copy>.lock` and `<copy>.lease.json` beside each copy. The sweep exempts these two exact names
+   beside a saved copy when no process holds the lock (nate, Dec 23, List 6062). The removal holds the lock until the folder is gone.
 8. No repository outside the folder uses its Git objects. The sweep runs the borrow check of `copies.md` when it lists the
    folder and again before the removal. A check that cannot read each candidate keeps the folder.
    The temporary sweep runs the same check before it removes a scratch or run folder.
