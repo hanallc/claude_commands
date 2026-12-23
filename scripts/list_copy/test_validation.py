@@ -22,9 +22,10 @@ from scripts.lib.showrunner_state import STATE_ROOT_ENV
 from scripts.list_copy import inside, list_copy, validation
 from scripts.list_copy.box import INSTALLED, REAL_CODE, SealedCopy
 from scripts.list_copy.inside import ScriptedRole
-from scripts.list_copy.proof import Failed, Item, Page
+from scripts.list_copy.proof import Item, Page
 from scripts.list_copy.validation_list import AnswerQuestion, FileQuestion, MoveUp, OPERATIONS, Operation, Press, Refusal, Tool
 from scripts.list_copy.validation_result import Names, NotBuilt, OperationResult, write_report
+from scripts.list_copy.wait import Failed
 from scripts.production import list_records, record_store, staff
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.review_links import item_links
@@ -378,11 +379,15 @@ class RunTests(unittest.TestCase):
         pending = "Saved. Delivery is pending."
         unavailable = "Saved. Delivery status is unavailable."
         unconfirmed = "Saved. The sender has not confirmed delivery."
-        with browser.page("about:blank", 1024, 768), temporary_run(root) as run:
+        document = root / "item.html"
+        _ = document.write_text('<!doctype html><section id="item"><form data-feedback-form>'
+                                + '<span data-send-status></span></form></section>', encoding="utf-8")
+        address = document.as_uri()
+        with browser.page(address, 1024, 768), temporary_run(root) as run:
+            # Firefox opens the page after the call returns. The elements exist when its load ends.
+            browser.wait_for_load(address)
             server = Mock(spec=inside.PageServer)
             page = Page(browser, server)
-            _ = page.script("""document.body.innerHTML =
-                '<section id="item"><form data-feedback-form><span data-send-status></span></form></section>';""")
 
             def notice(words: str) -> None:
                 _ = page.script("document.querySelector('span').textContent = arguments[0];", words)
