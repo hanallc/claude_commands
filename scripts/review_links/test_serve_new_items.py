@@ -1218,7 +1218,7 @@ addEventListener('DOMContentLoaded', async () => {
                              (503, b'{"reason": "tune refused"}'))
         mark = {"level": "urgent", "name": "1 alert active"}
         with (patch.object(alerts_page, "nav_alert", return_value=mark),
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0})):
             reply = self.request("/console/for-you.json?view=console")
         self.assertEqual(cast(dict[str, object], json.loads(reply.body))["alerts"], mark)
 
@@ -1562,7 +1562,7 @@ addEventListener('DOMContentLoaded', async () => {
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(console, "read_pages", return_value=()),
               patch.object(console, "read_rebuilds", return_value=console.UnavailablePage()),
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []}),
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0}),
               patch.object(settings_page, "render", side_effect=settings_with_image),
               patch.object(serve.ReviewLinksHandler, "review_attachment", autospec=True, side_effect=attachment)):
             for width, zoom, fallback in ((1440, False, None), (4200, False, "viewport"), (1440, True, None),
@@ -2032,7 +2032,7 @@ addEventListener('DOMContentLoaded', async () => {
                             {"width": 1440, "height": 700, "deviceScaleFactor": 1, "mobile": False}, browser.session)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(console, "read_pages", return_value=pages),
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0})):
             browser.navigate(f"http://127.0.0.1:{self.port}/console/")
             result = browser.command("Runtime.evaluate", {"awaitPromise": True, "expression": r"""
 (async()=>{
@@ -2077,7 +2077,7 @@ addEventListener('DOMContentLoaded', async () => {
         browser = shared_chrome(self)
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(console, "read_pages", return_value=pages),
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0})):
             browser.navigate(f"http://127.0.0.1:{self.port}/console/")
             session = browser.session
             setup = browser.command("Runtime.evaluate", {"expression": r"""
@@ -2237,7 +2237,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotIn("exceptionDetails", result, result)
 
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0})):
             browser.navigate(f"http://127.0.0.1:{self.port}/console/")
             evaluate(r"""
 (async()=>{
@@ -2312,7 +2312,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertNotIn("exceptionDetails", result, result)
 
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0})):
             browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
             evaluate(r"""
 (async()=>{
@@ -7207,6 +7207,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         notices: list[staff.StaffId] = []
         attempts: list[tuple[staff.StaffId, str]] = []
+
         delivered: set[tuple[staff.StaffId, str]] = set()
         fail_notice_for = staff.StaffId("")
 

@@ -30,7 +30,7 @@ from scripts.build_hold.override_guard import require_checkout
 
 require_checkout(Path(__file__))
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import fake_memory_readings
 from scripts.production.cli_fixture import process_boundary_for_case
 from scripts.production import hold_words
@@ -165,7 +165,7 @@ class IsolatedBuildHoldTest(unittest.TestCase):
         self.scratch = self.case
         _ = shutil.copytree(self.seed, self.scratch)
         self.addCleanup(shutil.rmtree, self.scratch)
-        self.socket_dir = Path(self.enterContext(short_socket_directory()))
+        self.socket_dir = Path(self.enterContext(shared_socket_directory()))
         proc = self.scratch / "proc"
         _ = self.enterContext(mock.patch.object(build_hold, "PROC_ROOT", proc))
         lifetime = self.scratch / "child-lifetime"

@@ -10,20 +10,18 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
-from enum import Enum
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 from urllib.parse import parse_qsl, urlsplit
 
 from scripts.lib import atomic_file, conf
-from scripts.production import change_review, duty_alert, list_destination, list_records, producer_map, record_store, staff, the_list
-from scripts.review_links import change_page, go_ledger, new_item_dialog, review_submissions, save_log, send_hold
+from scripts.production import change_review, duty_alert, list_destination, list_records, producer_map, record_store, staff
+from scripts.review_links import change_page, new_item_dialog, review_submissions, save_log, send_hold
 from scripts.review_links.change_page import send_to_staff as send_to_staff
 from scripts.review_links.review_keys import review_delivery_key
 from scripts.review_links.send_hold import AlertRoute as AlertRoute
 
-LIST_WAIT = ".review-link-receipt-"
 MESSAGE_WAIT = ".review-link-message-receipt-"
 NEW_ITEM_PATHS = frozenset((new_item_dialog.NEW_ITEM_PATH, new_item_dialog.STUDIO_NEW_ITEM_PATH))
 _pending: set[Path] = set()
@@ -222,7 +220,7 @@ def check_first_message(status: change_page.DeliveryStatus, path: Path, owner: s
         raise
 
 
-def _change_route(fields: _FirstMessage | _HeldMessage | HeldListSend | change_page.StoredReviewDispatch,
+def _change_route(fields: _FirstMessage | _HeldMessage | change_page.StoredReviewDispatch,
                   failed: AlertRoute) -> None:
     if fields.get("alert_route") != failed:
         return
@@ -293,21 +291,7 @@ class _HeldMessage(TypedDict):
     receipt_alert: NotRequired[str]
 
 
-class HeldListSend(TypedDict):
-    keeper: staff.StaffId
-    row: str
-    attempt: str
-    held_at: float
-    title: str
-    go: bool
-    # A Go and its separate next step share one alert. Each send has its own receipt key.
-    waiting: dict[str, list[staff.StaffId]]
-    accepted: dict[str, list[staff.StaffId]]
-    alert_route: NotRequired[AlertRoute]
-    receipt_alert: NotRequired[str]
-
-
-def _save_watch(path: Path, held: _HeldMessage | HeldListSend) -> None:
+def _save_watch(path: Path, held: _HeldMessage) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_file.write_text_atomic(path, json.dumps(held), new_file_mode=0o600)
     _pending.add(path)
@@ -351,7 +335,7 @@ def _check_message(status: change_page.DeliveryStatus, path: Path) -> None:
     _alert_watch(path, held, owner, source, text)
 
 
-def _alert_watch(path: Path, held: _HeldMessage | HeldListSend, owner: _AlertOwner, source: Path, text: str) -> None:
+def _alert_watch(path: Path, held: _HeldMessage, owner: _AlertOwner, source: Path, text: str) -> None:
     route = held.get("alert_route") or _route(owner, review_delivery_key(
         source, held["row"], held["attempt"], purpose="receipt"))
     if route is None:
@@ -369,7 +353,7 @@ def _alert_watch(path: Path, held: _HeldMessage | HeldListSend, owner: _AlertOwn
     except change_page.FinalSendFailure as error:
         failure = error
     with _watch_lock:
-        current = cast(_HeldMessage | HeldListSend, change_page.stored_record(path))
+        current = cast(_HeldMessage, change_page.stored_record(path))
         if current.get("alert_route") == route:
             if failure is None:
                 current["receipt_alert"] = route["key"]
@@ -438,11 +422,11 @@ def _check_dispatch(status: change_page.DeliveryStatus, path: Path) -> None:
 
 
 def _add_watch_files(status: change_page.DeliveryStatus) -> None:
-    """Add the files that another process wrote, such as a List command. A failed read must not end the server."""
+    """Add the files that another process wrote, such as a review command. A failed read must not end the server."""
     try:
         with os.scandir(status.root) as entries:
             _pending.update(status.root / entry.name for entry in entries
-                            if entry.name.startswith((LIST_WAIT, MESSAGE_WAIT)) and entry.name.endswith(".json"))
+                            if entry.name.startswith(MESSAGE_WAIT) and entry.name.endswith(".json"))
     except FileNotFoundError:
         pass
     except OSError as error:
@@ -460,9 +444,7 @@ def check_messages(status: change_page.DeliveryStatus) -> None:
             paths = [path for path in _pending if path.parent == status.root]
         for path in paths:
             try:
-                if path.name.startswith(LIST_WAIT):
-                    _check_list(path)
-                elif path.name.startswith(MESSAGE_WAIT):
+                if path.name.startswith(MESSAGE_WAIT):
                     _check_message(status, path)
                 else:
                     with _watch_lock:
@@ -478,120 +460,7 @@ def check_messages(status: change_page.DeliveryStatus) -> None:
                 status.report_delivery_error(path, error)
 
 
-class ListSendKind(Enum):
-    FEEDBACK = "List feedback needs attention"
-    ANSWER = "List answer needs attention"
-    GO = "List Go needs attention"
-    NEXT_STEP = "next-step"
-
-
-def send_list(keeper: staff.StaffId, row: str, request: str, recipients: tuple[staff.StaffId, ...], message: str, *,
-              key: str, pending_recipients: set[staff.StaffId] | None, confirm: bool = False,
-              root: Path, kind: ListSendKind) -> list[change_page.DeliveryFailure]:
-    """A retry checks the staff receipt for each held recipient."""
-    source = list_records.folder(keeper) / f"{row}.md"
-    next_step = kind is ListSendKind.NEXT_STEP
-    attempt = request.removesuffix(list_records.GO_NEXT_STEP) if next_step else request
-    group = review_delivery_key(source, row, attempt) if next_step else key
-    path = root / (LIST_WAIT + hashlib.sha256(group.encode()).hexdigest() + ".json")
-    held: HeldListSend
-    with _watch_lock:
-        try:
-            held = cast(HeldListSend, change_page.stored_record(path))
-        except FileNotFoundError:
-            title = ListSendKind.GO.value if next_step else kind.value
-            held = {"keeper": keeper, "row": row, "attempt": attempt, "title": title,
-                    "go": kind is not ListSendKind.FEEDBACK, "held_at": time.time(), "waiting": {}, "accepted": {}}
-        previous = held["waiting"].get(key, [])
-        known = held["accepted"].get(key, [])
-    # A Go retry can read the ledger before the watch finishes and removes its file.
-    candidates = tuple(target for target in recipients if target not in previous and target not in known)
-    targets = tuple(target for target in candidates
-                    if kind is ListSendKind.FEEDBACK or not staff.delivery_recorded(target, key))
-    failures = change_page.send_once(change_page.SENDER, targets, message, key=key, confirm=confirm,
-                                     pending_recipients=pending_recipients) if targets else []
-    # A lost reply can already have a receipt. The normal retry retrieves it with the same delivery key.
-    waiting = [failure.recipient for failure in failures if isinstance(failure, change_page.UnconfirmedDelivery)
-               and failure.held and failure.needs_staff_receipt and isinstance(failure.recipient, str)
-               and not staff.delivery_recorded(failure.recipient, key)]
-    missed = {failure.recipient for failure in failures}
-    if pending_recipients:
-        missed.update(pending_recipients)
-    accepted = [target for target in candidates if target not in missed]
-    if waiting or accepted:
-        with _watch_lock:
-            if path.exists():
-                held = cast(HeldListSend, change_page.stored_record(path))
-            elif not waiting:
-                return failures
-            else:
-                held["held_at"] = time.time()
-            if waiting:
-                held["waiting"].setdefault(key, []).extend(waiting)
-            held["accepted"].setdefault(key, []).extend(accepted)
-            _save_watch(path, held)
-    for target in previous:
-        if target in recipients and not staff.delivery_recorded(target, key):
-            failures.append(change_page.UnconfirmedDelivery(target, "The sender has not confirmed delivery.",
-                                                            needs_staff_receipt=True, held=True))
-    return failures
-
-
-def _check_list(path: Path) -> None:
-    with _watch_lock:
-        try:
-            held = cast(HeldListSend, change_page.stored_record(path))
-        except FileNotFoundError:
-            _pending.discard(path)
-            return
-    keeper, row, attempt = held["keeper"], held["row"], held["attempt"]
-    source = list_records.folder(keeper) / f"{row}.md"
-    go = held["go"]
-    try:
-        item = list_records.load(keeper, row)
-        feedback = the_list.feedback_requests(item)
-        request = the_list.go_next_step_request(attempt) if go else attempt
-        notice = feedback.get(request)
-        notice_open = notice is not None and (notice.state != "sent" or notice.action_words_unconfirmed)
-        entry = go_ledger.read(path.parent, attempt) if go else None
-        go_open = entry is not None and (not all(entry["sent"].values()) or bool(entry.get("words_unconfirmed")))
-    except list_records.ListError:
-        if record_store.saved_path_exists(source):
-            raise
-        _remove(path, held)
-        return
-    except FileNotFoundError:
-        _remove(path, held)
-        return
-    if notice_open or go_open:
-        waiting = sorted({target for key, targets in held["waiting"].items() for target in targets
-                          if not staff.delivery_recorded(target, key)})
-        if waiting:
-            if "receipt_alert" not in held and _late(held["held_at"]):
-                _alert_watch(path, held, item.producer, source, _message(held["title"], source, row, waiting))
-            return
-        with _watch_lock:
-            if change_page.stored_record(path) != held:
-                return
-        confirmed = {target for targets in (*held["waiting"].values(), *held["accepted"].values()) for target in targets}
-        if notice_open:
-            def finish(current: list_records.ListItem, feedback: list_records.PageFeedback) -> list_records.PageFeedback:
-                if current.id == row and confirmed.issuperset(feedback.recipient_ids(keeper)):
-                    return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
-                return feedback
-
-            the_list.deliver_feedback(keeper, row, request, finish, retry_words=True)
-            latest = the_list.feedback_requests(list_records.load(keeper, row)).get(request)
-            if latest is not None and (latest.state != "sent" or latest.action_words_unconfirmed):
-                return
-        if go_open:
-            key = review_delivery_key(source, row, attempt)
-            if reached := held["waiting"].get(key):
-                go_ledger.mark_sent(path.parent, attempt, reached, set())
-    _remove(path, held)
-
-
-def _remove(path: Path, snapshot: HeldListSend | _HeldMessage) -> None:
+def _remove(path: Path, snapshot: _HeldMessage) -> None:
     with _watch_lock:
         if change_page.stored_record(path) != snapshot:
             return

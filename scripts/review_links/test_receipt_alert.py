@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Literal, cast, override
 from unittest.mock import patch
 from urllib.parse import urlencode
-from uuid import uuid4
 
 from scripts.build_queue import kill_action
 from scripts.lib import conf
@@ -22,11 +21,10 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_review, list_records, staff, the_list
 from scripts.review_links import (
-    change_page, console_tune, go_ledger, images, list_page, new_item_dialog, page_frame, receipt_alert,
+    change_page, console_tune, images, new_item_dialog, page_frame, receipt_alert,
     review_actions, review_items, review_page, review_submissions, send_hold, serve,
 )
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, setUpModule as setUpModule
-from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.test_send_hold import Replays
 
 START = 1800000000.0
@@ -264,167 +262,6 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
             receipt_alert.check_messages(status)
             self.assertEqual(len({call.kwargs["key"] for call in alert.call_args_list}), 2)
 
-    def test_new_go_hold_during_receipt_check_survives(self) -> None:
-        set_alert_hour()
-        keeper, unit, item, _, body = self.go_fixture()
-
-        def send(target: staff.StaffId, *args: object, **options: object) -> change_page.DeliveryOutcome:
-            del args, options
-            return HELD if target == keeper.id else change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
-
-        with patch.object(time, "time", return_value=START) as clock:
-            code, reply, _ = self.post_go(body, send_error=send)
-            self.assertEqual(code, 200, reply)
-            request = self.go_ledger_records()[0].stem
-            added = False
-
-            def received(target: staff.StaffId, key: str) -> bool:
-                nonlocal added
-                if target == keeper.id and not added:
-                    added = True
-                    _ = receipt_alert.send_list(keeper.id, item.id, request, (unit.id,), WORDS, key=key,
-                                                kind=receipt_alert.ListSendKind.GO, root=self.root, pending_recipients=None)
-                return target == keeper.id
-
-            with (patch.object(staff, "delivery_recorded", side_effect=received),
-                  patch.object(change_page, "send_to_staff", return_value=HELD),
-                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
-                receipt_alert.check_messages(self.server.delivery_status)
-                clock.return_value = START + 3600
-                receipt_alert.check_messages(self.server.delivery_status)
-                alert.assert_called_once()
-                self.assertIn(f"Recipient: {unit.id}\n", cast(str, alert.call_args.args[2]))
-
-    def test_list_retry_remembers_each_success_and_discards_only_a_missing_item(self) -> None:
-        keeper, unit, item, _, _ = self.go_fixture()
-        source = list_records.folder(keeper.id) / f"{item.id}.md"
-        request = uuid4().hex
-        _ = the_list.save_feedback(keeper.id, item.id, list_records.PageFeedback(request, WORDS))
-        key = change_page.review_delivery_key(source, item.id, request)
-        with (patch.object(staff, "delivery_recorded", return_value=False),
-              patch.object(change_page, "send_to_staff", side_effect=[
-                  HELD, RuntimeError("Offline."), change_page.DeliveryConfirmed()]) as sent):
-            for _ in range(3):
-                _ = receipt_alert.send_list(keeper.id, item.id, request, (keeper.id, unit.id), WORDS, key=key,
-                                            kind=receipt_alert.ListSendKind.FEEDBACK, root=self.root, pending_recipients=None)
-            self.assertEqual([call.args[0] for call in sent.call_args_list], [keeper.id, unit.id, unit.id])
-            saved, = self.root.glob(receipt_alert.LIST_WAIT + "*.json")
-            original = saved.read_bytes()
-            _ = source.write_text("Damaged record")
-            receipt_alert.check_messages(self.server.delivery_status)
-            self.assertEqual(saved.read_bytes(), original)
-            source.unlink()
-            receipt_alert.check_messages(self.server.delivery_status)
-            self.assertEqual(list(self.root.glob(receipt_alert.LIST_WAIT + "*.json")), [])
-
-    def test_go_keeps_pending_words_while_another_recipient_has_a_hold(self) -> None:
-        keeper, unit, _, _, body = self.go_fixture()
-        body += "&" + urlencode({"words": WORDS})
-
-        def pending(target: staff.StaffId, *args: object, **options: object) -> change_page.DeliveryOutcome:
-            del args, options
-            return HELD if target == unit.id else change_page.DeliveryUnconfirmed()
-
-        with patch.object(staff, "delivery_recorded", return_value=False):
-            code, reply, first = self.post_go(body, send_error=pending)
-            self.assertEqual(code, 200, reply)
-            request = self.go_ledger_records()[0].stem
-            self.assertCountEqual([call.args[0] for call in first.call_args_list], [keeper.id, unit.id])
-            self.assertEqual(go_ledger.read(self.root, request).get("words_unconfirmed"), [keeper.id])
-            with patch.object(change_page, "send_to_staff", side_effect=pending) as retry:
-                _ = list_page.deliver_go(self.root, request, retry_words=True)
-                self.assertEqual([call.args[0] for call in retry.call_args_list], [keeper.id])
-                self.assertEqual(go_ledger.read(self.root, request).get("words_unconfirmed"), [keeper.id])
-            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as confirm:
-                _ = list_page.deliver_go(self.root, request, retry_words=True)
-                self.assertEqual(confirm.call_args_list, retry.call_args_list)
-            entry = go_ledger.read(self.root, request)
-            self.assertFalse(entry.get("words_unconfirmed"))
-            self.assertEqual(entry["sent"], {keeper.id: True, unit.id: False})
-
-    def test_go_waits_for_the_next_step_receipt_write(self) -> None:
-        keeper, unit, item, _, body = self.go_fixture(waiting=True)
-        code, reply, _ = self.post_go(body, send_error=lambda *args, **options: HELD)
-        self.assertEqual(code, 200, reply)
-        request = self.go_ledger_records()[0].stem
-        with (patch.object(staff, "delivery_recorded", return_value=True),
-              patch.object(change_page, "send_to_staff") as sent):
-            with patch.object(the_list, "deliver_feedback", side_effect=OSError("Write failed.")):
-                receipt_alert.check_messages(self.server.delivery_status)
-            self.assertFalse(go_ledger.read(self.root, request)["sent"][keeper.id])
-            receipt_alert.check_messages(self.server.delivery_status)
-            _ = list_page.deliver_go(self.root, request, retry_words=True)
-            self.assertEqual(go_ledger.read(self.root, request)["sent"], {keeper.id: True, unit.id: True})
-            notices = the_list.feedback_requests(list_records.load(keeper.id, item.id))
-            self.assertEqual(notices[the_list.go_next_step_request(request)].state, "sent")
-            sent.assert_not_called()
-
-    def test_list_feedback_and_go_wait_for_each_recipient(self) -> None:
-        set_alert_hour()
-        keeper, unit, item, _, body = self.go_fixture()
-        source = list_records.folder(keeper.id) / f"{item.id}.md"
-        def hold_message(*_args: object, **_kwargs: object) -> change_page.DeliveryOutcome:
-            return HELD
-
-        for go in (False, True):
-            with (self.subTest(go=go), patch.object(time, "time", return_value=START) as clock,
-                  patch.object(staff, "delivery_recorded", return_value=False) as recorded,
-                  patch.object(change_page, "send_to_staff", return_value=HELD) as sent,
-                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
-                if go:
-                    code, reply, first = self.post_go(body, send_error=hold_message)
-                    self.assertEqual(code, 200, reply)
-                    request = self.go_ledger_records()[0].stem
-                    _ = list_page.deliver_go(self.root, request, retry_words=True)
-                    recipients = sorted((keeper.id, unit.id))
-                    self.assertEqual(sorted(cast(str, call.args[0]) for call in first.call_args_list), recipients)
-                    sent.assert_not_called()
-                else:
-                    request = uuid4().hex
-                    _ = the_list.save_feedback(keeper.id, item.id, list_records.PageFeedback(request, WORDS))
-                    feedback = review_actions.ListFeedbackDelivery(keeper.id, item.id, request)
-                    _ = list_page.deliver_with_outcome(feedback)
-                    _ = list_page.deliver_with_outcome(feedback)
-                    recipients = [keeper.id]
-                    sent.assert_called_once()
-                saved, = self.root.glob(receipt_alert.LIST_WAIT + "*.json")
-                clock.return_value = START + 3599
-                receipt_alert.check_messages(self.server.delivery_status)
-                alert.assert_not_called()
-                clock.return_value = START + 3600
-                receipt_alert.check_messages(self.server.delivery_status)
-                receipt_alert.check_messages(self.server.delivery_status)
-                with started_review_server(("127.0.0.1", 0), self.root) as server:
-                    server.retry_studio_notices()
-                    restarted = server.delivery_status
-                    receipt_alert.check_messages(restarted)
-                title = "List Go needs attention" if go else "List feedback needs attention"
-                text = message(title, source, item.id, ", ".join(recipients), "in the item")
-                alert.assert_called_once_with(keeper.id, change_page.SENDER, text, purpose="alert",
-                                              key=change_page.review_delivery_key(source, item.id, request, purpose="receipt"))
-                recorded.return_value = True
-                if go:
-                    closed_ask = go_ledger.closed_ask
-
-                    def finish_after_read(entry: go_ledger.GoRecord, *, for_delivery: bool = False
-                                          ) -> tuple[staff.StaffId, list_records.ListItem, list_records.Ask] | None:
-                        self.assertEqual(entry["sent"], {keeper.id: False, unit.id: False})
-                        receipt_alert.check_messages(restarted)
-                        self.assertTrue(all(go_ledger.read(self.root, request)["sent"].values()))
-                        return closed_ask(entry, for_delivery=for_delivery)
-
-                    with patch.object(go_ledger, "closed_ask", finish_after_read):
-                        _ = list_page.deliver_go(self.root, request, retry_words=True)
-                receipt_alert.check_messages(restarted)
-                receipt_alert.check_messages(restarted)
-                self.assertFalse(saved.exists())
-                self.assertEqual(sent.call_count, 0 if go else 1)
-                if go:
-                    self.assertTrue(all(go_ledger.read(self.root, request)["sent"].values()))
-                else:
-                    updated = list_records.load(keeper.id, item.id)
-                    self.assertEqual(the_list.feedback_requests(updated)[request].state, "sent")
-
     def test_open_approval_excludes_the_list_stop_and_survives_restart(self) -> None:
         set_alert_hour()
         keeper = self.configure_list_keeper()
@@ -649,20 +486,19 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
 
     def test_a_watch_from_another_process_is_checked_without_a_restart(self) -> None:
         set_alert_hour()
-        keeper, _, item, _, _ = self.go_fixture()
-        source = list_records.folder(keeper.id) / f"{item.id}.md"
+        keeper = self.configure_list_keeper()
+        source = self.root / "changes"
+        _ = source.write_text("Change")
         status = self.server.delivery_status
         receipt_alert.check_messages(status)
-        request = uuid4().hex
-        _ = the_list.save_feedback(keeper.id, item.id, list_records.PageFeedback(request, WORDS))
+        page = change_page.ReviewPage(source, self.root, ("C1",), "")
+        attempt = status.begin(page, "C1", "verdict", recipients=(keeper.id,))
+        delivery = change_page.MessageDelivery(page, "C1", (keeper.id,), WORDS, attempt)
         with (patch.object(time, "time", return_value=START) as clock,
               patch.object(staff, "delivery_recorded", return_value=False),
-              patch.object(change_page, "send_to_staff", return_value=HELD),
               patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
             with patch.object(receipt_alert, "_pending", set[Path]()):
-                _ = receipt_alert.send_list(keeper.id, item.id, request, (keeper.id,), WORDS,
-                                            key=change_page.review_delivery_key(source, item.id, request),
-                                            kind=receipt_alert.ListSendKind.FEEDBACK, root=self.root, pending_recipients=None)
+                receipt_alert.watch_message(status, delivery, (keeper.id,))
             with patch.object(receipt_alert, "_pending", set[Path]()):
                 self.assertTrue(receipt_alert.has_pending(status))
             with patch.object(receipt_alert, "_pending", set[Path]()):

@@ -72,7 +72,7 @@ def decisions(keeper: staff.StaffId, item: list_records.ListItem,
                     and exchange.answer is list_exchange.QuestionWithoutAnswer.OPEN):
                 waits.append(AgentQuestion(exchange))
                 questions.add(exchange.question.strip())
-    sentence = the_list.separate_needs_me_sentence(item)
+    sentence = the_list.separate_needs_me_sentence(item, names.members)
     if list_records.ItemMark.NEEDS_ME in item.marks and sentence and sentence not in questions:
         waits.append(YourAnswer(sentence, mark_time(item)))
     return waits or [MissingQuestionText(mark_time(item))]
