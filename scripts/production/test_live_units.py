@@ -14,7 +14,7 @@ from unittest import mock
 
 
 from scripts.herdr import foreground_test_support
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.shell_test_support import shell_functions
 from scripts.production import fake_showrunner
 from scripts.production import fake_unit_host
@@ -263,7 +263,7 @@ class LiveUnitsTests(unittest.TestCase):
 
         if pane:
             fake_unit_host.place_process(self.environment, os.getpid(), pane, exec_shell=True)
-        path = Path(self.enterContext(short_socket_directory())) / f"{name}.sock"
+        path = Path(self.enterContext(shared_socket_directory())) / f"{name}.sock"
         held = socket.socket(socket.AF_UNIX)
         held.bind(str(path))
         held.listen(128)

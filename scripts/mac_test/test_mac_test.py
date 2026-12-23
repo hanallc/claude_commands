@@ -3682,7 +3682,7 @@ fi
                    mac_test.ClaimReleaseRefused("the cleanup lease is busy"), mac_test.ClaimsReleased(1, ()))
         read: list[object] = []
         with (mock.patch.object(offload, "mac_cleanup_lease"),
-              mock.patch.object(memory_admit, "priority_labels",
+              mock.patch.object(memory_admit, "session_units",
                                 return_value={"holder-session": UnitLabels("director", unit="organon")}) as labels,
               mock.patch.object(mac_test, "release_exact_claims", side_effect=answers), redirect_stdout(io.StringIO())):
             for _ in answers:

@@ -279,6 +279,8 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
         layout = "sequence of images"
     directory = images_root(review_link.review_root().resolve())
     files = (image, *(path for path, _ in sequence), *((before,) if before is not None else ()))
+    if two_halves and image.suffix.casefold() in image_store.VIDEO_SUFFIXES:
+        raise ValueError(image_store.VIDEO_RULE)
     key = console_text.draft_key("image-caption", str(directory), owner, list_item or "", layout,
                                  *(str(path.resolve()) for path in files))
     lines = [f"Name: {name}" for name in names]
@@ -292,7 +294,8 @@ def register(image: Path, title: str, owner: staff.StaffId, subject: str,
     with record_store.list_destination_lock() if list_item is not None else nullcontext():
         keeper = the_list.image_list_keeper(list_item) if list_item is not None else None
         record = image_store.register_file(image, directory, caption.title, str(owner), subject, look_for=caption.look_for, before=before,
-                                           list_item=list_item, list_keeper=keeper, sequence=sequence, review_brief=review_brief)
+                                           list_item=list_item, list_keeper=keeper, sequence=sequence,
+                                           allow_video=True, review_brief=review_brief)
     console_text.clear_refusal(key)
     return record
 
@@ -472,6 +475,20 @@ def zoom_link(record: image_store.ImageRecord, label: str, file: str, attributes
             + f'alt="{html.escape(f"{label}: {alt}" if label else alt, quote=True)}" loading="lazy"></a>')
 
 
+def video_player(record: image_store.ImageRecord) -> str:
+    path = html.escape(image_path(record), quote=True)
+    identity = record["id"]
+    return (f'<div class="video-slot"><div class="mockup-video"><video id="video-{identity}"'
+            + f' src="{path}" playsinline preload="metadata"'
+            + ' tabindex="0" role="button" aria-label="Enlarge video"></video>'
+            + f'<div class="video-bar"><button id="video-play-{identity}" type="button" aria-label="Play">'
+            + '<svg aria-hidden="true" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">'
+            + '<path d="M3 1L15 8L3 15Z"/><g><rect x="3" y="2" width="3.6" height="12" rx="1"/>'
+            + '<rect x="9.4" y="2" width="3.6" height="12" rx="1"/></g></svg></button>'
+            + f'<time>0:00</time><input id="video-time-{identity}" type="range" min="0" max="0" step="any" value="0" aria-label="Video time">'
+            + '<time>0:00</time></div><p hidden>This browser cannot play the video.</p></div></div>')
+
+
 def picture(record: image_store.ImageRecord, label: str, file: str) -> str:
     """Link one image to the shared zoom; show its pair label above it and in the zoom."""
     linked = zoom_link(record, label, file)
@@ -591,7 +608,9 @@ def card(record: image_store.ImageRecord, token: str, members: staff.StaffSnapsh
          linked_picture: bool = False, removed_attempts: str = "", editable: bool = True) -> str:
     """Render an image card. A link to a hidden card shows the picture and its details."""
     pair = "before" in record
-    if "sequence" in record:
+    if Path(record["file"]).suffix.casefold() in image_store.VIDEO_SUFFIXES:
+        pictures = video_player(record)
+    elif "sequence" in record:
         pictures = sequence_pictures(record, record["sequence"])
     else:
         pictures = "".join(picture(record, label, file) for label, file in shown_files(record))
@@ -1818,6 +1837,23 @@ color:inherit;text-decoration:none;overflow-wrap:anywhere}
 [data-image-layout]{grid-template-columns:max-content minmax(0,1fr);column-gap:64px}
 [data-image-layout]>div{width:100%;max-width:1376px;justify-self:center}
 [data-images] article:not(.pair),[data-empty]{max-width:680px;margin-inline:auto}}
+.mockup-video{margin:0;padding:0;border:1px solid var(--line);border-radius:8px;overflow:hidden;
+color:var(--ink);background:var(--surface-2,light-dark(var(--card),#1f1e1b))}
+.mockup-video:popover-open{margin:auto;width:calc(100vw - 32px);max-height:100dvh}
+.mockup-video::backdrop{background:#000c}
+.mockup-video video{display:block;width:100%;background:#000;cursor:zoom-in}
+.mockup-video:popover-open video{height:calc(100dvh - 98px);object-fit:contain;cursor:zoom-out}
+.mockup-video p{margin:12px}
+.video-bar{display:flex;align-items:center;gap:14px;padding:10px 14px;font-size:14px}
+.video-bar button{display:grid;place-items:center;flex:none;width:44px;height:44px;margin:0;padding:0;
+border:0;border-radius:8px;background:var(--accent);color:white;cursor:pointer}
+.video-bar button[aria-label="Play"] g,.video-bar button[aria-label="Pause"] path{display:none}
+.video-bar time{flex:none;font-variant-numeric:tabular-nums}
+.video-bar time:last-child{color:var(--ink-2)}
+.video-bar input{appearance:none;min-width:0;flex:1;margin:0;height:44px;cursor:pointer;
+background:linear-gradient(90deg,var(--accent) var(--played,0%),light-dark(var(--line),#4a4943) 0) center/100% 6px no-repeat}
+.video-bar input::-webkit-slider-thumb{appearance:none;width:18px;height:18px;border-radius:50%;background:white;box-shadow:0 0 2px #0006}
+.video-bar input::-moz-range-thumb{width:18px;height:18px;border-radius:50%;background:white;border:0;box-shadow:0 0 2px #0006}
 .image-sequence{display:grid;gap:10px;outline:none}
 .image-sequence:focus-visible{outline:2px solid var(--accent);outline-offset:6px;border-radius:6px}
 .sequence-bar{display:flex;align-items:center;gap:10px;min-width:0;font-size:14px}
@@ -2073,9 +2109,9 @@ function restoreForms(root, previous = []) {
       const template = document.querySelector('[data-image-draft-template]').content;
       const savedCard = removed.get(image);
       if (suppressed.has(draft.token)) continue;
-      const linkedSequence = root.dataset.linkedImage === image &&
-        root.querySelector('[data-linked-picture] [data-image-sequence]');
-      const original = linkedSequence || savedCard || previousForm?.closest('[data-image-draft]') ? template.firstElementChild
+      const linkedControls = root.dataset.linkedImage === image &&
+        root.querySelector('[data-linked-picture] :is([data-image-sequence], .video-slot)');
+      const original = linkedControls || savedCard || previousForm?.closest('[data-image-draft]') ? template.firstElementChild
         : previousForm?.closest('article') ?? template.firstElementChild;
       const card = original.cloneNode(true);
       card.id = 'image-draft-' + image;
@@ -2190,7 +2226,114 @@ document.addEventListener('close', event => {
   showSequence(box, Number(shown.dataset.sequenceImage));
   shown.focus({preventScroll: true});
 }, true);
+function videoLength(video) {
+  if (Number.isFinite(video.duration)) return video.duration;
+  const ranges = video.seekable;
+  return ranges.length ? ranges.end(ranges.length - 1) : 0;
+}
+function videoFailed(video) {
+  const player = video.parentElement;
+  video.hidden = player.querySelector('.video-bar').hidden = true;
+  player.querySelector('p').hidden = false;
+}
+function playVideo(video) {
+  video.play().catch(error => { if (error.name !== 'AbortError') videoFailed(video); });
+}
+function bindVideo(player) {
+  const video = player.querySelector('video'), button = player.querySelector('button');
+  const bar = player.querySelector('input'), [position, length] = player.querySelectorAll('time');
+  const clock = seconds => Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+  let frame;
+  function update() {
+    const duration = videoLength(video);
+    const playing = !video.paused && !video.ended;
+    const action = playing ? 'Pause' : 'Play';
+    if (button.getAttribute('aria-label') !== action) button.setAttribute('aria-label', action);
+    if (Number(bar.max) !== duration) {
+      length.textContent = clock(duration);
+      bar.max = duration;
+    }
+    const now = clock(video.currentTime);
+    if (position.textContent !== now) position.textContent = now;
+    if (bar.getAttribute('aria-valuetext') !== now) bar.setAttribute('aria-valuetext', now);
+    bar.value = video.currentTime;
+    bar.style.setProperty('--played', (duration ? 100 * video.currentTime / duration : 0) + '%');
+    cancelAnimationFrame(frame);
+    if (playing && video.isConnected) frame = requestAnimationFrame(update);
+  }
+  for (const event of ['durationchange','progress','loadeddata','play','pause','ended','seeked','timeupdate']) {
+    video.addEventListener(event, update);
+  }
+  video.addEventListener('error', () => videoFailed(video));
+  if (video.error) videoFailed(video);
+  update();
+  button.onclick = () => {
+    if (!video.paused) return video.pause();
+    if (video.ended) video.currentTime = 0;
+    playVideo(video);
+  };
+  bar.oninput = () => { if (video.readyState) video.currentTime = bar.valueAsNumber; };
+  video.onclick = () => {
+    if (!player.showPopover) return;
+    if (player.hasAttribute('popover')) return player.hidePopover();
+    player.parentElement.style.height = player.offsetHeight + 'px';
+    player.popover = 'auto';
+    player.showPopover();
+    video.setAttribute('aria-label', 'Close large video');
+  };
+  video.onkeydown = event => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    video.click();
+  };
+  player.ontoggle = event => {
+    if (event.newState !== 'closed') return;
+    player.removeAttribute('popover');
+    player.parentElement.style.height = '';
+    video.setAttribute('aria-label', 'Enlarge video');
+  };
+}
+// Both lists must stay connected during moveBefore. A file URL includes the picture id.
+function replaceImages(fresh) {
+  const players = new Map();
+  for (const video of list.querySelectorAll('.video-slot video')) {
+    if (!video.hidden && !video.error) players.set(video.src, video);
+  }
+  const moves = [];
+  for (const slot of fresh.querySelectorAll('.video-slot')) {
+    const video = players.get(slot.querySelector('video').src);
+    if (!video) continue;
+    players.delete(video.src);
+    const mark = document.createComment('video');
+    slot.replaceWith(mark);
+    moves.push([mark, video, slot]);
+  }
+  list.before(fresh);
+  for (const [mark, video, slot] of moves) {
+    const player = video.parentElement, kept = player.parentElement;
+    try {
+      if (mark.parentElement.moveBefore) {
+        mark.parentElement.moveBefore(kept, mark);
+      } else {
+        const time = video.currentTime, playing = !video.paused, large = player.hasAttribute('popover');
+        mark.before(kept);
+        if (time) video.currentTime = time;
+        if (playing) playVideo(video);
+        if (large) player.showPopover?.();
+      }
+    } catch {
+      // Use the new player if the browser cannot restore the old one.
+      kept.remove();
+      mark.before(slot);
+    }
+    mark.remove();
+  }
+  list.remove();
+}
 function bind(root, previous) {
+  for (const player of root.querySelectorAll('.mockup-video')) {
+    if (!player.ontoggle) bindVideo(player);
+  }
   showSequences(root);
   document.restorePastedImagePreviews?.(root, previous);
   for (const form of forms(root)) {
@@ -2252,7 +2395,10 @@ async function submit(event) {
   showSavedWaits(list);
   saveDrafts();
   const card = form.closest('article');
-  const hold = holdCard(card, apply);
+  const hold = holdCard(card, hidden => {
+    if (hidden) card.querySelector('video')?.pause();
+    apply();
+  });
   const submitted = form.closest('[data-image-draft]');
   // A saved answer or a linked picture stays; only the sent draft leaves it.
   const staying = !question && submitted && (card.hasAttribute('data-linked-picture') ||
@@ -2409,7 +2555,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}) 
     const restoreFocus = restoreFocusAfterRefresh();
     motion.finish();
     const replaced = list;
-    replaced.replaceWith(fresh);
+    replaceImages(fresh);
     list = fresh;
     bind(list, replaced);
     apply();

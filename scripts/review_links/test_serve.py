@@ -60,6 +60,7 @@ from scripts.whoami import agent_accounts, run_out, usage_store
 from scripts.review_links.review_links_test_support import (
     write_server_config, setUpModule as setUpModule, new_item_notice_log as new_item_notice_log,
     read_new_item_notices as read_new_item_notices, HandlerCalls as HandlerCalls, ReviewLinksServerFixture,
+    old_review_place,
 )
 
 
@@ -67,7 +68,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
 
     def test_old_review_reads_after_the_question_move(self) -> None:
-        from scripts.for_you.action import review_place
         from scripts.production import family_move, update_registration
 
         case, key, row = self.filed_studio_team_question()
@@ -84,7 +84,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         target = studio_page.PAGE_PATH + page_frame.list_item_fragment(row.keeper, row.item.number)
         self.assertEqual(change_page.questions_url(), studio_page.PAGE_PATH + "#type=question")
         self.assertEqual(change_page.page_url(), "/console/changes.html")
-        for link in (review_place(key), review_page.PAGE_PATH + "?" + urlencode({"item": key}),
+        for link in (old_review_place(key), review_page.PAGE_PATH + "?" + urlencode({"item": key}),
                      review_page.PAGE_PATH + "?" + urlencode({"jump": key})):
             with self.subTest(link=link):
                 reply = self.request(link + "&_review_fragment=1",
@@ -395,7 +395,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(accounts, "stored_weekly_quotas", return_value=quotas),
-              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []})):
+              patch.object(console, "for_you_payload", return_value={"available": True, "count": 0})):
             self.assertEqual(nav(), {"level": "urgent", "name": "Urgent: 4% left"})
             for body in ("quota_account=codex1&quota_level=urgent",
                          "quota_account=codex1&quota_account=claude1&quota_level=urgent&quota_reset=",
@@ -438,7 +438,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(reply.status, 200)
                     payload = cast(dict[str, object], json.loads(reply.body))
                     self.assertEqual({key: value for key, value in payload.items() if key != "alerts"}, {
-                        "available": True, "count": 0, "entries": [],
+                        "available": True, "count": 0,
                         "accounts_quota": {"level": "none", "name": ""},
                     })
                     form = urlencode({"quota_account": "codex1", "quota_level": "urgent",
@@ -922,6 +922,44 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(registry.read_bytes(), original)
                     self.assertEqual(self.accounts_move_data(self.port)["receipts"], [])
 
+    def test_accounts_resolve_shared_worker_profiles_once_per_read(self) -> None:
+        from scripts.accounts import accounts
+        from scripts.lib.test_models_registry import write_registry
+
+        self.accounts_form_config(Path(os.environ["CONF_DIR"]))
+        registry = write_registry(self.root / "models.conf", {"roles": {
+            "worker": "codex:sol:high, claude:opus:medium"}}, base_text=MODEL_CONFIG_FIXTURE)
+        parents = tuple(fixture_member("showrunner", name=name) for name in ("zulu", "alpha"))
+        workers = tuple(staff.StaffRow(staff.StaffId(f"member-{i}"), "worker", f"review-{i // 2:03}",
+                        staff.ReportsTo(parents[i % 2].id), current_session=staff.StaffId(f"session-{i}"),
+                        role=staff.KnownWorkerRole("review"), home=staff.SessionHome(self.root / ".claude1"),
+                        worktree=staff.PresentWorktree("natedev", self.root)) for i in range(400))
+        with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": "",
+                                      "MODELS_CONFIG_TIER_ONLY": "1"}),
+              patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
+            productions = tuple(fixture_member("showrunner", name=name) for name in ("west", "east"))
+            desks = tuple(staff.StaffRow(staff.StaffId(f"desk-{i}"), "unit", "desk", staff.ReportsTo(parent.id),
+                                        current_session=staff.StaffId(f"desk-session-{i}"))
+                          for i, parent in enumerate(productions))
+            writers = tuple(replace(workers[3 * i], name="writer", parent=staff.ReportsTo(desk.id))
+                            for i, desk in enumerate(desks))
+            nested = (*productions, *desks, *writers, workers[1], workers[2])
+            for size, roster in ((2, workers[:2]), (400, workers), (4, nested)):
+                record = staff.StaffSnapshot((*parents, *roster))
+                with (staff.supplied_snapshot(record), patch.object(subprocess, "run", wraps=subprocess.run) as run):
+                    data = console.accounts_move_data()
+                shells = [cast(list[str], call.args[0]) for call in run.call_args_list if "launch-settings" in call.args[0]]
+                entries = [item for item in cast(list[dict[str, object]], data["members"]) if item["group"] == "workers"]
+                if size == 4:
+                    self.assertEqual([(item["id"], item["name"]) for item in entries[1:-1]],
+                                     [(writers[1].id, "east/desk/writer"), (writers[0].id, "west/desk/writer")])
+                self.assertEqual(len(entries), size)
+                self.assertEqual((entries[0]["id"], entries[0]["name"], entries[-1]["name"]),
+                                 (workers[1].id, "alpha/review-000", f"zulu/review-{size // 2 - 1:03}"))
+                self.assertEqual({item["profile"] for item in entries}, {"claude:opus:medium"})
+                self.assertEqual(len(shells), len({tuple(command[-3:-1]) for command in shells}))
+                self.assertGreater(len(shells), 0)
+
     def test_accounts_capacity_preselects_the_picker_fallback(self) -> None:
         from scripts.accounts import accounts
         from scripts.lib.test_models_registry import write_registry
@@ -955,6 +993,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertTrue(all("profile_key" in row for row in rows))
                 choices = cast(dict[str, list[dict[str, object]]], data["capacity"])
                 self.assertEqual(choices["codex:sol"], expected)
+            _ = fixture_member("producer", name="live-fallback")
+            live = self.accounts_move_data(self.port)
+            self.assertEqual(cast(dict[str, object], live["capacity"])["codex:sol"], expected)
             parent = fixture_member("test_showrunner", name="i1716-fixture-5-fallback-parent")
             _ = fixture_member("test_unit", name="i1716-fixture-5-fallback-unit", parent=parent.id)
             choices = cast(dict[str, list[dict[str, object]]], self.accounts_move_data(self.port)["capacity"])
@@ -1090,7 +1131,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(status, 400, refused)
                 self.assertIn("must belong to a test role", str(refused["reason"]))
             self.assertEqual(member(initial, worker.id)["profile"], "codex:sol:medium")
-            self.assertNotIn(control.id, {row["id"] for row in cast(list[dict[str, object]], initial["members"])})
+            self.assertTrue(member(initial, control.id)["live"])
+            self.assertFalse(member(initial, director.id)["live"])
+            self.assertEqual(member(initial, control.id)["profile"], "claude:sonnet:medium")
 
             profile = {"profile": "claude:fable:medium"}
             stale = self.accounts_move_preview(member_scope, profile)
@@ -1101,7 +1144,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 ({**stale, "preview_id": ""}, "fields"),
                 ({**stale, "request_id": ""}, "fields"),
                 ({**stale, "scope": {"group": "units"}}, "member"),
-                ({**stale, "scope": {"group": "units", "member": control.id}}, "test member"),
+                ({**stale, "scope": {"group": "units", "member": control.id}}, "preview is stale"),
                 ({**stale, "target": {"remove_override": True, "account": "claude2"}}, "no account or profile"),
                 ({**stale, "target": {"remove_override": True, **profile}}, "no account or profile"),
                 ({**stale, "scope": {"profile_key": "reviewer"}}, "exact named"),
@@ -1267,7 +1310,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(role_map, "is_role_map_host", return_value=False),
               patch.object(role_map, "ssh_role_map", side_effect=send),
               patch.object(restart, "session_launch", return_value=("claude", {"CLAUDE_CONFIG_DIR": str(source)},
-                             ["--model", "opus-4-8", "--effort", "high"])),
+                             ["--model", "claude-opus-4-8", "--effort", "high"])),
               patch.object(fixture.world, "command_footer", return_value=("Opus 4.8 high",)),
               patch.object(accounts, "move_profile_account", wraps=accounts.move_profile_account) as executor):
             submit = self.accounts_move_preview({"group": "workers", "member": worker.id}, {"account": "claude2"})
@@ -1517,7 +1560,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 markup = re.sub(rb"<script\b[^>]*>.*?</script>", b"", content, flags=re.S)
                 return b"data-pilot-fields" in markup
 
-            self.assertFalse(has_controls(reply.body))
+            self.assertTrue(has_controls(reply.body))
             controls = self.request(f"{accounts_page.PAGE_PATH}?view=move-form")
             self.assertEqual(controls.status, 200)
             self.assertTrue(has_controls(controls.body))
@@ -2487,8 +2530,14 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             ):
                 with self.subTest(page=page, field=field, value=value):
                     form = urlencode({"page": page, "key": field, "value": value, "token": token})
-                    status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
+                    request = send_hold.new_hold_id()
+                    status, body = self.post(console_tune.PAGE_PATH, form, origin=origin,
+                                             headers={send_hold.REQUEST_HEADER: request})
                     self.assertEqual((status, json.loads(body)), (400, {"reason": reason, "live_value": live}))
+                    # The reply leaves before the save closes. An open save makes the next one a held save.
+                    closed = self.server.send_holds.result(request, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(closed, send_hold.HeldResponse), closed
+                    self.assertEqual(closed.status, 400)
             publish.assert_not_called()
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
             status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
@@ -3223,6 +3272,30 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                 self.assertEqual(head.headers["content-length"], reply.headers["content-length"])
                 cached = self.request(path, headers={**encoding, "If-None-Match": reply.headers["etag"]})
                 self.assertEqual((cached.status, cached.body), (304, b""))
+
+    def test_mockups_video_ranges(self) -> None:
+        folder = images.images_root(self.root) / "0123456789ab"
+        folder.mkdir(parents=True)
+        for suffix, media in (("webm", "video/webm"), ("mp4", "video/mp4"), ("png", "image/png")):
+            file = folder / f"image.{suffix}"
+            data = b"0123456789"
+            _ = file.write_bytes(data)
+            url = "/" + file.relative_to(self.root).as_posix()
+            full = self.request(url)
+            self.assertEqual((full.status, full.content_type, full.body), (200, media, data))
+            if suffix == "png":
+                self.assertEqual(self.request(url, headers={"Range": "bytes=1-3"}), full)
+                continue
+            self.assertEqual(full.headers["accept-ranges"], "bytes")
+            for span, start, stop in (("0-1", 0, 2), ("3-6", 3, 7), ("8-", 8, 10), ("-3", 7, 10), ("6-20", 6, 10)):
+                reply = self.request(url, headers={"Range": "bytes=" + span})
+                self.assertEqual((reply.status, reply.content_type, reply.body), (206, media, data[start:stop]))
+                self.assertEqual(reply.headers["content-range"], f"bytes {start}-{stop-1}/10")
+                self.assertEqual(reply.headers["content-length"], str(stop-start))
+            for invalid in ("10-", "6-2", "-", "-0", "bad"):
+                reply = self.request(url, headers={"Range": "bytes=" + invalid})
+                self.assertEqual((reply.status, reply.body, reply.headers["content-range"]), (416, b"", "bytes */10"))
+            self.assertEqual(self.request(url, headers={"Range": "bytes=0-1,4-5"}), full)
 
     def test_mockups_static_requests_serve_only_picture_files(self) -> None:
         from scripts.review_links.test_review_submissions import PNG

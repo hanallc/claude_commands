@@ -195,12 +195,17 @@ The page checks the report every `page.poll_seconds` seconds.
 ## list_copy.conf
 
 `scripts/list_copy/list_copy.py` reads this file. `docs/as-built/list-copy.md` describes the sealed copy.
-Each `store.<name>` row copies one file or folder of the List to the same path in the box.
+Each `store.<name>` row selects a file or folder at the same path in the box.
+`shared_copy.stores` lists folder stores that share a read-only base. Each run writes to its own layer.
+`shared_copy.folder` names the private base folder on the system disk. Keep it outside the build root.
+`shared_copy.max_age_minutes` limits the age of a base when a run selects it.
+The run records, Git data and pictures can be older than the List by up to this limit.
+Use `--new-base` only for the last sealed proof before a live stop.
 A store with no row is missing in the box. Add the row in the change that adds the store.
 `leave_out.<name>` lists the patterns that the copy of a store leaves out.
-Each `checkout.<name>` row makes an empty Git checkout, then its worktrees as `<branch>:<path>`.
+Each `checkout.<name>` row names a main Git checkout. Local production documents select its worktrees.
 `library_address` is the one address that the box browser answers, from a file.
-The `proof_` rows name the staff that the proof uses and the places that the box must not reach.
+The `proof_` rows set time limits and name the places that the box must not reach.
 
 ## list_stop.conf
 

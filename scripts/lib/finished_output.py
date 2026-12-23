@@ -682,7 +682,7 @@ def remove_checked_entry(checked: removal_guard.CheckedEntry,
 def record_sweep_removal(target: str,
                          cause: Literal[
                              "budget take", "floor take", "abandoned session", "finished worktree", "copy release",
-                             "leftover part", "session clone target", "ended session folder",
+                             "leftover part", "session clone target", "ended session folder", "ended session scratch",
                          ],
                          bytes_freed: int, extent: Literal["whole", "partial"], at: float) -> bool:
     """One build-log row per target take, including when stdout is discarded."""
@@ -690,8 +690,9 @@ def record_sweep_removal(target: str,
 
     try:
         record.sweep_trim(os.path.abspath(target), bytes_freed, extent, cause, at)
-    except OSError as error:
-        print(f"lint sweep: could not record removal of {target}: {error}", file=sys.stderr)
+    except (OSError, UnicodeEncodeError) as error:
+        message = f"lint sweep: could not record removal of {target}: {error}"
+        print(message.encode(errors="backslashreplace").decode(), file=sys.stderr)
         return False
     return True
 
@@ -1009,7 +1010,7 @@ def remove_finished_output(path: Path, *, parent: build_folders.AuthorizedRemova
     try:
         guard = removal_guard.read()
         def check_finished_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
-            return _staff_output_use((path,), staff_home_outputs(guard.root)) or form_folder_use(path, guard)
+            return _staff_output_use((path,), guard.root, staff_folders.local_folder_sources()) or form_folder_use(path, guard)
 
         assessed = check_whole_folder(guard, path, plan, FINISHED_REASON, check_use=check_finished_use)
         if isinstance(assessed, removal_guard.Kept):
@@ -1094,6 +1095,7 @@ class FinishedBuildFolders:
 
 
 STAFF_HOME_OUTPUT = "an active staff home uses this output"
+OPEN_RETIREMENT_OUTPUT = "an open retirement holds this output"
 
 
 class NoManagedOutput(Enum):
@@ -1223,11 +1225,11 @@ def managed_move_names() -> Iterator[build_folders.PublicationName]:
 
 def staff_home_outputs(root: Path) -> set[Path]:
     """Find protected output for discovery from the local replica."""
-    return _staff_home_outputs(root, staff_folders.local_published_folders())
+    homes = staff_folders.local_published_folders()
+    return _staff_home_outputs(root, copy_record.worktree_root(), homes)
 
 
-def _staff_home_outputs(root: Path, homes: Iterable[Path]) -> set[Path]:
-    workspace = copy_record.worktree_root()
+def _staff_home_outputs(root: Path, workspace: Path, homes: Iterable[Path]) -> set[Path]:
     protected: set[Path] = set()
     for home in homes:
         if home.is_relative_to(root):
@@ -1252,10 +1254,14 @@ def _staff_home_outputs(root: Path, homes: Iterable[Path]) -> set[Path]:
     return protected
 
 
-def _staff_output_use(paths: tuple[Path, ...], homes: set[Path]) -> str:
-    for path in paths:
-        if any(home.is_relative_to(path) or path.is_relative_to(home) for home in homes):
-            return STAFF_HOME_OUTPUT
+def _staff_output_use(paths: tuple[Path, ...], root: Path, published: staff_folders.PublishedFolders) -> str:
+    workspace = copy_record.worktree_root()
+    homes = _staff_home_outputs(root, workspace, published.homes)
+    retirements = _staff_home_outputs(root, workspace, published.retirements)
+    for outputs, reason in ((homes, STAFF_HOME_OUTPUT), (retirements, OPEN_RETIREMENT_OUTPUT)):
+        for path in paths:
+            if any(output.is_relative_to(path) or path.is_relative_to(output) for output in outputs):
+                return reason
     return ""
 
 
@@ -1263,7 +1269,7 @@ def _authority_output_use(paths: tuple[Path, ...], root: Path) -> str:
     names = tuple(build_folders.PublicationName(root, path) for path in paths)
     if reason := build_folders.publication_removal_use(names):
         return reason
-    return _staff_output_use(paths, _staff_home_outputs(root, staff_folders.authority_published_folders()))
+    return _staff_output_use(paths, root, staff_folders.authority_published_folders())
 
 
 def staff_home_output_use(path: Path, root: Path) -> str:
