@@ -25,7 +25,7 @@ from functools import lru_cache
 from typing import IO, cast, final
 from unittest import mock
 from scripts.style import rules, candidate_generators
-from scripts.style import style_footprint, style_ledger
+from scripts.style import style_config, style_footprint, style_ledger
 from scripts.style.refill_facts import RefillFacts
 from scripts.style.refill_inputs import RefillInputs
 from scripts.style.approved_renames import AppliedInCode
@@ -3349,6 +3349,9 @@ with patch.object(progress_history, "_finished_phase", side_effect=SystemExit("i
         with (self.ledger() as ledger, closing(sqlite3.connect(ledger.database)) as connection,
               mock.patch.object(berth_board, "read_board", side_effect=read_berth_board)):
             ledger.record_berth_claim("1583", claim, self.unit)
+            queries: list[str] = []
+            db = cast(sqlite3.Connection, getattr(ledger, "_connection"))
+            db.set_trace_callback(queries.append)
             for value in (claim.encode(), "", "unrelated", "01900a1b-0000-4000-8000-000000000001",
                           "01900a1b-0000-7000-0000-000000000001"):
                 with self.subTest(value=value):
@@ -3356,8 +3359,13 @@ with patch.object(progress_history, "_finished_phase", side_effect=SystemExit("i
                         _ = connection.execute("UPDATE ticket_berth_claims SET reservation=? WHERE ticket='1583'", (value,))
                     if isinstance(value, bytes):
                         self.assertIsInstance(ledger.ticket_merge("1589"), style_ledger.MergedWithPendingHolderRelease)
-                    self.assertRegex("\n".join(ledger.retry_merged_berth_releases()), "invalid Berth claim ID")
+                    queries.clear()
+                    errors = "\n".join(ledger.retry_merged_berth_releases())
+                    self.assertIn(f"saved ticket claim: invalid Berth claim ID {value!r}", errors)
+                    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
+                    self.assertEqual(any("decide-claim-exact" in sql for sql in queries), rust)
                     self.assertEqual(self.released(calls), [])
+            db.set_trace_callback(None)
             self.assertEqual(ledger.ticket_get("1583")["state"], "assigned")
             with connection:
                 _ = connection.execute("UPDATE ticket_berth_claims SET reservation=? WHERE ticket='1583'", (claim,))

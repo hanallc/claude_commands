@@ -37,6 +37,7 @@ from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import atomic_file, conf, file_lock, main_publish, operation_deadline
+from scripts.lib.garbage_test_support import loop_objects
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.message import send_result, session_send
 from scripts.notify import review
@@ -1012,6 +1013,7 @@ class TheListTests(unittest.TestCase):
         self.assertEqual(index.steps(4), ((4,),))
         self.assertEqual(index.group(3), (remote,))
         self.assertEqual(index.steps(3), ((3, 4),))
+        self.assertEqual(loop_objects(lambda: index.after_steps(2)), 0)
 
     def test_sequence_excludes_an_incoming_related_link(self) -> None:
         related = the_list.SequenceLink(4, 2, the_list.LinkOrder.RELATED)
@@ -9180,6 +9182,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         queued = self.add(changes={"state": list_records.ItemState.QUEUED})
         held = the_list.wait_after(MORTY.id, queued.id, (), words, source="runner")
         self.assertIn(list_records.ItemMark.BLOCKED, held.marks)
+        self.assertEqual(held.next_step, words)
 
     def test_queue_row_end_by_state_owner_and_origin(self) -> None:
         state = list_records.ItemState

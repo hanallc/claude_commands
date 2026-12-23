@@ -44,7 +44,7 @@ from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
 from scripts.production import list_design, list_questions, list_settings, list_workflows, step_events
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, new_records
 from scripts.production.list_records import (
     AllItems, Ask, AskDetails, AskGiven, AskKind, AskOpen, AskOpened, AskStatus, AskWithdrawn, AskWithdrawnState,
     AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
@@ -1267,6 +1267,8 @@ def _item_text(item: ListItem) -> record_store.RecordText:
         fields["questions"] = json.dumps([question_record.stored(question) for question in questions], ensure_ascii=False)
     if item.question_history:
         fields["question_history"] = item.question_history
+    if item.record_details:
+        fields["record_details"] = new_records.encode(item.record_details)
     if item.question_registration:
         fields["question_registration"] = item.question_registration
     if item.conversation is not None:
@@ -3029,7 +3031,7 @@ _WAIT_TIME = "Remove the start time or the open dependencies before scheduling t
 
 
 def _task_start(keeper: staff.StaffId, kind: ItemType, owner: ItemOwner, changes: ItemChanges,
-                *, reopening: bool = False) -> ItemChanges:
+                *, reopening: bool = False, from_unit_queue: bool = False) -> ItemChanges:
     if isinstance(owner, UnassignedOwner):
         raise ListError(f"A {kind.value} item needs an owner.")
     if changes.get("state") is ItemState.NEW:
@@ -3045,6 +3047,8 @@ def _task_start(keeper: staff.StaffId, kind: ItemType, owner: ItemOwner, changes
         return {**changes, "state": ItemState.SCHEDULED}
     if changes.get("state") is ItemState.SCHEDULED:
         raise ListError("Give the Scheduled item a start time and instructions.")
+    if from_unit_queue and kind is ItemType.TASK and changes.get("state") is ItemState.QUEUED:
+        return changes
     return _start_fields(changes, reset_eta="eta" not in changes)
 
 
@@ -3090,6 +3094,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         before_save: Callable[[int], None] | None = None,
         state_rules: StateRules = StateRules.FREE,
         mark_edit: MarkEdit = NO_MARK_EDIT,
+        from_unit_queue: bool = False,
         ) -> ListItem:
     """Create an item. Call before_save with its reserved number under the allocation lock."""
     store = item_store(keeper)
@@ -3127,7 +3132,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             raise ListError(f"{identity}: the next available number is L{next_number}")
         changes = {**changes, "item_type": kind}
         if task:
-            changes = _task_start(keeper, kind, actual_owner, changes)
+            changes = _task_start(keeper, kind, actual_owner, changes, from_unit_queue=from_unit_queue)
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
         if model is list_settings.Model.NEW:
@@ -7291,6 +7296,14 @@ class SequenceLink:
         return SequenceLink(fields[0], fields[1], LinkOrder(fields[2]))
 
 
+def _step_height(member: int, path: frozenset[int], followers: Mapping[int, Sequence[int]],
+                 heights: dict[int, int]) -> int:
+    if member not in heights:
+        later = [after for after in followers.get(member, ()) if after not in path]
+        heights[member] = 1 + max((_step_height(after, path | {member}, followers, heights) for after in later), default=-1)
+    return heights[member]
+
+
 class SequenceLinkIndex:
     """Index direct links and share each After group among its members."""
 
@@ -7338,14 +7351,7 @@ class SequenceLinkIndex:
             followers.setdefault(link.target, []).append(link.item)
         members = {member for link in group for member in (link.item, link.target)}
         heights: dict[int, int] = {}
-
-        def height(current: int, path: frozenset[int]) -> int:
-            if current not in heights:
-                later = [after for after in followers.get(current, ()) if after not in path]
-                heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
-            return heights[current]
-
-        top = max(height(member, frozenset()) for member in sorted(members))
+        top = max(_step_height(member, frozenset(), followers, heights) for member in sorted(members))
         return tuple(tuple(sorted(member for member in members if heights[member] == level))
                      for level in range(top, -1, -1))
 
@@ -7430,6 +7436,13 @@ def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     return replace(item, blocked_by=blocked, marks=marks)
 
 
+def wait_for_words(words: str, next_step: str = "", marks: frozenset[ItemMark] = NO_ITEM_MARKS) -> ItemChanges:
+    """Record work without an item once in the next step and mark the item Blocked."""
+    if not words or f"\n{words}\n" in f"\n{next_step}\n":
+        return {}
+    return {"next_step": f"{next_step}\n{words}" if next_step else words, "marks": marks | {ItemMark.BLOCKED}}
+
+
 def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str) -> ListItem:
     """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing."""
     def edit(item: ListItem) -> ListItem:
@@ -7441,10 +7454,7 @@ def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], w
             linked = _wait_after(keeper, item, number)
             # The end of the last link starts a Blocked item. A Queued item stays in its queue until its owner starts it.
             item = replace(linked, marks=item.marks) if item.state is ItemState.QUEUED else linked
-        if words and f"\n{words}\n" not in f"\n{item.next_step}\n":
-            next_step = f"{item.next_step}\n{words}" if item.next_step else words
-            item = replace(item, next_step=next_step, marks=item.marks | {ItemMark.BLOCKED})
-        return item
+        return replace(item, **wait_for_words(words, item.next_step, item.marks))
 
     change, event = _link_edit(edit)
     return _change(keeper, identity, change, event, source, unread=False).item
@@ -11088,7 +11098,7 @@ def action_words_notice(item: ListItem, request: str) -> PageFeedback | NoPageRe
     if copy is not None and copy.action == "action-words":
         return copy
     notice = notices.get(request)
-    if notice is not None and notice.carries_action_words:
+    if notice is not None and not notice.assignment_notice and notice.carries_action_words:
         return notice
     return NoPageRequest.ABSENT
 
@@ -11698,7 +11708,7 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
         with store.locked():
             item = list_records.load(keeper, identity)
             feedback = feedback_requests(item).get(request)
-        if feedback is None or not feedback.can_deliver():
+        if feedback is None or feedback.assignment_notice or not feedback.can_deliver():
             return
         words_retry = retry_words and feedback.carries_action_words
         if not (feedback.state == "pending"
@@ -11738,7 +11748,7 @@ def feedback_notice_time(item: ListItem) -> Timestamp:
     for entry in reversed(item.log):
         if not is_page_source(entry.source):
             break
-        if isinstance(entry.what, PageFeedback) and entry.what.state == "pending" and entry.what.can_deliver():
+        if isinstance(entry.what, PageFeedback) and entry.what.state == "pending" and entry.what.can_deliver() and not entry.what.assignment_notice:
             return entry.time
     return NoTimestamp.UNSET
 
