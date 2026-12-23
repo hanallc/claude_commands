@@ -281,9 +281,6 @@ class StallWatchFixture(unittest.TestCase):
         _ = write_config_fixture(build_settings)
         write_private_build_roots(build_settings, self.root / "build")
         self.checkpoint_send_settings()
-        build_settings = self.root / "build_folders.conf"
-        _ = write_config_fixture(build_settings)
-        write_private_build_roots(build_settings, self.root / "build")
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}))
         self.environment["HERDR_PANE_RECORD_DIR"] = str(self.root / "pane-records")
         self.enterContext(isolated_staff_file(self.root / "staff.json", self.environment))
