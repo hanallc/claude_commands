@@ -15,13 +15,14 @@ from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from http.client import HTTPResponse
 from pathlib import Path
 from types import FrameType
 from typing import TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import conf
+from scripts.lib import cancellation, conf
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.list_copy import manifest
 from scripts.list_copy.box import CLOCK_OFFSET, INSTALLED, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, set_clock
@@ -599,7 +600,7 @@ class OperationTimeout(BaseException):
 
 def operation_timeout(number: int, frame: FrameType | None) -> None:
     del number, frame
-    raise OperationTimeout
+    cancellation.stop(OperationTimeout())
 
 
 def main(revision: str) -> int:
@@ -616,27 +617,33 @@ def main(revision: str) -> int:
             state = cast(dict[str, dict[str, dict[str, str]]], json.loads(faults.read_text(encoding="utf-8")))
             validation.names.copied_faults.update(fault["generation"] for fault in state["faults"].values())
         keeper = staff.list_keeper_id()
-        for row in staff.local_snapshot().rows:
-            if row.id == keeper:
-                validation.names.roles[row.current_session] = "keeper"
-        limit = conf.read(manifest.CONFIG).whole("validation.operation_seconds")
-        _ = signal.signal(signal.SIGALRM, operation_timeout)
-        for index, operation in enumerate(OPERATIONS):
-            start = time.monotonic()
-            _ = signal.alarm(limit)
-            try:
-                result = validation.run(operation, START + timedelta(hours=index))
-            except OperationTimeout:
-                pages.close()
-                result = OperationResult(operation.name, {}, [], {}, {}, (f"Operation exceeded {limit} seconds.",))
-            finally:
-                _ = signal.alarm(0)
-            results.append(result)
-            for failure in result.failures:
-                print(f"{operation.name}: {failure}", file=sys.stderr)
-            if not isinstance(operation.action, NotBuilt):
-                write_report(REPORT, revision, results)
-                print(f"{operation.name} {time.monotonic() - start:.1f}s", flush=True)
+        with cancellation.deferred_stops():
+            for row in staff.local_snapshot().rows:
+                cancellation.check()
+                if row.id == keeper:
+                    validation.names.roles[row.current_session] = "keeper"
+            limit = conf.read(manifest.CONFIG).whole("validation.operation_seconds")
+            _ = signal.signal(signal.SIGALRM, operation_timeout)
+            for index, operation in enumerate(OPERATIONS):
+                cancellation.check()
+                start = time.monotonic()
+                _ = signal.alarm(limit)
+                try:
+                    try:
+                        result = cancellation.interruptible(
+                            partial(validation.run, operation, START + timedelta(hours=index)))
+                    finally:
+                        _ = signal.alarm(0)
+                    cancellation.check()
+                except OperationTimeout:
+                    pages.close()
+                    result = OperationResult(operation.name, {}, [], {}, {}, (f"Operation exceeded {limit} seconds.",))
+                results.append(result)
+                for failure in result.failures:
+                    print(f"{operation.name}: {failure}", file=sys.stderr)
+                if not isinstance(operation.action, NotBuilt):
+                    write_report(REPORT, revision, results)
+                    print(f"{operation.name} {time.monotonic() - start:.1f}s", flush=True)
         write_report(REPORT, revision, results)
     return int(any(result.failures for result in results))
 
