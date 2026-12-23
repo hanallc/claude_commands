@@ -10936,8 +10936,8 @@ class PaneWorkerMoveTests(unittest.TestCase):
         self.assertEqual([member.name for member in accounts.workers_to_restart(staff.snapshot(), "claude1", frozenset(restart))],
                          ["implementer"])
         self.assertEqual(accounts.workers_to_restart(staff.snapshot(), "claude1", frozenset()), ())
-        result = accounts.move_workers("claude1", why="the default changed", restart=restart)
-        assert isinstance(result, accounts.GroupMoveStarted)
+        result = accounts.restart_workers(restart, "claude1", why="the default changed")
+        self.assertEqual(list(result), [row.id])
         self.assertEqual(self.world.launches, [herdr.ExistingPane("w1:p1", "terminal-w1:p1")])
         arguments = self.world.requests[0][1]
         self.assertIn(row.current_session, arguments)

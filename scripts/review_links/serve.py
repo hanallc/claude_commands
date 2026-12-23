@@ -5734,7 +5734,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if query or not 0 < length <= 4096:
+            # A role move names each session that restarts.
+            if query or not 0 < length <= 65536:
                 raise ValueError("Use the Accounts move form without a query.")
             fields = cast(object, json.loads(self.rfile.read(length).decode("utf-8"), object_pairs_hook=unique_fields))
             trigger: next_moves.ProfilePercent | next_moves.TargetReset | None = None

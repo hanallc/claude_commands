@@ -1219,6 +1219,8 @@ class ModelPreview(TypedDict):
     status: NotRequired[str]
     members: NotRequired[list[ProfileMemberResult]]
     next_task: NotRequired[list[str]]
+    # The name of each live session that the window did not name. Save does not restart it.
+    next_start: NotRequired[dict[str, str]]
     exit_code: NotRequired[int]
 
 

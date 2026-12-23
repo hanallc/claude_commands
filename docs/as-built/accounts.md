@@ -1820,8 +1820,16 @@ It names each live session that restarts. A session with its own profile is not 
 
 1. It saves the role default one time.
 2. If the account changes, it selects that account for the role.
-3. It restarts the named sessions. Each session stops one time and continues its conversation.
+3. It restarts each session that the window named, if that session is live and still uses the role default.
+   Each session stops one time and continues its conversation.
 
+The sessions of the role can change while the window is open. **Save** does not ask for a new preview.
+It skips a named session that ended or has its own profile now.
+A new workers account applies to all workers. A named worker with its own profile then moves to that account and keeps its profile.
+It does not restart a live session that the window did not name. That session stays on its account until its next start.
+The role row names it: **Not restarted:** with the session.
+**Save** refuses only if the selected model or account is not valid at that time.
+A scheduled move and the command select the live sessions when they start.
 A session without work now uses the default at its next start. New sessions of the role also use it.
 An account move of a role with a live session on its own profile pins that session to its current account.
 If the role account does not change, a session with its own account restarts on its own account.

@@ -36,7 +36,7 @@ from functools import cache, cached_property, partial
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import time_ns
-from types import MappingProxyType, TracebackType
+from types import TracebackType
 from typing import override, TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict, TextIO, cast, get_args, overload
 from importlib import import_module
 from uuid import uuid4
@@ -2264,7 +2264,8 @@ class ProfileMoveController(Protocol):
 
     def apply_move(self, preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
                    target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
-                   pilot: bool = False, admission: AbstractContextManager[None] | None = None) -> moves.ProfileMoveResult: ...
+                   pilot: bool = False, admission: AbstractContextManager[None] | None = None,
+                   named: frozenset[str] | None = None) -> moves.ProfileMoveResult: ...
 
 
 def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
@@ -2276,11 +2277,15 @@ def preview_move(scope: moves.ProfileMoveScope, target: moves.ProfileMoveTarget,
 
 def apply_move(preview_id: str, request_id: str, *, scope: moves.ProfileMoveScope,
                target: moves.ProfileMoveTarget, digest: bool = False, family: str = "",
-               pilot: bool = False, admission: AbstractContextManager[None] | None = None) -> moves.ProfileMoveResult:
-    """Submit the same bound request as the operator interface."""
+               pilot: bool = False, admission: AbstractContextManager[None] | None = None,
+               named: frozenset[str] | None = None) -> moves.ProfileMoveResult:
+    """Submit the same bound request as the operator interface.
+
+    A role move restarts only the sessions in named. Without named, it restarts each live session of the role.
+    """
     controller = cast(ProfileMoveController, cast(object, import_module("scripts.agents.set_model")))
     return controller.apply_move(preview_id, request_id, scope=scope, target=target, digest=digest,
-                                 family=family, pilot=pilot, admission=admission)
+                                 family=family, pilot=pilot, admission=admission, named=named)
 
 
 def replay_paused_profile(member: staff.StaffId, group: role_map.Role,
@@ -5078,9 +5083,6 @@ class GroupMoveStarted:
     outcomes: tuple[SessionMoveOutcome, ...] = field(default=(), kw_only=True)
 
 
-NO_WORKER_RESTART: Mapping[staff.StaffId, str] = MappingProxyType({})
-
-
 @dataclass(frozen=True)
 class FollowWorkersRole:
     """Move Codex workers to the current workers role."""
@@ -5095,14 +5097,9 @@ class FixedClaudeWorkersTarget:
 
 def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
                  follow_role: bool = False, cause: moves.MoveCause = "by hand", user_command: bool = False,
-                 account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS,
-                 restart: Mapping[staff.StaffId, str] = NO_WORKER_RESTART
+                 account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS
                  ) -> GroupMoveStarted | GroupMoveStartFailed | GroupMoveDryRun | MoveRefused:
-    """Follow the Codex workers role or move Claude workers to the requested account.
-
-    The members in restart start again with their role settings, on the same account too.
-    Each one names the operation of its restart, so a repeat continues it.
-    """
+    """Follow the Codex workers role or move Claude workers to the requested account."""
     target = note_file.canonical_label(target)
     if not follow_role or dry_run:
         if _label_is(target, "codex"):
@@ -5116,13 +5113,17 @@ def move_workers(target: str, *, dry_run: bool = False, why: str = "by hand",
                 return checked
     if not dry_run:
         destination = FollowWorkersRole() if _label_is(target, "codex") else FixedClaudeWorkersTarget(target)
-        return _run_worker_moves(destination, why, target=target, cause=cause, user_command=user_command, restart=restart)
+        return _run_worker_moves(destination, why, target=target, cause=cause, user_command=user_command)
     return _preview_worker_moves(target, why)
 
 
 @settings_report_scope()
 def restart_workers(restart: Mapping[staff.StaffId, str], target: str, *, why: str) -> dict[staff.StaffId, SessionMoveOutcome]:
-    """Start these workers again with their role settings. No other session moves."""
+    """Move these sessions to the target account. No other session moves.
+
+    A worker with an operation starts again with its role settings, on the same account too.
+    A repeat with the same operation continues that restart.
+    """
     from scripts.production import staff
 
     pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
@@ -5130,11 +5131,19 @@ def restart_workers(restart: Mapping[staff.StaffId, str], target: str, *, why: s
     rows = [row for row in record.rows if row.id in restart]
 
     def move(row: staff.StaffRow) -> SessionMoveOutcome:
-        return _move_worker_row(pane_moves, row, record, target, why, cause="by hand", user_command=True,
-                                restart=restart[row.id])
+        try:
+            return _move_worker_row(pane_moves, row, record, target, why, cause="by hand", user_command=True,
+                                    restart=restart[row.id])
+        except Exception as error:
+            return SessionMoveRefused(row.id, " ".join(str(error).splitlines()) or type(error).__name__)
 
+    workers = [row for row in rows if row.kind == "worker"]
+    sessions = [row for row in rows if row.kind != "worker"]
     with _worker_moves_run():
-        return dict(zip((row.id for row in rows), _move_in_parallel(rows, move), strict=True))
+        outcomes = _move_in_parallel(workers, move)
+        # Session moves use the caller's lock and reporting context.
+        outcomes += [move(row) for row in sessions]
+    return dict(zip((row.id for row in (*workers, *sessions)), outcomes, strict=True))
 
 
 def _move_in_parallel[Outcome](workers: list[staff.StaffRow], move: Callable[[staff.StaffRow], Outcome]) -> list[Outcome]:
@@ -5295,8 +5304,7 @@ def _codex_target_credit_block(label: str, now: datetime) -> TargetCanWork | Cre
 
 @settings_report_scope()
 def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget, why: str, *, target: str,
-                      cause: moves.MoveCause, user_command: bool, restart: Mapping[staff.StaffId, str] = NO_WORKER_RESTART
-                      ) -> GroupMoveStarted | GroupMoveStartFailed:
+                      cause: moves.MoveCause, user_command: bool) -> GroupMoveStarted | GroupMoveStartFailed:
     from scripts.production import staff
 
     pane_moves = cast(PaneMoves, cast(object, import_module("scripts.accounts.pane_moves")))
@@ -5341,8 +5349,7 @@ def _run_worker_moves(destination: FollowWorkersRole | FixedClaudeWorkersTarget,
                             if isinstance(block, CreditsOffTarget):
                                 return destination_label, SessionMoveRefused(row.id, block.reason)
                         return destination_label, _move_worker_row(
-                            pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command,
-                            restart=restart.get(row.id, ""))
+                            pane_moves, row, record, destination_label, why, cause=cause, user_command=user_command)
                 except Exception as error:
                     reason = " ".join(str(error).splitlines()) or type(error).__name__
                     return destination_label, SessionMoveRefused(row.id, reason)

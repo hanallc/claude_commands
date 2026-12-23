@@ -43,6 +43,14 @@ class MoveReply(NamedTuple):
             return ""
         return self._member_reasons(MoveRunState.PENDING) or self._reason()
 
+    def not_restarted(self) -> str:
+        """Name the live sessions that the window of a role did not name."""
+        names = cast(list[str], self.payload.get("next_start", []))
+        if not names:
+            return ""
+        listed = " and ".join(filter(None, (", ".join(names[:-1]), names[-1])))
+        return (f"Not restarted: {listed}. {'It changes at its' if len(names) == 1 else 'They change at their'} next start.")
+
     def _reason(self) -> str:
         return str(self.payload.get("reason") or "The move result is unavailable.")
 
@@ -56,16 +64,17 @@ class MoveRun:
 
     def entry(self) -> dict[str, object]:
         """Describe this move in the page's own scope and target."""
-        state, reason = MoveRunState.MOVING, ""
+        state, reason, note = MoveRunState.MOVING, "", ""
         if self.reply.done():
             reply = self.reply.result()
-            state = MoveRunState.ENDED
+            state, note = MoveRunState.ENDED, reply.not_restarted()
             if reason := reply.failure():
                 state = MoveRunState.FAILED
             # A member row shows its own pending receipt. A role row has no receipt.
             elif "role" in cast(dict[str, str], self.scope) and (reason := reply.pending()):
                 state = MoveRunState.PENDING
-        return {"scope": self.scope, "target": self.target, "request_id": self.request_id, "state": state, "reason": reason}
+        return {"scope": self.scope, "target": self.target, "request_id": self.request_id, "state": state, "reason": reason,
+                **({"note": note} if note else {})}
 
 
 def _row_values(scope: object, members: list[dict[str, object]], roles: list[dict[str, object]]) -> dict[str, str]:
@@ -129,11 +138,11 @@ class ProfileMoveRuns:
 
     def current(self, entries: list[dict[str, object]], members: list[dict[str, object]],
                 roles: list[dict[str, object]]) -> list[dict[str, object]]:
-        """Drop each failed or pending move whose row has other values now."""
+        """Drop each failed or pending move, and each note, whose row has other values now."""
         shown: list[dict[str, object]] = []
         with self._lock:
             for entry in entries:
-                if entry["state"] in (MoveRunState.FAILED, MoveRunState.PENDING):
+                if entry["state"] in (MoveRunState.FAILED, MoveRunState.PENDING) or "note" in entry:
                     request, key = str(entry["request_id"]), json.dumps(entry["scope"], sort_keys=True)
                     values = _row_values(entry["scope"], members, roles)
                     first = self._failed_rows.setdefault(request, values)

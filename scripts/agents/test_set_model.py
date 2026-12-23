@@ -1384,6 +1384,68 @@ unit.director=flex
         # The Move ended, so the last command is a new Move.
         self.assertEqual(calls[3:], [("staff-brain", "staff-desk")])
 
+    def test_save_restarts_only_the_named_sessions_that_still_use_the_role_default(self) -> None:
+        from scripts.agents import stop_results
+
+        desk, brain, morty, bob = (self.live_producer(name) for name in ("desk", "brain", "morty", "bob"))
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude2")
+        named = frozenset(("staff-desk", "staff-brain", "staff-morty"))
+
+        def restart_sessions(ids: tuple[str, ...], account: str, **_options: object) -> tuple[stop_results.ClaudeUp, ...]:
+            for identity in ids:
+                fixture = FakeHerdr.fixtures[identity.removeprefix("staff-")]
+                fixture.status, fixture.account_home = "Opus 5.5 high", self.root / ".claude2"
+            return tuple(stop_results.ClaudeUp(identity, "w1:p1", account) for identity in ids)
+
+        with self.live_role(desk, brain, morty):
+            preview = accounts.preview_move(scope, target, "window", pilot=True)
+        self.assertEqual({item["owner"] for item in preview.get("members", [])}, named)
+        # The window is open. Brain ends, morty gets its own setting and bob starts.
+        _ = self.registry.write_text(self.registry.read_text().replace(
+            "[roles]\n", "[roles]\nproducer.morty=claude:fable:high\n"))
+        with (self.live_role(desk, morty, bob), patch.object(accounts, "set_group_account"),
+              patch.object(moves, "pin_member", return_value=True) as pin,
+              patch.object(accounts, "move_sessions", side_effect=restart_sessions) as restarted):
+            result = accounts.apply_move(moves.profile_preview_digest(preview["preview_id"]), "window", scope=scope,
+                                         target=target, digest=True, pilot=True, named=named)
+        self.assertEqual((result.exit_code, result.report.get("status"), result.report["reason"]), (0, "confirmed", ""))
+        self.assertEqual(self.saved_profile(), "claude:opus:high")
+        self.assertEqual([call.args[0] for call in restarted.call_args_list], [("staff-desk",)])
+        self.assertEqual([item["member"] for item in result.report.get("members", [])], ["desk"])
+        self.assertEqual(result.report.get("next_start"), {"staff-bob": "bob"})
+        # Bob keeps its account until its next start, and it has no pin.
+        pin.assert_called_once_with("staff-morty", "producers", "claude1", test_member=False)
+        self.assertEqual([(entry["subject"], entry.get("to")) for entry in moves.read_moves() if entry["kind"] == "requested"],
+                         [("native-morty: morty", "claude1"), ("native-bob: bob", "claude1")])
+
+    def test_a_new_window_restarts_a_session_that_the_open_move_did_not_name(self) -> None:
+        desk, bob = self.live_producer("desk"), self.live_producer("bob")
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude1")
+        calls = list[tuple[str, ...]]()
+
+        def restart_sessions(ids: tuple[str, ...], _account: str, **_options: object) -> tuple[accounts.SessionMoveOutcome, ...]:
+            calls.append(ids)
+            return tuple(accounts.SessionMoveRefused(identity, accounts.UnconfirmedMove.CONTINUATION) for identity in ids)
+
+        with (self.live_role(desk, bob, ready="claude1"),
+              patch.object(accounts, "move_sessions", side_effect=restart_sessions)):
+            for request, named in (("one", {"staff-desk"}), ("two", {"staff-desk", "staff-bob"})):
+                preview = accounts.preview_move(scope, target, request, pilot=True)
+                _ = accounts.apply_move(preview["preview_id"], request, scope=scope, target=target, pilot=True,
+                                        named=frozenset(named))
+        self.assertEqual(calls, [("staff-desk",), ("staff-bob", "staff-desk")])
+
+    def test_save_refuses_an_account_that_is_not_valid_any_more(self) -> None:
+        desk = self.live_producer("desk")
+        scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude2")
+        with self.live_role(desk):
+            preview = accounts.preview_move(scope, target, "window", pilot=True)
+        with (self.live_role(desk, ready=""), patch.object(accounts, "move_sessions", side_effect=AssertionError("No restart.")),
+              self.assertRaises(ValueError)):
+            _ = accounts.apply_move(preview["preview_id"], "window", scope=scope, target=target, pilot=True,
+                                    named=frozenset(("staff-desk",)))
+        self.assertEqual(self.saved_profile(), "claude:fable:high")
+
     def test_a_session_with_its_own_account_restarts_on_that_account(self) -> None:
         desk, brain = self.live_producer("desk"), self.live_producer("brain")
         scope, target = moves.ProfileMoveScope("producer"), moves.ProfileMoveTarget("opus", "high", "claude1")
@@ -1546,18 +1608,21 @@ unit.director=flex
         scope, target = moves.ProfileMoveScope("impl"), moves.ProfileMoveTarget("astra", "high", "codex2")
         request, order = uuid4().hex, list[str]()
 
-        def move_workers(account: str, *, restart: dict[str, str], **_options: object) -> accounts.GroupMoveStarted:
-            self.assertEqual((account, restart.keys()), ("codex2", {writer.id}))
+        def restart_workers(restart: dict[staff.StaffId, str], account: str, **_options: object
+                            ) -> dict[staff.StaffId, accounts.SessionMoveOutcome]:
+            # The other worker moves to the account and keeps its settings.
+            self.assertEqual((account, {row: bool(operation) for row, operation in restart.items()}),
+                             ("codex2", {writer.id: True, tester.id: False}))
             order.append("moved")
-            return accounts.GroupMoveStarted((tester.id, writer.id), account, "", "", 0, outcomes=(
-                accounts.SessionIdlePaneClosed(tester.id), stop_results.ClaudeUp(writer.id, "w1:p1", account)))
+            return {tester.id: accounts.SessionIdlePaneClosed(tester.id),
+                    writer.id: stop_results.ClaudeUp(writer.id, "w1:p1", account)}
 
         def swap(role: str, account: str, *, worker_moves: str, **_options: object) -> None:
             order.append(f"{role}:{account}:{worker_moves}")
 
         with (self.live_role(ready="codex2"), staff.supplied_snapshot(staff.StaffSnapshot((writer, tester))),
               patch.object(accounts, "workers_to_restart", return_value=(writer, tester)) as selected,
-              patch.object(accounts, "swap", side_effect=swap), patch.object(accounts, "move_workers", side_effect=move_workers),
+              patch.object(accounts, "swap", side_effect=swap), patch.object(accounts, "restart_workers", side_effect=restart_workers),
               patch.object(set_model, "_profile_account_proof", return_value=set_model.SessionResult(
                   set_model.SessionState.CONFIRMED, account="codex2"))):
             preview = accounts.preview_move(scope, target, request, pilot=True)
@@ -1587,7 +1652,6 @@ unit.director=flex
         with (self.live_role(ready="codex1"), staff.supplied_snapshot(staff.StaffSnapshot((writer, tester))),
               patch.object(accounts, "workers_to_restart", return_value=(writer, tester)),
               patch.object(accounts, "swap", side_effect=AssertionError("The account did not change.")),
-              patch.object(accounts, "move_workers", side_effect=AssertionError("The other workers stay.")),
               patch.object(accounts, "restart_workers", side_effect=restart_workers),
               patch.object(set_model, "_profile_account_proof", return_value=set_model.SessionResult(
                   set_model.SessionState.UNKNOWN))):
