@@ -585,7 +585,7 @@ class CloudGateHangGuard(unittest.TestCase):
 
     @override
     def run(self, result: unittest.TestResult | None = None) -> unittest.TestResult | None:
-        # A real launch watch can write aws-launch-problems.json after the fixture removes its state folder.
+        # A real launch watch can write aws-launch-causes.json after the fixture removes its state folder.
         with (self.watchdog.watch(), mock.patch.object(cloud_gate, 'alert_gate_fault'),
               mock.patch.object(s3_presign, 'Reader', FixtureArtifacts),
               mock.patch.object(launch_watch, 'start', self.launch_watch_starts.append)):

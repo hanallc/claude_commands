@@ -39,7 +39,8 @@ The AWS run uses the standard test time limits and cost records.
 A failed check leaves the worktree edits in place and publishes nothing.
 The nightly run checks types.
 The command pushes main fast-forward only and installs that commit through the production's promotion targets. A moved
-main causes a new apply and check before another push attempt. A fetch of
+main causes a new apply and check before another push attempt. The command keeps
+the code that it started with, also when another merge installs new code during the wait. A fetch of
 origin main that fails with `cannot lock ref`, for example during a checkpoint
 merge, waits `fetch_lock_wait_seconds` and fetches again.
 

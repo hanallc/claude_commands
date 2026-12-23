@@ -1482,9 +1482,10 @@ The group keeps its record if the line lacks the original request for a pending 
 The queue removes merged and returned requests by the member's saved request ID.
 The queue keeps rows when the old group record lacks their request IDs.
 A change that a group returns for a red test or a conflict keeps its place one time (List 408).
-The kept place is a row with no commit. It holds back no other row, and it has no time limit.
+The kept place is a row with no commit. It holds back no other row.
+The place ends `replace_after_fail.time_limit_minutes` after the return, as a kept place of the build line does. `list` shows this time.
 The next `add` of the same unit and List item takes the place with no option. The label can be different.
-After `replace_after_fail.max_times` returns in sequence, the next row goes to the end of the line.
+After that time, or after `replace_after_fail.max_times` returns in sequence, the next row goes to the end of the line.
 Only nate's words move a row. An agent has no option to put a row in front.
 `land_queue.py move <label> --place <n> --words "<words>" --tab "<tab>" --at "<time>"` puts a free row at that place of `list`.
 Without `--place` the row goes to place 1. A place past the end puts it last. A kept place has no number.

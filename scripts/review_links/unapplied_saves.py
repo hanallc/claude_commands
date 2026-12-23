@@ -284,16 +284,13 @@ def _review_comment(note: Note) -> bool:
 
 
 def finish(note: Note, deliver: Callable[[review_actions.ListFeedbackDelivery], None]) -> bool:
-    """Save the words on the item. Return whether the producer has the message. A repeat uses the same key."""
+    """Return False only when the caller must send again. The List timer repeats each message saved on an item."""
     if not note.keeper:
         return _review_comment(note)
     feedback = the_list.save_feedback(note.keeper, note.identity, note.feedback())
     if feedback.state != "sent":
         try:
             deliver(review_actions.ListFeedbackDelivery(note.keeper, note.identity, note.request))
-        except OSError as error:
+        except (OSError, ValueError, RuntimeError) as error:
             print(f"review-links producer message {note.request}: {error}", file=sys.stderr)
-            return False
-        item = list_records.load(note.keeper, note.identity)
-        return the_list.feedback_requests(item)[note.request].state == "sent"
     return True

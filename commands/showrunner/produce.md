@@ -1068,6 +1068,8 @@ Use `cargo-berth sequence` for merge order.
       action of "A wait for a word only the user can type in your tab".
       For a Go request, have the item's producer open the ask with
       `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+      As the owner, open a choice with
+      `the_list.py ask LN --kind choice --target "<staff id>" --what "Which view?" --why "The report has two views." --then "We update the report." --answer "Keep" --answer "Undo"`.
       Send no `session.needs_go` and no <Notify/> `blocked` alert for a refusal.
       nate sees the ask at his next Studio visit.
    4. **Rule 4's limit holds.** Each hour, run

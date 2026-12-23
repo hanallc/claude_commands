@@ -2699,9 +2699,9 @@ class LocalReviewTests(unittest.TestCase):
                     _ = review.main(arguments)
                 self.assertEqual(error.exception.code, 2)
             texts.assert_not_called()
-            self.assertEqual(review.main(["texts", "--id", "shutdown.restart_failed", "--approve",
+            self.assertEqual(review.main(["texts", "--id", "accounts.restart_failed", "--approve",
                                           "--user-spec", "User words"]), 0)
-        texts.assert_called_once_with(["shutdown.restart_failed"], True, authority=review.UserSpecifiedText("User words"))
+        texts.assert_called_once_with(["accounts.restart_failed"], True, authority=review.UserSpecifiedText("User words"))
 
     def test_texts_and_show_without_a_sample_holder_name_the_command_and_review_nothing(self) -> None:
         missing = push_samples.SampleAgentMissing(push_samples.missing_text())
@@ -2767,7 +2767,7 @@ class LocalReviewTests(unittest.TestCase):
         self.assertIn("Example (typical):\nTitle: trunk waits for your go\nSession: trunk\n", shown)
         self.assertNotIn("{", shown.split("Example (typical):")[1])
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(review.main(["show", "shutdown.restart_failed"]), 0)
+            self.assertEqual(review.main(["show", "accounts.restart_failed"]), 0)
         self.assertTrue(output.getvalue().endswith("Example (typical):\nTitle: trunk did not start on claude4\n"
             + "Action: In the natedev session, run: /agents resume trunk --to claude4\n"))
         with redirect_stdout(io.StringIO()) as output:
