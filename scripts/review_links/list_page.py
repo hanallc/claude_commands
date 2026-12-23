@@ -10725,6 +10725,7 @@ function bindFeedbackForm(form,view=tableView){
   };
   const applySavedState=(result,{keepDetailFocus=false,hasDetail=false,metadataOnly=false}={})=>{
    delete item.dataset.listReviewVersion;
+  delete item.dataset.listReviewRead;
    if(typeof result.review_summary_html==='string'){
     const summary=item.querySelector('[data-list-review-summary]');
     if(summary) summary.innerHTML=result.review_summary_html;
@@ -12381,6 +12382,11 @@ async function refreshListCounts(source){
   const failure=content.querySelector('[data-list-linked-read-failure]');
   tableView.preserveRecordRowTop(()=>{
    updates=fillListCounts(source,markup);
+   // The page snapshot does not include a status that it did not wait for, so each later answer replaces that status.
+   for(const row of content.querySelectorAll('[data-list-review-read]')){
+    const version=row.dataset.listReviewRead;
+    if(updates.get(row.dataset.key)?.dataset.listReviewVersion===version) row.dataset.listReviewVersion=version;
+   }
    const rows=pendingRows().filter(covers);
    if(latest && failure) failure.hidden=!rows.length || !source.querySelector('[data-list-review-read-error]');
    updateLinkedRows(rows,updates,latest);
@@ -12460,13 +12466,15 @@ function updateLinkedRows(rows,updates,latest){
   if(!version) continue;
   const update=updates.get(row.dataset.key);
   applyLinkedReviewUpdate(row,update,tableView,latest);
-  if(overlay?.dataset.key===row.dataset.key && overlay.dataset.listReviewVersion===version)
+  if(overlay?.dataset.key===row.dataset.key &&
+     (overlay.dataset.listReviewVersion ?? overlay.dataset.listReviewRead)===version)
    applyLinkedReviewUpdate(overlay,update,activeListCard().view,latest);
  }
 }
 function applyLinkedReviewUpdate(row,update,view,latest){
  const summary=row.querySelector('[data-list-review-summary]');
- if(!update || update.dataset.listReviewVersion!==row.dataset.listReviewVersion){
+ const version=row.dataset.listReviewVersion ?? row.dataset.listReviewRead;
+ if(!update || update.dataset.listReviewVersion!==version){
   if(latest && summary) summary.textContent=summary.dataset.listReviewSummary;
   return;
  }
@@ -12475,7 +12483,10 @@ function applyLinkedReviewUpdate(row,update,view,latest){
   if(latest) summary.dataset.listReviewSummary='';
  }
  presentReviewLinks(row,update.content.querySelector('[data-list-review-links]'),view);
- if(latest && !update.hasAttribute('data-list-review-read-incomplete')) delete row.dataset.listReviewVersion;
+ if(latest && !update.hasAttribute('data-list-review-read-incomplete')){
+  delete row.dataset.listReviewVersion;
+  row.dataset.listReviewRead=version;
+ }
 }
 function keepRowBelowHeader(update){
  if(!tableView.openItem) return update();
