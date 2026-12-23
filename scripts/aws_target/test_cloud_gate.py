@@ -6508,7 +6508,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                     cloud_gate.slow_module_seconds([module], 16))
 
         complete = index.index_path()
-        expected = (60, {module: 300}, {module: 300})
+        expected = (60, {module.removeprefix('scripts/'): 300}, {module: 300})
         self.assertEqual(times(), expected)
         rebuild = 'CREATE INDEX IF NOT EXISTS fixture_index ON steps (status)'
         with mock.patch.object(index, 'COST_INDEXES', (*index.COST_INDEXES, rebuild)):
