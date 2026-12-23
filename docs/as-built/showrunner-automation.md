@@ -1866,10 +1866,10 @@ If Nate answers No between the final pane read and Escape, the watcher can send 
 
 ### Delegate
 
-`/delegate` lets a Claude producer type Nate's exact words into one live agent session on the same machine.
-The producer runs it only on Nate's own message in that session.
+`/delegate` lets any Claude session type Nate's exact words into one live agent session on the same machine.
+The session runs it only on Nate's own message in that session.
 The Bash prompt shows the target and words.
-Nate answers it in the producer pane.
+Nate answers it in the pane of that session.
 
 The tracked `settings.json` holds these six entries in `permissions.ask`.
 
@@ -1892,7 +1892,7 @@ An enqueue without a human attachment has no source proof. It does not count and
 The matching prompt must have a ledger entry of type `typed` or `queued` with the same digest, within the match time.
 The comparison joins each run of spaces, tabs and line breaks into one space, in the words and in the prompt.
 Delegate refuses empty words and other control characters. It types the words as one line.
-It refuses a Codex caller and any caller whose staff row is outside the producer role.
+It refuses a Codex caller, because the words proof reads a Claude transcript.
 The rules exclude `python3`, other launchers, unlisted paths and direct Python imports.
 
 The command matches one live staff name and proves the recipient session and pane.

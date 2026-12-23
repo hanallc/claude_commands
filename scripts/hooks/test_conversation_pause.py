@@ -36,6 +36,9 @@ from scripts.hooks.conversation_pause_test_support import (
 )
 
 
+HOLDS_CONTEXT = "Holds in force: none. A limit on workers in a message is not valid."
+
+
 class ConversationPauseRegistrationTests(unittest.TestCase):
     def test_pause_cases_keep_state_in_their_own_fixture_home(self) -> None:
         cases = (
@@ -113,6 +116,14 @@ class ConversationPauseTests(ConversationPauseFixture):
         paths = {name: self.environment[name] for name in ("HOME", "XDG_STATE_HOME")}
         _ = cast(object, self.enterContext(patch.dict(os.environ, paths)))
         _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
+        state = self.root / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        _ = (state / "holds.json").write_text("[]", encoding="utf-8")
+
+    def assert_holds_only(self, result: subprocess.CompletedProcess[str]) -> None:
+        self.assertEqual(self.parsed_reply(result), {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "additionalContext": HOLDS_CONTEXT,
+        }})
 
     def test_second_pause_preserves_messages_from_an_unconfirmed_continuation(self) -> None:
         director = fixture_member("showrunner", name="director")
@@ -530,7 +541,7 @@ class ConversationPauseTests(ConversationPauseFixture):
             with self.subTest(closing=closing):
                 prompt = f'\n\n<pasted_content id="7d9f">\n{resume}\n{closing}\n'
                 result = self.run_prompt(prompt)
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assert_holds_only(result)
                 self.assertFalse((self.escalate_root / "typed").exists())
                 self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertEqual([call[2] for call in self.activity_calls(2)], ["ScriptPrompt", "ScriptPrompt"])
@@ -544,7 +555,7 @@ class ConversationPauseTests(ConversationPauseFixture):
                     script = script_prompt(f"Continue reviewing the literal `{token}` token.\n")
                     prompt = f'<pasted_content id="outer">\n{script}\n{closing}'
                     result = self.run_prompt(prompt)
-                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                    self.assert_holds_only(result)
                     self.assertFalse((self.escalate_root / "typed").exists())
                     self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertEqual([call[2] for call in self.activity_calls(4)], ["ScriptPrompt"] * 4)
@@ -586,7 +597,7 @@ class ConversationPauseTests(ConversationPauseFixture):
             script_prompts.record(f"session:{SESSION}", "/resume")
         prompt = '<pasted_content id="one">\n/resume\n</pasted_content id="one">'
         first = self.run_prompt(prompt)
-        self.assertEqual((first.returncode, first.stdout, first.stderr), (0, "", ""))
+        self.assert_holds_only(first)
         self.assertFalse((self.escalate_root / "typed").exists())
         # Each detached call appends when it runs; wait for the first before the second hook starts.
         self.assertEqual([call[2] for call in self.activity_calls(1)], ["ScriptPrompt"])
@@ -659,7 +670,7 @@ class ConversationPauseTests(ConversationPauseFixture):
             ),
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": PAUSE_CONTEXT,
+                "additionalContext": PAUSE_CONTEXT + "\n\n" + HOLDS_CONTEXT,
             },
         })
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
@@ -672,8 +683,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         calls_after_first = self.calls(self.notifier_log)
 
         second = self.run_prompt("another thought", now=120)
-        self.assertEqual(second.returncode, 0, second.stderr)
-        self.assertEqual(second.stdout, "")
+        self.assert_holds_only(second)
         self.assertEqual(self.calls(self.notifier_log), calls_after_first)
         phase = cast(dict[str, object], self.record()["phase"])
         self.assertEqual(
@@ -709,8 +719,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         other = self.create_instance("unit-other", session_id="other")
         run_only = self.create_instance("job", run="/bin/true")
         result = self.run_prompt("hello")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "")
+        self.assert_holds_only(result)
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
         self.assertTrue((stopped / "state").read_text().startswith("ENABLED=0\n"))
         self.assertTrue((other / "state").read_text().startswith("ENABLED=1\n"))
@@ -831,7 +840,7 @@ class ConversationPauseTests(ConversationPauseFixture):
             instances=("unit-abc",),
         )
         result = self.run_prompt("again", now=120)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assert_holds_only(result)
         self.assertIn(["pause", "unit-abc"], self.calls(self.notifier_log))
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
         self.assertEqual(self.record()["instances"], ["unit-abc"])
@@ -855,7 +864,7 @@ class ConversationPauseTests(ConversationPauseFixture):
     def test_peer_message_does_not_pause_a_unit_director(self) -> None:
         instance = self.create_instance("unit-abc")
         result = self.run_prompt(cross_session("natedev", "continue"))
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assert_holds_only(result)
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
 
@@ -870,7 +879,7 @@ class ConversationPauseTests(ConversationPauseFixture):
     def test_peer_prompt_does_not_pause_a_showrunner_session(self) -> None:
         instance = self.create_instance(self.showrunner_timer("demo"))
         result = self.run_prompt(cross_session("natedev", "continue"))
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assert_holds_only(result)
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
 
@@ -908,9 +917,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         ):
             with self.subTest(prompt=prompt):
                 result = self.run_prompt(prompt)
-                self.assertEqual(
-                    (result.returncode, result.stdout, result.stderr), (0, "", "")
-                )
+                self.assert_holds_only(result)
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
         self.assertFalse((self.escalate_root / "typed").exists())
@@ -924,9 +931,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         for prompt in (hand_back, f"Another Claude session sent a message:\n{hand_back}"):
             with self.subTest(prompt=prompt):
                 result = self.run_prompt(prompt)
-                self.assertEqual(
-                    (result.returncode, result.stdout, result.stderr), (0, "", "")
-                )
+                self.assert_holds_only(result)
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
         self.assertFalse((self.escalate_root / "typed").exists())
@@ -944,9 +949,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         for arrival in (1, 2):
             with self.subTest(recurring_arrival=arrival):
                 scheduled = self.run_prompt("recurring status")
-                self.assertEqual(
-                    (scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", "")
-                )
+                self.assert_holds_only(scheduled)
                 self.assertEqual(self.scheduled_prompts(), ["  recurring status  "])
 
         prompt = (
@@ -960,9 +963,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         for arrival in (1, 2):
             with self.subTest(one_shot_arrival=arrival):
                 scheduled = self.run_prompt(prompt)
-                self.assertEqual(
-                    (scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", "")
-                )
+                self.assert_holds_only(scheduled)
                 if arrival == 1:
                     self.assertEqual(json.loads(self.scheduled_prompts_path().read_text()), [
                         {"id": "3aabfc24", "prompt": prompt, "recurring": False}])
@@ -989,9 +990,7 @@ class ConversationPauseTests(ConversationPauseFixture):
                 for arrival, prompt in enumerate(arrivals):
                     with self.subTest(overlapping_prompt=prompt, arrival=arrival):
                         scheduled = self.run_prompt(prompt)
-                        self.assertEqual(
-                            (scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", "")
-                        )
+                        self.assert_holds_only(scheduled)
                         if arrival == 0:
                             self.assertEqual(self.scheduled_prompts(), remaining_after_b)
                 self.assertEqual([call[2] for call in self.activity_calls(activity_count)],
@@ -1021,9 +1020,7 @@ class ConversationPauseTests(ConversationPauseFixture):
             "summarize this long plan and include the unresolved decisions"
         )
 
-        self.assertEqual(
-            (scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", "")
-        )
+        self.assert_holds_only(scheduled)
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
         self.assertFalse((self.escalate_root / "typed").exists())
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
@@ -1033,9 +1030,9 @@ class ConversationPauseTests(ConversationPauseFixture):
             "unit-abc", sender="unit-abc"
         )
         scheduled = self.run_prompt(cross_session("unit-abc", "/unit:report"))
-        self.assertEqual((scheduled.returncode, scheduled.stdout, scheduled.stderr), (0, "", ""))
+        self.assert_holds_only(scheduled)
         notice = self.run_prompt("<task-notification>done</task-notification>")
-        self.assertEqual((notice.returncode, notice.stdout, notice.stderr), (0, "", ""))
+        self.assert_holds_only(notice)
         agent = self.run_prompt("hello", extra={"agent_id": "a1"})
         self.assertEqual((agent.returncode, agent.stdout, agent.stderr), (0, "", ""))
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
@@ -1421,7 +1418,7 @@ class ConversationPauseTests(ConversationPauseFixture):
         self.assertEqual(len(self.calls(self.send_log)), 1)
 
         typed = self.run_prompt("yes", now=160)
-        self.assertEqual((typed.returncode, typed.stdout, typed.stderr), (0, "", ""))
+        self.assert_holds_only(typed)
         self.assertEqual(
             self.record()["phase"], {"kind": "replying", "user_wrote_at": 160}
         )
@@ -1534,10 +1531,7 @@ print("SENT: delivered")
                     cross_session("conversation-pause", QUESTION),
                     now=105,
                 )
-                self.assertEqual(
-                    (question.returncode, question.stdout, question.stderr),
-                    (0, "", ""),
-                )
+                self.assert_holds_only(question)
                 stopped = self.run_stop(now=110)
                 self.assertEqual(
                     (stopped.returncode, stopped.stdout, stopped.stderr),
@@ -1551,8 +1545,9 @@ print("SENT: delivered")
                         "hookEventName": "UserPromptSubmit",
                         "additionalContext": (
                             'The user answered yes to "Return to automatic updates?". '
-                            "They are back on: status reports. Confirm it in one line. "
-                            "That yes answers only this question."
+                            + "They are back on: status reports. Confirm it in one line. "
+                            + "That yes answers only this question.\n\n"
+                            + HOLDS_CONTEXT
                         ),
                     },
                 })
@@ -1572,7 +1567,7 @@ print("SENT: delivered")
             "systemMessage": f"Automatic updates stay off. {ASK_AGAIN}",
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": NO_CONTEXT,
+                "additionalContext": NO_CONTEXT + "\n\n" + HOLDS_CONTEXT,
             },
         })
         self.assertEqual(self.record()["phase"], {"kind": "kept_off"})
@@ -1599,10 +1594,7 @@ print("SENT: delivered")
                     cross_session("conversation-pause", QUESTION),
                     now=120,
                 )
-                self.assertEqual(
-                    (question.returncode, question.stdout, question.stderr),
-                    (0, "", ""),
-                )
+                self.assert_holds_only(question)
                 self.assertEqual(self.record()["phase"], asked_read(100, 0))
 
                 question_reply = self.run_stop(now=130)
@@ -1651,10 +1643,7 @@ print("SENT: delivered")
                     cross_session("conversation-pause", QUESTION),
                     now=105,
                 )
-                self.assertEqual(
-                    (question.returncode, question.stdout, question.stderr),
-                    (0, "", ""),
-                )
+                self.assert_holds_only(question)
                 for ended_at in (110, 120):
                     stopped = self.run_stop(now=ended_at)
                     self.assertEqual(
@@ -1665,10 +1654,7 @@ print("SENT: delivered")
                 self.assertEqual(self.record()["phase"], asked)
 
                 typed = self.run_prompt(prompt, now=200)
-                self.assertEqual(
-                    (typed.returncode, typed.stdout, typed.stderr),
-                    (0, "", ""),
-                )
+                self.assert_holds_only(typed)
                 self.assertEqual(self.record()["phase"], asked)
                 self.assertEqual(
                     self.run_cli("status").stdout,
@@ -1750,7 +1736,7 @@ print("SENT: delivered")
                 )
                 reply = self.parsed_reply(self.run_prompt(prompt, now=200))
                 output = cast(dict[str, object], reply["hookSpecificOutput"])
-                self.assertEqual(output["additionalContext"], OTHER_ANSWER_CONTEXT)
+                self.assertEqual(output["additionalContext"], OTHER_ANSWER_CONTEXT + "\n\n" + HOLDS_CONTEXT)
 
                 command = self.run_cli(action, now=210)
                 self.assertEqual(command.returncode, 0, command.stderr)
@@ -1778,7 +1764,7 @@ print("SENT: delivered")
         reply = self.parsed_reply(self.run_prompt("later", now=200))
         self.assertNotIn("systemMessage", reply)
         output = cast(dict[str, object], reply["hookSpecificOutput"])
-        self.assertEqual(output["additionalContext"], OTHER_ANSWER_CONTEXT)
+        self.assertEqual(output["additionalContext"], OTHER_ANSWER_CONTEXT + "\n\n" + HOLDS_CONTEXT)
         self.assertEqual(self.record()["phase"], {"kind": "replying", "user_wrote_at": 200})
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
 
@@ -1786,7 +1772,7 @@ print("SENT: delivered")
         _ = self.write_record(asked_read(100, 1), instances=("unit-abc",))
         asked = self.record()["phase"]
         result = self.run_prompt(cross_session("natedev", "yes"), now=200)
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assert_holds_only(result)
         self.assertEqual(self.record()["phase"], asked)
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=0\n"))
 
@@ -1798,7 +1784,7 @@ print("SENT: delivered")
         output = cast(dict[str, object], reply["hookSpecificOutput"])
         self.assertEqual(
             output["additionalContext"],
-            "Automatic updates already returned on their own. Tell the user that in one line.",
+            "Automatic updates already returned on their own. Tell the user that in one line.\n\n" + HOLDS_CONTEXT,
         )
         self.assertFalse((self.pause_root / f"{SESSION}.json").exists())
         self.assertTrue((instance / "state").read_text().startswith("ENABLED=1\n"))
@@ -1812,7 +1798,7 @@ print("SENT: delivered")
             "systemMessage": f"Automatic updates are off again: status reports. {ASK_AGAIN}",
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": NO_CONTEXT,
+                "additionalContext": NO_CONTEXT + "\n\n" + HOLDS_CONTEXT,
             },
         })
         self.assertEqual(self.record()["phase"], {"kind": "kept_off"})
@@ -1919,7 +1905,7 @@ print("SENT: delivered")
         self.assertTrue(watcher.exists())
 
         prompt = self.run_prompt("another topic", now=100_001)
-        self.assertEqual((prompt.returncode, prompt.stdout, prompt.stderr), (0, "", ""))
+        self.assert_holds_only(prompt)
         self.assertEqual(
             self.record()["phase"],
             {"kind": "replying", "user_wrote_at": 100_001},

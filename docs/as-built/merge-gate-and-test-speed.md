@@ -1568,6 +1568,8 @@ The group returns it after its current step and tests the other rows again.
 A group with no plan returns it before any test run. During the first test run, the group checks the line
 every `return_poll_seconds` (merge_groups config, default 15), stops that run and returns the row (List 5821).
 That run tests every row, so its result cannot serve the other rows. A later run finishes first.
+The search reads the line before it starts more runs. After a request it starts none, and the group returns the
+checkpoint when the live runs end.
 The push validation of a part stops in the same way when the request names a row of that part.
 The group reads the line one more time before it saves the pushing step. After that step the command refuses the return.
 A group stopped at `adding_entries` also returns it; the run removes the unpublished entries first.

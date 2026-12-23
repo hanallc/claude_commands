@@ -218,11 +218,18 @@ class OutcomeTests(unittest.TestCase):
 class NoteTests(unittest.TestCase):
     def test_notes_print_in_the_python_selection_form(self) -> None:
         note_line = style_plan._note_line  # pyright: ignore[reportPrivateUsage]
+        rank = {"kind": "rank_wait", "path": "a.rs", "higher_family": "types"}
+        self.assertEqual(note_line(rank), "waiting: a.rs has open types work")
+        self.assertEqual(note_line({**rank, "family": "values"}), "waiting values: a.rs has open types work")
         self.assertEqual(note_line({"kind": "assignment_wait", "ticket": "4", "reason": "overlap: a.rs held by ticket 3"}),
                          "waiting 4: overlap: a.rs held by ticket 3")
         self.assertEqual(note_line({"kind": "unsynced_change", "ticket": "4", "path": "a.rs", "commit": "1234567890",
                                     "synced_tip": "abcdef0123"}),
                          "waiting for sync: 4: a.rs changed in 1234567, not in the synced tip abcdef0")
+        for kind, verb in (("decision_skip", "skipped"), ("decision_close", "closed"), ("decision_wait", "waiting")):
+            for reason in ("missing body", "d.md: missing body"):
+                self.assertEqual(note_line({"kind": kind, "issue": "d.md", "reason": reason}),
+                                 f"{verb} d.md: missing body")
         self.assertEqual(note_line({"kind": "finding_wait", "issue": "d.md", "path": "a.rs", "count": 1,
                                     "reason": "changed since it was judged"}),
                          "waiting d.md: a.rs changed since it was judged (1 finding)")
@@ -1163,6 +1170,7 @@ class InstalledBinaryTests(StylePlanFixture):
 
         def read_paths(folder: Path, unit: str, *, reads: list[style_next_adapter.DecisionInput],
                        direct: Iterable[Path] = ()) -> None:
+            self.assertEqual(unit, str(row.staff_id))
             with self.assertRaises(sqlite3.OperationalError) as locked:
                 move_revision()
             self.assertEqual(locked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
@@ -1200,6 +1208,35 @@ class InstalledBinaryTests(StylePlanFixture):
             with self.assertRaisesRegex(StaleSelection, "the ledger revision changed"):
                 _ = next_phase(refill, record, at_capacity=True)
             self.assertFalse(pending.exists())
+
+    def test_the_main_head_cannot_replace_a_missing_unit_branch(self) -> None:
+        self.sync()
+        ledger = self.ledger()
+        observe = style_next_adapter.live_observation
+        self.assertIsNone(observe(self.repo, ledger, "main", "HEAD").unit_tip)
+        self.assertEqual(observe(self.repo, ledger, "main", "refs/heads/main").unit_tip,
+                         self.git("rev-parse", "refs/heads/main"))
+
+    def test_the_second_board_read_sees_the_committed_wait(self) -> None:
+        _ = self.rule("read")
+        self.sync()
+        unit = ticket_owner_id("names")
+        database = self.ledger().database
+        reads = 0
+
+        def board(_repo: Path) -> berth_board.Board:
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                return self.board(*self.sources)
+            with closing(sqlite3.connect(database, timeout=0)) as db:
+                self.assertEqual(db.execute("SELECT unit FROM sync_waits").fetchall(), [(unit,)])
+            return self.board()
+
+        with mock.patch.object(berth_board, "read_board", side_effect=board):
+            self.assertEqual(self.run_next(), (0, "phase written: 1\n", ""))
+        self.assertEqual(reads, 2)
+        self.assertEqual(self.sync_wait_rows(), [])
 
     def test_a_ticket_that_leaves_assignment_triggers_the_board_read(self) -> None:
         self.proposals_field(self.root / "proposals")
@@ -1288,6 +1325,12 @@ class InstalledBinaryTests(StylePlanFixture):
         self.assertIsInstance(changed.state, style_ledger.Waived)
         self.assertNotEqual(committed.selection_revision(), revision.value)
         self.assertFalse(pending.exists())
+
+    def test_selected_phase_keeps_the_unclassified_count(self) -> None:
+        _ = self.rule("legacy", "")
+        _ = self.rule("read")
+        self.sync()
+        self.assertEqual(self.run_next(), (0, "phase written: 1\n", "unclassified: 1 rules — pull nate_style\n"))
 
     def test_the_installed_selector_assigns_a_ticket_and_writes_its_phase(self) -> None:
         if INSTALLED_CARGO_STYLE is None or not _selects_next(INSTALLED_CARGO_STYLE):
