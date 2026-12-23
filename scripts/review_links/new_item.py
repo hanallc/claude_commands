@@ -1084,7 +1084,7 @@ def recover_scheduled_notices(root: Path, *, stopping: Callable[[], bool] = lamb
             return
         try:
             deliver_scheduled_notices(root, draft_id)
-        except (OSError, ValueError) as error:
+        except Exception as error:
             print(f"Review Scheduled notice {draft_id.value}: {error}", file=sys.stderr)
 
 

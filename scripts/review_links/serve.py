@@ -7344,7 +7344,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self._saved_repairs: dict[str, dict[str, object]] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
         self._studio_notice_retries: set[review_actions.StudioNoticeDelivery | review_actions.UnappliedDelivery] = set()
-        self._unapplied_messages: set[Path] = set()
+        self._pending_action_words: set[Path] = set()
         self._unapplied_retries: set[unapplied_saves.Note] = set()
         self.studio_notice_recovery: threading.Thread | None = None
         self.branch_deletions: set[Path] = set()
@@ -7471,7 +7471,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                         recover("move", partial(tidy_wrapped.recover_review_moves, self.root))
                     recover("List report", partial(review_actions.recover_interrupted_list_reports, stopping=stopping))
                     recover("delivery", partial(recover_changes, self.delivery_status, stopping=stopping))
-                    recover("producer message", self.restore_unapplied_messages)
+                    recover("producer message", self.restore_action_words)
 
                     recover("stored question", partial(review_submissions.recover_stored_question_messages,
                                                        self.delivery_status.root, stopping=stopping))
@@ -7749,29 +7749,29 @@ class ReviewLinksServer(ThreadingHTTPServer):
             with self._item_delivery_lock:
                 self._unapplied_retries.add(note)
 
-    def restore_unapplied_messages(self) -> None:
-        """Give each producer message that is still pending after the start to the retry worker."""
-        pending = change_page.unapplied_messages(self.delivery_status)
+    def restore_action_words(self) -> None:
+        """Give the retry worker the words of each Review action that are still pending after the start."""
+        pending = change_page.pending_action_words(self.delivery_status)
         with self._item_delivery_lock:
-            self._unapplied_messages |= pending
+            self._pending_action_words |= pending
 
-    def retry_unapplied_messages(self) -> None:
+    def retry_action_words(self) -> None:
         with self._item_delivery_lock:
-            paths, self._unapplied_messages = self._unapplied_messages, set()
+            paths, self._pending_action_words = self._pending_action_words, set()
         for path in paths:
             pending = True
             try:
                 if not self._stopping.is_set():
                     change_page.recover_review_messages(self.delivery_status, paths=(path,))
-                    pending = change_page.unapplied_message_pending(path)
-            except (OSError, ValueError, RuntimeError) as error:
+                    pending = change_page.action_words_pending(self.delivery_status, path)
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
                 print(f"review-links producer message {path.name}: {error}", file=sys.stderr)
             if pending:
                 with self._item_delivery_lock:
-                    self._unapplied_messages.add(path)
+                    self._pending_action_words.add(path)
 
     def retry_studio_notices(self) -> None:
-        self.retry_unapplied_messages()
+        self.retry_action_words()
         with self._item_delivery_lock:
             retries, self._studio_notice_retries = self._studio_notice_retries, set()
             notes, self._unapplied_retries = self._unapplied_retries, set()
@@ -8312,7 +8312,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.alert_recovery = self.recovery_thread("Alert recovery", partial(self.recover_alerts, retry_faults))
             with self._item_delivery_lock:
                 studio_notices_pending = bool(self._studio_notice_retries or self._unapplied_retries
-                                              or self._unapplied_messages)
+                                              or self._pending_action_words)
             if (studio_notices_pending
                     and (self.studio_notice_recovery is None or not self.studio_notice_recovery.is_alive())):
                 self.studio_notice_recovery = self.recovery_thread("Studio notice recovery", self.retry_studio_notices)

@@ -10183,7 +10183,7 @@ def recover_found_answers() -> None:
         if match:
             try:
                 _finish_found_answer(keeper, match[1], match[2])
-            except (OSError, ValueError) as error:
+            except Exception as error:
                 print(f"List answer recovery {path}: {error}", file=sys.stderr)
 
 

@@ -7,7 +7,6 @@ import html
 import json
 import re
 import secrets
-import subprocess
 import sys
 import threading
 import time
@@ -5715,7 +5714,7 @@ def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False) 
                 if _remove_unheld_go(ledger, staff.StaffId(keeper), identity, go_id):
                     continue
             _ = deliver_go(ledger, go_id, retry_words=True)
-        except (OSError, ValueError) as error:
+        except Exception as error:
             print(f"List Go recovery {go_id}: {error}", file=sys.stderr)
 
 
@@ -5764,7 +5763,11 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
         if stopping():
             return
         if entry.item.conversation is not None:
-            current = list_records.load(entry.keeper, entry.item.id)
+            current = entry.item
+            try:
+                current = list_records.load(entry.keeper, entry.item.id)
+            except Exception as error:
+                print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
             messages = current.conversation.messages if current.conversation is not None else ()
             for message in messages:
                 if stopping():
@@ -5773,7 +5776,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                     try:
                         pending = list_question_delivery.claim_saved_question(entry.keeper, current, message, status)
                         change_page.deliver(pending, status)
-                    except (OSError, ValueError) as error:
+                    except Exception as error:
                         print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
         else:
             for receipt in the_list.open_questions_back(entry.item):
@@ -5781,7 +5784,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                     return
                 try:
                     change_page.deliver(_replay_ask(entry.keeper, entry.item, receipt, status), status)
-                except (OSError, ValueError) as error:
+                except Exception as error:
                     print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
         for feedback in the_list.feedback_requests(entry.item).values():
             if stopping():
@@ -5806,7 +5809,7 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
                         delivery = _notice_delivery(entry.keeper, entry.item, feedback.request, status)
                         if isinstance(delivery, ListFeedbackDelivery):
                             _ = send_notice(delivery)
-            except (OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
+            except Exception as error:
                 print(f"List feedback recovery {entry.key}: {error}", file=sys.stderr)
 
 

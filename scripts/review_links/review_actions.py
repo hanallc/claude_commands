@@ -803,7 +803,7 @@ def save_unapplied_words(key: str, producer: staff.StaffId, title: str, label: s
     if not producer:
         return change_page.NoMessageDelivery(), save(NoReviewActionWordsDelivery())
     return _save_words(key, producer, title, 'feedback', label, words.strip(), save, status,
-                       {'answer': '', 'delivered': False, 'not_applied': True}, revision=revision, until='')
+                       {'answer': '', 'delivered': False}, revision=revision, until='')
 
 
 def _save_words(key: str, owner: staff.StaffId, title: str, action: str, label: str, words: str,
