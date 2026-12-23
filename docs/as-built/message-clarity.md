@@ -231,6 +231,7 @@ The release time in `KEPT` rounds the scheduled time up to the next whole minute
 The worker allows one more producer interval before a late notice.
 Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
+A scan of all records copies only the records that it can change.
 Send includes all changes in each full write of `keys.json`.
 With `APPEND_KEY_CHANGES` off, Send always writes the full file.
 With this option on, Send uses `keys.changes` for a base at or above `LARGE_KEY_FILE`.

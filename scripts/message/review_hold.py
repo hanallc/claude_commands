@@ -577,6 +577,15 @@ class KeyChanges[T](MutableMapping[str, T]):
         return len(self.records)
 
 
+def scan_records[T](records: MutableMapping[str, T]) -> Generator[tuple[str, T]]:
+    """Read every record without a copy. Get a record by its key before you edit it."""
+    if not isinstance(records, MessageKeyRecords):
+        yield from records.items()
+        return
+    for key in records:
+        yield key, cast(T, records.loaded[key] if key in records.loaded else records.changes[key])
+
+
 class _ReleaseKeyState(TypedDict):
     paused_batches: NotRequired[list[str]]
     paused_receipts: NotRequired[dict[str, str]]

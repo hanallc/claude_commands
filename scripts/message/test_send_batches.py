@@ -4372,6 +4372,48 @@ class SendTests(SendFixture):
                     self.assertNotIn("wake failed; result remains queued", errors.getvalue())
                 self.assertIn("wake failed; result remains queued", errors.getvalue())
 
+    def test_record_scans_copy_only_the_records_they_can_change(self) -> None:
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
+        at = send.now()
+        receipt = send.RelayTranscriptReceipt(session="reader", text="", body_sha256="digest")
+        files = review_hold.PauseFiles(staff.StaffId("recipient"), "agents-resume:recipient:now")
+        files.sealed_path.parent.mkdir(parents=True, exist_ok=True)
+        _ = files.sealed_path.write_text("")
+        finished = [f"finished-{index}" for index in range(50)]
+        with send.key_states() as states:
+            for key in finished:
+                states[key] = {"last": {"reader": key}}
+            for key in ("first", "second"):
+                states[key] = {"last": {}, "pending": {"reader": send.PendingDelivery(
+                    started=at.isoformat(), limit_seconds=1, postmaster=send.RelayAcceptanceUnconfirmed(
+                        stage="relay-unconfirmed", entry_id=key, owner_pid=1, owner_start="", transcript_receipt=receipt))}}
+            states["waiting"] = {"last": {"recipient": at.isoformat()}, "handoffs": {
+                "recipient": send.KeyHandoff(accepted_at=at.isoformat(), wait=send.HandoffWait.RESUME)}}
+        review_hold.prepare_message_keys(send.STATE, at)
+        self.assertIsInstance(send.read_key_states(), review_hold.MessageKeyRecords)
+
+        copied: list[object] = []
+
+        def record_copy(value: object) -> object:
+            copied.append(deepcopy(value))
+            return deepcopy(value)
+
+        with mock.patch.object(review_hold, "deepcopy", side_effect=record_copy):
+            with self.subTest(scan="receipt"):
+                self.assertFalse(send.unique_old_receipt(receipt, at, "digest"))
+                self.assertFalse([key for key in finished if {"last": {"reader": key}} in copied])
+            copied.clear()
+            with self.subTest(scan="pause"):
+                send.record_once(files.continuation_key)
+                self.assertFalse([key for key in finished if {"last": {"reader": key}} in copied])
+        saved = send.read_key_states()
+        for key in ("first", "second"):
+            claim = send.pending_deliveries(saved[key])["reader"].get("postmaster")
+            assert claim is not None and claim["stage"] == "relay-unconfirmed"
+            self.assertTrue(claim.get("transcript_receipt", receipt).get("ambiguous"))
+        self.assertNotIn("handoffs", saved["waiting"])
+        self.assertEqual(saved[finished[0]], {"last": {"reader": finished[0]}})
+
     def test_ordinary_failure_cannot_block_a_later_result(self) -> None:
         director = self.result_mailboxes()
         address = "staff:director"
