@@ -16,7 +16,7 @@ from typing import cast, final
 from unittest.mock import patch
 
 from scripts.alerts import active
-from scripts.aws_target import cloud_gate, launch_watch
+from scripts.aws_target import cloud_gate, launch_problems, launch_watch
 from scripts.buildlog import store
 from scripts.lib.file_lock import LockResult, exclusive
 from scripts.lint.memory_test_support import write_config_fixture
@@ -215,8 +215,9 @@ class LaunchWatchTests(unittest.TestCase):
     def test_old_cause_gets_one_notice_only_when_it_recurs(self) -> None:
         self.journal.append(launch_refusal(100), suite_refusal("old", 101))
         self.journal.watch()
-        path = self.journal.directory / launch_watch.PROBLEMS
         state = launch_watch.read_state(self.journal.directory)
+        path = self.journal.directory / launch_watch.OLD_PROBLEMS
+        (self.journal.directory / launch_watch.PROBLEMS).unlink()
         key, other = state["causes"]
         cause = state["causes"].pop(key)
         cause["mark"] = {"kind": "bug", "item": "L1"}
@@ -386,6 +387,81 @@ class LaunchWatchTests(unittest.TestCase):
         cause, = self.journal.causes().values()
         self.assertEqual(cause["count"], 1)
         self.assertEqual(len(self.journal.notices), 1)
+
+    def test_old_code_changes_neither_the_state_nor_the_alert(self) -> None:
+        self.journal.append(launch_refusal(100))
+        self.journal.watch()
+        state, alert = launch_watch.read_state(self.journal.directory), active.active()[70]
+
+        self.watch_with_old_code()
+        self.journal.watch()
+        self.assertEqual(launch_watch.read_state(self.journal.directory), state)
+        self.assertEqual(active.active()[70], alert)
+        self.assertEqual(len(self.journal.notices), 1)
+
+    def test_failure_that_old_code_read_first_gets_one_notice(self) -> None:
+        self.journal.append(launch_refusal(100))
+        self.watch_with_old_code()
+        self.journal.watch()
+        self.journal.watch()
+        cause, = self.journal.causes().values()
+        self.assertEqual((cause["count"], cause["last_at"]), (1, 100))
+        notice, = self.journal.notices
+        self.assertIn("AuthFailure", notice.text)
+        self.assertIn("AuthFailure", active.active()[70].notice)
+
+    def test_only_one_of_two_starts_reads_the_old_file(self) -> None:
+        self.journal.append(launch_refusal(100))
+        self.journal.watch()
+        path = self.journal.directory / launch_watch.PROBLEMS
+        old = path.rename(path.with_name(launch_watch.OLD_PROBLEMS))
+        saved = old.read_bytes()
+        save, saves = launch_watch.save_state, list[launch_watch.WatchState]()
+
+        def save_during_second_start(directory: Path, state: launch_watch.WatchState) -> None:
+            self.journal.watch()
+            self.assertFalse(path.exists())
+            saves.append(state)
+            save(directory, state)
+
+        with patch("scripts.aws_target.launch_watch.save_state", save_during_second_start):
+            self.journal.watch()
+            _ = old.write_text("old code changed this file")
+            self.journal.watch()
+        self.assertEqual(len(saves), 1)
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual(len(self.journal.notices), 1)
+
+    def test_state_in_an_unknown_form_stays_unchanged(self) -> None:
+        self.journal.append(launch_refusal(100))
+        self.journal.watch()
+        path = self.journal.directory / launch_watch.PROBLEMS
+        state = launch_watch.read_state(self.journal.directory)
+        key, = state["causes"]
+        self.journal.append(launch_refusal(110, code="Denied"))
+        forms: tuple[tuple[str, dict[str, object]], ...] = (
+            ("new field", {**state, "later": 1}),
+            ("new cause field", {**state, "causes": {key: {**state["causes"][key], "later": 1}}}),
+            ("new type", {**state, "journal": 1}))
+        for name, form in forms:
+            with self.subTest(name), redirect_stderr(StringIO()) as errors:
+                _ = path.write_text(json.dumps(form))
+                saved = path.read_bytes()
+                self.journal.watch()
+                self.assertIn("AWS launch watch: cannot read the state: ", errors.getvalue())
+                self.assertEqual(launch_problems.main(["clear", key]), 1)
+                self.assertEqual(path.read_bytes(), saved)
+                self.assertEqual(len(self.journal.notices), 1)
+
+    def watch_with_old_code(self) -> None:
+        """Save the old file at the journal end without deliveries and end the alert, as an old branch does."""
+        state = launch_watch.read_state(self.journal.directory)
+        end = (self.journal.directory / launch_watch.JOURNAL).stat().st_size
+        causes = {key: {name: value for name, value in cause.items() if name != "delivery"}
+                  for key, cause in state["causes"].items()}
+        _ = (self.journal.directory / launch_watch.OLD_PROBLEMS).write_text(json.dumps(
+            {**state, "journal": {**state["journal"], "offset": end, "size": end}, "causes": causes, "streaks": {}}))
+        active.clear(70)
 
     def test_saved_cause_and_notice_redact_aws_identifiers(self) -> None:
         self.journal.append({**launch_refusal(100),

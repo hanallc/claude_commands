@@ -36,7 +36,9 @@ ALERT = 70
 CAPACITY_CODES = frozenset(("daily_limit", "Spot capacity unavailable"))
 JOURNAL = "cloud-gate-launches.jsonl"
 CPU_JOURNAL = ledger.CPU_JOURNAL
-PROBLEMS = "aws-launch-problems.json"
+PROBLEMS = "aws-launch-causes.json"
+# Branches without this code still write this file. Read it only when PROBLEMS does not exist.
+OLD_PROBLEMS = "aws-launch-problems.json"
 PROBLEMS_LOCK = "aws-launch-problems.lock"
 SEND_LOCK = "aws-launch-notices.lock"
 # The journal anchor uses a fixed hash window in the saved format.
@@ -94,11 +96,18 @@ def state_directory() -> Path:
 
 
 def read_state(directory: Path) -> WatchState:
-    try:
-        encoded = (directory / PROBLEMS).read_bytes()
-    except FileNotFoundError:
-        return {"journal": {"device": 0, "inode": 0, "offset": 0, "size": 0, "anchor": EMPTY_ANCHOR}, "causes": {}}
-    return cast(WatchState, snapshot_codec.parse_snapshot_value(cast(object, json.loads(encoded)), WatchState))
+    """Read the state, or take it from the old file while no state file exists."""
+    for name in (PROBLEMS, OLD_PROBLEMS):
+        try:
+            saved = cast(object, json.loads((directory / name).read_bytes()))
+        except FileNotFoundError:
+            continue
+        state = cast(WatchState, snapshot_codec.parse_snapshot_value(saved, WatchState))
+        # The parser drops unknown fields, so a later save would remove what newer code wrote.
+        if name == PROBLEMS and state != saved:
+            raise ValueError(f"{name} has fields that this code does not know")
+        return state
+    return {"journal": {"device": 0, "inode": 0, "offset": 0, "size": 0, "anchor": EMPTY_ANCHOR}, "causes": {}}
 
 
 def save_state(directory: Path, state: WatchState) -> None:
@@ -290,6 +299,7 @@ def _notice(key: str, cause: OpenCause) -> str:
 
 
 def record_active(state: WatchState) -> None:
+    """Make the shown alert agree with the state, also after a branch with old code changed it."""
     causes = [(key, cause, delivery) for key, cause in state["causes"].items()
               if (delivery := cause.get("delivery"))]
     try:
@@ -300,10 +310,12 @@ def record_active(state: WatchState) -> None:
             for key, cause, delivery in causes:
                 last = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(cause["last_at"]))
                 lines.append(f'{_description(cause)} · {cause["count"]} · {last} · {delivery} · {key[:8]}')
-            active.record(ALERT, active.ActiveAlert(happened="AWS did not start a test run.",
+            alert = active.ActiveAlert(happened="AWS did not start a test run.",
                 since=min(cause["first_at"] for _, cause, _ in causes), action="Clear each cause after the fix.",
                 notice="\n".join(lines), sent_to="\n".join(dict.fromkeys(status for _, _, status in causes)),
-                clears="The receiver clears the line"))
+                clears="The receiver clears the line")
+            if active.current(ALERT, time.time()) != alert:
+                active.record(ALERT, alert)
     except OSError as error:
         print(f'AWS launch watch: cannot update the alert ({type(error).__name__})', file=sys.stderr)
 
@@ -330,7 +342,7 @@ def send_notice(receiver: str, text: str, key: str, *, timeout: float) -> Launch
 
 
 def _has_state(directory: Path) -> bool:
-    return any((directory / name).is_file() for name in (JOURNAL, CPU_JOURNAL, PROBLEMS))
+    return any((directory / name).is_file() for name in (JOURNAL, CPU_JOURNAL, PROBLEMS, OLD_PROBLEMS))
 
 
 def start(directory: Path) -> None:
@@ -349,11 +361,17 @@ def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None 
     with exclusive(directory / PROBLEMS_LOCK, wait=False) as lock:
         if lock is LockResult.BUSY:
             return
-        first_run = not (directory / PROBLEMS).exists()
-        state = read_state(directory)
-        changed = "replay_after" not in state or any("delivery" not in cause for cause in state["causes"].values())
-        if changed:
+        unsaved = not (directory / PROBLEMS).exists()
+        first_run = unsaved and not (directory / OLD_PROBLEMS).exists()
+        try:
+            state = read_state(directory)
+        except ValueError as error:
+            print(f"AWS launch watch: cannot read the state: {error}", file=sys.stderr)
+            return
+        old_form = "replay_after" not in state or any("delivery" not in cause for cause in state["causes"].values())
+        if old_form:
             _upgrade(state)
+        changed = unsaved or old_form
         notify = switch.allowed(ALERT)
         journals: tuple[tuple[str, Literal['journal', 'cpu_journal']], ...] = (
             (JOURNAL, 'journal'), (CPU_JOURNAL, 'cpu_journal'))
@@ -374,7 +392,7 @@ def watch_once(directory: Path, *, send: Callable[[str, str, str], bool] | None 
             changed |= bool(pending)
         if changed:
             save_state(directory, state)
-            record_active(state)
+        record_active(state)
     if notify and pending:
         _send_pending(directory, send)
 
