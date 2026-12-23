@@ -17,13 +17,13 @@ import tempfile
 import unittest
 from collections.abc import Callable, Generator
 from pathlib import Path
-from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, cast, override
 from unittest import mock
-from scripts.style import rules
+from scripts.style import _rule_request, rules
 from scripts.style.style_config import StyleUnitAssignment
 from scripts.style import style_config, style_finding, style_ledger, style_reader
 from scripts.style.approved_renames import AppliedCheck
@@ -613,6 +613,12 @@ class LedgerTestCase(WriterComparisonCase):
             "STYLE_HISTORY_NATE_STYLE_DIR": str(self.rule_dir.parent),
         })))
         _ = self.enterContext(mock.patch.object(style_rules, "NATE_STYLE_DIR", self.rule_dir.parent))
+        # The reader inherits the rule folder at startup. Close it before this test removes the folder.
+        lifetime = self.enterContext(ExitStack())
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_lifetime", lifetime))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_reader", None))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_binary", None))
+        _ = self.enterContext(mock.patch.object(_rule_request, "_history_requirements", ""))
         _ = self.enterContext(mock.patch.object(style_ledger.Ledger, "__init__", seeded_ledger_init(self.ledger_seed)))
 
     def git(self, *arguments: str) -> str:
