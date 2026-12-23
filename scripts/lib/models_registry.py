@@ -1986,11 +1986,11 @@ def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase
     if role_tier is not None:
         environment["local_role_service_tier"] = role_tier
         environment["local_role_profile_checked"] = "1"
-    command = (
+    command = [
         "bash", "-c", 'source "$1" && { IFS= read -r -d "" table; _models_table_load "$table"; } && '
         + '{ ' + resolver + '; } && '
         + 'printf "%s\\n%s\\n%s\\n%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
-        "launch-settings", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), *arguments)
+        "launch-settings", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), *arguments]
     text = configuration_shell(configuration, project_roles=False)
 
     def run() -> subprocess.CompletedProcess[str]:
@@ -2000,7 +2000,7 @@ def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase
     if results is None:
         result = run()
     else:
-        key = _ResolverInput(command, text, frozenset(environment.items()))
+        key = _ResolverInput(tuple(command), text, frozenset(environment.items()))
         if key not in results:
             results[key] = run()
         result = results[key]
