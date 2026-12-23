@@ -62,7 +62,7 @@ from scripts.style import approved_renames
 from scripts.style import style_footprint
 from scripts.style import style_proposals
 from scripts.production.issues import Issue, frontmatter
-from scripts.production import record_store, session_staff, staff
+from scripts.production import record_store, session_staff, staff, unit_queue_map
 from scripts.production.production_doc import Refusal
 from scripts.production.proposal_issue import ApprovedDecision, DecisionStores, decision_answer, require_generated_body, staff_reference
 from scripts.style.unit_files import UnitWorktree, changed_files, git, report_unit_problems_once, unit_file_holders, unit_worktrees
@@ -4364,10 +4364,13 @@ def next_phase(unit: str, plan: Path, repo: Path, run: Path | NoWorkerDispatch =
     original = plan.read_text()
     limit = config.assignment(unit).open_tickets
     unit_id = str(row.staff_id)
+    repair = any("repair" in line.lower() and re.search(r"status:\s*todo", line)
+                 for line in original.splitlines() if line.startswith("### Phase "))
+    if repair and not unit_queue_map.moved(row.staff_id):
+        return RepairFirst()
     with style_ledger.open_ledger(repo, resolver=resolver) as ledger:
         ledger.style_counts.refresh(row.staff_id, start=True)
-        if any("repair" in line.lower() and re.search(r"status:\s*todo", line)
-               for line in original.splitlines() if line.startswith("### Phase ")):
+        if repair:
             return RepairFirst()
         resumed = ledger.assigned_ticket_ids(unit_id)
     written: list[str] = []

@@ -10,7 +10,6 @@ import signal
 import subprocess
 import sys
 import tempfile
-import traceback
 import unittest
 from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
@@ -21,6 +20,7 @@ from unittest.mock import patch
 
 from scripts.direct import plan_sequence
 from scripts.lib import conf, file_lock
+from scripts.lib.fork_test_support import ForkChild, ForkChildren
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.list_stop import admission, list_stop
 from scripts.production import (
@@ -492,61 +492,52 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
         _ = owner_transfer.answer(self.unit, question.entry.key, "Use the archive.")
         self.assertIn("Use the archive.", str(self.item(status.number).log[-1].what))
 
-    def fork_child(self, operation: Callable[[], object]) -> int:
+    def child_action(self, operation: Callable[[], object]) -> Callable[[], int]:
         folder = list_records.folder(self.keeper)
-        pid = os.fork()
-        if pid:
-            return pid
-        with (self.root / "child-errors.txt").open("a") as errors, redirect_stderr(errors):
-            try:
-                _ = signal.signal(signal.SIGALRM, signal.SIG_DFL)
-                _ = signal.alarm(15)
-                self.assertEqual(list_records.folder(self.keeper), folder)
-                _ = operation()
-            except BaseException:
-                traceback.print_exc(file=errors)
-                errors.flush()
-                os._exit(1)
-            os._exit(0)
 
-    def finish_child(self, pid: int) -> None:
-        _, status = os.waitpid(pid, 0)
-        self.assertEqual(os.waitstatus_to_exitcode(status), 0, (self.root / "child-errors.txt").read_text())
+        def run() -> int:
+            self.assertEqual(list_records.folder(self.keeper), folder)
+            _ = operation()
+            return 0
+
+        return run
+
+    def finish_child(self, child: ForkChild) -> None:
+        result = child.result(timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def run_child(self, operation: Callable[[], object]) -> None:
+        with ForkChildren() as children:
+            self.finish_child(children.start(self.child_action(operation)))
 
     def waiting_command(self, command: str, action: str, existing: str, extra: str) -> None:
-        read, write = os.pipe()
+        with ForkChildren() as children:
+            read, write = children.pipe()
 
-        def operate() -> None:
-            os.close(read)
-            os.environ["CLAUDE_CODE_SESSION_ID"] = self.unit.current_session
-            with os.fdopen(write, "w", buffering=1) as stream, redirect_stderr(stream), redirect_stdout(io.StringIO()):
-                if command == "rename":
-                    _ = unit_queue.rename_dependencies(self.unit.id, "old", "new")
-                elif command == "reorder":
-                    with admission.operation():
-                        the_list.move_before(self.keeper, extra, existing)
-                elif command == "title":
-                    with admission.operation():
-                        _ = the_list.save_title(self.keeper, existing, action, "Keep me", "Changed " + action)
-                else:
-                    args = ["add", "--text", "Extra work"] if command == "add" else [command]
-                    self.assertEqual(unit_queue.main(args), 0)
+            def operate() -> None:
+                os.environ["CLAUDE_CODE_SESSION_ID"] = self.unit.current_session
+                with os.fdopen(write, "w", buffering=1) as stream, redirect_stderr(stream), redirect_stdout(io.StringIO()):
+                    if command == "rename":
+                        _ = unit_queue.rename_dependencies(self.unit.id, "old", "new")
+                    elif command == "reorder":
+                        with admission.operation():
+                            the_list.move_before(self.keeper, extra, existing)
+                    elif command == "title":
+                        with admission.operation():
+                            _ = the_list.save_title(self.keeper, existing, action, "Keep me", "Changed " + action)
+                    else:
+                        args = ["add", "--text", "Extra work"] if command == "add" else [command]
+                        self.assertEqual(unit_queue.main(args), 0)
 
-        child = self.fork_child(operate)
-        os.close(write)
-        try:
-            with os.fdopen(read) as errors:
+            child = children.start(self.child_action(operate), pass_fds=(write,))
+            with os.fdopen(read, closefd=False) as errors:
                 ready, _, _ = select.select([errors], [], [], 10)
                 self.assertTrue(ready, "The queue command did not report the stop.")
                 self.assertIn("The List is stopped.", errors.readline())
                 # Recovery and the waiting command must have separate admission.
-                self.finish_child(self.fork_child(lambda: self.end(action)))
+                self.run_child(lambda: self.end(action))
                 self.assertFalse(admission.is_stopped())
-        except BaseException:
-            os.kill(child, signal.SIGKILL)
-            _ = os.waitpid(child, 0)
-            raise
-        self.finish_child(child)
+            self.finish_child(child)
 
     def test_waiting_queue_commands(self) -> None:
         self.enterContext(conf.one_read_per_file())
@@ -566,7 +557,7 @@ sys.exit(owner_transfer.main(["run", sys.argv[1]]))
                                     changes={"item_type": ItemType.ENHANCEMENT})
                 extra = last.id
                 _ = the_list.queue_item(self.keeper, extra, top=False, source="nate")
-            self.finish_child(self.fork_child(self.move))
+            self.run_child(self.move)
             data = owner_transfer.report_path(self.unit.id).with_suffix(".json")
             report = cast(owner_transfer.ReportData, json.loads(data.read_text()))
             number, = next(row["items"] for row in report["entries"] if row["entry"]["words"] == first.text)

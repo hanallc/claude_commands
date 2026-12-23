@@ -300,6 +300,20 @@ class Child(unittest.TestCase):
                 self.assertEqual(os.environ.get("BUILDLOG_DIR"), caller or None)
                 self.assertFalse(path.exists())
 
+    def test_a_run_outlives_its_cleared_exit_callback(self) -> None:
+        def discard(_finish: Callable[[], None]) -> None:
+            """A multiprocessing child clears the exit callbacks of its parent."""
+
+        with mock.patch.dict(os.environ, self.environment()), mock.patch.object(atexit, "register", discard):
+            testing_folders.start_test_run()
+            path = Path(os.environ[testing_folders.RUN_FOLDER_ENV])
+            try:
+                self.assertEqual(os.environ["SHOWRUNNER_STATE_DIR"], str(path / "showrunner-state"))
+                self.assertTrue(path.exists())
+            finally:
+                _ = testing_folders.run_lifetimes.pop().__exit__(None, None, None)
+            self.assertFalse(path.exists())
+
     def test_a_run_has_an_absent_session_root_and_restores_the_callers(self) -> None:
         for caller in ("", str(self.root / "caller-session")):
             with self.subTest(caller=caller), mock.patch.dict(os.environ, self.environment()):
