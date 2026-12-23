@@ -6085,6 +6085,7 @@ class StopResumeTests(unittest.TestCase):
                     client = herdr.Herdr(herdr.shared_session())
                     sent = herdr.PromptSubmitted(datetime.now(timezone.utc))
                     with (world.connected(), redirect_stdout(io.StringIO()) as output,
+                          patch.object(set_model, "_refuse_codex_production"),
                           patch.object(restart, "resume_profile_work", RESUME_PROFILE_WORK),
                           patch.object(restart.ProfileSwitchPane, "verify"),
                           patch.object(restart, "_codex_profile_prompt", return_value=sent) as codex,
@@ -6166,6 +6167,7 @@ class StopResumeTests(unittest.TestCase):
                 self.write_live_profiles(**{kind: "claude:opus:high"})
                 world.unconfirmed.add("codex")
                 with (world.connected(), redirect_stdout(io.StringIO()) as output,
+                      patch.object(set_model, "_refuse_codex_production"),
                       patch.object(accounts, "profile_account_capacity",
                                    return_value=accounts.ProfileAccountCapacity("codex1", (ready,)))):
                     _ = set_model.run(kind + "s", "gpt-test", "high", member=world.member.id, account="codex1")
