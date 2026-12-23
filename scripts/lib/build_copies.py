@@ -714,6 +714,13 @@ def _claim_unused_folder(path: Path, root: Path, *, snapshot: BorrowerIndex | No
         yield ClaimedBuildFolder(reason, missing_alternates)
 
 
+def review_numbered_copy(path: Path, root: Path) -> None:
+    """Check the numbered copy without creating publication or claim locks."""
+    if not _numbered_candidate(path, root) or os.path.lexists(build_folders.copy_keep_file(path)):
+        raise BuildFolderInUse(f"{path}: the copy has a keep file or the path is invalid")
+    _ = _check_unused_folder(path, root, numbered=True, snapshot=None, parent=None)
+
+
 @contextmanager
 def claim_unused_build_folder(path: Path) -> Generator[ClaimedBuildFolder]:
     """Hold the claim while the caller removes a verified unused build folder."""
@@ -788,6 +795,8 @@ def _remove_claimed_copy(copy: build_folders.NumberedCopySource, claim: ClaimedB
                                    scope, held, busy_marks, tree.child_lease_fds)
             if check_checkout is not None:
                 check_checkout(location, delete_started=False)
+            if verify_owner is not None:
+                verify_owner()
             build_folders.mark_numbered_copy_removal(
                 copy, parent=parent, stage=build_folders.StagedRemoval.from_tree(tree))
 
@@ -1104,7 +1113,7 @@ def remove_numbered_copy(path: Path, *, unused_before: float | Literal["any age"
                          require_owner: Callable[[dict[str, object]], None] | None = None,
                          check_checkout: CheckoutCheck | None = None) -> CopyRemoval:
     """Remove a free numbered copy or release the records of an absent copy."""
-    sweeping = unused_before != "any age"
+    sweeping = unused_before != "any age" or check_checkout is not None
     with ExitStack() as opened:
         if parent is None:
             parent = opened.enter_context(build_folders.authorized_removal_parent(path))

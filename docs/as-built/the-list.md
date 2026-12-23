@@ -102,6 +102,7 @@ A List CLI `add` or `update` draft gets one refusal in total, over all fields of
 Each caller has its own draft, so the save of another caller does not clear the refusal.
 A refusal by a length limit, a fixed text rule or the model counts as that refusal.
 That refusal names the findings of all sent fields. Each finding starts with its field name.
+Its end names the length limit of each text field and each fixed rule, so the corrected call can keep them. A limit that cannot be read is left out.
 After the refusal, later calls skip model review for all fields of the item.
 A successful `update` clears the refusals of the fields it sends. A refused field that the call omits keeps its refusal.
 Each new item of a caller has its own `add` draft. The next `add` of the caller continues a refused draft when it keeps one text of that draft, or its owner, type, requester and related items.
@@ -112,7 +113,7 @@ After model feedback, repeat `/new_item`, List `add`, or Change `add` with the s
 For Change `add` with an explicit `--request-id`, keep that ID on the repeat.
 The New item page and `/new_item` keep nate's words as the description. They skip the title limit and text review for his words.
 For a session's own words, `/new_item` skips both checks for a Bug, Enhancement or Feature.
-For other types, the model sees the title once. A refusal includes both the title limit and the model findings.
+For other types, the model sees the title once. A refusal includes the title findings, the model findings, the title limit and the fixed rules.
 A fixed-rule refusal also gives the model feedback, so one edit can fix all findings. The next call that keeps the limits and rules saves.
 The sentence count reads a quoted screen text as one word, so a "?" inside the quote ends no sentence.
 The fixed text rules and length limits apply on each call. A successful save clears the refusal.
@@ -334,10 +335,15 @@ A record without a verified message order stays in the archive if the writer can
 See the history move instructions in `review-links.md`.
 
 Staff, Studio and refusal cards use the List writer when they create a question.
-The item stores the Q number and the first message together.
-If the system cannot assign a Q number, the refusal command reports the error and stops.
-The refusal stays pending. Retry the command after you correct the error.
-The owner index at `list-question-links/<owner>/Q<number>` contains the store owner and filename.
+The question route determines the number.
+
+- On the `source` route, the item stores a Q number with the first message.
+  If the system cannot assign a Q number, the refusal command reports the error and stops.
+  The refusal stays pending. Retry the command after you correct the error.
+- On the `moved` route, a new question uses its List number (`L<number>`) for the registration, saved submissions and replies.
+  The writer does not use the Q sequence. Each old Q number still identifies its original question.
+
+The owner index at `list-question-links/<owner>/<question number>` contains the store owner and filename.
 Without a List producer, Review saves the List item in the recipient’s `unallocated-list` folder under its Q number.
 The same writer records replies there. Review gives no public List receipt while the keeper is absent.
 When the keeper returns, recovery publishes the conversation under one reserved List number and updates the Q number link.
@@ -580,6 +586,13 @@ No command changes these settings in this release.
 - `.model.json` selects old or new. The default is old.
   A switch to new saves the UTC time in `since`. Another write of new keeps that time.
 - `.routes.json` selects source or moved for questions, investigations, proposals, efficiency and changes. Each family defaults to source.
+  The server reads the route for each save, including a send after Undo.
+  If a receipt proves an earlier save, the server completes any pending delivery and returns the original result.
+  An open List question or refusal uses its usual action if the action still applies.
+  Otherwise, the server saves nate's words, the button name and the old link as a message on the item.
+  The owner receives the message. A closed item stays closed.
+  For a closed record without an item, the server files a New item and sends it to the usual recipient.
+  The reply links to the item. A repeat with the same request ID saves and sends nothing twice.
 - `.sources/<owner staff id>.json` selects old or List. The default is old with an empty queue map.
 
 The queue map keeps rows in queue order.
@@ -974,7 +987,7 @@ It writes `<holder>.md` for each showrunner or producer that owns open items.
 - The Owner cell holds the name, or the path (`show/unit`) when two members have the same name.
 
 It writes `producers.md`: each open item whose producer field disagrees with `producer_map.producer_for` of the owner after the move.
-Each holder corrects its Owner and State cells. morty settles the producer rows.
+Each holder corrects its Owner and State cells. The producer of each item settles its producer row.
 
 `owner_move.py --write <folder> --backup <file>` applies the corrected lists, except `producers.md`, as the List producer.
 - It checks every row first. One bad owner or state refuses the write, and no record changes.
@@ -983,7 +996,7 @@ Each holder corrects its Owner and State cells. morty settles the producer rows.
 - A row can only keep its state or move New or Working to Queued. It skips a Closed item.
 - A state that changed after the dry run (the Now cell) stays as it is. The row sets only the owner, and the result names it.
 - In item number order, it sets each new owner and puts each Queued item at the bottom of its owner's queue.
-- It changes no producer field. morty changes a producer field on a producer's word.
+- It changes no producer field. The producer of an item changes it with `the_list.py update --producer`.
 - A rerun changes nothing.
 
 ## Go requests
@@ -1058,6 +1071,84 @@ The hook has no delivery implementation yet.
 Its contract calls for a notice on `open` and retirement on `given`, `closed_in_tab`, `closed_no`, and `withdrawn`.
 
 The owner has the turn while Nate awaits a reply, otherwise Nate has it, and an end action closes it.
+
+## Move old questions to List items
+
+Run `scripts/production/family_move.py` with `scripts/lib/py`. The tool accepts five commands for questions.
+
+- `plan questions` reads the old files and finds their items. It lists the items that need exchanges or a registration.
+- `map questions --out FILE` writes the map for approval. Each source key occurs once.
+- `move questions --map FILE` compares the approved map with a fresh map before the stop, and again under the stop. A difference before the stop starts no stop. Each difference prevents the move.
+- `check questions` compares the old files and the items with the saved plan. It reads the route and prints sample links.
+- `release questions` repeats the check, sets the route to `moved`, reads it back and releases the stop.
+
+The plan includes every `issues/question-*.md` file in hanadocs and every Markdown file in each owner's `questions` folder.
+A file without a Review number still counts. A closed question without an item stays in its old file.
+An open question without an item stops the move.
+
+The tool saves the keeper and each file's key, path, checksum, destination and open state in `family-moves/questions.json` under the showrunner state folder.
+The map includes the registration group and the items that need writes.
+The keeper must match the active List producer.
+It adds missing exchanges to existing items. A closed submission without a reply keeps its question as closed.
+The old record key identifies the file. A submission uses the exchange key `submission/question/<id>` on the item.
+Different questions or different replies at the same exchange stop the move before the first write.
+The move keeps an item-only reply with its time, author and evidence.
+The source supplies the asker and time. A time with a zone keeps its zone.
+For a question time without a zone, the move first uses the open time of the item, when the item was opened 0 to 3 minutes later.
+For each time without a zone, it then uses the first log entry's zone when that zone is not UTC, then a saved time with the same clock reading.
+A later answer of nate to a question that nate filed is one more message of nate.
+If neither gives a zone, the time stays unrecorded.
+
+An open question that still needs an answer on its question item gets a conversation, a registration and a link by question number.
+The move keeps each item's state, type, owner, queue position, marks and update time. It sends no messages.
+The old files stay unchanged.
+
+The tool backs up the stores and saves a private inventory beside the plan before it writes items.
+It compares item fields, bodies, queue files, queue positions, marks and staff top priorities during this stop.
+Only the declared fields on planned items can change.
+The private report shows the values before and after each item write. The tool prints its path.
+The tool checks the sources, destinations, history, links and inventory before it writes the route.
+The move leaves the stop in `switched` with the `source` route.
+Only the family release command changes `.routes.json`. A plain `list_stop.py release` leaves the original route in place.
+The history check uses the original inventory for saved times and replies.
+It compares each exchange, direction, binding, registration field and conversation message.
+A log entry that repeats a paired question or reply supplies evidence for that exchange.
+The move keeps other prompts, earlier answers and closed pending questions. An unknown reply author stays unknown.
+The number link check reads `list-question-links/<owner>/Q<n>` for each registered question in the plan.
+Each link must name the planned item as `<keeper>/L<n>.md`.
+A successful move leaves the List stopped.
+The unit that moves the family operates the stop.
+Run `scripts/lib/py scripts/list_stop/list_stop.py status` before and after each step, including each recovery attempt.
+
+1. Check that the move ends in `switched`.
+2. Run `scripts/lib/py scripts/production/family_move.py check questions`.
+3. Give the report to simone for the release or restore decision.
+4. After approval to release, run `scripts/lib/py scripts/production/family_move.py release questions`.
+5. Confirm that the state is `released`.
+
+A failed release check leaves the List stopped.
+If release stops after the route write, repeat the family release command or recover the old route.
+If the check fails or simone selects restore, run `scripts/lib/py scripts/list_stop/list_stop.py recover` instead of releasing.
+If recovery stops before it finishes, run `scripts/lib/py scripts/list_stop/list_stop.py recover` again.
+Confirm that the state is `released`. Recovery after release keeps the new data.
+
+Run `scripts/production/family_move_proof.py questions` only inside a sealed List copy.
+The proof stops the move after the first item and the last item.
+It also stops before the switch, after the route write and before release.
+It checks recovery at each point and after a failed route check. Recovery after release leaves the new data intact.
+It checks that each simulated fault causes the expected check to fail.
+The server accepts a direct form and two forms that wait in Undo during a stop.
+The proof checks each save after release or recovery. It also answers a registered question in Studio.
+
+### Add a record family
+
+1. Add one `FamilyMove` row to `FAMILY_MOVES` in `family_move.py`.
+2. Give `records` a key, path and open state for each record. Make `digest` cover only that record.
+3. Use one history type for `read`, `compare`, `join`, `save` and `describe`.
+4. Return a `Comparison` with missing history or `HistoryComplete.MATCH`. Omit the link for a family without registration.
+5. Declare `moved_fields`. Supply `change_source` and `change_history` for the proof.
+6. Test the plan, combined history, recovery and fault checks in `test_family_move.py`.
+7. Run `scripts/lib/py scripts/list_copy/list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/family_move_proof.py FAMILY`.
 
 ## Closed imports
 

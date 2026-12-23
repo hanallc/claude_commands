@@ -21,7 +21,7 @@ from datetime import UTC, datetime, time
 from enum import Enum, IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, Literal, Protocol, cast
+from typing import TYPE_CHECKING, BinaryIO, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from scripts.list_stop.admission import admitted
@@ -48,10 +48,6 @@ OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
 FORM = "/new_item <type> <assignee> <description> [extra, such as a time]"
 RESEND_FORM = "new_item.py resend-reply <item-id>"
 MAY_BE_FILED = "The item may be filed. Check the List before a retry."
-
-
-class AssignmentSender(Protocol):
-    def __call__(self, recipient: staff.StaffRow, text: str, *, urgent: bool) -> None: ...
 
 
 class ItemType(StrEnum):
@@ -781,6 +777,7 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refus
     """Give the model the title once and keep the original words for filing.
 
     A title limit or fixed-rule refusal is the one refusal of the draft, and it also gives the model findings (List 2474).
+    Each refusal names the title limit and the fixed rules, so the corrected draft can keep them.
     """
     title, _, body = words.lstrip().partition("\n")
     original_title = title.removeprefix("Efficiency: ") if kind == ItemType.EFFICIENCY else title
@@ -790,9 +787,13 @@ def _review_draft(key: review.QuestionKey, kind: str, words: str, *, title_refus
         console_text.require(draft, cast(console_text.Kind, kind), identity=key, refusal=record_store.SubmissionError,
                              one_refusal=console_text.OneRefusal.ANY, caller_refused=bool(title_findings))
     except record_store.SubmissionError as error:
-        raise record_store.SubmissionError("\n".join(filter(None, (title_findings, str(error))))) from None
-    if title_findings:
-        raise record_store.SubmissionError(title_findings)
+        findings = "\n".join(filter(None, (title_findings, str(error))))
+    else:
+        findings = title_findings
+    if findings:
+        rules = "" if console_text.FIXED_RULES in findings else console_text.FIXED_RULES
+        limits = the_list.text_limit_words("title")
+        raise record_store.SubmissionError("\n".join(filter(None, (findings, " ".join(filter(None, (limits, rules)))))))
 
 
 def has_filing_record(request_id: str, *, receipt_only: bool) -> bool:
@@ -888,6 +889,7 @@ class ScheduledFiling:
         return run.words
 
     def save(self, *,
+             assignment_notices: the_list.AssignmentNotices = lambda item: (),
              new_item_draft_id: review_submissions.ListDraftOrigin = review_submissions.NoNewItemDraft.ABSENT,
              assignee_copy: the_list.ScheduledAssigneeCopy | the_list.NoScheduledAssigneeCopy = the_list.NoScheduledAssigneeCopy.ABSENT,
              before_save: Callable[[int], None] | None = None, source: str = SOURCE,
@@ -900,7 +902,7 @@ class ScheduledFiling:
             "item_type": list_records.ItemType.SCHEDULED if model is list_settings.Model.NEW else list_records.ItemType.TASK,
         }
         return the_list.add(self.keeper, review_submissions.submission_title(self.instruction), owner=self.member.id,
-                            source=source, changes=changes,
+                            source=source, changes=changes, assignment_notices=assignment_notices,
                             new_item_draft_id=new_item_draft_id, assignee_copy=assignee_copy, before_save=before_save,
                             requested_by=requested_by)
 
@@ -1087,7 +1089,7 @@ def recover_scheduled_notices(root: Path, *, stopping: Callable[[], bool] = lamb
             return
         try:
             deliver_scheduled_notices(root, draft_id)
-        except (OSError, ValueError) as error:
+        except Exception as error:
             print(f"Review Scheduled notice {draft_id.value}: {error}", file=sys.stderr)
 
 
@@ -1095,30 +1097,29 @@ def recover_scheduled_notices(root: Path, *, stopping: Callable[[], bool] = lamb
 def _save_scheduled(filing: ScheduledFiling, source: str, requester: list_records.ListRequester,
                     members: staff.StaffSnapshot) -> tuple[list_records.ListItem, str]:
     """Save a Scheduled item from the command and tell its keeper, as one List operation."""
-    saved = filing.save(source=source, requested_by=requester)
-    return saved, scheduled_notice(saved, filing.keeper, members)
-
-
-def scheduled_notice(item: list_records.ListItem, keeper: staff.StaffId, members: staff.StaffSnapshot) -> str:
-    """Send the assignment notices after filing the item."""
-    member = members.by_id(staff.StaffId(item.owner))
+    member = members.by_id(filing.member.id)
     if member is None:
-        return "The owner is unavailable. The List item is saved."
-    notices, warning = _assignment_notices(item.description or item.title, item.producer, keeper, member, members)
-    send = cast(AssignmentSender, getattr(the_list, "_send_assignment_notice"))
+        return filing.save(source=source, requested_by=requester), "The owner is unavailable. The List item is saved."
+    notices, warning = _assignment_notices(filing.instruction, filing.producer, filing.keeper, member, members)
+
+    def messages(item: list_records.ListItem) -> tuple[list_records.PageFeedback, ...]:
+        return tuple(list_records.PageFeedback(secrets.token_hex(16), _assignment_message(notice, item.id),
+                                               action="scheduled-assignment", recipient=notice.recipient)
+                     for notice in notices)
+
+    item = filing.save(source=source, requested_by=requester, assignment_notices=messages)
     if warning and notices:
         print(f"the_list: {item.id} was saved. The showrunner notice to {item.owner} failed. "
               + "the owner has no current showrunner staff row", file=sys.stderr)
-    for notice in notices:
-        recipient = members.by_id(notice.recipient)
-        assert recipient is not None
+    for notice in the_list.feedback_requests(item).values():
+        if notice.action != "scheduled-assignment":
+            continue
         try:
-            # A Scheduled item that nate files passes the review hold at once.
-            send(recipient, _assignment_message(notice, item.id), urgent=True)
+            the_list.deliver_assignment(filing.keeper, item.id, notice, members)
         except (ValueError, OSError, staff.StaffRefused, subprocess.SubprocessError) as error:
             print(f"new_item: {item.id} notice to {notice.recipient}: {error}", file=sys.stderr)
             warning = "At least one assignment notice failed. The List item is saved."
-    return warning
+    return item, warning
 
 
 class Arguments(argparse.Namespace):

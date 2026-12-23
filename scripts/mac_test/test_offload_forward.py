@@ -106,9 +106,9 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
                                mac_trim=sweep.MacRunTrim.LEASED_MIRROR))
 """
         setup = (
-            "cd /fixture/build/hana/mac && "
+            "cd /fixture/build/hana/mac && { "
             + removal_script("/fixture/build/hana/mac/target", config.abandoned_session_minutes)
-            + " && "
+            + "; } && "
         )
         expected = (
             setup
