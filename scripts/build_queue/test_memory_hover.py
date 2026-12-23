@@ -316,7 +316,7 @@ class MemoryHoverTests(unittest.TestCase):
  await pending;
  if(queueMoves[0]!==move || move.answeredAt || refreshes || document.body.innerText.includes('Undo'))
    failures.push('The page must keep the move while it waits.');
- finish(Response.json({answered_at:123}));
+ finish(Response.json({answered_at:123},{headers:{'X-Send-Hold-Outcome':'result'}}));
  await sent;
  if(move.answeredAt!==123 || refreshes!==1) failures.push('The page must refresh after the move.');
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});

@@ -70,7 +70,7 @@ class SettingsSyncUnconfirmed(OSError):
     """The Settings change is visible, and the folder sync failed."""
 
 
-def _sync_folder(root: Path) -> None:
+def sync_folder(root: Path) -> None:
     try:
         atomic_file.sync_folder(root)
     except OSError as error:
@@ -131,7 +131,7 @@ class UndoStore[Value: int | str]:
             if not isinstance(saved, (UndoReceipt, UndoneReceipt)) or saved.undo_id != undo_id:
                 return send_hold.UndoResult.MISSING
             if isinstance(saved, UndoneReceipt):
-                _sync_folder(root)
+                sync_folder(root)
                 return send_hold.UndoResult.UNDONE
             if time.time_ns() >= saved.expires_ns:
                 return send_hold.UndoResult.ALREADY_SENT
@@ -208,7 +208,7 @@ def undo_seconds(root: Path, config: conf.ConfigRead) -> int:
     return _effective_seconds(choice, config)
 
 
-def _saved_time(receipt: UndoReceipt[int], bounds: UndoRange, config: conf.ConfigRead) -> SavedUndoTime:
+def saved_time(receipt: UndoReceipt[int], bounds: UndoRange, config: conf.ConfigRead) -> SavedUndoTime:
     previous = _effective_seconds(_allowed_choice(receipt.previous, bounds), config)
     return {"seconds": receipt.current, "hold": receipt.undo_id, "previous": previous,
             "remaining_seconds": receipt.remaining_seconds()}
@@ -229,21 +229,21 @@ def save(root: Path, config: conf.ConfigRead, value: str) -> SavedUndoTime:
             current = _effective_seconds(previous, config)
             if seconds == current:
                 visible: SavedUndoTime = {"seconds": seconds, "hold": "", "previous": current, "remaining_seconds": 0.0}
-                if isinstance(saved, UndoneReceipt):
+                if saved is not None:
                     try:
-                        _sync_folder(root)
+                        sync_folder(root)
                     except SettingsSyncUnconfirmed as error:
                         raise SaveSyncUnconfirmed(visible) from error
                 return visible
             receipt = UndoReceipt.start(seconds, previous, seconds)
         try:
             if receipt is saved:
-                _sync_folder(root)
+                sync_folder(root)
             else:
                 UNDO_TIME.write(root, receipt)
         except SettingsSyncUnconfirmed as error:
-            raise SaveSyncUnconfirmed(_saved_time(receipt, bounds, config)) from error
-        return _saved_time(receipt, bounds, config)
+            raise SaveSyncUnconfirmed(saved_time(receipt, bounds, config)) from error
+        return saved_time(receipt, bounds, config)
 
 
 def undo(root: Path, undo_id: str) -> send_hold.UndoResult:
@@ -274,21 +274,25 @@ def save_zone(root: Path, name: str, seconds: int, *, report: Callable[[str], No
     if name not in settings_zone.cities():
         raise ValueError("Choose a city from the time zone menu.")
     with file_lock.exclusive(ZONE_UNDO.lock_path(root)):
-        change = zone.change_zone(name, report=report, defer=defer)
+        previous = user_zone.configured_zone_name()
+        receipt = ZONE_UNDO.read(root)
+        if previous != name and seconds:
+            receipt = UndoReceipt.start(name, previous, seconds)
+            ZONE_UNDO.write(root, receipt)
+        change = zone.change_zone(name, report=report, expected=previous, defer=defer)
         if change.delivered is None:
             reason = "Saved. The Mac gets it when it is on."
         elif change.delivered:
             reason = ""
         else:
             reason = "Saved. Some sessions did not receive the time zone update."
-        receipt = ZONE_UNDO.read(root)
         if change.previous != change.current:
-            if seconds:
-                receipt = UndoReceipt.start(change.current, change.previous, seconds, reason)
-                ZONE_UNDO.write(root, receipt)
-            else:
+            if not seconds:
                 (root / ZONE_FILE).unlink(missing_ok=True)
                 receipt = None
+            elif isinstance(receipt, UndoReceipt) and receipt.reason != reason:
+                receipt = UndoReceipt(receipt.current, receipt.previous, receipt.undo_id, receipt.expires_ns, reason)
+                ZONE_UNDO.write(root, receipt)
         if isinstance(receipt, UndoReceipt) and receipt.current == change.current and receipt.previous is not None:
             remaining = receipt.remaining_seconds()
             if remaining > 0:
@@ -501,7 +505,9 @@ def render(root: Path, config: conf.ConfigRead, token: str) -> bytes:
                      + settings_zone.form(PAGE_PATH, token) + form
                      + _studio_closed_form(studio_shows_closed(root), token) + '</div>' + unlock_card(),
                      page_frame.HELD_SEND_SCRIPT + page_frame.ACTION_STATUS_SCRIPT + page_frame.PAGE_SAVE_SCRIPT + THEME_SCRIPT
-                     + settings_zone.SCRIPT + setting_controls.SCRIPT + SCRIPT + STUDIO_CLOSED_SCRIPT + UNLOCK_SCRIPT)
+                     + settings_zone.SCRIPT
+                     + setting_controls.SCRIPT.replace(setting_controls.REQUEST_SCRIPT, SETTING_REQUEST)
+                     + SCRIPT + STUDIO_CLOSED_SCRIPT + UNLOCK_SCRIPT)
 
 
 def _document(content: str, script: str = "") -> bytes:
@@ -561,28 +567,39 @@ grid-template-columns:minmax(0,1fr)}
 :is([data-filter-row=theme],[data-filter-row=time-zone])>div{width:fit-content}}
 '''
 
+# Use the token in the form so an offline press needs no preliminary request.
+SETTING_REQUEST = r"""
+async function requestSettingSave(fields){
+ const token=document.querySelector('#studio-closed input[name=token]').value;
+ const response=await heldFetch.setting('/console/tune',{method:'POST',
+  slot:'setting/'+fields.page+'/'+fields.key,replace:true,itemName:fields.key,buttonName:'Go',body:new URLSearchParams({...fields,token})});
+ return {response,result:await response.json()};
+}
+"""
+
 STUDIO_CLOSED_SCRIPT = r'''
 (() => {
  const form=document.getElementById('studio-closed'), error=document.getElementById('studio-closed-error');
  const button=form.querySelector('button[name=studio-closed]');
  const select=shown=>{button.setAttribute('aria-checked',String(shown));button.value=shown ? 'off' : 'on';};
- form.addEventListener('submit',async event=>{
-  event.preventDefault();
-  if(form.dataset.saving) return;
-  const before=button.getAttribute('aria-checked')==='true';
-  const body=new URLSearchParams(new FormData(form,button));
-  // The switch moves at once; a refused save moves it back.
-  select(!before);
-  form.dataset.saving='true';
-  showActionFailure(error);
-  try{
-   const response=await fetch(form.action,{method:'POST',body});
+ const choose=pageLatestSave({
+  saved:button.getAttribute('aria-checked')==='true',show:select,
+  send:async shown=>{
+   const body=new URLSearchParams(new FormData(form));
+   body.set('studio-closed',shown ? 'on' : 'off');
+   const response=await heldFetch.setting(form.action,{method:'POST',body,slot:'setting/studio-closed',
+    replace:true,itemName:'Show closed items in The Studio',buttonName:shown ? 'On' : 'Off'});
    const result=await pageSaveReply(response);
-   select(result.show_closed===true);noteSaveSuccess('Settings');
-  }catch(failure){
-   select(before);
-   showSaveFailure(error,'Settings',failure);
-  }finally{delete form.dataset.saving;}
+   noteSaveSuccess('Settings');
+   if(result.replaced) return result;
+   return result.show_closed ?? shown;
+  },
+  failed:failure=>showSaveFailure(error,'Settings',failure),
+ });
+ form.addEventListener('submit',event=>{
+  event.preventDefault();
+  showActionFailure(error);
+  choose(button.getAttribute('aria-checked')!=='true');
  });
 })();
 '''
@@ -611,9 +628,11 @@ THEME_SCRIPT = r'''
   send:async theme=>{
    const body=new URLSearchParams(new FormData(form));
    body.set('theme',theme);
-   const result=await pageSaveReply(await fetch(form.action,{method:'POST',body}));
+   const result=await pageSaveReply(await heldFetch.setting(form.action,{method:'POST',body,
+    slot:'setting/theme',replace:true,itemName:'Theme',buttonName:theme}));
    noteSaveSuccess('Settings');
-   return result.theme;
+   if(result.replaced) return result;
+   return result.theme ?? theme;
   },
   failed:failure=>showSaveFailure(error,'Settings',failure),
  });
@@ -643,7 +662,7 @@ function connectSettingsSlider(root){
  const form=document.getElementById('undo-time'), error=document.getElementById('settings-error');
  const slider=connectSettingsSlider(document.getElementById('undo-seconds'));
  // The Now mark shows the saved time; the slider moves to it unless the user moved it again during the save.
- let toast, again=false;
+ let toast, choice=0;
  const select=(seconds,move=true)=>{
   slider.setLive(seconds);
   if(move) slider.setValue(seconds);
@@ -651,22 +670,23 @@ function connectSettingsSlider(root){
  form.addEventListener('submit',event=>event.preventDefault());
  slider.input.addEventListener('change',save);
  async function save(){
-  if(form.dataset.saving){again=true;return;}
-  again=false;
+  const id=++choice;
   const body=new URLSearchParams({seconds:String(slider.value),token:form.elements.token.value});
   form.dataset.saving='true';
   showActionFailure(error);
   try{
-   const started=performance.now();
-   const response=await fetch(form.action,{method:'POST',body});
+   const response=await heldFetch.setting(form.action,{method:'POST',body,
+    slot:'setting/undo-time',replace:true,itemName:'Undo time',buttonName:'Undo time'});
    const result=await response.json();
-   if(Number.isInteger(result.seconds)) select(result.seconds,!again);
+   if(result.replaced) return;
+   if(Number.isInteger(result.seconds)) select(result.seconds,id===choice);
+   else if(result.applied) select(Number(body.get('seconds')),id===choice);
+   if(id!==choice) return;
    const reason=response.ok ? '' : result.reason || 'The Undo time could not be saved.';
    if(result.hold){
     toast?.close();
     toast=undefined;
-    const transit=Math.max(0,(performance.now()-started)/1000-result.processing_seconds);
-    const remaining=result.remaining_seconds-transit;
+    const remaining=result.remaining_seconds;
     if(reason && remaining<=0){showActionFailure(error,reason);return;}
     showActionFailure(error);
     const current=toast=heldFetch.showSaved({hold:remaining>0 ? result.hold : '',
@@ -686,16 +706,15 @@ function connectSettingsSlider(root){
     });
    }else if(reason){
     showSaveFailure(error,'Settings',response.status>=500 ? new Error(reason) : new PageSaveRefusal(reason));
-    if(!again) slider.setValue(slider.live);
+    slider.setValue(slider.live);
    }
    if(response.ok) noteSaveSuccess('Settings');
   }catch(failure){
+   if(id!==choice) return;
    showSaveFailure(error,'Settings',failure);
-   if(!again) slider.setValue(slider.live);
+   slider.setValue(slider.live);
   }finally{
-   delete form.dataset.saving;
-   if(again && slider.value!==slider.live) save();
-   else if(again) again=false;
+   if(id===choice) delete form.dataset.saving;
   }
  }
 })();

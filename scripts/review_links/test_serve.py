@@ -50,8 +50,8 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    change_browser, for_you, for_you_page, new_item_dialog, review_submissions, console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, send_hold, serve, settings_page, studio_page,
+    change_browser, for_you, for_you_page, new_item_dialog, review_submissions, console_tune, page_frame, pasted_image, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
+    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -147,6 +147,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{saved['hold']}/undo")[0], 200)
         for folder in (self.server.store_folder, mac.store_folder):
             self.assertEqual(settings_page.undo_seconds(folder, config), before)
+        assert mac.forward is not None
+        held = (202, [("Content-Type", "application/json"), ("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
+        with patch.object(mac.forward, "send", return_value=held):
+            body = urlencode({"seconds": str(seconds), "token": mac.new_item_token}).encode()
+            self.assertEqual(self.held_http("POST", settings_page.PAGE_PATH, body, headers=form)[0], 202)
+        self.assertEqual(settings_page.undo_seconds(mac.store_folder, config), before)
         _ = press("studio-closed", "on")
         self.assertTrue(settings_page.studio_shows_closed(self.server.store_folder))
         self.assertFalse((mac.store_folder / settings_page.STUDIO_CLOSED_FILE).exists())
@@ -260,21 +266,49 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(json.loads(path.read_bytes())["state"], "released")
 
     def test_mac_stored_press_that_natedev_saved_is_no_refusal(self) -> None:
-        """Mockups answers 503 when the words are saved and their delivery waits."""
+        """natedev has the words after a 503 and after a result that another page read. The Mac refuses neither."""
         mac = self.mac_server(self.root.parent / "mac")
         assert mac.forward is not None
-        saved = {"saved": True, "reason": "The answer is saved. Its delivery waits."}
-        replies = [(503, [("Content-Type", "application/json")], json.dumps(saved).encode())]
+        json_type = ("Content-Type", "application/json")
+        waits = (503, [json_type], b'{"saved":true,"reason":"The answer is saved. Its delivery waits."}')
+        done = (200, [json_type], b'{"state":"done"}')
+        held = (202, [json_type, ("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
+        confirmed = (404, [json_type, ("X-Send-Hold-Outcome", "confirmed")], b'{"hold_state":"confirmed"}')
         holds = mac.send_holds
-        key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
-        with patch.object(mac.forward, "send", side_effect=replies) as send, redirect_stderr(StringIO()) as errors:
-            self.assertTrue(holds.send_now(key))
-            self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[::2], (503, saved))
-            send.assert_called_once()
-        self.assertNotIn("refused", errors.getvalue())
         folder = mac.root / send_hold.HOLD_FOLDER
-        self.assertEqual(json.loads((folder / f"{key}.json").read_bytes())["state"], "released")
-        self.assertEqual([path for path in folder.rglob(f"{key}.json") if path.parent != folder], [])
+        timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def start_now(identity: str, _seconds: float) -> None:
+            timer(identity, 0)
+
+        for name, replies, methods in (("delivery waits", [waits, done], ["POST", "POST"]),
+                                       ("result read", [held, confirmed], ["POST", "GET"])):
+            with self.subTest(name=name):
+                key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
+                with (patch.object(mac.forward, "send", side_effect=replies) as send, redirect_stderr(StringIO()) as errors,
+                      patch.object(holds, "_start_timer", side_effect=start_now)):
+                    self.assertTrue(holds.send_now(key))
+                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+                self.assertEqual([call.args[0] for call in send.call_args_list], methods)
+                for call in send.call_args_list:
+                    if call.args[0] == "POST":
+                        self.assertIn((send_hold.REQUEST_HEADER, key), call.args[2])
+                self.assertNotIn("refused", errors.getvalue())
+                self.assertEqual(json.loads((folder / f"{key}.json").read_bytes())["state"], "released")
+                self.assertEqual([path for path in folder.rglob(f"{key}.json") if path.parent != folder], [])
+
+    def test_mac_sends_a_picture_to_the_machine_that_has_its_words(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        local = mac.send_holds.hold(kill_action.PATH, {}, b"reference=a", 60)["hold"]
+        stored = {"result": "stored", "path": "/images/a.png"}
+        reply = (200, [("Content-Type", "application/json")], json.dumps(stored).encode())
+        for hold, expected, sends in ((local, (503, {"result": "retry"}), 0), (send_hold.new_hold_id(), (200, stored), 1)):
+            with (self.subTest(sends=sends), redirect_stderr(StringIO()),
+                  patch.object(mac.forward, "send", return_value=reply) as send):
+                path = pasted_image.PICTURE_PATH + "?" + urlencode({"hold": hold, "number": 1, "name": "a.png"})
+                self.assertEqual(self.held_http("POST", path, b"picture", headers={"Content-Type": "image/png"})[::2], expected)
+                self.assertEqual(send.call_count, sends)
 
     def test_mac_save_log_names_a_press_that_natedev_kept(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
@@ -2396,7 +2430,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = path.write_text("[compact_windows]\nunit=333000\n", encoding="utf-8")
             raise OSError("Fixture publication error.")
 
-        status, content = self.post_context_after_failed_publication(advance_then_fail)
+        with patch.dict(os.environ, REVIEW_LINKS_ROOT=str(self.root), MODELS_CONFIG_FILE=str(self.root / "models.conf")):
+            status, content = self.post_context_after_failed_publication(advance_then_fail)
+            recovered = save_receipts.check(accounts_page.PAGE_PATH, {}, b"context_role=unit&context_tokens=300000",
+                                            send_hold.new_hold_id())
+            self.assertEqual(recovered, send_hold.Done(cast(dict[str, object], json.loads(content))))
         self.assertEqual((status, json.loads(content)), (200, {
             "state": "saved", "window": 333000,
             "notice": "Max context is saved locally. Publication failed. Fixture publication error.",
@@ -2847,9 +2885,10 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             stop.assert_not_called()
             status, hold, fields = self.held_http("POST", kill_action.PATH, form, headers=marked)
             self.assertEqual((status, hold), (202, "held"))
-            # The operator check ran when the hold started. The replay from this server does not repeat it.
+            # The operator and token checks ran when the hold started. The replay from this server does not repeat them.
             operator.return_value = False
-            status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            with patch.object(self.server, "new_item_token", "token-of-a-later-start"):
+                status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer), (200, "", {"result": result}))
             stop.assert_called_once_with(reference, handle, "Use the next slot.", 0, stored=True)
             # A replay without a valid proof is refused.
@@ -3173,6 +3212,11 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
                     assert isinstance(closed, send_hold.HeldResponse), closed
                     self.assertEqual(closed.status, 400)
             publish.assert_not_called()
+            # A save that waits for an earlier save of the setting answers with the result of its repeat.
+            holds = self.server.send_holds
+            with holds._lock:  # pyright: ignore[reportPrivateUsage]
+                self.assertTrue(holds._lock.wait_for(  # pyright: ignore[reportPrivateUsage]
+                    lambda: not holds._releasing, TEST_HANG_GUARD_SECS))  # pyright: ignore[reportPrivateUsage]
             form = urlencode({"page": "aws_machines", "key": key, "value": "1.50", "token": token})
             # The test starts the repeat itself, so a slow machine cannot start it before the first answer.
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=3600\n")

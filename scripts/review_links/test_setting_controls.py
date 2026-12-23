@@ -269,7 +269,7 @@ DAYS_PROBE = r"""<script>
   await pending;
   check(Number(slider.value)===30 && slider.live===30,'The setting waits with the chosen value.');
   check(!/Undo|Not saved/.test(document.body.innerText),'The setting shows no Undo or error.');
-  finish(Response.json({state:'saved',live_value:posted.get('value')}));
+  finish(Response.json({state:'saved',live_value:posted.get('value')},{headers:{'X-Send-Hold-Outcome':'result'}}));
   await saved;
   check(posted.get('value')==='30' && slider.live===30,'Confirm saves the days and moves the live mark.');
   check(!send.disabled && !slider.input.disabled,'Success restores the controls.');

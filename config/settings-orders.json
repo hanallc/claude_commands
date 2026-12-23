@@ -25,7 +25,8 @@
     "agent_swap_share_percent": 74,
     "head_stall_alert_minutes": 9,
     "max_runs.natedev.claude_commands": 52,
-    "max_runs.natedev.hana": 51
+    "max_runs.natedev.hana": 51,
+    "replace_after_fail.time_limit_minutes": 5851
   },
   "build_folders": {
     "removal.mode": 136,

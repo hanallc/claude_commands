@@ -1017,11 +1017,10 @@ def refuse_scheduled_draft_reuse(request_id: str) -> None:
     review_submissions.refuse_scheduled_draft_reuse(request_id, load_list_draft=_load_list_draft)
 
 
-def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
-                            live_words_limit: int) -> Scheduled | record_store.SubmissionError:
+def check_scheduled_request(request: new_item_dialog.ScheduledSubmission) -> Scheduled | record_store.SubmissionError:
     """Refuse invalid schedules unless a filing record can recover the original send."""
     try:
-        words = new_item_dialog.read_words(request.words, "Your words", live_words_limit)
+        words = new_item_dialog.read_words(request.words, "Your words")
         selection = request.schedule
         if isinstance(selection, new_item_dialog.SelectedSchedule):
             try:
@@ -1048,8 +1047,7 @@ def check_scheduled_request(request: new_item_dialog.ScheduledSubmission, *,
         return error
 
 
-def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
-                     live_words_limit: int) -> review_submissions.ListItemDestination:
+def submit_scheduled(request: new_item_dialog.ScheduledSubmission) -> review_submissions.ListItemDestination:
     """File a browser Schedule and recover its receipt and notices on Retry."""
     fields: list[object] = [request.page, request.recipient_id, request.words]
     if isinstance(request.schedule, new_item_dialog.SelectedSchedule):
@@ -1057,7 +1055,7 @@ def submit_scheduled(request: new_item_dialog.ScheduledSubmission, *,
     if request.producer_route:
         fields.extend(("producer", new_item_dialog.assignment_id(request.assignment)))
     digest = hashlib.sha256(json.dumps(fields).encode()).hexdigest()
-    schedule = check_scheduled_request(request, live_words_limit=live_words_limit)
+    schedule = check_scheduled_request(request)
 
     @contextmanager
     def prepare() -> Generator[tuple[review_submissions.ListDraftClaim, review_submissions.ListDraftWriter]]:

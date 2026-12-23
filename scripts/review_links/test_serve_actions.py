@@ -1348,7 +1348,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     status, body = self.post('/z12345/changes.html', urlencode({
                         'row': row, 'token': token, 'outcome': 'validate', 'feedback': ''}))
                     self.assertEqual(status, 400, body)
-                    self.assertIn(page_frame.action_failure('change-save-failure', f'Not saved: {reason}').encode(), body)
+                    self.assertIn(page_frame.action_failure('change-save-failure', reason).encode(), body)
         self.assertEqual((listing.read_bytes(), claim.read_bytes(), case.fixture.messages), before)
 
     def test_selected_change_replays_the_test_owner_delivery_result_after_a_lost_redirect(self) -> None:
@@ -4663,7 +4663,7 @@ const until=async(test,message)=>{
   };
  });
  selectedForm.querySelector('button[value="answer"]').click();
- try {return await result;} finally {window.fetch=fetchBefore;}
+ return await settled;
 })()
 """}, browser.session)
             self.assertNotIn('exceptionDetails', result, result)
@@ -4677,10 +4677,11 @@ const until=async(test,message)=>{
                 _ = browser.read(deadline)
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
             sent.assert_called_once()
+            self.assertEqual(sent.call_args.args[0], list_records.load(keeper, identity).producer)
+            self.assertIn(words, cast(str, sent.call_args.args[2]))
             saved = list_records.load(keeper, identity)
             feedback, = (row for row in the_list.feedback_requests(saved).values() if row.action == "not-applied")
             self.assertEqual((feedback.form_words, feedback.recipient), (words, saved.producer))
-            self.assertIn(words, str(sent.call_args))
 
     def test_studio_and_full_review_card_load_attachments_from_the_same_copy(self) -> None:
         from scripts.review_links.test_review_submissions import PNG
@@ -5437,13 +5438,18 @@ const until=async(test,message)=>{
             fields = {"keeper": morty.id, "id": item.id, "request": request,
                     "token": list_page.request_token(self.root, morty.id, item.id, request),
                     "action": "read", "words": "Explain this simply.", "until": until}
-            verdict = {**fields, "action": "not works", "words": "x" * 10001}
-            code, body = self.post(list_page.PAGE_PATH, urlencode(verdict))
-            self.assertEqual(code, 400)
-            self.assertEqual(json.loads(body), {
-                "reason": "Use at most 10,000 characters for Not fixed.",
-                "not_fixed_receipt": {"request": request, "state": "refused"},
-            })
+            with patch.object(staff, "authority_snapshot", return_value=staff.StaffSnapshot((morty,))):
+                bug = the_list.add(morty.id, "Check the repair", owner=morty.id, source="nate",
+                                   changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.WORKING})
+            signed, token = list_page.signed_item_request(list_page.ListRecord(morty.id, bug), list_page.form_secret(self.root))
+            verdict = {**fields, "id": bug.id, "request": signed, "token": token,
+                       "action": "not works", "words": "x" * 10001, "until": ""}
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                code, body = self.post(list_page.PAGE_PATH, urlencode(verdict))
+            self.assertEqual(code, 200, body)
+            self.assertEqual(json.loads(body)["not_fixed_receipt"], {"request": signed, "state": "delivered"})
+            saved = list_records.load(morty.id, bug.id)
+            self.assertEqual(the_list.feedback_requests(saved)[signed].words, verdict["words"])
             for action in ("tell", "question"):
                 for words in ("", " \t\n "):
                     with self.subTest(action=action, words=words):
