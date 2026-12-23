@@ -277,17 +277,19 @@ class StylePlanTests(StylePlanFixture):
         rule = self.rule("read")
         self.sync()
         owner = proposal_issue.staff_reference("sample-style", "showrunner").id
-        approved, closed, waiting = (self.approved_decision(rule, (source,), "type", name=name)
-                                     for name, source in zip(("approved", "closed", "waiting"), self.sources))
-        for number, issue in enumerate((approved, closed, waiting), 51):
+        keeper = configured_keeper().id
+        names = ("approved", "closed", "waiting", "another-production")
+        approved, closed, waiting, other = (self.approved_decision(rule, (source,), "type", name=name)
+                                            for name, source in zip(names, self.sources, strict=False))
+        for number, issue in enumerate((approved, closed, waiting, other), 51):
+            holder = keeper if issue is other else owner
             text = issue.read_text().replace("\nplan: approved\n",
-                f"\nplan: approved\nproposal_id: P{number}\nproduction_id: {owner}\nproposed_by: {owner}\n")
-            if issue is not closed:
+                f"\nplan: approved\nproposal_id: P{number}\nproduction_id: {holder}\nproposed_by: {holder}\n")
+            if issue in (approved, waiting):
                 text = text.replace(f"unit: {unit_staff_id('names')}\n", "")
             _ = issue.write_text(text)
-        files = {issue: issue.read_bytes() for issue in (approved, closed, waiting)}
-        keeper = configured_keeper().id
-        _, closed_item, _ = move_to_list(files, owner, keeper)
+        files = {issue: issue.read_bytes() for issue in (approved, closed, waiting, other)}
+        _, closed_item, _, _ = move_to_list(files, owner, keeper)
         _ = the_list.close(keeper, closed_item.stem, "Keep the names", source="nate")
         with redirect_stdout(io.StringIO()):
             _ = proposal_issue.approve(approved, {"unit": "names"}, "user", owner, date(2026, 12, 24))
