@@ -48,6 +48,7 @@ import selectors
 import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -640,6 +641,19 @@ def live_director(payload: str) -> bool:
     return row is not None and not is_test_kind(row.kind)
 
 
+def follow_new_codex_thread(payload: str, *, live_only: bool) -> None:
+    """Bind a new thread to its director before the staff row decides which role hooks act."""
+    if os.environ.get("HERDR_ENV") != "1":
+        return
+    from scripts.hooks import staff_session_identity
+    from scripts.production import staff
+
+    try:
+        staff_session_identity.follow_codex_thread(hook_input_fields(payload) or {}, os.environ, live_only=live_only)
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError, staff.StaffRefused, staff.StaffNotFound) as error:
+        print(f"staff identity: {error}", file=sys.stderr)
+
+
 def codex_role_prompt(fields: dict[str, object]) -> None:
     from scripts.hooks import conversation_pause as pause
     from scripts.hooks import prompt_steps
@@ -773,9 +787,12 @@ def codex_stop(payload: str) -> DispatchResult:
 
 def main() -> NoReturn:
     # The live Codex homes serve each session on the machine. Only a live director gets the role hooks.
-    if sys.argv[2:] == ["directors"]:
+    live_only = sys.argv[2:] == ["directors"]
+    if live_only or sys.argv[1:] == ["codex_role_start"]:
         payload = sys.stdin.read()
-        if not live_director(payload):
+        if sys.argv[1] == "codex_role_start":
+            follow_new_codex_thread(payload, live_only=live_only)
+        if live_only and not live_director(payload):
             raise SystemExit(0)
         sys.argv, sys.stdin = sys.argv[:2], io.StringIO(payload)
     if sys.argv[1:] == ["codex_role_prompt"]:

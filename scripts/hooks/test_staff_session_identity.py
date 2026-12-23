@@ -77,6 +77,52 @@ class StaffSessionIdentityTests(StaffTestCase):
               mock.patch.object(staff, "runtime_id", return_value=self.fixture.new_id)):
             _ = staff_session_identity.handle(self.fixture.payload, self.fixture.environment)
 
+    def follow_thread(self, *, live_only: bool = True, payload: dict[str, object] | None = None,
+                      mark: str = "", launch: dict[str, object] | None = None,
+                      arguments: dict[int, list[str]] | None = None) -> str:
+        """Start a new Codex thread in the unit's pane. Return the session of the unit row after it."""
+        unit = self.fixture.unit
+        self.write_json(self.fixture.panes, {"w1:p1": {
+            **self.fixture.launch, "staff_id": unit.id, **(launch or {})}})
+        environment = {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p1",
+                       **({"STAFF_ID": mark} if mark else {})}
+        processes = arguments or {os.getpid(): ["codex", "--no-daemon"]}
+
+        def process_arguments(pid: int) -> list[str]:
+            return processes.get(pid, ["sh"])
+
+        with (mock.patch.object(os, "getppid", return_value=next(iter(processes))),
+              mock.patch.object(pane_record, "process_parent", return_value=os.getpid()),
+              mock.patch.object(pane_record, "process_arguments", side_effect=process_arguments)):
+            staff_session_identity.follow_codex_thread(
+                {**self.fixture.payload, **(payload or {})}, environment, live_only=live_only)
+        row = staff.local_snapshot().by_id(unit.id)
+        assert row is not None
+        return row.current_session
+
+    def test_a_new_codex_thread_moves_the_row_of_the_launch_in_its_pane(self) -> None:
+        self.assertEqual(self.follow_thread(mark=self.fixture.unit.id), self.fixture.new_id)
+
+    def test_a_codex_thread_without_the_launch_proof_changes_no_row(self) -> None:
+        unit, pid = self.fixture.unit, os.getpid()
+        cases: tuple[tuple[str, dict[str, object], str, dict[str, object], dict[int, list[str]]], ...] = (
+            ("resume", {"source": "resume"}, "", {}, {}),
+            ("subagent", {"agent_id": "child"}, "", {}, {}),
+            ("other process", {}, "", {"pid": pid + 1}, {}),
+            ("reused pid", {}, "", {"proc_start": "1"}, {}),
+            ("ended launch", {}, "", {"ended": True}, {}),
+            ("no Codex process", {}, "", {}, {pid: ["claude"]}),
+            ("nested Codex", {}, "", {}, {pid + 1: ["codex", "exec"], pid: ["codex", "--no-daemon"]}),
+            ("thread of another member", {"session_id": self.fixture.sibling.current_session}, "", {}, {}),
+        )
+        for name, payload, mark, launch, arguments in cases:
+            with self.subTest(case=name):
+                self.assertEqual(self.follow_thread(payload=payload, mark=mark, launch=launch, arguments=arguments),
+                                 unit.current_session)
+        with self.subTest(case="STAFF_ID of another member"), self.assertRaisesRegex(staff.StaffRefused, "STAFF_ID"):
+            _ = self.follow_thread(mark=self.fixture.sibling.id)
+        self.assertEqual(staff.local_snapshot().by_id(unit.id), unit)
+
     def record_start(self) -> None:
         hook = Path(staff_session_identity.__file__).with_name("session-start-pane-record.py")
         namespace = runpy.run_path(str(hook))

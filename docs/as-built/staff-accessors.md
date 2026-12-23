@@ -412,7 +412,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/conversation_pause_test_support.py` | write | LiveDoc; fixture_member calls ensure |
 | `scripts/hooks/goal_card.py` | read | Reads staff.json for the current session. StaffRow.from_json, StaffSnapshot, active |
 | `scripts/hooks/herdr_tab_title.py` | read | snapshot |
-| `scripts/hooks/hook_dispatch.py` | read | local_by_current_session, StaffSnapshot, Paused, OpenRun. Reads the director's pause and run state. The live Codex role hooks act only for a unit or a showrunner row. |
+| `scripts/hooks/hook_dispatch.py` | read | local_by_current_session, StaffSnapshot, Paused, OpenRun. Reads the director's pause and run state. The live Codex role hooks act only for a unit or a showrunner row. `codex_role_start` first gives the row a new thread of its pane through `staff_session_identity.py`. |
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
 | `scripts/hooks/post-tool-use-self-edit-watch.py` | read | local_snapshot selects a unit director or a showrunner. snapshot, by_current_session and producer_map find the producer that gets the message. |
 | `scripts/hooks/berth_edit_check.py` | read | caller_identity, local_snapshot, by_member_reference, owner_of, OpenRun |
@@ -423,7 +423,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/session-start-direct-resume.py` | read | local_by_current_session, unit_command. The Codex role-start hook and the Claude hooks restore the current role and run instructions. |
 | `scripts/hooks/showrunner-compaction.py` | read | showrunners.production_of selects the current production. Private hooks read the director hold through conversation_pause.director_turn. |
 | `scripts/hooks/showrunner_footer.py` | read | snapshot |
-| `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session |
+| `scripts/hooks/staff_session_identity.py` | write | initial_snapshot, native_id, runtime_id, update_current_session. Gives a row the new conversation after `/clear` in Claude, and after `/new` or `/clear` in Codex. |
 | `scripts/hooks/transcript_guard.py` | read | local_by_current_session, StaffUnreadable. memory_refusal reads the row kind only when a call names a memory folder (List 3192). |
 | `scripts/hooks/staff_start.py` | write | local_snapshot, runtime_id, native_id, record_start |
 | `scripts/hooks/stop-direct-continue.py` | read | local_by_current_session, unit_command, local_snapshot; active_dispatch reads the worker's fixed staff ID |

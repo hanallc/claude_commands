@@ -1372,6 +1372,63 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                     self.assertEqual((entry.get("session_id"), entry.get("pid"), entry.get("proc_start")),
                                      (session, owner, session_records.process_start(owner)))
 
+    def test_live_role_start_gives_the_staff_row_the_new_thread_of_its_pane(self) -> None:
+        from scripts.herdr import pane_launch
+        from scripts.hooks.test_stop_direct_continue import SESSION, director_stop_fixture
+        from scripts.message import session_records
+        from scripts.agents.remote import local_machine
+        from scripts.production import fake_unit_host, staff
+
+        self.link_scripts()
+        installed = self.run_installer("install")
+        self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+        _ = self.environment.pop("UNIT_TEAM_ROLE", None)
+        hook = self.role_registrations()["codex_role_start"]
+        host, pane, owner, shell = "live-role", "w1:p1", os.getpid(), 998070
+        driver = """
+import os, sys
+from scripts.production import fake_unit_host
+fake_unit_host.process(os.environ, os.getpid(), os.getppid(), ["dispatcher"], {})
+os.execl("/bin/sh", "sh", "-c", sys.argv[1])
+"""
+        for source, mark in (("clear", {"STAFF_ID": SESSION}), ("startup", {})):
+            with self.subTest(source=source, mark=mark), director_stop_fixture() as fixture:
+                thread = fixture_runtime_id(f"new-thread-{source}")
+                environment = {**self.environment, **fixture.environment, **fake_unit_host.environment(self.root),
+                               "HOME": str(self.home), "PATH": os.environ["PATH"], "HERDR_ENV": "1",
+                               "HERDR_SESSION": host, "HERDR_PANE_ID": pane, **mark,
+                               "HERDR_PANE_RECORD_DIR": str(self.root / "panes"),
+                               "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}
+                launch = ["codex", "--no-daemon"]
+                fake_unit_host.process(environment, owner, shell, launch, {}, started="12345")
+                info = {"shell_pid": shell, "foreground_process_group_id": owner,
+                        "foreground_processes": [{"pid": owner, "argv": launch}]}
+                _ = Path(environment["FAKE_HERDR_RESPONSES"]).write_text(json.dumps({
+                    f"--session {host} pane process-info --pane {pane}": {
+                        "code": 0, "stdout": json.dumps({"result": {"process_info": info}})},
+                    f"--session {host} pane list": {"code": 0, "stdout": json.dumps({"result": {"panes": [
+                        {"pane_id": pane, "agent_session": {"kind": "id", "value": thread}}]}})},
+                }))
+                staffed = cast(dict[str, list[dict[str, object]]], json.loads(fixture.staff_file.read_text()))
+                staffed["rows"][0].update(staff.RecordedOwnership(1, "codex", local_machine()).to_json())
+                _ = fixture.staff_file.write_text(json.dumps(staffed))
+                panes = self.root / "panes" / f"{host}.json"
+                panes.parent.mkdir(exist_ok=True)
+                entry = pane_launch.launch(pane, SESSION, str(self.root), {}, launch, kind="codex")
+                entry["pid"], entry["proc_start"] = owner, session_records.process_start(owner) or ""
+                _ = panes.write_text(json.dumps({pane: entry}))
+                result = subprocess.run(
+                    [str(INSTALLER.parents[1] / "lib/py"), "-c", driver, hook],
+                    input=json.dumps({"hook_event_name": "SessionStart", "source": source, "session_id": thread,
+                                      "cwd": str(self.root)}),
+                    env=environment, cwd=self.root, capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS,
+                    check=False)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                (row,) = cast(dict[str, list[dict[str, object]]], json.loads(fixture.staff_file.read_text()))["rows"]
+                self.assertEqual((row["id"], row["current_session"]), (SESSION, thread))
+                self.assertIn("commands/showrunner/produce.md", self.hook_context(result.stdout))
+                self.assertEqual(pane_launch.read_strict(panes)[pane].get("pid"), owner)
+
     def test_private_codex_prompt_retry_keeps_the_scheduled_source(self) -> None:
         from scripts.hooks import pause_record
         from scripts.hooks.test_stop_direct_continue import SESSION, director_stop_fixture

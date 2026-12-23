@@ -19,6 +19,15 @@ With it, the dispatcher acts only when the staff row of the session is a live un
 A worker, a test member and a session with no staff row get no output and no state change.
 A worker launch sets `UNIT_TEAM_ROLE`, so the shell command stops before Python starts.
 A private Codex home registers the commands without the argument. There the dispatcher does not check the staff row first.
+`/new` or `/clear` gives a Codex pane a new thread. Before the staff row check, `codex_role_start` gives the row of the director that thread.
+`staff_session_identity.follow_codex_thread` makes the change only for the source `startup` or `clear`, and only with this proof:
+
+- The launch record of the pane names the staff row, the process and the start time of the process.
+- The nearest Codex process above the hook is that process. A `codex exec` that the director starts does not match.
+- `STAFF_ID` names the same row when the launch set it. If it names another row, the hook writes the reason to stderr and changes nothing.
+
+The change is only for a unit or a showrunner. `/resume` to another thread in the pane does not change the row.
+The other `SessionStart` handlers run at the same time and can read the row before the change.
 Document jobs use `codex_hooks.py job-tool <claude|codex>` for the PreToolUse check of their client family.
 The dispatcher reads stdin once and starts the matching hooks in table order.
 Each hook runs in a child process.
