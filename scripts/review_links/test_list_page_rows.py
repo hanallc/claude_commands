@@ -2111,14 +2111,19 @@ class ListPageTests(ListPageFixture):
                     remote_calls.append("apply")
                     outcome = staff.settle_priority_request(key, staff.ApplyPriorityRequest(MORTY.id, staff.TopItem(item.number)))
                     self.assertIs(outcome, staff.PriorityRequestOutcome.SAVED)
-                    raise staff.StaffUnreadable("The remote reply was lost.")
+                    if len(remote_calls) == 1:
+                        raise staff.StaffUnreadable("The remote reply was lost.")
+                    return outcome.value
                 remote_calls.append("resolve")
                 return staff.settle_priority_request(key, staff.RefuseUnappliedPriority.REQUEST).value
 
         with (patch.object(staff, "is_owner", return_value=False),
               patch.object(staff, "_remote", side_effect=remote_settle)):
+            with self.assertRaisesRegex(staff.StaffUnreadable, "The remote reply was lost"):
+                _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
+            # The page and the server repeat the same save.
             saved, _ = list_page.save_action(root, urlencode(fields), top_priority=list_page.TopPriority.SHOWN)
-        self.assertEqual(remote_calls, ["apply", "resolve"])
+        self.assertEqual(remote_calls, ["apply", "apply"])
         assert isinstance(saved, list_page.PriorityWordsDelivery)
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             list_page.deliver(saved)
