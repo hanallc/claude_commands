@@ -139,6 +139,8 @@ def copy_store(store: Store, target: Path) -> None:
     for current, folders, files in os.walk(store.path):
         place = PurePosixPath(Path(current).relative_to(store.path).as_posix())
         folders[:] = [name for name in folders if not store.leaves_out(place / name)]
+        # Copy Git refs before objects so a concurrent commit cannot leave a ref without its object.
+        folders.sort(key=lambda name: name == "objects")
         _make_folder(Path(current), target / place)
         # A link to a folder is in `folders`, and the walk does not go into it.
         links = [name for name in folders if (Path(current) / name).is_symlink()]

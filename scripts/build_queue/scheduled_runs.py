@@ -9,19 +9,19 @@ from concurrent.futures import Future
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial as bound
 import json
 import os
 import re
 from selectors import DefaultSelector, EVENT_READ
 import subprocess
-from threading import Thread
 from time import monotonic
 from typing import Literal, NotRequired, TypedDict, cast
 from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 
 from scripts.build_queue.scheduled_run_texts import TIMER_TEXT
-from scripts.lib import conf, machines
+from scripts.lib import background_read, conf, machines
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
 from scripts.production import land_runs, staff, list_records
@@ -478,16 +478,7 @@ class ScheduledRuns:
 
 def start_refresh(reader: ScheduledRuns, now: datetime) -> Future[Timeline]:
     """Read journal history without delaying the live memory feed."""
-    result: Future[Timeline] = Future()
-
-    def refresh() -> None:
-        try:
-            result.set_result(reader.refresh(now))
-        except Exception as error:
-            result.set_exception(error)
-
-    Thread(target=refresh, name="scheduled-runs-refresh", daemon=True).start()
-    return result
+    return background_read.start(bound(reader.refresh, now), "scheduled-runs-refresh")
 
 
 def journal_time(microseconds: int) -> str:

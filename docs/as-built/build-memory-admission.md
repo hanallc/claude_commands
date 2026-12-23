@@ -6,7 +6,7 @@ Build admission keeps CI and session builds within available memory on natedev.
 The target is a normal working day without an earlyoom kill.
 
 The queue counts each Cargo grant or live claim once against the four slots in `lanes.cargo-aws.cargo-liner`.
-Only cargo-liner merge tests can use these slots. The switch `enabled.cargo-aws` defaults to off.
+Only cargo-liner unit and merge tests can use these slots. The switch `enabled.cargo-aws` defaults to off.
 A full lane, a Spot price above 0.157 USD per hour or a missing verdict lets the next target take the step.
 The queue retains each pending claim until the worker ends and the ledger confirms cleanup.
 On 2026-10-04, 58 earlyoom SIGTERMs failed build steps and CI jobs.
@@ -1010,6 +1010,7 @@ Each provider evidence key includes the session, destination, scope, command pol
 Each background reader publishes immutable evidence through the service wake path.
 A reading that repeats the refusal before it, with only a new observation time, does not wake the loop.
 The next due pass reads it. A changed answer, an allowed host, a dispatch reading or a Mac Linux guest reading still wakes the loop at once.
+A natedev reading lives two `waiting_pass_seconds`, so it does not expire before the next reading arrives. Each pass also reads the natedev holds itself.
 An AWS availability reading keeps the last run history of its thread while the launch journal version and the rows in the run window stay the same.
 The loop takes no provider lock and performs no remote probe.
 Evidence expires after the existing waiting poll interval plus the target probe timeout.

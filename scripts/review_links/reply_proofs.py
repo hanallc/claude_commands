@@ -122,7 +122,12 @@ def _read(path: Path) -> NoteProof:
 
 
 def read(identity: NoteIdentity) -> NoteProof:
+    from scripts.production import record_store
+
     path = path_for(identity)
+    if (copy := record_store.view_store_path(path)) != path:
+        # The copy cannot change. A lock would write to the backup.
+        return _read(copy) if copy.exists() else NoteProof()
     if not path.exists():
         return NoteProof()
     with exclusive(path.with_suffix(".lock")):

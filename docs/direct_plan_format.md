@@ -217,6 +217,86 @@ Use `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py show --plan 
 
 ---
 
+## Found work
+
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py format` in the director's session.
+The owner's work source determines how to handle new work, even if the plan still uses phases.
+
+- `phased` means the owner still uses the existing next-items file and pending add-on list.
+  Follow `~/.claude/commands/unit/add_ons.md` until the owner moves.
+- `sequenced` means the owner has a queue map and uses the List.
+  Skip all instructions to use `NEXT_ITEMS_PATH` or `NEXT_ITEMS_PENDING`.
+  Do not write a `-next.md` file or an add-on list.
+
+### Ask nate about new work
+
+After the move, ask nate about each necessary result that the approved work does not cover.
+Include candidates from <ConsiderNextItems/> and proposals from the architect.
+Combine proposals for the same result. Keep repairs to the current work in its existing review process.
+
+1. Choose a distinct `--request` ID for each question on the item.
+   Combine the phase ID and a short word without spaces, for example `p6-export`.
+2. Ask the question on the item where you found the work.
+3. Keep the question ID that the command prints, for example `W2` on `L42`.
+4. Continue the current work. Do not create an item, add a result or start the proposed work before nate answers.
+
+After a stop, repeat the same command as the same asker with the same request ID and inputs.
+The List returns the original question. A different request ID creates a second question.
+
+For example, the director finds a missing export option while working on L42.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py found-work L42 \
+  --title "Export the filtered rows" \
+  --words "The table shows filtered rows. Export includes every row." \
+  --done-when "The exported file contains only the visible rows." \
+  --item-type Enhancement --recommend "queue: The current task covers only the table." \
+  --request p6-export
+```
+
+Use `Bug`, `Enhancement`, `Feature`, `Investigation` or `Task` for `--item-type`.
+Give `--recommend` one answer code followed by a colon and a reason.
+The question leaves the item in its current state. Nate's answer determines the action.
+
+| Answer | Code | Result |
+| --- | --- | --- |
+| Add it to this item | `add` | Do the work on this item. A Delivered item returns to Working. |
+| Deny it | `deny` | The question closes. The work stays unchanged. |
+| New item, work on now | `start` | The List creates and starts a related item. |
+| New item, add to queue | `queue` | The List creates a related item and puts it last in the owner's queue. |
+
+### Propose removal of planned work
+
+Ask a regular question on the item you propose to remove. Keep the planned work until nate answers.
+Only the owner or the producer of an item can ask on it, and the item needs an owner.
+If you cannot ask on that item, ask on your own item and name the target item in the words.
+Use the same request ID rule. Use `--work continues` when work can continue or `--work waits` when it must wait.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py question L53 \
+  --words "L42 now covers export. Should we remove the separate export task?" \
+  --work continues --request p6-remove-export
+```
+
+### Record a late showrunner answer
+
+If a showrunner answers an old add-on after the move, find its entry in the mapping file for that move.
+A late answer creates no item and starts no work.
+
+1. Record the answer in the mapping file. If the entry has a question, include the question ID.
+2. If you own the item that holds the question or the work, and it is not Delivered or Closed, also record the answer in its log.
+
+Only nate's answer decides a question. The log entry leaves the question unchanged.
+
+Use `update` to write the log entry. For example, the showrunner recommended the next run for W2 on L42.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/production/the_list.py update --id L42 \
+  --latest-status "The showrunner recommended the next run for W2 after the move."
+```
+
+---
+
 ## Forward-propagation <!-- shared rule; cited by /plan:phase_review and /plan:to_phased_plan -->
 
 **Propagate-Forward.** Whenever a phase is added, edited, or completed, the
