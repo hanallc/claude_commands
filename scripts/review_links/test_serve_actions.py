@@ -59,7 +59,7 @@ from scripts.feature_log import feature_log
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.statusline import rebuild_row
 from scripts.review_links.review_links_test_support import (
-    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, ReviewLinksServerFixture,
+    ROLE_COLOR_CONFIG, HttpReply, setUpModule as setUpModule, capture_sender, set_at_end, ReviewLinksServerFixture,
 )
 
 
@@ -3022,6 +3022,24 @@ const until=async(test,message)=>{
                     self.assertEqual(first.result(timeout=TEST_HANG_GUARD_SECS)[0], 403)
                     saved.assert_not_called()
 
+    def test_a_stored_form_repeats_only_with_a_checked_or_valid_token(self) -> None:
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Host": f"127.0.0.1:{self.port}",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+        for path, fields, module, save in (
+                (for_you_page.CLEAR_PATH, {"card": "release-go"}, for_you, "clear_card"),
+                (console_tune.PAGE_PATH, {"page": "aws", "key": "daily_limit", "value": "20"}, console_tune, "save")):
+            for token, checked in (("wrong", False), ("wrong", True), (self.server.new_item_token, False)):
+                with (self.subTest(path=path, token=token, checked=checked),
+                      patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+                      patch.object(for_you, "validate_clear_id"),
+                      patch.object(module, save, side_effect=ValueError("The save ended.")) as saved):
+                    held = self.server.send_holds.hold(path, headers, urlencode({**fields, "token": token}).encode(), 0,
+                                                       token_checked=checked)["hold"]
+                    result = self.server.send_holds.result(held, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(result, send_hold.HeldResponse), result
+                    refused = token == "wrong" and not checked
+                    self.assertEqual((result.status, saved.call_count), (403, 0) if refused else (400, 1), result.body)
+
     def test_for_you_review_index_updates_after_a_list_handoff(self) -> None:
         case = self.review_fixture(changes=1)
         keeper = case.prepare_list_handoff('C1')
@@ -5441,6 +5459,8 @@ const until=async(test,message)=>{
                     before = list_records.load(morty.id, item.id)
                     self.assertEqual(self.post(list_page.PAGE_PATH, urlencode({**fields, "token": "bad"}))[0], 400)
                     self.assertEqual(list_records.load(morty.id, item.id), before)
+                    # A refused save can end after its reply. The next save of the item then goes through a hold.
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                     sent.clear()
                     completed.clear()
                     code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
@@ -5473,20 +5493,10 @@ const until=async(test,message)=>{
             _ = list_page.submit(self.root, urlencode(fields))
             sent.clear()
             recovered = threading.Event()
-            recover = list_page.recover_pending
-            def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                                   stopping: Callable[[], bool]) -> None:
-                try:
-                    recover(ledger, send_notice=send_notice, stopping=stopping)
-                finally:
-                    recovered.set()
-            with patch.object(list_page, "recover_pending", side_effect=recover_and_finish):
-                restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-                try:
-                    self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-                    self.assertTrue(sent.is_set())
-                finally:
-                    restarted.server_close()
+            with (patch.object(list_page, "recover_pending", side_effect=set_at_end(list_page.recover_pending, recovered)),
+                  self.restarted_server()):
+                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(sent.is_set())
 
     def test_not_fixed_replay_defers_code_restart_until_delivery_finishes(self) -> None:
         _ = self.enterContext(patch.object(self.server, "service_actions"))

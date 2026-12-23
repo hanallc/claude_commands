@@ -35,7 +35,9 @@ from scripts.review_links import (
 )
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.review_links.review_links_test_support import setUpModule as setUpModule, ReviewLinksServerFixture
+from scripts.review_links.review_links_test_support import (
+    setUpModule as setUpModule, set_at_end, ReviewLinksServerFixture,
+)
 
 AUTHORITY_SNAPSHOT_READ = staff.snapshot
 
@@ -711,19 +713,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         finished = threading.Event()
         recover = list_page.recover_pending
 
-        def finish_recovery(ledger: Path, *, send_notice: Callable[[list_page.ListFeedbackDelivery], object],
-                            stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, send_notice=send_notice, stopping=stopping)
-            finally:
-                finished.set()
-
         with (patch.object(change_page, "send_to_staff", return_value=None) as send,
               patch.object(change_page, "alert_delivery_failures") as alert,
               patch.object(the_list, "park", side_effect=AssertionError("Park repeated")),
               patch.object(the_list, "give_go", side_effect=AssertionError("Go repeated")),
-              patch.object(list_page, "recover_pending", side_effect=finish_recovery),
-              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted):
+              patch.object(list_page, "recover_pending", side_effect=set_at_end(recover, finished)),
+              self.restarted_server() as restarted):
             self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(restarted.store_folder, self.root)
             list_page.recover_goes(self.root)
@@ -765,12 +760,29 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(go_ledger.read(self.root, entry.stem)["client"], client)
                 self.assertFalse(list_records.load(morty.id, item.id).asks[0].is_open)
 
+    def check_held_go_failure(self, body: str, reason: str) -> None:
+        failures: list[send_hold.HeldResponse] = []
+        defer = send_hold.DirectSave.defer_reply
+
+        def record(save: send_hold.DirectSave, response: send_hold.HeldResponse) -> bool:
+            failures.append(response)
+            return defer(save, response)
+
+        with (patch.object(send_hold.DirectSave, "defer_reply", record),
+              patch.object(send_hold, "result_wait", return_value=0)):
+            code, marker, reply = self.held_http("POST", go_ledger.GO_PATH, body.encode(),
+                                                headers={"Content-Type": "application/x-www-form-urlencoded"})
+        failure, = failures
+        self.assertEqual((failure.status, json.loads(failure.body)), (503, {"reason": reason}))
+        self.assertEqual((code, marker), (202, "held"), reply)
+        self.assertIn(reply["hold"], self.server.send_holds.open_saves())
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+
     def test_list_go_removes_the_ledger_record_when_the_list_save_fails(self) -> None:
         morty, _unit, item, _ask, body = self.go_fixture()
         with (patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")),
               patch.object(change_page, "send_to_staff") as delivery):
-            code, reply = self.post(go_ledger.GO_PATH, body)
-        self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]), (503, "The Go could not be saved. Try again."))
+            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
         delivery.assert_not_called()
         self.assertEqual(self.go_ledger_records(), [])
         self.assertEqual(list_records.load(morty.id, item.id), item)
@@ -786,10 +798,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             return load(keeper, identity)
         with (patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")),
               patch.object(list_records, "load", side_effect=load_fails_after_the_click_read)):
-            code, reply, _delivery = self.post_go(body)
-        self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]), (503, "The Go could not be saved. Try again."))
-        # The server stops before it repeats the failed Go, so only the next start reads the record.
-        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
+        # An older server stored no save beside this record, so the next start has only the record.
+        shutil.rmtree(self.root / send_hold.HOLD_FOLDER)
         kept, = self.go_ledger_records()
         self.assertTrue(load(morty.id, item.id).asks[0].is_open)
         self.assertEqual(go_ledger.check(self.root, kept.stem, unit.id),
@@ -800,6 +811,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.restart_and_recover_goes(), [])
         self.assertEqual(self.go_ledger_records(), [])
         self.assertEqual(load(morty.id, item.id).asks, (ask,))
+
+    def test_server_start_finishes_a_stored_go_one_time(self) -> None:
+        morty, unit, item, _ask, body = self.go_fixture()
+        with patch.object(the_list, "give_go", side_effect=OSError("The disk is full.")):
+            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
+        self.assertTrue(list_records.load(morty.id, item.id).asks[0].is_open)
+        self.assertEqual(sorted(self.restart_and_recover_goes()), sorted([unit.id, morty.id]))
+        entry, = self.go_ledger_records()
+        given = list_records.load(morty.id, item.id).asks[0]
+        self.assertEqual((given.is_open, given.go_id), (False, entry.stem))
+        self.assertEqual(self.restart_and_recover_goes(), [])
 
     def test_list_go_logs_a_failed_send_once_and_server_start_sends_only_unsent(self) -> None:
         morty, unit, item, _ask, body = self.go_fixture()
@@ -866,9 +888,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                  why="It needs nate.", config=False, requester=morty.id, source="morty")
         token = list_page.signed_token(list_page.form_secret(self.root), morty.id, item.id, go_ledger.token_prefix(other.ask_id))
         body = urlencode({"keeper": morty.id, "id": item.id, "ask": other.ask_id, "token": token, "page": "page"})
-        with patch.object(the_list, "_save", side_effect=atomic_file.AtomicDurabilityUnconfirmed("The write failed.")):
-            code, _reply, delivery = self.post_go(body)
-        self.assertEqual(code, 503)
+        with (patch.object(the_list, "_save", side_effect=atomic_file.AtomicDurabilityUnconfirmed("The write failed.")),
+              patch.object(change_page, "send_to_staff") as delivery):
+            self.check_held_go_failure(body, "The Go could not be saved. Try again.")
         delivery.assert_not_called()
         self.assertEqual(self.go_ledger_records(), [entry])
         self.assertTrue(list_records.load(morty.id, item.id).asks[1].is_open)
@@ -888,10 +910,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 raise OSError("The read failed.")
             return load(keeper, identity)
         with (patch.object(the_list, "_save", side_effect=save_then_fail),
-              patch.object(list_records, "load", side_effect=load_fails_after_save)):
-            code, reply, delivery = self.post_go(body)
-        self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]),
-                         (503, "The Go is saved. The server sends it again until it arrives."))
+              patch.object(list_records, "load", side_effect=load_fails_after_save),
+              patch.object(change_page, "send_to_staff") as delivery):
+            self.check_held_go_failure(body, "The Go is saved. The server sends it again until it arrives.")
         delivery.assert_not_called()
         entry, = self.go_ledger_records()
         closed = list_records.load(morty.id, item.id).asks[0]

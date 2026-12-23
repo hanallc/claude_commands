@@ -657,8 +657,8 @@ class QuestionId(str):
         return cls(value) if isinstance(value, str) and re.fullmatch(cls.pattern, value) else None
 
 
-NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "P",
-                    SubmissionKind.INVESTIGATION: "I", SubmissionKind.BUG: "I"}
+NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "[PL]",
+                    SubmissionKind.INVESTIGATION: "[IL]", SubmissionKind.BUG: "[IL]"}
 
 
 def submission_key(kind: SubmissionKind, owner: staff.StaffId, identity: str, request_id: str) -> str:
@@ -2447,9 +2447,9 @@ function bindDraft(dialog, fresh = false) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
   const route = newItemEndpoint();
-  const response = await (hold ? heldFetch(route, {...options, holdRequestId, allowUndo, filedReceipt: listFilingReceipt,
-                                           requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver)
-                               : fetch(route, options));
+  const send = hold ? {...options, holdRequestId, allowUndo, filedReceipt: listFilingReceipt,
+                       requestTimeoutSeconds: limits.requestTimeoutSeconds} : {...options, allowUndo:false};
+  const response = await (window.heldFetch ? window.heldFetch(route, send, receiver) : fetch(route, options));
   return responseData(response, 'Could not send this item.');
  }
 

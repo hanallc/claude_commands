@@ -39,7 +39,7 @@ UNLOCK_REFRESH_PROBE = b"""<script>
    }
    if(options?.method==='POST'){
     const choice=new URLSearchParams(options.body).get('value');
-    return {ok:true,json:async()=>({state:'saved',live_value:choice})};
+    return Response.json({state:'saved',live_value:choice});
    }
    return {ok:true,json:async()=>({token:'fixture-token'})};
   };

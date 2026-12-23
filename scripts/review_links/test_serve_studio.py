@@ -1021,7 +1021,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                               ("edit-description", json.dumps(["", "The top row."])), ("add-tag", "red"),
                               ("park", ""), ("read", ""), ("top", "Start here."), ("remove", ""),
                               ("delivered-seen", ""), ("exception", "Check the form."), ("no ID", "Check again.")):
-            with self.subTest(action=action), capture_sender("send_to_staff"):
+            with self.subTest(action=action), capture_sender("send_to_staff") as sent:
                 item = the_list.add(keeper.id, "The menu", owner=keeper.id, source="nate",
                                     changes={"state": list_records.ItemState.WORKING})
                 if action == "delivered-seen":
@@ -1037,12 +1037,21 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                                       action="tell" if action in ("exception", "no ID") else action,
                                       until="2099-12-02" if action == "park" else "")).encode()
                 if action == "no ID":
-                    with patch.object(list_records, "load", side_effect=OSError("The item is unavailable.")):
-                        status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body,
+                    with (patch.object(list_records, "load", side_effect=OSError("The item is unavailable.")),
+                          patch.object(send_hold, "result_wait", return_value=0)):
+                        status, marker, reply = self.held_http("POST", studio_page.PAGE_PATH, body,
                             headers={"Content-Type": "application/x-www-form-urlencoded"})
-                    self.assertEqual(status, 503, reply)
-                    self.assertEqual(self.server.send_holds.active_bodies(studio_page.PAGE_PATH), ())
-                    self.assertEqual(list_records.load(keeper.id, item.id), item)
+                    self.assertEqual((status, marker), (202, "held"), reply)
+                    hold = reply["hold"]
+                    assert isinstance(hold, str)
+                    result = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(result, send_hold.HeldResponse), result
+                    self.assertEqual(result.status, 200, result.body)
+                    saved = list_records.load(keeper.id, item.id)
+                    self.assertEqual([note.words for note in the_list.feedback_requests(saved).values()], [words])
+                    sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                    sent.assert_called_once()
+                    self.assertIn(words, cast(str, sent.call_args.args[2]))
                     continue
                 self.repeat_direct_save(studio_page.PAGE_PATH, body, crash=action == "exception",
                                         attempt=uuid4().hex if action == "read" else "")
@@ -1061,6 +1070,78 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                     self.assertNotEqual(saved.parked_until, item.parked_until)
                 elif action != "read":
                     self.assertNotEqual(saved, item)
+
+    def test_queued_read_keeps_its_attempt_until_replay(self) -> None:
+        keeper = self.configure_list_keeper()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\npage_request_timeout_seconds=1\n")
+        holds = self.server.send_holds
+        attempts = self.server.review_attempts
+        whole = conf.ConfigRead.whole
+
+        def unavailable(settings: conf.ConfigRead, key: str) -> int:
+            if key == "page_request_timeout_seconds":
+                raise conf.Unusable("The page timeout is unavailable.")
+            return whole(settings, key)
+
+        for fault in ("none", "receipt", "timeout"):
+            with self.subTest(fault=fault):
+                item = the_list.add(keeper.id, "Check the menu", owner=keeper.id, source="nate", changes={})
+                fields = list_page.signed_tag_request(self.root, keeper.id, item.id)
+                body = urlencode(dict(keeper=keeper.id, id=item.id, **fields, action="read", words="", until="")).encode()
+                key, attempt = send_hold.new_hold_id(), uuid4().hex
+                headers = {send_hold.REQUEST_HEADER: key, review_page.SAVE_ATTEMPT_HEADER: attempt,
+                           send_hold.HOLD_HEADER: "1", "Content-Type": "application/x-www-form-urlencoded"}
+                with holds.direct(studio_page.PAGE_PATH, {}, body, send_hold.new_hold_id()) as first, ExitStack() as stack:
+                    assert isinstance(first, send_hold.DirectSave)
+                    first.result = send_hold.HeldResponse(200, "application/json", b"{}")
+                    if fault == "receipt":
+                        _ = stack.enter_context(patch.object(attempts, "_write", side_effect=OSError("No space.")))
+                    if fault == "timeout":
+                        _ = stack.enter_context(patch.object(conf.ConfigRead, "whole", unavailable))
+                    status, marker, reply = self.held_http("POST", studio_page.PAGE_PATH, body, headers=headers)
+                    self.assertEqual((status, marker, reply.get("hold")), (202, "held", key), reply)
+                    self.assertIs(attempts.outcome(attempt, self.server.delivery_status), serve.ReviewSaveAttemptState.PENDING)
+                    self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 202)
+                result = holds.result(key, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(result, send_hold.HeldResponse), result
+                self.assertEqual(result.status, 200, result.body)
+                self.assertEqual(attempts.outcome(attempt, self.server.delivery_status), serve.SavedReviewAttempt(True, key))
+
+    def test_queued_card_status_does_not_refuse_replay(self) -> None:
+        attempts = self.server.review_attempts
+        key, attempt = send_hold.new_hold_id(), uuid4().hex
+        attempts.link_direct(attempt, key, first=False)
+        self.assertIs(attempts.outcome(attempt, self.server.delivery_status), serve.ReviewSaveAttemptState.PENDING)
+        with attempts.processing(attempt, from_hold=True) as admission:
+            self.assertIs(admission, serve.ReviewSaveAdmission.ACCEPTED)
+            self.assertEqual(attempts.start_save(attempt), key)
+
+    def test_direct_save_sends_one_reply_when_the_handler_then_fails(self) -> None:
+        keeper = self.configure_list_keeper()
+        self.server.verified_tailscale_address = self.server.bound_address
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        item = the_list.add(keeper.id, "Check the page", owner=keeper.id, source="nate", changes={})
+        fields = list_page.signed_tag_request(self.root, keeper.id, item.id)
+        body = urlencode(dict(keeper=keeper.id, id=item.id, **fields, action="add-tag", words="red", until="")).encode()
+        post = serve.ReviewLinksHandler.list_post
+
+        def fail_after_reply(handler: serve.ReviewLinksHandler, received: bytes | None = None) -> None:
+            post(handler, received)
+            raise ValueError("The reply already started.")
+
+        host = f"127.0.0.1:{self.port}"
+        request = (f"POST {studio_page.PAGE_PATH} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\n"
+                   f"{send_hold.HOLD_HEADER}: 1\r\n{send_hold.REQUEST_HEADER}: {send_hold.new_hold_id()}\r\n"
+                   f"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(body)}\r\n\r\n")
+        with (patch.object(serve.ReviewLinksHandler, "list_post", fail_after_reply),
+              socket.create_connection(("127.0.0.1", self.port), timeout=TEST_HANG_GUARD_SECS) as client,
+              client.makefile("rb") as replies):
+            client.sendall(request.encode() + body)
+            response = replies.read()
+        self.assertEqual(response.count(b"HTTP/1."), 1, response)
+        self.assertIn(b" 200 ", response.splitlines()[0])
+        self.assertEqual(list_records.load(keeper.id, item.id).tags, (list_records.Tag("red"),))
 
     def test_direct_go_retries_with_the_same_words(self) -> None:
         keeper, unit, item, ask, body = self.go_fixture()
@@ -1141,7 +1222,9 @@ changes.observe(document.body,{childList:true,subtree:true,characterData:true});
         with capture_sender("send_to_staff") as sent, patch.object(send_hold, "result_wait", return_value=0.1):
             with patch.object(list_records, "load", side_effect=OSError("The item is unavailable.")):
                 self.assertEqual(evaluate("watchPost(()=>pressAction('tell'))"), [202, "held"])
-                _ = evaluate("pressAction('tell')")
+                self.assertTrue(evaluate("""
+recordDetails(titleRow()).querySelector('[data-feedback-form] [value="tell"]').disabled
+"""))
             self.assertEqual(evaluate("""
 titleWait(()=>recordDetails(titleRow())?.textContent.includes('Check the page.')).then(()=>{
  changes.disconnect();
@@ -1359,7 +1442,8 @@ titleWait(()=>document.querySelector('[aria-label="Undo title change"]')).then((
     def test_a_held_tag_edit_shows_only_the_server_reason(self) -> None:
         probe = """<template id="list-value-picker"></template><script>
 const submit=fetch.bind(window);
-const heldFetch={newId:()=> 'a'.repeat(24)};
+const heldFetch={newId:()=> 'a'.repeat(24),resume:async()=>Response.json({state:'saved',detail_unavailable:true})};
+const listRequestSeconds=()=>5,activeListCard=()=>null,tableView={preserveRecordRowTop:draw=>draw(),apply:()=>{}};
 window.onerror=message=>submit('/results',{method:'POST',body:JSON.stringify([message])});
 </script><script>
 const content=document, rowIn=()=>null, recordDetails=()=>null, listRequestSignal=()=>undefined;
@@ -1368,10 +1452,22 @@ const key='keeper/L1', edit={action:'add-tag',words:'red'};
 tagRequests.set(key,{request:'request',token:'token'});
 tagSaves.set(key,{edits:[edit]});
 window.fetch=async ()=>Response.json({hold:'a'.repeat(24),reason:REASON},{status:202});
-saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JSON.stringify([tagErrors.get(key)])}));
+(async()=>{
+ await saveListTag(key,edit,{},false);
+ const reason=tagErrors.get(key);
+ tagErrors.clear();
+ let reads=0;
+ window.fetch=async(url,options)=>{
+  if(options.method==='POST') return Response.json({hold:'a'.repeat(24)},{status:202,headers:{'X-Send-Hold':'held'}});
+  if(new URL(url,location.href).searchParams.get('item-state')==='L1') reads++;
+  return Response.json({tags:['red']});
+ };
+ const saved=await saveListTag(key,edit,{},false);
+ await submit('/results',{method:'POST',body:JSON.stringify([reason,saved,reads,tagErrors.has(key)])});
+})().catch(error=>submit('/results',{method:'POST',body:JSON.stringify([String(error)])}));
 </script>"""
         self.assertEqual(firefox_probe_results(probe.replace("REASON", json.dumps(serve.LIST_STOP_WAIT)).encode()),
-                         [[serve.LIST_STOP_WAIT]])
+                         [[serve.LIST_STOP_WAIT, True, 1, False]])
 
     def test_a_direct_save_in_a_list_stop_applies_one_time_after_a_restart(self) -> None:
         self.server.verified_tailscale_address = "127.0.0.1"

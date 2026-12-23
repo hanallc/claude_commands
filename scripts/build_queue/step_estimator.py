@@ -456,7 +456,7 @@ def full_history_peak(repository: RepositoryIdentity, step: str, host: str, now:
     peaks: list[int] = []
     if repository.legacy_name:
         try:
-            with step_index(file_marks.index_path_in(root)) as (connection, columns):
+            with step_index(file_marks.read_path_in(root)) as (connection, columns):
                 argv_column = "argv" if "argv" in columns else "NULL"
                 compile_clause = " AND crates_compiled > 0" if "crates_compiled" in columns else ""
                 indexed = cast(list[tuple[int, str | None]], connection.execute(
@@ -561,7 +561,7 @@ def compiling_history(history: EstimateHistory, *, include_build_arguments: bool
     """Join the requested steps once and exclude only known zero-compile peaks."""
     call_ids = tuple({call_id for step in history.steps for item in history.rows.get(step, [])
                       if isinstance(call_id := item.get("call_id"), str) and call_id})
-    evidence = index_step_evidence(file_marks.index_path_in(history.root), history.host,
+    evidence = index_step_evidence(file_marks.read_path_in(history.root), history.host,
                                    history.steps, call_ids, history.now,
                                    include_build_arguments=include_build_arguments)
     peaks: dict[str, list[tuple[dict[str, object], StepEvidence]]] = {step: [] for step in history.steps}
@@ -750,7 +750,7 @@ def filtered_history_peak(repository: RepositoryIdentity, step: str, host: str, 
     indexed_exact: list[int] = []
     if repository.legacy_name or step == "nextest":
         try:
-            with step_index(file_marks.index_path_in(root)) as (connection, columns):
+            with step_index(file_marks.read_path_in(root)) as (connection, columns):
                 argv_column = "argv" if "argv" in columns else "NULL"
                 compile_clause = " AND crates_compiled > 0" if "crates_compiled" in columns else ""
                 repository_clause = "repo = ? AND repo != ''"

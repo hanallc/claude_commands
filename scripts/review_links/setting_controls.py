@@ -165,7 +165,9 @@ async function requestSettingSave(fields,undoText=''){
  const {token,reason}=await tokenResponse.json();
  if(!tokenResponse.ok || typeof token!=='string' || !token) throw new Error(reason || 'The Go token is not available.');
  const request={method:'POST',body:new URLSearchParams({...fields,token})};
- const response=await (undoText ? heldFetch(path,{...request,undoText},null) : fetch(path,request));
+ const response=await (window.heldFetch
+  ? window.heldFetch(path,{...request,undoText,allowUndo:Boolean(undoText)},null)
+  : fetch(path,request));
  return {response,result:await response.json()};
 }
 '''

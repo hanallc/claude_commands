@@ -261,8 +261,22 @@ user's next rebuild. No code change is needed when scopes expose `io.stat`.
 The index stores `steps.scope_resources` and the `samples` columns `slices`, `filesystem`, `jobserver` and `zram` as JSON text.
 A schema change rebuilds the derived index from immutable source logs; old rows have no
 current-use reading. The rebuild writes `<index name>.building` under its own lock,
-`<index name>.build-lock`, and commits each JSON lines file alone. It holds no `index.lock`,
-so updates of the older schema do not wait. It moves the file to the index name only when it is complete. Worktree verification uses a scratch `BUILDLOG_DIR`,
+`<index name>.build-lock`. It holds no `index.lock`, so updates of the older schema do not wait.
+The file has no write-ahead log during the rebuild, so the rebuild needs no more disk than the new index.
+The rebuild moves the file to the index name only when it is complete. A stopped rebuild starts again
+from the first line at the next `index.update()`, which removes the unfinished file.
+
+On natedev, only `buildlog hourly` and `buildlog reindex` build a missing index. Until it is complete,
+each reader uses the newest older complete index (`index.read_path_in`). A command prints one line on
+stderr with the time of the older rows (`index.refresh`). With no complete index, the command prints
+"The build log index is not ready. The hourly service makes it." and exits 1. A gate reader needs an
+index with the same gate tables. With none, it has no history and prints nothing.
+Another machine has no hourly service, so a reader builds its index. A reader also builds the index of
+a scratch `BUILDLOG_DIR` on natedev. `buildlog reindex` removes the current index first, so readers
+have no index until it ends, unless an older one exists.
+A new build removes the unfinished file of each stopped build of another schema.
+
+Worktree verification uses a scratch `BUILDLOG_DIR`,
 never the live index that the installed copy uses: `index.open_for_update`
 deletes an index of another schema version.
 

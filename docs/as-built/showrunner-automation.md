@@ -134,7 +134,7 @@ The command skips completed steps.
 6. Record `added <unit> (<mode>), worktree <path>` in the log.
    The command prints `<unit> started: herdr session attach <name>`.
 
-- **`--code-mode`** starts the unit in Code Mode. The launch sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, passes `-n <name>` with no `--remote-control`, and skips the wait for `/remote-control is active`. The staff row records `code_mode`, so `agents restart` and `restart.py` leave the unit alone. Without the option, the launch does not change.
+- **`--code-mode`** starts the unit in Code Mode. The launch sets `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`, passes `-n <name> --remote-control <name>`, and waits for `/remote-control is active`. The staff row records `code_mode`, so each restart keeps Code Mode and Remote Control. Without the option, a new Claude session uses the `unit` row of `[code_mode]` in `config/models.conf`. A new showrunner uses the `showrunner` row.
  A new unit takes its test status from the parent showrunner.
  The launcher uses the configured units account for a live unit and the saved test route for a test unit.
  Resumes use the pane launch's account when available and the configured units account otherwise.
@@ -1138,16 +1138,21 @@ The command resolves the caller's staff row from its current session.
 A caller without a staff row receives one refusal line.
 Units, showrunners, producers, and workers can own records.
 
-Records use `<SHOWRUNNER_STATE_DIR>/<owner staff id>/investigations/I<n>.md`.
-The default root is `~/.local/state/showrunner`.
-Each owner has its own number sequence.
-A file lock protects number selection and state changes.
-Number selection uses existing record filenames, including invalid records, so filing preserves their contents.
-Atomic replacement keeps each record complete.
+The investigation route selects the record and the number that `investigation.py file` prints.
+The default root for `SHOWRUNNER_STATE_DIR` is `~/.local/state/showrunner`.
 
-Frontmatter stores the id, fixed owner id, title, state, and filed, answered, and read times.
-The body contains the question and an `## Answer` section.
-A question length field preserves text that contains an Answer heading.
+- With `source`, the command prints `I<n>`. All owners share the investigation number sequence.
+  The record path is `<SHOWRUNNER_STATE_DIR>/<owner staff id>/investigations/I<n>.md`.
+  A file lock protects number selection and state changes.
+  Number selection preserves existing files, including invalid records.
+  Atomic replacement keeps each record complete.
+  The header stores the ID, fixed owner ID, title, state, and filing, answer and read times.
+  The body contains the question and an `## Answer` section.
+  A question length field preserves text that contains an Answer heading.
+- With `moved`, the command prints `L<n>`. The List item holds the investigation.
+  Its report key is `investigation/<owner staff id>/L<n>`.
+  The command uses only the List number sequence.
+
 The states are `open`, `answer ready` and `read`.
 Review maps them to Waiting, For you and Done.
 Ask question returns an answered investigation to Waiting and preserves its previous answer in the log.
@@ -1159,9 +1164,9 @@ An exact repeat of an answer-ready or read operation changes nothing.
 Other state changes receive one refusal line.
 
 1. File an investigation with `investigation.py file --title "<one line>" --question "<full question>" --waiting-why "<reason>"`.
-2. Save its answer with `investigation.py answer --id I<n> --text "<answer>"`.
+2. For an `I<n>` record, save its answer with `investigation.py answer --id I<n> --text "<answer>"`.
    The Console text check runs before the answer is saved. The review log records any model outage.
-3. Mark its answer read with `investigation.py read --id I<n>`.
+3. For an `I<n>` record, mark its answer read with `investigation.py read --id I<n>`.
 4. List waiting investigations with `investigation.py list`.
 5. Include read investigations with `investigation.py list --all`.
 6. Remove an entry from Review with `investigation.py remove --id I<n>`. Use `--owner <staff ID>` for an entry that a descendant owns.

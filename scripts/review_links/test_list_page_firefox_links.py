@@ -150,14 +150,17 @@ class ListPageFirefoxTests(ListPageFixture):
   const view=frame.contentWindow,card=frame.contentDocument,form=card.querySelector('[data-review-form]');
   const toast=()=>top.document.querySelector('[data-send-undo]');
   const hold='a'.repeat(24);
+  let status=400;
   view.fetch=async(url)=>{
    if(url.endsWith('/undo')) return view.Response.json({outcome:'undone'});
-   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status:400});
+   if(url.endsWith('/'+hold)) return view.Response.json({reason:'The test save failed.'},{status});
    return view.Response.json({hold,seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
   };
   const words='Keep these words.';
   form.elements.feedback.value=words;
-  for(const undo of [true,false]){
+  for(const outcome of [200,400,503]){
+   status=outcome;
+   const undo=outcome===200;
    form.requestSubmit(form.querySelector('[value="feedback"]'));
    await until(top.document.body,toast);
    link.click();
@@ -169,7 +172,8 @@ class ListPageFirefoxTests(ListPageFixture):
    check(dialog.querySelector('iframe:not([hidden])')===frame && frame.contentDocument===card,
     'The original form returns.');
    check(form.elements.feedback.value===words,'The original words remain.');
-   const message=undo ? 'Undone. Edit and send again.' : 'Not saved: The test save failed.';
+   const message=undo ? 'Undone. Edit and send again.' :
+    status===503 ? 'Not saved: The save outcome is not known yet.' : 'Not saved: The test save failed.';
    check(card.querySelector('[data-review-card-notice]').textContent===message,'The form shows the result.');
   }
  }catch(error){failures.push(String(error));}
@@ -809,6 +813,20 @@ async function inspect(){
   await changed(dialog,()=>dialog.open && !close.disabled,'the refusal reopens the card');
   check(status()==='Not saved: The test save failed.','The failure remains visible.');
   check(sendReads===1 && formInCard().elements.feedback.value===words,'Failure restores the card and its words.');
+  const refusedFetch=cardWin.fetch;
+  cardWin.fetch=async(url,options)=>{
+   if(url===hold) return cardWin.Response.json({reason:'The test save failed.'},{status:503});
+   if(url===cardWin.location.pathname && options?.method==='POST')
+    return cardWin.Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
+   return refusedFetch(url,options);
+  };
+  submit('feedback');
+  await changed(document.body,()=>toast()?.querySelector('button'),'the next Review Undo toast shows');
+  toast().getAnimations()[0].finish();
+  await changed(dialog,()=>dialog.open && !close.disabled,'the uncertain save reopens the card');
+  check(status()==='Not saved: The save outcome is not known yet.' && formInCard().elements.feedback.value===words,
+        'An unknown reply keeps the draft and reports the unknown outcome.');
+  cardWin.fetch=refusedFetch;
   await checkReviewCardConflict(card,'short',check,advance);
   delayRefresh=true;
  }

@@ -21,10 +21,11 @@ from datetime import UTC, datetime, time
 from enum import Enum, IntEnum, StrEnum
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, BinaryIO, Literal, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from scripts.list_stop.admission import admitted
+from scripts.list_stop.admission import admitted, is_stopped
 from scripts.production import list_records, list_settings
 from scripts.agents import catch_up, staff_record
 from scripts.lib import atomic_file, conf, main_publish, prompt_ledger, ssh_command, transcripts
@@ -47,7 +48,8 @@ SOURCE = "nate via /new_item"
 OPTIONS_TARGET = f"{review_page.NEW_ITEM_PATH}?page=list"
 FORM = "/new_item <type> <assignee> <description> [extra, such as a time]"
 RESEND_FORM = "new_item.py resend-reply <item-id>"
-MAY_BE_FILED = "The item may be filed. Check the List before a retry."
+MAY_BE_FILED = "The result is not known. You can safely run the same command again: it files the item only one time."
+SAVE_REPEATS = "The console server has the item and repeats the save until the List has it. Do not send the item again."
 
 
 class ItemType(StrEnum):
@@ -423,9 +425,14 @@ def exchange(address: for_you.ConsoleAddress, method: Literal["GET", "POST"], ta
 
 
 def _held_result(address: for_you.ConsoleAddress, hold: str) -> ServerReply:
-    """Read the result of a send that the server holds, for example in a List stop. Each read waits on the server."""
+    """Read the result of a send that the server holds. Each read waits on the server.
+
+    A List stop has no time limit here. A save that failed repeats on the server, so the command ends after the page limit.
+    """
     print("The console server holds the send until it can apply it. This command waits for the result.",
           file=sys.stderr)
+    limit = conf.read_or_repository("review_links").whole("page_request_timeout_seconds")
+    end = monotonic() + limit
     while True:
         try:
             reply = exchange(address, "GET", f"{send_hold.HOLD_PATH}/{hold}")
@@ -433,6 +440,10 @@ def _held_result(address: for_you.ConsoleAddress, hold: str) -> ServerReply:
             raise _unavailable(str(error), sent=True) from error
         if reply.status != 202:
             return reply
+        if is_stopped():
+            end = monotonic() + limit
+        elif monotonic() >= end:
+            return ServerReply(202, {"error": SAVE_REPEATS})
 
 
 def _server_error(reply: ServerReply) -> str:
@@ -749,7 +760,7 @@ def post_item(address: for_you.ConsoleAddress, options: Options, item_type: Item
             if filed := _filed_reply(draft):
                 return filed
             raise
-        return (_filed_reply(draft) or reply) if reply.status == 503 else reply
+        return (_filed_reply(draft) or reply) if reply.status in (202, 503) else reply
 
     try:
         reply = send(options)
@@ -1141,7 +1152,8 @@ class ResendArguments(argparse.Namespace):
 def resend_reply(arguments: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="new_item.py resend-reply",
                                      description="Send the reply command of a waiting item to its current owner.",
-                                     epilog="The command refuses closed items and unknown IDs.")
+                                     epilog="The command refuses completed requests and unknown IDs. "
+                                     + "It sends the waiting old form of a moved proposal, also when its item is Closed.")
     _ = parser.add_argument("item", help="the native item ID or full submission key")
     args = parser.parse_args(arguments, namespace=ResendArguments())
     try:

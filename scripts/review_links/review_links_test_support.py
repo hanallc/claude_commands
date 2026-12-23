@@ -330,6 +330,16 @@ class HandlerCalls:
             return self._changed.wait_for(lambda: self._running == 0, TEST_HANG_GUARD_SECS)
 
 
+def set_at_end[**P, R](call: Callable[P, R], ended: threading.Event) -> Callable[P, R]:
+    """Set the event when the real call ends, so a wrong call fails at once and no test waits for it."""
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return call(*args, **kwargs)
+        finally:
+            ended.set()
+    return run
+
+
 class FailedHoldDelivery(NamedTuple):
     """Keep one failed delivery that two attempts on one Undo hold share."""
 
@@ -369,6 +379,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.go_posts: HandlerCalls = HandlerCalls()
         self.held_replies: HandlerCalls = HandlerCalls()
         self.new_item_deliveries: list[threading.Thread] = []
+        self.held_new_items: dict[bytes, str] = {}
 
     @property
     def server(self) -> serve.ReviewLinksServer:
@@ -486,6 +497,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         go_posts = self.go_posts
         held_replies = self.held_replies
         self.new_item_deliveries.clear()
+        self.held_new_items.clear()
         start_delivery = server.start_new_item_delivery
 
         def track_delivery(deliver: Callable[[], object], *,
@@ -637,6 +649,67 @@ class ReviewLinksServerFixture(unittest.TestCase):
             if finished:
                 self.finish_new_item_posts()
 
+    def failed_new_item(self, body: bytes) -> HttpReply:
+        """Send an item that the server cannot save now. Return the failure that the server keeps from the page.
+
+        The page gets "held". The save waits for repeat_new_item, so a test can read the state between the two.
+        """
+        holds = self.server.send_holds
+        failures: list[send_hold.HeldResponse] = []
+        defer = send_hold.DirectSave.defer_reply
+
+        def record(save: send_hold.DirectSave, response: send_hold.HeldResponse) -> bool:
+            failures.append(response)
+            return defer(save, response)
+
+        with patch.object(send_hold.DirectSave, "defer_reply", record), self.new_item_repeats_wait():
+            status, header, held = self.held_http("POST", review_page.NEW_ITEM_PATH, body)
+        self.assertEqual((status, header, set(held)), (202, "held", {"hold", "seconds"}))
+        hold = str(held["hold"])
+        self.assertIn(hold, holds.open_saves())
+        self.held_new_items[body] = hold
+        failure, = failures
+        return HttpReply(failure.status, failure.content_type, failure.body)
+
+    def repeat_new_item(self, body: bytes) -> HttpReply:
+        """Let the server repeat the kept save of failed_new_item one time, and return the answer of that repeat."""
+        holds = self.server.send_holds
+        hold = self.held_new_items[body]
+        answers: list[send_hold.HoldReplayOutcome] = []
+        repeated = threading.Event()
+        replay = holds._replay  # pyright: ignore[reportPrivateUsage]
+        finish = holds._finish_release  # pyright: ignore[reportPrivateUsage]
+
+        def record(path: str, headers: Mapping[str, str], data: bytes) -> send_hold.HoldReplayOutcome:
+            answers.append(replay(path, headers, data))
+            return answers[-1]
+
+        def finish_and_report(key: str) -> None:
+            finish(key)
+            if key == hold:
+                repeated.set()
+
+        with (patch.object(holds, "_replay", record), patch.object(holds, "_finish_release", finish_and_report),
+              self.new_item_repeats_wait()):
+            self.assertTrue(holds.send_now(hold))
+            self.assertTrue(repeated.wait(TEST_HANG_GUARD_SECS), "The server did not repeat the save.")
+        self.finish_new_item_posts()
+        answer = answers[-1] if hold in holds.open_saves() else holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+        assert isinstance(answer, send_hold.HeldResponse)
+        return HttpReply(answer.status, answer.content_type, answer.body)
+
+    @contextmanager
+    def new_item_repeats_wait(self) -> Generator[None]:
+        """Give each new timer of a held save a time that a test does not reach."""
+        holds = self.server.send_holds
+        start = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+        def start_late(hold: str, _seconds: float) -> None:
+            start(hold, 3600)
+
+        with patch.object(holds, "_start_timer", start_late):
+            yield
+
     def finish_new_item_posts(self) -> None:
         self.assertTrue(self.new_item_posts.wait_until_none_run())
         for thread in self.new_item_deliveries:
@@ -672,18 +745,27 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "".join(f"{owner} = {keeper.id}\n" for owner in owners), encoding="utf-8")
         return keeper
 
+    def lose_reply(self, active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
+        """Record the result as the server does, then close the connection before the page gets it."""
+        active.close_connection = True
+        if active.direct_save is not None:
+            active.direct_save.result = send_hold.HeldResponse(
+                status, "application/json; charset=utf-8", json.dumps(fields).encode())
+            active.direct_save.reply_started = True
+
     @contextmanager
     def lose_list_send_response(self) -> Generator[list[Mapping[str, object]]]:
         handler = cast(type[serve.ReviewLinksHandler], self.server.RequestHandlerClass)
         respond = handler.json_response
         saved: list[Mapping[str, object]] = []
 
-        def lose_first(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object]) -> None:
+        def lose_first(active: serve.ReviewLinksHandler, status: int, fields: Mapping[str, object], *,
+                       hold: send_hold.HoldHeader | None = None) -> None:
             if active.path == review_page.NEW_ITEM_PATH and status == 200 and not saved:
                 saved.append(fields)
-                active.close_connection = True
+                self.lose_reply(active, status, fields)
             else:
-                respond(active, status, fields)
+                respond(active, status, fields, hold=hold)
 
         with patch.object(handler, "json_response", lose_first):
             yield saved
@@ -1179,7 +1261,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 # Keep coverage for a filing staged before investigations moved to List reports.
                 _ = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
             with stop:
-                response = self.new_item_http(body, finished=True)
+                response = self.failed_new_item(body) if stop_before_row else self.new_item_http(body, finished=True)
             self.assertEqual(response.status, 503 if stop_before_row else 200, response.body)
             before = the_list.records(morty.id, include_closed=True)
             if not stop_before_row:
@@ -1218,7 +1300,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
                       patch.object(restarted, "locked", wraps=restarted.locked) as delivery_lock):
                     review_actions.recover_submission_deliveries(restarted, review_page.PAGE_PATH)
                 read_staff.assert_called_once_with()
-                self.assertEqual(delivery_lock.call_count, int(answered_marker))
+                # The failed marker takes no claim. The check of its alert reads the state one time.
+                self.assertEqual(delivery_lock.call_count, int(answered_marker) + 1)
                 self.assertIn(str(failure), errors.getvalue())
                 self.assertEqual([item.address.request_id for item in
                                   review_submissions.pending_initial_deliveries(case.root)], [pending_request_id])
@@ -1233,6 +1316,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
             notice, = read_new_item_notices(log)
             self.assertEqual(notice["rows"], [row.id for row in rows])
             self.assertIn(request.words, notice["words"])
+            if stop_before_row:
+                self.assertIn(self.repeat_new_item(body).status, (200, 409))
+                self.assertEqual(the_list.records(morty.id, include_closed=True), rows)
+                self.assertEqual(read_new_item_notices(log), [notice])
 
             if retire_producer:
                 _ = legacy_producer_fixture(owner.id, "")
@@ -2616,43 +2703,48 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             messages.setdefault(cast(str, sent_call.args[0]), []).append(cast(str, sent_call.args[2]))
         return messages
 
+    @contextmanager
+    def restarted_server(self) -> Generator[serve.ReviewLinksServer]:
+        """Start a second server on the same root that answers requests, because a recovery sends each held action to it.
+
+        Its periodic work stays off, so only the recovery changes the records."""
+        replay_to = send_hold.replay_to
+        def replay_from_the_new_port(address: str, port: int) -> send_hold.Replay:
+            # The live server starts again on its old port. This one has a new port, so each stored origin must name it.
+            replay = replay_to(address, port)
+            return lambda path, headers, data: replay(path, {
+                name: value.replace(f":{self.port}", f":{port}") for name, value in headers.items()}, data)
+        with (patch.object(send_hold, "replay_to", replay_from_the_new_port),
+              serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted, patch.object(restarted, "service_actions")):
+            answering = threading.Thread(target=restarted.serve_forever, daemon=True)
+            answering.start()
+            try:
+                yield restarted
+            finally:
+                restarted.shutdown()
+                answering.join(TEST_HANG_GUARD_SECS)
+                self.assertFalse(answering.is_alive(), "The second server did not stop.")
+
     def restart_and_recover_all(self, send: Callable[..., None] | None = None) -> list[tuple[str, str]]:
         """Start a second server that runs the Go and List Tell recoveries; return each send and its message."""
         recovered = threading.Event()
-        recover = list_page.recover_pending
-        def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                               stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, send_notice=send_notice, stopping=stopping)
-            finally:
-                recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"),
-              patch.object(list_page, "recover_pending", side_effect=recover_and_finish)):
-            restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-            try:
-                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-            finally:
-                restarted.server_close()
+              patch.object(list_page, "recover_pending", side_effect=set_at_end(list_page.recover_pending, recovered)),
+              self.restarted_server()):
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
         return [(cast(str, sent_call.args[0]), cast(str, sent_call.args[2])) for sent_call in delivery.call_args_list]
 
     def restart_and_recover_goes(self, send: Callable[..., None] | None = None) -> list[str]:
         """Start a second server on the same root and return the recipients of its Go resend."""
         recovered = threading.Event()
-        recover = list_page.recover_goes
-        def recover_and_finish(ledger: Path, *, stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, stopping=stopping)
-            finally:
-                recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
-              patch.object(list_page, "recover_goes", side_effect=recover_and_finish)):
-            restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-            try:
-                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-            finally:
-                restarted.server_close()
+              patch.object(list_page, "recover_goes", side_effect=set_at_end(list_page.recover_goes, recovered)),
+              self.restarted_server() as restarted):
+            for hold in restarted.send_holds.open_saves():
+                self.assertIsInstance(restarted.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS), send_hold.HeldResponse)
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
         return [cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list]
 
     def post_sequence_hold(self, keeper: staff.StaffId, item: list_records.ListItem, number: int, *,
@@ -2702,7 +2794,17 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                 + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"
             )
 
-    def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
+    def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None,
+                           server: serve.ReviewLinksServer | None = None) -> tuple[int, dict[str, object]]:
+        """Post an Accounts move. For a submitted move, wait for its end and give its result."""
+        status, reply = self.accounts_move_start(fields, port=port)
+        if status != 202:
+            return status, reply
+        run = (server or self.server).profile_moves.find(str(fields["request_id"]))
+        assert run is not None
+        return run.reply.result(timeout=TEST_HANG_GUARD_SECS)
+
+    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
         port = self.port if port is None else port
         with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
             connection.request("POST", accounts_page.PAGE_PATH, json.dumps(dict(fields)),
@@ -2900,10 +3002,10 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                     self.assertEqual((member(recovered)["profile"], member(recovered)["revision"]), (new, member(state)["revision"]))
                     self.assertEqual(recovered["receipts"], [])
 
-                    status, refused = self.accounts_move_post(stale, port=port)
+                    status, refused = self.accounts_move_post(stale, port=port, server=reader)
                     self.assertEqual((status, refused["state"]), (409, "refused"), refused)
                     self.assertEqual(self.accounts_move_data(port)["receipts"], [])
-                    status, unconfirmed = self.accounts_move_post(submission, port=port)
+                    status, unconfirmed = self.accounts_move_post(submission, port=port, server=reader)
                     self.assertEqual((status, unconfirmed["state"], unconfirmed["operation_id"]),
                                      (200, "pending", pending["operation_id"]), unconfirmed)
                     self.assertIn("the live profile does not match", str(unconfirmed["reason"]))
@@ -2920,14 +3022,14 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                     assert stored is not None
                     self.assertEqual(stored.operation_id, pending["operation_id"])
                     effort = "medium"
-                    status, saved = self.accounts_move_post(submission, port=port)
+                    status, saved = self.accounts_move_post(submission, port=port, server=reader)
                     self.assertEqual((status, saved["state"], saved["operation_id"]),
                                      (200, "saved", unconfirmed["operation_id"]), saved)
                     [proved] = cast(list[dict[str, object]], self.accounts_move_data(port)["receipts"])
                     expected_profile = "codex:gpt-6.2-sol:medium" if family_switch else new
                     self.assertEqual((proved["state"], proved["proof"]), ("proved", {
                         "profile": expected_profile, "account": destination, "revision": member(recovered)["revision"]}))
-                    self.assertEqual(self.accounts_move_post(submission, port=port), (200, saved))
+                    self.assertEqual(self.accounts_move_post(submission, port=port, server=reader), (200, saved))
                     if family_switch:
                         self.assertEqual(switched, [destination])
                         update.assert_not_called()

@@ -4751,8 +4751,11 @@ async function sendQueueMove(move, row, revision, request, drop) {
     queueMessage(reason, {label:"Retry", run:() => addQueueMove(row, queueReading(latest), request, drop, move.id)});
   };
   try {
-    const response = await fetch(queueMovePath, {method:"POST", headers:{"Content-Type":"application/json"},
-      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})});
+    const options = {method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({...request, request_id:move.id, row_id:move.rowId, revision, token:queueAccess.token})};
+    const response = await (window.heldFetch
+      ? window.heldFetch(queueMovePath, {...options, allowUndo:false})
+      : fetch(queueMovePath, options));
     const result = await response.json();
     if (response.ok) {
       move.answeredAt = result.answered_at;
