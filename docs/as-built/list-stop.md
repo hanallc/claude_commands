@@ -15,7 +15,9 @@ A process that holds admission is part of that operation, and so is each process
 Take the unit queue file lock before List admission. Take admission before a record lock.
 An owner move holds the queue file lock when it starts a List stop.
 A queue writer that waits for that lock must let the stop drain.
-`unit_queue show` reads the queue without admission.
+Without a queue map, `unit_queue show` reads the queue without a lock or admission.
+With a map, `show` takes the queue file lock and then List admission because it can complete a pending row.
+It reads the map after it takes both.
 
 `@admitted` runs a function as one operation. In a stop it prints one line on stderr and waits for the release.
 An operation opens the locks read only, so a read-only sandbox also waits in a stop.
@@ -49,6 +51,7 @@ with list_stop("the name of the change") as stop:
 
 `files` names each file of the hanadocs folders that the change can write, also a file that the change makes.
 A block that ends before `switch()` gives back the old data and starts the List.
+If the switch write fails, the block also restores the backup and starts the List.
 After `switch()` the List stays stopped until one of these commands:
 
 - `list_stop.py release` starts the List with the new data.

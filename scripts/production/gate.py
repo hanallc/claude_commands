@@ -5303,8 +5303,8 @@ def current_gate_placement(mode: SuiteMode, gate_job: StepJob | GateJobNotRecord
         raise GateAssignmentRefused("The queue assignment does not match the gate placement file")
     if isinstance(status.state, placement.ClosedAssignment):
         raise GateAssignmentRefused(f"The gate placement attempt is stale: {status.state.reason}")
-    if source is not None and (mismatch := first_step.source_mismatch(saved, source)) is not None:
-        raise GateAssignmentRefused(f"The requested source does not match the gate placement source: {mismatch}")
+    if source is not None and (refusal := first_step.source_refusal(saved, source)) is not None:
+        raise GateAssignmentRefused(refusal)
     return placed
 
 
