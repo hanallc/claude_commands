@@ -6439,6 +6439,7 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 
         class AccountsPostServer(ThreadingHTTPServer):
             studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(lambda _query: b"", no_studio_inputs)
+            root: Path = home
             bound_address: str = "127.0.0.1"
             mode: serve.ServerMode = serve.ServerMode.LIVE
             accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()
