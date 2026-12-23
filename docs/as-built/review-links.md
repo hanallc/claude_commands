@@ -4606,7 +4606,8 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   Move the time bar to select a time. Press the video to enlarge it. Press it again or press Escape to close the large view.
   A refresh keeps the video, its size and its playback state for the same card and file.
   A failed request pauses the video and keeps its place. **Play** loads the video again.
-  If the first load fails or the file is missing, the next refresh loads the video again.
+  If the first load fails, the next refresh loads the video again.
+  If the file is missing, its text stays. Each refresh asks for the file, and the video returns when the server sends it.
   The error text shows for a missing file or a file that the browser cannot play. A refresh does not load a file again that the browser cannot play.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
