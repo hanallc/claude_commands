@@ -161,13 +161,19 @@ def unchanged_profile(test: unittest.TestCase, registry: Path, *, rename: bool =
 
     record = staff.record_path()
     folder = record.with_name(record.name + "-profiles")
-    before = registry.stat(), registry.read_bytes(), {path: path.read_bytes() for path in folder.glob("*.json")}
+
+    def snapshot() -> tuple[int, int, int, int, bytes, dict[Path, bytes]]:
+        info = registry.stat()
+        receipts = {path: path.read_bytes() for path in folder.glob("*.json")}
+        return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, registry.read_bytes(), receipts
+
+    before = snapshot()
     selection = role_map.groups_file().with_suffix(".lock")
     with (patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
           patch.object(Path, "glob", autospec=True, side_effect=Path.glob) as scans,
           patch.object(subprocess, "run", wraps=subprocess.run) as commands):
         yield
-    test.assertEqual((registry.stat(), registry.read_bytes(), {path: path.read_bytes() for path in folder.glob("*.json")}), before)
+    test.assertEqual(snapshot(), before)
     paths = [cast(Path, call.args[0]) for call in opened.call_args_list]
     staff_lock = record.with_name(record.name + ".lock")
     test.assertIn(staff_lock, paths)

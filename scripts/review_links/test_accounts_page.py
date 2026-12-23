@@ -6143,6 +6143,14 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn('data-move-percent="0"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         self.assertIn('data-workers-targets="[]"', markup)
+        workers = replace(rows[2], roles=("workers",), selected_roles=("workers",))
+        with_picker = replace(reading, rows=(*rows[:2], workers, *rows[3:]),
+                              first_next_moves=accounts.FirstNextMoveEntries())
+        workers_markup = accounts_page.board(with_picker)
+        self.assertNotIn('data-workers-targets="[]"', workers_markup)
+        for picker, board in ((False, markup), (True, workers_markup)):
+            with self.subTest(workers_picker=picker):
+                self.assertIn('data-scheduled-targets="[]"', board)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = settings.write_text(settings.read_text().replace("move.next_percent=0", "move.next_percent=2.5"),
                                 encoding="utf-8")

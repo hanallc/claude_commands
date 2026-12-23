@@ -469,18 +469,23 @@ def accounts_move_data() -> dict[str, object]:
             value = profile.triple.value()
         for row in sorted(by_role.get(role, ()), key=lambda row: member_names[row.id]):
             member_owner = models_registry.resolve_profile_owner(role, row.id, record)
-            family = models_registry.member_family(row)
+            live = not is_test_kind(row.kind)
+            family: models_registry.ProfileFamily = models_registry.member_family(row) if live else "assigned"
             try:
                 profile = models_registry.resolve_owned_profile(member_owner, snapshot, requested_family=family, cache=cache)
             except models_registry.MissingRoleModel:
                 profile = None
+            if not live and isinstance(row.ownership, staff.RecordedOwnership):
+                family = row.ownership.family
+            elif profile:
+                family = profile.settings.kind
             home = row.home
             account = Path(home.path).name.lstrip(".") if isinstance(home, staff.SessionHome) else ""
             override = profile is not None and models_registry.is_named_profile_key(profile.key, "worker" if group == "workers" else role)
-            members.append(dict(id=row.id, name=member_names[row.id], group=group, live=not is_test_kind(row.kind),
+            members.append(dict(id=row.id, name=member_names[row.id], group=group, live=live,
                                 account=account, profile=profile.triple.value() if profile else "",
                                 role=role, role_label=member_role, source=profile.key if profile else "", override=override, revision=revision,
-                                family=profile.settings.kind if profile else family))
+                                family=family))
         editable = pilot_registry and bool(value)
         needs_capacity |= bool(group) and editable
         role_defaults.append(dict(role=role, group=group, name=title, profile=value, editable=editable))

@@ -1038,7 +1038,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                     labels: dict[str, accounts.BoardSpan], alerts: Mapping[str, QuotaAlert],
                     colors: Mapping[str, str],
                     role_arrivals: Sequence[run_out.RoleArrival], *, thresholds: accounts.QuotaThresholds | conf.UnavailableValue,
-                    pilot_groups: Sequence[str] = (), account_settings: conf.ConfigRead,
+                    pilot_groups: Sequence[str] = (), move_targets: bool = False, account_settings: conf.ConfigRead,
                     page_settings: conf.ConfigRead) -> str:
     settings = account_settings
     fable_dim_left = page_settings.whole(FABLE_DIM_LEFT_KEY)
@@ -1168,8 +1168,9 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
             }
             if denied:
                 move_refusals[label] = denied
-        scheduled_target = accounts.has_move_target(label, row.tool)
-        if row.tool == "claude" or scheduled_target:
+        workers_target = workers_picker and accounts.has_move_target(label, row.tool)
+        scheduled_target = move_targets and (workers_target or accounts.has_move_target(label, row.tool))
+        if row.tool == "claude" or workers_target or scheduled_target:
             color = account_colors.account_color(labels[label].get("color", ""))
             weekly_reset = row.resets_at if isinstance(row.resets_at, datetime) and row.resets_at > now else None
             target: MoveTarget = (label, weekly_text,
@@ -1179,7 +1180,7 @@ def _accounts_table(reading: accounts.StatusReading, rows_by_account: dict[str, 
                                   _reset_text(weekly_reset, reading.zone) if weekly_reset else "")
             if row.tool == "claude":
                 targets.append(target)
-            if workers_picker and scheduled_target:
+            if workers_target:
                 workers_targets.append(target)
             if scheduled_target:
                 scheduled_targets.append(target)
@@ -1701,7 +1702,7 @@ def _document_role_row(row: accounts.StatusRow, observed: accounts.LocalRoleSess
 
 def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | None,
            role_arrivals: Sequence[run_out.RoleArrival], context: RoleContextWindows | RoleCountsOnly, *,
-           pilot_groups: Sequence[str] = (),
+           pilot_groups: Sequence[str] = (), move_targets: bool = False,
            account_settings: conf.ConfigRead | None = None, page_settings: conf.ConfigRead | None = None,
            colors: dict[str, str] | None = None) -> str:
     if account_settings is None:
@@ -1729,7 +1730,7 @@ def _board(reading: accounts.StatusReading, alerts: Mapping[str, QuotaAlert] | N
     selected = {row.label: row.selected_roles for row in reading.rows}
     samples = role_activity.read(reading.checked_at)
     return (_accounts_table(reading, rows_by_account, labels, alerts or {}, colors, role_arrivals,
-                            thresholds=thresholds, pilot_groups=pilot_groups,
+                            thresholds=thresholds, pilot_groups=pilot_groups, move_targets=move_targets,
                             account_settings=account_settings, page_settings=page_settings)
             + _roles_table(reading, groups, labels, selected, lines[-1], colors, samples, context))
 
@@ -2659,7 +2660,7 @@ def page(*, document_jobs: accounts.LocalRoleSessions | staff.StaffSnapshot | Do
     with snapshot.share():
         arrivals = accounts.read_role_arrivals(history, reading.checked_at, account_config=account_settings)
         board = _board(reading, alerts, arrivals, context,
-                       pilot_groups=pilot_groups, account_settings=account_settings,
+                       pilot_groups=pilot_groups, move_targets=True, account_settings=account_settings,
                        page_settings=settings, colors=colors)
     shown_after = timedelta(minutes=settings.whole(MOVES_SHOWN_AFTER_END_KEY))
     body = (moves_board(history, reading.checked_at, reading.zone, retryable=retryable, shown_after_end=shown_after, saved=saved_moves)

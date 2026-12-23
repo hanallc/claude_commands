@@ -1757,7 +1757,8 @@ This also applies when the workers account has no capacity.
 Keep saves no account pin. A paused worker saves only the profile.
 Use `accounts.py move workers <label>` to move all live workers.
 The table shows each live worker as `parent/worker`.
-Accounts uses the recorded family, then the account home, then the profile.
+For a live member, Accounts uses the recorded family, then the account home, then the profile.
+For a test member, Accounts reads the assigned profile and shows the recorded family or, if absent, the profile family.
 The preview checks capacity for the current model on an account-only move.
 The machine that runs a unit moves it and checks its new account and model.
 A refused move keeps the previous account pin.
