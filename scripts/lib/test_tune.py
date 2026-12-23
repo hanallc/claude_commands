@@ -841,6 +841,12 @@ class TuneTests(PublicationTestCase):
                              "commit", "-qam", "Peer change")
                 _ = repo.git(peer, "push", "-q", "origin", "main")
                 text += line
+                for checkout, environment in ((repo.checkout, repo.env), (mac, mac_env)):
+                    _ = repo.git(checkout, "fetch", "-q", "origin", "main")
+                    with mock.patch.dict(os.environ, environment, clear=True):
+                        waiting_rows.move_to(checkout, "origin/main", fast_forward=True)
+                    self.assertEqual((checkout / "config/models.conf").read_text(), text)
+                    self.assertIn(old, repo.git(checkout, "show", "HEAD:config/models.conf"))
                 published = self.publish()
                 self.assertEqual(published.returncode, 0, published.stdout + published.stderr)
                 self.assertEqual(models.read_text(), text)
