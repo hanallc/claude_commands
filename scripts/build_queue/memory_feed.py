@@ -103,7 +103,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.release_waiter import local_release_waiter
 from scripts.lib.user_zone import user_zone
-from scripts.mac_test import claim_state
+from scripts.mac_test import claim_state, eligibility
 from scripts.review_links import console_theme, item_links, page_frame, review_link, setting_controls
 from scripts.review_links.console_paths import console_place_url
 from scripts.review_links import staff_names
@@ -1282,6 +1282,106 @@ class RunsOn:
         return " or ".join(self.targets)
 
 
+class WaitingRestriction(Enum):
+    OFF = auto()
+    NO_ANSWER = auto()
+    OTHER = auto()
+
+
+def waiting_restriction(reason: str) -> WaitingRestriction:
+    """The service publishes some placement codes as display text."""
+    words = placement.candidate_reason_words(reason)
+    text = placement.PLACEMENT_REASON_TEXT
+    if words in (text["off"], text["mac_linux_off"], placement.CLOUD_GATE_OFF_REASON):
+        return WaitingRestriction.OFF
+    if words in ("unreachable", "backoff", text["mac_linux_backoff"], text[placement.MAC_LINUX_NO_ANSWER],
+                 placement.MAC_OUTAGE_WAIT):
+        return WaitingRestriction.NO_ANSWER
+    return WaitingRestriction.OTHER
+
+
+@dataclass(frozen=True)
+class WaitingMachines:
+    """Use one switch and probe reading for all waiting rows."""
+
+    switches: Mapping[str, limits_view.TargetSwitch]
+    probes: Mapping[str, WaitingRestriction]
+
+    def restriction(self, name: str, saved: str = "") -> str:
+        switch = self.switches.get("claude-aws" if name == "aws" else name)
+        value = switch.value if switch else None
+        probe = self.probes.get(name)
+        prior = waiting_restriction(saved)
+        if value == "off" or (value != "on" and probe is WaitingRestriction.OFF):
+            return "off"
+        if prior is WaitingRestriction.NO_ANSWER:
+            return "the target does not answer" if saved == "unreachable" else saved
+        if probe is WaitingRestriction.NO_ANSWER:
+            return "the target does not answer"
+        if prior is WaitingRestriction.OFF and value != "on":
+            return saved
+        return ""
+
+    def display_step(self, waiter: admission_records.WaitingStep) -> tuple[admission_records.WaitingStep, dict[str, str]]:
+        """Update the display copy and keep the reason for each omitted machine."""
+        excluded: dict[str, str] = {}
+        cause = waiter.reason
+        if isinstance(cause, placement.AllTargetsExcluded):
+            for item in cause.exclusions:
+                if reason := self.restriction(item.target, item.reason):
+                    excluded[item.target] = reason
+        candidates: list[placement.CandidateEligibility] = []
+        for candidate in waiter.placement_candidates:
+            name = candidate.destination.target
+            state = candidate.eligibility
+            if isinstance(state, placement.FixedExclusion):
+                _ = excluded.setdefault(name, state.reason)
+            else:
+                saved = "" if isinstance(state, placement.AllowedHost) else state.reason
+                reason = self.restriction(name, saved)
+                excluded[name] = reason
+                if reason:
+                    candidate = replace(candidate, eligibility=placement.TemporaryExclusion(reason))
+                elif (waiting_restriction(saved) is WaitingRestriction.OFF
+                      or (saved == gate_targets.AWS_FIRST_REASON and self.restriction("aws"))):
+                    candidate = replace(candidate, eligibility=placement.AllowedHost())
+            candidates.append(candidate)
+        current = tuple(candidates)
+        if current != waiter.placement_candidates:
+            if isinstance(cause, placement.AllTargetsExcluded):
+                cause = placement.all_targets_excluded(current) or admission_records.MachineChoiceWait()
+            waiter = replace(waiter, placement_candidates=current, reason=cause)
+        if isinstance(waiter.aws_gate_refusal, admission_records.AwsGateOff):
+            switch = self.switches.get("claude-aws")
+            if switch and switch.value == "on":
+                waiter = replace(waiter, aws_gate_refusal=admission_records.NoAwsGateRefusal())
+        return waiter, excluded
+
+    def available(self, names: Sequence[str], excluded: Mapping[str, str]) -> RunsOn:
+        """Keep a place for a capacity wait or a hold."""
+        kept: list[str] = []
+        reasons: list[str] = []
+        for name in dict.fromkeys(names):
+            reason = self.restriction(name) or excluded.get(name, "")
+            if reason:
+                reasons.append(f"{name}: {placement.candidate_reason_words(reason)}")
+            else:
+                kept.append(name)
+        return RunsOn(tuple(kept), " · ".join(reasons))
+
+
+def waiting_machines(settings: limits_view.LaneTableSettings, snapshots: target_availability.Snapshots) -> WaitingMachines:
+    probes: dict[str, WaitingRestriction] = {}
+    if not isinstance(snapshots, target_availability.SnapshotsUnreadable):
+        for snapshot in snapshots:
+            if (isinstance(snapshot.backoff, eligibility.ActiveBackoff)
+                    or any(isinstance(state, targets.Unreachable) for state in snapshot.states)):
+                probes[snapshot.target.name] = WaitingRestriction.NO_ANSWER
+            elif any(isinstance(state, targets.SwitchedOff) for state in snapshot.states):
+                probes[snapshot.target.name] = WaitingRestriction.OFF
+    return WaitingMachines(settings.switches, probes)
+
+
 def local_runs_on(mac: target_availability.TargetFit | target_availability.NoMacTarget) -> RunsOn:
     """The targets that can take a natedev queue step now: natedev, and the Mac when its routes allow it."""
     if isinstance(mac, target_availability.Allowed):
@@ -1453,15 +1553,14 @@ def gate_placement_route(step: admission_records.WaitingStep | admission_records
                          ) -> GatePlacementRoute | NoGatePlacementRoute:
     """Read the gate's target list without formatting reasons."""
     candidates = step.placement_candidates
-    names = tuple(dict.fromkeys(item.destination.target for item in candidates
-                               if not isinstance(item.eligibility, placement.FixedExclusion)))
+    names = candidate_runs_on(candidates)
     selection = step.gate_targets
     if selection is None and not old_claude_gate(step.step, step.folder, step.project):
         if any(admission_state.is_mac_linux_guest(item.destination) and item.destination.target in names
                for item in candidates):
             return GatePlacementRoute(names, (placement.GUEST_GATE_REASON_LABEL,))
         return NoGatePlacementRoute()
-    if isinstance(step, admission_records.WaitingStep) and step.placement_targets:
+    if isinstance(step, admission_records.WaitingStep) and step.placement_targets and not candidates:
         names = step.placement_targets
     elif not candidates:
         names = selection.names if selection is not None and selection.names else (gate_running_target(step) or LOCAL_TARGET,)
@@ -2308,6 +2407,7 @@ class MachineWait(TypedDict):
 
 
 class WaitingMachineFields(TypedDict):
+    show_reason: NotRequired[bool]
     machine_waits: list[MachineWait]
     target_machine_kinds: NotRequired[dict[str, AwsMachineKind]]
 
@@ -2531,7 +2631,6 @@ class MemoryWaitRow(WaitRow):
     wait_lines: NotRequired[list[str]]
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
-    show_reason: NotRequired[bool]
     job_start: NotRequired[str]
 
 
@@ -2544,6 +2643,7 @@ class HeldPlaceRow(TypedDict):
     since: float
     position: int
     targets: tuple[str, ...]
+    reason: NotRequired[str]
     failed_run: str
     failed_step: str
     failed_at: str
@@ -5948,6 +6048,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     waiters: dict[int, MemoryWaitRow] = {}
     unnamed_targets: dict[int, tuple[str, ...]] = {}
     wait_reasons: dict[int, dict[str, str]] = {}
+    lane_read_at = time.time()
+    settings = read_lane_table_settings()
+    waiting_hosts = waiting_machines(settings, snapshots)
     held_places = parsed.numbered_held_places(gate.waiter_order)
     kept_positions = {place.position for place in held_places}
     waiting_position = 0
@@ -5975,7 +6078,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         ci_label = recorded_ci_label(waiter, ci_runners)
         owner = step_page_owner(waiter, labels, ci_runners, members, machine, ci_label=ci_label)
         identity = owner.labels
+        waiter, excluded = waiting_hosts.display_step(waiter)
         targets = waiter.placement_targets
+        if targets and waiter.placement_candidates:
+            targets = candidate_runs_on(waiter.placement_candidates)
         cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         target_text = " or ".join(targets)
         if floor_wait and isinstance(cause, admission_records.NeedsMemory):
@@ -6023,11 +6129,24 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 unnamed_targets[place] = targets or step_runs_on(
                     waiter.route, routes, waiter.step, waiter.folder, waiter.package,
                     candidates=waiter.placement_candidates).targets
+            unnamed_targets[place] = waiting_hosts.available(unnamed_targets[place], excluded).targets
             continue
         route = waiter.route
         note_routes = mac_routes_by_target.get(route.target, routes) if isinstance(route, target_config.PinnedTarget) else routes
         notes: TargetNotes = (gate_placement_notes(waiter) or {"runs_on": target_text, "targets": list(targets),
             "mac_text": ""}) if targets else (ci_target_notes(machine) if ci_label else step_target_notes(waiter, note_routes))
+        available = waiting_hosts.available(notes["targets"], excluded)
+        notes["targets"] = list(available.targets)
+        notes["runs_on"] = available.text()
+        if recorded_providers := notes.get("target_providers"):
+            notes["target_providers"] = {key: provider for key, provider in recorded_providers.items()
+                                         if key in available.targets}
+        if not available.targets:
+            reason = available.reason or notes.get("because") or reason
+            notes["because"] = reason
+            _ = notes.pop("because_parts", None)
+        elif targets and not isinstance(cause, (admission_records.HomeHeld, placement.AllTargetsExcluded)) and not floor_wait:
+            reason = f"waiting for {available.text()}"
         wait_reasons[place] = machine_wait_reasons(waiter, notes, mac_routes_by_target, note_routes)
         call = local_call_notes(waiter)
         waiters[place] = {**queue_row_labels(named.title, named.name, unit=owner.unit, ci_label=ci_label, caller=owner.caller),
@@ -6052,7 +6171,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                         **job_notes(job, names, step=waiter.step, verify=waiter.verify, ci=bool(ci_label))}
         if "hana-gpu" in notes["targets"] and (kind := aws_prices.waiting_hana_kind(waiter, row_id)) != "unavailable":
             waiters[place]["target_machine_kinds"] = {"hana-gpu": kind}
-        if wait_lines := aws_first_lines(waiter):
+        if not available.targets:
+            waiters[place]["show_reason"] = True
+            if mac_only_route(route, note_routes):
+                waiters[place]["why"] = "target"
+        elif not waiting_hosts.restriction("aws") and (wait_lines := aws_first_lines(waiter)):
             waiters[place]["wait_lines"] = list(wait_lines)
         elif candidate_reasons := waiting_candidate_reasons(waiter):
             waiters[place]["candidate_reasons"] = candidate_reasons
@@ -6201,9 +6324,16 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             if gate_reasons:
                 values["because"] = gate_reasons
             if isinstance(cloud.wait, wire.CloudSlotWait):
-                cloud_waiters[cloud.owner] = {**values, "since": cloud.since, "reason": cloud.wait.text,
-                    "runs_on": CLOUD_RUNS_ON, "because": gate_reasons or "natedev when AWS cannot start",
-                    "targets": ["aws"], "machine_waits": []}
+                cloud_targets = waiting_hosts.available(("aws",), {})
+                if not cloud_targets.targets:
+                    values["chart_status"] = ""
+                fallback = "" if waiting_hosts.restriction(LOCAL_TARGET) else "natedev when AWS cannot start"
+                cloud_waiters[cloud.owner] = {**values, "since": cloud.since,
+                    "reason": cloud_targets.reason or cloud.wait.text,
+                    "show_reason": not cloud_targets.targets,
+                    "runs_on": CLOUD_RUNS_ON if cloud_targets.targets else "",
+                    "because": cloud_targets.reason or gate_reasons or fallback,
+                    "targets": list(cloud_targets.targets), "machine_waits": []}
             else:
                 work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
                                   "run_folder": RunFolderNotReported(),
@@ -6219,6 +6349,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         if isinstance(entry, wire.CloudRow):
             assert isinstance(entry.wait, wire.CloudSlotWait)
             cloud_wait = cloud_waiters.get(entry.owner)
+            if cloud_wait is not None and not cloud_wait.get("targets"):
+                waiting_rows.append(cloud_wait)
+                continue
             if isinstance(entry.wait.state, ReservedCloudSlot):
                 aws_wait = MachineWait(machine="aws", place=entry.wait.state, reason="launch")
             else:
@@ -6362,13 +6495,16 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             outside_queue_inputs(parsed), members, outside_cpu, sampled_at=outside_sampled_at, for_table=True),
     }
     if limit_source is not None:
-        lane_read_at = time.time()
-        settings = read_lane_table_settings()
         page["build_limits"] = limits_view.build_limits(parsed, snapshots, visible_waits, limit_cloud_names,
             {session: identity.owner_text for session, identity in labels.items()}, limit_source(parsed), zone, mac=mac,
             facts=machine_facts.read_facts(machine_facts.state_path()), cap_bytes=None if missing else ram["cap_bytes"],
             hana_gpu_running=any(row.get("assignment_target") == "hana-gpu" for row in work_rows),
             settings=settings.edits, lane_read_at=lane_read_at, table_settings=settings)
+    for held in page["held_places"]:
+        remaining = waiting_hosts.available(held["targets"], {})
+        held["targets"] = remaining.targets
+        if not remaining.targets and remaining.reason:
+            held["reason"] = remaining.reason
     shown_move_ids = {row["move"].row_id for row in waiting_rows if "move" in row}
     if (any(move_members[row_id].movable for row_id in shown_move_ids)
             and matched_move_ids == move_members.keys()

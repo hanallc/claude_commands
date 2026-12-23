@@ -49,7 +49,7 @@ from scripts.build_queue import kill_action, memory_trace, rustc_cpu
 from scripts.build_queue.memory_files import PAGE_NAME, PAGE_SOURCE
 from scripts.build_queue.test_program_memory_feed import TRACE_POLICY
 from scripts.build_queue.test_queue_view import cloud_reading
-from scripts.build_targets import target_config
+from scripts.build_targets import target_config, targets
 from scripts.build_queue.queue_view import refresh_mac_builds
 from scripts.build_queue.admission_test_support import (
     AdmissionFixture, NOW as ADMISSION_NOW, only_admitted, publish_fixture_view,
@@ -61,7 +61,7 @@ from scripts.build_queue.scope_activity import (
 from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lint import test_memory_admit as memory_tests
-from scripts.mac_test import mac_cpu
+from scripts.mac_test import eligibility, mac_cpu
 from scripts.lib import conf, process_start, test_hang_guard, waits
 from scripts.lib.process_group import run_process_group, send_process_group, stop_process_group
 from scripts.review_links import page_frame, review_link, test_page_frame, test_serve
@@ -1271,6 +1271,16 @@ document.getElementById("result").textContent =
                                  [[memory_feed.MachineWait(machine="aws", place=place, reason=reason)]
                                   for _, place, reason in waits])
 
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.claude-aws=off\n")
+        rows = self.aws_slot_wait_page(reserve_first=True, include_placement=True)["waiters"]
+        self.assertEqual([row["pid"] for row in rows], [8100, 700001, 700002, 700003, 8101])
+        for row in rows:
+            self.assertEqual((row.get("targets"), row.get("runs_on"), row["machine_waits"]), ([], "", []))
+            self.assertIn("aws: the target is off", row["reason"])
+            self.assertTrue(row.get("show_reason"))
+            if row.get("kind") == "cloud":
+                self.assertEqual(row.get("chart_status"), "")
+
     def test_gate_reasons_show_for_local_defaults_and_remote_waits(self) -> None:
         local, guest, _scaler = gate_candidates(placement.TemporaryExclusion("busy"))
         local_only = placement.GateTargets(("natedev",), (("mac-linux", "off"), ("aws", "off")))
@@ -1411,7 +1421,9 @@ document.getElementById("result").textContent =
             with self.subTest(guest=guest):
                 row, = self.gate_wait_page(guest)["waiters"]
                 self.assertEqual(row.get("because"), f"mac-linux: {guest.reason}")
-                self.assertEqual(row.get("targets"), ["natedev", "mac-linux", "hana-gpu"])
+                expected = (["natedev", "hana-gpu"] if guest.reason == "the Mac does not answer"
+                            else ["natedev", "mac-linux", "hana-gpu"])
+                self.assertEqual(row.get("targets"), expected)
         page = self.gate_wait_page(placement.TemporaryExclusion("backoff until 15:30 EST"))
         payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
         tips, _table = self.render_assignment_table(payload)
@@ -1420,6 +1432,116 @@ document.getElementById("result").textContent =
         waiters[0]["head_room"] = {"unavailable": True}
         unavailable_tips, _table = self.render_assignment_table(payload)
         self.assertIn("mac-linux: backoff until 15:30 EST", "\n".join(unavailable_tips["waiters"][0]))
+
+        for reason, expected in (
+            ("the guest is off", ["natedev", "hana-gpu"]),
+            ("the guest is in retry backoff", ["natedev", "hana-gpu"]),
+            ("backoff", ["natedev", "hana-gpu"]),
+            ("the guest backoff record is unreadable or invalid", ["natedev", "mac-linux", "hana-gpu"]),
+            ("mac_linux_off", ["natedev", "hana-gpu"]),
+            (placement.MAC_LINUX_NO_ANSWER, ["natedev", "hana-gpu"]),
+            ("busy", ["natedev", "mac-linux", "hana-gpu"]),
+            (placement.TARGET_HELD, ["natedev", "mac-linux", "hana-gpu"]),
+        ):
+            with self.subTest(reason=reason):
+                row, = self.placement_wait_page("/fixture/claude_commands",
+                    gate_candidates(placement.TemporaryExclusion(reason)),
+                    remote=("natedev", "mac-linux", "hana-gpu"))["waiters"]
+                self.assertEqual(row.get("targets"), expected)
+                self.assertEqual(row.get("runs_on"), " or ".join(expected))
+                self.assertEqual(list(row.get("target_providers", {})), expected)
+                self.assertEqual([wait["machine"] for wait in row["machine_waits"]], expected)
+                self.assertIn(placement.candidate_reason_words(reason), row.get("because", ""))
+
+    def test_waiting_step_follows_the_live_switch_without_a_new_queue_reading(self) -> None:
+        base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
+        first, = base.view.waiting
+        mac = placement.PlacementDestination("mac", "mac", "mac", RepositoryScope("hana"))
+
+        def waiting(pid: int, reason: str) -> admission_records.WaitingStep:
+            candidate = placement.CandidateEligibility(mac, placement.TemporaryExclusion(reason))
+            return replace(first, pid=pid, step="build", route=target_config.MAC_ONLY,
+                           placement_candidates=(candidate,), placement_targets=("mac",))
+
+        waits = (waiting(8100, "unreachable"), waiting(8101, "off"), waiting(8102, "busy"))
+        reading = replace(base, view=replace(base.view, waiting=waits))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)):
+            for switch in ("on", "off", "on"):
+                with self.subTest(switch=switch):
+                    _ = write_config_fixture(self.root / "build_targets.conf", f"enabled.mac={switch}\n")
+                    page = memory_feed.reading()
+                    self.assertEqual([row["pid"] for row in page["waiters"]], [8100, 8101, 8102])
+                    if switch == "off":
+                        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                        tips, table = self.render_assignment_table(payload)
+                        self.assertEqual(table.count('<td class="machine" colspan="5">—</td>'), 3)
+                        self.assertIn("mac: the target is off", "\n".join(tips["waiters"][0]))
+                    for index, row in enumerate(page["waiters"]):
+                        if switch == "off" or index == 0:
+                            self.assertEqual(row.get("targets"), [])
+                            self.assertEqual(row.get("runs_on"), "")
+                            self.assertEqual(row["machine_waits"], [])
+                            reason = "the target is off" if switch == "off" else "the target does not answer"
+                            self.assertIn(f"mac: {reason}", row["reason"])
+                            self.assertEqual(row.get("why"), "target")
+                            self.assertEqual(row.get("because"), row["reason"])
+                        else:
+                            self.assertEqual(row.get("targets"), ["mac"])
+                            self.assertEqual(row.get("runs_on"), "mac")
+                            self.assertEqual([wait["place"] for wait in row["machine_waits"]], [index])
+                            self.assertNotIn("is off", str(row))
+
+        mac_target = target_config.SshTarget("mac", "macos", self.root / "mac.conf")
+        step = waiting(8100, "busy")
+        reading = replace(base, view=replace(base.view, waiting=(step,)))
+        probes: tuple[tuple[tuple[targets.TargetState, ...], eligibility.BackoffState, list[str]], ...] = (
+            ((targets.Unreachable("retry backoff"),), eligibility.NO_BACKOFF, []),
+            ((targets.Free(), targets.Unreachable("failed probe")), eligibility.NO_BACKOFF, []),
+            ((targets.Free(),), eligibility.ACTIVE_BACKOFF, []),
+            ((targets.StateUnreadable("retry backoff: invalid"),), eligibility.UnreadableBackoff("invalid"), ["mac"]),
+        )
+        for states, backoff, expected in probes:
+            snapshot = targets.TargetSnapshot(mac_target, states, (), backoff)
+            with (self.subTest(states=states, backoff=backoff),
+                  mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading)),
+                  mock.patch.object(target_availability, "read_snapshots", return_value=(snapshot,))):
+                row, = memory_feed.reading()["waiters"]
+                self.assertEqual(row.get("targets"), expected)
+                self.assertEqual([wait["machine"] for wait in row["machine_waits"]], expected)
+
+    def test_restored_candidates_count_named_and_unnamed_waits(self) -> None:
+        base = with_wait_reason(captured_reading(), admission_records.NeedsMemory())
+        first, = base.view.waiting
+        local, guest, scaler = gate_candidates(placement.TemporaryExclusion("the guest is off"))
+        aws = replace(scaler, destination=replace(scaler.destination, target="claude-aws"))
+        off = replace(local, eligibility=placement.TemporaryExclusion("the target is off"))
+        scaler = replace(scaler, destination=replace(scaler.destination, target="extra-scaler"))
+        mac = placement.CandidateEligibility(placement.PlacementDestination("mac", "mac", "mac",
+            RepositoryScope("hana")), placement.AllowedHost())
+        for candidates, names, refusal in (
+            ((off, mac), ["natedev", "mac"], admission_records.NoAwsGateRefusal()),
+            ((guest, scaler), ["mac-linux", "extra-scaler"], admission_records.NoAwsGateRefusal()),
+            ((local, aws), ["natedev", "claude-aws"], admission_records.AwsGateOff()),
+        ):
+            step = replace(first, pid=8100, step="build", folder="/fixture/hana", project="hana",
+                           placement_candidates=candidates, placement_targets=(names[1],), aws_gate_refusal=refusal)
+            unnamed = replace(step, pid=8101, step="", project="", folder="/", run=NoLiveBuildRun())
+            reading = replace(base, view=replace(base.view, waiting=(unnamed, step)))
+            for switch in ("off", "on"):
+                with (self.subTest(names=names, switch=switch),
+                      mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(reading))):
+                    _ = write_config_fixture(self.root / "build_targets.conf",
+                        "targets=natedev,mac,mac-linux,claude-aws,extra-scaler\nkind.extra-scaler=scaler\n"
+                        + "settings.extra-scaler=cloud_gate.conf\n"
+                        + "".join(f"enabled.{name}={switch}\n" for name in names))
+                    row, = memory_feed.reading()["waiters"]
+                    expected = names if switch == "on" else []
+                    self.assertEqual(row.get("targets"), expected)
+                    self.assertEqual([(wait["machine"], wait["place"]) for wait in row["machine_waits"]],
+                                     [(name, 2) for name in expected])
+                    if switch == "on":
+                        self.assertNotIn("is off", str(row))
+                        self.assertNotIn("AWS: off", str(row))
 
     def test_gate_wait_row_gives_one_reason_for_each_refused_target(self) -> None:
         aws = placement.TemporaryExclusion("daily_limit")
@@ -1615,6 +1737,10 @@ document.getElementById("result").textContent =
                 self.assertEqual(machine_icons(cell), [("dim", "hana-gpu")])
                 self.assertIn(f'data-machine="hana-gpu"{badge} role="img"', cell)
                 self.assertIn('<use href="#machine-cloud">', cell)
+
+        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.mac=off\n")
+        updated, = memory_feed.reading()["held_places"]
+        self.assertEqual((updated["position"], updated["targets"]), (2, ("natedev",)))
 
     def test_failed_run_replacement_shows_the_full_wait_and_its_parts(self) -> None:
         base = queued_reading(reservation_reading(), ())

@@ -1116,9 +1116,12 @@ process.stdout.write(JSON.stringify({
                                  else placement.AllowedHost())
             destination = placement.PlacementDestination("mac", "mac", "mac", step_scope)
             candidate = placement.CandidateEligibility(destination, eligibility_state)
+            local = placement.PlacementDestination("local", "natedev", "natedev", step_scope)
+            candidates = (candidate,) if mac_only else (
+                placement.CandidateEligibility(local, placement.AllowedHost()), candidate)
             eligible = ("mac",) if mac_only else ("natedev", "mac")
             placed = rows if recorded_scope else rows[:1]
-            rows = tuple(replace(row, placement_candidates=(candidate,), placement_targets=eligible)
+            rows = tuple(replace(row, placement_candidates=candidates, placement_targets=eligible)
                          for row in placed) + rows[len(placed):]
         reading = replace(reading, view=replace(reading.view, waiting=rows))
         hold = targets.Held("fixture owner", "fixture hold", datetime.fromtimestamp(reading.explanation.now - 60, UTC),

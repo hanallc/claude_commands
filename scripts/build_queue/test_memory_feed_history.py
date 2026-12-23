@@ -2193,6 +2193,13 @@ class MemoryFeedTests(MemoryFeedFixture):
                 rows = self.macroute_page(mac_state=mac_state, claim_matches=claim_matches, mac_only=mac_only,
                                           placement_reason=placement_reason, hold_owner=hold_owner)["waiters"]
                 self.assertEqual([row.get("mac_text") for row in rows], [mac_note, "", ""])
+                if mac_state == "outage":
+                    self.assertEqual([row.get("runs_on") for row in rows], ["natedev", "natedev", "natedev"])
+                    self.assertEqual(rows[0]["machine_waits"], [
+                        memory_feed.MachineWait(machine="natedev", place=1, reason="memory")])
+                    if placement_reason:
+                        self.assertEqual(rows[0].get("candidate_reasons"), "mac: the target does not answer")
+                    continue
                 route = "mac" if mac_only else "natedev or mac"
                 self.assertEqual([row.get("runs_on") for row in rows], [route, "natedev", "natedev"])
                 waits = [] if mac_only else [memory_feed.MachineWait(machine="natedev", place=1, reason="memory")]
@@ -2596,9 +2603,22 @@ class MemoryFeedTests(MemoryFeedFixture):
                     + f"; room {room:.1f} GiB{shortfall}")
 
     def test_build_limits_feed_maps_cells_to_existing_settings(self) -> None:
-        page = self.lane_limits_page()
+        read_settings = memory_feed.read_lane_table_settings
+        saved_at = 0.0
+
+        def save_after_read() -> limits_view.LaneTableSettings:
+            nonlocal saved_at
+            settings = read_settings()
+            with conf.path("build_targets").open("a") as stream:
+                _ = stream.write("enabled.mac=off\n")
+            saved_at = time.time()
+            return settings
+
+        with mock.patch.object(memory_feed, "read_lane_table_settings", save_after_read):
+            page = self.lane_limits_page()
         limits = page.get("build_limits")
         assert limits is not None
+        self.assertLess(limits.lane_read_at, saved_at)
         self.assertEqual({machine: {name: (setting.key, setting.value, setting.minimum, setting.maximum)
                                     for name, setting in rows.items()}
                           for machine, rows in limits.lane_settings.items()}, {

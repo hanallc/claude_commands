@@ -2474,7 +2474,7 @@ function bothLocalMachines(runsOn) {
   return names.length === 2 && names.includes('natedev') && names.includes('mac');
 }
 function routeFields(row) {
-  return [machineField('Runs on', row.kind === 'cloud' ? 'AWS' : row.runs_on || ''),
+  return [machineField('Runs on', row.runs_on ?? (row.kind === 'cloud' ? 'AWS' : '')),
     ...(row.wait_lines?.length || (bothLocalMachines(row.runs_on) && !hasGateReasons(row)) ? [] : routeReasonFields(row))];
 }
 function runFolderFields(folder) {
@@ -2637,8 +2637,12 @@ function stepTooltip(key, data, {machineWaits = [], displayedAws} = {}) {
     if (recorded(row.pid)) rows.push(field('PID', String(row.pid)));
     if (machineWaitTable.length) rows.push(...machineWaitTable);
     else {
-      rows.push(...(candidateReasons.length ? candidateReasons
-        : valueRows('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')), ...routeFields(row));
+      if (row.targets?.length === 0 && row.reason && row.because === row.reason) {
+        rows.push(...detailRows('Waits for', row.reason));
+      } else {
+        rows.push(...(candidateReasons.length ? candidateReasons
+          : valueRows('Waits for', row.kind === 'cloud' ? 'AWS slot' : row.why || 'its turn')), ...routeFields(row));
+      }
       if (!candidateReasons.length && ['build space', 'build hold'].includes(row.why)) rows.push(field('Reason', row.reason));
     }
     if (row.order_note) rows.push(field('Order', row.order_note));
@@ -2723,6 +2727,7 @@ function tooltipRows(key, rawData) {
       {...staffField('Unit', [unit], 'unit'), group:true}, field('Failed run', row.failed_run),
       field('Failed step', row.failed_step || '—'), field(row.ended === 'no_result' ? 'Ended at' : 'Failed at', row.failed_at),
       field('Kept until', row.kept_until),
+      ...detailRows('Because', row.reason),
       aboutUnit('long', 'If the next run of unit ', `${match} arrives before ${row.kept_until}, ` +
         `it starts from place ${row.position}. Runs behind place ${row.position} do not wait for it.`)];
   }
@@ -5432,7 +5437,7 @@ function machineMatches(machine, reading, provider) {
 }
 
 function queueRowMatches(row, reading) {
-  if (machineFilter === "natedev" && /(^| · )natedev: /.test(row.because ?? "")) return false;
+  if (machineFilter === "natedev" && /(^| · )natedev: AWS is on(?:;| · |$)/.test(row.because ?? "")) return false;
   const targets = row.targets?.length ? row.targets : [row.machine];
   return targets.some(machine => machineMatches(machine, reading, row.target_providers?.[machine]));
 }
