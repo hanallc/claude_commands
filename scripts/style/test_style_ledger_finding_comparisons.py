@@ -77,7 +77,7 @@ class FindingComparisons(LedgerTestCase):
                          for item in (finding, outside))
 
         self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
-            "decide-finding-anchor/judgment", "decide-finding-anchor/proof", "decide-finding-origin", "decide-finding-newest"))
+            "decide-finding-anchor/judgment", "decide-finding-anchor/proof"))
 
     def test_move(self) -> None:
         _, source, ids = self.decision_findings()
@@ -207,10 +207,10 @@ class FindingComparisons(LedgerTestCase):
             with mock.patch.object(ledger, "ledger_location", return_value=location):
                 for outcome in ("ready", "waiting"):
                     ledger.record_refill(self.repo, "names", outcome)
-            return tuple((tuple(copy.cells()), observed.line_totals(copy, self.initial_tip, self.sources)) for _ in range(2))
+            return tuple(tuple(copy.cells()) for _ in range(2))
 
         self.compare_ticket_writers(self.ledger(), ("tip-done", "save-result", "save-result"), exercise, proves=(
-            "save-result", "lookup-counts", "save-counts"))
+            "save-result",))
 
     def test_names(self) -> None:
         seed, _, _, _, tip = self.checkpointed_decision_ticket()
@@ -346,7 +346,7 @@ class FindingComparisons(LedgerTestCase):
                 return first, second, last, facts.source_versions()
 
         self.compare_ticket_writers(self.ledger(), (), exercise, read_only=True, proves=(
-            "lookup-cells", "lookup-cell", "save-cell", "save-domain", "lookup-versions"))
+            "save-domain", "lookup-versions"))
 
     def test_history_refusal(self) -> None:
         rule = self.rule("history")
@@ -660,7 +660,7 @@ class FindingComparisons(LedgerTestCase):
                                   facts.source_versions(), (), (), ())
                 return before, load()
 
-        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("lookup-footprint-follow-outcome",))
+        self.compare_ticket_writers(seed, (), read, read_only=True, proves=("save-footprint",))
 
     def test_reuse(self) -> None:
         seed = self.ledger()

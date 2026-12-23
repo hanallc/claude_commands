@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from scripts.style import style_reader
-from scripts.style.style_reader_test_support import candidates, latest_held
+from scripts.style.style_reader_test_support import candidates, held_row, latest_held
 from scripts.style.test_ledger_revision import MIGRATIONS
 from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 
@@ -1167,9 +1167,7 @@ class StyleLedgerFindingsTests(LedgerTestCase):
         _ = self.cli("held", "waive", "--id", finding, "--person", "nate")
         self.record(rule, self.sources[0], self.initial_tip, "waived")
         ledger = self.ledger()
-        writer = ledger._ticket_writer  # pyright: ignore[reportPrivateUsage]
-        row = style_ledger._decision(writer, "finding-newest", rule, self.sources[0])  # pyright: ignore[reportPrivateUsage]
-        self.assertIsInstance(ledger._held_row(row), style_ledger.NoHeldJudgment)  # pyright: ignore[reportPrivateUsage]
+        self.assertIsInstance(held_row(ledger, rule, self.sources[0]), style_ledger.NoHeldJudgment)
         self.assertEqual(ledger.unwaive_held((finding,), style_ledger.WaiveUndoneBy("ana")), (finding,))
         self.assertIsInstance(ledger.named_held((finding,))[0].state, style_ledger.Unfiled)
         self.assertEqual(latest_held(ledger), {(rule, self.sources[0]): self.initial_tip})

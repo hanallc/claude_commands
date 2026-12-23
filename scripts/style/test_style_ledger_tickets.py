@@ -33,7 +33,7 @@ from dataclasses import replace
 from typing import cast, final, override
 from unittest import mock
 from scripts.style import _rule_request, approved_renames, rules
-from scripts.style import refill_cells, refill_facts, refill_findings, refill_inputs
+from scripts.style import refill_facts, refill_findings, refill_inputs
 from scripts.style import style_config
 from scripts.style import style_ledger
 from scripts.style import style_reader, style_sync
@@ -1169,95 +1169,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                     proves=("lookup-footprint", "save-footprint"))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
-    def test_ticket_writer_cell_reads(self) -> None:
-        self._use_reader_protocol()
-        seed = self.ledger()
-        with closing(sqlite3.connect(self.root / "cells.sqlite")) as db:
-            with closing(sqlite3.connect(seed.database)) as original:
-                original.backup(db)
-            _ = style_reader.TicketWriter(db)
-            facts = refill_facts.RefillFacts(db, "store", "catalog")
-            cells = refill_cells.JudgmentCells(facts, "synced")
-            paths = tuple(f"{index}.rs" for index in range(32))
-            observed.save_open_cells(cells, paths, "identity")
-            calls: list[str] = []
-            db.set_trace_callback(calls.append)
-            for transaction in (False, True):
-                if transaction:
-                    _ = db.execute("BEGIN IMMEDIATE")
-                calls.clear()
-                for _scan in range(2):
-                    self.assertEqual(observed.cell_rows(cells, paths), (("open", ""),) * 32)
-                if transaction:
-                    self.assertEqual(sum("lookup-cell'" in sql for sql in calls), 64)
-                    db.rollback()
-                else:
-                    self.assertEqual(sum("lookup-cells" in sql for sql in calls), 2)
-
-            def read() -> tuple[str, str]:
-                return observed.cell_rows(cells, paths[:1])[0]
-
-            self.assertEqual(read(), ("open", ""))
-            with db:
-                _ = db.execute("UPDATE refill_cells SET verdict='held' WHERE path='0.rs'")
-            self.assertEqual(read(), ("open", "held"))
-            with closing(sqlite3.connect(self.root / "cells.sqlite")) as peer, peer:
-                _ = peer.execute("UPDATE refill_cells SET verdict='clean' WHERE path='0.rs'")
-            self.assertEqual(read(), ("open", "clean"))
-            _ = db.execute("BEGIN IMMEDIATE")
-            _ = db.execute("UPDATE refill_cells SET dirty_version=1 WHERE path='0.rs'")
-            self.assertIsNone(facts.rust("lookup-cell", '["catalog","rule","0.rs","synced"]'))
-            observed.save_open_cells(cells, paths[:1], "identity")
-            self.assertEqual(read(), ("open", ""))
-            _ = db.execute("SAVEPOINT nested")
-            _ = db.execute("UPDATE refill_cells SET verdict='held' WHERE path IN ('0.rs','1.rs')")
-            self.assertEqual(read(), ("open", "held"))
-            _ = db.execute("ROLLBACK TO nested")
-            self.assertEqual(observed.cell_rows(cells, paths[:2]), (("open", ""),) * 2)
-            db.rollback()
-            self.assertEqual(read(), ("open", "clean"))
-
-    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
-    def test_ticket_writer_line_counts(self) -> None:
-        paths = ("first.txt", "same.txt", "empty.txt", "third.txt")
-        for path, text in zip(paths, ("a\r\nb\rc\u2028", "a\r\nb\rc\u2028", "", "z\x85x"), strict=True):
-            self.write(path, text)
-        _ = (self.repo / "bad.txt").write_bytes(b"valid\n\xff")
-        tip = self.commit("Include duplicate blobs and invalid UTF-8")
-        seed = self.ledger()
-        failures: list[tuple[str, str]] = []
-
-        def exercise(copy: style_ledger.Ledger) -> object:
-            copy.tip_done(tip)
-            with self.assertRaises(UnicodeDecodeError) as invalid:
-                _ = observed.line_totals(copy, tip, (*paths, "bad.txt"))
-            self.assertEqual(invalid.exception.start, 6)
-
-            def count() -> None:
-                with copy.selection_write(), copy.selection_effect():
-                    _ = observed.line_totals(copy, tip, paths)
-
-            self._check_writer_rollback(copy, "INSERT ON refill_objects", count)
-            with mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as request:
-                for _ in range(2):
-                    self.assertEqual(observed.line_totals(copy, tip, paths), dict(zip(paths, (3, 3, 0, 2), strict=True)))
-                calls = [call for call in request.call_args_list if call.args[0] == "line_counts"]
-                self.assertEqual(len(calls), 1)
-            with self.assertRaises(style_ledger.GitReadFailed) as missing:
-                _ = observed.line_totals(copy, tip, ("missing.txt",))
-            failures.append((str(invalid.exception), str(missing.exception)))
-            return failures[-1]
-
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
-                                    proves=("lookup-counts", "save-counts"))
-
-    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_refill_cells(self) -> None:
         rule = self.rule("refill")
         extra = "crates/alpha/src/café.rs"
         self.write(extra, "pub fn café() {}\n")
         added = self.commit("Add a source with a non-ASCII name")
-        results: list[tuple[tuple[style_ledger.Cell, ...], dict[str, int]]] = []
+        results: list[tuple[style_ledger.Cell, ...]] = []
 
         def exercise(copy: style_ledger.Ledger) -> object:
             copy.tip_done(tip)
@@ -1274,18 +1191,18 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with (_rule_request.session() if shared else nullcontext(),
                   mock.patch.object(_rule_request, "read", wraps=_rule_request.read) as request):
                 for _ in range(2):
-                    results.append((tuple(copy.cells()), observed.line_totals(copy, tip, paths)))
+                    results.append(tuple(copy.cells()))
                 if shared:
                     self.assertIn("ticket_coverage", [call.args[0] for call in request.call_args_list])
             self.assertEqual(results[-2], results[-1])
             with copy.selection_write(), copy.selection_effect():
-                self.assertEqual(tuple(copy.cells()), results[-1][0])
+                self.assertEqual(tuple(copy.cells()), results[-1])
             with closing(sqlite3.connect(copy.database)) as db:
-                for table in ("refill_cells", "refill_cell_ancestors", "refill_objects", "refill_results"):
+                for table in ("refill_cells", "refill_cell_ancestors", "refill_results"):
                     self.assertIsNotNone(cast(tuple[int] | None, db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()))
             return results[-2:]
 
-        for tip, paths in ((self.initial_tip, tuple(self.sources)), (added, (*self.sources, extra))):
+        for tip in (self.initial_tip, added):
             with self.subTest(tip=tip):
                 self.set_tip(tip)
                 self.record(rule, self.sources[0], tip)
@@ -1294,8 +1211,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                 self.compare_ticket_writers(seed, ("tip-done",) + ("save-result",) * 3, exercise,
                                                 proves=("save-result",))
                 if tip == added:
-                    self.assertIn(extra, {cell.path for cell in results[-1][0]})
-                    self.assertEqual(results[-1][1][extra], 1)
+                    self.assertIn(extra, {cell.path for cell in results[-1]})
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_refresh(self) -> None:
@@ -1488,45 +1404,6 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             with mock.patch.object(_rule_request, "read", side_effect=conflict):
                 with self.assertRaisesRegex(style_ledger.ChangedBeforeLock, "ledger changed during coverage"):
                     _ = tuple(ledger.cells())
-
-    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
-    def test_ticket_writer_refill_counts(self) -> None:
-        _ = self.rule("counts")
-        self._compare_counts(self.initial_tip, (*self.sources, self.sources[0]))
-
-    @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
-    def test_ticket_writer_mixed_counts(self) -> None:
-        self.write("mixed.txt", "a\r\nb\x1c\x1d\x1e\x85\u2028\u2029last")
-        tip = self.commit("Add all line separators")
-        _ = self.rule("mixed")
-        self._compare_counts(tip, (*self.sources, "mixed.txt", self.sources[0]), prime="mixed.txt")
-
-    def _compare_counts(self, tip: str, paths: tuple[str, ...], *, prime: str = "") -> None:
-        self.set_tip(tip)
-        seed = self.ledger()
-        replies: list[list[tuple[int, str, str]]] = []
-        expected = {path: len((self.repo / path).read_text().splitlines()) for path in paths}
-
-        def exercise(copy: style_ledger.Ledger) -> object:
-            copy.tip_done(tip)
-            if prime:
-                self.assertEqual(observed.line_totals(copy, tip, (prime,)), {prime: 8})
-            replies.append([])
-
-            def count() -> None:
-                with copy.selection_write(), copy.selection_effect():
-                    _ = observed.line_totals(copy, tip, paths)
-
-            self._check_writer_rollback(copy, "INSERT ON refill_objects", count)
-            with mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)):
-                for _ in range(2):
-                    self.assertEqual(observed.line_totals(copy, tip, paths), expected)
-                    result = self.cli("status", "--json")
-                    replies[-1].append((result.returncode, result.stdout, result.stderr))
-            return replies[-1]
-
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
-                                    proves=("lookup-counts", "save-counts"))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_crate_status(self) -> None:
@@ -3638,7 +3515,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             return replies[-1]
 
         self.compare_ticket_writers(ledger, ("hold",) * 3, exercise,
-                                    proves=("hold", "decide-finding-origin", "decide-finding-list/structure"))
+                                    proves=("hold", "decide-finding-list/structure"))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_hold(self) -> None:

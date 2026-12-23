@@ -958,15 +958,6 @@
     "+ \"refill_rows\" VALUES('held_findings','35ffc290956e502a',5,1)",
     "+ \"refill_tables\" VALUES('held_findings',5,0)"
   ],
-  "StyleLedgerTicketsTests.test_ticket_writer_line_counts.1": [
-    "reply (\"'utf-8' codec can't decode byte 0xff in position 6: invalid start byte\", \"git show failed (exit 128) ('<git1>:missing.txt',)\")",
-    "writes tip-done",
-    "revision changed",
-    "+ \"processed_tips\" VALUES('<git1>','<clock1>','linted')",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git2>',1,'line_count','',0,'','','','','',0)",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git3>',1,'line_count','',2,'','','','','',0)",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git4>',1,'line_count','',3,'','','','','',0)"
-  ],
   "StyleLedgerTicketsTests.test_ticket_writer_lint.1": [
     "reply [(1, '{}')]",
     "writes lint lint lint lint",
@@ -1187,17 +1178,6 @@
     "+ \"refill_tables\" VALUES('tickets',11,0)",
     "+ \"ticket_predecessors\" VALUES('1002','1003')",
     "+ \"tickets\" VALUES('1003','<native1>','read','names','','.','[\"crates/alpha/src/lib.rs\"]','[]','[\"global:rust/read.md\"]','{\"global:rust/read.md\": \"<git4>\"}','checkpointed','','<git1>','<clock1>','<clock1>','','','[]','[]','','')"
-  ],
-  "StyleLedgerTicketsTests.test_ticket_writer_mixed_counts.1": [
-    "reply [(0, '{\"cells\": [{\"crate\": \"crates/alpha\", \"family\": \"names\", \"path\": \"crates/alpha/src/lib.rs\", \"rule\": \"global:rust/mixed.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/alpha\", \"family\": \"names\", \"path\": \"crates/alpha/src/other.rs\", \"rule\": \"global:rust/mixed.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/beta\", \"family\": \"names\", \"path\": \"crates/beta/src/lib.rs\", \"rule\": \"global:rust/mixed.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/beta\", \"family\": \"names\", \"path\": \"crates/beta/src/other.rs\", \"rule\": \"global:rust/mixed.md\", \"state\": \"open\", \"tier\": \"C\"}], \"unclassified_rules\": []}\\n', ''), (0, '{\"cells\": [{\"crate\": \"crates/alpha\", \"family\": \"names\", \"path\": \"crates/alpha/src/lib.rs\", \"rule\": \"global:rust/mixed.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/alpha\", \"family\": \"names\", \"path\": \"crates/alpha/src/other.rs\", \"rule\": \"global:rust/mixed.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/beta\", \"family\": \"names\", \"path\": \"crates/beta/src/lib.rs\", \"rule\": \"global:rust/mixed.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/beta\", \"family\": \"names\", \"path\": \"crates/beta/src/other.rs\", \"rule\": \"global:rust/mixed.md\", \"state\": \"open\", \"tier\": \"C\"}], \"unclassified_rules\": []}\\n', '')]",
-    "writes tip-done",
-    "revision changed",
-    "- \"refill_tables\" VALUES('sync',1,0)",
-    "+ \"processed_tips\" VALUES('<git1>','<clock1>','linted')",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git2>',1,'line_count','',1,'','','','','',0)",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git3>',1,'line_count','',2,'','','','','',0)",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git4>',1,'line_count','',8,'','','','','',0)",
-    "+ \"refill_tables\" VALUES('sync',1,1)"
   ],
   "StyleLedgerTicketsTests.test_ticket_writer_move.1": [
     "reply (HeldFinding(finding_id='2f0b8b3293ea8940', rule='global:rust/names.md', path='crates/alpha/src/b.rs', line=2, text='old: u32,', kind='rename', before='Parent::old', after='Parent::new', rule_blob='<git1>', ticket='4000', state=Filed(proposal=PosixPath('<root>/decision.md')), build_ticket=NoBuildTicket(), reading=NotReadByPerson(), waive_undo=NoWaiveUndo(), follow=FollowedDeclaration(from_path='crates/alpha/src/a.rs', from_line=2, commit='<git2>'), waive_provenance=<WaiveProvenance.UNRECORDED: 'unrecorded'>, waive_actor=NoRecordedWaiveActor(), rename_disposition=NoOuterBindingBlock()),)",
@@ -1486,7 +1466,7 @@
     "+ \"rule_generations\" VALUES('global:rust/read.md','<git1>',0)"
   ],
   "StyleLedgerTicketsTests.test_ticket_writer_refill_cells.1": [
-    "reply [((Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')), {'crates/alpha/src/lib.rs': 2, 'crates/alpha/src/other.rs': 1, 'crates/beta/src/lib.rs': 2, 'crates/beta/src/other.rs': 1}), ((Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')), {'crates/alpha/src/lib.rs': 2, 'crates/alpha/src/other.rs': 1, 'crates/beta/src/lib.rs': 2, 'crates/beta/src/other.rs': 1})]",
+    "reply [(Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')), (Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open'))]",
     "writes tip-done save-result save-result save-result",
     "revision changed",
     "- \"refill_tables\" VALUES('judgments',1,0)",
@@ -1499,15 +1479,13 @@
     "+ \"refill_cells\" VALUES('[\"<digest2>\",\"global:rust/refill.md\",\"crates/beta/src/lib.rs\",\"synced\"]','<digest2>','global:rust/refill.md','crates/beta/src/lib.rs','synced','<digest4>','open','',0,'[]','crates/beta','names','C','')",
     "+ \"refill_cells\" VALUES('[\"<digest2>\",\"global:rust/refill.md\",\"crates/beta/src/other.rs\",\"synced\"]','<digest2>','global:rust/refill.md','crates/beta/src/other.rs','synced','<digest5>','open','',0,'[]','crates/beta','names','C','')",
     "+ \"refill_dependencies\" VALUES('refill_cells','[\"<digest2>\",\"global:rust/refill.md\",\"crates/alpha/src/lib.rs\",\"synced\"]','judgments','1','')",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git2>',1,'line_count','',1,'','','','','',0)",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git3>',1,'line_count','',2,'','','','','',0)",
     "+ \"refill_results\" VALUES('names','<clock1>','ready','',0,0,0,0)",
     "+ \"refill_tables\" VALUES('judgments',1,1)",
     "+ \"refill_tables\" VALUES('rule_generations',1,1)",
     "+ \"refill_tables\" VALUES('sync',1,1)"
   ],
   "StyleLedgerTicketsTests.test_ticket_writer_refill_cells.2": [
-    "reply [((Cell(rule='global:rust/refill.md', path='crates/alpha/src/café.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')), {'crates/alpha/src/café.rs': 1, 'crates/alpha/src/lib.rs': 2, 'crates/alpha/src/other.rs': 1, 'crates/beta/src/lib.rs': 2, 'crates/beta/src/other.rs': 1}), ((Cell(rule='global:rust/refill.md', path='crates/alpha/src/café.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')), {'crates/alpha/src/café.rs': 1, 'crates/alpha/src/lib.rs': 2, 'crates/alpha/src/other.rs': 1, 'crates/beta/src/lib.rs': 2, 'crates/beta/src/other.rs': 1})]",
+    "reply [(Cell(rule='global:rust/refill.md', path='crates/alpha/src/café.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')), (Cell(rule='global:rust/refill.md', path='crates/alpha/src/café.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open'))]",
     "writes tip-done save-result save-result save-result",
     "revision changed",
     "- \"refill_tables\" VALUES('judgments',2,0)",
@@ -1523,23 +1501,10 @@
     "+ \"refill_cells\" VALUES('[\"<digest2>\",\"global:rust/refill.md\",\"crates/beta/src/other.rs\",\"synced\"]','<digest2>','global:rust/refill.md','crates/beta/src/other.rs','synced','<digest6>','open','',0,'[]','crates/beta','names','C','')",
     "+ \"refill_dependencies\" VALUES('refill_cells','[\"<digest2>\",\"global:rust/refill.md\",\"crates/alpha/src/lib.rs\",\"synced\"]','judgments','1','')",
     "+ \"refill_dependencies\" VALUES('refill_cells','[\"<digest2>\",\"global:rust/refill.md\",\"crates/alpha/src/lib.rs\",\"synced\"]','judgments','2','')",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git3>',1,'line_count','',1,'','','','','',0)",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git4>',1,'line_count','',1,'','','','','',0)",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git5>',1,'line_count','',2,'','','','','',0)",
     "+ \"refill_results\" VALUES('names','<clock1>','ready','',0,0,0,0)",
     "+ \"refill_tables\" VALUES('judgments',2,2)",
     "+ \"refill_tables\" VALUES('rule_generations',1,1)",
     "+ \"refill_tables\" VALUES('sync',2,2)"
-  ],
-  "StyleLedgerTicketsTests.test_ticket_writer_refill_counts.1": [
-    "reply [(0, '{\"cells\": [{\"crate\": \"crates/alpha\", \"family\": \"names\", \"path\": \"crates/alpha/src/lib.rs\", \"rule\": \"global:rust/counts.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/alpha\", \"family\": \"names\", \"path\": \"crates/alpha/src/other.rs\", \"rule\": \"global:rust/counts.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/beta\", \"family\": \"names\", \"path\": \"crates/beta/src/lib.rs\", \"rule\": \"global:rust/counts.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/beta\", \"family\": \"names\", \"path\": \"crates/beta/src/other.rs\", \"rule\": \"global:rust/counts.md\", \"state\": \"open\", \"tier\": \"C\"}], \"unclassified_rules\": []}\\n', ''), (0, '{\"cells\": [{\"crate\": \"crates/alpha\", \"family\": \"names\", \"path\": \"crates/alpha/src/lib.rs\", \"rule\": \"global:rust/counts.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/alpha\", \"family\": \"names\", \"path\": \"crates/alpha/src/other.rs\", \"rule\": \"global:rust/counts.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/beta\", \"family\": \"names\", \"path\": \"crates/beta/src/lib.rs\", \"rule\": \"global:rust/counts.md\", \"state\": \"open\", \"tier\": \"C\"}, {\"crate\": \"crates/beta\", \"family\": \"names\", \"path\": \"crates/beta/src/other.rs\", \"rule\": \"global:rust/counts.md\", \"state\": \"open\", \"tier\": \"C\"}], \"unclassified_rules\": []}\\n', '')]",
-    "writes tip-done",
-    "revision changed",
-    "- \"refill_tables\" VALUES('sync',1,0)",
-    "+ \"processed_tips\" VALUES('<git1>','<clock1>','linted')",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git2>',1,'line_count','',1,'','','','','',0)",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git3>',1,'line_count','',2,'','','','','',0)",
-    "+ \"refill_tables\" VALUES('sync',1,1)"
   ],
   "StyleLedgerTicketsTests.test_ticket_writer_refill_facts.1": [
     "reply (ListedSite(rule='global:rust/listed.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', line=1, text='pub fn value() -> u32 { 1 }'), ListedSite(rule='global:rust/listed.md', path='crates/alpha/src/other.rs', crate='crates/alpha', line=1, text='pub fn value() -> u32 { 1 }'), ListedSite(rule='global:rust/listed.md', path='crates/beta/src/lib.rs', crate='crates/beta', line=1, text='pub fn value() -> u32 { 1 }'), ListedSite(rule='global:rust/listed.md', path='crates/beta/src/other.rs', crate='crates/beta', line=1, text='pub fn value() -> u32 { 1 }'))",

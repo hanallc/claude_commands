@@ -6,7 +6,7 @@ import subprocess
 import sys
 from typing import cast
 
-from scripts.style import _rule_request, refill_cells, refill_findings, refill_inputs, rules, style_ledger, style_reader
+from scripts.style import refill_cells, refill_findings, refill_inputs, rules, style_ledger, style_reader
 
 
 def fixed_reader(root: Path, fixture: str, *, version: str = "", calls: Path | None = None) -> Path:
@@ -54,12 +54,13 @@ def replay_reply(fixture: str, version: str) -> None:
 
 
 def listed_sites(ledger: style_ledger.Ledger, rule: str, crate: str | None = None) -> tuple[style_ledger.ListedSite, ...]:
-    """Read the sites that the Rust writer stored at the current tip."""
+    """Read the sites that the writer stored at the current tip."""
     tip = ledger._synced_tip()  # pyright: ignore[reportPrivateUsage]
-    writer = ledger._ticket_writer  # pyright: ignore[reportPrivateUsage]
-    rows = style_ledger._decision(writer, "listed-sites", rule, tip.commit)  # pyright: ignore[reportPrivateUsage]
+    connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+    rows = cast(list[tuple[str, int, str]], connection.execute(
+        "SELECT path,line,text FROM listed_sites WHERE rule=? AND tip=? ORDER BY path,line,text", (rule, tip.commit)).fetchall())
     return tuple(style_ledger.ListedSite(rule, path, tip.crate(path), line, text)
-                 for path, line, text in cast(list[tuple[str, int, str]], rows) if crate is None or tip.crate(path) == crate)
+                 for path, line, text in rows if crate is None or tip.crate(path) == crate)
 
 
 def candidates(ledger: style_ledger.Ledger) -> tuple[style_ledger.RuleCandidate, ...]:
@@ -71,9 +72,12 @@ def candidates(ledger: style_ledger.Ledger) -> tuple[style_ledger.RuleCandidate,
 
 
 def latest_held(ledger: style_ledger.Ledger) -> dict[tuple[str, str], str]:
-    writer = ledger._ticket_writer  # pyright: ignore[reportPrivateUsage]
-    rows = style_ledger._decision(writer, "record-latest-held")  # pyright: ignore[reportPrivateUsage]
-    return {(rule, path): commit for rule, path, commit in cast(list[tuple[str, str, str]], rows)}
+    connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+    rows = cast(list[tuple[str, str, str]], connection.execute(
+        'SELECT j.rule,j.path,j."commit" FROM active_judgments j WHERE j.verdict=\'held\' '
+        + "AND j.id=(SELECT latest.id FROM active_judgments latest WHERE latest.rule=j.rule AND latest.path=j.path "
+        + "ORDER BY latest.recorded_at DESC,latest.id DESC LIMIT 1)").fetchall())
+    return {(rule, path): commit for rule, path, commit in rows}
 
 
 def last_kind(ledger: style_ledger.Ledger, unit: str) -> str | None:
@@ -82,15 +86,22 @@ def last_kind(ledger: style_ledger.Ledger, unit: str) -> str | None:
 
 def judged(ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding) -> style_ledger.JudgedCommit | style_ledger.NoJudgedCommit:
     writer = ledger._ticket_writer  # pyright: ignore[reportPrivateUsage]
-    origin = cast(tuple[str, str] | None, style_ledger._decision(writer, "finding-origin", finding.ticket))  # pyright: ignore[reportPrivateUsage]
-    judging = ((origin[0], origin[1]),) if origin else ()
+    connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+    origin = cast(tuple[str, str] | None, connection.execute(
+        "SELECT checkpoint,base FROM tickets WHERE id=?", (finding.ticket,)).fetchone())
+    judging = (origin,) if origin else ()
     reply = ledger._anchor_read(writer, judging, "judgment")  # pyright: ignore[reportPrivateUsage]
     commit = style_reader.json_text(reply["commit"])
     return style_ledger.JudgedCommit(commit) if commit else style_ledger.NoJudgedCommit()
 
 
 def held_row(ledger: style_ledger.Ledger, rule: str, path: str) -> style_ledger.NewestHeldJudgment | style_ledger.NoHeldJudgment:
-    row = style_ledger._decision(ledger._ticket_writer, "finding-newest", rule, path)  # pyright: ignore[reportPrivateUsage]
+    connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+    row = cast(object, connection.execute(
+        'SELECT id,rule,path,"commit",ticket,worker,rule_blob,input_scope,input_fingerprint,declared_scope,read_files,'
+        + "(SELECT id FROM active_judgments WHERE rule=?1 AND path=?2 ORDER BY recorded_at DESC,id DESC LIMIT 1) "
+        + "FROM active_judgments WHERE rule=?1 AND path=?2 AND verdict='held' ORDER BY recorded_at DESC,id DESC LIMIT 1",
+        (rule, path)).fetchone())
     return ledger._held_row(row)  # pyright: ignore[reportPrivateUsage]
 
 
@@ -109,54 +120,37 @@ def repeated(ledger: style_ledger.Ledger, cells: tuple[style_ledger.Cell, ...], 
 
 def stored_outcome(results: refill_findings.FindingResults, identity: str) -> refill_findings.StoredFindingProof | refill_inputs.UnstoredFact:
     fingerprint = refill_inputs.input_identity((refill_findings.FINDING_RESULT_VERSION, ()))
-    row = cast(tuple[str, str, str] | None, results.facts.rust(
-        "lookup-footprint-follow-outcome", results.key(identity, "synced"), fingerprint))
+    # The stored proofs use the original Python type names.
+    row = cast(tuple[str, str, str] | None, results.facts.connection.execute(
+        "SELECT CASE json_extract(r.result,'$.tuple[0].type') "
+        + "WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place' "
+        + "WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read' "
+        + "ELSE json_extract(r.result,'$.tuple[0]') END,f.objects,f.approvals "
+        + "FROM refill_findings f JOIN refill_finding_results r ON r.digest=f.result "
+        + "WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
+        (results.key(identity, "synced"), fingerprint)).fetchone())
     if row is None:
         return refill_inputs.UnstoredFact()
     return refill_findings.StoredFindingProof(row[0], tuple(cast(list[str], json.loads(row[1]))),
                                               tuple((p, a) for p, a in cast(list[tuple[str, bool]], json.loads(row[2]))))
 
 
-def line_totals(ledger: style_ledger.Ledger, tip: str, paths: tuple[str, ...]) -> dict[str, int]:
-    """Exercise the Rust count reader and the extension on the test connection."""
-    blobs = style_ledger.tree_entries(ledger.repo, tip)
-    objects = {path: blobs[path].object for path in paths if path in blobs}
-    store = str(ledger.git_common_directory(ledger.repo))
-    facts = ledger._judgment_facts()  # pyright: ignore[reportPrivateUsage]
-    counts, _, missing = cast(tuple[dict[str, int], list[str], list[str]], facts.rust(
-        "lookup-counts", store, list(dict.fromkeys(objects.values())), ()))
-    if missing:
-        reply = _rule_request.read("line_counts", repo=str(ledger.repo), blobs=missing, cached=[])
-        if "invalid_utf8" in reply:
-            _ = bytes(cast(list[int], reply["invalid_utf8"])).decode()
-        counts.update(cast(dict[str, int], reply["counts"]))
-        with facts.publication():
-            _ = facts.rust("save-counts", store, [(blob, counts[blob]) for blob in missing])
-    for path in paths:
-        if path not in objects:
-            _ = style_ledger._git_bytes(ledger.repo, "show", f"{tip}:{path}")  # pyright: ignore[reportPrivateUsage]
-    return {path: counts[blob] for path, blob in objects.items()}
+def _cell_key(cells: refill_cells.JudgmentCells, path: str) -> str:
+    return json.dumps((cells.facts.catalog, "rule", path, cells.view), separators=(",", ":"))
 
 
-def save_open_cells(cells: refill_cells.JudgmentCells, paths: tuple[str, ...], identity: str = "") -> None:
+def save_open_cells(cells: refill_cells.JudgmentCells, paths: tuple[str, ...]) -> None:
     facts = cells.facts
-    versions = facts.source_versions()
     with facts.publication():
-        for path in paths:
-            key = json.dumps((facts.catalog, "rule", path, cells.view), separators=(",", ":"))
-            values = {"consumer_key": key, "catalog": facts.catalog, "rule": "rule", "path": path,
-                      "view": cells.view, "input_identity": identity or path, "state": "open", "verdict": "",
-                      "dirty_version": 0, "objects": "[]", "crate": "alpha", "family": "names", "tier": "C", "tip_reads": ""}
-            _ = facts.rust("save-cell", {"versions": versions, "values": values, "edges": []})
+        _ = facts.connection.executemany(
+            "INSERT INTO refill_cells(consumer_key,catalog,rule,path,view,input_identity,state,verdict,dirty_version,"
+            + "objects,crate,family,tier,tip_reads) VALUES (?,?,'rule',?,?,?,'open','',0,'[]','alpha','names','C','')",
+            [(_cell_key(cells, path), facts.catalog, path, cells.view, path) for path in paths])
 
 
 def cell_rows(cells: refill_cells.JudgmentCells, paths: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
-    facts = cells.facts
-    keys = [json.dumps((facts.catalog, "rule", path, cells.view), separators=(",", ":")) for path in paths]
-    if facts.connection.in_transaction:
-        rows = [cast(list[str], facts.rust("lookup-cell", key)) for key in keys]
-    else:
-        batch = cast(dict[str, list[str]], facts.rust("lookup-cells", facts.catalog, cells.view, "rule", None))
-        rows = [batch[key] for key in keys]
+    rows = [cast(tuple[str, str], cells.facts.connection.execute(
+        "SELECT state,verdict FROM refill_cells WHERE consumer_key=? AND dirty_version=0",
+        (_cell_key(cells, path),)).fetchone()) for path in paths]
     cells.used.update(("rule", path) for path in paths)
-    return tuple((row[1], row[2]) for row in rows)
+    return tuple(rows)

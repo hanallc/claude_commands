@@ -51,15 +51,13 @@
     "+ \"sync\" VALUES(1,'<git2>','refs/heads/main','<clock1>')"
   ],
   "FindingComparisons.test_cells.1": [
-    "reply (((Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')), {'crates/alpha/src/lib.rs': 2, 'crates/alpha/src/other.rs': 1, 'crates/beta/src/lib.rs': 2, 'crates/beta/src/other.rs': 1}), ((Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')), {'crates/alpha/src/lib.rs': 2, 'crates/alpha/src/other.rs': 1, 'crates/beta/src/lib.rs': 2, 'crates/beta/src/other.rs': 1}))",
+    "reply ((Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')), (Cell(rule='global:rust/refill.md', path='crates/alpha/src/lib.rs', crate='crates/alpha', tier='C', family='names', state='current'), Cell(rule='global:rust/refill.md', path='crates/alpha/src/other.rs', crate='crates/alpha', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/lib.rs', crate='crates/beta', tier='C', family='names', state='open'), Cell(rule='global:rust/refill.md', path='crates/beta/src/other.rs', crate='crates/beta', tier='C', family='names', state='open')))",
     "writes tip-done save-result save-result",
     "revision changed",
     "- \"refill_tables\" VALUES('judgments',1,0)",
     "- \"refill_tables\" VALUES('rule_generations',1,0)",
     "- \"refill_tables\" VALUES('sync',1,0)",
     "+ \"processed_tips\" VALUES('<git1>','<clock1>','linted')",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git2>',1,'line_count','',1,'','','','','',0)",
-    "+ \"refill_objects\" VALUES('<root>/sample/.git','<git3>',1,'line_count','',2,'','','','','',0)",
     "+ \"refill_results\" VALUES('names','<clock1>','waiting','',0,0,0,0)",
     "+ \"refill_tables\" VALUES('judgments',1,1)",
     "+ \"refill_tables\" VALUES('rule_generations',1,1)",

@@ -314,7 +314,7 @@ class RecordComparisons(LedgerTestCase):
             return before, str(missing.exception), changed, latest_held(copy)
 
         self.compare_ticket_writers(seed, ("correct",), correct,
-                                    proves=("decide-record-correctable", "decide-record-latest-held"))
+                                    proves=("decide-record-correctable",))
 
     def test_listing(self) -> None:
         rule = self.rule("listed", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
@@ -328,10 +328,10 @@ class RecordComparisons(LedgerTestCase):
 
         def compare() -> None:
             self.compare_ticket_writers(seed, ("listed-sites", "set-tip"), sites,
-                                        proves=("decide-listed-sites", "decide-listing", "decide-record-listing"))
+                                        proves=("decide-listing", "decide-record-listing"))
 
         compare()
-        _reject_decision_change(self, compare, "listed-sites", [])
+        _reject_decision_change(self, compare, "listing", "legacy")
 
     def test_coverage_tools(self) -> None:
         rule = self.rule("locked", "tier: A\nmechanism: clippy\n")
