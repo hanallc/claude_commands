@@ -275,7 +275,10 @@ That refusal exits 2. It creates no relay or queue.
 Explicit `uds:`, `session:`, `codex:`, and `worker:` addresses also select a matching staff row's `current_session`.
 Worker lookup uses the native ID from the local or peer roster. The roster and registry supply transport for the current session.
 A staff member's old live socket cannot override its current session.
-Explicit non-staff addresses keep their transport, peer lookup, and queue behavior.
+The release worker checks queued `session:` and `codex:` addresses without a staff match. It skips routing if neither roster has a match.
+The worker shares these rosters only for absence checks in one release cycle.
+A possible match requires a fresh lookup before delivery.
+The next cycle reads both rosters again, even after an error.
 `uds:` stays on this machine. `--machine HOST` forwards the selected address.
 
 The SendMessage-miss hook uses the same resolver and snapshot. It reports the matching transport and a send command.
@@ -480,7 +483,8 @@ The client writes `outbox/.<id>.json.tmp` and publishes `outbox/<id>.json` with 
 A keyed send stores one postmaster stage record under the registered recipient's session ID.
 Different addresses for that session use the same record.
 The record contains the entry ID, owner PID, process start time, and stage.
-The key file replacement syncs its content and directory before the next step starts.
+Send syncs the changed records in `keys.changes` or the replacement `keys.json` before the next step starts.
+Send also syncs the directory when it creates or replaces a file.
 
 | Stage | Meaning and recovery |
 |---|---|
@@ -983,7 +987,9 @@ Release recalculates the priority of a kept decision.
 - A director notice leaves the worker copy in the queue. A resume checks the staff ID, run ID and pass ID before delivery.
 - When the pass ends or changes, cleanup requires director acceptance. A failed handoff or unknown ownership keeps the result.
 - After a resume, the timer retries the retained result for one more period. Cancellation before submission does not confirm delivery.
-- At the deadline, the sender retries the handoff with the same receipt unless the director already accepted the result.
+- Before a retry, the sender checks the director transcript for the earlier handoff. A matching receipt confirms delivery.
+- The director queue owns the retry while it holds the result. Director acceptance cancels a pending duty notice.
+- A new Codex handoff uses the director staff queue. The sender also checks older thread queues for the same source and director.
 - At the deadline, the log records an accepted director handoff as `kept`. Only worker delivery confirms the result for the worker.
 - `pushover.py` exit 2 also means usage or missing keys; only the `refused before sending:` stderr marker marks a refusal. A caller with no keys and no action flag gets the action refusal, not `keys missing`.
 - Every roster problem on stderr carries `could not read: `, so a machine not reached reads `could not read: <host>: not reached: <why>` (exit 1). In a sandbox this usually means rerun outside it, or use `--here`.

@@ -1,4 +1,4 @@
-"""Check the words of the List with a private configuration folder."""
+"""Check List words and rules with a private configuration folder."""
 from __future__ import annotations
 
 import io
@@ -27,6 +27,56 @@ def with_words(text: str, words: dict[str, str]) -> str:
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_rules_follow_the_private_file(self) -> None:
+        text = repository_text()
+        for key, value in (
+            ("types.bug.workflow", "study"),
+            ("types.enhancement.workflow", "study"),
+            ("types.feature.workflow", "study"),
+            ("workflow.study.start", "scheduled, new"),
+            ("workflow.study.steps", "testing, reporting"),
+            ("workflow.study.end", "none"),
+        ):
+            text = re.sub(rf"(?m)^{re.escape(key)}=.*$", f"{key}={value}", text)
+        host = conf.local_host_key_name()
+        local = re.sub(r"(?m)^marks\.paused\.shown=", f"marks.paused.shown.{host}=", text)
+        for case, contents, end in (
+            ("unselected code workflow", text, frozenset[str]()),
+            ("blank Plan end", text + "\nworkflow.plan.end=\n", frozenset[str]()),
+            ("local mark and Plan end", local + f"\nworkflow.plan.end.{host}=closed\n", frozenset({"closed"})),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CONF_DIR=folder):
+                _ = conf.path("workflow").write_text(contents, encoding="utf-8")
+                rules = workflow.read_rules()
+                study = rules.workflows[rules.by_type[list_records.ItemType.BUG]]
+                self.assertEqual(study.start, {"scheduled", "new"})
+                self.assertEqual(study.steps, {"testing", "reporting"})
+                self.assertEqual(study.end, set())
+                self.assertEqual(rules.workflows["plan"].end, end)
+                self.assertIn("writing", rules.workflows["code"].steps)
+                self.assertIn(list_records.ItemMark.PAUSED, rules.marks)
+
+    def test_rule_recovery(self) -> None:
+        with patch.dict(os.environ, CONF_DIR=str(conf.repository_root() / "config")):
+            original = workflow.read_rules()
+        changed = re.sub(r"(?m)^workflow.code.start=.*$", "workflow.code.start=queued", repository_text())
+        for case, contents in (
+            ("missing file", ""),
+            ("missing key", re.sub(r"(?m)^workflow.code.end=.*$", "", changed)),
+            ("blank key", re.sub(r"(?m)^workflow.code.end=.*$", "workflow.code.end=", changed)),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, CONF_DIR=folder):
+                if contents:
+                    _ = conf.path("workflow").write_text(contents, encoding="utf-8")
+                with redirect_stderr(io.StringIO()) as warnings:
+                    rules = workflow.read_rules()
+                self.assertIn("workflow.code.end" if contents else "workflow.conf", warnings.getvalue())
+                if contents:
+                    self.assertEqual(rules.workflows["code"].start, {"queued"})
+                    self.assertEqual(rules.workflows["code"].end, original.workflows["code"].end)
+                else:
+                    self.assertEqual(rules, original)
+
     def test_file_and_code_have_the_same_names(self) -> None:
         text = repository_text()
         with patch.dict(os.environ, CONF_DIR=str(conf.repository_root() / "config")):

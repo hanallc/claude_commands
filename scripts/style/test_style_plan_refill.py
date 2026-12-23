@@ -5,6 +5,7 @@ from __future__ import annotations
 from scripts.style.ledger_test_support import ticket_owner_id
 
 import io
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -17,7 +18,7 @@ from unittest import mock
 
 
 from scripts.direct import phase_reservation
-from scripts.style import style_plan
+from scripts.style import style_plan, style_config
 from scripts.style import style_proposals
 
 from scripts.lib import berth_board
@@ -148,6 +149,11 @@ class StylePlanTests(StylePlanFixture):
         _ = self.plan.write_text(text)
         with mock.patch.object(berth_board, "read_board", side_effect=AssertionError("board read")):
             self.assertEqual(self.run_next(), (0, "repair first\n", ""))
+            binary = os.environ.get("STYLE_READER_BINARY")
+            if binary and any(Path(binary).resolve().parent.glob("libcargo_style_ticket.*")):
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_config, "reader_protocol", return_value=1)):
+                    self.assertEqual(self.run_next(), (0, "repair first\n", ""))
         self.assertEqual(self.plan.read_text(), text)
         self.assertFalse((self.root / "state").exists())
 
@@ -222,8 +228,9 @@ class StylePlanTests(StylePlanFixture):
     def test_refill_holds_when_the_synced_tip_is_missing(self) -> None:
         _ = self.rule("read")
         self.sync()
-        with mock.patch.object(style_plan, "synced_tip", return_value="0" * 40):
-            code, output, errors = self.run_next()
+        with closing(sqlite3.connect(self.ledger().database)) as connection, connection:
+            _ = connection.execute("UPDATE sync SET tip=? WHERE id=1", ("0" * 40,))
+        code, output, errors = self.run_next()
         self.assertEqual(code, 3, errors)
         self.assertIn("waiting for sync: touched set unknown:", output)
         self.assertEqual(self.count_tickets(), 0)
@@ -436,6 +443,11 @@ class StylePlanTests(StylePlanFixture):
         _ = self.commit()
         with mock.patch.object(berth_board, "read_board", side_effect=AssertionError("board read on resume")):
             self.assertEqual(self.run_next(), (0, "resume 1\n", ""))
+            binary = os.environ.get("STYLE_READER_BINARY")
+            if binary and any(Path(binary).resolve().parent.glob("libcargo_style_ticket.*")):
+                with (mock.patch.object(style_config, "ticket_source", return_value=style_config.ReaderSource.RUST),
+                      mock.patch.object(style_config, "reader_protocol", return_value=1)):
+                    self.assertEqual(self.run_next(), (0, "resume 1\n", ""))
         self.assertEqual(self.plan.read_bytes(), before)
         self.assertEqual(self.ledger().ticket_open(ticket_owner_id("names"))[0], ticket)
         self.assertEqual(self.count_tickets(), 1)

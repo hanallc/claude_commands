@@ -2594,8 +2594,9 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
         cargo_folder = (placement.CargoFolderWait(folder_holder_names(folder_holders, folder)) if folder_busy
                         else placement.CargoFolderFree())
         # A row that waits for its own repository limit holds back no other repository, also when it is
-        # not ready, does not fit in memory, or waits for a GPU test slot. A row that waits only for the
-        # GPU test slot does the same (List 5996), and so does each row behind such a row.
+        # not ready, does not fit in memory, or waits for a GPU test slot. A row that waits for the GPU
+        # test slot does the same, also when it does not fit in memory (List 5996), and so does each row
+        # behind such a row. When the slot is free, a row that does not fit holds all later rows.
         # Its place as memory head starts only when neither wait holds it (rule 8).
         own_line: OwnLine = NoOwnLine()
         if not can_start and local and not folder_busy:
@@ -2604,7 +2605,7 @@ def admission_walk(inputs: QueueInputs, ordered: list[tuple[Path, RankedWaiter]]
                 own_line = own_line if line_ahead is None else line_ahead[1]
             elif isinstance(run_wait, records.RunLimitWait):
                 own_line = HeldByRunLimit()
-            elif ready:
+            elif isinstance(gpu_wait, GpuSlotWait) and fresh and wait is None and not remote_start_pending:
                 own_line = HeldByGpuSlot()
         decisions.append(WaiterAdmission(row, decision, state, cargo_folder, own_line))
         if can_start:

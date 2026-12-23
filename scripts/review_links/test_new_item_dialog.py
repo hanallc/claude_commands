@@ -834,8 +834,9 @@ OWNER_OPTIONS_PROBE = r"""
    await press('Send');
    const start = posted.start, offset = scheduled.querySelector('[data-schedule-zone]');
    const oldOffset = offset.textContent;
-   presentZone = 'Asia/Kathmandu';
-   release(Response.json({error:'The time zone is now Asia/Kathmandu.'}, {status:400}));
+   // A zone to the west keeps the start in the future at each time of the day.
+   presentZone = 'Pacific/Marquesas';
+   release(Response.json({error:'The time zone is now Pacific/Marquesas.'}, {status:400}));
    await new Promise((resolve, reject) => {
     const observer = new MutationObserver(done);
     const deadline = setTimeout(() => { observer.disconnect(); reject(new Error('The new zone did not appear.')); }, 8000);
@@ -846,9 +847,9 @@ OWNER_OPTIONS_PROBE = r"""
     observer.observe(dialog, {attributes:true, childList:true, subtree:true, characterData:true});
     done();
    });
-   check(dialog.open && offset.textContent === 'GMT+05:45' && !words.readOnly && words.value === originalWords &&
+   check(dialog.open && offset.textContent === 'GMT-09:30' && !words.readOnly && words.value === originalWords &&
          scheduled.querySelector('[data-start]').value === start &&
-         dialog.querySelector('.new-item-error').textContent === 'The time zone is now Asia/Kathmandu.',
+         dialog.querySelector('.new-item-error').textContent === 'The time zone is now Pacific/Marquesas.',
          'A zone refusal keeps the draft and shows the new offset.');
    await press('Send');
    check(posted.zone === presentZone && posted.start === start, 'The next Send uses the new zone.');

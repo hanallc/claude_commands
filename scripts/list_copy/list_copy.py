@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.lib import conf, tailscale
-from scripts.list_copy import manifest
+from scripts.list_copy import manifest, validation, validation_result
 from scripts.list_copy.box import CODE, HOME, REAL_CODE, REPORT, SealedCopy, fresh_copy
 from scripts.list_copy.proof import Check, Report, Request
 
@@ -96,20 +96,33 @@ def prove(copy: SealedCopy, settings: manifest.CopySettings, folder: Path) -> bo
 def main(arguments: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
+    validate = commands.add_parser("validate", help="run the fixed List operations on a fresh copy")
+    _ = validate.add_argument("--report", type=Path, required=True)
+    _ = validate.add_argument("--parent", type=Path)
+    compare = commands.add_parser("compare", help="print each change between two validation reports")
+    _ = compare.add_argument("approved", type=Path)
+    _ = compare.add_argument("new", type=Path)
     proof = commands.add_parser("prove", help="prove that nothing leaves a sealed copy")
     _ = proof.add_argument("--report", type=Path, required=True, help="the folder for the report and the pictures")
     _ = proof.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
     program = commands.add_parser("run", help="run one program on a fresh copy")
     _ = program.add_argument("--parent", type=Path, help="the folder that holds the copy during the run")
     _ = program.add_argument("program", nargs="+", help="the program and its arguments, with their paths in the box")
-    for command in (program, proof):
-        _ = command.add_argument("--new-base", action="store_true",
+    for choice in (validate, program, proof):
+        _ = choice.add_argument("--new-base", action="store_true",
                                  help="Make a new base only for the last sealed proof before a live stop.")
     options = parser.parse_args(arguments)
+    command = cast(str, options.command)
+    if command == "compare":
+        return validation_result.compare(cast(Path, options.approved), cast(Path, options.new))
+    if command == "validate":
+        validation.clear_report(cast(Path, options.report))
     settings = manifest.read()
     with fresh_copy(settings, code=CODE, parent=cast(Path | None, options.parent),
                     new_base=cast(bool, options.new_base)) as copy:
-        if cast(str, options.command) == "run":
+        if command == "validate":
+            return validation.validate(copy, cast(Path, options.report))
+        if command == "run":
             return subprocess.run(copy.command(cast(list[str], options.program)), stdin=subprocess.DEVNULL,
                                   check=False).returncode
         return 0 if prove(copy, replace(settings, stores=copy.stores), cast(Path, options.report)) else 1

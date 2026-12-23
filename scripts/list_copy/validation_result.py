@@ -1,0 +1,299 @@
+"""Name the results of List operations and compare two validation reports."""
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TypedDict, cast
+
+from scripts.lib.atomic_file import write_text_atomic
+from scripts.lib.user_zone import user_zone
+from scripts.production import list_records
+
+
+@dataclass(frozen=True)
+class NotBuilt:
+    """The plan step that supplies a missing part."""
+    step: str
+
+
+@dataclass(frozen=True)
+class OperationResult:
+    name: str
+    records: object
+    outbox: object
+    work: object
+    pages: object
+    failures: tuple[str, ...] = ()
+    refusal: str = ""
+
+
+_PLANNED = {"eta", "next_check", "scheduled_check", "not_before", "parked_until", "due", "deadline",
+            "schedule", "start", "repeat", "exceptions"}
+_ITEM_FIELDS = {"number", "item", "part_of", "related_to", "blocked_by", "items"}
+_REFERENCE = re.compile(
+    r"(?P<time>\d{4}-\d\d-\d\d[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))"
+    + r"|(?P<shown>[A-Z][a-z]{2} [0-3][0-9], [0-9]{4}, [0-2][0-9]:[0-5][0-9]) (?P<zone>[+-][0-9]{2}(?:[0-9]{2})?|[A-Z]{2,5})"
+    + r"|\b(?:L|[Ii]tem )(?P<number>\d+)\b"
+)
+
+
+@dataclass
+class Names:
+    """Keep the identities of the copy and the clock reading at each operation."""
+    items: dict[int, str]
+    roles: dict[str, str]
+    start: datetime
+    questions: dict[str, str] = field(default_factory=dict, init=False)
+    copied_faults: set[str] = field(default_factory=set, init=False)
+    _requests: dict[str, str] = field(default_factory=dict, init=False)
+    _operations: list[tuple[datetime, str]] = field(default_factory=list, init=False)
+
+    def operation(self, name: str, at: datetime) -> None:
+        self._operations.append((at, name))
+
+    def _identity(self, identity: str, prefix: str = "") -> str:
+        if identity not in self._requests:
+            base = prefix + self._operations[-1][1]
+            name = base
+            index = 1
+            while name in self._requests.values():
+                index += 1
+                name = f"{base}.{index}"
+            self._requests[identity] = name
+        return self._requests[identity]
+
+    def _time(self, moment: datetime, key: str) -> str:
+        if key not in _PLANNED:
+            for at, name in reversed(self._operations):
+                if moment >= at:
+                    return name
+        seconds = (moment - self.start).total_seconds()
+        return f"{int(seconds) if seconds.is_integer() else seconds:+}s"
+
+    def _question_text(self, text: str, key: str) -> str:
+        if key == "question_registration" and text:
+            registration = cast(list[object], json.loads(text))
+            details = cast(dict[str, object], registration[2])
+            submission = cast(dict[str, object], details["review_submission"])
+            evidence = cast(dict[str, object], submission["evidence"])
+            sections = cast(list[dict[str, object]], evidence.get("sections", []))
+            for table in [evidence, *sections]:
+                if "rows" in table:
+                    table["has_rows"] = bool(table.pop("rows"))
+            text = json.dumps(registration, ensure_ascii=False)
+        for number, name in self.questions.items():
+            if key == "question_counter" and text.strip() == number.removeprefix("Q"):
+                return text.replace(text.strip(), name)
+            text = re.sub(rf"\b{re.escape(number)}\b", f"review:{name}", text)
+        # The capture key starts with the draft ID. Keep that relation in the report.
+        def draft(match: re.Match[str]) -> str:
+            name = self._identity(match[1], "draft:")
+            return name + "/" + self._identity(match[0], "capture:") if match[2] else name
+
+        text = re.sub(r"\b(r6-[a-f0-9]{32})([a-f0-9]{32})?\b", draft, text)
+        if key in ("question_registration", "filed_exchanges", "sha256", "nonce"):
+            text = re.sub(r"\b(?:[a-f0-9]{64}|[a-f0-9]{32})\b",
+                          lambda match: self._identity(match[0], "proof:"), text)
+        if key == "item" and text.startswith((".list-exchanges/", "review-reply-proofs/")):
+            text = re.sub(r"[a-f0-9]{64}", lambda match: self._identity(match[0], "file:"), text)
+        if key == "saved_exchange":
+            text = re.sub(r"[a-f0-9]{64}", lambda match: self._identity(match[0], "revision:"), text)
+        return text
+
+    def _text(self, text: str, key: str) -> str:
+        def reference(match: re.Match[str]) -> str:
+            if match["time"]:
+                return self._time(datetime.fromisoformat(match["time"]), key)
+            if match["shown"]:
+                zone = match["zone"]
+                try:
+                    moment = datetime.strptime(match["shown"], "%b %d, %Y, %H:%M")
+                    if zone.startswith(("+", "-")):
+                        offset = zone + "00" if len(zone) == 3 else zone
+                        moment = moment.replace(tzinfo=datetime.strptime(offset, "%z").tzinfo)
+                    else:
+                        moment = moment.replace(tzinfo=user_zone())
+                        if moment.tzname() != zone:
+                            return match[0]
+                except ValueError:
+                    return match[0]
+                return self._time(moment, key)
+            return self.items.get(int(match["number"]), match[0])
+
+        if key in _ITEM_FIELDS and text.isdecimal():
+            return self.items.get(int(text), text)
+        if key in _PLANNED and re.fullmatch(r"\d{4}-\d\d-\d\d", text):
+            return self._time(list_records.required_time(text), key)
+        if key == "eta" and "/" in text:
+            return "/".join(self._text(end, key) for end in text.split("/"))
+        if key == "repeat":
+            text = re.sub(r"(?<=UNTIL=)\d{8}T\d{6}Z",
+                          lambda match: self._time(datetime.fromisoformat(match[0]), key), text)
+        if key in ("related_to", "blocked_by", "schedule", "exceptions") and text.lstrip().startswith(("[", "{")):
+            fields = cast(object, json.loads(text))
+            return json.dumps(self._value(fields, key), ensure_ascii=False)
+        if self.questions:
+            text = self._question_text(text, key)
+        if "change_page.py answer-question " in text:
+            text = re.sub(r"(?<= --question )\S+", lambda match: self._identity(match[0], "reply:"), text)
+        if key == "request" and text and self._operations:
+            identity, separator, recipient = text.partition("~")
+            text = self._identity(identity) + separator + recipient
+        for identity, role in self.roles.items():
+            if "%252F" in text:
+                text = text.replace(f"%252F{identity}%252F", f"%252F{role}%252F")
+            text = re.sub(rf"(?<!\w){re.escape(identity)}(?!\w)", lambda match: role, text)
+        text = re.sub(r"(?<=%252F)L(?P<number>\d+)\b",
+                      lambda match: self.items.get(int(match["number"]), match[0]), text)
+        return _REFERENCE.sub(reference, text)
+
+    def normalize(self, value: object) -> object:
+        """Use stable names in record paths, fields, outbox messages and work rows."""
+        return self._value(value, "")
+
+    def _outbox_line(self, fields: dict[str, object]) -> dict[str, object]:
+        """Use the operation clock even when the program runs with isolated Python."""
+        arguments = iter(cast(list[str], fields["arguments"]))
+        kept: list[str] = []
+        for word in arguments:
+            if kept and kept[-1] == "--key" and re.fullmatch("review:[a-f0-9]{64}", word):
+                word = self._identity(word, "review:")
+            elif kept and kept[-1] == "--key" and word.startswith("list-follower:"):
+                prefix, _, identity = word.rpartition(":")
+                word = prefix + ":" + self._identity(identity, "start:")
+            elif word in self._requests:
+                word = self._requests[word]
+            kept.append(word)
+            if word in ("--session-id", "--system-prompt"):
+                _ = next(arguments, None)
+        line = {**fields, "arguments": kept, "time": self._operations[-1][1]}
+        if fields["program"] == "send" and "review_save_bug" in kept:
+            generations = [word.split(":")[-2] for flag, word in zip(kept, kept[1:])
+                           if flag == "--key" and word.startswith("review-save-fault:")]
+            mentions_item = any(match["number"] and int(match["number"]) in self.items
+                                for word in (*kept, str(fields.get("text", ""))) for match in _REFERENCE.finditer(word))
+            if not mentions_item and self.copied_faults.intersection(generations):
+                line["copied_fault"] = True
+        return line
+
+    def _value(self, value: object, key: str) -> object:
+        if isinstance(value, dict):
+            fields = cast(dict[str, object], value)
+            if "program" in fields and "arguments" in fields and "time" in fields:
+                fields = self._outbox_line(fields)
+            result: dict[str, object] = {}
+            for label, part in fields.items():
+                child = key if label in ("before", "after") else label
+                if label == "text" and key == "record-ids/question.water":
+                    child = "question_counter"
+                if label == "text" and key.startswith(".list-exchanges/") and key.endswith(".saved"):
+                    child = "saved_exchange"
+                # An exception number identifies a run in the series.
+                if key == "exceptions" and label == "number":
+                    result[label] = part
+                else:
+                    result[self._text(str(label), "item")] = self._value(part, child)
+            return result
+        if isinstance(value, (list, tuple)):
+            return [self._value(part, key) for part in cast(Sequence[object], value)]
+        if isinstance(value, str):
+            return self._text(value, key)
+        if isinstance(value, datetime):
+            return self._time(value, key)
+        if isinstance(value, (int, float)) and key == "time":
+            return self._time(datetime.fromtimestamp(value, UTC), key)
+        if isinstance(value, int) and key in _ITEM_FIELDS:
+            return self.items.get(value, value)
+        return value
+
+
+class _SavedOperation(TypedDict):
+    name: str
+    records: object
+    outbox: object
+    work: object
+    pages: object
+    failures: tuple[str, ...]
+    refusal: str
+
+
+def write_report(folder: Path, revision: str, results: Sequence[OperationResult]) -> None:
+    """Keep each missing part in its place and list it in the summary."""
+    operations: list[_SavedOperation] = []
+    background: list[object] = []
+    missing: list[dict[str, str]] = []
+    failures: list[dict[str, str]] = []
+
+    def save(name: str, path: str, value: object) -> object:
+        if isinstance(value, NotBuilt):
+            missing.append({"operation": name, "part": path, "step": value.step})
+            return {"value": "not built", "step": value.step}
+        if isinstance(value, dict):
+            return {key: save(name, f"{path}.{key}", part)
+                    for key, part in cast(dict[str, object], value).items()}
+        if isinstance(value, (list, tuple)):
+            return [save(name, f"{path}[{index}]", part)
+                    for index, part in enumerate(cast(Sequence[object], value))]
+        return value
+
+    for result in results:
+        name = result.name
+        failures.extend({"operation": name, "detail": detail} for detail in result.failures)
+        part = "row" if isinstance(result.records, NotBuilt) else "records"
+        outbox = save(name, "outbox", result.outbox)
+        if isinstance(outbox, list):
+            lines = cast(list[object], outbox)
+            sent: list[object] = []
+            for line in lines:
+                if isinstance(line, dict):
+                    fields = cast(dict[str, object], line)
+                    destination = background if fields.pop("copied_fault", False) else sent
+                    destination.append(fields)
+                else:
+                    sent.append(line)
+            outbox = sent
+        operations.append({"name": name, "records": save(name, part, result.records),
+                           "refusal": result.refusal,
+                           "outbox": outbox, "work": save(name, "work", result.work),
+                           "pages": save(name, "pages", result.pages), "failures": result.failures})
+    report = {"revision": revision, "count": len(results), "operations": operations, "failures": failures,
+              "not_built": missing, "not_built_count": len(missing), "background": background}
+    folder.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(folder / "report.json", json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+
+
+def _read(folder: Path) -> dict[tuple[str, int], dict[str, object]]:
+    report = cast(dict[str, object], json.loads((folder / "report.json").read_text(encoding="utf-8")))
+    rows = cast(list[dict[str, object]], report["operations"])
+    counts: Counter[str] = Counter()
+    operations: dict[tuple[str, int], dict[str, object]] = {}
+    for row in rows:
+        name = str(row["name"])
+        counts[name] += 1
+        operations[name, counts[name]] = row
+    return operations
+
+
+def compare(approved: Path, new: Path) -> int:
+    """Compare the results in run order. A revision change alone has no effect."""
+    before, after = _read(approved), _read(new)
+    common = [key for key in before if key in after]
+    ordered = [key for key in after if key in before]
+    changes: list[tuple[str, str]] = []
+    for index, key in enumerate(common):
+        name = key[0]
+        if ordered[index] != key:
+            changes.append((name, "order"))
+        for part in ("records", "outbox", "work", "pages", "failures", "refusal"):
+            if before[key].get(part, "") != after[key].get(part, ""):
+                changes.append((name, part))
+    changes.extend((key[0], "removed") for key in before if key not in after)
+    changes.extend((key[0], "added") for key in after if key not in before)
+    for name, part in changes:
+        print(f"{name}: {part}")
+    return int(bool(changes))

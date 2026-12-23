@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import unittest
 
@@ -16,17 +17,24 @@ from scripts.lib.process_supervisor import launch as launch_process
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
-CONNECT_OBSERVER = '''import os, runpy, sys
+# Hold the wait until TERM so Verify cannot resume between the marker and the signal.
+ROUTING_WAIT = '''import os, signal, sys
 from pathlib import Path
-if len(sys.argv) > 1 and sys.argv[1].endswith("verify_helper.py"):
-    def connected(event, arguments):
-        if event == "socket.connect" and arguments[1] == os.environ.get("ADMISSION_SOCKET"):
-            Path(os.environ["TEST_ADMISSION_CONNECT"]).touch()
-    sys.addaudithook(connected)
-    sys.argv = sys.argv[1:]
-    runpy.run_path(sys.argv[0], run_name="__main__")
-else:
-    os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+
+if "BUILDLOG_ROUTING_WAIT" not in os.environ:
+    os.execv(os.environ["TEST_REAL_SLEEP"], sys.argv)
+Path(os.environ["TEST_WAIT_READY"]).touch()
+signal.pause()
+'''
+
+PLACEMENT_WAIT = '''import os, signal, sys
+from pathlib import Path
+
+episode = Path(os.environ["TEST_WAIT_EPISODE"])
+if not episode.exists() or episode.read_text() != sys.argv[2]:
+    raise SystemExit(0)
+Path(os.environ["TEST_WAIT_READY"]).touch()
+signal.pause()
 '''
 
 
@@ -49,24 +57,31 @@ class VerifyAdmissionSignalsTests(PrivateVerifyDocFixture):
     def test_sigterm_ends_admission_and_reaps_the_doc_step(self) -> None:
         admission = caller_admission(self, self.root, self.environment)
         _ = admission.occupy_host()
-        observer = self.root / "observe-connect"
-        self.executable(observer, CONNECT_OBSERVER)
+        episode = self.root / "memory-wait-episode"
+
+        def observed_wait(reply: wire.Reply) -> wire.Reply:
+            if isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait):
+                _ = episode.write_text(reply.episode)
+            return reply
+
         for unavailable in (False, True):
             with self.subTest(unavailable=unavailable):
                 marker = f"TEST_ADMISSION_SIGNAL_CASE={self.root}:{unavailable}"
                 ready = self.root / f"admission-ready-{unavailable}"
                 environment = {**self.environment, "TEST_ADMISSION_SIGNAL_CASE": marker.split("=", 1)[1],
-                    "CLAUDE_PYTHON": str(observer), "TEST_ADMISSION_CONNECT": str(ready)}
-
-                def observed_wait(reply: wire.Reply) -> wire.Reply:
-                    if isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait):
-                        ready.touch()
-                    return reply
-
+                    "TEST_WAIT_READY": str(ready)}
                 if unavailable:
                     environment["ADMISSION_SOCKET"] = str(admission.socket_dir / "absent.sock")
+                    real_sleep = shutil.which("sleep")
+                    assert real_sleep is not None
+                    environment["TEST_REAL_SLEEP"] = real_sleep
+                    self.executable(self.root / "bin/sleep", ROUTING_WAIT)
                 else:
+                    # The server filters the reply before Verify resumes and starts the release check.
                     admission.server.reply_filter = observed_wait
+                    release = self.root / "placement-wait.py"
+                    self.executable(release, PLACEMENT_WAIT)
+                    environment.update(VERIFY_LOCAL_RELEASE_WAIT_SCRIPT=str(release), TEST_WAIT_EPISODE=str(episode))
                     _ = Path(environment["BUILDLOG_MEMINFO"]).write_text(
                         "MemTotal: 67108864 kB\nMemAvailable: 0 kB\n")
                 self.addCleanup(reap, marker)

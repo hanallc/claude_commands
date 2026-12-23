@@ -8,6 +8,7 @@ import functools
 import io
 import json
 import os
+import pwd
 import re
 import runpy
 import shlex
@@ -33,8 +34,9 @@ from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
 from scripts.berth import work_name
 from scripts.copies.copies_test_support import copy_fixture_snapshot
-from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files
+from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files, session_folder
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.python_startup.message_guard_test_support import private_report
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_unit_location, isolated_staff_file
@@ -2902,6 +2904,13 @@ class PhaseRepairTests(unittest.TestCase):
         _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
             session: {"reservation_id": reservation, "coordination_run_id": "c1"}
             for session, reservation in sessions.items()}}))
+        if not (ledger / phase_reservation.JOURNAL_FILE).exists():
+            self.write_folder_events(*({"op": "claim", "reservation_id": reservation, "worktree_root": str(self.repo)}
+                                       for reservation in sessions.values()))
+
+    def write_folder_events(self, *events: dict[str, str]) -> None:
+        _ = (self.main / ".git" / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE).write_text(
+            "".join(json.dumps(event) + "\n" for event in events))
 
     def repair(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.run_verb("repair", *arguments)
@@ -2930,8 +2939,9 @@ class PhaseRepairTests(unittest.TestCase):
         return {name: (self.directory / name).read_bytes() for name in self.record_files()}
 
     def record_files(self) -> list[str]:
-        """The phase directory's files apart from the phase lock, which any state read may create."""
-        return sorted(path.name for path in self.directory.iterdir() if path.name != phase_reservation.BASELINE_FILE + ".lock")
+        """The phase directory's files apart from the lock and the kept folder answer, which any read may create."""
+        reads = (phase_reservation.BASELINE_FILE + ".lock", phase_reservation.RESERVATION_FOLDER_FILE)
+        return sorted(path.name for path in self.directory.iterdir() if path.name not in reads)
 
     def named_repair_board(self, *, status: str = "active", run: str = "c1",
                            holder: Path | None = None, target_head: str = "a" * 40) -> None:
@@ -3375,6 +3385,139 @@ class PhaseRepairTests(unittest.TestCase):
         self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
         self.board({"r1": "released"})
         self.assert_reopen_refusal(self.repair())
+
+    def test_a_test_can_not_write_a_live_run_folder(self) -> None:
+        # List 6018: a probe wrote the phase record of a live run. The child has a private session root, as in a gate.
+        root, private = self.root / "sessions", self.root / "private"
+        program = """import sys
+from pathlib import Path
+from scripts.direct import phase_reservation
+phase_reservation.enroll(Path(sys.argv[1]), "34h", "board_ready")
+"""
+        environment = {**os.environ, "DEVTOOLS_TEST_LIVE_SESSIONS": str(root), session_folder.ROOT_ENV: str(private)}
+        for run in (root / "one" / "unit", root / "two" / "run" / "id"):
+            for directory, refused in ((phase_reservation.phase_directory(run, "34h"), True),
+                                       (run / session_folder.TEMP / "phase", False)):
+                directory.mkdir(parents=True)
+                with self.subTest(directory=directory), private_report():
+                    result = subprocess.run([sys.executable, "-c", program, str(directory)], cwd=Path(__file__).resolve().parents[2],
+                                            env=environment, capture_output=True, text=True, check=False)
+                    self.assertEqual("Unsafe message write" in result.stderr, refused, result.stderr)
+                    self.assertEqual((directory / phase_reservation.STATE_FILE).exists(), not refused)
+
+    def test_the_write_guard_keeps_the_configured_session_root(self) -> None:
+        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir}):
+            for name in (session_folder.ROOT_ENV, "CONF_DIR"):
+                _ = os.environ.pop(name, None)
+            configured = session_folder.configured_root().resolve()
+        with mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(self.root / "private")}):
+            child = subprocess.run([sys.executable, "-c", "import os; print(os.environ['DEVTOOLS_TEST_LIVE_SESSIONS'])"],
+                                   capture_output=True, text=True, check=True)
+        self.assertEqual(child.stdout.strip(), str(configured))
+
+    def test_repair_takes_only_a_mapped_reservation_of_its_own_folder(self) -> None:
+        # List 6018: the ad hoc phase moved to a new folder, and repair wrote the reservation of the old one.
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
+        other = self.root / "other folder"
+        claim = {"op": "claim", "reservation_id": "r1", "worktree_root": str(other)}
+        before = self.record_bytes()
+        self.write_folder_events(claim)
+        result = self.repair()
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertIn(f"belongs to {other}, not to {self.repo}", result.stderr)
+        self.assertEqual(self.record_bytes(), before)
+        self.assertFalse((self.root / "posts.log").exists())
+        for op, field in (("relocate_worktree", "current_root"), ("rebind_worktree", "current_worktree_root")):
+            with self.subTest(op=op):
+                self.write_folder_events(claim, {"op": op, "reservation_id": "r1", field: str(self.repo)},
+                                         {"op": "widen", "reservation_id": "r1"})
+                self.assertEqual(self.repair().returncode, 0)
+                self.assertEqual(self.state(), ACTIVE)
+                (self.directory / phase_reservation.STATE_FILE).unlink()
+
+    def test_repair_without_a_journal_folder_reads_the_board_and_leaves_no_refused_edit(self) -> None:
+        self.named_repair_board()
+        board, state = self.root / "board.json", self.directory / phase_reservation.STATE_FILE
+        kept = self.directory / phase_reservation.RESERVATION_FOLDER_FILE
+        journal = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
+        no_folder, own = journal.read_text(), board.read_text()
+        other = self.root / "other folder"
+        envelope = cast(dict[str, object], json.loads(own))
+        data = cast(dict[str, object], cast(dict[str, object], envelope["payload"])["data"])
+        target, = cast(list[dict[str, list[dict[str, dict[str, object]]]]], data["targets"])
+        target["reservations"][0]["holder"]["worktree_root"] = str(other)
+        phase = phase_reservation.OpenPhase("34h", self.directory, phase_reservation.phase_worktree(self.directory))
+        boards = (("this folder", own, 0), ("another folder", json.dumps(envelope), 2), ("no folder", '{"r1": "active"}', 0))
+        for text in (None, "", '{"reservation_id": "r1", damaged\n', no_folder):
+            for holder, content, code in boards:
+                with self.subTest(journal=text, holder=holder):
+                    state.unlink(missing_ok=True)
+                    kept.unlink(missing_ok=True)
+                    journal.unlink(missing_ok=True)
+                    if text is not None:
+                        _ = journal.write_text(text)
+                    _ = board.write_text(content)
+                    with mock.patch.dict(os.environ, self.environment):
+                        self.assertEqual(phase_reservation.enrolled_phases([phase], self.repo, DIRECTOR_SESSION), [phase])
+                        result = self.repair()
+                        self.assertEqual(result.returncode, code, result.stderr)
+                        self.assertEqual(state.exists(), code == 0)
+                        # The edit after a refused repair does not report the lost record again.
+                        self.assertEqual(phase_reservation.enrolled_phases([phase], self.repo, DIRECTOR_SESSION),
+                                         [phase] if code == 0 else [])
+
+    def test_the_kept_folder_follows_the_journal_and_the_mapping(self) -> None:
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
+        first, second, third = (self.root / name for name in ("first", "second", "third"))
+        journal = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
+
+        def claim(reservation: str, root: Path) -> dict[str, str]:
+            return {"op": "claim", "reservation_id": reservation, "worktree_root": str(root)}
+
+        def folder(reservation: str = "r1") -> Path | None:
+            return phase_reservation._reservation_folder(self.repo, reservation, self.directory)  # pyright: ignore[reportPrivateUsage]
+
+        self.write_folder_events(claim("r1", first), claim("r2", third))
+        with journal.open("a") as added:
+            _ = added.write('{"reservation_id": "r1", "op": "claim", damaged\n')
+        self.assertEqual(folder(), first, "a damaged line must not drop the folder of an earlier line")
+        with mock.patch.object(json, "loads", wraps=json.loads) as loads:
+            self.assertEqual(folder(), first)
+        self.assertEqual(loads.call_count, 1, "the next edit reads only the kept answer")
+        with journal.open("a") as added:
+            _ = added.write(json.dumps({"op": "relocate_worktree", "reservation_id": "r1", "current_root": str(second)}) + "\n")
+        self.assertEqual(folder(), second, "a move changes the kept answer")
+        self.assertEqual(folder("r2"), third, "a new mapping does not take the kept answer")
+        replacement = journal.with_suffix(".new")
+        _ = replacement.write_text(json.dumps(claim("r2", first)) + "\n")
+        _ = replacement.replace(journal)
+        self.assertEqual(folder("r2"), first, "a new journal file is read in full")
+        journal.unlink()
+        self.assertEqual(folder("r2"), first, "an unreadable journal keeps the answer")
+        # The compaction of cargo-berth removes the claim of an expired reservation.
+        _ = replacement.write_text(json.dumps(claim("r1", second)) + "\n")
+        _ = replacement.replace(journal)
+        for read in ("first", "next"):
+            with self.subTest(read=read):
+                self.assertIsNone(folder("r2"), "a new journal file without the claim ends the kept answer")
+        with journal.open("a") as added:
+            _ = added.write(json.dumps(claim("r2", third)) + "\n")
+        self.assertEqual(folder("r2"), third, "a later event gives the folder again")
+
+    def test_a_waiting_phase_does_not_hold_the_reservation_of_its_earlier_folder(self) -> None:
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
+        _ = (self.directory / phase_reservation.FILES_FILE).write_text("new.rs\n")
+        head = phase_reservation.commit_id(self.repo, "HEAD")
+        _ = (self.directory / phase_reservation.BASELINE_FILE).write_text(head + "\n")
+        self.environment["REPAIR_CLAIM_HEAD"] = head
+        for folder, reservation in ((self.root / "other folder", "r2"), (self.repo, "r1")):
+            with self.subTest(folder=folder.name):
+                for name in (phase_reservation.STATE_FILE, phase_reservation.RESERVATION_FOLDER_FILE):
+                    (self.directory / name).unlink(missing_ok=True)
+                _ = phase_reservation.enroll(self.directory, "34h", "board_ready")
+                self.write_folder_events({"op": "claim", "reservation_id": "r1", "worktree_root": str(folder)})
+                result = self.run_verb("claim")
+                self.assertIn(f"Active, reservation {reservation}", result.stdout, result.stderr)
 
     def test_an_existing_live_active_record_is_preserved_byte_for_byte(self) -> None:
         path = self.directory / phase_reservation.STATE_FILE

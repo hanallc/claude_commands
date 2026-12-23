@@ -31,6 +31,8 @@ It checks TOML formatting with taplo.
 
 On natedev, compiles and test threads share one jobserver pool, `/dev/steve`. Each token is one byte: a read takes a token, and a write of the same byte gives it back.
 
+A run that joins a FIFO pool also gets `MOLD_JOBS=1` from `invoke.sh`. Each mold process then waits for the lock file `$XDG_RUNTIME_DIR/mold-lock`, so one program links at a time for all runs of the machine. The lock ends with its process. A run with no such pool (the Mac, its Linux guest and AWS) links as before.
+
 1. `run_nextest` calls `nextest_token_pool` in `physical` and `logical` mode. It sets `LINT_NEXTEST_POOL` to the path in `CARGO_MAKEFLAGS` `--jobserver-auth=fifo:PATH` when that path is a readable and writable character device or FIFO. Otherwise the pool is empty.
 2. After the memory gate admits the step, `run_step_attempt` runs `nextest_tokens.py --pool P --width-file F --reservation R -- cargo nextest run --test-threads W ...` inside the step's scope.
 3. The holder builds first with `--no-run` and the selection arguments before `--`. The compile takes tokens as cargo always does, and the step holds no test token while it compiles.

@@ -9,7 +9,7 @@ from typing import Literal, cast
 
 from scripts.build_queue import admission_protocol as wire, admission_records as records
 from scripts.build_queue import admission_wire as status_wire
-from scripts.build_queue import person_actions, placement
+from scripts.build_queue import approved_moves, person_actions, placement
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNotRecorded, StepJob
 from scripts.lib import test_phase
 from scripts.lint import memory_admit as gate
@@ -325,6 +325,7 @@ class ServiceState:
     pending_cloud_groups: dict[str, PendingCloudGroup] = field(default_factory=dict)
     queue_pins: QueuePins = ()
     bumps: person_actions.BumpProgress = field(default_factory=person_actions.BumpProgress)
+    moves: approved_moves.MoveProgress = field(default_factory=approved_moves.MoveProgress, kw_only=True)
     verify_run_slots: dict[str, VerifyRunSlot] = field(default_factory=dict, kw_only=True)
     remote_verify_slots: dict[str, str | RemoteVerifyLineage] = field(default_factory=dict, kw_only=True)
     held_places: tuple[records.HeldPlace, ...] = field(default=(), kw_only=True)
