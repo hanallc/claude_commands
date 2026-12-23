@@ -47,7 +47,7 @@ from scripts.buildlog.mac_idle_test_support import (
     UNRECORDED_WORDS, write_idle_alert, write_idle_config, write_live_mac_state,
 )
 from scripts.build_queue import (
-    admission_client, admission_protocol as wire, cloud_progress, memory_feed, person_actions, step_estimator,
+    admission_client, admission_protocol as wire, approved_moves, cloud_progress, memory_feed, person_actions, step_estimator,
     progress_profile, queue_lines, queue_view, queue_snapshot, target_availability,
 )
 from scripts.build_queue.admission_wire import ReservedCloudSlot
@@ -1587,6 +1587,86 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(page["priority_text"], 'queue priority: report (nate: "urgent")')
             self.assertEqual(waiting[0].get("priority_lines"), ['report (nate: "urgent")'])
             self.assertEqual([(row["pid"], "last_move" in row) for row in waiting], [(201, False), (200, False)])
+        fixture.free(60 * admission_records.GIB)
+        write_pressure_reading(fixture.root / "pressure")
+        _ = fixture.server.handle_request(request)
+        _ = fixture.server.run_pass()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
+            running = memory_feed.reading()["walk"]
+            moved, = [row for row in running if row["pid"] == 201]
+            self.assertNotIn("last_move", moved)
+
+    def move_fixture(self) -> AdmissionFixture:
+        fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
+        fixture.free(0)
+        fixture.hold_starts()
+        fixture.clock.epoch = datetime(2026, 11, 23, 16, 30, tzinfo=UTC).timestamp()
+        request = fixture.request(owner=fixture.fixture_owner(200, "200"))
+        request = replace(request, identity=replace(request.identity, unit="report"))
+        _ = self.enterContext(mock.patch.object(unit_labels, "unit_labels_for",
+            return_value={request.identity.session_id: unit_labels.UnitLabels("report", "fixture-runner", "report")}))
+        _ = fixture.server.handle_request(request)
+        approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("gone",
+            approved_moves.MoveRun("departed-step", 3, approved_moves.WordsApproval(), 1), "queue",
+            admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
+        _ = fixture.server.run_pass()
+        step_key = fixture.server.waiters[request.episode].row.get("move_id", "")
+        assert step_key
+        approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("waiting",
+            approved_moves.MoveRun(step_key, 1, approved_moves.WordsApproval(), 1), "report",
+            admission_records.PLAIN_SHELL_ACTOR, "", fixture.clock.now(), "urgent"))
+        return fixture
+
+    def test_move_notices_show_saved_time_and_refusal_until_the_pass(self) -> None:
+        fixture = self.move_fixture()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
+            waiting = memory_feed.reading()["move_notices"]
+            self.assertEqual(waiting, [
+                {"unit": "queue", "detail": "Not applied: the run left the queue"},
+                {"unit": "report", "detail": "Move saved at 08:30 PST, waiting for the queue"},
+            ])
+        _ = fixture.server.run_pass()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
+            applied = memory_feed.reading()
+        # An applied record of the same actor clears that actor's earlier refusal.
+        self.assertEqual(applied["move_notices"], [])
+        first = applied["waiters"][0]
+        self.assertEqual(first.get("approved_move"), {"from_place": 1, "to_place": 1, "at": "08:30 PST", "by": "nate in a plain shell",
+                                                      "words": "urgent", "grant": False})
+
+    def test_an_approved_move_orders_the_rows_after_restart_and_the_rows_carry_no_last_move(self) -> None:
+        # nate, 11-30 (List 919): the Moved column is removed, so no row carries last_move.
+        fixture = self.enterContext(AdmissionFixture(log_dir=self.root / "buildlog"))
+        fixture.free(0)
+        fixture.hold_starts()
+        fixture.clock.epoch = datetime(2026, 11, 23, 20, 22, tzinfo=UTC).timestamp()
+        plain = fixture.request(owner=fixture.fixture_owner(200, "200"))
+        request = fixture.request(owner=fixture.fixture_owner(201, "201"), since=fixture.clock.now() + 1)
+        request = replace(request, identity=replace(request.identity, unit="report"),
+                          sidecar=str(fixture.scope(request.owner)))
+        _ = fixture.server.handle_request(plain)
+        _ = fixture.server.handle_request(request)
+        _ = self.enterContext(mock.patch.object(unit_labels, "unit_labels_for", return_value={
+            plain.identity.session_id: unit_labels.UnitLabels("phases", "fixture-runner", "phases"),
+            request.identity.session_id: unit_labels.UnitLabels("report", "fixture-runner", "report"),
+        }))
+        key = fixture.server.waiters[request.episode].row.get("move_id", "")
+        assert key
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        nate = fixture_member("showrunner", name="nate")
+        approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("move-201",
+            approved_moves.MoveRun(key, 2, approved_moves.WordsApproval(), 1), "report", str(nate.id), str(nate.id),
+            fixture.clock.now(), "urgent"))
+        _ = fixture.server.run_pass()
+        fixture.restart()
+        _ = fixture.server.handle_request(plain)
+        _ = fixture.server.handle_request(request)
+        _ = fixture.server.run_pass()
+        with mock.patch.dict(os.environ, {"CONF_DIR": str(self.root), "USER_ZONE": "America/Los_Angeles"}):
+            waiting = memory_feed.reading()["waiters"]
+            self.assertEqual([(row["pid"], "last_move" in row) for row in waiting], [(201, False), (200, False)])
+            self.assertEqual(waiting[0].get("approved_move"), {"from_place": 2, "to_place": 1, "at": "12:22 PST", "by": "nate",
+                                                               "words": "urgent", "grant": False})
         fixture.free(60 * admission_records.GIB)
         write_pressure_reading(fixture.root / "pressure")
         _ = fixture.server.handle_request(request)

@@ -457,6 +457,7 @@ The runner, the claim and the block are covered in [mac-test-offload.md](mac-tes
 | `/build:mac` | `mac_test.py` | Block a target at Nate's explicit request. Unblock the target, settle and show its state, or audit Mac packages. |
 | `/build:status` | `build_targets.py status [--probe]` | Reads each target's state and kept claims. Shows the holder's showrunner and unit when its session is known. |
 | `/build:bump <selector>`, `/build:bump clear [unit]` | `build_queue.py` | Saves a unit priority change with the user's words. A bare command prints usage and the Builds page link. |
+| `/build:move <selector> [--place <n>]`, `/build:move grant …`, `/build:move revoke …` | `build_move.py` | Saves an approved move of one waiting run, or a move grant, with nate's words. A bare command prints usage and the Builds page link. |
 | `/build:page` | `memory_feed.py link` | Prints the shared build page link. Use the `buildlog` CLI for detailed records. |
 | `/build:mac_report` | `buildlog mac-report` | How often tests finish on the Mac when it is usable. |
 
