@@ -97,7 +97,7 @@ def list_stop(name: str) -> Generator[ListStop]:
                 raise StopRefused(f"The stop {last.name} did not end. Its state is: {last.state}. Use recover first.")
             if last.backup.exists():
                 print(f"The backup of the last stop stays: {last.backup} ({backup.size(last.backup) / 1_000_000:.1f} MB). "
-                      + "Remove it by hand.", flush=True)
+                      + "Remove it by hand.", file=sys.stderr, flush=True)
         stop = ListStop(settings, StopRecord(name, StopState.STOPPED, settings.backup_folder / secrets.token_hex(8)))
         try:
             admission.write(stop.record)
