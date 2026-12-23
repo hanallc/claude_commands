@@ -2767,6 +2767,10 @@ def send_to_staff(identity: staff.StaffId, sender: str, message: str, *, key: st
 _retry_words = ContextVar("retry_words", default=False)
 
 
+def retry_requested() -> bool:
+    return _retry_words.get()
+
+
 @contextmanager
 def retry_saved_words() -> Generator[None]:
     token = _retry_words.set(True)

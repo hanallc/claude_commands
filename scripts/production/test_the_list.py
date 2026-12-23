@@ -913,6 +913,7 @@ class TheListTests(unittest.TestCase):
                                          + f"item {second.number} (Second item). The item is Working now.")])
 
     def test_a_failed_start_notice_keeps_the_started_item(self) -> None:
+        alert = self.enterContext(patch.object(change_page, "alert_delivery_failures", return_value=True))
         first = self.add("First item", changes={"state": list_records.ItemState.WORKING})
         follower = self.add("Waits", changes={"state": list_records.ItemState.WORKING, "marks": frozenset({list_records.ItemMark.BLOCKED}), "blocked_by": (
             list_records.ItemDependency(first.number, the_list.AFTER_CONDITION),)})
@@ -933,6 +934,7 @@ class TheListTests(unittest.TestCase):
               redirect_stderr(errors)):
             list_page.recover_notices(self.root / "reviews")
         self.assertEqual(list_records.load(MORTY.id, follower.id), saved)
+        alert.assert_called_once()
         list_page.recover_notices(self.root / "reviews")
         delivered = list_records.load(MORTY.id, follower.id)
         self.assertFalse(the_list.feedback_requests(delivered))
@@ -6425,6 +6427,16 @@ the_list.fire_scheduled(timedelta(minutes=2))
         with patch.object(the_list, "now", return_value=START + timedelta(minutes=1)):
             changed = the_list.update(MORTY.id, item.id, {"latest_status": "Morty acts."}, source="owner report")
         self.assertIs(the_list.feedback_notice_time(changed), list_records.NoTimestamp.UNSET)
+
+        for others in ((OWNER.id,), (OWNER.id, BOB.id)):
+            with self.subTest(others=others):
+                saved = self.add()
+                note = list_records.PageFeedback("copies", words, recipient=MORTY.id, additional_recipients=others)
+                _ = the_list.save_feedback(MORTY.id, saved.id, note)
+                path = list_records.folder(MORTY.id) / f"{saved.id}.md"
+                value = json.dumps(others[0] if len(others) == 1 else others)
+                self.assertIn(f'"additional_recipient": {value}', path.read_text())
+                self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, saved.id))["copies"], note)
 
         stale = "/console/images.html#image=abcdef123456"
         reviews = self.root / "reviews"

@@ -961,7 +961,10 @@ class SendTests(SendFixture):
                 if case == "director":
                     director.assert_called_once()
                 for _ in range(3):
-                    self.assertIsNone(submit("skipped").wait)
+                    if case == "director":
+                        _ = submit("retry", "copy limit")
+                    else:
+                        self.assertIsNone(submit("skipped").wait)
                 notices = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
                 self.assertEqual(sum("Question " + case in item["text"] for item in notices),
                                  int(case not in ("director", "arrived")))

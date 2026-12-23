@@ -109,3 +109,35 @@ class ReceiptReaderTests(unittest.TestCase):
                         _ = path.with_suffix(".jsonl.zst").touch()
                     self.assertFalse(check().waits)
                     self.assertFalse(check().waits)
+
+    def test_only_a_staff_mailbox_needs_a_send_to_wake_delivery(self) -> None:
+        from scripts.message import review_hold
+        from scripts.production import staff
+
+        with TemporaryDirectory() as folder, patch.dict(os.environ, HOME=folder, XDG_STATE_HOME=folder):
+            root = Path(folder)
+            person = staff.StaffId("owner")
+            session = staff.StaffId("current")
+            row = staff.StaffRow(person, "producer", "owner", staff.StaffRoot(), current_session=session,
+                                 launch_folder=staff.SessionLaunchFolder(send.machine(), root))
+            with patch.object(send, "STATE", root):
+                for mailbox, queued, wake, start in (
+                    ("session:current", True, True, False), ("staff:owner", True, False, False),
+                    ("staff:owner", True, True, True), ("staff:owner", False, True, False),
+                ):
+                    with self.subTest(mailbox=mailbox, queued=queued, wake=wake):
+                        for identity in (person, staff.StaffId("session:current")):
+                            marker = review_hold.kept_marker(identity)
+                            marker.parent.mkdir(parents=True, exist_ok=True)
+                            marker.with_suffix(".retry").touch()
+                            if wake:
+                                marker.touch()
+                            else:
+                                marker.unlink(missing_ok=True)
+                        claim = send.kept_claim_path(mailbox)
+                        claim.parent.mkdir(parents=True, exist_ok=True)
+                        claim.touch()
+                        notice = waiting_notice.WaitingNotice(mailbox, send.text_hash("words") if queued else "",
+                                                              [], {session}, "", float("inf"))
+                        timer = waiting_notice.TimerRound(set(), {("review:key", person): notice})
+                        self.assertEqual(timer.waiting("review:key", row, "words") is None, start)

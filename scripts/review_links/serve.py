@@ -7494,6 +7494,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     raise ListRecoveryStopped
                 yield
 
+        list_page.clear_closed_alerts(self.store_folder)
         evidence = self.receipt_reader.prepare()
         with reply_tokens.serving(self.store_folder), suppress(ListRecoveryStopped), unrouted_alert.list_timer_sends(evidence):
             stopping = self._stopping.is_set

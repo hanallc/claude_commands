@@ -31,7 +31,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     list_question_delivery, go_check, go_ledger, studio_cache, change_page, images, list_page, send_hold, serve,
-    studio_page,
+    notice_alerts, studio_page,
 )
 from scripts.lib import atomic_file, conf, process_start
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -391,7 +391,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertCountEqual([(n.state, n.failed_recipients) for n in notices],
                                       [("pending", (morty.id,)), ("sent", ())])
                 waiting = next(n for n in notices if n.state == "pending")
-                self.assertEqual(dict(waiting.stopped_sends), {morty.id: count})
+                identity = first.id if waiting == notices[0] else second.id
+                source = list_records.folder(morty.id) / f"{identity}.md"
+                key = change_page.review_delivery_key(source, identity, waiting.request)
+                path = self.root / notice_alerts.FOLDER / notice_alerts.filename(key, morty.id)
+                self.assertEqual(notice_alerts.read(path).stops, count)
                 self.assertEqual(alert.call_count, int(count >= delivery_copy_limit()))
                 self.assertIn("Not sent to morty.", list_page.render(self.root).decode())
             recovered = self.restart_and_recover_all(Mock(return_value=change_page.DeliveryUnconfirmed(held=True)))
@@ -403,7 +407,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             alert.assert_called_once()
             for item in (first, second):
                 notice, = the_list.feedback_requests(list_records.load(morty.id, item.id)).values()
-                self.assertEqual((notice.state, notice.failed_recipients, notice.stopped_sends), ("sent", (), ()))
+                self.assertEqual((notice.state, notice.failed_recipients), ("sent", ()))
+            self.assertFalse(list((self.root / notice_alerts.FOLDER).glob("*.json")))
 
     def test_list_copy_limit_survives_restart_until_the_postmaster_confirms_delivery(self) -> None:
         # The sender issues the failure notice when its three copies have no receipt.
@@ -442,6 +447,78 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(alert.call_count, page_alerts)
             self.assertNotIn("Not sent to morty.", list_page.render(self.root).decode())
             self.assertEqual(the_list.feedback_requests(list_records.load(morty.id, item.id))[request].state, "sent")
+
+    def test_timer_checks_saved_copies_after_the_owner_leaves(self) -> None:
+        for early in (True, False):
+            with self.subTest(receipt_before_departure=early):
+                self.check_former_owner(early)
+
+    def check_former_owner(self, early: bool) -> None:
+        from scripts.message import send, sessions
+        from scripts.message.send_test_support import relay_transcript
+
+        morty, unit, item, _, body = self.go_fixture()
+        go, _ = list_page.save_go(self.root, self.root, body, "192.0.2.2")
+        go_ledger.mark_sent(self.root, go, [morty.id], set())
+        request = uuid4().hex
+        start = f"list-follower:{morty.id}:{item.id}:{uuid4().hex}"
+        for identity in (request, start):
+            _ = the_list.save_feedback(morty.id, item.id, list_records.PageFeedback(
+                identity, "Read the note.", action="tell" if identity == request else "follower-start",
+                recipient=unit.id, typed_words=identity == request, recipient_names=((unit.id, unit.name),)))
+        source = list_records.folder(morty.id) / f"{item.id}.md"
+        history = self.root / "session.jsonl"
+        at = datetime.now(timezone.utc)
+        _ = history.write_text(relay_transcript("Other words", at))
+        keys: send.KeyStates = {}
+        files: list[Path] = []
+        lines: list[str] = []
+        for identity in (request, go, start):
+            key = start if identity == start else change_page.review_delivery_key(source, item.id, identity)
+            files.append(self.root / notice_alerts.FOLDER / notice_alerts.filename(key, unit.id))
+            tag = uuid4().hex
+            text = "Read the note. · Delivery ID: " + tag
+            lines.append(relay_transcript(text, at + timedelta(seconds=1)))
+            proof = send.RelayTranscriptReceipt(session=unit.current_session, text="", sent_at=at.isoformat(),
+                                                delivery_id=tag, body_sha256=send.text_hash(text))
+            if identity == request:
+                keys[key] = {"last": {}, "review_receipts": {unit.id: [proof]}}
+            elif identity == go:
+                keys[key] = {"last": {}, "review_notices": {send.staff_queue_key(unit.id): tag}}
+                keys["kept-attempt:" + tag] = {"last": {}, "kept_receipts": [proof]}
+            else:
+                keys[key] = {"last": {}, "missed_reviews": {unit.id: send.MissedReview(
+                    reason="copy limit", queued_at=at.isoformat(), mailbox="session:" + unit.current_session,
+                    receipts=[proof], copies_exhausted=True)}}
+
+        members = staff.StaffSnapshot((morty,))
+        with (patch.object(send, "STATE", self.root / "messages"),
+              patch.object(staff, "snapshot", return_value=members),
+              patch.object(staff, "authority_snapshot", return_value=members),
+              patch.object(sessions, "transcript_locations", return_value=[history]),
+              patch.object(send, "read_key_states", wraps=send.read_key_states) as reads,
+              patch.object(send, "relay_body_received", wraps=send.relay_body_received) as scans,
+              patch.object(change_page, "alert_delivery_failures", return_value=True) as alerts,
+              patch.object(change_page, "send_to_staff") as transport):
+            send.STATE.mkdir(exist_ok=True)
+            send.write_key_states(keys)
+            for _ in range(0 if early else 2):
+                self.server.resend_list_words()
+                self.assertEqual((reads.call_count, scans.call_count), (1, 3))
+                self.assertEqual(alerts.call_count, 3)
+                self.assertTrue(all(path.exists() for path in files))
+                self.assertIn(f"Not sent to {unit.name}.", list_page.render(self.root).decode())
+                self.assertFalse(go_ledger.read(self.root, go)["sent"][unit.id])
+            _ = history.write_text("".join(lines))
+            self.server.resend_list_words()
+            self.assertEqual(alerts.call_count, 0 if early else 3)
+            self.assertFalse(any(path.exists() for path in files))
+            self.assertNotIn(f"Not sent to {unit.name}.", list_page.render(self.root).decode())
+            self.assertTrue(go_ledger.read(self.root, go)["sent"][unit.id])
+            notices = the_list.feedback_requests(list_records.load(morty.id, item.id))
+            self.assertEqual(notices[request].state, "sent")
+            self.assertNotIn(start, notices)
+            transport.assert_not_called()
 
     def test_twenty_saved_notices_share_one_transcript_read_before_list_admission(self) -> None:
         from scripts.production import worker_admission

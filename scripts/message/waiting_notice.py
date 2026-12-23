@@ -4,14 +4,15 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from stat import S_ISDIR
 
 from scripts.herdr.worker_panes import reverse_transcript_lines
 from scripts.lib import conf, transcripts
-from scripts.message import review_hold, send, send_result
+from scripts.message import review_hold, send, send_result, sessions
 from scripts.production import staff, worker_admission
 
 
@@ -152,7 +153,7 @@ def candidates(keys: set[str], states: send.KeyStates, queue: dict[str, tuple[st
                 copies = attempt.get("delivery_copies", {})
                 if (entry["key"] != key or entry.get("review_recipient") != person
                         or not entry.get("kept_id") or not send.active_kept(entry)
-                        or entry.get("kept_receipt") or entry.get("review_batch")
+                        or entry.get("review_batch")
                         or entry.get("peer_host") or entry.get("director_id")
                         or max(copies.values(), default=0) >= limit
                         or any(state["last"].get(slot) != stamp
@@ -183,9 +184,53 @@ def candidates(keys: set[str], states: send.KeyStates, queue: dict[str, tuple[st
 
 
 @dataclass(frozen=True)
+class MissingReceipt:
+    keys: tuple[int, ...]
+    proofs: list[send.RelayTranscriptReceipt]
+    transcripts: dict[Path, tuple[int, ...]]
+
+
+@dataclass
+class FormerOwners:
+    previous: dict[tuple[str, str], MissingReceipt] = field(default_factory=dict)
+    checked: dict[tuple[str, str], MissingReceipt] = field(default_factory=dict)
+
+    @cached_property
+    def snapshot(self) -> tuple[int, ...]:
+        try:
+            return generation((send.STATE / "keys.json").stat())
+        except FileNotFoundError:
+            return ()
+
+    @cached_property
+    def states(self) -> send.KeyStates:
+        _ = self.snapshot
+        return send.read_key_states(require_readable=True)
+
+    def arrived(self, key: str, person: str) -> bool:
+        pair = key, person
+        prior = self.previous.get(pair)
+        if prior and prior.keys == self.snapshot:
+            proofs = prior.proofs
+        else:
+            proofs = send.saved_review_receipts(self.states, key, person)
+        try:
+            files = {path: generation(path.stat()) for session in {proof["session"] for proof in proofs}
+                     for path in sessions.transcript_locations(session)}
+        except OSError:
+            return send.review_arrived(proofs)
+        changed = not prior or prior.proofs != proofs or prior.transcripts != files
+        if send.review_arrived(proofs, check_transcripts=changed):
+            return True
+        self.checked[pair] = MissingReceipt(self.snapshot, proofs, files)
+        return False
+
+
+@dataclass(frozen=True)
 class TimerRound:
     requested: set[str]
     waits: dict[tuple[str, str], WaitingNotice]
+    former: FormerOwners = field(default_factory=FormerOwners)
 
     def waiting(self, key: str, row: staff.StaffRow, text: str) -> WaitingNotice | None:
         if key.startswith(("review:", "list-follower:")):
@@ -206,11 +251,8 @@ class TimerRound:
             if any(batch.state_path.exists() for identity in (row.id, session)
                    for batch in review_hold.review_file_keys(identity)):
                 return None
-            for identity in (row.id, staff.StaffId(f"session:{session}")):
-                marker = review_hold.kept_marker(identity)
-                if marker.exists() or marker.with_suffix(".retry").exists():
-                    return None
-            if any(send.kept_claim_path(slot).exists() for slot in (f"staff:{row.id}", f"session:{session}")):
+            # A send to the staff mailbox starts delivery at once when this marker exists.
+            if wait.digest and wait.mailbox == f"staff:{row.id}" and review_hold.kept_marker(row.id).exists():
                 return None
             for receipt in wait.receipts:
                 if (send.STATE / "postmaster/results" / (receipt.get("delivery_id", "") + ".json")).exists():
@@ -229,24 +271,27 @@ class ReceiptReader:
         self.coverage: dict[str, list[send.RelayTranscriptReceipt]] = {}
         self.files: dict[Path, CheckedTranscript] = {}
         self.matches: set[str] = set()
+        self.missing: dict[tuple[str, str], MissingReceipt] = {}
 
     def prepare(self) -> TimerRound:
         with self.lock:
             keys, self.requested = self.requested, set()
+            former = FormerOwners(self.missing)
+            self.missing = former.checked
             if not keys:
                 self.coverage.clear()
                 self.files.clear()
                 self.matches.clear()
-                return TimerRound(self.requested, {})
+                return TimerRound(self.requested, {}, former)
             try:
-                return self._prepare(keys)
+                return self._prepare(keys, former)
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, conf.Unusable):
                 self.files.clear()
-                return TimerRound(self.requested, {})
+                return TimerRound(self.requested, {}, former)
 
-    def _prepare(self, keys: set[str]) -> TimerRound:
+    def _prepare(self, keys: set[str], former: FormerOwners) -> TimerRound:
         folder = send.STATE / "queue"
-        states = send.read_key_states(require_readable=True)
+        states = former.states
         queue: dict[str, tuple[str, send.QueuedMessage]] = {}
         if folder.exists():
             for path in folder.iterdir():
@@ -283,4 +328,4 @@ class ReceiptReader:
         safe_waits = {key: wait for key, wait in waits.items()
                      if not any(r["session"] in uncertain or r.get("delivery_id", "") in self.matches
                                 for r in wait.receipts)}
-        return TimerRound(self.requested, safe_waits)
+        return TimerRound(self.requested, safe_waits, former)

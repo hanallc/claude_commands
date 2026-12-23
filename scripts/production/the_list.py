@@ -1146,16 +1146,12 @@ def _log_content(content: LogContent) -> dict[str, object]:
                 fields["delivered_at"] = time_text(content.delivered_at)
         if content.recipient_names:
             fields["recipient_names"] = dict(content.recipient_names)
-        if content.stop_groups:
-            fields["stop_groups"] = dict(content.stop_groups)
-        if content.stopped_sends:
-            fields["stopped_sends"] = dict(content.stopped_sends)
         for name, recipients in (("additional_recipient", content.additional_recipients),
-                                 ("stop_alerted", content.stop_alerted),
                                  ("confirmed_recipients", content.confirmed_recipients),
                                  ("failed_recipients", content.failed_recipients)):
             if recipients:
-                fields[name] = [staff_id(person, name) for person in recipients]
+                ids = [staff_id(person, name) for person in recipients]
+                fields[name] = ids[0] if name == "additional_recipient" and len(ids) == 1 else ids
         if content.origin is not PageNoticeOrigin.LIST_PAGE:
             fields["origin"] = content.origin
         if content.carries_action_words:
@@ -7122,23 +7118,20 @@ def deliver_start_notice(keeper: staff.StaffId, identity: str, notice: PageFeedb
         members = staff.snapshot()
         owner = members.rows_by_id.get(recipient)
         try:
-            if owner is None:
-                if saved.failed_recipients:
-                    return saved
-                raise ListError("the owner has no staff row")
-            result = _send_assignment_notice(owner, saved.words, once_key=saved.request)
-            if isinstance(result, PendingAssignment):
-                pending = cast(Callable[[staff.StaffId, ListItem, PageFeedback, staff.StaffId,
-                                         PendingAssignment, staff.StaffSnapshot], PageFeedback],
-                               import_module("scripts.review_links.list_page").pending_start_notice)
-                return pending(keeper, item, saved, recipient, result, members)
-            if isinstance(result, AssignmentFailure):
-                raise ListError(result.reason)
+            if owner:
+                result = _send_assignment_notice(owner, saved.words, once_key=saved.request)
+            else:
+                from scripts.review_links import notice_alerts
+                result = (AssignmentDelivery.ACCEPTED if notice_alerts.former_owner_received(saved.request, recipient)
+                          else AssignmentFailure("the owner has no staff row"))
         except (ListError, OSError, ValueError, staff.StaffRefused, subprocess.SubprocessError) as error:
-            details = " ".join(str(error).splitlines())
-            print(f"the_list: {identity} started. The notice to its owner {recipient} failed. {details}", file=sys.stderr)
-            return saved.with_failures((recipient,), members)
-        return replace(saved, state="sent", failed_recipients=())
+            result = AssignmentFailure(" ".join(str(error).splitlines()))
+        if isinstance(result, AssignmentFailure) and not saved.failed_recipients:
+            print(f"the_list: {identity} started. The notice to its owner {recipient} failed. {result.reason}", file=sys.stderr)
+        handle = cast(Callable[[staff.StaffId, ListItem, PageFeedback, staff.StaffId,
+                                PendingAssignment | AssignmentFailure | AssignmentDelivery, staff.StaffSnapshot], PageFeedback],
+                      import_module("scripts.review_links.list_page").start_notice_result)
+        return handle(keeper, item, saved, recipient, result, members)
 
     try:
         deliver_feedback(keeper, identity, notice.request, send)
@@ -11868,7 +11861,7 @@ def save_feedback(keeper: staff.StaffId, identity: str, feedback: PageFeedback) 
         return feedback
 
 
-def _notice_replaced(item: ListItem, notice: PageFeedback) -> bool:
+def notice_replaced(item: ListItem, notice: PageFeedback) -> bool:
     """Keep the first request order even when a later log entry records a failed send."""
     if notice.action == "follower-start":
         return item.state is ItemState.CLOSED
@@ -11906,8 +11899,8 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
                                                       or feedback.action is ReportVerdict.NOT_FIXED))
                 or (words_retry and feedback.action_words_unconfirmed)):
             return
-        if _notice_replaced(item, feedback):
-            result = replace(feedback, state="sent", failed_recipients=(), alerted_to="", stopped_sends=(), stop_alerted=(), stop_groups=())
+        if notice_replaced(item, feedback):
+            result = replace(feedback, state="sent", failed_recipients=(), alerted_to="")
         else:
             result = send(item, feedback)
         if result == feedback:

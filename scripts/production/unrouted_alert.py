@@ -6,7 +6,7 @@ import json
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -51,9 +51,8 @@ _saved_status: ContextVar[dict[str, bool]] = ContextVar("saved_status", default=
 
 
 @contextmanager
-def saved_list_status(people: tuple[staff.StaffId, ...], failed: tuple[staff.StaffId, ...],
-                      stopped: Iterable[str]) -> Generator[None]:
-    token = _saved_status.set({person: person in failed for person in people if person not in stopped})
+def saved_list_status(people: tuple[staff.StaffId, ...], failed: tuple[staff.StaffId, ...]) -> Generator[None]:
+    token = _saved_status.set({person: person in failed for person in people})
     try:
         yield
     finally:

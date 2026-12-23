@@ -2722,7 +2722,7 @@ def log_kept_locked(item: QueuedMessage, event: str, detail: str) -> None:
     if event == "handoff" and item["reason"] == RUN_RESULT:
         outcome = "kept"
         detail = "The director took the run result. The worker did not confirm delivery."
-    elif event == "handoff" and "initial_receipt" in item:
+    elif event == "handoff" and ("initial_receipt" in item or "review_notice" in item):
         outcome = "kept"
         detail = "The director took the message. The original recipient did not confirm delivery."
     try:
@@ -3246,13 +3246,15 @@ def save_key_handoff(state: KeyState, slot: str, timestamp: str, wait: HandoffWa
             del state["pause_acceptance"]
 
 
-def review_arrived(receipts: list[RelayTranscriptReceipt]) -> bool:
+def review_arrived(receipts: list[RelayTranscriptReceipt], *, check_transcripts: bool = True) -> bool:
     for receipt in receipts:
         if "delivery_id" in receipt:
             result = postmaster.receipt(STATE, receipt["delivery_id"])
             if (not isinstance(result, postmaster.ResultPending) and result["outcome"] == "delivered"
                     and result.get("session_id", receipt["session"]) == receipt["session"]):
                 return True
+    if not check_transcripts:
+        return False
     with operation_deadline.within(time.monotonic() + 3):
         groups: dict[str, list[RelayTranscriptReceipt]] = {}
         for item in reversed(receipts):
@@ -3267,12 +3269,24 @@ def review_arrived(receipts: list[RelayTranscriptReceipt]) -> bool:
         return any(relay_transcript_received(item) for item in reversed(receipts) if "body_sha256" not in item)
 
 
+def saved_review_receipts(saved: KeyStates, key: str, person: str, attempt_key: str = "") -> list[RelayTranscriptReceipt]:
+    """Include earlier groups, the last missed group and the current attempt."""
+    state = saved.get(key, {"last": {}})
+    proofs: list[RelayTranscriptReceipt] = []
+    for address in (person,) if attempt_key else (person, staff_queue_key(staff.StaffId(person))):
+        proofs.extend(state.get("review_receipts", {}).get(address, []))
+        if missed := state.get("missed_reviews", {}).get(address):
+            proofs.extend(missed.get("receipts", []))
+        notice = state.get("review_notices", {}).get(address)
+        if notice or attempt_key:
+            attempt = attempt_key or f"kept-attempt:{notice}"
+            proofs.extend(saved.get(attempt, {"last": {}}).get("kept_receipts", []))
+    return proofs
+
+
 def queued_review_arrived(entry: QueuedMessage) -> bool:
-    saved = read_key_states(require_readable=True)
-    original = saved.get(entry["key"] or "", {"last": {}})
-    proofs = original.get("review_receipts", {}).get(entry.get("review_recipient", ""), []).copy()
-    attempt = saved.get(kept_attempt_key(entry), {"last": {}})
-    proofs.extend(attempt.get("kept_receipts", []))
+    proofs = saved_review_receipts(read_key_states(require_readable=True), entry["key"] or "",
+                                   entry.get("review_recipient", ""), kept_attempt_key(entry))
     if "initial_receipt" in entry and entry["initial_receipt"] not in proofs:
         proofs.append(entry["initial_receipt"])
     return review_arrived(proofs)
@@ -10389,6 +10403,16 @@ def deliver_worker_text(worker: staff.StaffRow, membership: staff.StaffSnapshot,
 REVIEW_HANDOFF_READ = "the review handoff record was read"
 
 
+def review_wait_reason(result: Result, key: str, person: str) -> Result:
+    if isinstance(result, PauseHandoff):
+        return result._replace(not_arrived="The recipient is paused.")
+    if isinstance(result, BatchHandoff) and person:
+        _, due = review_hold.overdue_messages(review_hold.BatchRecipientKey(person), now().timestamp())
+        if any(item.key == key for item in due):
+            return result._replace(not_arrived="The retry deadline passed.")
+    return result
+
+
 def review_handoff(key: str, address: str, staff_id: str, session: str) -> Result:
     states = read_key_states(require_readable=True)
     state = states.get(key, {"last": {}})
@@ -10399,10 +10423,10 @@ def review_handoff(key: str, address: str, staff_id: str, session: str) -> Resul
             result = forwarded_handoff("skipped", ONCE_ACCEPTED, wait, NO_FAILED_PUSH, "")
             if wait is HandoffWait.QUEUED:
                 return result._replace(not_arrived=review_delay(states, state.get("review_notices", {}).get(address, "")))
-            return result
+            return review_wait_reason(result, key, staff_id)
     batches = (review_hold.BatchRecipientKey(staff_id), review_hold.BatchRecipientKey.director(session))
     if any(review_hold.producer_key_is_saved(batch, key) for batch in batches):
-        return BatchHandoff("skipped", ONCE_ACCEPTED)
+        return review_wait_reason(BatchHandoff("skipped", ONCE_ACCEPTED), key, staff_id)
     if timestamp is None:
         raise ValueError("No saved handoff record.")
     return Result("skipped", ONCE_ACCEPTED)
@@ -11423,6 +11447,14 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
             continue
         recipients, _ = director_notice_recipients((message,), membership)
         recipients = [identity for identity in recipients if membership.by_id(identity) is not None]
+        if (not recipients and row and message.message_id and message.native_id == "unavailable"
+                and message.key.startswith(("review:", "list-follower:"))):
+            entry: KeyedMessage = {"time": now().isoformat(), "turn_order": 0, "to": staff_queue_key(row.id),
+                "from": message.sender, "key": message.key, "summary": "", "text": message.text,
+                "reason": "The retry deadline passed.", "review_notice": message.message_id}
+            with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
+                _ = review_alert(row, entry, 0)
+            continue
         shown_sender = ""
         if removed:
             shown_sender = message.sender or "unknown sender"
@@ -13000,6 +13032,47 @@ class DirectorHandoff(Enum):
     ACCEPTED = "the director accepted the message"
 
 
+def mailbox_row(member: KeptMember, entry: QueuedMessage, membership: staff.StaffSnapshot) -> staff.StaffRow | None:
+    row = (member if isinstance(member, staff.StaffRow)
+           else membership.session_member(member.conversation) if isinstance(member, ConversationRecipient)
+           else membership.by_current_session(member.conversation))
+    if isinstance(member, PeerMailbox):
+        target = entry["to"]
+        if target.startswith(STAFF_PREFIX):
+            row = membership.by_id(staff.StaffId(target.removeprefix(STAFF_PREFIX)))
+        else:
+            row = (membership.session_member(target.removeprefix(SESSION_PREFIX)) if target.startswith(SESSION_PREFIX)
+                   else membership.by_current_session(target.removeprefix(CODEX_PREFIX)))
+    return row
+
+
+def delivery_heading(name: str, copies: int) -> str:
+    if not copies:
+        return f"Not delivered yet: {name} does not have this message."
+    return (f"Possibly delivered: {name} may already have this message ({copies} sends, receipt not confirmed). "
+            + f"Check with {name} before you act; do not do the work twice.")
+
+
+def review_alert(member: KeptMember, entry: QueuedMessage, copies: int) -> DirectorHandoff:
+    """The deadline and the copy limit share one alert."""
+    receipt = entry.get("review_notice")
+    assert receipt
+    key = "kept-handoff:" + receipt
+    if once_accepted(key):
+        return DirectorHandoff.ACCEPTED
+    if hand_off_kept(member, entry, receipt, copies) is DirectorHandoff.ACCEPTED:
+        return DirectorHandoff.ACCEPTED
+    membership = staff.authority_snapshot()
+    row = mailbox_row(member, entry, membership)
+    heading = delivery_heading(row.name if row else entry["to"], copies)
+    result = keep_for_reader(entry["to"], entry["from"], entry["text"], heading, receipt, membership,
+                             context=OrdinaryMessage.ORDINARY)
+    if result.outcome != "kept":
+        return DirectorHandoff.RETRY
+    record_once(key)
+    return DirectorHandoff.ACCEPTED
+
+
 def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends: int) -> DirectorHandoff:
     if entry["reason"] == RUN_RESULT:
         if "director_id" not in entry and isinstance(member, staff.StaffRow) and isinstance(member.parent, staff.ReportsTo):
@@ -13034,25 +13107,17 @@ def hand_off_kept(member: KeptMember, entry: QueuedMessage, receipt: str, sends:
             return DirectorHandoff.RETRY
         return outcome
     membership = staff.authority_snapshot()
-    row = (member if isinstance(member, staff.StaffRow)
-           else membership.session_member(member.conversation) if isinstance(member, ConversationRecipient)
-           else membership.by_current_session(member.conversation))
-    if isinstance(member, PeerMailbox):
-        target = entry["to"]
-        if target.startswith(STAFF_PREFIX):
-            row = membership.by_id(staff.StaffId(target.removeprefix(STAFF_PREFIX)))
-        else:
-            row = (membership.session_member(target.removeprefix(SESSION_PREFIX)) if target.startswith(SESSION_PREFIX)
-                   else membership.by_current_session(target.removeprefix(CODEX_PREFIX)))
-    if isinstance(member, RemovedStaffMailbox) or row is None or (not sends and base_kind(row.kind) != "worker"):
+    row = mailbox_row(member, entry, membership)
+    if isinstance(member, RemovedStaffMailbox) or row is None:
+        return DirectorHandoff.NO_DIRECTOR
+    if not sends and "review_notice" not in entry and base_kind(row.kind) != "worker":
         return DirectorHandoff.NO_DIRECTOR
     parent = membership.parent_of(row)
     if parent is None or parent.id == row.id:
         return DirectorHandoff.NO_DIRECTOR
     address = staff_queue_key(parent.id)
-    if sends:
-        heading = (f"Possibly delivered: {row.name} may already have this message ({sends} sends, receipt not confirmed). "
-                   f"Check with {row.name} before you act; do not do the work twice.")
+    if sends or "review_notice" in entry:
+        heading = delivery_heading(row.name, sends)
     else:
         heading = f"The session for {row.name} is not live."
     return send_director_handoff(address, heading, entry, receipt)
@@ -13739,18 +13804,19 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
             copies = prior_copies
         elif isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)):
             copies = record_copy(keys, owner)
-        submitted_to_owner = copies > 0
         if isinstance(result, DeliveryLimitReached):
             copies = limit
         if copies >= limit and keys[0].startswith("producer-batch:") and isinstance(result, UncertainRelayDelivery):
             # The next turn checks the last claim without another submission.
             return EXIT["failed"]
         exhausted = copies >= limit or worker_expired
-        if not exhausted and not isinstance(result, KeptRecipientOffline):
+        if not exhausted and ("review_notice" in entry or not isinstance(result, KeptRecipientOffline)):
             return EXIT["failed"]
-        if ("review_notice" in entry and copies >= limit
-                and review_delay(read_key_states(require_readable=True), entry["review_notice"])):
+        if "review_notice" in entry:
+            if review_alert(member, entry, copies) is DirectorHandoff.RETRY:
+                return EXIT["failed"]
             accepted = True
+            event = "handoff"
         elif not keys[0].startswith("producer-batch:") and not handoff:
             parent = hand_off_kept(member, entry, entry.get("review_notice", receipt), copies if exhausted else 0)
             if parent is DirectorHandoff.RETRY:
@@ -13759,7 +13825,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 result = Result("failed", f"The director did not accept the message. {result.detail}")
             accepted = parent is DirectorHandoff.ACCEPTED
             event = "handoff"
-        if not accepted or ("review_notice" in entry and submitted_to_owner and copies >= limit):
+        if not accepted or ("review_notice" in entry and copies >= limit):
             not_arrived = ("Delivery copy limit reached. " if copies >= limit else "") + (
                 result.detail or "The recipient did not confirm delivery.")
         if not accepted:
@@ -14009,7 +14075,7 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
                 receipt = (entry["key"] or "").removeprefix(RESULT_HANDOFF).partition(":")[0]
             notice_key = "group-delay:" + receipt
             notice_keys = (notice_key,) if "initial_receipt" in entry else (notice_key, entry.get("kept_receipt", ""))
-            if any((state := states.get(key)) and delay_notice_attempted(state) for key in notice_keys):
+            if "review_notice" not in entry and any((state := states.get(key)) and delay_notice_attempted(state) for key in notice_keys):
                 continue
             if deadline > at:
                 due.append(deadline)
@@ -14019,7 +14085,14 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
             except staff.StaffUnreadable as error:
                 report_result_staff_error(entry, error)
                 raise
-            if "review_notice" in entry and queued_review_arrived(entry):
+            if "review_notice" in entry:
+                if queued_review_arrived(entry):
+                    continue
+                if not review_delay(states, receipt):
+                    record_once(notice_key)
+                copies = delivery_copies([kept_attempt_key(entry)], kept_owner(member))
+                if review_alert(member, entry, copies) is DirectorHandoff.RETRY:
+                    due.append(deadline)
                 continue
             if stopped:
                 queue_stopped_notice(entry, notice_key, membership)
@@ -14571,6 +14644,8 @@ def _send_with_review(options: Options, membership: staff.StaffSnapshot,
                     raise
             else:
                 _ = delivery_access.enter_context(attempt.pop_all())
+                if options.review_delivery and isinstance(options.recipient_identity, LogicalRecipientIdentity):
+                    result = review_wait_reason(result, options.key or "", options.recipient_identity.name)
                 return result._replace(not_arrived=wait.not_arrived) if wait.not_arrived else result
         # Close the conversation before waiting. Recheck the recipient and key on retry.
         if not wait.defer and time.monotonic() >= wait.deadline:

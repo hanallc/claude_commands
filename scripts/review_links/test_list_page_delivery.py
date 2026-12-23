@@ -34,7 +34,7 @@ from scripts.production import (
     change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
     unrouted_alert,
 )
-from scripts.review_links import go_ledger, list_page, list_question_delivery, staff_names
+from scripts.review_links import go_ledger, list_page, list_question_delivery, notice_alerts, staff_names
 from scripts.review_links import answer_sources, change_page, decision_items, question_answers, question_record
 from scripts.review_links import review_actions, review_events, review_items, review_page, send_hold
 from scripts.review_links.test_staff_names import without_role_colors
@@ -2120,13 +2120,16 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         notice = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[key]
                         if after_stop:
                             self.assertEqual(alert.call_count, 1)
-                            self.assertFalse(notice.stopped_sends)
+                            self.assertEqual(notice_alerts.read(root / notice_alerts.FOLDER / notice_alerts.filename(
+                                change_page.review_delivery_key(list_records.folder(MORTY.id) / f"{item.id}.md", item.id, key), OWNER.id)).stops, 0)
                         self.assertEqual(notice.failed_recipients, (OWNER.id,))
                         self.assertIn("Not sent to sdlc.", list_page.render(root).decode())
                 send.assert_not_called()
-                self.assertLessEqual(alert.call_count, 1)
+                self.assertEqual(alert.call_count, 1 if after_stop else 3)
                 self.assertLessEqual(len(list_records.load(MORTY.id, item.id).log) - before, 1)
                 self.assertLessEqual(len(errors.getvalue().splitlines()), 1, errors.getvalue())
+                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
+                    list_page.recover_notices(root)
 
     def test_start_names_the_owner_after_an_unconfirmed_send(self) -> None:
         item = self.add("Check the start", owner=MORTY.id)
@@ -2146,7 +2149,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 the_list.deliver_start_notice(MORTY.id, item.id, notice)
                 saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[key]
                 self.assertEqual((saved.state, saved.failed_recipients), ("pending", (MORTY.id,)))
-                self.assertEqual(dict(saved.stopped_sends), {MORTY.id: count} if count else {})
+                path = self.root / "reviews" / notice_alerts.FOLDER / notice_alerts.filename(key, MORTY.id)
+                self.assertEqual(notice_alerts.read(path).stops, count)
                 self.assertEqual(alert.call_count, alerts)
             copies.assert_called_with(key, f"staff:{MORTY.id}")
             self.assertEqual(alert.call_args_list[0].kwargs["attempt"], alert.call_args_list[1].kwargs["attempt"])
@@ -2157,22 +2161,21 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\n")
         root = self.root / "reviews"
         item = self.add("Check the alert key")
-        notice = list_records.PageFeedback(uuid4().hex, "Check the text.", recipient=OWNER.id, typed_words=True)
-        _ = the_list.save_feedback(MORTY.id, item.id, notice)
         stopped = change_page.DeliveryUnconfirmed(stopped=True)
         hard = OSError("offline")
-        with (patch("scripts.message.send.review_copies", return_value=0),
-              patch.object(change_page, "send_to_staff", side_effect=[hard, stopped, stopped, stopped, hard,
-                           stopped, stopped, stopped, change_page.DeliveryConfirmed()]),
-              patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
-            for expected in (1, 1, 1, 2, 3, 3, 3, 4, 4):
-                list_page.recover_notices(root)
-                self.assertEqual(alert.call_count, expected)
-            attempts = [call.kwargs["attempt"] for call in alert.call_args_list]
-            self.assertEqual(attempts[0], notice.request)
-            self.assertNotEqual(attempts[0], attempts[1])
-            self.assertNotEqual(attempts[1], attempts[3])
-            self.assertNotEqual(attempts[0], attempts[2])
+        for events, expected in (
+            ([hard, stopped, stopped, stopped, hard, stopped, stopped, stopped], [1] * 8),
+            ([stopped, stopped, stopped, stopped, hard, hard], [0, 0, 1, 1, 2, 2]),
+        ):
+            notice = list_records.PageFeedback(uuid4().hex, "Check the text.", recipient=OWNER.id, typed_words=True)
+            _ = the_list.save_feedback(MORTY.id, item.id, notice)
+            with (self.subTest(expected=expected), patch("scripts.message.send.review_copies", return_value=0),
+                  patch.object(change_page, "send_to_staff", side_effect=[*events, change_page.DeliveryConfirmed()]),
+                  patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+                for count in [*expected, expected[-1]]:
+                    list_page.recover_notices(root)
+                    self.assertEqual(alert.call_count, count)
+                self.assertEqual(len({call.kwargs["attempt"] for call in alert.call_args_list}), expected[-1])
 
     def test_go_reports_an_ended_group_once_until_the_receipt(self) -> None:
         root = self.root / "reviews"
@@ -2194,6 +2197,9 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     if kind is list_records.AskKind.CHOICE:
                         fields["answer"] = "Wide"
                     go_id, _ = list_page.save_go(root, root, urlencode(fields), "192.0.2.2")
+                    source = list_records.folder(MORTY.id) / f"{item.id}.md"
+                    key = change_page.review_delivery_key(source, item.id, go_id)
+                    path = root / notice_alerts.FOLDER / notice_alerts.filename(key, OWNER.id)
                     missing = (change_page.DeliveryUnconfirmed(stopped=True) if stopped else
                                change_page.DeliveryUnconfirmed(held=True, not_arrived="No receipt."))
 
@@ -2215,10 +2221,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                             self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.FailedDelivery)
                             self.assertFalse(go_ledger.read(root, go_id)["sent"][OWNER.id])
                             if case in ("refused after stop", "owner left"):
-                                self.assertEqual(alert.call_count, int(turn >= 2))
+                                self.assertEqual(alert.call_count, turn - 1 if case == "refused after stop" else int(turn >= 2))
                             elif case == "saved copy":
                                 self.assertEqual(alert.call_count, 0)
-                                self.assertEqual(go_ledger.read(root, go_id).get("stopped_sends", {}).get(OWNER.id, 0),
+                                self.assertEqual(notice_alerts.read(path).stops,
                                                  (1, 0, 1, 2)[turn - 1])
                             else:
                                 self.assertEqual(alert.call_count, int(stopped and turn >= 3))
@@ -2227,7 +2233,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
                         list_page.recover_goes(root)
                     self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.DeliveryConfirmed)
-                    self.assertFalse(go_ledger.read(root, go_id).get("stopped_sends"))
+                    self.assertFalse(path.exists())
 
     def test_a_new_delivery_keeps_the_name_until_the_typed_words_arrive(self) -> None:
         _ = write_config_fixture(conf.path("send"))
@@ -2269,17 +2275,21 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 request = feedback.request
                 _ = the_list.save_feedback(MORTY.id, item.id, feedback)
                 alerts: list[object] = []
+                keys: list[object] = []
 
                 def alert(failures: list[change_page.DeliveryFailure], *_args: object, **_fields: object) -> bool:
-                    alerts.extend(failure.recipient for failure in failures)
-                    return True
+                    failure, = failures
+                    alerts.append(failure.recipient)
+                    keys.append(_fields["attempt"])
+                    return failure.recipient != DWIGHT.id or alerts.count(DWIGHT.id) > 1
 
                 for morty, dwight, state, alerted in (
-                        (OSError("offline"), held, "alerted", [MORTY.id]),
-                        (change_page.DeliveryConfirmed(), held, "pending", [MORTY.id]),
-                        (None, OSError("offline"), "alerted", [MORTY.id, DWIGHT.id]),
-                        (None, OSError("offline"), "alerted", [MORTY.id, DWIGHT.id]),
-                        (None, change_page.DeliveryConfirmed(), "sent", [MORTY.id, DWIGHT.id])):
+                        (OSError("offline"), OSError("offline"), "alerted", [MORTY.id, DWIGHT.id]),
+                        (OSError("offline"), held, "alerted", [MORTY.id, DWIGHT.id]),
+                        (change_page.DeliveryConfirmed(), held, "pending", [MORTY.id, DWIGHT.id]),
+                        (None, OSError("offline"), "alerted", [MORTY.id, DWIGHT.id, DWIGHT.id]),
+                        (None, OSError("offline"), "alerted", [MORTY.id, DWIGHT.id, DWIGHT.id]),
+                        (None, change_page.DeliveryConfirmed(), "sent", [MORTY.id, DWIGHT.id, DWIGHT.id])):
                     answers = {MORTY.id: morty, DWIGHT.id: dwight}
 
                     def send(person: staff.StaffId, *_args: object, **_fields: object) -> change_page.DeliveryOutcome:
@@ -2294,6 +2304,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                         list_page.recover_notices(root)
                     notice = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request]
                     self.assertEqual((notice.state, alerts), (state, alerted))
+                self.assertEqual(keys[1], keys[2])
+                self.assertNotEqual(keys[0], keys[1])
 
     def test_timer_ends_replaced_notices_and_keeps_typed_words(self) -> None:
         root = self.root / "reviews"
@@ -2905,7 +2917,8 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     recipients = (OWNER.id, MORTY.id)
                     self.assertEqual([attempt.args[0] for attempt in send.call_args_list],
                                      list(recipients))
-                    self.assertEqual(alert.call_count, int(error is not None))
+                    self.assertEqual([cast(change_page.DeliveryFailure, call.args[0][0]).recipient for call in alert.call_args_list],
+                                     list(recipients) if error else [])
                     entry = go_ledger.read(root, go_id)
                     self.assertEqual(entry["sent"], dict.fromkeys(recipients, error is None))
                     self.assertEqual(entry["reported"], dict.fromkeys(recipients, error is not None))
