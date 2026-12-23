@@ -14,6 +14,7 @@ import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from itertools import product
 from pathlib import Path
 from threading import Barrier
 from types import SimpleNamespace
@@ -103,18 +104,18 @@ class LandQueueTests(unittest.TestCase):
         return the_list.add(OTHER.id, title, owner=RUNNER.id, source="test",
                             changes={"item_type": list_records.ItemType.BUG, "tags": (list_records.Tag("merge blocking"),)})
 
-    def _add_approved_legacy(self, label: str, commit: str, *options: str) -> None:
-        self.assertEqual(self.run_line("add", label, "--commit", commit, *options), (0, "", ""))
+    def _add_approved_legacy(self, label: str, commit: str) -> None:
+        self.assertEqual(self.run_line("add", label, "--commit", commit), (0, "", ""))
         self._approve(label, commit)
 
     def test_the_line_keeps_old_rows_in_order_until_migration_or_removal(self) -> None:
         self.assertIsInstance(land_queue.places(), land_queue.NoLine)
         first = self.batch("first", "unit-board land-line " + "a" * 40 + " --started __STARTED__", "",
                            "phases 5 " + "b" * 40 + " --shrink")
+        self._add_approved_legacy("sdlc urgent", "d" * 9)
         self.assertEqual(self.run_line("add", "sdlc first", "--batch", first)[0], 0)
+        self.assertEqual(self.run_line("add", "sdlc middle", "--commit", "e" * 40)[0], 0)
         self._add_approved_legacy("builds batch590", "c" * 40)
-        self._add_approved_legacy("sdlc urgent", "d" * 9, "--first")
-        self.assertEqual(self.run_line("add", "sdlc middle", "--commit", "e" * 40, "--before", "builds batch590")[0], 0)
         legacy = " (old row: no invocation, run migrate)\n"
         expected = ("1. sdlc urgent: ddddddddd", "2. sdlc first: unit-board land-line aaaaaaaaa, phases 5 bbbbbbbbb",
                     "3. sdlc middle: eeeeeeeee", "4. builds batch590: ccccccccc")
@@ -124,7 +125,7 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(land_queue.place_of(places, "b" * 40), land_queue.Place(2, "sdlc first", "phases 5"))
         self.assertEqual(land_queue.place_of(places, "d" * 40), land_queue.Place(1, "sdlc urgent", "sdlc urgent"))
         self.assertIsNone(land_queue.place_of(places, "f" * 40))
-        self.assertEqual(self.run_line("move", "builds batch590", "--first")[0], 0)
+        self._move("builds batch590", 1)
         self.assertEqual(self.run_line("remove", "sdlc middle")[0], 0)
         self.assertEqual(self.run_line("approve", "--label", "sdlc first", "--commit", "a" * 40, "--by", OTHER.id)[0], 1)
         self.assertEqual(self.run_line("next"), (0, "", ""))
@@ -481,8 +482,8 @@ class LandQueueTests(unittest.TestCase):
         self.assertEqual(self.run_line("add", "sdlc one", "--commit", "a" * 40)[0], 0)
         empty = self.batch("empty", "no hash here", "unit phase not-a-hash")
         refusals = [("add", "sdlc one", "--commit", "b" * 40), ("add", "sdlc two"), ("add", "sdlc two", "--batch", empty),
-                    ("add", "sdlc two", "--commit", "xyz"), ("add", "sdlc two", "--commit", "b" * 40, "--before", "none"),
-                    ("move", "none", "--first"), ("remove", "none")]
+                    ("add", "sdlc two", "--commit", "xyz"), ("remove", "none"),
+                    ("move", "none", "--words", "move it", "--tab", "merge", "--at", STARTED)]
         for argv in refusals:
             status, _, error = self.run_line(*argv)
             self.assertEqual(status, 1, argv)
@@ -561,6 +562,11 @@ class LandQueueTests(unittest.TestCase):
     def _order(self, label: str, kind: str = "bypass") -> None:
         with patch.object(staff, "caller_identity", return_value="session-1"):
             self.assertEqual(self.run_line(kind, label, "--words", " do this now ",
+                                           "--tab", "merge", "--at", STARTED), (0, "", ""))
+
+    def _move(self, label: str, place: int) -> None:
+        with patch.object(staff, "caller_identity", return_value="session-1"):
+            self.assertEqual(self.run_line("move", label, "--place", str(place), "--words", "move it",
                                            "--tab", "merge", "--at", STARTED), (0, "", ""))
 
     def _approve(self, label: str, commit: str) -> None:
@@ -1201,26 +1207,53 @@ class LandQueueTests(unittest.TestCase):
                         land_queue.order(label, kind, "now", "tab", STARTED)
             self.assertNotIn("order", self._rows()[label])
 
-    def test_order_requires_the_exact_words_tab_and_time(self) -> None:
+    def test_a_move_and_an_order_require_the_exact_words_tab_and_time(self) -> None:
         self._private_list()
         self._add_approved("show one", "a" * 40)
         before = land_queue.line_path().read_bytes()
         with patch.object(staff, "caller_identity", return_value="caller"):
-            for field in ("words", "tab", "at"):
-                for value in (" ", None):
+            for command, field, value in product(("merge-first", "move"), ("words", "tab", "at"), (" ", None)):
+                with self.subTest(command=command, field=field, value=value):
                     options = [word for key in ("words", "tab", "at") if key != field or value is not None
                                for word in ("--" + key, (value or "") if key == field else "text")]
                     with contextlib.redirect_stderr(io.StringIO()):
                         if value is None:
                             with self.assertRaises(SystemExit):
-                                _ = self.run_line("merge-first", "show one", *options)
+                                _ = self.run_line(command, "show one", *options)
                         else:
-                            self.assertEqual(self.run_line("merge-first", "show one", *options)[0], 1)
+                            self.assertEqual(self.run_line(command, "show one", *options)[0], 1)
                     self.assertEqual(land_queue.line_path().read_bytes(), before)
         self._order("show one", "merge-first")
         self.assertEqual(self._rows()["show one"].get("order"), {
             "kind": "merge-first", "words": " do this now ", "tab": "merge", "at": STARTED, "session": "session-1"})
         self.assertIn("Merge first next", land_queue.listing())
+
+    def test_a_move_puts_a_row_at_the_named_place_and_saves_the_words(self) -> None:
+        self._private_list()
+        for label, commit in (("show one", "a"), ("show two", "b"), ("show three", "c")):
+            self._add_approved(label, commit * 40)
+        # A kept place has no number.
+        with land_queue.edited() as rows:
+            rows.insert(1, {**rows[0], "label": "show kept", "commits": [], "invocation": "", "kept_for": "alpha",
+                            "request_id": "kept", "returns": 1})
+        self._move("show three", 2)
+        self.assertEqual(list(self._rows()), ["show one", "show kept", "show three", "show two"])
+        proof = {"words": "move it", "tab": "merge", "at": STARTED, "session": "session-1"}
+        self.assertEqual(self._rows()["show three"].get("moved"), {**proof, "from_place": 3, "to_place": 2})
+        self.assertIn(f'2. show three: ccccccccc (moved to place 2 from place 3: "move it", merge, {STARTED})',
+                      land_queue.listing())
+        self._move("show one", 9)
+        self.assertEqual(list(self._rows()), ["show kept", "show three", "show two", "show one"])
+        self.assertEqual(self._rows()["show one"].get("moved"), {**proof, "from_place": 1, "to_place": 3})
+        before = land_queue.line_path().read_bytes()
+        with patch.object(staff, "caller_identity", return_value="session-1"):
+            for label, place in (("show one", "0"), ("show kept", "1")):
+                self.assertEqual(self.run_line("move", label, "--place", place, "--words", "move it",
+                                               "--tab", "merge", "--at", STARTED)[0], 1)
+        self.assertEqual(land_queue.line_path().read_bytes(), before)
+        self.assertEqual(self.run_line("add", *self._row_args("show three", "d" * 40), "--replace"), (0, "", ""))
+        self.assertEqual(list(self._rows()), ["show kept", "show three", "show two", "show one"])
+        self.assertEqual(self._rows()["show three"].get("moved"), {**proof, "from_place": 3, "to_place": 2})
 
     def test_only_a_bypass_passes_an_open_hold(self) -> None:
         self._private_list()
@@ -2194,7 +2227,6 @@ class LandQueueTests(unittest.TestCase):
                 assert not isinstance(places, land_queue.NoLine)
                 self.assertEqual({commit: place.number for commit, place in places.items()}, {"b" * 40: 1})
                 self.assertIn("-. alpha p1: kept place, the next change of alpha for L1 takes it", self.run_line("list")[1])
-                self.assertEqual(self.run_line("move", "alpha p1", "--first")[0], 1)
 
                 self._add_approved("alpha p8", "c" * 40, item="L3")
                 self._add_approved("gamma p1", "d" * 40)

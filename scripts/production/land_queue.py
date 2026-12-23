@@ -63,12 +63,22 @@ TAKES = {f"take-{kind}": kind for kind in OrderKind}
 TITLES = {OrderKind.FIRST: "Merge first", OrderKind.BYPASS: "Bypass"}
 
 
-class UrgentOrder(TypedDict):
-    kind: OrderKind
+class PersonWords(TypedDict):
+    """nate's exact words, with the tab, the time and the session that recorded them."""
     words: str
     tab: str
     at: str
     session: str
+
+
+class UrgentOrder(PersonWords):
+    kind: OrderKind
+
+
+class LineMove(PersonWords):
+    """The last move of a row, by the place numbers of `list`."""
+    from_place: int
+    to_place: int
 
 
 class LineItem(TypedDict):
@@ -83,6 +93,7 @@ class LineItem(TypedDict):
     branch: NotRequired[str]
     policy: NotRequired[str]
     order: NotRequired[UrgentOrder]
+    moved: NotRequired[LineMove]
     approval: NotRequired[Approval | None]
     claimed_by: NotRequired[str]
     # The time a return-member request asked the claiming group to return this row.
@@ -372,11 +383,6 @@ def position(items: list[LineItem], label: str) -> int:
     raise Refusal(f"no item {label!r} in the land line")
 
 
-def insert(items: list[LineItem], item: LineItem, *, first: bool, before: str | None) -> None:
-    index = 0 if first else position(items, before) if before is not None else len(items)
-    items.insert(index, item)
-
-
 def check_label(label: str) -> None:
     if not re.fullmatch(r"\S+ \S+", label):
         raise Refusal(f"label {label!r} must contain two words separated by one space")
@@ -539,9 +545,12 @@ def _kept_place(row: LineItem) -> tuple[LineItem, ...]:
     if row.get("return_requested") or returns > limit or (request := _request_row(row)) is None:
         return ()
     destination, branch, policy = _target(row)
-    return (LineItem(label=row["label"], batch="", commits=[], added=row["added"], item=row.get("item", ""),
-                     items=row.get("items", []), request_id=uuid4().hex, destination=destination, branch=branch,
-                     policy=policy, kept_for=request.unit, returns=returns),)
+    kept = LineItem(label=row["label"], batch="", commits=[], added=row["added"], item=row.get("item", ""),
+                    items=row.get("items", []), request_id=uuid4().hex, destination=destination, branch=branch,
+                    policy=policy, kept_for=request.unit, returns=returns)
+    if moved := row.get("moved"):
+        kept["moved"] = moved
+    return (kept,)
 
 
 def _own_kept_place(items: list[LineItem], new: LineItem, unit: str) -> int | None:
@@ -552,9 +561,8 @@ def _own_kept_place(items: list[LineItem], new: LineItem, unit: str) -> int | No
     return next((index for index in owned if items[index]["label"] == new["label"]), next(same_item, None))
 
 
-def add(label: str, *, batch: str = "", commits: list[str] | None = None, first: bool = False,
-        before: str | None = None, item: str = "", invocation: str = "", destination: str = "",
-        branch: str = "", policy: str = "", replace: bool = False,
+def add(label: str, *, batch: str = "", commits: list[str] | None = None, item: str = "",
+        invocation: str = "", destination: str = "", branch: str = "", policy: str = "", replace: bool = False,
         approved_by: str | None = None) -> None:
     check_label(label)
     commits = [] if commits is None else commits
@@ -610,6 +618,8 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
             _free(replaced)
             if returns := replaced.get("returns"):
                 row["returns"] = returns
+            if moved := replaced.get("moved"):
+                row["moved"] = moved
             same_commit = _row_commits(replaced, require_all=False) == set(commits)
             row["held_on"] = [hold for hold in replaced.get("held_on", [])
                               if same_commit or not hold.startswith(_ANCESTOR_HOLD)]
@@ -618,9 +628,10 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
         if request is not None and any(index != previous and _target(entry)[:2] == (destination, branch)
                               and _request_row(entry) == request for index, entry in enumerate(items)):
             raise Refusal("This checkpoint already has a row for the destination branch.")
-        if previous is not None and not replace and (first or before is not None or _open_blocking(found)):
+        if previous is not None and not replace and _open_blocking(found):
             # The row gets a place of its own, so the kept place ends.
             _remove_request(items, items[previous], "withdraw")
+            _ = row.pop("moved", None)
             previous = None
         if previous is None and _open_blocking(found):
             fixes: list[LineItem] = []
@@ -629,23 +640,35 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
                 (fixes if _open_blocking(_find_list_item(entry.get("item", ""))) else others).append(entry)
             items[:] = [*fixes, row, *others]
         elif previous is None:
-            insert(items, row, first=first, before=before)
+            items.append(row)
         else:
             _remove_request(items, items[previous], "replace", (row,))
 
 
-def move(label: str, *, first: bool, before: str | None) -> None:
+def _person_words(words: str, tab: str, at: str) -> PersonWords:
+    session = staff.caller_identity()
+    if not all(value.strip() for value in (words, tab, at, session)):
+        raise Refusal("Give the exact words, tab and time from an identified session.")
+    return PersonWords(words=words, tab=tab, at=at, session=session)
+
+
+def move(label: str, *, place: int, words: str, tab: str, at: str) -> None:
+    """Move a free row to a place of `list`. Only nate's words move a row (List 408)."""
+    proof = _person_words(words, tab, at)
+    if place < 1:
+        raise Refusal("Give a place from 1.")
     with _reconciled() as (items, _groups):
         index = position(items, label)
         item = items[index]
         _free(item)
         _check_change(item)
-        if before == label:
-            return
-        if before is not None:
-            _ = position(items, before)
+        from_place = sum(1 for row in items[:index] if not row.get("kept_for")) + 1
         _ = items.pop(index)
-        insert(items, item, first=first, before=before)
+        # A kept place has no number.
+        numbered = [other for other, row in enumerate(items) if not row.get("kept_for")]
+        to_place = min(place, len(numbered) + 1)
+        item["moved"] = LineMove(**proof, from_place=from_place, to_place=to_place)
+        items.insert(numbered[to_place - 1] if to_place <= len(numbered) else len(items), item)
 
 
 def withdraw(label: str) -> None:
@@ -693,9 +716,7 @@ def urgent_label(row: LineItem) -> str:
 
 
 def order(label: str, kind: OrderKind, words: str, tab: str, at: str) -> None:
-    session = staff.caller_identity()
-    if not all(value.strip() for value in (words, tab, at, session)):
-        raise Refusal("Give the exact words, tab and time from an identified session.")
+    proof = _person_words(words, tab, at)
     with _reconciled(skip_unchanged=True) as (items, groups):
         row = items[position(items, label)]
         _check_change(row)
@@ -712,7 +733,7 @@ def order(label: str, kind: OrderKind, words: str, tab: str, at: str) -> None:
             group = groups[group_id]
             if _publishing(group):
                 raise Refusal(f"Group {group_id} pushes now and cannot return {label}.")
-        row["order"] = UrgentOrder(kind=kind, words=words, tab=tab, at=at, session=session)
+        row["order"] = UrgentOrder(**proof, kind=kind)
     _wake_order(row)
 
 
@@ -2241,6 +2262,10 @@ def listing() -> str:
                 reason = f"waits for recovery of group {recovery.group_id}"
             if proof := item.get("order"):
                 reason = f"{TITLES[proof['kind']]} next {_evidence(proof)}" + (f", {reason}" if reason else "")
+            if moved := item.get("moved"):
+                text = (f"moved to place {moved['to_place']} from place {moved['from_place']}: "
+                        + f"{json.dumps(moved['words'], ensure_ascii=False)}, {moved['tab']}, {moved['at']}")
+                reason += f", {text}" if reason else text
             suffix = f" ({reason})" if reason else ""
             rows.append(f"{number}. {item['label']}: {', '.join(named) or 'no commit'}{suffix}")
     for pending in pending_urgents():
@@ -2276,12 +2301,11 @@ def parser() -> argparse.ArgumentParser:
     for option in ("--label", "--destination", "--branch", "--policy"):
         _ = migration.add_argument(option, required=True)
     _ = migration.add_argument("--invocation", default="", help="checkpoint arguments for a row without a batch")
-    moved = commands.add_parser("move", help="move an item to a named place")
+    moved = commands.add_parser("move", help="move a free row to a place, with nate's words")
     _ = moved.add_argument("label")
-    for command in (added, moved):
-        where = command.add_mutually_exclusive_group(required=command is moved)
-        _ = where.add_argument("--first", action="store_true")
-        _ = where.add_argument("--before")
+    _ = moved.add_argument("--place", type=int, default=1, help="the place number that list prints; past the end is last")
+    for option in ("--words", "--tab", "--at"):
+        _ = moved.add_argument(option, required=True)
     removed = commands.add_parser("withdraw", aliases=["remove"], help="withdraw a free row")
     _ = removed.add_argument("label")
     returned = commands.add_parser("return-member", help="return one claimed row at its group's next step; a first test run or a push validation stops at once")
@@ -2320,8 +2344,7 @@ class Arguments(argparse.Namespace):
     by: str = ""
     group_id: str = ""
     daily_limit_words: str = ""
-    first: bool = False
-    before: str | None = None
+    place: int = 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -2331,9 +2354,9 @@ def main(argv: list[str] | None = None) -> int:
             case "merge-first" | "bypass":
                 order(args.label, OrderKind(args.command), args.words, args.tab, args.at)
             case "add":
-                add(args.label, batch=args.batch, commits=args.commit or [], first=args.first, before=args.before,
-                    item=args.item, invocation=args.invocation, destination=args.destination, branch=args.branch,
-                    policy=args.policy, replace=args.replace, approved_by=args.approved_by)
+                add(args.label, batch=args.batch, commits=args.commit or [], item=args.item,
+                    invocation=args.invocation, destination=args.destination, branch=args.branch, policy=args.policy,
+                    replace=args.replace, approved_by=args.approved_by)
                 wake_merge_units({args.destination}, f"row {args.label} added")
             case "approve":
                 if args.commit is None or len(args.commit) != 1:
@@ -2343,7 +2366,7 @@ def main(argv: list[str] | None = None) -> int:
                 migrate(args.label, destination=args.destination, branch=args.branch, policy=args.policy,
                         invocation=args.invocation)
             case "move":
-                move(args.label, first=args.first, before=args.before)
+                move(args.label, place=args.place, words=args.words, tab=args.tab, at=args.at)
             case "withdraw" | "remove":
                 withdraw(args.label)
             case "return-member":

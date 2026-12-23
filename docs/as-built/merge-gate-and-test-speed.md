@@ -1472,6 +1472,12 @@ A change that a group returns for a red test or a conflict keeps its place one t
 The kept place is a row with no commit. It holds back no other row, and it has no time limit.
 The next `add` of the same unit and List item takes the place with no option. The label can be different.
 After `replace_after_fail.max_times` returns in sequence, the next row goes to the end of the line.
+Only nate's words move a row. An agent has no option to put a row in front.
+`land_queue.py move <label> --place <n> --words "<words>" --tab "<tab>" --at "<time>"` puts a free row at that place of `list`.
+Without `--place` the row goes to place 1. A place past the end puts it last. A kept place has no number.
+The row saves the words, the tab, the time, the session and both place numbers. `list` shows all but the session.
+A move does not change the holds, and it does not stop a group. A new commit in the place keeps the move.
+Three rows take a place with no words: a fix for an open `merge blocking` item goes to the front, a free row with a new commit keeps its place, and the next change takes its kept place.
 `withdraw` ends a kept place. A return that `return-member` asked for keeps no place.
 A fix for an open blocking item still goes to the front. Its kept place ends.
 Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.

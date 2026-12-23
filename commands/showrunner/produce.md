@@ -624,6 +624,8 @@ notice to the unit director before any merge command runs:
    Run `list` to get the split labels and record approval for each exact commit.
    Use `add --replace` for a free row with a new checkpoint.
    A row that a group returned keeps its place one time. The next `add` of the same unit and List item takes it with no option.
+   Change the place of a row only when nate asks. Use `move "<label>" --place <n> --words "<nate's words>" --tab "<tab>" --at "<time>"`.
+   Copy his words exactly. Never write words for nate.
    Use `withdraw` to remove a free row or a kept place. Wait for a claimed group to finish before adding its replacement.
    Use `return-member "<label>"` to take one claimed row out. Its group returns it after the current step. A first test run or a push validation stops at once. The command refuses when the group publishes the row.
 5. **No producer go.** No row waits for a producer go. The line claims, tests and merges each row without one.
