@@ -14,7 +14,7 @@ from unittest.mock import patch
 from scripts.alerts import active, registry, switch
 from scripts.console_text.test_support import accepting_console_text
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
-from scripts.production import duty_alert, staff
+from scripts.production import duty_alert, producer_map, staff
 from scripts.review_links import alerts_page, console_tune
 from scripts.review_links.browser_test_support import firefox_probe_results
 from scripts.review_links.setting_controls_test_support import assert_shared_switches
@@ -261,6 +261,24 @@ class AlertsPageTests(unittest.TestCase):
                 _ = alerts_page.move_receiver(number, duty, "bob")
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_a_build_hold_clear_names_the_producer_of_the_duty_holder(self) -> None:
+        producer = member("bob", "producer")
+        holder = replace(member("builds", "showrunner"), duties=(staff.Duty.BUILD_QUEUE_ALERTS,))
+        mapped = producer_map.MappedProducer(producer, producer)
+        for rows, producers, clear in (
+            ((holder, producer), mapped, "Clear: <span data-receiver-name>bob</span>"),
+            ((holder, producer), producer_map.NO_ROW, "Receiver unavailable"),
+            ((producer,), mapped, "Receiver unavailable"),
+        ):
+            with (self.subTest(rows=len(rows), clear=clear), patch.object(staff, "snapshot", return_value=staff.StaffSnapshot(rows)),
+                  patch.object(producer_map, "producer_for", return_value=producers)):
+                row = self.row(alerts_page.render().decode(), 65)
+                self.assertIn(clear, row)
+                self.assertEqual(row.count('class="receiver-line"'), 3)
+                self.assertNotIn("data-receiver=", row)
+        with self.assertRaises(staff.StaffRefused):
+            _ = alerts_page.move_receiver("65", staff.Duty.BUILD_QUEUE_ALERTS, "bob")
+
     def test_receiver_menu_searches_marks_the_holder_and_keeps_the_refusal_reason(self) -> None:
         runner = replace(member("builds", "showrunner"), duties=(staff.Duty.AWS_NOTICES,))
         record = staff.StaffSnapshot((runner, member("bob", "producer"), member("archive", "unit")))

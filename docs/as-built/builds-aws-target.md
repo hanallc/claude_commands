@@ -929,15 +929,17 @@ The minute `buildlog sample` submits the AWS launch watch to the user service ma
 The watch reads complete rows from `cloud-gate-launches.jsonl` and `cpu-gate-trial-launches.jsonl` in the AWS build-targets state folder.
 The cloud gate also submits the watch after a refusal or a confirmed launch.
 On the first run, the watch saves the end of the last complete row and skips the rows already in the journal.
-It skips `launched`, `finished` and `expired` rows.
-It skips cloud gate capacity errors, capacity fallbacks, `daily_limit` and `Spot capacity unavailable`.
-The result, error code and reason identify a cause.
-The cloud gate saves error codes from brackets or known AWS code words.
+The watch counts refusals and fallbacks from both journals.
+It skips capacity, quota, price and daily limits, disabled cloud gates and empty GPU trial fallbacks.
+The watch skips a fallback that repeats the machine type, zone and refusal code.
 For AWS CLI errors, the watch uses the operation as the reason and omits details such as request IDs and encoded messages.
-The watch replaces quoted values in the reason with `<word>`.
+The watch removes the `TimeoutExpired: ` prefix.
+It uses an unknown code from `error_code` only when the reason is empty.
+For other faults, the watch groups reasons after it removes retry prefixes and replaces quoted values and counts.
+A cause needs no region or machine type.
 
-`aws-launch-problems.json` saves the journal position, open causes, clear times and pending notices.
-The watch removes all pending notices from state that lacks `replay_after`.
+`aws-launch-problems.json` saves the journal positions, open causes, clear times and pending notices.
+If a cause lacks a delivery field, the watch merges matching causes and preserves their counts, times, steps and first mark.
 The first run and the upgrade save the current time in `replay_after`.
 The watch checks the journal inode and size.
 It hashes up to 4096 bytes before the saved position.
@@ -946,25 +948,28 @@ On this read, the watch skips rows at or before `replay_after`.
 The journal is append-only. The watch assumes that older rows stay fixed.
 Each open cause holds the count, first and last time, steps, a sample row, its unit when available and any mark.
 The watch removes AWS identifiers before it saves the cause and its sample.
-Alert 70 tracks a streak for each region and instance type.
-Capacity, quota, and price refusals do not start a streak.
-The first other refusal in a streak queues one notice for the duty in `aws_target.notification_recipient` when the switch is on.
-A launch with `launch_confirmed` clears the matching streak. The Alerts page lists the open streaks in one row.
+Alert 70 queues one notice per open cause for the duty in `aws_target.notification_recipient`.
+When the switch is off, the watch records new causes without notices and cancels pending notices.
+Each cause without a notice gets one when it next occurs with alert 70 on.
+Each repeat increases the count. A successful launch leaves the cause open.
+The Alerts page shows one line per cause with a pending or accepted notice.
+Each line shows the cause, count, last time in UTC, delivery status and first eight characters of the key.
 The default duty is `aws-notices`.
 If the duty has no holder, the watch sends the notice to the console owner when available.
 The notice omits the sample row.
-The service sends pending notices in order and uses `aws_target.notification_timeout_s`.
-The service checks that the streak is open and the notice token still matches before each send.
+The service uses the message send budget for each pending notice.
+The service checks that the cause is open and the notice token still matches before each send.
 The service releases the state lock before it sends the notice.
-The next watch retries failed sends.
-Repeats increase the count.
+The next watch retries failed sends with the same notice key.
 
-1. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --bug L<N>` to record a bug.
-2. Run `scripts/lib/py scripts/aws_target/launch_problems.py mark <key> --duplicate L<N>` to mark a duplicate.
-3. Run `scripts/lib/py scripts/aws_target/launch_problems.py clear <key>` to remove the cause.
+Use the full key or a unique prefix from the Alerts page.
 
-Only rows with a time later than the clear time can open a cleared cause.
-Causes stay open until someone clears them.
+1. Run `~/.claude/scripts/lib/py -m scripts.aws_target.launch_problems mark <key> --bug L<N>` to record a bug.
+2. Run `~/.claude/scripts/lib/py -m scripts.aws_target.launch_problems mark <key> --duplicate L<N>` to mark a duplicate.
+3. Run `~/.claude/scripts/lib/py -m scripts.aws_target.launch_problems clear <key>` after the fix.
+
+A clear removes the line from the Alerts page and cancels its pending notice.
+Only a row after the clear time can open the cause again and start a new notice.
 
 ### Compact ledger staging
 
