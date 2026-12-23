@@ -863,7 +863,9 @@ Only the final log footer contains `Cloud gate: uploading` before the UTC timest
 If the listing misses the result, the worker requests it as soon as it reads that footer.
 If the result is still absent, the normal poll continues.
 The guest sets `result_put_started_at` after it encodes and filters the result and before it starts the PUT.
-The controller saves `result_received_at` in the local result after it validates the result and downloads the final log.
+The controller decodes a Python gate result one row at a time and keeps only the fields that prove the result.
+The test outputs and the module records stay in `remote-result.json`; a damaged or incomplete row still refuses the whole result.
+The controller adds `result_received_at` to the end of the local result after it validates the result and downloads the final log.
 If this write fails, the controller completes the gate with the downloaded result.
 The controller reports the write error when stderr is available.
 The receipt time bounds the PUT completion time from above and includes polling and download time.
@@ -1007,6 +1009,8 @@ It keeps the original booking facts and uses the saved pricing inputs to calcula
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
 A nonempty SQLite write-ahead log prevents history reuse.
+The reader selects the ended bookings since the first day without a complete bill.
+A cost floor above its bill adds only the bookings of its own period.
 The reader fetches ended bookings in groups.
 The pricing code selects launch terms in groups and applies bill corrections after the last group.
 It adds charges in the version 2 order to preserve the same Decimal rounding.

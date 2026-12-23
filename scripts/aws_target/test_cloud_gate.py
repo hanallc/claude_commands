@@ -6,7 +6,8 @@ from scripts.lib.process_supervisor import ManagedProcess, launch as launch_proc
 
 from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -35,6 +36,7 @@ import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 import threading
 import time
+import tracemalloc
 from types import SimpleNamespace
 from typing import BinaryIO, Literal, TextIO, cast, final, override
 import unittest
@@ -616,6 +618,100 @@ class GuestResultTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'exceeds the size limit'):
             _ = cloud_gate.read_guest_result(path, len(raw) - 1)
         self.assertEqual(path.read_bytes(), packed)
+
+    def gate_result(self, output: str = 'line "one"\n{[é') -> dict[str, object]:
+        job = {'suite': 'aws_target', 'module': 'test_ok.py', 'returncode': 0, 'seconds': 1.5, 'output': output,
+               'times': {'tests_run': 2, 'tests': [{'name': 'a', 'seconds': 0.5}]}, 'restart': ''}
+        check = {**job, 'times': {'reason': 'no tests'}, 'output': ''}
+        return {'attempt': 'attempt', 'gate_s': 12, 'gate': {'jobs': [job, check], 'executions': [job], 'seconds': 2.5},
+                'record': {'id': 'gate-attempt', 'modules': [{'output': output}, {}], 'status': 0}, 'empty': {}, 'none': None}
+
+    def kept_fields(self, row: dict[str, object]) -> dict[str, object]:
+        """Reduce a whole result to the fields that the row reader keeps."""
+        kept = deepcopy(row)
+        gate = kept.get('gate')
+        for key in ('jobs', 'executions'):
+            if isinstance(gate, dict) and isinstance(jobs := cast(dict[str, object], gate).get(key), list):
+                for job in cast(list[dict[str, object]], jobs):
+                    if 'output' in job:
+                        job['output'] = ''
+                    if 'times' in job:
+                        times = ledger.mapping(job['times'])
+                        job['times'] = {name: times[name] for name in ('tests_run', 'reason') if name in times}
+        record = kept.get('record')
+        if isinstance(record, dict) and 'modules' in record:
+            record['modules'] = []
+        return kept
+
+    def test_gate_result_reader_agrees_with_a_whole_read_for_each_damage(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        raw = json.dumps(self.gate_result(), ensure_ascii=False)
+        cut = [raw[:end] for end in range(len(raw))]
+        without_one = [raw[:at] + raw[at + 1:] for at in range(len(raw))]
+        extra_comma = [raw[:at] + ',' + raw[at:] for at in range(len(raw) + 1)]
+        refused = 0
+        for characters in (5, cloud_gate.RESULT_READ_CHARACTERS):
+            with mock.patch.object(cloud_gate, 'RESULT_READ_CHARACTERS', characters):
+                for text in (raw, raw + ' \n', raw + '{}', '[]', *cut, *without_one, *extra_comma):
+                    _ = path.write_text(text, encoding='utf-8')
+                    try:
+                        whole = cloud_gate.read(path)
+                    except ValueError:
+                        refused += 1
+                        with self.assertRaises(ValueError, msg=text):
+                            _ = cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result)
+                    else:
+                        self.assertEqual(cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result),
+                                         self.kept_fields(whole), text)
+        self.assertGreater(refused, 2 * len(cut))
+
+    def test_gate_result_reader_refuses_a_damaged_compressed_result(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        raw = json.dumps(self.gate_result()).encode()
+        packed = gzip.compress(raw)
+        for data in (b'', packed[:-4], packed[:len(packed) // 2], gzip.compress(b''), gzip.compress(raw[:-1]),
+                     raw.replace(b'line', b'l\xffne'), gzip.compress(raw.replace(b'line', b'l\xffne'))):
+            with self.subTest(size=len(data)):
+                _ = path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    _ = cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result)
+                self.assertEqual(path.read_bytes(), data)
+        _ = path.write_bytes(packed)
+        self.assertEqual(cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result),
+                         self.kept_fields(self.gate_result()))
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_gate_result_reader_does_not_hold_the_test_output(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        result = self.gate_result()
+        gate_row = ledger.mapping(result['gate'])
+        gate_row['jobs'] = ledger.rows(gate_row, 'jobs') * 40
+        ledger.rows(gate_row, 'jobs')[0]['output'] = 'x' * 100_000
+        ledger.mapping(result['record'])['modules'] = [{'output': 'x' * 100_000}] * 40
+        cloud_gate.save(path, result)
+        size = path.stat().st_size
+        self.assertGreater(size, 7_000_000)
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        _ = cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result)
+        cloud_gate.save_result_receipt(path, 5.0)
+        self.assertLess(tracemalloc.get_traced_memory()[1], size / 4)
+
+    def test_result_receipt_adds_only_the_receipt_time(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        result = self.gate_result()
+        for end in ('', '\n', ' \r\n\t '):
+            with self.subTest(end=end):
+                _ = path.write_text(json.dumps(result) + end)
+                path.chmod(0o640)
+                cloud_gate.save_result_receipt(path, 1766483912.25)
+                self.assertEqual(cloud_gate.read(path), {**result, 'result_received_at': 1766483912.25})
+                self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+                self.assertEqual([entry.name for entry in path.parent.iterdir()], [path.name])
+        _ = path.write_text('damaged')
+        with self.assertRaises(ValueError):
+            cloud_gate.save_result_receipt(path, 1.0)
+        self.assertEqual(path.read_text(), 'damaged')
 
 
 class LaunchErrorCodeTests(unittest.TestCase):
@@ -4516,16 +4612,16 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         self.advance(16)
                     return self.fake(arguments, **options)
 
-                def write(path: Path, content: str) -> None:
+                def replacement(path: Path, content: str | bytes, *, mode: int) -> AbstractContextManager[Path]:
                     if path == folder / cloud_gate.RESULT_FILE:
                         raise OSError(errno.ENOSPC, 'fixture receipt write')
-                    atomic_file.write_text_atomic(path, content)
+                    return atomic_file.prepared_replacement(path, content, mode=mode)
 
                 worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
                     self.book, self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
                 with redirect_stderr(StringIO()) as errors, ExitStack() as fault:
                     if receipt_write_failed:
-                        _ = fault.enter_context(mock.patch.object(cloud_gate, 'write_text_atomic', side_effect=write))
+                        _ = fault.enter_context(mock.patch.object(cloud_gate, 'prepared_replacement', new=replacement))
                     if stderr_closed:
                         reader, writer = os.pipe()
                         os.close(reader)
