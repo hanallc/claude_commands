@@ -1425,6 +1425,8 @@ Such causes are its own red tests, its own input, and a conflict or a validation
 The unit, its showrunner and the producer of the item then each get one notice with the reason.
 Each other stop before the push keeps the claim and its order for a retry.
 Examples are a machine fault, a stop signal, no place for the tests, and a test that is red on main without the change.
+A fault of the production document, such as a `Promote` folder that does not exist, also keeps the claim.
+A claimed row that goes back to the line takes the place before the next row that was behind it.
 A ready order or open order claim stops groups of the same merge unit and destination branch.
 The group checks the line under its lock before publication. A held Merge first order lets the group continue.
 A failed run whose merge is on its destination branch completes the claim, so the unit can take the next order.
@@ -1483,6 +1485,7 @@ The queue removes merged and returned requests by the member's saved request ID.
 The queue keeps rows when the old group record lacks their request IDs.
 A change that a group returns for a red test or a conflict keeps its place one time (List 408).
 The kept place is a row with no commit. It holds back no other row.
+When a new row has the label of a kept place that it cannot take, that kept place ends.
 The place ends `replace_after_fail.time_limit_minutes` after the return, as a kept place of the build line does. `list` shows this time.
 The next `add` of the same unit and List item takes the place with no option. The label can be different.
 After that time, or after `replace_after_fail.max_times` returns in sequence, the next row goes to the end of the line.

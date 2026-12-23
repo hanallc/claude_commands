@@ -786,6 +786,8 @@ class ListPageTests(ListPageFixture):
  await settle();
  let reads=closedReviewReads;
  const shown=closedRow();
+ const reviewLink=()=>closedRow().querySelector('[data-list-review-card]');
+ reviewLink().focus();
  refreshMarkup=refreshMarkup.replace(/data-closed-version="[^"]+"/,'data-closed-version="new"');
  closedReviewsMarkup=undefined;
  refresh();
@@ -793,10 +795,14 @@ class ListPageTests(ListPageFixture):
  await settle();
  check(shown!==closedRow() && summary()==='1 review for you',
   'A new copy of the row keeps the status until the next answer: '+summary());
+ check(reviewLink() && document.activeElement===reviewLink(),
+  'The new copy of the row keeps the focus on the link: '+document.activeElement.outerHTML.slice(0,80));
  closedReviewsMarkup=SECOND_ANSWER;
  refresh();
  await until(()=>summary()==='Reviews done');
  check(summary()==='Reviews done','A page without a change shows the changed status: '+summary());
+ check(document.activeElement===closedRow().querySelector('.list-toggle'),
+  'The row keeps the focus when its status has no link: '+document.activeElement.outerHTML.slice(0,80));
  await settle();
  show('working');
  reads=closedReviewReads;
@@ -824,7 +830,7 @@ class ListPageTests(ListPageFixture):
  await until(()=>opened()==='1 review for you');
  check(opened()==='1 review for you','An open item that changed shows its new status: '+opened());
 '''.replace("CHANGED_ITEM_ANSWER", answer("1 review for you", "new")).replace(
-            "FIRST_ANSWER", answer("1 review for you", version)).replace("SECOND_ANSWER", answer("Reviews done", version)).replace(
+            "FIRST_ANSWER", answer('<a href="#review" data-list-review-card="">1 review for you</a>', version)).replace("SECOND_ANSWER", answer("Reviews done", version)).replace(
             "PAGE", json.dumps(markup).replace("</", "<\\/")), add_item=False, markup=markup, closed_rows=closed_rows)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")

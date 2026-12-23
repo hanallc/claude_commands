@@ -954,6 +954,25 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request], first)
         self.assertEqual(send.call_args_list[0], send.call_args_list[2])
 
+    def test_a_busy_studio_lock_delays_the_end_of_a_studio_alert_without_a_second_copy(self) -> None:
+        item = self.add("Check the desktop layout", owner=DWIGHT.id)
+        request = uuid4().hex
+        _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+            request, "Check the desktop layout.", action="read", recipient=DWIGHT.id,
+            origin=list_records.PageNoticeOrigin.STUDIO))
+        root = self.root / "reviews"
+        delivery = review_actions.StudioNoticeDelivery(MORTY.id, item.id, request, change_page.DeliveryStatus(root))
+        with (patch.object(change_page, "studio_alert_targets", return_value=(OWNER.id,)),
+              patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None, None]) as send):
+            _ = list_page.deliver_with_outcome(delivery)
+            with (file_lock.exclusive(root.resolve() / ".review-link-delivery.lock"),
+                  patch.object(list_page, "NOTICE_LOCK_SECONDS", 0.05)):
+                _ = list_page.deliver_with_outcome(delivery)
+            self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request].state, "pending")
+            self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.DeliveryConfirmed)
+            self.assertEqual(send.call_count, 3)
+        self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request].state, "sent")
+
     def test_mark_read_on_a_waiting_item_with_an_open_question_sends_no_message(self) -> None:
         root = self.root / "reviews"
         item = self.add("Answer the waiting question", marks=frozenset({list_records.ItemMark.NEEDS_ME}))
@@ -2253,6 +2272,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                       subprocess.CompletedProcess([], 0, "SENT: ok", "")])
         with (patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch("scripts.message.send.read_key_states", return_value={}) as reads,
+              patch("scripts.message.send.set_list_alert") as mark,
               patch("scripts.message.send.review_copies", side_effect=[1, 2, 3] + [0] * 10) as copies,
               patch.object(change_page, "alert_delivery_failures", side_effect=[False, True]) as alert,
               unrouted_alert.list_timer_sends()):
@@ -2262,6 +2282,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[key]
                 self.assertEqual((saved.state, saved.failed_recipients), ("pending", () if turn < 2 else (MORTY.id,)))
                 self.assertEqual(reads.call_count, int(turn != 3))
+                self.assertEqual(mark.called, turn >= 6)
                 path = self.root / "reviews" / notice_alerts.FOLDER / notice_alerts.filename(key, MORTY.id)
                 self.assertEqual(notice_alerts.read(path).stops, count)
                 self.assertEqual(alert.call_count, alerts)
@@ -2457,6 +2478,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                 self.assertEqual(alert.call_count, int(stopped and turn >= 3))
                             self.assertEqual(sum(call.args[0] == OWNER.id for call in wire.call_args_list), 1 if left else turn)
                         log.assert_called_once_with(MORTY.id, item.id, go_id, OWNER.id)
+                    with (patch.object(change_page, "send_to_staff") as wire, patch.object(list_page, "NOTICE_LOCK_SECONDS", 0),
+                          go_ledger.delivery_lock(root, go_id)):
+                        list_page.recover_goes(root)
+                        wire.assert_not_called()
                     with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
                         list_page.recover_goes(root)
                     self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.DeliveryConfirmed)
@@ -2704,6 +2729,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     with (patch.object(change_page, "send_to_staff", side_effect=(
                             [change_page.DeliveryUnconfirmed(stopped=True)] * 20 if stopped else OSError("offline"))),
                           patch.object(change_page, "alert_delivery_failures", side_effect=alert),
+                          patch("scripts.message.send.set_list_alert"),
                           patch("scripts.message.send.read_key_states", return_value={}) as reads):
                         if stopped and fault != "first stop":
                             deliver()

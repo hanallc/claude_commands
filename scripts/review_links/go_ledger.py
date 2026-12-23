@@ -112,9 +112,10 @@ def read(root: Path, go_id: str) -> GoRecord:
     return _read(_path(root, go_id))
 
 
-def delivery_lock(root: Path, go_id: str) -> AbstractContextManager[file_lock.LockResult]:
-    """Protect the send and its confirmation without locking the Go check."""
-    return file_lock.exclusive(_path(root, go_id).with_suffix(".lock"))
+def delivery_lock(root: Path, go_id: str, *, wait_seconds: float | None = None) -> AbstractContextManager[file_lock.LockResult]:
+    """Protect the send and its confirmation without locking the Go check. A limited wait can yield BUSY."""
+    path = _path(root, go_id).with_suffix(".lock")
+    return file_lock.exclusive(path) if wait_seconds is None else file_lock.exclusive_within(path, wait_seconds)
 
 
 def closed_ask(entry: GoRecord, *, for_delivery: bool = False

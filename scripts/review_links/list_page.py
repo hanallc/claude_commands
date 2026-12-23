@@ -28,7 +28,7 @@ from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, unrouted_alert, workflow
 from scripts.review_links import unapplied_saves
 from scripts.review_links import console_paths
-from scripts.lib import conf
+from scripts.lib import conf, file_lock
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, new_item_answer, plan_approval, record_store
@@ -3572,10 +3572,10 @@ class LinkedReviewCache:
                 if stamps is not None:
                     self.projection = LinkedReviewProjection(root, members, zone, keys, stamps, reviews, completed)
 
-            found = {item.key for item in reviews
-                     if item.state is not review_items.ReviewState.DONE or not item.key.startswith('question/')}
+            # The key of a Proposal holds its path. An open copy of a Question can be in a folder that only the history names.
+            found = {item.key for item in reviews if item.state is not review_items.ReviewState.DONE}
             history_keys = frozenset(key for key in keys or () if key not in found and key not in completed
-                                     and key.startswith(('question/', 'proposal/')))
+                                     and key.startswith('question/'))
             if not history_keys:
                 return reviews
             history = self._history
@@ -4200,7 +4200,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
               inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
               reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "",
-              definition: workflow.Definition, closed_row: bool = False) -> str:
+              definition: workflow.Definition) -> str:
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
@@ -4275,7 +4275,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     shows_reviews = (any(identity not in change_keys for identity in keys)
                      and not (item.state is list_records.ItemState.CLOSED
                               and the_list.projected_import(entry.keeper, item.id, facts)))
-    if closed_row:
+    if item.state is list_records.ItemState.CLOSED:
         if shows_reviews:
             attributes["closed-review-version"] = facts["review_version"]
     elif reviews is LinkedReviewRead.AFTER_RENDER and detail_keys:
@@ -5755,7 +5755,11 @@ def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: s
             page = change_page.ReviewPage(source, source.parent, (row,), "")
             saved = change_page.MessageDelivery(page, row, recipients, message, attempt)
             owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
-            targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
+            try:
+                with file_lock.wait_limit(NOTICE_LOCK_SECONDS):
+                    targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
+            except file_lock.LockWaitExpired:
+                return False
             return bool(targets)
         return change_page.alert_delivery_failures([failure], tries, source=source, row=item.id, message=message,
             recipients=targets, attempt=attempt, title=title, allow_failed_recipient=not no)
@@ -5980,8 +5984,12 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             status = studio.alert_status
             if status.closeout_path(page, row).exists():
                 saved = change_page.MessageDelivery(page, row, recipients, message, feedback.request)
-                with status.locked():
-                    status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
+                try:
+                    with file_lock.wait_limit(NOTICE_LOCK_SECONDS), status.locked():
+                        status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
+                except file_lock.LockWaitExpired:
+                    # The next check closes the alert. It sends no second copy to a confirmed recipient.
+                    return replace(feedback, state="pending")
         outcome = change_page.DeliveryConfirmed()
         return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
 
@@ -6259,9 +6267,12 @@ def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
     return change_page.DeliveryUnconfirmed()
 
 
-def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False) -> change_page.DeliveryOutcome:
+def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False,
+               wait_seconds: float | None = None) -> change_page.DeliveryOutcome:
     """Serialize delivery of one Go across browser retries, startup and timer recovery."""
-    with go_ledger.delivery_lock(ledger, go_id):
+    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=wait_seconds) as lock:
+        if lock is file_lock.LockResult.BUSY:
+            return change_page.DeliveryUnconfirmed()
         return _deliver_go(ledger, go_id, retry_words=retry_words)
 
 
@@ -6417,7 +6428,7 @@ type ItemAdmission = Callable[[], AbstractContextManager[object]]
 
 def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False,
                  admit: ItemAdmission = nullcontext) -> None:
-    """Retry unsent Go messages and unconfirmed words.
+    """Retry unsent Go messages and unconfirmed words. The next check retries a Go that another send holds.
 
     Remove each record whose item a read shows with no ask that holds its go id.
     """
@@ -6430,7 +6441,7 @@ def recover_goes(ledger: Path, *, stopping: Callable[[], bool] = lambda: False,
                     keeper, _, identity = go_ledger.read(ledger, go_id)["item"].partition("/")
                     if _remove_unheld_go(ledger, staff.StaffId(keeper), identity, go_id):
                         continue
-                _ = deliver_go(ledger, go_id, retry_words=True)
+                _ = deliver_go(ledger, go_id, retry_words=True, wait_seconds=NOTICE_LOCK_SECONDS)
         except ListRecoveryStopped:
             raise
         except Exception as error:
@@ -6495,6 +6506,9 @@ def clear_closed_alerts(ledger: Path) -> None:
                 if path not in _reported_go_errors:
                     _reported_go_errors.add(path)
                     print(f"List alert cleanup: {path}: {error}", file=sys.stderr)
+                if isinstance(error, ValueError):
+                    # No send uses a damaged record.
+                    continue
                 return
             owner, _, identity = record["item"].partition("/")
             source = list_records.folder(staff.StaffId(owner)) / f"{identity}.md"
@@ -7086,7 +7100,7 @@ def linked_closed_row(entry: ListRecord, index: int, *, model: list_settings.Mod
         visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=list_records.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
         links=links, reply=reply, unparked_reply=reply, facts=facts, definition=definition,
-        change_keys=change_keys, closed_row=True)
+        change_keys=change_keys)
 
 
 def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
@@ -7134,6 +7148,8 @@ def closed_reviews(root: Path, closed: Sequence[the_list.ListProjection], member
             key = owner + "/" + fields["#"]
             if key in imports and (verdict := fields.get("Verdict")):
                 verdicts[key] = f"<small>{html.escape(verdict)}</small>"
+    for path in tables.keys() - {path for path, _ in sources.change_lists}:
+        verdicts.update((key, f"<small>{REVIEW_UNAVAILABLE}</small>") for key in imports.intersection(tables[path]))
     return changes, verdicts
 
 
@@ -8989,6 +9005,19 @@ async function resolveMissingRow(key){
  content.querySelector('.list-table table').append(row);
  tableView.followItemLink({inheritFilters:true});
 }
+// A new copy of a Closed row, or its new status, takes the focus of the part that it replaces.
+function closedRowFocus(){
+ const field=listOwnsFocus() && content.contains(document.activeElement) ? document.activeElement : null;
+ const key=recordFromDetail(field)?.dataset.key;
+ const link=key && field.matches('[data-list-review-card],[data-list-linked-card]') ? reviewLinkPlace(field) : null;
+ return ()=>{
+  if(!key || field.isConnected) return;
+  if(link) return restoreReviewLink(link);
+  const row=rowIn(content,key);
+  const control=row && !row.hidden && (field.id && document.getElementById(field.id) || row.querySelector('.list-toggle'));
+  (control || content.querySelector('#list-search')).focus({preventScroll:true});
+ };
+}
 function loadClosedRows(){
  const readFrom=content,version=readFrom.dataset.closedVersion;
  if(!readFrom.dataset.closedRowsUrl || closedRowsRead || closedRowsRetry || version===closedRowsVersion) return closedRowsRead;
@@ -9018,6 +9047,7 @@ function loadClosedRows(){
   const linked=tableView.linkedItem;
   // A link clicked before this read names a row that arrives now; the page goes to it.
   const linkedArrives=Boolean(linked && closedKeys.has(linked) && !rowIn(list,linked));
+  const restoreFocus=closedRowFocus();
   for(const row of rows.content.querySelectorAll('[data-list-item]')){
    if(row.dataset.key.includes('%')) row.dataset.key=decodeURIComponent(row.dataset.key);
    if(!closedKeys.has(row.dataset.key)) continue;
@@ -9037,7 +9067,11 @@ function loadClosedRows(){
   // A link that named a closed item before its row loaded opens the item now.
   if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
    tableView.followItemLink({inheritFilters:true});
-  else tableView.preserveRecordRowTop(()=>tableView.apply(false));
+  else{
+   tableView.preserveRecordRowTop(()=>tableView.apply(false));
+   showClosedReviews(shownClosedReviewRows());
+   restoreFocus();
+  }
  })().finally(()=>{
   closedRowsRead=null;
   if(version!==content.dataset.closedVersion) loadClosedRowsWhenShown();
@@ -12890,9 +12924,12 @@ function shownClosedReviewRows(){
 function showClosedReviews(rows){
  const changed=rows.map(row=>[row.querySelector('[data-list-review-summary]'),closedReviews.get(closedReviewId(row))])
   .filter(([summary,status])=>summary && status!==undefined && summary.innerHTML!==status);
- if(changed.length) tableView.preserveRecordRowTop(()=>{
+ if(!changed.length) return;
+ const restoreFocus=closedRowFocus();
+ tableView.preserveRecordRowTop(()=>{
   for(const [summary,status] of changed) summary.innerHTML=status;
  });
+ restoreFocus();
 }
 function loadClosedReviews(){
  const rows=shownClosedReviewRows();
