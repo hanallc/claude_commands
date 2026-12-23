@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
-from typing import ClassVar, NamedTuple, TextIO, cast, final, override
+from typing import ClassVar, NamedTuple, NoReturn, TextIO, cast, final, override
 from unittest import mock
 from unittest.mock import Mock, patch
 import argparse
@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import unittest
 import zoneinfo
 
@@ -214,11 +215,39 @@ def _checkpoint_child() -> int:
     return _run_as_program(merge_checkpoint.main)
 
 
+def _reloading_checkpoint() -> int:
+    """Keep the process of a group reload, with its locks and arguments, but not a second import of its modules."""
+    def replace_image(executable: str, arguments: Sequence[str]) -> NoReturn:
+        program = [sys.executable, "-I", "-B", merge_checkpoint.__file__]
+        assert [executable, *arguments[1:len(program)]] == program, arguments
+        status = 1
+        try:
+            sys.argv = [*arguments[len(program) - 1:]]
+            status = _run_as_program(_reloading_checkpoint)
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            _ = sys.stdout.flush()
+            _ = sys.stderr.flush()
+            # The replaced program never continues, so none of its cleanup can run.
+            os._exit(status)
+
+    with patch.object(os, "execv", replace_image), \
+            patch.object(merge_checkpoint, "subprocess", _CheckpointProcesses()):
+        return merge_checkpoint.main()
+
+
+def _reloading_checkpoint_child() -> int:
+    return _run_as_program(_reloading_checkpoint)
+
+
 def fork_checkpoint(arguments: Sequence[str], environment: Mapping[str, str],
-                    folder: Path) -> subprocess.CompletedProcess[str]:
-    """Run the checkpoint in its own process that a signal can end, without a second import of its modules."""
-    return forked_main(_checkpoint_child, [merge_checkpoint.__file__, *arguments], environment, folder,
-                       timeout=TEST_HANG_GUARD_SECS)
+                    folder: Path, *, fork_programs: bool = False) -> subprocess.CompletedProcess[str]:
+    """Run the checkpoint in its own process that a signal can end, without a second import of its modules.
+
+    With fork_programs, a group reload and the publisher also run without a second import."""
+    return forked_main(_reloading_checkpoint_child if fork_programs else _checkpoint_child,
+                       [merge_checkpoint.__file__, *arguments], environment, folder, timeout=TEST_HANG_GUARD_SECS)
 
 
 def fork_bump_gate(record: Path, environment: Mapping[str, str], folder: Path, output: TextIO) -> ForkedCheck:

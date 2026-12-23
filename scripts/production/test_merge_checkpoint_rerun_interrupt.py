@@ -133,7 +133,7 @@ print({cause!r}, file=sys.stderr, flush=True)
 os.kill(os.getppid(), signal.SIGKILL)
 """)
         args = ["--production", "example", "--batch", str(batch)]
-        interrupted = fork_checkpoint(args, self.env, self.checkout)
+        interrupted = fork_checkpoint(args, self.env, self.checkout, fork_programs=published)
         self.assertEqual(interrupted.returncode, -signal.SIGKILL, interrupted.stdout + interrupted.stderr)
         combined = self.git("rev-parse", "HEAD", cwd=self.gate_checkout)
         self.assertEqual(self.git("rev-parse", "HEAD^2", cwd=self.gate_checkout), alpha if partial else beta)
@@ -158,8 +158,8 @@ os.kill(os.getppid(), signal.SIGKILL)
         if partial:
             self.executable(self.bin / "git", merge_wrapper.replace("__ON_MERGE__", ": > " + shlex.quote(str(merged_marker))))
         resumed_args = ["--production", claim.destination, "--batch", str(claim.batch)]
-        # The resumed batch can replace its process image.
-        result = fork_checkpoint(resumed_args, self.env, self.checkout)
+        # The resumed batch can replace its process image. The other cases start the real program for it.
+        result = fork_checkpoint(resumed_args, self.env, self.checkout, fork_programs=published)
         with patch.dict("os.environ", self.env):
             recovered = merge_group_record.load(claim.group_id)
             results_after = land_runs.last_results()
