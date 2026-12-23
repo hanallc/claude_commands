@@ -195,12 +195,17 @@ The page checks the report every `page.poll_seconds` seconds.
 ## list_copy.conf
 
 `scripts/list_copy/list_copy.py` reads this file. `docs/as-built/list-copy.md` describes the sealed copy.
-Each `store.<name>` row copies one file or folder of the List to the same path in the box.
+Each `store.<name>` row selects a file or folder at the same path in the box.
+`shared_copy.stores` lists folder stores that share a read-only base. Each run writes to its own layer.
+`shared_copy.folder` names the private base folder on the system disk. Keep it outside the build root.
+`shared_copy.max_age_minutes` limits the age of a base when a run selects it.
+The run records, Git data and pictures can be older than the List by up to this limit.
+Use `--new-base` only for the last sealed proof before a live stop.
 A store with no row is missing in the box. Add the row in the change that adds the store.
 `leave_out.<name>` lists the patterns that the copy of a store leaves out.
-Each `checkout.<name>` row makes an empty Git checkout, then its worktrees as `<branch>:<path>`.
+Each `checkout.<name>` row names a main Git checkout. Local production documents select its worktrees.
 `library_address` is the one address that the box browser answers, from a file.
-The `proof_` rows name the staff that the proof uses and the places that the box must not reach.
+The `proof_` rows set time limits and name the places that the box must not reach.
 
 ## list_stop.conf
 
@@ -258,6 +263,8 @@ five minutes, and when a source is newer than the last successful sync. The
 Claude catalog is hand-maintained; the sync warns when the Claude CLI
 advertises a model alias that `[claude.agents]` does not yet list.
 
+Set `unit` or `showrunner` to `true` in `[code_mode]` to start each new Claude session of the role in Code Mode.
+Each start and restart in Code Mode also turns Remote Control on. A resume keeps the mode of the session.
 Use the same key in `[compact_windows]` for a Claude window or in `[service_tiers]` for a Codex tier.
 Use `unit.east/duplicate` for a namesake unit. Encode the parent and unit name separately.
 A named row inherits the role default when the named row is absent.

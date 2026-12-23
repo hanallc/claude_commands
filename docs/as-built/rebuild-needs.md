@@ -75,7 +75,7 @@ The status line uses `read_comparison_cache()` in `scripts/statusline/rebuild_ro
 It checks the deadline again after the read and skips the request folder.
 For page readers, `read()` combines the comparison with open requests from `read_needs()`.
 It returns the compared machines in `compared` and the requests in `needs`.
-Studio and the Rebuilds page read the comparison cache that the status line on natedev refreshes.
+Studio and the Rebuilds page read the comparison cache on the machine that serves them.
 The refresh also writes each machine's change list to `<rebuild.cache>-changes.json`.
 It reads the active system and `rebuild.generations` on each machine.
 It connects to the Mac over `rebuild.ssh`.
@@ -95,15 +95,21 @@ A failed probe keeps the last list and its system identities.
 The Mac status line refreshes the local cache for the Mac review server.
 Open needs appear even when evaluation has no result or the cache does not exist.
 Completed needs leave the card unless the cached system comparison still requires a rebuild.
-The For you card lists the open reasons and uses the oldest open request for its age.
-Review and Rebuilds keep the history for an old request with a blank reason.
-They also show the cached comparison for that request when the system check found a rebuild.
+The Needs me row lists distinct nonempty reasons and uses the oldest open request for its age.
+Only a rebuild row has a Rebuild details link beside Clear.
+Use Tab to select the link and Enter to open Rebuilds in the outer console.
+The link keeps the row open.
+If no request gives a reason, the row uses the available comparison summary.
+The Rebuilds page shows `No reason given` for a blank reason and keeps the request history.
 For a rebuild found by the system check, the card shows the same cached reason as the Rebuilds page.
 It shows up to five commit subjects or paths and gives the number of additional entries.
 The card shows `Found by the system check` under `Asked by`.
 The Rebuild details page shows completed requests once per machine and commit, newest completion first.
 The page names each damaged archive and shows the valid records.
 A failed need read leaves the cached system comparison visible.
+Unavailable sources names each source once and shows “At least one record could not be read.”
+The server logs the full reason on stderr.
+Long lines wrap at the row width. A complete read hides the notice.
 For the partial count rule, see [For you](for-you.md).
 The refresh compares running systems with `rebuild.ref` in `rebuild.repo`.
 Each machine is evaluated in its own Nix command.

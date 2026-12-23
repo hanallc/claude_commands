@@ -304,7 +304,8 @@ class DenyRuleReachTests(TestCase):
         routes = {
             "Console Go": (
                 (SERVE, "go_post", "list_page.deliver_go"),
-                ("review_links/list_page.py", "_deliver_go", "change_page.send_once"),
+                ("review_links/list_page.py", "_deliver_go", "send_to_recipients"),
+                ("review_links/list_page.py", "send_to_recipients", "change_page.send_once"),
                 *console_sender,
             ),
             "Review answer": (

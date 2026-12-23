@@ -159,7 +159,7 @@ class ObsoleteRecordsTests(unittest.TestCase):
         records = archive.old_records()
         self.assertEqual(archive.destination_map(records), archive.destination_map(archive.old_records()))
         self.assertIn(f"proposal\t{self.key('P570')}\tL1", archive.destination_map(records))
-        self.assertIn(f"investigation\tsubmission/investigation/{OTHER.id}/I1/{request}\tnone\tno stored link\n",
+        self.assertIn(f"investigation\tsubmission/investigation/{OTHER.id}/I1/{request}\tstored, read only\tclosed investigation\n",
                       archive.destination_map(records))
         for stop in (0, 1, 2):
             with (self.subTest(stop=stop), patch.object(session_send, "send_argv") as send,

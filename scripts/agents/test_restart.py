@@ -52,7 +52,7 @@ from scripts.whoami.account import Account, UnknownAccountName
 from scripts.message import codex_daemon
 from scripts.agents import member_account, shutdown_failures, shutdown_record, stop_resume, pane_record, worker_lifecycle
 from scripts.lib import conf, file_lock, limit_stops, models_registry, session_folder, unit_runs, resume_message
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory, short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.lib.test_models_registry import claude_catalog_environment, write_registry
@@ -1173,7 +1173,7 @@ class SessionLaunchTests(RestartTestCase):
                     kind, environment, arguments = restart.session_launch(identity, "current-name")
                 self.assertEqual(kind, "claude")
                 self.assertEqual(environment, {"CLAUDE_CONFIG_DIR": "/account"})
-                self.assertEqual(arguments, ["--resume", identity, "--name", "current-name"])
+                self.assertEqual(arguments, ["--resume", identity, "-n", "current-name"])
                 self.assertEqual(output.getvalue(), "")
 
     def test_restart_reads_a_codex_transcript_without_a_pane_launch_record(self) -> None:
@@ -1404,7 +1404,7 @@ class MixedRestartTests(ShutdownTestCase):
         from scripts.herdr import worker_panes
         from scripts.herdr.test_worker_panes import PaneWorld
 
-        root = Path(fixture.enter_context(short_socket_directory("mixed-")))
+        root = Path(fixture.enter_context(shared_socket_directory()))
         # The fixture files are disposable; on a loaded disk each fsync waits for seconds.
         _ = cast(object, fixture.enter_context(patch.object(os, "fsync")))
         write_text_atomic(root / "staff.json", '{"schema": 2, "rows": []}\n')
@@ -2137,7 +2137,7 @@ class RestartTests(RestartTestCase):
                member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
         _ = reported_unknown, codex, client, configured
         row = next(row for row in self.rows if row.name == agent)
-        expected = ["--resume", str(row.current_session), "--name", row.name]
+        expected = ["--resume", str(row.current_session), "-n" if row.kind == "producer" else "--name", row.name]
         if row.kind == "producer":
             expected.extend(("--remote-control", row.name, "--model", "opus", "--effort", "max",
                              "--settings", '{"disableAgentView": true}'))
@@ -6097,7 +6097,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
               patch.object(stop_resume, "monotonic", side_effect=lambda: elapsed)):
             self.assertTrue(stop_resume.send_restart_failure(identity, notice))
             self.assertEqual(restart.start_row(row, staff.StaffSnapshot(self.rows), herdr.Herdr("agents")), "w1:p0")
-            self.assertTrue(stop_resume.restart_failure_recorded(identity, "claude2"))
+            self.assertTrue(stop_resume.restart_failure_recorded(identity))
             detach.assert_called_once()
             args = cast(list[str], detach.call_args.args[0])
             with patch.object(time, "sleep", side_effect=advance):
@@ -7029,8 +7029,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 return self.launch(name, destination, prepared, kind, arguments, opening, timeout,
                                    agent=agent, reported_unknown=reported_unknown, codex=codex, client=client)
             self.assertEqual(kind, "claude")
-            self.assertEqual(arguments[:4], ["--resume", marked.current_session, "-n", marked.name])
-            self.assertNotIn("--remote-control", arguments)
+            self.assertEqual(arguments[:6], ["--resume", marked.current_session, "-n", marked.name,
+                                             "--remote-control", marked.name])
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             settings = cast(dict[str, object], json.loads((home / ".claude.json").read_text()))
             self.assertTrue(all(settings.get(key) is True for key in code_mode.START_SCREEN_KEYS))
@@ -7631,7 +7631,7 @@ class CodeModeTakeoverTests(RestartTestCase):
         self.assertEqual((kind, agent, agent_name), ("claude", row.current_session, row.name))
         self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
         self.assertNotIn("--resume", arguments)
-        self.assertNotIn("--remote-control", arguments)
+        self.assertEqual(arguments[arguments.index("--remote-control") + 1], row.name)
         self.assertEqual(arguments[arguments.index("-n") + 1], row.name)
         self.assertIn(f"/showrunner:produce {self.document} resume", opening.text)
         self.assertIn(f"Take over session {row.current_session}.", opening.text)
@@ -7817,6 +7817,7 @@ class CodeModeTakeoverTests(RestartTestCase):
             self.assertEqual(kind, "claude")
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             self.assertEqual(arguments[arguments.index("--resume") + 1], self.takeover_session)
+            self.assertEqual(arguments[arguments.index("--remote-control") + 1], row.name)
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
             launched = True
             return herdr.AgentLaunched("w1:p9", herdr.PromptSubmissionNotRequired())

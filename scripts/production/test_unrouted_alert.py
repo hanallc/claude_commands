@@ -39,6 +39,7 @@ class UnroutedAlertTests(unittest.TestCase):
                                                "REVIEW_LINKS_ROOT": str(self.root / "links")}))
         source_config = Path(__file__).resolve().parents[2] / "config/change_review.conf"
         _ = copy_config_file_fixture(source_config, self.root / "change_review.conf")
+        _ = write_config_fixture(self.root / "send.conf")
         self.config = self.root / "review_links.conf"
         holder = fixture_member("showrunner", name="alert-owner")
         _ = staff.move_duty(staff.Duty.UNROUTED_ALERTS, holder.id)
@@ -57,6 +58,17 @@ class UnroutedAlertTests(unittest.TestCase):
         module = module_from_spec(spec)
         spec.loader.exec_module(module)
         return cast(Callable[[str, str, str], None], module.send_message)
+
+    def test_a_send_outside_the_list_timer_has_no_limit(self) -> None:
+        with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "SENT: ok", "")) as wire:
+            unrouted_alert.send_message(self.recipient, "fixture", "Check the alert.")
+        self.assertIsNone(cast(float | None, wire.call_args.kwargs["timeout"]))
+
+    def test_an_explicit_timeout_still_raises(self) -> None:
+        with (patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("send.py", 4)) as wire,
+              self.assertRaises(subprocess.TimeoutExpired)):
+            unrouted_alert.send_message(self.recipient, "fixture", "Check the alert.", timeout=4)
+        self.assertEqual(wire.call_args.kwargs["timeout"], 4)
 
     def test_importing_the_alert_does_not_load_the_sender(self) -> None:
         command = """import sys
