@@ -554,7 +554,8 @@ The bootstrap removes each known signed URL and its query from the result record
 Older paired candidates can send logs directly. The bootstrap cannot filter those uploads.
 The upload count and measured result fields remain unchanged.
 
-`cloud_gate.log_cloud_progress` reads stages for both paired trials and gate runs.
+When the worker publishes progress, `cloud_gate.BoxLog` reads the log one line at a time.
+The same pass reads the stage, module results, box use, Spot notices and upload marker.
 The progress record adds `stage`, `region`, and `zone` beside the existing fields.
 Before the first box log line, the state is `requesting` and the stage is `launch`.
 The last UTC `stage=` line supplies the stage text.
@@ -989,7 +990,9 @@ It keeps the original booking facts and uses the saved pricing inputs to calcula
 For a migrated ledger, the queue spending check reads ended bookings under both spending locks.
 Queue passes on the same thread reuse the parsed ledger and selected bookings while file versions and selection criteria match.
 A nonempty SQLite write-ahead log prevents history reuse.
-It adds their charges in the version 2 order to preserve the same Decimal rounding.
+The reader fetches ended bookings in groups.
+The pricing code selects launch terms in groups and applies bill corrections after the last group.
+It adds charges in the version 2 order to preserve the same Decimal rounding.
 The backup stages the ledger before it takes an SQLite snapshot of the history.
 Backup and restore check that the snapshot contains the ledger's ended bookings.
 Other staged ledgers use grouped closed charges while the input revision and accounting day match.
@@ -1742,6 +1745,8 @@ If the run time rules remove every variant, the gate refuses before launch.
 The median check uses past box times.
 The worker checks request expiry before and after each test history read.
 It checks expiry before it reads startup history.
+The worker reads only the time and attempt from the launch index for this calculation.
+It keeps the newest launch in the window for each attempt.
 If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
 Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
