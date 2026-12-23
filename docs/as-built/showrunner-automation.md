@@ -1175,6 +1175,7 @@ New answers mark the navigation entry until the user visits the page.
   The sentence count reads a quoted text as one word, so a "?" inside the quote ends no sentence.
   Fixed rules apply on every retry.
   A model refusal also names every fixed rule, so a second refusal of the edited draft names no new rule.
+  Each refusal of List fields and `/new_item` also names the length limits.
   List fields and efficiency candidates show the original refusal.
   For other drafts, the check can ask for one rewrite after a code or model rule fails.
   The rewrite keeps the `ask` title and the proposal file stem exact.
