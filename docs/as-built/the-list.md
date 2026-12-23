@@ -139,6 +139,8 @@ A question of Nate with no answer sends two urgent orders. This applies to a que
 - The owner gets the first order after `question_answer.owner_minutes`.
 - The producer of the item gets the second order `question_answer.producer_minutes` after the first one.
 - For a change, the owner is the unit in the Producer cell. If that unit is retired or exited, its showrunner gets the order.
+- For a change with no owner at work, the producer gets the only order, at the time of the first order. If the producer is not at work, the List producer gets it.
+- The wait on a change starts at the hand-over time of the question. Each new question has this time. If the time is absent or bad, the question is old: the first order goes at once and its text shows no time.
 - An answered question gets no order. A question on a List item gets no order when the item is closed or parked.
 - A question on a change gets no order when the change has a verdict or its List item is parked. Feedback on a change gets no order.
 - A change with no List item, or with an item that cannot be read, still gets both orders. The producer then comes from the producer map, else it is the List producer.
