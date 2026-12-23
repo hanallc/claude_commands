@@ -2,6 +2,24 @@
 
 Review links let a session on natedev or on the Mac show files to the user in a browser. The session copies the named files into a snapshot folder and prints one short URL per file. The user clicks the URL in a terminal, often an ssh session from the Mac into natedev, and the file opens in a browser on the Mac. The URL holds the Tailscale IPv4 address of the machine that has the files, so no file goes from one machine to the other. Markdown files open as rendered pages.
 
+## Record pages on the Mac
+
+The Mac redirects a document request to the same path and query on natedev.
+This applies to the default console, Studio, List, Review, For you, Delivered, Questions, Changes and Investigations.
+These pages include proposals and efficiency records.
+Accounts, Disks, local files and session snapshots stay on the Mac.
+The Mac also serves the local badges.
+
+The Mac checks the address and origin of a request from an open form or frame.
+It sends record requests, refreshes, attachments and Undo requests to natedev.
+It replaces a valid Mac form token with the matching token for natedev.
+Only natedev stores new record presses.
+The Mac sends a stored press with its original request ID.
+The Mac leaves all other pending records on its disk.
+If natedev does not answer, the Mac returns HTTP 502.
+The form keeps the words for a retry.
+A lost answer does not confirm a save.
+
 ## Questions on work items
 
 Ask question on a linked Change, Picture, Investigation, Bug, Proposal or Efficiency card.

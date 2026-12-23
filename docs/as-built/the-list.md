@@ -7,6 +7,12 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+The Mac runs List, question, investigation, proposal, change and efficiency record commands on natedev with the caller’s session ID.
+A process with its own `STAFF_FILE` runs these commands locally on either machine.
+The Mac keeps `fire-scheduled`, local Git and document checks, pane checks, and the registration, timer, log and question migration commands.
+If natedev does not answer, the command prints the error and exits with a nonzero code.
+It leaves local records unchanged.
+
 ## The cull report and the New list
 
 Run these commands from the repository root. Keep the reports outside the List store.

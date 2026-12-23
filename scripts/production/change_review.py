@@ -7777,6 +7777,7 @@ ACTION_OPTIONS: dict[str, tuple[str, ...]] = {
 }
 
 
+@admitted
 def _run(options: CommandLine) -> int:
     for name, value in cast(dict[str, object], vars(options)).items():
         default = "." if name == "repo" else None if name in {"hold", "owner", "slices"} else False if name in {"write", "dry_run", "off_item"} else ""
@@ -7979,7 +7980,6 @@ def _run(options: CommandLine) -> int:
     return 0
 
 
-@admitted
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     _ = parser.add_argument("action", choices=("check", "list-ready", "add-changes", "live", "add", "edit", "show", "verdict", "withdraw", "reopen", "correct-withdraw-who",
@@ -8004,7 +8004,10 @@ def main(argv: list[str]) -> int:
     _ = parser.add_argument("--trial", default="")
     _ = parser.add_argument("--slices", type=int)
     try:
-        return _run(cast(CommandLine, parser.parse_args(argv)))
+        options = cast(CommandLine, parser.parse_args(argv))
+        if options.action in ("check", "list-path", "showrunner"):
+            return _run(options)
+        return staff.record_command(__file__, argv, lambda _: _run(options))
     except (ChangeReviewError, OSError, Refusal, ValueError, csv.Error) as error:
         print(error, file=sys.stderr)
         return 1

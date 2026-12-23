@@ -526,4 +526,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    raise SystemExit(staff.record_command(__file__, sys.argv[1:], main))

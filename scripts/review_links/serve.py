@@ -14,6 +14,8 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache, partial
 import html
+import http.client
+import shlex
 import gzip
 import hashlib
 import json
@@ -2051,6 +2053,182 @@ def with_saved_link(content: bytes, target: str) -> bytes:
     return script + content
 
 
+def record_address(root: Path, route: SplitResult) -> bool:
+    path = route.path
+    if path in ("/console", "/console/"):
+        page = parse_qs(route.query).get("page", [""])[0]
+        return page in ("", "studio", "list", "for-you", "delivered") or page in old_addresses.PAGES
+    if path == "/console/for-you.json":
+        return route.query != "view=badges"
+    browser = re.fullmatch(change_browser.FOLDER + "/" + re.escape(change_page.PAGE_NAME), path)
+    if browser and browser[1] != change_page.CONSOLE_FOLDER:
+        return not (root / browser[1] / change_page.MANIFEST).exists()
+    return (path in LIST_ACTION_PATHS or path in CARD_SAVE_PATHS or path in NEW_ITEM_PATHS
+            or path in ATTACHMENT_PATHS or path in old_addresses.PAGES.values()
+            or old_addresses.navigation(path, route.query)
+            or path.startswith((send_hold.HOLD_PATH + "/", LEGACY_DELIVERED_ITEM_PATH, studio_page.AVATAR_PATH + "/"))
+            or path in (CONSOLE_NEWS_PATH, pasted_image.PATH, LEGACY_DELIVERED_PATH, review_page.SAVE_FAILURE_PATH,
+                        review_page.DELIVERY_RETRY_PATH, page_frame.PAGE_SAVE_REPORT_PATH, go_ledger.GO_PATH,
+                        go_ledger.GO_NO_PATH, go_ledger.GO_CHECK_PATH, for_you_page.PAGE_PATH, for_you_page.CLEAR_PATH))
+
+
+def owner_tokens(timeout: float) -> tuple[str, str]:
+    code = (
+        "from scripts.production.change_routing import review_root; "
+        "from scripts.review_links import change_browser, change_page; "
+        f"print((review_root() / {PAGE_TOKEN_FILE!r}).read_text(), "
+        "change_browser.browser_manifest(review_root() / change_page.CONSOLE_FOLDER)[0], end='')"
+    )
+    command = '"$HOME/.claude/scripts/lib/py" -B -c ' + shlex.quote(code)
+    result = subprocess.run(["ssh", "-o", "BatchMode=yes", "natedev", command], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=timeout, check=True)
+    token = rb"[A-Za-z0-9_-]{%d}" % PAGE_TOKEN_LENGTH
+    if not re.fullmatch(token + b" " + token, result.stdout):
+        raise ValueError("Cannot read the form tokens from natedev.")
+    page, browser = result.stdout.decode().split()
+    return page, browser
+
+
+type Headers = list[tuple[str, str]]
+
+
+def end_to_end_headers(headers: Headers) -> Headers:
+    skip = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection",
+            "te", "trailer", "transfer-encoding", "upgrade"}
+    for name, value in headers:
+        if name.lower() == "connection":
+            skip.update(word.strip().lower() for word in value.split(","))
+    return [(name, value) for name, value in headers if name.lower() not in skip]
+
+
+@dataclass(repr=False)
+class RecordForwarder:
+    root: Path
+    page: str
+    timeout: float
+    cached: tuple[str, str] = ("", "")
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def tokens(self) -> tuple[str, str]:
+        with self.lock:
+            if not self.cached[0]:
+                self.cached = owner_tokens(self.timeout)
+            return self.cached
+
+    def translate(self, path: str, fields: dict[str, str]) -> str:
+        token = fields.get("token", "")
+        if not token or not token.isascii():
+            return token
+        if secrets.compare_digest(token, self.page):
+            return self.tokens()[0]
+        if "row" in fields:
+            match = re.fullmatch(change_browser.FOLDER + "/" + re.escape(change_page.PAGE_NAME), path)
+            folder = self.root / (match[1] if match else change_page.CONSOLE_FOLDER)
+            try:
+                local = change_page.ReviewBrowser(*change_browser.browser_manifest(folder))
+            except FileNotFoundError:
+                return token
+            if secrets.compare_digest(token, change_browser.row_token(local, fields["row"])):
+                return change_browser.row_token(change_page.ReviewBrowser(self.tokens()[1], ""), fields["row"])
+        elif "keeper" in fields and "id" in fields:
+            if "ask" in fields:
+                prefix = go_ledger.token_prefix(fields["ask"])
+            elif "request" in fields:
+                try:
+                    prefix = list_page.ListFormRequestPrefix.parse(fields["request"])[0].format()
+                except question_record.AnswerRefused:
+                    return token
+            else:
+                return token
+            def sign(secret: str) -> str:
+                return list_page.signed_token(secret, fields["keeper"], fields["id"], prefix)
+            if any(secrets.compare_digest(token, sign(secret)) for secret in
+                   (list_page.form_secret(self.root), list_page.bootstrap_form_secret(self.root))):
+                return sign(self.tokens()[1])
+        return token
+
+    def form(self, path: str, body: bytes, content_type: str) -> bytes:
+        if "application/json" in content_type:
+            try:
+                value = cast(object, json.loads(body))
+            except ValueError:
+                return body
+            if isinstance(value, dict):
+                data = cast(dict[str, object], value)
+                token = data.get("token")
+                if isinstance(token, str) and token.isascii() and secrets.compare_digest(token, self.page):
+                    data["token"] = self.tokens()[0]
+                    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+        elif "application/x-www-form-urlencoded" in content_type:
+            try:
+                pairs = parse_qsl(body.decode(), keep_blank_values=True, strict_parsing=True, errors="strict")
+            except ValueError:
+                return body
+            fields = dict(pairs)
+            if (sum(name == "token" for name, _ in pairs) == 1
+                    and all(sum(name == key for name, _ in pairs) <= 1 for key in ("row", "keeper", "id", "request", "ask"))):
+                token = self.translate(path, fields)
+                if token != fields["token"]:
+                    return urlencode([(name, token if name == "token" else value) for name, value in pairs]).encode()
+        return body
+
+    def send(self, method: str, route: SplitResult, headers: Headers, body: bytes, *,
+             document: bool = False) -> tuple[int, Headers, bytes]:
+        address = for_you.console_address()
+        host = f"{address.host}:{address.port}"
+        origin = "http://" + host
+        target = route.path + ("?" + route.query if route.query else "")
+        if document:
+            return 303, [("Location", origin + target), ("Content-Length", "0")], b""
+        refreshed = False
+        while True:
+            outgoing: Headers = [("Host", host)]
+            content_type = ""
+            translated = False
+            for name, value in end_to_end_headers(headers):
+                key = name.lower()
+                if key in ("host", "content-length"):
+                    continue
+                if key == "origin":
+                    value = origin
+                elif key == "referer":
+                    referrer = urlsplit(value)
+                    value = referrer._replace(scheme="http", netloc=host).geturl()
+                elif key == "content-type":
+                    content_type = value.lower()
+                elif key == "x-review-token" and value.isascii() and secrets.compare_digest(value, self.page):
+                    value = self.tokens()[0]
+                    translated = True
+                outgoing.append((name, value))
+            data = self.form(route.path, body, content_type) if body else body
+            if method == "POST" or data:
+                outgoing.append(("Content-Length", str(len(data))))
+            connection = http.client.HTTPConnection(address.host, address.port, timeout=self.timeout)
+            try:
+                connection.putrequest(method, target, skip_host=True, skip_accept_encoding=True)
+                for name, value in outgoing:
+                    connection.putheader(name, value)
+                connection.endheaders(data)
+                response = connection.getresponse()
+                result = response.read()
+                received = end_to_end_headers(response.getheaders())
+            finally:
+                connection.close()
+            # Only a definite token refusal permits another send.
+            stale = (response.status == 403 and (b"stale_token" in result or b"token expired" in result
+                                                 or b"The capture preview is not authorized." in result)
+                     or response.status == 400 and b"token does not match this page" in result)
+            if not refreshed and (translated or data != body) and stale:
+                refreshed = True
+                with self.lock:
+                    self.cached = ("", "")
+                continue
+            for index, (name, value) in enumerate(received):
+                if name.lower() == "location" and value.startswith(origin + "/"):
+                    received[index] = (name, value[len(origin):])
+            return response.status, received, result
+
+
 class ReviewLinksHandler(SimpleHTTPRequestHandler):
     """Serve regular files within the snapshot root, without directory indexes."""
 
@@ -2074,8 +2252,60 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         else:
             super().log_request(code, size)
 
+    def forward_record(self, route: SplitResult) -> bool:
+        server = cast(ReviewLinksServer, self.server)
+        forward = server.forward
+        if forward is None or not record_address(server.root, route):
+            return False
+        hold = route.path.startswith(send_hold.HOLD_PATH + "/")
+        if hold:
+            identity = route.path.removeprefix(send_hold.HOLD_PATH + "/").partition("/")[0]
+            if send_hold.valid_hold_id(identity) and server.send_holds.has_hold(identity):
+                return False
+        post = self.command == "POST"
+        required = post and (hold or route.path in (pasted_image.PATH, for_you_page.CLEAR_PATH,
+                            page_frame.PAGE_SAVE_REPORT_PATH, review_page.SAVE_FAILURE_PATH, review_page.DELIVERY_RETRY_PATH)
+                            or route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY
+                            or self.headers.get(send_hold.HOLD_HEADER) in ("1", list_page.PICTURE_DELETE_HOLD))
+        refusal = self.tailscale_refusal()
+        if refusal or not self.same_origin(required=required):
+            self.json_response(403, {"reason": refusal or "Open this page on this console."})
+            return True
+        body = b""
+        if post:
+            lengths = self.headers.get_all("Content-Length", ["0"])
+            if (len(lengths) != 1 or self.headers.get("Transfer-Encoding")
+                    or not re.fullmatch(r"[0-9]{1,10}", lengths[0]) or int(lengths[0]) > server.largest_save_bytes):
+                self.json_response(400, {"error": "Invalid request size."})
+                return True
+            body = self.rfile.read(int(lengths[0]))
+            if len(body) != int(lengths[0]):
+                self.json_response(400, {"error": "The send is incomplete."})
+                return True
+            if (route.path in LIST_ACTION_PATHS and self.headers.get(send_hold.REQUEST_HEADER)
+                    and parse_qs(body.decode(errors="replace")).get("action") == [list_records.ReportVerdict.NOT_FIXED]
+                    and not self.same_origin(required=True)):
+                self.hold_admission_refusal(route.path, 403, "Send from the console page.")
+                return True
+        try:
+            status, headers, result = forward.send(self.command, route, list(self.headers.items()), body,
+                                                   document=not post and self.may_open_document())
+        except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
+            reason = "No answer from natedev. Keep your words and try again."
+            self.json_response(502, {"reason": reason, "error": reason})
+            return True
+        self.send_response_only(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            _ = self.wfile.write(result)
+        return True
+
     @override
     def send_head(self) -> BinaryIO | None:
+        if self.forward_record(urlsplit(self.path)):
+            return None
         path = urlsplit(self.path).path
         if (path not in LIST_ACTION_PATHS and path not in (
                 "/console/", "/console/for-you.json", for_you_page.PAGE_PATH, review_page.PAGE_PATH,
@@ -2784,6 +3014,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         route = urlsplit(self.path)
+        if self.forward_record(route):
+            return
         request_id = ''
         if route.path == images.PAGE_PATH and self.headers.get(send_hold.HOLD_HEADER) == '1':
             request_ids = self.headers.get_all(send_hold.REQUEST_HEADER, [])
@@ -7254,6 +7486,36 @@ class StudioSendHolds(send_hold.Holds):
         return outcome
 
 
+class MacSendHolds(StudioSendHolds):
+    """Send the original press with its saved ID. Only the owner can check record receipts."""
+
+    def __init__(self, forward: RecordForwarder, replay: send_hold.Replay, attempts: ReviewSaveAttempts,
+                 tracked_paths: frozenset[str]) -> None:
+        self.forward: RecordForwarder = forward
+        super().__init__(forward.root / send_hold.HOLD_FOLDER, replay, attempts=attempts, tracked_paths=tracked_paths)
+
+    @override
+    def _send(self, hold_id: str) -> bool:
+        saved = self._active[hold_id]
+        route = urlsplit(saved["path"])
+        if not record_address(self.forward.root, route):
+            return super()._send(hold_id)
+        headers = [*saved["headers"].items(), (send_hold.REQUEST_HEADER, hold_id)]
+        try:
+            status, received, body = self.forward.send("POST", route, headers, base64.b64decode(saved["body"]))
+        except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
+            raise OSError("No answer from natedev. The Mac kept the press.") from None
+        fields = {name.lower(): value for name, value in received}
+        result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""))
+        if result.needs_retry() or status >= 400:
+            print(f"review-links: The Mac kept one stored press. natedev returned HTTP {status}.", file=sys.stderr)
+            with self._lock:
+                self._retrying.add(hold_id)
+            return False
+        self._record_replay(hold_id, result)
+        return True
+
+
 class FixtureSendHolds(StudioSendHolds):
     """Protect hold writes from fixture removal."""
 
@@ -7364,6 +7626,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                  initialize_review: bool = False) -> None:
         settings = conf.read("review_links")
         self.mode: ServerMode = mode
+        local = mode is not ServerMode.LIVE or not initialize_review or staff.is_owner()
+        self.forward: RecordForwarder | None = None
         self.store_folder: Path = root.resolve()
         # Use relative paths in the fixture process so a request cannot recreate the store after removal.
         self.root: Path = Path(".") if mode is ServerMode.LIST_FIXTURE else self.store_folder
@@ -7409,6 +7673,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             except Exception as error:
                 detail = " ".join(str(error).splitlines())
                 print(f"review-links Delivered cleanup: {detail}", file=sys.stderr)
+        if mode is ServerMode.LIVE and local:
             try:
                 with list_admission.operation(wait=False) as entered:
                     defer_moves = entered is list_admission.Admission.STOPPED
@@ -7433,7 +7698,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             else None)
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
-            self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
+            self.studio_build, self.studio_inputs, warm_start=local and initialize_review and mode is ServerMode.LIVE,
             warm_inputs=self.studio_watch_inputs, normalize_query=list_page.studio_cache_query,
             report=journal_line if initialize_review and mode is ServerMode.LIVE else None)
         self.new_item_token: str = page_token(self.store_folder) if mode is ServerMode.LIVE else secrets.token_urlsafe()
@@ -7474,10 +7739,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if mode is ServerMode.LIST_FIXTURE:
             self.send_holds = FixtureSendHolds(self, replay)
         else:
-            self.send_holds = StudioSendHolds(
-                self.root / send_hold.HOLD_FOLDER, replay, attempts=self.review_attempts,
-                tracked_paths=frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH,
-                                         console_tune.PAGE_PATH)))
+            tracked = frozenset((images.PAGE_PATH, kill_action.PATH, for_you_page.CLEAR_PATH, console_tune.PAGE_PATH))
+            if local:
+                self.send_holds = StudioSendHolds(self.root / send_hold.HOLD_FOLDER, replay,
+                                                  attempts=self.review_attempts, tracked_paths=tracked)
+            else:
+                self.forward = RecordForwarder(self.root, self.new_item_token, self._shutdown_timeout)
+                self.send_holds = MacSendHolds(self.forward, replay, self.review_attempts, tracked)
         self._image_request_lock: threading.Lock = threading.Lock()
         self._image_request_receipts: deque[tuple[str, int]] = deque(maxlen=256)
         self._image_requests_started: deque[str] = deque(maxlen=256)
@@ -7501,6 +7769,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
         recover_goes = list_page.recover_goes
         self.delivery_status.startup_recovery_pending.set()
         stopping = self._stopping.is_set
+
+        if not local:
+            # The Mac writes no record file. Only natedev recovers records.
+            self.delivery_status.startup_recovery_pending.clear()
+            return
 
         def recover_pending() -> None:
             def recover(name: str, operation: Callable[[], None]) -> None:
@@ -8281,12 +8554,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 _ = self.disks_report.read(disks_settings)
             except (OSError, ValueError) as error:
                 print(f"review-links Disks check: {error}", file=sys.stderr)
-        if now >= self.next_list_projection_check:
+        if self.forward is None and now >= self.next_list_projection_check:
             self.next_list_projection_check = now + 5
             self.refresh_list_projections()
         if now >= self.next_attachment_retry:
             self.next_attachment_retry = now + PAGE_ATTACHMENT_RETRY_SECONDS
-            self.retry_page_attachments()
+            if self.forward is None:
+                self.retry_page_attachments()
             self.kill_actions.retry_pending()
         if now >= self.next_tailscale_check:
             settings = conf.read("review_links")
@@ -8310,7 +8584,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if now >= self.next_code_check:
             settings = conf.read("review_links")
             self.next_code_check = now + settings.number("code_check_seconds")
-            if self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive():
+            if self.forward is None and (self.refusal_index_recovery is None or not self.refusal_index_recovery.is_alive()):
                 self.refusal_index_recovery = threading.Thread(
                     target=self.refusal_index.maintain, kwargs={"stopping": self._stopping.is_set},
                     name="Refusal answer index repair", daemon=True)
@@ -8336,6 +8610,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     return
                 raise CodeChanged(f"code changed: {path}")
             self.module_stamps.update(stamps)
+            if self.forward is not None:
+                return
             if (self.delivery_status.has_deferred_studio_notices()
                     and (self.studio_review_recovery is None or not self.studio_review_recovery.is_alive())):
                 def recover_studio_notices() -> None:

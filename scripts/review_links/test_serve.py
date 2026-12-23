@@ -34,7 +34,7 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import ANY, Mock, call, patch
 from typing import Literal, cast, override
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.disks import disks_page, report_health
@@ -50,7 +50,7 @@ from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXTURE, copy_console_config_fixture
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
-    console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
+    change_browser, for_you, for_you_page, new_item_dialog, review_submissions, console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
     list_page, refusal_answer_index, review_actions, review_page, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
@@ -65,6 +65,136 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewLinksServerTests(ReviewLinksServerFixture):
     port: int
+
+    def mac_server(self, root: Path) -> serve.ReviewLinksServer:
+        root.mkdir(exist_ok=True)
+        members = staff.snapshot()
+        with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(staff, "authority_snapshot", return_value=members), patch.object(staff, "snapshot", return_value=members),
+              patch.object(serve, "loaded_module_stamps", return_value={})):
+            mac = self.enterContext(started_review_server(("127.0.0.1", 0), root, initialize_review=True))
+        mac.verified_tailscale_address = self.server.verified_tailscale_address = "127.0.0.1"
+        thread = threading.Thread(target=mac.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(mac.shutdown)
+        owner = for_you.ConsoleAddress("127.0.0.1", self.port)
+        _ = self.enterContext(patch.object(for_you, "console_address", return_value=owner))
+        secret = change_browser.browser_manifest(change_page.console_folder(self.server.review_cache.root))[0]
+        _ = self.enterContext(patch.object(serve, "owner_tokens",
+                                           return_value=(self.server.new_item_token, secret)))
+        self.port = mac.server_port
+        return mac
+
+    def test_mac_keeps_legacy_proof(self) -> None:
+        from scripts.review_links.test_review_submissions import request
+
+        owner = fixture_member("producer", name="mac-proof")
+        _ = self.enterContext(patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((owner,))))
+        with patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(self.root)}):
+            saved = review_submissions.submit(request(new_item_dialog.SubmissionKind.INVESTIGATION, recipient=owner.id))
+            _ = self.put_legacy_reply_proof_in_note(saved)
+            before = saved.path.read_bytes()
+            _ = self.mac_server(self.root)
+            self.assertTrue(saved.path.read_bytes() == before)
+
+    def test_mac_record_pages(self) -> None:
+        _ = self.mac_server(self.root.parent / "mac")
+        navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
+        for path in ("/console/", "/console?page=studio", review_page.PAGE_PATH + "?item=Q1", studio_page.PAGE_PATH):
+            with self.subTest(path=path):
+                reply = self.request(path, headers=navigation)
+                self.assertEqual((reply.status, reply.headers.get("location")),
+                                 (303, f"http://127.0.0.1:{self.server.server_port}{path}"))
+        reply = self.request("/console/?page=accounts", headers=navigation)
+        self.assertNotIn(f"127.0.0.1:{self.server.server_port}", reply.headers.get("location", ""))
+        self.assertEqual(reply.status, 200)
+        with patch.object(for_you, "console_address") as address:
+            self.assertEqual(self.request(review_page.PAGE_PATH, headers={"Origin": "http://other"}).status, 403)
+            address.assert_not_called()
+        self.assertEqual(self.request(review_page.NEW_ITEM_PATH, method="HEAD").status, 405)
+
+    def test_mac_question_press(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        data = self.server.review_cache.get().body(key, view=review_page.ReviewBodyView.STUDIO_INLINE, studio_item=row.key)
+        shown = re.search(rb'name="revision" value="([^"]+)"', data)
+        assert shown is not None
+        words = "Keep the wide layout for the team."
+        fields = dict(parse_qsl(case.body(key, "answer", words), keep_blank_values=True))
+        mac = self.mac_server(self.root.parent / "mac")
+        browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(mac.root)))
+        fields.update(revision=shown[1].decode(), token=change_browser.row_token(browser, key))
+        with (patch.object(mac.review_cache, "save", wraps=mac.review_cache.save) as local_save,
+              patch.object(self.server.review_cache, "save", wraps=self.server.review_cache.save) as save,
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed(True)) as send):
+            status, _ = self.post(review_page.PAGE_PATH, urlencode(fields), origin=f"http://127.0.0.1:{self.port}",
+                                  headers={review_page.DELIVERY_RESULT_HEADER: "1"})
+            self.assertEqual(status, 200)
+            self.assert_studio_question_message(send, row, words)
+        save.assert_called_once()
+        local_save.assert_not_called()
+        self.assertIn(words, dict(parse_qsl(cast(str, save.call_args.args[0])))["feedback"])
+        self.assertFalse(mac.delivery_status.read_view().paths)
+        self.assertFalse(list(mac.root.rglob("Q*.md")))
+
+    def test_mac_held_press(self) -> None:
+        root = self.root.parent / "mac"
+        root.mkdir()
+        card = f"action/{uuid4()}"
+        body = urlencode({"token": serve.page_token(root), "card": card}).encode()
+        path = for_you_page.CLEAR_PATH
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": "http://127.0.0.1:80"}
+        previous = serve.StudioSendHolds(root / send_hold.HOLD_FOLDER, send_hold.replay_to("127.0.0.1", 80))
+        saved = previous.hold(path, headers, body, 60)
+        self.assertTrue(previous.stop_when_idle(5))
+        mac = self.mac_server(root)
+        with patch.object(for_you, "clear_card") as clear:
+            endpoint = f"{send_hold.HOLD_PATH}/{saved['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            clear.assert_called_once_with(card)
+            self.assertTrue(self.server.send_holds.has_hold(saved["hold"]))
+            _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
+            request = send_hold.new_hold_id()
+            status, marker, fields = self.held_http("POST", path, body, headers={
+                "Content-Type": headers["Content-Type"], send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: request})
+            self.assertEqual((status, marker, fields.get("hold")), (202, "held", request))
+            self.assertFalse(mac.send_holds.has_hold(request))
+            self.assertTrue(self.server.send_holds.has_hold(request))
+            self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{request}/undo")[0], 200)
+            clear.assert_called_once()
+
+    def test_mac_open_form_tokens(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        path = studio_page.PAGE_PATH + "?" + list_page.DELIVERED_SEEN_QUERY
+        body = json.dumps({"token": mac.new_item_token, "keys": []}).encode()
+        stale = ("x" * serve.PAGE_TOKEN_LENGTH, "y" * serve.PAGE_TOKEN_LENGTH)
+        current = (self.server.new_item_token, change_browser.browser_manifest(
+            self.server.review_cache.root / change_page.CONSOLE_FOLDER)[0])
+        with (patch.object(serve, "owner_tokens", side_effect=[stale, current]) as read,
+              patch.object(list_page, "mark_delivered_seen") as mark):
+            self.assertEqual(self.held_http("POST", path, body)[0], 200)
+            mark.assert_called_once_with(self.server.root, frozenset())
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(self.held_http("POST", path, b'{"token":"wrong","keys":[]}')[0], 403)
+            preview = review_page.NEW_ITEM_PATH + "?capture_key=missing"
+            self.assertEqual(self.held_http("GET", preview, headers={"X-Review-Token": mac.new_item_token})[0], 404)
+            self.assertEqual(self.held_http("GET", preview, headers={"X-Review-Token": "wrong"})[0], 403)
+            self.assertEqual(read.call_count, 2)
+            mark.assert_called_once()
+
+    def test_mac_owner_unavailable(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        send = Mock()
+        receive = Mock(side_effect=ConnectionResetError("Lost answer"))
+        with patch("http.client.HTTPConnection", return_value=Mock(endheaders=send, getresponse=receive)):
+            status, body = self.post(new_item_dialog.NEW_ITEM_PATH, '{"words":"Keep me"}',
+                                     headers={"Content-Type": "application/json"})
+            send.assert_called_once()
+            receive.assert_called_once()
+        self.assertEqual(status, 502)
+        self.assertIn("natedev", cast(dict[str, str], json.loads(body))["error"])
+        self.assertFalse(list(mac.root.rglob("Q*.md")))
 
     def test_old_review_reads_after_the_question_move(self) -> None:
         from scripts.for_you.action import review_place

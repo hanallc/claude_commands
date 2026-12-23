@@ -3061,7 +3061,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         run_key = "fixture run"
         receipt = subprocess.CompletedProcess(["ssh"], 0, f"confirmed {item.id}\n", "")
         with (patch.object(remote, "local_machine", return_value="mac"),
-              patch.object(sys, "platform", "darwin"),
+              patch.object(staff, "is_owner", return_value=False),
               patch.object(main_publish, "ssh", return_value=receipt) as ssh):
             the_list.fire_scheduled(UPKEEP_INTERVAL)
             self.assertEqual(attempted.read_text(), "")

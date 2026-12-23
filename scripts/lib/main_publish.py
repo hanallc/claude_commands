@@ -423,9 +423,13 @@ def ssh(remote: str, *, ssh_program: str, host: str = "mac",
     return ssh_command.run(remote, ssh_program=ssh_program, host=host, timeout=time_limit.seconds)
 
 
-def forward(script: str, arguments: list[str], *, label: str, ssh_program: str) -> int:
-    """Run a ~/.claude/scripts command on natedev with these arguments and pass on its output and exit."""
-    command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" ' + shlex.join(arguments)
+def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, caller: str = "") -> int:
+    """Run a command on natedev and return its output and exit code."""
+    command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" '
+    if caller:
+        command = f'CODEX_THREAD_ID= CLAUDE_CODE_SESSION_ID={shlex.quote(caller)} ' + command
+    command += " ".join(remote_path(PurePosixPath("~", match[1])) if (match := re.fullmatch(r"/Users/[^/]+/(.*)", arg))
+                        else shlex.quote(arg) for arg in arguments)
     limit = CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
     done = ssh(command, ssh_program=ssh_program, host="natedev", time_limit=limit)
     if isinstance(done, str):
@@ -437,7 +441,7 @@ def forward(script: str, arguments: list[str], *, label: str, ssh_program: str) 
 
 
 def remote_path(path: PurePosixPath) -> str:
-    """Quote a Mac path and let the Mac expand its home directory."""
+    """Quote a path and let the remote shell expand its home directory."""
     text = str(path)
     if text == "~":
         return '"$HOME"'

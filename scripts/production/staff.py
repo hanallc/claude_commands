@@ -1857,6 +1857,16 @@ def is_owner() -> bool:
     return remote.is_staff_host()
 
 
+def record_command(script: str, argv: list[str], local: Callable[[list[str]], int]) -> int:
+    """Run a record command on the staff owner before the local handler takes any locks."""
+    if is_owner():
+        return local(argv)
+    from scripts.lib import main_publish
+    path = Path(script)
+    return main_publish.forward(f"{path.parent.name}/{path.name}", argv, caller=caller_identity(),
+                                label=path.stem, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
+
+
 def child_environment(environment: Mapping[str, str]) -> dict[str, str]:
     """Remove row lock proofs, staff hints, and operation state from agent environments."""
     from scripts.lib.operation_environment import agent_environment
