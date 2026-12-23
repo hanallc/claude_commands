@@ -7313,11 +7313,13 @@ window.fetch=async(path,options)=>{
   field('[name=target][value=claude2]').click();await flush();
   check(field('[data-move-preview]').hidden && !field('[data-move-submit]').disabled &&
    hint()==='Save sets showrunners to fable · medium on claude2 now.','A role without sessions changes only its default.');
-  const claudeOnly=async()=>{field('[data-pilot-model]').click();await flush();
-   return !field('[role=listbox]').innerText.includes('gpt-');};
-  check(await claudeOnly(),'Showrunners offer only Claude models.');
+  const bothPrograms=async()=>{field('[data-pilot-model]').click();await flush();
+   const models=field('[role=listbox]').innerText;return models.includes('gpt-') && models.includes('opus');};
+  check(await bothPrograms(),'Showrunners offer both programs.');
   field('[data-move-cancel]').click();
-  await open('producer');check(!await claudeOnly(),'Producers offer both programs.');
+  await open('unit');check(await bothPrograms(),'Units offer both programs.');
+  field('[data-move-cancel]').click();
+  await open('producer');check(await bothPrograms(),'Producers offer both programs.');
   await pick('astra');
   check([...dialog.querySelectorAll('[name=target]')].map(input=>input.value).join()==='codex1,codex2,codex3' &&
    hint()==='Choose an account that can run this model.','A different program changes the account list.');

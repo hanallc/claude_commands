@@ -3194,21 +3194,18 @@ unit.director=flex
         settings = models_registry.launch_settings("direct", "impl")
         self.assertEqual((settings.kind, settings.model, settings.effort), ("codex", "gpt-6.2-sol", "high"))
 
-    def test_f007_update_live_codex_showrunners(self) -> None:
+    def test_live_codex_units_and_showrunners_take_the_new_default(self) -> None:
         with patch.object(state_backup_peer, "restore_for_switch", side_effect=AssertionError("Restored a live role.")):
-            before = self.registry.read_text()
             director = self.row("director", FakePane("codex", "Fixture history"), "unit")
-            code, output, error = self.invoke("directors", "sol", panes=(director,))
-            self.assertEqual((code, output), (2, ""))
-            self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
-            self.assertEqual(self.registry.read_text(), before)
-            self.assertEqual(FakeHerdr.calls, [])
+            self.assert_panes(self.invoke("directors", "sol", "high", panes=(director,)), 0, "100 percent\n")
+            self.assertEqual(models_registry.launch_settings("production", "director").kind, "codex")
+            self.assertEqual(FakeHerdr.calls, [("director", "native-director", "/model gpt-6.2-sol --reasoning=high")])
+            FakeHerdr.calls.clear()
 
             showrunner = self.row("showrunner", FakePane("codex", "Fixture history"), "showrunner")
             self.assert_panes(self.invoke("showrunners", "sol", panes=(showrunner,)), 0, "100 percent\n")
             config = models_registry.parse_registry(self.registry.read_text())
             self.assertEqual(config["roles"]["showrunner"], "codex:sol:high, claude:opus:medium")
-            self.assertEqual(models_registry.launch_settings("production", "director").kind, "claude")
             self.assertEqual(models_registry.launch_settings("production", "showrunner", "claude").kind, "claude")
             self.assertEqual(FakeHerdr.calls, [
                 ("showrunner", "native-showrunner", "/model gpt-6.2-sol --reasoning=high")

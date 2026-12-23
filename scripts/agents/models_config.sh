@@ -276,12 +276,6 @@ PYTHON
     fi
 }
 
-_agents_claude_production() {
-    [[ "$1" == production ]] || return 1
-    [[ "${2:-}" != showrunner ]] ||
-        { [[ -z "${3:-}" ]] && ! _models_registry_has_key production.codex showrunner; }
-}
-
 _approved_role_display_key() {
     local key="${1%.model}"
     case "$key" in reviewer|reviewer.*) key="design_reviewer${key#reviewer}" ;; esac
@@ -303,18 +297,6 @@ _agents_role_profile_edits() {
         key="${_models_role_keys[index]}"
         name="$(_approved_role_display_key "$key")"
         _models_registry_command role-profile --task "$task" --registry "$MODELS_REGISTRY_PATH" || return 1
-        if _agents_claude_production "$fn" "${task#*.}" "${only:+$agent}"; then
-            if [[ -n "$only" && -n "$agent" && "$family" == codex ]]; then
-                _agents_pinned_error "$fn" claude
-                return 1
-            fi
-            if [[ -z "$only" || "$family" == codex ]]; then
-                if [[ -z "$agent" && -n "$_role_profile_family" && "$family" != "$_role_profile_family" ]]; then
-                    AGENT_KEPT_ROLE_NOTICES+="# kept [roles] $name on $_role_profile_family: production starts on claude"$'\n'
-                fi
-                continue
-            fi
-        fi
         if [[ -z "$_role_profile_family" ]] && ! _models_registry_has_key "$fn.$family" "${task#*.}"; then
             continue
         fi
@@ -472,15 +454,6 @@ _agents_pinned_family_from_table() {
         found="$family"
     done
     [[ -z "$found" ]] || printf '%s' "$found"
-}
-
-_agents_pinned_error() {
-    local function="$1" family="$2"
-    if _agents_claude_production "$function"; then
-        echo "ERROR: units and showrunners start only on Claude until the pilot ends" >&2
-    else
-        echo "ERROR: '$function' runs only on $family: [$function.$family] is its only set." >&2
-    fi
 }
 
 # Every family whose catalog lists <agent>, inline for error text. Agent names
@@ -1109,10 +1082,6 @@ _agents_set_row() {
         key="$(_agents_role_key_from_table "$task")"
         if [[ -z "$key" ]]; then
             printf 'ERROR: no model setting for %s.\n' "$task" >&2
-            return 1
-        fi
-        if [[ "$family" == codex ]] && _agents_claude_production "$function" "$subtask" "${pair%%:*}"; then
-            _agents_pinned_error "$function" claude
             return 1
         fi
         [[ "$pair" == *:* ]] || pair="$pair:"

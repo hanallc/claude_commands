@@ -313,14 +313,9 @@ done
                 self.assertIn("worker.implement", result.stderr.splitlines())
                 self.assertEqual(self.approved_defaults(), before)
 
-    def test_default_models_keeps_the_ordinary_unit_profile_on_claude(self) -> None:
-        candidate = self.approved_defaults()
-        for arguments in (("unit", "gpt-b"), ("unit", "gpt-b:high")):
-            with self.subTest(arguments=arguments):
-                result = self.default_models(*arguments)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertEqual(result.stderr, "ERROR: units and showrunners start only on Claude until the pilot ends\n")
-                self.assertEqual(self.registry.read_text(), candidate.models)
+    def test_default_models_changes_the_unit_default_to_codex(self) -> None:
+        self.assert_ok(self.default_models("unit", "gpt-b:high"))
+        self.assertEqual(self.value("roles", "unit"), "codex:gpt-b:high, claude:opus:high")
 
     def test_default_models_family_sweep_reports_retained_directors(self) -> None:
         result = self.default_models("codex")
