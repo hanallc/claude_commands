@@ -9633,7 +9633,7 @@ def _send_launch_warning(report: LaunchWarningReport) -> None:
     result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "accounts",
                                                    "--key", report.key.delivery_key(), "--once-per-key",
                                                    "--text", recipient.message(report.text),
-                                                   urgent=False, send_script=SCRIPTS / "message/send.py"),
+                                                   urgent=False),
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):

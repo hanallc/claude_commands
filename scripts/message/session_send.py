@@ -22,10 +22,17 @@ def _test_environment(environment: Mapping[str, str]) -> bool:
         build_folders.GATE_MODULE_FOLDER_ENV, build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV))
 
 
-def default_send_script() -> Path:
+def sender_override(variable: str) -> Path | UseConfiguredValue:
+    """Keep an explicit sender and let send_argv resolve the default at each call."""
+    override = os.environ.get(variable)
+    return Path(override) if override else UseConfiguredValue.CURRENT
+
+
+def default_send_script(environment: Mapping[str, str] = os.environ) -> Path:
     """Use the installed sender for live messages from build copies and worktrees."""
-    installed = Path.home() / ".claude/scripts/message/send.py"
-    if installed.is_file() and not _test_environment(os.environ):
+    home = Path(environment["HOME"]) if "HOME" in environment else Path.home()
+    installed = home / ".claude/scripts/message/send.py"
+    if not _test_environment(environment) and installed.is_file():
         return installed
     return SEND_SCRIPT
 

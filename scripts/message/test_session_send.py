@@ -244,6 +244,8 @@ class SessionSendTests(unittest.TestCase):
             override = Path(directory) / "override.py"
             for case, marker, expected in (
                 ("copy", "", installed),
+                ("child", "", installed),
+                ("child test", build_folders.TEST_RUN_FOLDER_ENV, local),
                 ("current test", "", local),
                 ("direct test", build_folders.TEST_RUN_FOLDER_ENV, local),
                 ("gate module", build_folders.GATE_MODULE_FOLDER_ENV, local),
@@ -256,6 +258,12 @@ class SessionSendTests(unittest.TestCase):
                         os.environ[marker] = directory
                     if case == "no installation":
                         installed.unlink()
+                    if case in ("child", "child test"):
+                        child = dict(os.environ)
+                        _ = os.environ.pop(marker, None)
+                        os.environ["HOME"] = str(Path(directory) / "parent")
+                        self.assertEqual(session_send.default_send_script(child), expected)
+                        continue
                     if case == "explicit":
                         command = session_send.send_argv("x", urgent=False, send_script=override)
                     else:

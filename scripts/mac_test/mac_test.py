@@ -1012,7 +1012,7 @@ def send_message(
 ) -> bool:
     from scripts.message import session_send
 
-    send_script = Path(os.environ.get("MAC_TEST_SEND", str(session_send.SEND_SCRIPT))).expanduser()
+    send_script = Path(os.environ.get("MAC_TEST_SEND", str(session_send.default_send_script()))).expanduser()
     try:
         result = subprocess.run(
             session_send.send_argv("--to", target, "--from", "mac-test", "--summary", summary,
