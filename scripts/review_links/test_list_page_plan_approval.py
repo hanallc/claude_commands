@@ -222,6 +222,35 @@ class PlanActionTests(unittest.TestCase):
             self.assertEqual(load(2).working_count, 1)
             self.assertEqual([recipient for recipient, _ in attempts], [OWNER.id])
 
+    def test_an_error_in_a_repeat_keeps_the_press_open(self) -> None:
+        for module, name in ((list_records, "load"), (staff, "snapshot")):
+            with self.subTest(read=name), private_plan() as plan, deliveries() as attempts:
+                root = Path.home() / "reviews"
+                body = urlencode(form(plan, line(2, "Draft")))
+                broken = list_records.ListError("Cannot read the record.")
+                if name == "load":
+                    with (patch.object(module, name, side_effect=broken),
+                          self.assertRaisesRegex(list_records.ListError, "^Cannot read the record.$")):
+                        _ = list_page.save_action(root, body)
+                    self.assertIs(plan_press.read(KEEPER, plan.id), plan_press.NoPress.ABSENT)
+                first, _ = list_page.save_action(root, body)
+                assert isinstance(first, list_page.PlanApprovalDelivery)
+                self.assertTrue(first.pending)
+                press = plan_press.read(KEEPER, plan.id)
+                assert isinstance(press, plan_press.OpenPress)
+                with patch.object(module, name, side_effect=broken):
+                    second, _ = list_page.save_action(root, body)
+                assert isinstance(second, list_page.PlanApprovalDelivery)
+                self.assertTrue(second.pending)
+                self.assertEqual(plan_press.read(KEEPER, plan.id), press)
+                _ = the_list.reserve_numbers(KEEPER, 1)
+                third, _ = list_page.save_action(root, body)
+                assert isinstance(third, list_page.PlanApprovalDelivery)
+                self.assertFalse(third.pending)
+                list_page.deliver(third)
+                self.assertIsInstance(plan_press.read(KEEPER, plan.id), plan_press.CompletePress)
+                self.assertEqual([recipient for recipient, _ in attempts], [OWNER.id])
+
     def test_a_failed_producer_notice_stays_pending_and_the_retry_sends_it_once(self) -> None:
         with private_plan() as plan, deliveries() as attempts:
             root = Path.home() / "reviews"

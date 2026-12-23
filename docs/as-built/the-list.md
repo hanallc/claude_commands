@@ -891,6 +891,8 @@ The file holds the request ID, button, revision, results by item number and IDs 
 If an item or the Plan log write fails, the press stays open.
 The server retries the same request after `save.retry_seconds`, even after a restart.
 It skips items with saved results, so a later queue move stays in effect.
+If an attempt fails while its press file has this request, the server keeps the request and repeats it.
+A failure before the press file exists is a normal refusal.
 A repeat of a complete press returns its saved results.
 A new request replaces the previous press. A repeat of a replaced request ends without changes.
 

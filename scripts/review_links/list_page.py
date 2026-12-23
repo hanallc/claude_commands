@@ -5148,8 +5148,16 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if shown is not None and model is list_settings.Model.OLD:
             shown = None
         status = status or change_page.DeliveryStatus(root)
-        delivery = _approve_plan(keeper, identity, fields["revision"][0],
-                                 cast(plan_approval.ApprovalButton, words), request, status, model)
+        try:
+            delivery = _approve_plan(keeper, identity, fields["revision"][0],
+                                     cast(plan_approval.ApprovalButton, words), request, status, model)
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            press = plan_press.read(keeper, identity)
+            if isinstance(press, plan_press.NoPress) or press.request != request:
+                raise
+            # The saved press has work left, so the server must repeat this request.
+            print(f"review-links Plan press {identity}: {error!r}", file=sys.stderr)
+            return PlanApprovalDelivery((), pending=True), None
     elif action == "delete-picture":
         delete_picture_from_sources(root, words, (f"{keeper}/{identity}", *fields.get(PICTURE_DELETE_SOURCE, ())))
         delivery = change_page.NoMessageDelivery()
