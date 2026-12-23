@@ -463,6 +463,13 @@ class QuestionAnswerRefused(question_record.AnswerRefused):
     """The browser can show this refusal to the user."""
 
 
+class QuestionClosed(QuestionAnswerRefused):
+    """The question accepts no answer. A repeat of its saved answer gets the receipt."""
+
+    def __init__(self) -> None:
+        super().__init__("this question is no longer open; refresh the page")
+
+
 class ChangeHandoffRefused(QuestionAnswerRefused):
     """The change cannot accept this action in its current state."""
 
