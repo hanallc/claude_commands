@@ -29,6 +29,7 @@ Set Scheduled with `--state Scheduled --start <zoned ISO time> --do <words>`. Ad
 Say the repeat rule in plain words before saving it. Use `--scope this|following|all` to change or remove a repeat.
 Use `--review <shown id>` or `--review-key <key>` with `link` and `unlink`; both options can repeat and mix.
 Use `--producer <name or staff ID>` with `add` or `update` to assign an item in the List producer's folder.
+Each producer assigns its own item to a different producer. It does not ask the List producer.
 When a producer gets an item in a Rust project, tell it to load `~/.claude/docs/producer/rust_design.md`. Ask it to confirm.
 Items that you add without `--producer` go to the List producer.
 You can use every List command on items in the List producer's folder.

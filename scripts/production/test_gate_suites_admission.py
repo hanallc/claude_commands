@@ -584,7 +584,7 @@ class MergeGateAdmissionTests(unittest.TestCase):
                              ("some memory pressure",))
             self.assertEqual(queue.wait_reasons(snapshot_with_head_cause(replace(result, policy=higher),
                                  higher_pressure)),
-                             ("memory pressure",))
+                             ("memory pressure on natedev",))
 
     def test_scope_probe_timeout_or_missing_command_runs_without_prefix(self) -> None:
         for error in (subprocess.TimeoutExpired("systemd-run", 10), FileNotFoundError("systemd-run")):

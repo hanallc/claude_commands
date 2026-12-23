@@ -40,7 +40,6 @@ from scripts.lib.git_test_support import fixture_git_environment
 
 from scripts.production import merge_checkpoint, showrunners
 from scripts.production import change_review
-from scripts.direct import progress_history
 from scripts.direct.recorder_fixture import invoke_recorder
 from scripts.production.cli_fixture import invoke_cli, process_boundary_for_case
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -112,8 +111,6 @@ def invoke_checkpoint(arguments: list[str], environment: dict[str, str], cwd: Pa
                 return 0
 
             return invoke_cli(fake, main, args, child_environment(env), child_directory(cwd))
-        if script == Path(progress_history.__file__):
-            return invoke_recorder(args, child_environment(env), child_directory(cwd))
         if script == Path(showrunners.__file__):
             return invoke_cli(showrunners, lambda: showrunners.main(args), args, child_environment(env),
                               child_directory(cwd), production_state=True)
