@@ -434,7 +434,7 @@ class HanaGpuLaneEvidence(placement.HanaGpuHostEvidence):
 
 
 def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
-                      request: HanaEvidenceRequest, *, merge_test: bool = False, configuration: conf.ConfigRead | None = None
+                      request: HanaEvidenceRequest, *, configuration: conf.ConfigRead | None = None
                       ) -> placement.FreshHostEvidence:
     """Publish exact adopted claims and retain any unconfirmed GPU cleanup."""
     import time
@@ -449,8 +449,7 @@ def read_gpu_evidence(transport: BoxTransport, key: placement.HostEvidenceKey,
     if isinstance(transport, CargoNextestTransport):
         from scripts.aws_target.cargo_placement import cargo_policy
 
-        policy = cargo_policy(repo, key.command_kind if isinstance(key.command_kind, str) else '', key.command,
-                              merge_test=merge_test)
+        policy = cargo_policy(repo, key.command_kind if isinstance(key.command_kind, str) else '', key.command)
     else:
         kind = key.command_kind if isinstance(key.command_kind, str) else ''
         policy = gpu_step(transport, repo.key if isinstance(repo, eligibility.KnownRepository) else '',
@@ -671,8 +670,7 @@ def run_gpu_assignment(assignment: placement.PlacementAssignment, repo: Path, pa
 
     def check_step() -> tuple[str, ...]:
         if isinstance(transport, CargoNextestTransport):
-            policy = cargo_placement.cargo_policy(identity, kind, command,
-                merge_test=os.environ.get(placement.MERGE_TEST_RUN_ENV) == '1')
+            policy = cargo_placement.cargo_policy(identity, kind, command)
             if isinstance(policy, placement.FixedExclusion):
                 raise ValueError(policy.reason)
             if pin != NO_PIN or daily_limit != COUNTED_IN_DAILY_LIMIT:

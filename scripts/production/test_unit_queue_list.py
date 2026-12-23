@@ -7,15 +7,18 @@ import os
 import tempfile
 import unittest
 from collections.abc import Callable
+from datetime import timedelta
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
 
+from scripts.agents import remote
 from scripts.direct import phase_paths, work_record
 from scripts.lib.showrunner_state import state_root
+from scripts.lint.memory_test_support import write_config_fixture
 from scripts.list_stop import admission
-from scripts.production import list_records, queue_order, staff, the_list, unit_queue, unit_queue_map
-from scripts.production.list_records import ItemMark, ItemState, ListItem, QueueDone
+from scripts.production import list_records, list_settings, queue_order, staff, the_list, unit_queue, unit_queue_map
+from scripts.production.list_records import ItemMark, ItemState, ItemType, ListItem, QueueDone
 from scripts.production.staff_test_support import fixture_list_producer, fixture_member, isolated_staff_file
 from scripts.production.unit_queue_map import MadeItem, NamedItem, NotMoved, QueueRow
 
@@ -93,6 +96,48 @@ class UnitQueueListTests(unittest.TestCase):
         self.assertEqual(self.command("add", "--text", "Review delivery"),
                          ["1. Review delivery (L2)", "2. Review delivery (L3)"])
 
+    def test_task_waits_for_its_turn_in_the_unit_queue(self) -> None:
+        _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "the_list.conf", "late_working_time=23:59\n")
+        list_settings.write_model(list_records.folder(self.keeper), list_settings.Model.NEW)
+        _ = self.command("add", "--text", "Earlier work")
+        _ = self.command("add", "--text", "Task: Check the report")
+        task = self.item(2)
+        self.assertEqual((task.item_type, task.state), (list_records.ItemType.TASK, ItemState.QUEUED))
+        self.assertEqual(queue_order.read(self.owner), ("L1", task.id))
+
+        _ = self.command("done")
+        _ = the_list.update(self.keeper, task.id, {"latest_status": "Report ready."}, source="runner")
+        with patch.object(remote, "local_machine", return_value=staff.OWNER_MACHINE):
+            the_list.fire_scheduled(timedelta(minutes=2))
+        self.assertEqual(self.item(2).state, ItemState.QUEUED)
+        self.assertEqual(queue_order.read(self.owner), (task.id,))
+
+        _ = self.command("done")
+        self.assertEqual(self.item(2).state, ItemState.WORKING)
+        self.assertEqual(queue_order.read(self.owner), ())
+
+        proof = the_list.DeliveryFacts("Checked the report", "Studio", "The totals match.")
+        _ = the_list.deliver(self.keeper, task.id, proof, source="runner")
+        _ = self.command("add", "--text", "Earlier work")
+        _ = self.command("add", "--text", "Task: Publish the report", "--after", task.id)
+        _ = the_list.deliver(self.keeper, task.id, proof, source="runner")
+        self.assertEqual(self.item(4).state, ItemState.QUEUED)
+        self.assertEqual(queue_order.read(self.owner), ("L3", "L4"))
+
+    def test_queue_titles_in_the_new_model(self) -> None:
+        list_settings.write_model(list_records.folder(self.keeper), list_settings.Model.NEW)
+        titles = (("Design the report", ItemType.ENHANCEMENT),
+                  ("Should the page show it?", ItemType.QUESTION),
+                  ("Plan: the page", ItemType.ENHANCEMENT),
+                  ("Investigate the page", ItemType.INVESTIGATION))
+        for number, (title, kind) in enumerate(titles, start=1):
+            with self.subTest(title=title):
+                _ = self.command("add", "--text", title)
+                item = self.item(number)
+                self.assertEqual((item.item_type, item.state), (kind, ItemState.QUEUED))
+                _ = self.command("done")
+                self.assertEqual(self.item(number).state, ItemState.WORKING)
+
     def test_a_long_entry_keeps_its_words_in_the_description(self) -> None:
         words = "Repair the page " + "and its parts " * 40
         _ = self.command("add", "--text", words)
@@ -134,6 +179,11 @@ class UnitQueueListTests(unittest.TestCase):
         _ = staff.set_run(self.other, staff.OpenRun(run))
         _ = self.command("add", "--text", "Waits for page", "--after", "second/page")
         self.assertEqual((the_list.after_numbers(self.item(6)), self.item(6).marks), ((1,), frozenset()))
+
+        _ = the_list.close(self.keeper, "L1", "Done.", source="runner")
+        _ = self.command("add", "--text", "Ready", "--after", "L1")
+        ready = self.item(7)
+        self.assertEqual((the_list.after_numbers(ready), ready.marks, ready.next_step), ((), frozenset(), ""))
 
     def test_a_stop_after_each_write_of_an_add_makes_no_second_item(self) -> None:
         stops = {"row": patch.object(the_list, "add", side_effect=Stopped),

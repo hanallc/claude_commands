@@ -5166,9 +5166,11 @@ class StopResumeTests(unittest.TestCase):
                   patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation(kind, (123,)))):
                 self.kill.reset_mock()
                 self.clock.elapsed = 0
-                result = stop_resume.stop(identity)
+                targets: list[staff.SessionProcessGeneration] = []
+                result = stop_resume.stop(identity, on_target=targets.append)
                 self.assertIsInstance(result, stop_resume.StopFailed)
                 self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+                self.assertEqual(targets, [staff.SessionProcessGeneration(123, "generation-1")])
 
     def test_stop_refuses_launch_evidence_even_when_a_caller_says_live(self) -> None:
         identity = self.entry["session_id"]
@@ -5802,8 +5804,17 @@ class StopResumeTests(unittest.TestCase):
 
             peer.foreground[selected] = (identity, "codex", launch.home.path)
             peer.started.append(member.id)
+            result = client.result
+
+            def pane_result(*arguments: str, deadline: float = math.inf) -> dict[str, object]:
+                if arguments == ("agent", "get", selected):
+                    return {"agent": {"agent_status": "idle"}}
+                return result(*arguments, deadline=deadline)
+
             with (patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("codex",))),
                   patch.object(client, "foreground_launch", side_effect=foreground),
+                  patch.object(client, "result", side_effect=pane_result),
+                  patch.object(client, "_visible_screen", return_value="› Ask Codex to do anything"),
                   patch.object(client, "prompt_terminal", side_effect=prompt),
                   patch.object(client, "native_session", return_value=identity),
                   patch.object(client, "wait_turn_end"),
@@ -6221,7 +6232,7 @@ class StopResumeTests(unittest.TestCase):
                 self.assertIn(rejection_reasons[failure], result.reason)
             self.assertEqual(switch(), result)
         attempt = ["start", "stop destination"] if rejected_profile else ["start" if closes_pane else "refuse"]
-        self.assertEqual(events, ["publish", "verify", "stop", *attempt, "resume", "restore", "accept"])
+        self.assertEqual(events, ["publish", "verify", "stop", *attempt, "restore", "resume", "accept"])
         self.assertEqual(staff.by_id(member.id), result.member)
         self.assertIs(moves.read_member_move_claims(member.id).admitted, moves.NoAdmittedMemberMove.NONE)
         if failure == "account-mismatch":

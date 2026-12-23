@@ -2522,6 +2522,12 @@ def first_turn_session(client: herdr.Herdr, pane: str, terminal: str) -> str:
     settings = conf.read("direct")
     deadline = time.monotonic() + settings.number("worker_first_turn_seconds")
     with operation_deadline.within(deadline):
+        ready = client.wait_for_prompt_input(pane, int(operation_deadline.remaining() * 1000), codex=True)
+        if isinstance(ready, herdr.PromptInputTimedOut):
+            screen = ready.screen if isinstance(ready.screen, str) else "Herdr could not read the screen."
+            command = shlex.join(client.argv("pane", "list"))
+            raise herdr_types.HerdrFailure(
+                f"The Codex start screen has no empty input line. Run `{command}` to see the open panes.\n{screen}")
         client.prompt_terminal(pane, terminal, settings.text("worker_first_turn_text"))
         return wait_first_turn(client, pane, deadline)
 

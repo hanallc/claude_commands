@@ -90,7 +90,7 @@ class MergeGateCheckpointTests(MergeGateCheckpointFixture):
         rows = {f"| C8 | The grid fades gently | {day} · {merged} | not yet | Run `hana` in a natedev terminal. You see: The grid lines fade out farther away | {production} | {producer} | 012345abcdef | L2 |" for day in days}
         self.assertRegex(written, r"^\| C8 \| [^|]+ \| \d{4}-\d\d-\d\d \d\d:\d\d · ")
         self.assertIn(re.sub(r" \d\d:\d\d · ", " · ", written, count=1), rows)
-        self.assertIn(f"Change review: {written}", result.stdout)
+        self.assertIn("1 change(s) added to their items before main moved", result.stdout)
         self.assertNotIn("drift", result.stderr)
         self.assertEqual(self.git(self.checkout, "status", "--porcelain"), "")
         for explicit_checkout in (True, False):
@@ -137,7 +137,9 @@ class MergeGateCheckpointTests(MergeGateCheckpointFixture):
                                             + "Change-Review: The sky dims | Run `hana` in a natedev terminal | The sky turns darker | image 012345abcdef")
         result = self.run_gate("--promote", checkpoint=checkpoint, callers_production=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn(f"Change review: 2 row(s) added to {review}: C8–C9", result.stdout)
+        # The first line fills the entry before the push; the second line gets its row after the push.
+        self.assertIn("1 change(s) added to their items before main moved", result.stdout)
+        self.assertIn(f"Change review: 1 row(s) added to {review}: C9", result.stdout)
         self.assertEqual([line.split(" | ")[1] for line in review.read_text(encoding="utf-8").splitlines()[-2:]],
                          ["The grid fades gently", "The sky dims"])
         self.assertEqual([row[change_review.PRODUCER] for row in change_review.pending(review)

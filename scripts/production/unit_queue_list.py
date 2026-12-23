@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from scripts.direct import phase_paths, plan_history, work_record
 from scripts.lib import conf
 from scripts.production import item_refs, list_records, queue_order, staff, the_list, unit_queue_map, waits_on
-from scripts.production.list_records import ItemDependency, ItemMark, ItemState
+from scripts.production.list_records import ItemDependency, ItemState, ItemType
 from scripts.production.unit_queue_map import MadeItem, NamedItem, NotMoved, QueueRow
 
 _ITEM_WORDS = re.compile(r"(?:list|item)\s+([1-9][0-9]*)\b", re.IGNORECASE)
@@ -120,17 +120,18 @@ class ListQueue:
     def _make_item(self, row: QueueRow, number: int, wait: AfterWork) -> None:
         limit = conf.read_or_repository("the_list", missing_keys_from_repository=True).whole("max_chars.title")
         title = row.words if len(row.words) <= limit else row.words[:limit - 1].rstrip() + "…"
+        kind = the_list.likely_type(title)
+        # Only nate can request a Proposal. The unit requests its own queue work.
         changes: the_list.ItemChanges = {
+            "item_type": ItemType.ENHANCEMENT if kind is ItemType.PROPOSAL else kind,
             "state": ItemState.QUEUED, "producer": self.route.producer, "unit": self.route.unit,
             # The place of the item in the queue and this link hold it. A Blocked mark would start it with no owner.
             "blocked_by": tuple(ItemDependency(before, the_list.AFTER_CONDITION) for before in wait.items)}
         if title != row.words:
             changes["description"] = row.words
-        if wait.words:
-            changes["marks"] = frozenset({ItemMark.BLOCKED})
-            changes["next_step"] = wait.words
+        changes.update(the_list.wait_for_words(wait.words))
         _ = the_list.add(self.route.keeper, title, owner=self.owner.id, source=self.source, changes=changes,
-                         number=the_list.ReservedNumber(number), requested_by=self.owner.id)
+                         number=the_list.ReservedNumber(number), requested_by=self.owner.id, from_unit_queue=True)
 
     def _place(self, identity: str) -> None:
         """Put the item after the other Queued items of the owner, when it has no place."""
@@ -141,7 +142,7 @@ class ListQueue:
                 queue_order.write(self.owner.id, queue_order.placed(order, identity, top=False))
 
     def after_work(self, reference: str) -> AfterWork:
-        """Find the items that carry the named work. Work on main holds nothing."""
+        """Return open items or words for work without an item. Work on main and finished items cause no wait."""
         if not reference:
             return AfterWork()
         if item_refs.LIST_ITEM.fullmatch(reference.upper()):
@@ -158,8 +159,11 @@ class ListQueue:
                 identities = item_refs.named_work_items((message,), message.splitlines()[:1])
             else:
                 identities = _phase_items(reference, members)
-        items = tuple(sorted(int(identity[1:]) for identity in identities if self._exists(int(identity[1:]))))
-        return AfterWork(items) if items else AfterWork(words=f"After {reference}")
+        items = [list_records.load(self.route.keeper, identity) for identity in identities
+                 if self._exists(int(identity[1:]))]
+        if not items:
+            return AfterWork(words=f"After {reference}")
+        return AfterWork(tuple(sorted(item.number for item in items if not the_list.before_done(item))))
 
 
 def _pending(row: QueueRow) -> bool:
