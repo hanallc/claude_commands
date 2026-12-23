@@ -269,6 +269,8 @@ class SavedSessionGit:
     tracked: set[Path] = field(default_factory=set)
     markers: set[Path] = field(default_factory=set)
     metadata_dirs: set[Path] = field(default_factory=set)
+    # The lock, lease and busy files of free copies. The sweep holds the locks before it checks the work of a copy.
+    copy_files: set[Path] = field(default_factory=set)
 
     def add(self, directory: Path, saved: SavedRepoFiles) -> None:
         self.tracked.update(saved.tracked)
@@ -276,7 +278,9 @@ class SavedSessionGit:
         self.metadata_dirs.update((saved.checkout.git_dir, saved.checkout.common_dir))
 
     def exempts(self, path: Path, *, cached: bool) -> bool:
-        """Exempt only tracked files, Git markers and the listed Git metadata."""
+        """Exempt only tracked files, Git markers, the files of held copy locks and the listed Git metadata."""
+        if path in self.copy_files:
+            return True
         for directory in path.parents:
             if directory not in self.metadata_dirs:
                 continue
@@ -287,12 +291,13 @@ class SavedSessionGit:
         return cached or path in self.tracked or path in self.markers
 
 
-def free_copy_files(directory: SessionDirectory, git: SavedSessionGit, held: ExitStack) -> frozenset[str]:
-    """The lock and the lease file that the copy tool wrote beside each saved copy. The stack holds each lock."""
-    names: set[str] = set()
+def free_copy_files(directory: SessionDirectory, held: ExitStack) -> frozenset[Path]:
+    """The lock and the lease file that the copy tool wrote beside each copy. The stack holds each lock."""
+    files: set[Path] = set()
     for name, info in directory.entries.items():
         copy = directory.path / name.removesuffix(".lock")
-        if copy.name == name or copy / GIT not in git.markers:
+        folder = directory.entries.get(copy.name)
+        if copy.name == name or folder is None or not stat.S_ISDIR(folder.st_mode) or not os.path.lexists(copy / GIT):
             continue
         if not build_folder_lock.is_marked_lock(name, directory.descriptor, info):
             continue
@@ -303,20 +308,23 @@ def free_copy_files(directory: SessionDirectory, git: SavedSessionGit, held: Exi
             _ = build_folders.gate_folder_lease_fields(copy, copy.parent)
         except (OSError, ValueError):
             continue
-        names.update(lease.sidecar_identities())
-    return frozenset(names)
+        files.update(directory.path / file for file in lease.sidecar_identities())
+    return frozenset(files)
 
 
-def recorded_copy_files(directory: SessionDirectory, git: SavedSessionGit, held: ExitStack) -> tuple[str, ...]:
-    """The record files that the copy tool wrote in a saved copy, when its records agree.
+def free_busy_file(copy: Path, held: ExitStack) -> frozenset[Path]:
+    """The empty lock file in the Git folder of a copy that nobody uses. The stack holds that lock."""
+    mark = copy / GIT / scratch.BUSY
+    try:
+        before = mark.lstat()
+        free = stat.S_ISREG(before.st_mode) and held.enter_context(scratch.busy_locks(copy, create=False))
+        return frozenset((mark,)) if free and mark.lstat().st_size == 0 else frozenset()
+    except (FileNotFoundError, NotADirectoryError):
+        return frozenset()
 
-    The Git folder of the copy holds the empty lock file of its user. The stack holds that lock.
-    """
-    if directory.path in git.markers:
-        mark = directory.entries.get(scratch.BUSY)
-        free = (mark is not None and stat.S_ISREG(mark.st_mode) and mark.st_size == 0
-                and held.enter_context(scratch.busy_locks(directory.path.parent, create=False)))
-        return (scratch.BUSY,) if free else ()
+
+def recorded_copy_files(directory: SessionDirectory, git: SavedSessionGit) -> tuple[str, ...]:
+    """The record files that the copy tool wrote in a saved copy, when its records agree."""
     if directory.path / GIT not in git.markers:
         return ()
     record = copy_record.read_record(directory.path / copy_record.RECORD)
@@ -327,7 +335,7 @@ def loose_file_reason(path: Path) -> str:
     return f"{SessionKeepReason.LOOSE_FILE.value} ({removal_guard.single_line(str(path))})"
 
 
-def folder_size_or_loose_file(folder: Path, git: SavedSessionGit, held: ExitStack) -> str | int:
+def folder_size_or_loose_file(folder: Path, git: SavedSessionGit) -> str | int:
     seen: set[tuple[int, int]] = set()
     caches: set[Path] = set()
     total = 0
@@ -343,11 +351,11 @@ def folder_size_or_loose_file(folder: Path, git: SavedSessionGit, held: ExitStac
                 cached = not repository
             if cached:
                 caches.add(path)
-            copy_files = free_copy_files(directory, git, held).union(recorded_copy_files(directory, git, held))
+            records = recorded_copy_files(directory, git)
             for name, info in directory.entries.items():
                 if stat.S_ISDIR(info.st_mode):
                     continue
-                if (stat.S_ISREG(info.st_mode) and name not in copy_files
+                if (stat.S_ISREG(info.st_mode) and name not in records
                         and not git.exempts(path / name, cached=cached)):
                     return loose_file_reason(path / name)
                 identity = info.st_dev, info.st_ino
@@ -358,7 +366,7 @@ def folder_size_or_loose_file(folder: Path, git: SavedSessionGit, held: ExitStac
 
 
 def ended_folder_contents(folder: Path, held: ExitStack, *, bare_only: bool = False) -> str | int:
-    """Check for bare repositories. For session storage, also apply rules 6 and 7. The stack holds the lock of each copy."""
+    """Check for bare repositories. For session storage, also apply rules 6 and 7. The stack takes the locks of a copy before the check of its work."""
     git = SavedSessionGit()
     possible_bare: list[Path] = []
     has_entries = False
@@ -368,6 +376,8 @@ def ended_folder_contents(folder: Path, held: ExitStack, *, bare_only: bool = Fa
             for directory in directories:
                 here, entries = directory.path, directory.entries
                 has_entries |= any(not stat.S_ISDIR(entry.st_mode) for entry in entries.values())
+                if not bare_only:
+                    git.copy_files.update(free_copy_files(directory, held))
                 if GIT in entries:
                     mode = entries[GIT].st_mode
                     if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
@@ -376,6 +386,7 @@ def ended_folder_contents(folder: Path, held: ExitStack, *, bare_only: bool = Fa
                         checkout = git_files.at(here, on_link=refuse_git_link)
                         git.metadata_dirs.update((checkout.git_dir, checkout.common_dir))
                     else:
+                        git.copy_files.update(free_busy_file(here, held))
                         saved = saved_repo_files(here, folder)
                         if isinstance(saved, tmp_sweep.GitWork):
                             return f"{SessionKeepReason.GIT_WORK.value} ({here})"
@@ -385,7 +396,7 @@ def ended_folder_contents(folder: Path, held: ExitStack, *, bare_only: bool = Fa
         for here in possible_bare:
             if here not in git.metadata_dirs:
                 return f"{SessionKeepReason.GIT_WORK.value} (a bare repository at {here})"
-        return folder_size_or_loose_file(folder, git, held) if has_entries and not bare_only else 0
+        return folder_size_or_loose_file(folder, git) if has_entries and not bare_only else 0
     except (OSError, RecursionError, git_files.GitFilesError):
         return tmp_sweep.UNREADABLE
 

@@ -495,19 +495,6 @@ class EndedFolderTests(unittest.TestCase):
         with self.held_copy() as copy:
             self.assert_copy_files_keep(copy)
 
-    def test_the_removal_holds_the_copy_lock_after_the_file_check(self) -> None:
-        with self.held_copy() as copy:
-            pass
-        states: list[str] = []
-
-        def read_lock(_folder: Path) -> str:
-            states.append(build_folder_lock.probe(copy, copy.parent, lambda: build_folder_lock.NO_WAIT))
-            return ""
-
-        with mock.patch.object(scratch, "borrower_reason", side_effect=read_lock):
-            self.assertIsInstance(self.remove(), session_sweep.Removed)
-        self.assertEqual(states, ["held"])
-
     def test_the_lock_and_lease_files_of_an_unsaved_copy_keep_the_folder(self) -> None:
         with self.held_copy() as copy:
             shutil.rmtree(copy / ".git")
@@ -573,18 +560,28 @@ class EndedFolderTests(unittest.TestCase):
         self.assertEqual(self.remove(), kept)
         self.assertTrue(busy.is_file())
 
-    def test_the_removal_holds_the_busy_file_after_the_file_check(self) -> None:
+    def test_the_removal_holds_both_locks_from_the_check_of_the_work_to_the_end(self) -> None:
+        """A process that gets a lock after the check of the work could add work that the removal then loses."""
         copy = self.recorded_copy()
-        states: list[bool] = []
+        states: list[tuple[str, bool]] = []
+        check, remove = session_sweep.saved_repo_files, removal_guard.remove_session_folder
 
-        def read_lock(_folder: Path) -> str:
+        def read_locks() -> None:
             with scratch.busy_locks(copy, create=False) as free:
-                states.append(free)
-            return ""
+                states.append((build_folder_lock.probe(copy, copy.parent, lambda: build_folder_lock.NO_WAIT), free))
 
-        with mock.patch.object(scratch, "borrower_reason", side_effect=read_lock):
+        def checked_work(repo: Path, folder: Path) -> session_sweep.SavedRepoFiles | tmp_sweep.GitWork:
+            read_locks()
+            return check(repo, folder)
+
+        def removed(checked: removal_guard.CheckedEntry) -> None:
+            read_locks()
+            remove(checked)
+
+        with (mock.patch.object(session_sweep, "saved_repo_files", side_effect=checked_work),
+              mock.patch.object(removal_guard, "remove_session_folder", side_effect=removed)):
             self.assertIsInstance(self.remove(), session_sweep.Removed)
-        self.assertEqual(states, [False])
+        self.assertEqual(states, [("held", False)] * 2)
 
     def test_another_file_in_a_recorded_copy_keeps_the_folder(self) -> None:
         copy = self.recorded_copy()
