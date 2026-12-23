@@ -51,7 +51,7 @@ The sender can address that session with `--machine` or its session ID.
 A name that is a former name of two rows, or of no row, keeps the usual result of a missing or failed lookup.
 With `--machine`, the named machine does the lookup.
 A kept message uses the staff ID, so a rename does not change its recipient.
-If an older kept message has only a former name, Send keeps it for a retry and gives the new name in the reason.
+Send saves no queue row for a name without a staff row.
 
 ### Shared ad hoc reviews
 
