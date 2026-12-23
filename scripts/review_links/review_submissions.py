@@ -1633,9 +1633,25 @@ class PendingInitialDelivery:
     evidence_origin: str
 
 
-def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False) -> Iterator[PendingInitialDelivery]:
+def initial_marker(address: SubmissionAddress) -> Path:
+    return first_message_marker(address.request_id)
+
+
+def first_message_marker(request_id: str) -> Path:
+    return _request_folder(request_id) / "first-message.json"
+
+
+def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lambda: False,
+                               paths: Iterable[Path] | None = None,
+                               failed: Callable[[Path, Exception], None] | None = None) -> Iterator[PendingInitialDelivery]:
     """Read the first messages that have no durable claim yet."""
-    for path in _attachment_root(root).glob("*/first-message.json"):
+    if paths is None:
+        try:
+            folders = tuple(_attachment_root(root).iterdir())
+        except FileNotFoundError:
+            return
+        paths = (folder / "first-message.json" for folder in folders if folder.is_dir())
+    for path in paths:
         if stopping():
             return
         try:
@@ -1650,7 +1666,10 @@ def pending_initial_deliveries(root: Path, *, stopping: Callable[[], bool] = lam
         except FileNotFoundError:
             continue
         except (OSError, ValueError, KeyError, TypeError) as error:
-            print(f"Review first message {path}: {error}", file=sys.stderr)
+            if failed is None:
+                print(f"Review first message {path}: {error}", file=sys.stderr)
+            else:
+                failed(path, error)
 
 
 def clear_initial_delivery(address: SubmissionAddress) -> None:

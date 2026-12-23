@@ -2991,6 +2991,24 @@ const until=async(test,message)=>{
                     self.assertEqual(first.result(timeout=TEST_HANG_GUARD_SECS)[0], 400)
                     saved.assert_called_once()
 
+    def test_a_stored_form_repeats_only_with_a_checked_or_valid_token(self) -> None:
+        headers = {"Content-Type": "application/x-www-form-urlencoded", "Host": f"127.0.0.1:{self.port}",
+                   "Origin": f"http://127.0.0.1:{self.port}"}
+        for path, fields, module, save in (
+                (for_you_page.CLEAR_PATH, {"card": "release-go"}, for_you, "clear_card"),
+                (console_tune.PAGE_PATH, {"page": "aws", "key": "daily_limit", "value": "20"}, console_tune, "save")):
+            for token, checked in (("wrong", False), ("wrong", True), (self.server.new_item_token, False)):
+                with (self.subTest(path=path, token=token, checked=checked),
+                      patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+                      patch.object(for_you, "validate_clear_id"),
+                      patch.object(module, save, side_effect=ValueError("The save ended.")) as saved):
+                    held = self.server.send_holds.hold(path, headers, urlencode({**fields, "token": token}).encode(), 0,
+                                                       token_checked=checked)["hold"]
+                    result = self.server.send_holds.result(held, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(result, send_hold.HeldResponse), result
+                    refused = token == "wrong" and not checked
+                    self.assertEqual((result.status, saved.call_count), (403, 0) if refused else (400, 1), result.body)
+
     def test_for_you_review_index_updates_after_a_list_handoff(self) -> None:
         case = self.review_fixture(changes=1)
         keeper = case.prepare_list_handoff('C1')
