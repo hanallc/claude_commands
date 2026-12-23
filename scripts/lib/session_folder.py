@@ -26,6 +26,7 @@ import fcntl
 import json
 import math
 import os
+import pwd
 import re
 import sys
 import time
@@ -140,6 +141,26 @@ def in_session_folder(path: Path) -> bool:
 def is_unit_folder(path: Path) -> bool:
     """Check whether the path is the run folder of a unit that has no run level."""
     return path.name == UNIT and path.parent.parent == session_root()
+
+
+def live_run(path: Path) -> Path | None:
+    """The live run folder that holds the path. The temporary folder of a run is not a part of it.
+
+    The repository configuration gives the root, so the private session root of a test does not change the answer.
+    """
+    settings = conf.repository_root() / "config/build_folders.conf"
+    if not settings.is_file():
+        return None
+    configured = conf.read(settings).text("roots.session")
+    if configured.startswith("~/"):
+        configured = pwd.getpwuid(os.getuid()).pw_dir + configured[1:]
+    root = Path(configured).resolve()
+    resolved = path.resolve()
+    parts = resolved.relative_to(root).parts if resolved.is_relative_to(root) else ()
+    length = {UNIT: 2, RUN: 3}.get(parts[1], 0) if len(parts) > 1 else 0
+    if not length or len(parts) < length or parts[length:length + 1] == (TEMP,):
+        return None
+    return root.joinpath(*parts[:length])
 
 
 def former_root() -> Path:
