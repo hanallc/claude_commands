@@ -18,7 +18,7 @@ from scripts.lib import conf
 from scripts.production import change_review, list_exchange, list_records, queue_order, staff, the_list, update_registration
 from scripts.review_links import (
     answer_sources, change_browser, change_page, console, console_tune, for_you, for_you_page, go_ledger, image_store, images,
-    list_page, list_question_delivery, moved_saves, new_item, org_chart, question_record, review_actions, review_events, review_items, review_link, review_page,
+    list_page, list_question_delivery, machines_page, moved_saves, new_item, org_chart, question_record, review_actions, review_events, review_items, review_link, review_page,
     review_submissions, send_hold, serve, studio_page, unapplied_saves,
 )
 from scripts.review_links.send_hold import Done as Done, NotDone as NotDone, Partly as Partly, Receipt as Receipt
@@ -645,8 +645,14 @@ def _clear(card: str) -> Receipt:
 
 def _setting(fields: dict[str, str]) -> Receipt:
     page, key, value = fields["page"], fields["key"], fields["value"]
-    if page == console_tune.BUILDS_PAGE:
-        live = console_tune.build_setting_value(conf.read(limits_view.LANE_SETTINGS_DOCUMENT), key)
+    if page == machines_page.PAGE and not key.startswith(("lanes.", "switch.")):
+        applied = machines_page.save_applied(key, value, machines_page.state_directory())
+        return Done({"state": "saved", "live_value": None}) if applied else NotDone()
+    if page in console_tune.LanePage:
+        registry = conf.read(limits_view.LANE_SETTINGS_DOCUMENT)
+        if page == machines_page.PAGE and key.startswith("switch."):
+            key = f"enabled.{machines_page.switch_targets(registry)[key.removeprefix('switch.')]}"
+        live = console_tune.build_setting_value(registry, key, console_tune.LanePage(page))
         expected = console_tune.build_value_reader(key)(value)
     else:
         setting = console_tune.SETTINGS.get((page, key))

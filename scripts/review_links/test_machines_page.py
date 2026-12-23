@@ -25,7 +25,7 @@ from uuid import uuid4
 from scripts.aws_target import instance_catalog, ledger, machines
 from scripts.lib import conf, waiting_rows
 from scripts.production import list_records, staff, the_list
-from scripts.review_links import console_tune, for_you, machines_page, new_item, send_hold, serve
+from scripts.review_links import console_tune, for_you, machines_page, new_item, save_receipts, send_hold, serve
 
 MERGE = machines_page.ListName.MACHINES
 HANA_GPU = machines_page.ListName.TEST_MACHINES
@@ -756,6 +756,42 @@ global.requestSettingSave = fields => {
         self.assertIn('aria-label="mac-linux" disabled data-switch="local.mac-linux"', body)
         refused_switch = machines_page.switch_save('local.mac-linux', 'off', 'on')
         self.assertIsInstance(refused_switch.result, console_tune.Refused)
+
+    def test_a_restart_during_a_save_finds_each_applied_setting(self) -> None:
+        folder = self.fixture()
+        self.enterContext(mock.patch.dict('os.environ', {'REVIEW_LINKS_ROOT': str(folder)}))
+        _ = self.enterContext(mock.patch.object(machines_page, 'state_directory', return_value=folder))
+        registry, gate = folder / 'build_targets.conf', folder / 'cloud_gate.conf'
+
+        def receipt(key: str, value: str, shown: str) -> send_hold.Receipt:
+            fields = {'page': 'machines', 'key': key, 'value': value} | ({'shown_value': shown} if shown else {})
+            return save_receipts.check(console_tune.PAGE_PATH, {}, urlencode(fields).encode(), '')
+
+        for key, value, shown, path, before, after, live in (
+            ('lanes.natedev.hana', '5', '6', registry, 'lanes.natedev.hana=6', 'lanes.natedev.hana=5', '5'),
+            ('lanes.cargo-aws.cargo-liner', '3', '4', registry, 'cargo-liner=4', 'cargo-liner=3', '3'),
+            ('switch.local.natedev', 'off', 'on', registry, 'enabled.natedev=on', 'enabled.natedev=off', 'off'),
+            ('cap.hana-gpu.hana', '0.4', '', registry, 'cap.hana-gpu.hana=0.32', 'cap.hana-gpu.hana=0.40', None),
+            ('cap.trial', '1.2', '', gate, 'cap.trial=1.00', 'cap.trial=1.2', None),
+            ('off.machines', 'c7a.4xlarge', '', gate, 'c7a.4xlarge cpu 16', 'c7a.4xlarge cpu 16 off', None),
+            ('on.test_machines', 'g6.2xlarge', '', gate, 'g6.2xlarge gpu 11 off', 'g6.2xlarge gpu 11', None),
+            ('remove.machines', 'c7a.2xlarge', '', gate, ', c7a.2xlarge cpu 8', '', None),
+            ('add.machines', 'm7a.2xlarge', '', gate, '\nmachines=', '\nmachines=m7a.2xlarge cpu 8 off, ', None),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(receipt(key, value, shown), send_hold.NotDone())
+                text = path.read_text()
+                self.assertEqual(text.count(before), 1)
+                _ = path.write_text(text.replace(before, after))
+                self.assertEqual(receipt(key, value, shown), send_hold.Done({'state': 'saved', 'live_value': live}))
+
+        # An addition with no grant also needs its deploy Task.
+        _ = gate.write_text(gate.read_text().replace('\nmachines=', '\nmachines=c7a.2xlarge cpu 8 off, '))
+        self.assertEqual(receipt('add.machines', 'c7a.2xlarge', ''), send_hold.NotDone())
+        _ = (folder / machines_page.DEPLOY_ITEMS).write_text(json.dumps({'c7a.2xlarge': {'draft': 'saved', 'number': 170}}))
+        for opened, expected in ((0, send_hold.NotDone()), (170, send_hold.Done({'state': 'saved', 'live_value': None}))):
+            with self.subTest(open_task=opened), mock.patch.object(machines_page, '_open_task', return_value=opened):
+                self.assertEqual(receipt('add.machines', 'c7a.2xlarge', ''), expected)
 
     def test_local_columns_and_switches_follow_renamed_targets(self) -> None:
         folder = self.fixture()

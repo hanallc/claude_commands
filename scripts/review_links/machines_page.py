@@ -333,15 +333,23 @@ def ensure_deploy_task(directory: Path, name: str) -> int:
     return number
 
 
+def switch_targets(registry: conf.ConfigRead) -> dict[str, str]:
+    """Map each switch on the page to its target."""
+    return {**{switch_id(SwitchGroup.AWS, aws_switch_name(row.switch)): row.switch for row in usages(registry)},
+            **{switch_id(SwitchGroup.LOCAL, switch.target): switch.target
+               for switch in local_switches(registry).values()}}
+
+
 def switch_save(key: str, value: str, shown: str) -> console_tune.TuneOutcome:
-    registry = conf.read(REGISTRY)
-    targets = {switch_id(SwitchGroup.AWS, aws_switch_name(row.switch)): row.switch for row in usages(registry)}
-    targets.update({switch_id(SwitchGroup.LOCAL, switch.target): switch.target
-                    for switch in local_switches(registry).values()})
+    targets = switch_targets(conf.read(REGISTRY))
     if key not in targets:
         reason = 'This setting has no switch.'
         return console_tune.TuneOutcome(console_tune.Refused(reason), conf.UnavailableValue(reason))
     return console_tune.save(PAGE, f'enabled.{targets[key]}', value, shown_value=shown)
+
+
+def cap_document(key: str) -> str:
+    return 'cloud_gate' if key == 'trial' else REGISTRY
 
 
 def cap_save(key: str, value: str) -> SaveResult:
@@ -352,8 +360,7 @@ def cap_save(key: str, value: str) -> SaveResult:
     if len(value) > 64 or not console_tune.DECIMAL_VALUE.fullmatch(value):
         return console_tune.Refused('Enter a decimal price cap.')
     number = conf.decimal(value)
-    document = 'cloud_gate' if key == 'trial' else REGISTRY
-    return console_tune.publish_machine_setting(document, f'cap.{key}', f'{number:f}',
+    return console_tune.publish_machine_setting(cap_document(key), f'cap.{key}', f'{number:f}',
                                                 f'Set the {caps[key]} cap to {number:f} USD per hour')
 
 
@@ -448,6 +455,26 @@ def save(key: str, value: str, directory: Path) -> SaveResult:
             return console_tune.Refused('This Machines action is unavailable.')
     except (OSError, ValueError, new_item.ServerUnavailable) as error:
         return console_tune.SaveFailed(str(error))
+
+
+def save_applied(key: str, value: str, directory: Path) -> bool:
+    """Tell if the live settings hold the result of a price cap or list action."""
+    action, _, setting = key.partition('.')
+    if action == 'cap':
+        return conf.decimal(conf.read(cap_document(setting)).text(key)) == conf.decimal(value)
+    listed = ListName(setting)
+    row = next((row for row in read_machine_lists()[listed] if row.name == value), None)
+    match action:
+        case 'add':
+            # An addition is complete when the machine has its grant or its open deploy Task.
+            return row is not None and (value in assigned_grants(directory)[listed.required_grant()]
+                                        or _open_task(TaskNumber(deploy_items(directory).get(value, DeployItem('')).number)) > 0)
+        case 'remove':
+            return row is None
+        case 'on' | 'off':
+            return row is not None and row.enabled == (action == 'on')
+        case _:
+            return False
 
 
 def money(quote: SpotQuote) -> str:
