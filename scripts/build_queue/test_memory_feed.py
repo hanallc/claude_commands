@@ -206,6 +206,19 @@ class MemoryFeedTests(MemoryFeedFixture):
             _ = reports.current(scheduled=False)
             self.assertEqual(read.call_count, 4)
 
+    def test_report_reads_the_older_index_until_the_new_one_is_complete(self) -> None:
+        path = index.index_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as writer, writer:
+            writer.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)").close()
+            writer.execute("INSERT INTO meta VALUES ('updated_at', '100')").close()
+        changed = {"fixture_rows": ([("src", "TEXT", "source")], "", "fixture")}
+        with mock.patch.dict(index.TABLES, changed), closing(memory_feed.ReportRefresh(7)) as reports:
+            first, _ = reports.current(scheduled=True)
+            self.assertIn('"top":', first)
+            self.assertEqual(reports.current(scheduled=False), (first, False))
+            self.assertFalse(index.index_path().exists())
+
     def test_outside_queue_counts_only_the_live_command_below_the_launcher(self) -> None:
         owners = memory_feed.FeedStaff(write_outside_queue_fixture(self.root))
         set_outside_launcher(self.root)

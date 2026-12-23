@@ -458,7 +458,7 @@ def main(args: list[str]) -> int:
     if window is None:
         return 2
     now, hours = window[1:]
-    _ = index.update()
+    _ = index.refresh()
     connection = index.read_only()
     try:
         print(mac_report(connection, now, hours))

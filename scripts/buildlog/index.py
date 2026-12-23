@@ -2,12 +2,14 @@
 
 Each schema has a derived index file. The JSON lines are the permanent record.
 `buildlog reindex` rebuilds the current schema from those lines.
-Each query updates the index with complete rows after its saved file offsets.
+Each query updates a present index with complete rows after its saved file offsets.
 File marks detect replacement or truncation and force a new read from the start.
 
 An exclusive flock on <root>/index.lock permits one updater at a time.
 BEGIN IMMEDIATE and a busy timeout protect index transactions.
 A missing index is built in a staging file under its own lock, then moved in complete.
+On natedev only `buildlog hourly` and `buildlog reindex` build it. Until then, readers use the
+newest older complete index.
 """
 
 from __future__ import annotations
@@ -18,6 +20,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import closing, contextmanager
@@ -660,10 +663,6 @@ def index_path_in(root: Path) -> Path:
     return root / f"{INDEX_PREFIX}-{digest}{INDEX_SUFFIX}"
 
 
-def read_only_uri(root: Path) -> str:
-    return read_only_path_uri(index_path_in(root))
-
-
 def read_only_path_uri(path: Path) -> str:
     """Return a read-only SQLite URI for the selected index."""
     return f"file:{quote(str(path))}?mode=ro"
@@ -675,12 +674,17 @@ class NoCompleteGateIndex:
 
 
 def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
-    """Prefer the current index, then the newest complete compatible index."""
+    """Prefer the current index, then the newest complete index with these gate tables."""
     expected = {statement.split()[2]: {statement} for statement in schema_statements()
                 if statement.startswith("CREATE TABLE ") and statement.split()[2] in GATE_TABLES}
     # Timing reports can use the previous schema during the rebuild.
     modules_sql, = expected["gate_modules"]
     expected["gate_modules"].add(modules_sql.replace(", used_reads_set INTEGER", ""))
+    return _complete_index_in(root, expected)
+
+
+def _complete_index_in(root: Path, expected: Mapping[str, set[str]]) -> Path | NoCompleteGateIndex:
+    """Prefer the current index, then the newest complete one. Each expected table must have one of its SQL forms."""
     current = index_path_in(root)
     candidates: list[tuple[float, Path]] = []
     read_wait = conf.read("buildlog").number("index_read_wait_seconds")
@@ -705,6 +709,26 @@ def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
         except (sqlite3.Error, ValueError):
             continue
     return max(candidates)[1] if candidates else NoCompleteGateIndex()
+
+
+class IndexNotReady(sqlite3.OperationalError):
+    """No complete index can answer a reader."""
+
+    def __init__(self) -> None:
+        super().__init__("The build log index is not ready. The hourly service makes it.")
+
+
+def read_path_in(root: Path) -> Path:
+    """Return the current index. While it is missing, return the newest older complete index, if one exists."""
+    current = index_path_in(root)
+    if current.exists():
+        return current
+    older = _complete_index_in(root, {})
+    return current if isinstance(older, NoCompleteGateIndex) else older
+
+
+def read_only_uri(root: Path) -> str:
+    return read_only_path_uri(read_path_in(root))
 
 
 @contextmanager
@@ -778,8 +802,18 @@ def _restore_indexes(connection: sqlite3.Connection, statements: Sequence[str]) 
             connection.execute(statement).close()
 
 
-def open_for_update(path: Path) -> sqlite3.Connection:
-    """Open the schema, rebuild invalid tables, and restore missing indexes."""
+def _set_journal(connection: sqlite3.Connection, wanted: str) -> None:
+    mode = cast(tuple[str], connection.execute(f"PRAGMA journal_mode = {wanted}").fetchone())[0]
+    if mode != wanted:
+        connection.close()
+        raise sqlite3.OperationalError(f"Cannot set the {wanted} journal mode: {mode}")
+
+
+def open_for_update(path: Path, *, staging: bool = False) -> sqlite3.Connection:
+    """Open the schema, rebuild invalid tables, and restore missing indexes.
+
+    A staging file has no journal. A stopped build discards the file, so it needs no way back.
+    """
     connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
     version = cast(tuple[int], connection.execute("PRAGMA user_version").fetchone())[0]
     tables = {row[0] for row in cast(list[tuple[str]], connection.execute(
@@ -791,10 +825,9 @@ def open_for_update(path: Path) -> sqlite3.Connection:
         remove_index(path)
         connection = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None)
     # WAL spill takes no exclusive database lock, so readers do not wait.
-    mode = cast(tuple[str], connection.execute("PRAGMA journal_mode = WAL").fetchone())[0]
-    if mode != "wal":
-        connection.close()
-        raise sqlite3.OperationalError(f"Cannot enable WAL journal mode: {mode}")
+    _set_journal(connection, "off" if staging else "wal")
+    if staging:
+        connection.execute("PRAGMA synchronous = OFF").close()
     if rebuild:
         _ = connection.execute("BEGIN IMMEDIATE")
         create_schema(connection)
@@ -1395,7 +1428,8 @@ def build_missing_in(root: Path, current: Path) -> int:
 
     The build holds only its own lock, so updates of another schema never wait for it.
     No reader opens the file before its last line is in and its completion time is set.
-    Each JSON lines file commits alone, so the write-ahead log stays small.
+    The staging file has no write-ahead log, so the build needs no more disk than the new index.
+    The file is on the disk before the move. A stopped build starts again from the first line.
     """
     if current.exists():
         return 0
@@ -1409,7 +1443,7 @@ def build_missing_in(root: Path, current: Path) -> int:
         remove_index(staging)
         try:
             lines = 0
-            with closing(open_for_update(staging)) as connection:
+            with closing(open_for_update(staging, staging=True)) as connection:
                 touched_calls: set[str] = set()
                 verified_read_sets: VerifiedReadSets = {}
                 for path in sorted(root.glob("*/*.jsonl")):
@@ -1424,9 +1458,12 @@ def build_missing_in(root: Path, current: Path) -> int:
                 _ = connection.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('updated_at', ?)",
                                        (str(time.time()),))
                 _ = connection.execute("COMMIT")
-                connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").close()
+                # Readers open the new file in the mode of each later update.
+                _set_journal(connection, "wal")
             for suffix in INDEX_SIDECAR_SUFFIXES:
                 Path(str(staging) + suffix).unlink(missing_ok=True)
+            with staging.open("rb") as built:
+                os.fsync(built.fileno())
             os.replace(staging, current)
         except BaseException:
             remove_index(staging)
@@ -1439,8 +1476,29 @@ def build_missing_in(root: Path, current: Path) -> int:
 
 
 def update() -> int:
-    """Bring the index up to date with the JSON lines; returns the lines read."""
+    """Bring the index up to date with the JSON lines, and build a missing one; returns the lines read."""
     return update_in(store.root())
+
+
+def reader_updates(root: Path) -> bool:
+    """A reader updates a present index. Only natedev has the hourly service, so readers on other machines also build."""
+    return index_path_in(root).exists() or store.host_name() != "natedev"
+
+
+def refresh() -> bool:
+    """Bring the current index up to date for a typed reader. Return False when an older index must serve it."""
+    root = store.root()
+    if reader_updates(root):
+        _ = update_in(root)
+        return True
+    path = read_path_in(root)
+    if not path.exists():
+        raise IndexNotReady
+    with closing(sqlite3.connect(read_only_path_uri(path), uri=True)) as connection:
+        completed = cast(tuple[str], connection.execute("SELECT value FROM meta WHERE key = 'updated_at'").fetchone())
+    print(f"The new index is not ready. These rows are from {datetime.fromtimestamp(float(completed[0])):%Y-%m-%d %H:%M}.",
+          file=sys.stderr)
+    return False
 
 
 def has_numeric_update_time(connection: sqlite3.Connection) -> bool:
@@ -1516,7 +1574,7 @@ def gate_history_reader() -> Generator[sqlite3.Connection]:
     """
     root = store.root()
     current = index_path_in(root)
-    if current.exists() or any(root.glob("*/*.jsonl")):
+    if reader_updates(root):
         _ = update_in(root)
     path = current if current.exists() else NoCompleteGateIndex()
     if isinstance(path, NoCompleteGateIndex) and any(root.glob(f"{INDEX_PREFIX}-*{INDEX_SUFFIX}")):
@@ -1599,6 +1657,7 @@ def reindex() -> int:
 
 
 def read_only() -> sqlite3.Connection:
+    """Open the current index, or the newest older complete one while the current index is missing."""
     connection = sqlite3.connect(read_only_uri(store.root()), uri=True, timeout=BUSY_TIMEOUT_MS / 1000)
     _ = connection.execute("PRAGMA query_only = ON")
     return connection

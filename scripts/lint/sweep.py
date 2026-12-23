@@ -312,7 +312,7 @@ def discover_cargo_outputs(roots: Sequence[str], *,
     known_trees: dict[str, list[str]] = {}
     checkouts: list[str] = []
     discovered = target_dirs(roots, lint_settings=lint_settings, known_trees=known_trees, checkouts=checkouts)
-    recorded = recorded_output_roots(build_index.index_path(), store.host_name())
+    recorded = recorded_output_roots(build_index.read_path_in(store.root()), store.host_name())
     cached = saved_cargo_output_roots()
     mappings: tuple[CargoOutputRoots, ...] = ()
     if isinstance(recorded, RecordedStepOutputs):

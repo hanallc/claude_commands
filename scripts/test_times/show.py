@@ -682,6 +682,8 @@ def write_trend_cache(cache: TrendCache) -> None:
 def refresh_trend_index() -> None:
     """Certify the start only after the index update completes."""
     started = datetime.now(UTC).timestamp()
+    if not index.reader_updates(store.root()):
+        return
     _ = index.update()
     with file_lock.exclusive(store.root() / (TREND_CACHE_NAME + ".lock")):
         if (store.root() / TREND_CACHE_NAME).exists():
@@ -883,9 +885,12 @@ def arguments(argv: list[str]) -> ReportRequestArguments:
 
 
 def open_report_index() -> sqlite3.Connection:
-    """Read a complete index and build one only when none qualifies."""
-    path = index.complete_gate_index_in(store.root())
+    """Read a complete index with these gate tables."""
+    root = store.root()
+    path = index.complete_gate_index_in(root)
     if isinstance(path, index.NoCompleteGateIndex):
+        if not index.reader_updates(root):
+            raise index.IndexNotReady
         _ = index.update()
         path = index.index_path()
     connection = sqlite3.connect(index.read_only_path_uri(path), uri=True,
@@ -933,7 +938,7 @@ def refresh_after_report() -> None:
 
 def main(argv: list[str] | None = None) -> int:
     request = arguments(sys.argv[1:] if argv is None else argv)
-    if request.command == "trend":
+    if request.command == "trend" and index.reader_updates(store.root()):
         store.root().mkdir(parents=True, exist_ok=True)
         with file_lock.exclusive(store.root() / (TREND_CACHE_NAME + ".lock")):
             cache = read_trend_cache()
@@ -944,6 +949,9 @@ def main(argv: list[str] | None = None) -> int:
                 write_trend_cache(cache)
     try:
         connection = open_report_index()
+    except index.IndexNotReady as error:
+        print(f"test times unavailable: {error}", file=sys.stderr)
+        return 1
     except sqlite3.OperationalError as error:
         if not str(error).startswith("no such table: gate_"):
             raise
