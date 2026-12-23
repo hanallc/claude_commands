@@ -3,26 +3,36 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
+import urllib.request
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
+from http.client import HTTPResponse
 from pathlib import Path
+from types import FrameType
 from typing import TypedDict, cast
 from uuid import uuid4
 
-from scripts.lib import conf
+from scripts.lib import cancellation, conf
+from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.list_copy import manifest
-from scripts.list_copy.box import CLOCK_OFFSET, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, set_clock
-from scripts.list_copy.inside import PageServer, ScriptedRole, box_browser
-from scripts.list_copy.proof import Failed, Item, Page
-from scripts.list_copy.validation_list import FIRST, OPERATIONS, PRODUCER, SECOND, Operation, Press, Tool
+from scripts.list_copy.box import CLOCK_OFFSET, INSTALLED, OUTBOX, REAL_CODE, REPORT, SEALED, SealedCopy, set_clock
+from scripts.list_copy.inside import OutboxLine, PageServer, ScriptedRole, box_browser
+from scripts.list_copy.proof import TYPE, Failed, Item, Page, wait_for
+from scripts.list_copy.validation_list import (
+    FIRST, OPERATIONS, PRODUCER, SECOND, AnswerQuestion, FileQuestion, MoveUp, Operation, Press, Refusal, Tool,
+)
 from scripts.list_copy.validation_result import Names, NotBuilt, OperationResult, write_report
-from scripts.production import list_records, record_store, staff, the_list
+from scripts.production import list_records, queue_order, record_store, staff, the_list
 from scripts.review_links import page_frame
 
 START = datetime(2030, 1, 1, 12, tzinfo=UTC)
@@ -37,12 +47,14 @@ def validate(copy: SealedCopy, folder: Path) -> int:
     revision = subprocess.check_output(["git", "-C", str(copy.code), "rev-parse", "HEAD"], text=True).strip()
     command = copy.validation_command([str(REAL_CODE / "scripts/lib/py"), str(REAL_CODE / "scripts/list_copy/validation.py"),
                                        revision], START)
-    result = subprocess.run(command, stdin=subprocess.DEVNULL, timeout=manifest.read_proof().limit_seconds, check=False)
-    report = copy.work / REPORT.name / "report.json"
-    if report.exists():
-        folder.mkdir(parents=True, exist_ok=True)
-        _ = shutil.copyfile(report, folder / report.name)
-    return result.returncode
+    limit = conf.read(manifest.CONFIG).number("validation.limit_seconds")
+    try:
+        return subprocess.run(command, stdin=subprocess.DEVNULL, timeout=limit, check=False).returncode
+    finally:
+        report = copy.work / REPORT.name / "report.json"
+        if report.exists():
+            folder.mkdir(parents=True, exist_ok=True)
+            write_bytes_atomic(folder / report.name, report.read_bytes())
 
 
 def make_roles() -> dict[str, ScriptedRole]:
@@ -79,11 +91,10 @@ def record_fields(path: Path, content: bytes) -> dict[str, object]:
         store = list_records.item_store(staff.StaffId(path.parent.parent.name))
         fields, body = store.parse_text(path.stem, content.decode())
         sections, log = list_records.item_sections(fields, body)
-        for proof in cast(list[dict[str, str]], json.loads(fields.get("proofs", "[]"))):
-            shown = the_list.delivered_when(datetime.fromisoformat(proof["time"]))
-            sections[1] = sections[1].replace(shown, proof["time"])
-            log = log.replace(shown, proof["time"])
         values: dict[str, object] = dict(fields)
+        if fields.get("proofs") and fields.get("item_type") in ("Investigation", "Proposal"):
+            item = list_records.read_item(store, path.stem, fields, body)
+            values["study_report_link"] = the_list.study_report_link(item)
         for key, text in zip(("next_step", "latest_status", "evidence", "done_when"), sections, strict=True):
             values[key] = text
         values["log"] = [cast(object, json.loads(line[2:])) if line.startswith("- {") else line
@@ -179,6 +190,11 @@ def changes(before: Records, after: Records, names: Names) -> Records:
                   if key not in old or key not in new or old[key] != new[key]}
         if name == ".next-number" and isinstance(number := fields.get("next"), int) and number - 1 in names.items:
             fields["next"] = f"after {names.items[number - 1]}"
+        if name == ".list-handoffs.json" and "rows" in fields:
+            previous = cast(dict[str, object], old.get("rows", {}))
+            current = cast(dict[str, object], new.get("rows", {}))
+            fields["rows"] = {row: current.get(row) for row in sorted(previous.keys() | current.keys())
+                              if row not in current or row not in previous or previous[row] != current[row]}
         changed[name] = fields
     return changed
 
@@ -192,7 +208,8 @@ def work_read(items: dict[str, Item], roles: dict[str, ScriptedRole]) -> dict[st
         places = {row.item.id: row.place for row in rows}
         ordered = [row.item for row in rows]
         ordered.extend(item for item in saved if item.owner == role.row.id and item.id not in places)
-        work[name] = [{"item": item.id, "state": item.state.name.lower(), "place": places.get(item.id),
+        work[name] = [{"item": item.id, "state": item.state.name.lower(), "in_queue": item.id in places,
+                       "place": places.get(item.id),
                        "row": NotBuilt("23"), "reason": NotBuilt("23")} for item in ordered]
     return work
 
@@ -208,7 +225,7 @@ const visible = selector => [...item.querySelectorAll(selector)]
   .filter(node => node.checkVisibility({visibilityProperty: true, opacityProperty: true}))
   .map(node => node.innerText.trim()).filter(Boolean);
 return {
-  badges: visible('.list-row [data-label="State"] > .list-state'),
+  badges: visible('.list-row [data-label="State"] > :is(.list-state, [data-new-answer])'),
   buttons: visible('button:is([name="action"], [data-work-item-toggle], [data-task-choice], [data-later-toggle])')
 };
 """
@@ -226,10 +243,11 @@ if (install) {
       const sandbox = Cu.Sandbox(win.document.nodePrincipal, {sandboxPrototype: win, wantXrays: false});
       sandbox.offset = clock.offset;
       Cu.evalInSandbox(\`
+        window.validationClockOffset = offset;
         window.Date = new Proxy(window.Date, {
-          construct(target, args) { return new target(...(args.length ? args : [target.now() + offset])); },
-          apply(target) { return new target(target.now() + offset).toString(); },
-          get(target, key) { return key === 'now' ? () => target.now() + offset : target[key]; }
+          construct(target, args) { return new target(...(args.length ? args : [target.now() + window.validationClockOffset])); },
+          apply(target) { return new target(target.now() + window.validationClockOffset).toString(); },
+          get(target, key) { return key === 'now' ? () => target.now() + window.validationClockOffset : target[key]; }
         });
       \`, sandbox);
     }, "content-document-global-created");
@@ -240,12 +258,18 @@ if (install) {
 
 ACTION_RESULT = """
 const item = document.querySelector(arguments[0]);
-if (!item) return 'applied';
-const notices = '[data-send-status], [role="alert"], [data-feedback-notice], .action-failure';
-if ([...item.querySelectorAll(notices)].some(node => !node.hidden && node.textContent.trim())) return 'error';
 const pending = '[data-send-held], [data-send-pending], [data-sending]';
-if (item.matches(pending) || item.querySelector(pending)) return 'waits';
-return 'applied';
+const notices = '[data-feedback-form] [data-send-status], [role="alert"], .action-failure';
+let waiting = item && (item.matches(pending) || item.querySelector(pending));
+const messages = [...(item?.querySelectorAll(notices) ?? []), ...document.querySelectorAll('[data-send-undo] > span')];
+for (const node of messages) {
+  if (!node.checkVisibility()) continue;
+  const words = node.innerText.trim().replace(/^Too late to undo[.] /, '');
+  if (!words || words === 'Saved.' || words === 'Sent.' || /^Sent to .+[.]$/.test(words)) continue;
+  if (words === 'Sending.' || words === 'Saved. Delivery is pending.') waiting = true;
+  else return 'error: ' + words;
+}
+return waiting ? 'waits' : 'applied';
 """
 
 CURRENT_ITEM = """
@@ -310,21 +334,73 @@ class Pages:
             self.close()
             raise
 
+    def open_tab(self, fragment: str = "") -> None:
+        install = isinstance(self.tab_page, BrowserStopped) or self.tab_page.browser.closed
+        browser = self.page.browser
+        _ = browser.command("Marionette:SetContext", {"value": "chrome"})
+        offset = float(CLOCK_OFFSET.read_text(encoding="ascii")) * 1000
+        _ = browser.script(BROWSER_CLOCK, [offset, self.server.address, install])
+        _ = browser.command("Marionette:SetContext", {"value": "content"})
+        # Studio serves a kept render to a navigation. A normal GET asks for a current render.
+        url = self.server.address + "/console/studio.html"
+        with cast(HTTPResponse, urllib.request.urlopen(url, timeout=manifest.read_proof().wait_seconds)) as response:
+            _ = response.read()
+        self.tab.enter_context(self.page.open(fragment))
+
     def navigate(self, item: Item) -> None:
         if self.current == item.key:
+            offset = float(CLOCK_OFFSET.read_text(encoding="ascii")) * 1000
+            _ = self.page.script("window.validationClockOffset = arguments[0];", offset)
             return
         fragment = page_frame.list_item_fragment(item.keeper, item.record.number)
         if self.current:
             _ = self.page.script("window.consoleNavigate(arguments[0]);", fragment)
         else:
-            install = isinstance(self.tab_page, BrowserStopped) or self.tab_page.browser.closed
-            browser = self.page.browser
-            _ = browser.command("Marionette:SetContext", {"value": "chrome"})
-            offset = float(CLOCK_OFFSET.read_text(encoding="ascii")) * 1000
-            _ = browser.script(BROWSER_CLOCK, [offset, self.server.address, install])
-            _ = browser.command("Marionette:SetContext", {"value": "content"})
-            self.tab.enter_context(self.page.open(fragment))
+            self.open_tab(fragment)
         self.current = item.key
+
+    def move_up(self, item: Item, owner: staff.StaffId) -> dict[str, object]:
+        with self.active():
+            before = queue_order.read(owner)
+            saved = item.record
+            self.open_tab()
+            self.page.press('[data-studio-view-button="org-chart"]')
+            self.page.press(f'[data-org-person="{owner}"]')
+            self.page.wait("The queue has no grip.", """
+                const grip = document.querySelector(arguments[0]);
+                if (!grip) return false;
+                grip.focus();
+                grip.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowUp', bubbles: true}));
+                return true;
+            """, f'[data-org-row="{item.identity}"] [data-org-grip]')
+            order = "return [...document.querySelectorAll('[data-org-part=Queued] [data-org-row]')].map(row => row.dataset.orgRow);"
+            immediate = self.page.script(order)
+            wait_for("The queue order did not change.", lambda: queue_order.read(owner) != before)
+            wait_for("The item did not save the move.", lambda: item.record != saved)
+            later = self.page.script(order)
+            self.finish()
+            return {"immediate": immediate, "later": later}
+
+    def file_question(self, recipient: staff.StaffId, words: str) -> dict[str, object]:
+        with self.active():
+            self.open_tab()
+            self.page.press("[data-page-owner] [data-owner-new]")
+            dialog = "#review-new-item"
+            self.page.press(dialog + ' label[data-kind="question"]')
+            self.page.press(dialog + f' label:has(input[name="recipient_id"][value="{recipient}"])')
+            self.page.wait("The Question has no field.", TYPE, dialog + " textarea[name=words]", words)
+            _ = self.page.script("""
+                document.addEventListener('review-item-created', () => {window.validationFiled = true;}, {once:true});
+            """)
+            self.page.press(dialog + ' button[type="submit"]')
+            status = """
+                const error = document.querySelector('#review-new-item .new-item-error');
+                if (error && !error.hidden && error.innerText.trim()) return 'error: ' + error.innerText.trim();
+                return window.validationFiled ? 'applied' : 'waits';
+            """
+            result = self.action_result(status, dialog)
+            self.finish()
+            return result
 
     def open_item(self, item: Item) -> str:
         self.navigate(item)
@@ -342,9 +418,6 @@ class Pages:
 
     def read(self, item: Item) -> dict[str, object]:
         with self.active():
-            if self.current == item.key and self.page.script(
-                    "return !document.querySelector(arguments[0]);", f'[data-list-item][data-key="{item.key}"]'):
-                return {"visible": False}
             selector = self.open_item(item)
             words = cast(PageWords, self.page.script(PAGE_WORDS, selector))
         state = ""
@@ -357,17 +430,32 @@ class Pages:
         buttons = [self.words["buttons"].get(word, f"shown: {word}") for word in words["buttons"]]
         return {"state": state, "marks": marks, "step": NotBuilt("21"), "buttons": buttons}
 
+    def action_result(self, script: str, selector: str) -> dict[str, object]:
+        immediate = self.page.script(script, selector)
+        if immediate == "waits":
+            try:
+                self.page.wait("The action still waits.", "return (() => {" + script + "})() !== 'waits';", selector)
+            except Failed as error:
+                return {"immediate": immediate, "later": "waits", "failure": str(error)}
+        later = self.page.script(script, selector)
+        result = {"immediate": immediate, "later": later}
+        if later != "applied":
+            result["failure"] = str(later)
+        return result
+
     def press(self, item: Item, action: Press) -> dict[str, object]:
         with self.active():
             selector = self.open_item(item)
+            before = item.record
             self.page.press(f"{selector} {action.selector}")
-            immediate = self.page.script(ACTION_RESULT, selector)
-            if immediate == "waits":
+            result = self.action_result(ACTION_RESULT, selector)
+            if result["later"] == "applied":
                 try:
-                    self.page.wait("The action still waits.", "return (() => {" + ACTION_RESULT + "})() !== 'waits';", selector)
-                except Failed:
-                    return {"immediate": immediate, "later": "waits"}
-            return {"immediate": immediate, "later": self.page.script(ACTION_RESULT, selector)}
+                    wait_for("The page did not save the action.", lambda: item.record != before)
+                except Failed as error:
+                    result["failure"] = str(error)
+            self.finish()
+            return result
 
 
 @contextmanager
@@ -379,6 +467,21 @@ def collect(part: str, failures: list[str]) -> Generator[None]:
         failures.append(f"{part}: {error}")
 
 
+def question_route(lines: list[OutboxLine]) -> tuple[str, ...]:
+    """Read the address and reply reference from the producer's Studio message."""
+    for line in lines:
+        if line["program"] != "send":
+            continue
+        for word in (*line["arguments"], line["text"]):
+            for message in word.splitlines():
+                command = message.partition("change_page.py answer-question ")[2]
+                if command:
+                    fields = shlex.split(command.partition(" --text ")[0])
+                    return ("--item", fields[fields.index("--item") + 1],
+                            "--question", fields[fields.index("--question") + 1])
+    raise Failed("Studio sent no reply command for the Question.")
+
+
 class Validation:
     def __init__(self, roles: dict[str, ScriptedRole], pages: Pages) -> None:
         self.roles: dict[str, ScriptedRole] = roles
@@ -386,15 +489,25 @@ class Validation:
         self.items: dict[str, Item] = {}
         self.names: Names = Names({}, {role.row.id: name for name, role in roles.items()}, START)
         self.names.roles[staff.list_keeper_id()] = "keeper"
+        self.reply_arguments: tuple[str, ...] = ()
         self.baseline: StoreSnapshot = StoreSnapshot(SEALED / "work/before", {})
 
     def tool(self, action: Tool) -> None:
+        if isinstance(action, AnswerQuestion):
+            if not self.reply_arguments:
+                raise Failed("The producer received no Question reply command.")
+            command, *fields = action.arguments
+            _ = self.roles[action.role].tool(command, *self.reply_arguments, *fields,
+                                            program=INSTALLED / "scripts/review_links/change_page.py")
+            return
         arguments = {name: str(role.row.id) for name, role in self.roles.items()}
         arguments.update({name: item.identity for name, item in self.items.items()})
+        arguments.update({f"{name}:Delivered": f"{item.identity}:Delivered" for name, item in self.items.items()})
         _ = self.roles[action.role].tool(*(arguments.get(word, word) for word in action.arguments))
 
     def name_addition(self, operation: Operation, after: StoreSnapshot) -> None:
-        if not isinstance(operation.action, Tool) or operation.action.arguments[0] != "add":
+        if not isinstance(operation.action, FileQuestion) and (
+                not isinstance(operation.action, Tool) or operation.action.arguments[0] != "add"):
             return
         folder = Path(staff.list_keeper_id()) / "list"
         added = [path for path in after.stamps.keys() - self.baseline.stamps.keys()
@@ -404,8 +517,17 @@ class Validation:
             name = operation.items[0]
             self.items[name] = Item(staff.StaffId(folder.parent.name), path.stem)
             self.names.items[int(path.stem[1:])] = name
+            if isinstance(operation.action, FileQuestion):
+                fields = record_fields(path, (after.root / path).read_bytes())
+                registration = cast(list[object], json.loads(str(fields["question_registration"])))
+                details = cast(dict[str, str], registration[2])
+                self.names.questions[details["review_id"]] = name
 
     def run(self, operation: Operation, at: datetime) -> OperationResult:
+        action = operation.action
+        if isinstance(action, NotBuilt):
+            return OperationResult(operation.name, action, [], {}, {})
+        refusal = ""
         failures: list[str] = []
         self.names.operation(operation.name, at)
         pages: dict[str, object] = {}
@@ -416,6 +538,9 @@ class Validation:
         ready = False
         outbox = REPORT.parent / OUTBOX.name
         cursor = -1
+        if not isinstance(action, Press):
+            with collect("pages", failures):
+                self.pages.finish()
         with collect("records", failures):
             self.baseline.preserve(StoreSnapshot.capture(record_store.state_root()))
             ready = True
@@ -423,30 +548,59 @@ class Validation:
             cursor = outbox.stat().st_size
         with collect("action", failures):
             set_clock(CLOCK_OFFSET, at)
-            if isinstance(operation.action, Tool):
-                self.tool(operation.action)
+            if isinstance(action, (Press, MoveUp, FileQuestion)):
+                if isinstance(action, FileQuestion):
+                    outcome = self.pages.file_question(self.roles[action.recipient].row.id, action.words)
+                elif isinstance(action, MoveUp):
+                    outcome = self.pages.move_up(self.items[operation.items[0]], self.roles[action.owner].row.id)
+                else:
+                    outcome = self.pages.press(self.items[operation.items[0]], action)
+                if "failure" in outcome:
+                    failures.append(f"action: {outcome.pop('failure')}")
+                pages["action"] = self.names.normalize(outcome)
+            elif isinstance(action, Refusal):
+                try:
+                    self.tool(action)
+                except RuntimeError as error:
+                    if str(error) != f"the_list.py {action.arguments[0]} ended with 1: stderr: {action.reason}":
+                        raise
+                    refusal = str(self.names.normalize(str(error)))
+                else:
+                    raise Failed(f"The tool accepted the action. Expected refusal {action.reason!r}.")
             else:
-                pages["action"] = self.pages.press(self.items[operation.items[0]], operation.action)
+                self.tool(action)
         if ready:
             with collect("records", failures):
                 after = StoreSnapshot.capture(record_store.state_root())
                 self.name_addition(operation, after)
                 changed = self.baseline.diff(after, self.names)
+                if refusal and changed:
+                    failures.append("The refused action changed a record.")
                 records = self.names.normalize(changed)
         if cursor >= 0:
             with collect("outbox", failures), outbox.open("rb") as stream:
                 _ = stream.seek(cursor)
-                sent = self.names.normalize([cast(object, json.loads(line)) for line in stream])
+                lines = [cast(OutboxLine, json.loads(line)) for line in stream]
+                if isinstance(action, FileQuestion):
+                    self.reply_arguments = question_route(lines)
+                sent = self.names.normalize(lines)
         with collect("work", failures):
             work = self.names.normalize(work_read(self.items, self.roles))
         for name, item in self.items.items():
-            if name in changed or name in operation.items:
+            if name in changed:
                 with collect(f"pages.{name}", failures):
                     pages[name] = self.names.normalize(self.pages.read(item))
-        with collect("pages", failures):
-            self.pages.finish()
         return OperationResult(operation.name, records, sent, work, pages,
-                               tuple(str(self.names.normalize(error)) for error in failures))
+                               tuple(str(self.names.normalize(error)) for error in failures), refusal)
+
+
+class OperationTimeout(BaseException):
+    """Stop the operation even inside a result collector."""
+
+
+def operation_timeout(number: int, frame: FrameType | None) -> None:
+    del number, frame
+    cancellation.stop(OperationTimeout())
 
 
 def main(revision: str) -> int:
@@ -458,12 +612,39 @@ def main(revision: str) -> int:
         pages = Pages(server)
         _ = resources.callback(pages.close)
         validation = Validation(roles, pages)
-        for index, operation in enumerate(OPERATIONS):
-            result = validation.run(operation, START + timedelta(hours=index))
-            results.append(result)
-            for failure in result.failures:
-                print(f"{operation.name}: {failure}", file=sys.stderr)
-            write_report(REPORT, revision, results)
+        faults = record_store.state_root() / ".review-save-faults/state.json"
+        if faults.is_file():
+            state = cast(dict[str, dict[str, dict[str, str]]], json.loads(faults.read_text(encoding="utf-8")))
+            validation.names.copied_faults.update(fault["generation"] for fault in state["faults"].values())
+        keeper = staff.list_keeper_id()
+        with cancellation.deferred_stops():
+            for row in staff.local_snapshot().rows:
+                cancellation.check()
+                if row.id == keeper:
+                    validation.names.roles[row.current_session] = "keeper"
+            limit = conf.read(manifest.CONFIG).whole("validation.operation_seconds")
+            _ = signal.signal(signal.SIGALRM, operation_timeout)
+            for index, operation in enumerate(OPERATIONS):
+                cancellation.check()
+                start = time.monotonic()
+                _ = signal.alarm(limit)
+                try:
+                    try:
+                        result = cancellation.interruptible(
+                            partial(validation.run, operation, START + timedelta(hours=index)))
+                    finally:
+                        _ = signal.alarm(0)
+                    cancellation.check()
+                except OperationTimeout:
+                    pages.close()
+                    result = OperationResult(operation.name, {}, [], {}, {}, (f"Operation exceeded {limit} seconds.",))
+                results.append(result)
+                for failure in result.failures:
+                    print(f"{operation.name}: {failure}", file=sys.stderr)
+                if not isinstance(operation.action, NotBuilt):
+                    write_report(REPORT, revision, results)
+                    print(f"{operation.name} {time.monotonic() - start:.1f}s", flush=True)
+        write_report(REPORT, revision, results)
     return int(any(result.failures for result in results))
 
 

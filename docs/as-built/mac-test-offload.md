@@ -264,6 +264,9 @@ A claim writer can finish a saved retirement under `state.lock` after the saved 
 The native Mac fence keeps the mirror protected after retirement.
 The watcher clears it after it confirms the exact run ended on the saved Mac.
 While it stays, the watcher prints `Lost Mac claim stays:` with the reason, once for each change of the reason.
+It also saves the unit and the reason in plain words in `lost-claim-reasons.json`.
+While the lost claim holds the Mac, a waiting run shows `Mac held by a lost run of <unit> since <HH:MM>: <reason>` in place of the busy text.
+A run without a unit shows its step. A live claim keeps the busy text.
 
 - `free-now --settings FILE [--repo-root DIR]` reads local records without a lock or remote command.
   It answers `off`, `backoff`, `blocked`, `state`, `busy`, `bad` or `free`, in that order.
@@ -1034,14 +1037,14 @@ The scan accepts lsof output only with exit status 0 or 1.
 
 ## Documentation copies
 
-`verify.sh doc` calls `copies.py hold` without a staged-tree argument.
-`hold` computes the staged tree and passes it to `copies.standing` through `StagedSource(tree)`.
-It prints the tree identity and checkout path on separate lines.
-`verify.sh` reads both lines.
+For a remote machine, `verify.sh doc` calls `copies.py hold --scratch` with the staged tree.
+`hold` uses the `HEAD` commit when its tree is the staged tree. Otherwise it makes a private commit of the staged tree.
+A step that already runs in a numbered copy and goes to a Linux SSH machine uses `copies.remote_step_source`, which always makes the private commit.
+Each route prints the checkout path, and `verify.sh` reads that line.
 The private index folder uses the configured `prefixes.copies-index` name through `build_folders.temporary_build_folder`.
 The copy owner holds the lease until the verify shell closes its input descriptor.
 Both routes use the staged snapshot.
-Local rustdoc keeps the original target directory. Remote rustdoc uses its mirror's build output.
+Local rustdoc uses the Cargo target of its numbered copy. Remote rustdoc uses its mirror's build output.
 The source index remains unchanged.
 A pass record still requires the original staged tree identity after the step.
 The token boundary, local repair rule, and step records remain in verify.sh.

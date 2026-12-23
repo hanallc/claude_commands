@@ -809,6 +809,17 @@ sweep_after_step() { :; }
             "CARGO_MAKEFLAGS": "cargo-pool", "MAKEFLAGS": "make-pool", "MFLAGS": "m-pool",
         })
 
+    def test_only_a_run_in_a_shared_pool_links_one_program_at_a_time(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for pool, jobs in (("--jobserver-auth=fifo:" + str(root / "pool"), "1"), ("--jobserver-auth=3,4", "absent")):
+                with self.subTest(pool=pool):
+                    # A child process reads the value, as mold does.
+                    result = self.run_invoke(root, "\"$BASH\" -c 'printf %s \"${MOLD_JOBS-absent}\"'", [], environment={
+                        "LINT_CONFIG_READER": str(LINT_CONFIG_READER), "LINT_INVOKE_SOURCED": "",
+                        "CARGO_MAKEFLAGS": pool})
+                    self.assertEqual((result.returncode, result.stdout), (0, jobs), result.stderr)
+
     def test_clippy_fix_uses_configured_jobs_and_plain_clippy_keeps_the_pool(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
