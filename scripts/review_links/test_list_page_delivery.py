@@ -2544,8 +2544,6 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
               patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
               patch.object(the_list, "log_go_not_delivered") as log, redirect_stderr(io.StringIO()) as errors):
             for check in range(1, 5):
-                # A press waits for the timer and adds no check.
-                self.assertIsInstance(list_page.deliver_go(root, go_id, retry_words=True), change_page.DeliveryUnconfirmed)
                 list_page.recover_goes(root)
                 self.assertEqual(notice_alerts.read(path).stops, check)
                 reported = go_ledger.read(root, go_id)["reported"]
@@ -2557,7 +2555,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as wire,
               patch.object(go_ledger, "delivery_lock", wraps=go_ledger.delivery_lock) as lock, change_page.retry_saved_words()):
             _ = list_page.deliver_go(root, go_id, retry_words=True)
-        # The timer cannot repeat this press, so the press waits for the lock.
+        # A press waits for the send of the timer.
         lock.assert_called_once_with(root, go_id, wait_seconds=None)
         # Each alert has all the words that the person gets.
         self.assertEqual({cast(list[change_page.DeliveryFailure], call.args[0])[0].recipient: call.kwargs["message"]

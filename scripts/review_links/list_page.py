@@ -4982,6 +4982,9 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
             print(f"review-links List Go {ask.go_id}: record does not match the request", file=sys.stderr)
             complete = False
             continue
+        if go_ledger.sending(entry):
+            complete = False
+            continue
         preview = go_words_preview(entry, members)
         if not preview["words"] or not preview["recipients"]:
             continue
@@ -6001,13 +6004,12 @@ def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False,
                timer_check: bool = False) -> change_page.DeliveryOutcome:
     """Serialize delivery of one Go across browser retries, startup and timer recovery.
 
-    The timer cannot repeat a press of Retry, so that press waits until the other send ends.
+    A press waits until the other send ends, so its result is the result of that send.
     """
-    wait_seconds = None if change_page.retry_requested() and not timer_check else NOTICE_LOCK_SECONDS
-    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=wait_seconds) as lock:
+    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=NOTICE_LOCK_SECONDS if timer_check else None) as lock:
         if lock is not file_lock.LockResult.BUSY:
             return _deliver_go(ledger, go_id, retry_words=retry_words)
-    return _count_busy_go(ledger, go_id) if timer_check else change_page.DeliveryUnconfirmed()
+    return _count_busy_go(ledger, go_id)
 
 
 def _go_alert_title(ask: list_records.Ask) -> str:

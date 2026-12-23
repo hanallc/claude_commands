@@ -3446,8 +3446,8 @@ If the message lock, a group lock or the lock of a Go is busy, the check counts 
 The name shows at `delivery_copy_limit` such checks. The List then sends one alert and writes one error line.
 The List reads the key file without the lock to find an accepted alert of the sender.
 An unreadable key state shows the name. This difference is wanted: a busy lock is usually free again in the next minute, and an unreadable state gives no proof of delivery.
-The timer and the page actions wait two seconds for the delivery lock of a Go. A press that finds the lock busy adds no stop, and the timer sends the Go.
-The timer cannot repeat a press of **Retry**. Thus, that press waits until the other send ends.
+The timer waits two seconds for the delivery lock of a Go.
+A press and a **Retry** wait until the other send ends, and add no stop. Thus, the page gets the result of that send.
 The timer and the page actions wait two seconds for each lock of a Studio alert.
 If a lock stays busy, the timer continues with the next notice and tries again the next minute. A busy lock gives no error line before the stop limit.
 A busy group lock has this effect only for its recipient.
@@ -3797,7 +3797,7 @@ The answer has a delivery key. The page then asks for the result with `delivery-
 While the send runs, the server replies `pending` before the time limit of the page ends, and the page asks again.
 A page that loads during the send shows the saved action and does not offer it again.
 `go_ledger.GoSend` marks a Go or an answer to a choice from its save to the end of its send, also for a Retry.
-While the mark exists, the row does not show “The sender has not confirmed delivery.”
+While the mark exists, the row does not show “The sender has not confirmed delivery.”, and the card does not offer **Retry Go delivery** or **Retry answer delivery**.
 The mark is in the memory of the server, so after a server stop the row shows that text until the next send ends.
 A send that ends without a confirmation changes the stamp of the ledger record, so the kept pages draw the row again.
 The first read of the result gives the error of the sender. A later read uses the saved record.
