@@ -3501,7 +3501,7 @@ class ChangePageTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
             try:
-                self.assertTrue(firefox_until_complete(f'http://127.0.0.1:{server.server_port}/', complete, timeout=30))
+                firefox_until_complete(f'http://127.0.0.1:{server.server_port}/', complete, timeout=30)
             finally:
                 complete.set()
                 server.shutdown()
@@ -6145,11 +6145,15 @@ class ChangePageTests(unittest.TestCase):
             thread.start()
             try:
                 # A clean tab of the shared Firefox stays open until the last case posts its results.
-                shown = firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", probe_complete,
-                                               window_size=(390, 1200), timeout=45)
+                try:
+                    firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", probe_complete,
+                                           window_size=(390, 1200), timeout=45)
+                except AssertionError as error:
+                    missing = [case for case in cases if case not in results]
+                    error.add_note(f"Firefox did not report these Review cases: {missing}")
+                    raise
                 for kind, mode in cases:
                     with self.subTest(kind=kind, mode=mode):
-                        self.assertTrue(shown, "Firefox did not complete the browser checks.")
                         self.assertEqual(results.get((kind, mode)), [[]],
                                          "The browser must complete every check without a failure.")
             finally:

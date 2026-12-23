@@ -63,6 +63,9 @@ class HoldEnforcerTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
+        from scripts.build_hold.build_hold_test_support import terminal_fixture
+
+        terminal_fixture(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.proc, self.holders = self.root / "proc", self.root / "holders"
         self.proc.mkdir()
@@ -660,7 +663,29 @@ class HoldEnforcerTests(unittest.TestCase):
         state = self.two_machine_run()
         with (ssh_hold_target("mac"), mock.patch.object(admission_state, "read_state", return_value=state),
                 redirect_stdout(io.StringIO())):
-            keep = hold_enforcer.drain_identities(self.proc, self.start_target_hold())
+            holder = self.start_target_hold()
+            keep = hold_enforcer.drain_identities(self.proc, holder)
+            ended = state.current_assignments.pop("episode-10")
+            state.assignments[ended] = replace(state.assignments[ended], state=placement.ClosedAssignment("completed"))
+            _ = self.process(21, "bash", argv=("bash", "verify.sh", "test"))
+            self.remote_step(state, 21, 22, "mac", started=False)
+            self.assert_kept(hold_enforcer.drain_identities(self.proc, holder), 4)
+            self.remote_step(state, 21, 23, "mac-linux", started=False)
+            _ = self.process(23, "python3", parent=21, argv=("python3", "gate.py"))
+            _ = self.process(24, "python3", argv=("python3", "direct.py"))
+
+            def held_claim(pid: int, prefix: str = claim_state.MAC_LINUX_CLAIM_ID_PREFIX) -> claim_state.HeldClaim:
+                record: claim_state.ProcessBoundClaim = {
+                    "claim_id": f"{prefix}{pid}", "episode": f"claim-{pid}", "attempt": "independent",
+                    "submitting_session": "", "pid": pid, "proc_start": "11000", "what": "guest",
+                    "worktree": str(self.root), "since": datetime.now(timezone.utc).isoformat()}
+                return claim_state.HeldClaim(claim_state.WholeMacScope(), self.root / str(pid), record)
+
+            self.assert_kept(hold_enforcer.kept_remote_runs("mac", self.table(), include_guest=True,
+                claims=(held_claim(23), held_claim(24))), 4, 24)
+            # A direct claim counts, also when its run has a guest step that did not start.
+            self.assert_kept(hold_enforcer.kept_remote_runs("mac", self.table(), include_guest=True,
+                claims=(held_claim(23, prefix=""),)), 4, 21)
         self.assert_kept(keep, 4)
         # A later verify.sh call of the same run passes the hold; keeping only verify.sh 5 would block it.
         _ = self.process(50, "bash", parent=4, argv=("bash", "verify.sh", "check"), environment={"BUILDLOG_RUN": "4:11000"})
@@ -862,6 +887,60 @@ class HoldEnforcerTests(unittest.TestCase):
                 *FUTURE_RELEASE_ETA,
                 "--keep", "45", "--proc-root", str(self.proc)]), 0)
         clock.assert_called_once_with(time.CLOCK_BOOTTIME)
+
+    def test_second_drain_scan_adds_a_run_to_a_concurrent_renewal(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        member = fixture_member("producer", name="holder")
+        (self.holders / "holder").unlink()
+        path = self.holders / member.id
+        renewed = datetime.now(timezone.utc) + timedelta(seconds=1)
+        end = renewed + timedelta(minutes=90)
+        discover = hold_enforcer.drain_identities
+
+        def renew_during_scan(proc_root: Path, identity: build_hold.HolderIdentity) -> tuple[build_hold.ProcessIdentity, ...]:
+            if path.is_file():
+                _ = build_hold.start_hold(self.holders, identity, "renewed work", build_hold.DatedReleaseEta(end), renewed)
+                _ = self.process(50, "Runner.Worker", start=11_999)
+            return discover(proc_root, identity)
+
+        with (mock.patch.object(hold_enforcer, "drain_identities", side_effect=renew_during_scan),
+              mock.patch.object(time, "clock_gettime_ns", return_value=120_000_000_000),
+              mock.patch.object(os, "sysconf", return_value=100),
+              mock.patch.object(hold_enforcer, "start"),
+              mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0), redirect_stdout(io.StringIO())):
+            self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "private drain",
+                                             *FUTURE_RELEASE_ETA, "--proc-root", str(self.proc)]), 0)
+        holder = build_hold.read_holder(path)
+        self.assertEqual(holder.keep, (build_hold.ProcessIdentity(50, "11999"),))
+        self.assertEqual(holder.since, renewed)
+        self.assertEqual(holder.release, build_hold.KnownReleaseEta(end))
+        self.assertEqual(holder.purpose, "renewed work")
+
+    def test_drain_renewal_survives_the_old_end_during_the_first_scan(self) -> None:
+        _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
+        member = fixture_member("producer", name="holder")
+        (self.holders / "holder").unlink()
+        now = datetime.now(timezone.utc)
+        old_end = now + timedelta(minutes=5)
+        kept = build_hold.ProcessIdentity(45, "11000")
+        _ = self.process(45, "custom-build")
+        _ = build_hold.start_hold(self.holders, build_hold.holder_of("holder"), "old work",
+                                  build_hold.DatedReleaseEta(old_end), now, (kept,))
+        discover = hold_enforcer.drain_identities
+
+        def expire_during_scan(proc_root: Path, identity: build_hold.HolderIdentity) -> tuple[build_hold.ProcessIdentity, ...]:
+            self.assertEqual(build_hold.release_cycle(self.holders, member.id, ended_by=old_end), build_hold.HOLD_CONTINUES)
+            self.assertIn(kept, build_hold.read_holder(self.holders / member.id).keep)
+            return discover(proc_root, identity)
+
+        with (mock.patch.object(hold_enforcer, "drain_identities", side_effect=expire_during_scan),
+              mock.patch.object(hold_enforcer, "start"),
+              mock.patch.object(hold_enforcer, "wait_for_kept_runs", return_value=0), redirect_stdout(io.StringIO())):
+            self.assertEqual(build_hold.main(["drain", "--holder", "holder", "--for", "renewed work",
+                                             *FUTURE_RELEASE_ETA, "--proc-root", str(self.proc)]), 0)
+        holder = build_hold.read_holder(self.holders / member.id)
+        self.assertEqual(holder.purpose, "renewed work")
+        self.assertIn(kept, holder.keep)
 
     def test_release_during_second_drain_scan_does_not_restore_the_hold(self) -> None:
         _ = self.enterContext(isolated_staff_file(self.root / "staff.json", {}))
@@ -1167,7 +1246,12 @@ class HoldEnforcerTests(unittest.TestCase):
             self.assertEqual(saved_scope, identity)
             _ = events.write_text("populated 0\n")
 
-        with (isolated_staff_file(self.root / "staff.json", {}),
+        from scripts.message import review_hold, send
+
+        with (mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
+              mock.patch.object(send, "STATE", review_hold.message_state_directory()),
+              mock.patch.object(review_hold, "request_kept_delivery"),
+              isolated_staff_file(self.root / "staff.json", {}),
               mock.patch.object(process_stop, "CGROUP_ROOT", cgroups),
               mock.patch.object(process_stop, "supported", return_value=True),
               mock.patch("scripts.agents.detached_run_process.supervises", return_value=False),

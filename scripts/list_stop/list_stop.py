@@ -42,13 +42,17 @@ def read_settings() -> StopSettings:
 
 @dataclass
 class ListStop:
-    """One stop. Each method saves the next state before its work starts, or after its result is safe."""
+    """One stop. Each method saves the next state before its work starts, or after its result is safe.
+
+    The state in memory changes only after a confirmed write, so a failed write recovers from the state before it.
+    """
     settings: StopSettings
     record: StopRecord
 
     def _save(self, state: StopState) -> None:
-        self.record = replace(self.record, state=state)
-        admission.write(self.record)
+        record = replace(self.record, state=state)
+        admission.write(record)
+        self.record = record
 
     def back_up(self, files: Sequence[Path] = ()) -> None:
         """Back up the stores of the config, and each file of a shared folder that the change can write."""
@@ -95,8 +99,8 @@ def list_stop(name: str) -> Generator[ListStop]:
                 # After a release the List is repaired forward, so no recovery reads this backup.
                 backup.remove(last.backup)
         stop = ListStop(settings, StopRecord(name, StopState.STOPPED, settings.backup_folder / secrets.token_hex(8)))
-        admission.write(stop.record)
         try:
+            admission.write(stop.record)
             yield stop
         finally:
             if stop.record.state is not StopState.SWITCHED:

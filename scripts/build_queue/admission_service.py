@@ -126,6 +126,8 @@ class ProviderConfiguration:
     generations: dict[tuple[str, placement.ProviderSettings], str] = field(default_factory=dict)
     # The live fixed eligibility of each waiting request, read once per pass (List 2602).
     fixed_eligibility: dict[str, dict[str, placement.AllowedHost | placement.FixedExclusion]] = field(default_factory=dict)
+    source_folders: dict[str, str] = field(default_factory=dict)
+    mac_claims: dict[str, tuple[StatePaths, tuple[HeldClaim, ...]] | OSError | ValueError] = field(default_factory=dict)
     lost_mac_waits: dict[str, tuple[tuple[HeldClaim, str], ...]] = field(default_factory=dict)
 
     def lost_mac_claim_wait(self, destination: placement.PlacementDestination) -> str:
@@ -141,6 +143,39 @@ class ProviderConfiguration:
             self.lost_mac_waits[target] = ()
             return ""
         return mac_test.lost_claim_wait(paths, self.lost_mac_waits[target], destination.scope)
+
+    def source_folder(self, folder: str) -> str:
+        """Resolve each source folder once per pass."""
+        if folder not in self.source_folders:
+            try:
+                self.source_folders[folder] = str(Path(folder).resolve())
+            except (OSError, RuntimeError):
+                self.source_folders[folder] = os.path.abspath(folder)
+        return self.source_folders[folder]
+
+    def current_mac_claims(self, target: str) -> tuple[StatePaths, tuple[HeldClaim, ...]]:
+        """Read the claims of a Mac target once per pass, without the provider lock."""
+        from scripts.mac_test import claim_state
+
+        if target not in self.mac_claims:
+            try:
+                # The built-in Mac uses a fixed state directory even without an SSH registry entry.
+                paths = claim_state.state_paths("" if target == "mac" else target)
+                self.mac_claims[target] = paths, claim_state.read_claims(paths)
+            except (OSError, ValueError) as error:
+                self.mac_claims[target] = error
+        claims = self.mac_claims[target]
+        if isinstance(claims, (OSError, ValueError)):
+            raise claims
+        return claims
+
+    @cached_property
+    def aws_gate_paths(self) -> tuple[Path, Path, Path]:
+        """Resolve the AWS state folder, the target registry and the account settings once per pass."""
+        from scripts.aws_target.config import account_settings_path
+
+        directory = target_config.ssh_target_state_directory("aws").resolve()
+        return directory, conf.path("build_targets").resolve(), account_settings_path().resolve()
 
     def registered_target(self, name: str) -> target_config.Target | records.UnregisteredTarget:
         if name not in self.targets:
@@ -673,10 +708,7 @@ def source_folder(request: wire.AdmitRequest | wire.LaunchRequest | wire.Placeme
 
 
 def resolved_source_folder(folder: str) -> str:
-    try:
-        return str(Path(folder).resolve())
-    except (OSError, RuntimeError):
-        return os.path.abspath(folder)
+    return _provider_configuration().source_folder(folder)
 
 
 def source_process_text(proc: Path, pid: int) -> str:
@@ -1725,6 +1757,29 @@ def _file_stamp(path: Path) -> _FileStamp:
     return status.st_ino, status.st_mtime_ns, status.st_size
 
 
+@dataclass
+class SampleReader[Sample]:
+    """Read a sample file again only after a writer replaced it."""
+    sample_path: Callable[[Path], Path]
+    load: Callable[[Path], Sample]
+    kept: dict[Path, tuple[_FileStamp, Sample]] = field(default_factory=dict)
+    used: set[Path] = field(default_factory=set)
+
+    def read(self, sidecar: Path) -> Sample:
+        self.used.add(sidecar)
+        # Stamp before the read: a change after the read gives a new stamp at the next read.
+        stamp = _file_stamp(self.sample_path(sidecar))
+        kept = self.kept.get(sidecar)
+        if kept is None or stamp is None or kept[0] != stamp:
+            kept = self.kept[sidecar] = stamp, self.load(sidecar)
+        return kept[1]
+
+    def end_reading(self) -> None:
+        """Drop the samples that this reading did not use."""
+        self.kept = {sidecar: kept for sidecar, kept in self.kept.items() if sidecar in self.used}
+        self.used.clear()
+
+
 def _global_git_configs() -> tuple[Path, ...]:
     home = Path.home()
     xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
@@ -2540,11 +2595,38 @@ class PublishedReplies:
     explain: wire.ExplainReply
     wait_positions: dict[str, int]
     placement_waits: dict[str, PublishedPlacementWait]
-    view_bytes: bytes
     cloud_slots_used: int
     providers: ProviderConfiguration
+    # The first reader of a reply makes its text; a reply that nobody reads costs nothing.
+    view_bytes: bytes = b""
     explain_bytes: bytes = b""
     mine_bytes: bytes = b""
+
+
+class SnapshotFile:
+    """Write the last state of one published file, at most one time in each interval.
+
+    A state that comes too soon after a write waits, and only the last waiting state is written.
+    """
+
+    def __init__(self) -> None:
+        self.waiting: Callable[[], None] | None = None
+        self.last_write: float = float("-inf")
+
+    def due_at(self, interval: float) -> float:
+        return float("inf") if self.waiting is None else self.last_write + interval
+
+    def write(self, now: float) -> None:
+        """Write the waiting state, if there is one."""
+        write, self.waiting = self.waiting, None
+        if write is None:
+            return
+        self.last_write = now
+        try:
+            write()
+        except OSError:
+            # The last complete file stays. It expires without a change of the admission result.
+            pass
 
 
 @dataclass(frozen=True)
@@ -3285,9 +3367,10 @@ def peer_uid(connection: Connection | NoConnection) -> int:
     return connection.credentials.uid
 
 
-def permission_key(member_id: str, machine: str) -> str:
-    """The key of a machine permission: one unit holds one permission for each machine (L2602 part b)."""
-    return f"{member_id}\t{machine}"
+def permission_key(member_id: str, machine: str, named_id: str = "") -> str:
+    """The key of a machine permission: the unit and the machine (L2602 part b), then the worker that it names (List 6007)."""
+    key = f"{member_id}\t{machine}"
+    return key if named_id in ("", member_id) else f"{key}\t{named_id}"
 
 
 def permission_covers(permission: wire.MachinePermission, member_id: str, staff_id: str) -> bool:
@@ -3513,6 +3596,12 @@ class AdmissionServer:
         # Each replay ledger keeps the encoding of each entry, so a new reply encodes one entry, not the whole ledger.
         self.replay_entry_encodings: dict[str, dict[str, tuple[ReplayEntry, str]]] = {}
         self.published: PublishedReplies | NoPass = NoPass()
+        self.counter_samples: SampleReader[progress.ProgressCounter | progress.NoCounter] = SampleReader(
+            lambda sidecar: progress.progress_path(sidecar, "json"), progress.read_counter)
+        self.use_samples: SampleReader[remote_use.RemoteUse | remote_use.NoRemoteUse] = SampleReader(
+            remote_use.use_path, remote_use.read)
+        self.view_file: SnapshotFile = SnapshotFile()
+        self.queue_file: SnapshotFile = SnapshotFile()
         self.system_reader: SystemReader | NoSystemReader = NoSystemReader()
         self.trace_policy: memory_trace.MemoryTracePolicy | memory_trace.TracesOff = trace_policy
         self.system_evidence: SystemEvidence | NoPass = NoPass()
@@ -3637,11 +3726,12 @@ class AdmissionServer:
             self.run_places = state.run_places
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
             self.ended_step_plans = {key: run for key, run in state.ended_step_plans.items() if self._run_alive(run)}
-            # A unit holds one permission for each machine (L2602 part b); an older state keyed it by the unit alone.
-            self.machine_permissions = {permission_key(permission.member_id, permission.machine): permission
-                                        for permission in state.machine_permissions.values()
+            # An older state keyed a permission by the unit alone (L2602 part b), or left out the worker that it names.
+            keys = {saved: permission_key(permission.member_id, permission.machine, permission.named_id)
+                    for saved, permission in state.machine_permissions.items()}
+            self.machine_permissions = {keys[saved]: permission for saved, permission in state.machine_permissions.items()
                                         if not isinstance(permission.run, wire.RunIdentity) or self._run_alive(permission.run)}
-            self.pinned_episodes = {episode: member for episode, member in state.pinned_episodes.items()
+            self.pinned_episodes = {episode: keys.get(saved, saved) for episode, saved in state.pinned_episodes.items()
                                     if episode in state.placement_requests}
             self.run_steps = {key: steps for key, steps in state.run_steps.items() if self._run_alive(steps.run)}
             self.held_places = state.held_places
@@ -5586,6 +5676,7 @@ class AdmissionServer:
                     self._prune_places()
             self.persist()
             self._retry_guest_cleanup_actions()
+            self.view_file.waiting = self.queue_file.waiting = None
             (self.state_dir / "queue.json").unlink(missing_ok=True)
             (self.state_dir / queue_snapshot.VIEW_NAME).unlink(missing_ok=True)
             for episode, waiting in tuple(self.waiters.items()):
@@ -5699,13 +5790,10 @@ class AdmissionServer:
         snapshot_owners = (inputs.waiter_orders.keys() | held_owners) & remaining
         ordered = [(path, row) for path, row in visible_order if (owner := records.waiter_owner(row)) in snapshot_owners
                    and published.wait_positions.get(owner, 1)]
-        try:
-            queue_snapshot.write_queue_snapshot(self.state_dir,
-                replace(inputs, ordered=ordered, spacing=self.spacing,
-                        slots=gate.return_slot_claims(inputs.slots, result.policy.returned_claims)), policy)
-        except OSError:
-            # An old snapshot expires without changing the admission result.
-            pass
+        saved_inputs = replace(inputs, ordered=ordered, spacing=self.spacing,
+                               slots=gate.return_slot_claims(inputs.slots, result.policy.returned_claims))
+        self.queue_file.waiting = partial(queue_snapshot.write_queue_snapshot, self.state_dir, saved_inputs, policy)
+        self._write_when_due(self.queue_file)
         if self.reader_requested:
             self.start_reader()
         if not isinstance(self.system_reader, NoSystemReader):
@@ -6163,11 +6251,11 @@ class AdmissionServer:
             elif hana_gpu:
                 counter, use = hana_gpu_samples(sidecar, consumed_at)
             else:
-                counter = progress.read_counter(sidecar)
+                counter = self.counter_samples.read(sidecar)
                 if guest:
                     use, reported_vcpus = records.read_guest_use(sidecar, assignment.attempt, consumed_at=consumed_at)
                 else:
-                    use = remote_use.read(sidecar)
+                    use = self.use_samples.read(sidecar)
             if isinstance(request.run, wire.RunIdentity):
                 remote_runs.add((request.run.pid, request.run.start_time))
             confirmed = None
@@ -6204,6 +6292,8 @@ class AdmissionServer:
                 what=identity.what,
                 owner_run=(_live_run(request.run) if isinstance(request.run, wire.RunIdentity) else NoLiveBuildRun()),
                 item=saved.item or identity.item))
+        self.counter_samples.end_reading()
+        self.use_samples.end_reading()
         if not remote and not preparations:
             return reading
 
@@ -6400,9 +6490,8 @@ class AdmissionServer:
         occupancy = self._local_occupancy(self.last_inputs)
         explain = wire.ExplainReply(reading.explanation, self.last_diagnostics)
         view = wire.ViewReply(replace(reading, explanation=replace(reading.explanation, local_occupancy=occupancy)))
-        view_bytes = wire.encode_reply(view).encode()
         waits = self.published.placement_waits if isinstance(self.published, PublishedReplies) else {}
-        return PublishedReplies(view, explain, positions, waits, view_bytes, slots_used, providers)
+        return PublishedReplies(view, explain, positions, waits, slots_used, providers)
 
     def _publish_replies(self, published: PublishedReplies | NoPass, *,
                          placement_keys: PlacementEvidenceKeys | None = None) -> None:
@@ -6415,11 +6504,20 @@ class AdmissionServer:
         config = self.configuration.config
         written_at = self.clock.now()
         longest_interval = max(config.running_pass_seconds, config.waiting_pass_seconds, config.min_pass_gap_seconds)
-        try:
-            queue_snapshot.write_view_snapshot(self.state_dir, written_at, written_at + longest_interval, published.view_bytes)
-        except OSError:
-            # Keep the last complete file when publication fails.
-            pass
+        # The next state can wait one write interval before it reaches the file.
+        fresh_until = written_at + longest_interval + config.waiting_pass_seconds
+        self.view_file.waiting = lambda: queue_snapshot.write_view_snapshot(
+            self.state_dir, written_at, fresh_until, self.reply_bytes(published.view))
+        self._write_when_due(self.view_file)
+
+    def _write_when_due(self, snapshot: SnapshotFile) -> None:
+        """Write the waiting state of a published file when its write interval has passed."""
+        if (now := self.clock.monotonic()) >= snapshot.due_at(self._snapshot_interval()):
+            snapshot.write(now)
+
+    def _snapshot_interval(self) -> float:
+        config = self.last_usable_configuration
+        return config.waiting_pass_seconds if isinstance(config, records.MemoryConfig) else 0.0
 
     def _publish_placement_waits(self, keys: PlacementEvidenceKeys) -> dict[str, PublishedPlacementWait]:
         waits: dict[str, PublishedPlacementWait] = {}
@@ -6455,6 +6553,8 @@ class AdmissionServer:
         published = self.published
         if isinstance(published, PublishedReplies):
             if reply is published.view:
+                if not published.view_bytes:
+                    published.view_bytes = wire.encode_reply(reply).encode()
                 return published.view_bytes
             if reply is published.explain:
                 if not published.explain_bytes:
@@ -6899,7 +6999,7 @@ class AdmissionServer:
         return placement.HostEvidenceKey(destination, request.constraints.session,
             request.constraints.command, generation, request.constraints.repository,
             request.constraints.package, request.profile.step, settings,
-            request.owner if destination.provider == "local" else placement.NoLocalHoldOwner(),
+            request.owner if destination.provider in ("local", "mac", "ssh") else placement.NoLocalHoldOwner(),
             request.constraints.command_kind, mac_switch_check=switch_check, aws_only=request.constraints.aws_only,
             mac_berth_installer=destination.target == "mac" and self._is_mac_berth_installer(request))
 
@@ -7049,7 +7149,8 @@ class AdmissionServer:
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, now, "", backoff)
         try:
-            block = mac_test.blocking_claim_block(mac_test.state_paths(), key.session)
+            block = mac_test.blocking_claim_block(
+                mac_test.state_paths(), key.session, self.owner_lineage(key.local_hold_owner))
         except claim_state.StateReadError as error:
             return placement.FreshHostEvidence(key, now, "", placement.TemporaryExclusion(
                 f"The guest block file is unreadable. {error}"))
@@ -7597,7 +7698,7 @@ class AdmissionServer:
         paths = claim_state.state_paths(name)
         settings = target.settings if isinstance(target, target_config.SshTarget) else eligibility.DEFAULT_MAC_SETTINGS
         capacity = mac_test.free_now(paths, settings, Path(key.repository), session=key.session,
-                                    configuration=reading.settings.configuration,
+                                    lineage=self.owner_lineage(key.local_hold_owner), configuration=reading.settings.configuration,
                                     mac_scope=key.destination.scope, recover_mac_backoff=True,
                                     switch_check=key.mac_switch_check)
         if capacity == "blocked":
@@ -7626,6 +7727,14 @@ class AdmissionServer:
                 return execution_identity.ExecutionNotStarted()
         return execution_identity.ExecutionEvidenceUnavailable("remote execution remains unresolved", reading.observed_at)
 
+    def owner_lineage(self, owner: placement.SubmittingOwner | placement.NoLocalHoldOwner) -> process_lineage.CallerLineage:
+        """Only the submitting process can use a kept run."""
+        from scripts.build_targets import build_targets
+
+        if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host:
+            return build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
+        return process_lineage.UnavailableCallerLineage("the caller identity is unavailable")
+
     def _target_hold(
         self, destination: placement.PlacementDestination, session: placement.SubmittingSession,
         owner: placement.SubmittingOwner | placement.NoLocalHoldOwner,
@@ -7642,9 +7751,7 @@ class AdmissionServer:
             unknown = placement.ResourceHolderUnknown()
             if not local and not holds.in_force:
                 return placement.AllowedHost(), unknown
-            lineage = (build_targets.read_caller_lineage(self.proc.path, owner.pid, owner.start_time)
-                       if isinstance(owner, placement.SubmittingOwner) and owner.host == self.host
-                       else build_targets.UnavailableCallerLineage("the caller identity is unavailable"))
+            lineage = self.owner_lineage(owner)
             blocking = build_targets.hold_waited_on(holds, session, directory, lineage)
             if isinstance(blocking, build_targets.NoBlockingHold):
                 return placement.AllowedHost(), unknown
@@ -7664,7 +7771,21 @@ class AdmissionServer:
         if destination.provider not in ("mac", "ssh"):
             return placement.AllowedHost(), placement.ResourceHolderUnknown()
         try:
-            return self._target_hold(destination, session, owner)
+            hold, holder = self._target_hold(destination, session, owner)
+            if (isinstance(hold, placement.AllowedHost)
+                    and (destination.provider == "mac" or is_mac_linux_guest(destination))):
+                from scripts.mac_test import claim_state, mac_test
+
+                paths = mac_test.state_paths() if is_mac_linux_guest(destination) or destination.target == "mac" else mac_test.state_paths(destination.target)
+                try:
+                    block = mac_test.blocking_claim_block(paths, session, self.owner_lineage(owner))
+                except claim_state.StateReadError as error:
+                    # An unreadable block closes this host only. The run can use another host.
+                    return placement.TemporaryExclusion(
+                        f"The guest block file is unreadable. {error}" if destination.provider == "ssh" else "state"), holder
+                if not isinstance(block, mac_test.NoMacBlock):
+                    return placement.TemporaryExclusion("blocked"), holder
+            return hold, holder
         except (OSError, ValueError) as error:
             return (placement.EvidenceNeeded(f"{destination.target} hold state is unreadable: {error}"),
                     placement.ResourceHolderUnknown())
@@ -7747,7 +7868,8 @@ class AdmissionServer:
                 try:
                     answer = build_targets.ssh_target_eligibility(target, Path(request.constraints.repository),
                         request.constraints.package, kind, target_config.ANY_ELIGIBLE_TARGET, new_step=True,
-                        session=key.session, configuration=configuration, mac_scope=destination.scope,
+                        session=key.session, lineage=self.owner_lineage(key.local_hold_owner),
+                        configuration=configuration, mac_scope=destination.scope,
                         recover_mac_backoff=recover, request_disk_recovery=self._request_mac_disk_recovery)
                 finally:
                     if recover:
@@ -7756,7 +7878,7 @@ class AdmissionServer:
             else:
                 answer = build_targets.mac_target_eligibility(target, Path(request.constraints.repository),
                     request.constraints.package, kind, target_config.ANY_ELIGIBLE_TARGET, session=key.session,
-                    configuration=configuration, mac_scope=destination.scope,
+                    lineage=self.owner_lineage(key.local_hold_owner), configuration=configuration, mac_scope=destination.scope,
                     request_disk_recovery=self._request_mac_disk_recovery)
             if isinstance(answer, build_targets.MacDiskRecoveryPending):
                 disk_recovery = answer
@@ -7780,7 +7902,7 @@ class AdmissionServer:
                 and isinstance(target, target_config.SshTarget)
                 and target.platform == "macos"):
             mac_answer = mac_test.free_now(paths, target.settings, Path(request.constraints.repository),
-                                           session=key.session, configuration=configuration,
+                                           session=key.session, lineage=self.owner_lineage(key.local_hold_owner), configuration=configuration,
                                            mac_scope=destination.scope, switch_check=key.mac_switch_check)
             if mac_answer in ("blocked", "busy", "state"):
                 eligibility = placement.TemporaryExclusion(mac_answer)
@@ -7869,7 +7991,8 @@ class AdmissionServer:
         backoff = mac_linux_backoff(started_at, key=key)
         if isinstance(backoff, placement.TemporaryExclusion):
             return placement.FreshHostEvidence(key, started_at, "", backoff)
-        block = mac_test.blocking_claim_block(mac_test.state_paths(), key.session)
+        block = mac_test.blocking_claim_block(
+            mac_test.state_paths(), key.session, self.owner_lineage(key.local_hold_owner))
         if not isinstance(block, mac_test.NoMacBlock):
             return placement.FreshHostEvidence(key, started_at, "", placement.TemporaryExclusion("blocked"))
         declined = placement.TemporaryExclusion(MAC_LINUX_NO_ANSWER)
@@ -9007,12 +9130,11 @@ done
 
     def _aws_gate_binding(self, assignment: placement.PlacementAssignment) -> gate_dispatch.GateDispatchBinding:
         from scripts.aws_target import gate_dispatch
-        from scripts.aws_target.config import account_settings_path
 
         claim = placement.assigned_claim_reference(assignment)
-        directory = target_config.ssh_target_state_directory("aws").resolve()
-        return gate_dispatch.GateDispatchBinding(claim, self._aws_gate_journal(assignment), directory,
-                                               conf.path("build_targets").resolve(), account_settings_path().resolve())
+        directory, registry, account_settings = _provider_configuration().aws_gate_paths
+        return gate_dispatch.GateDispatchBinding(claim, self._aws_gate_journal(assignment), directory, registry,
+                                                 account_settings)
 
     def _aws_gate_journal(self, assignment: placement.PlacementAssignment) -> Path:
         return self.state_dir / f"aws-gate-{placement.assigned_claim_reference(assignment).claim_id}.json"
@@ -9138,6 +9260,10 @@ done
             destination = saved.assignment.destination
             hold, holder = self._remote_target_hold(destination, request.constraints.session, request.owner)
             if not isinstance(hold, placement.AllowedHost):
+                if (isinstance(saved.terminal_report, placement.NoTerminalReport)
+                        and (destination.provider == "mac" or is_mac_linux_guest(destination))):
+                    # Release the lane for a kept run. A closed attempt cannot consume permission.
+                    self._close_placement(saved, hold.reason, placement.RetryAt(0))
                 wait = (wire.PlacementResourceWait(destination.target, hold.reason, holder)
                         if isinstance(hold, placement.TemporaryExclusion) else wire.PlacementEvidenceWait())
                 return wire.PlacementWait(request.episode, request.since, position,
@@ -9795,11 +9921,8 @@ done
         from scripts.mac_test import claim_state, mac_test
 
         try:
-            # The built-in Mac uses a fixed state directory even without an SSH registry entry.
-            target = destination.target
-            paths = claim_state.state_paths("" if target == "mac" else target)
-            # Read without the provider lock. The runner checks the lane again.
-            claims = claim_state.read_claims(paths)
+            # The runner checks the lane again.
+            paths, claims = _provider_configuration().current_mac_claims(destination.target)
         except (OSError, ValueError):
             return PlacementPassWait("state")
         scope = destination.scope
@@ -10098,7 +10221,13 @@ done
                     # Never wait for the lock here: a release holds it while it sends notices,
                     # and a wait would stop the service for every machine.
                     _ = hold_scope.enter_context(build_hold.release_lock(wait=False))
-                except build_hold.HoldStateChanging:
+                    if destination.provider == "mac" or is_mac_linux_guest(destination):
+                        from scripts.mac_test import claim_state
+
+                        # Keep the block check and the saved permission under the same lock as publication.
+                        target = "" if is_mac_linux_guest(destination) or destination.target == "mac" else destination.target
+                        _ = hold_scope.enter_context(claim_state.locked(claim_state.state_paths(target).lock, wait=False))
+                except (build_hold.HoldStateChanging, BlockingIOError):
                     reason = placement.TARGET_HOLD_CHANGING
                     return replace(self._placement_status(assignment, reason, check_lifetime=False),
                                    permission=placement.NoLaunchPermission(reason))
@@ -11053,8 +11182,7 @@ done
             return placing
         if not isinstance(pinned, wire.Refused) and held is not None:
             self.pinned_episodes[pinned.episode] = held[0]
-            if isinstance(permission.run, wire.NoRun) and not (
-                    isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned)):
+            if isinstance(self._permission_run(permission, _permission_holder(placing)), wire.NoRun):
                 # The first waiting run keeps the pin past the permission's end, until its assignment takes it.
                 self.machine_permissions[held[0]] = replace(permission, pinned=_permission_holder(placing))
             self.persist()
@@ -11250,35 +11378,37 @@ done
         for key, permission in list(self.machine_permissions.items()):
             if not permission_covers(permission, member_id, staff_id):
                 continue
-            if isinstance(permission.run, wire.RunIdentity):
-                if run == permission.run:
-                    return key, permission
-                if not self._run_alive(permission.run):
-                    del self.machine_permissions[key]
-                    changed = True
-            elif now >= permission.until:
-                # A run that the permission pinned and that waits keeps it past the end (fusion 17:50 +07 Dec 18).
-                if isinstance(permission.pinned, wire.RunIdentity) and self._run_alive(permission.pinned):
-                    if run == permission.pinned:
-                        return key, permission
-                    continue
-                del self.machine_permissions[key]
-                changed = True
-            elif run == permission.pinned:
+            owner = self._permission_run(permission, run)
+            if run == owner:
                 # The pinned run keeps the permission, also when a new grant found it in line (L3116).
                 return key, permission
+            if isinstance(owner, wire.RunIdentity):
+                continue
+            if isinstance(permission.run, wire.RunIdentity) or now >= permission.until:
+                del self.machine_permissions[key]
+                changed = True
             elif unused is None and not self._in_line_at_grant(request, permission):
                 unused = key, permission
         if changed:
             self.persist()
         return unused
 
+    def _permission_run(self, permission: wire.MachinePermission, caller: wire.RunIdentity | wire.NoRun
+                        ) -> wire.RunIdentity | wire.NoRun:
+        """The live run that owns the permission: the run that took it, or the run that it pinned and that waits.
+
+        The end time does not change the owner (fusion 17:50 +07 Dec 18). No other run gets the permission while the owner lives.
+        The caller lives, because it asks.
+        """
+        run = permission.run if isinstance(permission.run, wire.RunIdentity) else permission.pinned
+        return run if isinstance(run, wire.RunIdentity) and (run == caller or self._run_alive(run)) else wire.NO_RUN
+
     def _untaken_permission(self, member_id: str, staff_id: str, request: wire.PlacementRequest) -> str:
         """Why a permission of the caller's member does not cover this run, or empty when the member has none (L3116)."""
         for permission in self.machine_permissions.values():
             if not permission_covers(permission, member_id, staff_id):
                 continue
-            if isinstance(permission.run, wire.RunIdentity):
+            if isinstance(self._permission_run(permission, _permission_holder(request)), wire.RunIdentity):
                 return (f" Producer {permission.producer} gave {permission.member} a {permission.machine} permission, "
                         + "and another run of it holds the permission.")
             if self._in_line_at_grant(request, permission):
@@ -11371,11 +11501,14 @@ done
         older = records.run_owner(run.pid, run.start_time) if isinstance(run, wire.RunIdentity) else ""
         waiting = [permission for permission in self.machine_permissions.values()
                    if permission_covers(permission, role.member_id, role.staff_id)
-                   and not isinstance(permission.run, wire.RunIdentity) and now < permission.until
-                   and (run == permission.pinned or not older or older not in permission.older)]
+                   and not isinstance(permission.run, wire.RunIdentity)
+                   and (run == owner if isinstance(owner := self._permission_run(permission, run), wire.RunIdentity)
+                        else now < permission.until and (not older or older not in permission.older))]
         if not waiting:
             return wire.MachinePin("")
-        return wire.MachinePin(waiting[0].machine, waiting[0].producer, waiting[0].words)
+        # A run that a permission pinned keeps that one; it does not read an older unused permission.
+        pin = next((permission for permission in waiting if permission.pinned == run), waiting[0])
+        return wire.MachinePin(pin.machine, pin.producer, pin.words)
 
     def _grant_machine_permission(self, request: wire.MachinePermissionRequest,
                                   connection: Connection | NoConnection) -> wire.MachinePermissionGranted | wire.Refused:
@@ -11398,7 +11531,7 @@ done
             return wire.Refused(f"no machine is named {machine}; the machines are {', '.join(machines)}")
         if machine == named_machines.local_machine() and named_machines.RESERVATION_WORDS.search(words.lower()):
             return wire.Refused(f"a {machine} permission needs a test that cannot pass on macOS (\"{words}\"). "
-                                + "To keep tests off the Mac, use /build:mac block <why>. Tests skip a held Mac. "
+                                + "To keep tests off the Mac, use /build:mac block <why> hours N. Tests skip a held Mac. "
                                 + "/build:status shows the hold. The hold ends at its expiry")
         try:
             row = self.member_row(request.member)
@@ -11409,13 +11542,18 @@ done
         if row.kind == "producer":
             return wire.Refused(f"{row.name} is a producer and needs no permission")
         holder = named_machines.permission_holder(row)
-        key = permission_key(holder, machine)
-        held = self.machine_permissions.get(key)
-        if held is not None and isinstance(held.run, wire.RunIdentity) and self._run_alive(held.run):
-            return wire.Refused(f"a live run of {held.member} holds a permission for {held.machine} until the run ends")
-        # A run that the old permission pinned and that waits keeps the pin under the new permission (L3116).
-        pinned = (held.pinned if held is not None and isinstance(held.pinned, wire.RunIdentity)
-                  and self._run_alive(held.pinned) else wire.NO_RUN)
+        key = permission_key(holder, machine, str(row.id))
+        earlier = {saved: permission for saved, permission in self.machine_permissions.items()
+                   if permission.member_id == holder and permission.machine == machine}
+        for permission in earlier.values():
+            if isinstance(permission.run, wire.RunIdentity) and self._run_alive(permission.run):
+                return wire.Refused(f"a live run of {permission.member} holds a permission for {machine} until the run ends")
+        # A run that the old permission pinned and that waits keeps the pin under a new permission of the same name (L3116).
+        # A permission of another name keeps its waiting run, because the new one does not name that run (List 6007).
+        pinned = self._permission_run(earlier[key], wire.NO_RUN) if key in earlier else wire.NO_RUN
+        for saved, permission in earlier.items():
+            if isinstance(self._permission_run(permission, wire.NO_RUN), wire.NoRun):
+                del self.machine_permissions[saved]
         # The next run goes there: a run or step already in line does not take it (L2602 part b, nate's model).
         self.machine_permissions[key] = wire.MachinePermission(
             holder, row.name, role.name, machine, words, request.until, older=self._in_line(), pinned=pinned, named_id=str(row.id))
@@ -11944,7 +12082,7 @@ done
         positions = wait_positions(reading)
         view = wire.ViewReply(reading)
         self._publish_replies(replace(published, view=view, wait_positions=positions, placement_waits={},
-                                      view_bytes=wire.encode_reply(view).encode(), mine_bytes=b""))
+                                      view_bytes=b"", mine_bytes=b""))
 
     def _move_destination(self, request: wire.QueueMoveRequest | wire.QueueUndoRequest, revision: QueueMoveRevision,
                           ranked: list[tuple[Path, records.RankedWaiter]]
@@ -12720,7 +12858,9 @@ done
         now = self.clock.monotonic()
         # While steps wait, the effective pass interval is the larger of the waiting interval and the minimum pass gap.
         due = max(self._pass_due_at(), self._pass_allowed_at())
-        delay = min(timeout, max(0, min(due, self.next_source_check, self.next_config_watch_retry) - now))
+        interval = self._snapshot_interval()
+        delay = min(timeout, max(0, min(due, self.next_source_check, self.next_config_watch_retry,
+                                        self.view_file.due_at(interval), self.queue_file.due_at(interval)) - now))
         ready = self.epoll.poll(-1 if delay == float("inf") else delay)
         connections = {descriptor: ConnectionReadiness(connection, events) for descriptor, events in ready
                        if (connection := self.connections.get(descriptor)) is not None}
@@ -12825,6 +12965,8 @@ done
                 self._schedule_pass()
         if self.stopped:
             return
+        self._write_when_due(self.view_file)
+        self._write_when_due(self.queue_file)
         if self.clock.monotonic() >= self.next_source_check:
             self._check_sources()
         if not self.stopped:
@@ -12909,6 +13051,9 @@ done
             recoveries = tuple(self.mac_disk_recoveries.values())
             berth_install = self.mac_berth_install
         self.stopped = True
+        # The last state reaches the files before a stop or a reload.
+        for snapshot in (self.view_file, self.queue_file):
+            snapshot.write(self.clock.monotonic())
         self.alerts.close()
         if self.stack_sampler is not None:
             self.stack_sampler.close()

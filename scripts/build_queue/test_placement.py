@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from collections.abc import Callable, Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext, redirect_stderr, redirect_stdout
@@ -4369,6 +4369,7 @@ class PlacementTests(unittest.TestCase):
             self.assertEqual(worker.probe_next(), evidence_key)
             _ = fixture.run_pass()
             self.assertNotIn(assignment.episode, fixture.server.current_assignments)
+            _ = publish_candidate(fixture, other)
             self.assertEqual(assignment_for(fixture, other).destination, destination)
 
     def test_a_guest_gate_that_took_no_run_after_its_consume_closes_for_a_retry(self) -> None:
@@ -8980,6 +8981,46 @@ class NamedTargetHoldTests(unittest.TestCase):
                 self.assertEqual(granted.since, request.since)
                 self.assertEqual(granted.destination.target, target)
 
+    def test_mac_block_allows_only_the_kept_guest_owner_in_one_pass(self) -> None:
+        with PlacementFixture() as fixture:
+            other = mac_linux_and_natedev_request(fixture, natedev=False)
+            kept = mac_linux_and_natedev_request(fixture, natedev=False)
+            directory = fixture.root / "mac-block"
+            directory.mkdir()
+            with mock.patch.dict(os.environ, {"MAC_TEST_STATE_DIR": str(directory)}):
+                now = datetime.now(UTC)
+                block = mac_test.PendingMacBlock("holder", "maintenance", now, now + timedelta(hours=1),
+                    mac_test.HolderQueue("holder"), mac_test.NO_SHOWRUNNER, "not_configured",
+                    mac_test.WaitingOnLocalRun("a build"),
+                    keep=(build_hold.ProcessIdentity(kept.owner.pid, kept.owner.start_time),))
+                mac_test.write_block(directory / "block.json", block)
+                for request in (other, kept):
+                    _ = publish_candidate(fixture, request, placement.TemporaryExclusion("busy"))
+                    wait, = fixture.connect(request).replies()
+                    self.assertIsInstance(wait, wire.PlacementWait)
+                _ = publish_candidate(fixture, kept)
+                _ = publish_candidate(fixture, other)
+                _ = fixture.run_pass()
+                self.assertNotIn(other.episode, fixture.server.current_assignments)
+                self.assertIn(kept.episode, fixture.server.current_assignments)
+                self.assertEqual(assignment_for(fixture, kept).destination.target, "mac-linux")
+
+    def test_a_named_hold_releases_an_unstarted_offer_for_a_kept_run(self) -> None:
+        for target in ("mac", "mac-linux"):
+            with self.subTest(target=target), PlacementFixture() as fixture:
+                other, kept = [placement_request(fixture) if target == "mac"
+                               else mac_linux_and_natedev_request(fixture, natedev=False) for _ in range(2)]
+                _ = publish_candidate(fixture, other)
+                offer = assignment_for(fixture, other)
+                _ = self.hold(target, keep=(build_hold.ProcessIdentity(kept.owner.pid, kept.owner.start_time),))
+                wait, = fixture.server.handle_request(other)
+                self.assertIsInstance(wait, wire.PlacementWait)
+                _ = publish_candidate(fixture, kept)
+                _ = fixture.run_pass()
+                self.assertEqual(assignment_for(fixture, kept).destination.target, target)
+                saved = fixture.server.assignments[execution_identity.attempt_key(offer.episode, offer.attempt)]
+                self.assertIsInstance(saved.state, placement.ClosedAssignment)
+
     def test_a_named_hold_checks_an_offer_again_before_launch(self) -> None:
         for target in ("mac", "mac-linux"):
             with self.subTest(target=target), PlacementFixture() as fixture:
@@ -8997,8 +9038,13 @@ class NamedTargetHoldTests(unittest.TestCase):
                         mac_test.MAC_LINUX_CLAIM_ID_PREFIX + "fixture", assignment.episode, assignment.attempt)
                     holder = placement.ClaimHolderIdentity(assignment.owner.host, gate_process.pid, gate_process.start_time)
                     consume = wire.ConsumePermission("named-hold", assignment, claim, holder, guest_proof_required=True)
-                path = self.hold(target)
                 with mock.patch.object(mac_run, "claim_held", return_value=True):
+                    # A block takes the claim lock. No permission can pass while the block is written.
+                    with claim_state.locked(mac_test.state_paths().lock):
+                        changing, = fixture.server.handle_request(replace(consume, request_id="claim-lock"))
+                    assert isinstance(changing, wire.DispatchStatus), changing
+                    self.assertEqual(changing.permission, placement.NoLaunchPermission(placement.TARGET_HOLD_CHANGING))
+                    path = self.hold(target)
                     refused, = fixture.server.handle_request(consume)
                     assert isinstance(refused, wire.DispatchStatus), refused
                     self.assertEqual(refused.permission, placement.NoLaunchPermission(placement.TARGET_HELD))

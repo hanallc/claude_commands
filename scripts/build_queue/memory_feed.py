@@ -1333,15 +1333,15 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
     runs_on = step_runs_on(route, routes, step, folder, package, candidates=candidates)
     route_excludes_mac = isinstance(route, target_config.LocalRequired) or (
         isinstance(route, target_config.PinnedTarget) and not routes.is_mac(route.target))
-    owns_hold = mac_hold_owned_by(routes, waiting_session)
+    passes_hold = mac_hold_passes(routes, waiting_session, candidates)
     notes: TargetNotes = {"runs_on": runs_on.text(), "targets": list(runs_on.targets),
                           "because": route_reason(runs_on.reason), "mac_text": ""}
     if not route_excludes_mac:
         fit = routes.route_fit(route, step, folder, package)
         # For a held Mac, an allowed route gets its note from the hold.
-        if not (owns_hold and isinstance(fit, target_availability.Allowed)):
+        if not (passes_hold and isinstance(fit, target_availability.Allowed)):
             notes["mac_text"] = target_availability.mac_reason(fit)
-    if not owns_hold and mac_only_route(route, routes) and (holds := mac_wait_reason(routes, folder, candidates)):
+    if not passes_hold and mac_only_route(route, routes) and (holds := mac_wait_reason(routes, folder, candidates)):
         notes["because"] = route_reason(holds)
         notes["mac_state"] = holds
         notes["mac_text"] = ""
@@ -3379,18 +3379,26 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             assert_never(reason)
 
 
-def mac_hold_owned_by(routes: target_availability.MacRoutes, session_id: str) -> bool:
-    """Check whether the session owns the hold on this Mac target."""
+def mac_hold_passes(routes: target_availability.MacRoutes, session_id: str,
+                    candidates: Sequence[placement.CandidateEligibility]) -> bool:
+    """Use the queue decision for a kept run from another session."""
     mac = routes.mac
-    return (bool(session_id) and isinstance(mac, targets.TargetSnapshot)
-            and isinstance(state := mac.states[0], targets.Held)
-            and state.holder_session == targets.HolderSession(session_id))
+    if not isinstance(mac, targets.TargetSnapshot) or not isinstance(state := mac.states[0], targets.Held):
+        return False
+    if session_id and state.holder_session == targets.HolderSession(session_id):
+        return True
+    return any(row.destination.target == mac.target.name and row.destination.provider == "mac"
+               and (isinstance(row.eligibility, placement.AllowedHost)
+                    or isinstance(row.eligibility, placement.TemporaryExclusion)
+                    # The queue gives these reasons only after the hold and block checks pass.
+                    and row.eligibility.reason in ("busy", placement.MAC_OUTAGE_WAIT))
+               for row in candidates)
 
 
 def mac_wait_reason(routes: target_availability.MacRoutes, folder: str,
                     candidates: Sequence[placement.CandidateEligibility], *, session_id: str = "") -> str:
     """Name the current Mac wait and use the repository scope from placement."""
-    if mac_hold_owned_by(routes, session_id):
+    if mac_hold_passes(routes, session_id, candidates):
         return ""
     mac = routes.mac
     if isinstance(mac, targets.TargetSnapshot):

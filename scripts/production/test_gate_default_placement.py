@@ -592,7 +592,7 @@ class GateDefaultPlacementTests(unittest.TestCase):
                     saved, placement.CurrentAssignment(), placement.NoProviderClaim()))
                 result = gate.GateRun((), 1, 0, tests_reused=True)
                 with (mock.patch.object(admission_client, "placement_status", return_value=status) as check,
-                      mock.patch.object(treekey, "tree_key", return_value="fixture-source") as source,
+                      mock.patch.object(treekey, "read_tree_key", return_value="fixture-source") as source,
                       mock.patch.object(first_step, "admitted_run") as admit,
                       mock.patch.object(gate.scratch, "copy_lock", return_value=nullcontext()),
                       mock.patch.object(gate, "gate_recovery", return_value=nullcontext()),

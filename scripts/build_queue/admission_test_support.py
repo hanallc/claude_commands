@@ -156,6 +156,8 @@ class ObservedAdmissionServer(service.AdmissionServer):
         self.check_access: Callable[[str], None] = check_access
         self.before_admission: Callable[[], None] = before_admission
         self.wake_lock: threading.Lock = threading.Lock()
+        # A test that reads the state files sees the last pass. A test of the write interval turns this off.
+        self.writes_files_each_pass: bool = True
         super().__init__(state_dir, clock, readings, proc, fault=fault, socket_path=socket_path, host_probe=host_probe,
                          job_start_reader=job_start_reader, caller_role=caller_role,
                          member_row=member_row, member_producer=member_producer,
@@ -166,6 +168,10 @@ class ObservedAdmissionServer(service.AdmissionServer):
     def close(self) -> None:
         with self.wake_lock:
             super().close()
+
+    @override
+    def _snapshot_interval(self) -> float:
+        return 0.0 if self.writes_files_each_pass else super()._snapshot_interval()
 
     @staticmethod
     def _fixture_pin(connection: service.Connection | service.NoConnection) -> wire.MachinePin | None:
@@ -523,10 +529,14 @@ def _fixture_alert_recipient(duty: staff.Duty, record: staff.StaffSnapshot | Non
 def fixture_candidates(request: wire.PlacementRequest, pin: str) -> tuple[placement.PlacementCandidate, ...] | str:
     """The test's own candidates; a pin to a machine outside them reads the configuration, as the queue does (L2602 part a).
 
-    No caller names a machine, so a step that a producer pinned to hana-gpu sends no hana-gpu candidate.
+    No caller names a machine, so a step that a producer pinned to hana-gpu sends no pinned hana-gpu candidate.
+    A routed Hana step sends its routed hana-gpu reading (List 132), so a pin to a pinned-only machine reads the configuration.
     """
+    from scripts.build_targets import target_config
+
     candidates = request.constraints.candidates
-    if not pin or any(candidate.destination.target == pin for candidate in candidates):
+    if not pin or (any(candidate.destination.target == pin for candidate in candidates)
+                   and pin not in target_config.pinned_target_names(target_config.read_registry())):
         return candidates
     return service._configured_candidates(request, pin)  # pyright: ignore[reportPrivateUsage]
 
@@ -1332,7 +1342,7 @@ def private_provider_evidence(fixture: AdmissionFixture, key: placement.HostEvid
             else:
                 holder = placement.ResourceHolderSession(blocking.key)
     else:
-        block = mac_test.blocking_claim_block(paths, key.session)
+        block = mac_test.blocking_claim_block(paths, key.session, fixture.server.owner_lineage(key.local_hold_owner))
         if not isinstance(block, mac_test.NoMacBlock):
             eligibility = placement.TemporaryExclusion("blocked")
         scope = claim_state.target_claim_scope(paths, key.repository) if claims else None

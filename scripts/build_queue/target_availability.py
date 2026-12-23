@@ -87,7 +87,7 @@ def availability_rows(snapshots: Snapshots, labels: Mapping[str, unit_labels.Uni
             if isinstance(state, targets.Held):
                 identity = holder_labels(state, labels)
                 rows.append({"target": name, "state": "Blocked" if isinstance(snapshot.target, SshTarget) else "Held",
-                             "reason": " | ".join(part for part in (state.reason, hold_words.saved_words(state.words)) if part),
+                             "reason": " | ".join(part for part in (state.reason, state.waiting, hold_words.saved_words(state.words)) if part),
                              "holder": state.holder, "unit": identity.unit,
                              "showrunner": identity.showrunner,
                              "since": targets.start_text(state.since, zone), "until": targets.end_text(state.end, zone)})
