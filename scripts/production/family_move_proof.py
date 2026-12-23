@@ -853,10 +853,17 @@ def _close_change(plan: family_move.Plan, proof: Proof, server: serve.ReviewLink
 
 @dataclass(frozen=True)
 class OldForm:
-    """The revision of one open change on the two pages that nate can have open at the move."""
+    """The revision of one open change on the two pages that nate can have open at the move.
+
+    The proof presses Works on the card and Not works in the Studio. Each press has its receiver field and its recipients.
+    """
     item: str
     card: str
     studio: str
+    card_receiver: str
+    studio_receiver: str
+    card_recipients: tuple[staff.StaffId, ...]
+    studio_recipients: tuple[staff.StaffId, ...]
 
 
 type OldForms = dict[str, OldForm]
@@ -866,6 +873,11 @@ def _card_revision(change: review_items.ReviewItem, members: staff.StaffSnapshot
     assets: dict[str, str] = {}
     review_page.retain_asset(change, assets)
     return review_page.record_revision(change, assets, members)
+
+
+def _receiver_field(receivers: dict[str, page_frame.SendReceiver], outcome: str) -> str:
+    """Return the field that the script of each page adds to its form."""
+    return change_browser.receiver_field(change_browser.action_receiver(receivers, outcome, ""))
 
 
 @item_changes.session
@@ -881,8 +893,11 @@ def old_change_forms(plan: family_move.Plan) -> OldForms:
         item = list_records.load(plan.keeper, identity) if identity else None
         target = (review_actions.linked_change_target(plan.keeper, item, change)
                   if item and item.state is not list_records.ItemState.CLOSED else None)
-        forms[change.key] = OldForm(identity, _card_revision(change, members),
-                                    review_page.linked_change_revision(change, target) if target else "")
+        forms[change.key] = OldForm(
+            identity, _card_revision(change, members), review_page.linked_change_revision(change, target) if target else "",
+            _receiver_field(review_page.review_receivers(change, members), "works"),
+            _receiver_field(review_page.linked_change_receivers(change, members, target), "not works") if target else "",
+            review_page.review_action_recipients(change, members)["works"], target.fault_recipients if target else ())
     return forms
 
 
@@ -909,19 +924,26 @@ def check_old_forms(plan: family_move.Plan, proof: Proof, forms: OldForms) -> No
 
 
 def _check_old_verdict(plan: family_move.Plan, proof: Proof, server: serve.ReviewLinksServer, key: str, verdict: str,
-                       address: str, fields: dict[str, str], headers: dict[str, str], deliveries: list[str]) -> None:
-    """One press on an old page gives one verdict on the item and no message. A repeat changes nothing."""
+                       address: str, fields: dict[str, str], headers: dict[str, str], recipients: tuple[staff.StaffId, ...],
+                       sends: list[tuple[staff.StaffId, str]]) -> None:
+    """One press on an old page gives one verdict on the item and one message to each recipient. A repeat changes nothing."""
     identity = next(row["item"] for row in plan.moved() if row["key"] == key)
     file = list_records.item_store(plan.keeper).path(identity)
 
     # The first repeat waits for the end of the press.
     _ = request(server, address, fields, headers)
-    saved, sent = file.read_bytes(), len(deliveries)
+    saved, sent = file.read_bytes(), len(sends)
+    item = list_records.load(plan.keeper, identity)
+    title = item_changes.cells(item, key)["Change"]
+    told = Counter(recipient for recipient, message in sends
+                   if f": {verdict}\n" in message and f"\nChange: {title}\n" in message)
+    proof.check(f"the verdict of the old page on {key} goes one time to each of its {len(recipients)} recipients",
+                bool(recipients) and told == Counter(set(recipients)), 0)
     _ = request(server, address, fields, headers)
     item = list_records.load(plan.keeper, identity)
     proof.check(f"an old page sets one verdict on {key} and a repeat changes nothing",
                 verdict_words(item, key) == (verdict, (verdict,)) and file.read_bytes() == saved
-                and len(deliveries) == sent and not any(review_page.card_url(key) in notice.words
+                and len(sends) == sent and not any(review_page.card_url(key) in notice.words
                                                         for notice in the_list.feedback_requests(item).values()), 0)
 
 
@@ -929,7 +951,8 @@ def _pressed_change(plan: family_move.Plan, forms: OldForms, reserved: set[str])
     """Choose an open change with a Studio form that no other check uses."""
     for row in plan.moved():
         form = forms.get(row["key"])
-        if form is None or not form.studio or form.item != row["item"] or row["key"] in reserved:
+        if (form is None or not form.studio or form.item != row["item"] or row["key"] in reserved
+                or not form.card_recipients or not form.studio_recipients):
             continue
         if not verdict_words(list_records.load(plan.keeper, row["item"]), row["key"])[0]:
             reserved.add(row["key"])
@@ -950,12 +973,14 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys:
     browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
     token = change_browser.row_token(browser, key)
     sent_after: list[str] = []
+    sends: list[tuple[staff.StaffId, str]] = []
 
     def accept(recipient: staff.StaffId, sender: str, message: str, **options: str) -> change_page.DeliveryConfirmed:
         assert recipient and sender and options
         if options.get("key", "") in keys:
             sent_after.append(options["key"])
         deliveries.append(message)
+        sends.append((recipient, message))
         return change_page.DeliveryConfirmed()
 
     def notices(words: str) -> list[list_records.PageFeedback]:
@@ -982,7 +1007,8 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys:
           patch.object(list_page, "recover_pending", startup), page_server() as server):
         button = "not works" if changes else "answer"
         address = list_page.STUDIO_CARD_PATH if changes else review_page.PAGE_PATH
-        studio = {"revision": forms[key].studio, "studio_item": f"{plan.keeper}/{linked['item']}"} if changes else {}
+        studio = {"revision": forms[key].studio, "studio_item": f"{plan.keeper}/{linked['item']}",
+                  "receiver": forms[key].studio_receiver} if changes else {}
         cancelled = send_hold.new_hold_id()
         removed = "Undo the change proof layout."
         if changes:
@@ -1031,14 +1057,15 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys:
                                 not server.send_holds.send_now(cancelled) and not notices(removed)
                                 and not any(removed in message for message in deliveries), 0)
                     _check_old_verdict(plan, proof, server, key, f"not works: {words}", address, fields,
-                                       {**headers, send_hold.HOLD_HEADER: "0"}, deliveries)
+                                       {**headers, send_hold.HOLD_HEADER: "0"}, forms[key].studio_recipients, sends)
                     second = chosen[1]
                     card = {"row": second, "token": change_browser.row_token(browser, second), "outcome": "works",
-                            "feedback": "", "revision": forms[second].card}
+                            "feedback": "", "revision": forms[second].card, "receiver": forms[second].card_receiver}
                     direct = {review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16),
                               send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
                     _ = request(server, review_page.PAGE_PATH, card, direct)
-                    _check_old_verdict(plan, proof, server, second, "works", review_page.PAGE_PATH, card, direct, deliveries)
+                    _check_old_verdict(plan, proof, server, second, "works", review_page.PAGE_PATH, card, direct,
+                                       forms[second].card_recipients, sends)
             if not changes:
                 saved = notices(words)
                 proof.check(f"the {kind} form saves and sends its words once",
