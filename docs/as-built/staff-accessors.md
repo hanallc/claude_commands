@@ -325,7 +325,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/accounts/session_state.py` | read | StaffRow, Exited, Paused |
 | `scripts/accounts/unit_watchdog.py` | read | active, initial_snapshot, snapshot |
 | `scripts/adhoc_review/migrate_legacy.py` | read | `local_snapshot` supplies staff IDs and current session IDs for review file migration. |
-| `scripts/adhoc_review/shared_review.py` | read | snapshot supplies the staff names and current sessions for join |
+| `scripts/adhoc_review/shared_review.py` | read | snapshot supplies the staff names and current sessions for join; lead_identity gives the session of the caller |
 | `scripts/agents/codex_test_support.py` | read | CodexBackend (fixture) |
 | `scripts/agents/detached_runs.py` | read | local_snapshot, snapshot, supplied_snapshot |
 | `scripts/agents/models_conf_publish_test_support.py` | none | The registry fixture makes no staff calls. |
@@ -345,8 +345,8 @@ The shared pane launch builder uses `set_home`.
 | `scripts/aws_target/config.py` | read | Duty is the type of the alert recipient settings. |
 | `scripts/build_targets/exempt_test_support.py` | read | StaffId, StaffRow and StaffSnapshot; the fixture patches local_snapshot with the lane exempt unit row |
 | `scripts/build_targets/working_set.py` | read | local_snapshot |
-| `scripts/build_hold/build_hold.py` | read | snapshot, initial_snapshot, by_id, by_member_reference; holder keys are fixed staff ids, and the current name, session and message address come from the row |
-| `scripts/build_hold/owning_session.py` | read | local_snapshot, OpenRun; `run_resolution` matches the run folder to a row's open run and takes its current session |
+| `scripts/build_hold/build_hold.py` | read | snapshot, initial_snapshot, by_id, by_member_reference, lead_identity; holder keys are fixed staff ids, and the current name, session and message address come from the row |
+| `scripts/build_hold/owning_session.py` | read | local_snapshot, OpenRun; `run_resolution` matches the run folder to a row's open run and takes its current session; `lead_identity` selects the shell session |
 | `scripts/buildlog/mac_idle.py` | read | Duty selects the Mac idle and repair notices. |
 | `scripts/buildlog/mac_idle_test_support.py` | read | snapshot |
 | `scripts/buildlog/machine_watch.py` | read | Duty selects the machine outage and idle block notices. |
@@ -378,7 +378,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/direct/item_steps.py` | read | list_keeper_id finds the List folder. StaffId names the keeper of a Working item. |
 | `scripts/direct/move_to_unit_folder.py` | read and write | initial_snapshot, StaffRow, OpenRun, set_run |
 | `scripts/direct/pass_record.py` | read | StaffRow, StaffSnapshot, StaffId, SessionHome, WorktreeUnfilled, ReportsTo, initial_snapshot, by_id |
-| `scripts/direct/phase_reservation.py` | read | snapshot, WorktreeUnfilled |
+| `scripts/direct/phase_reservation.py` | read | snapshot, caller_identity, lead_identity, WorktreeUnfilled |
 | `scripts/direct/phase_reviewers.py` | read | local_snapshot, find; clear_phase_review.sh runs it |
 | `scripts/direct/phase_table.py` | read | active, snapshot |
 | `scripts/direct/phase_wait_holder.py` | read | snapshot, by_id, StaffId, StaffRow; verify.sh runs it through verify_helper |
@@ -408,7 +408,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/herdr/side_pane.py` | read | runtime_id |
 | `scripts/herdr/turn_end.py` | write | snapshot, backend, native_id, runtime_id, retire; worker_admission.parent, find_worker, transcript_source, transcript_entries |
 | `scripts/herdr/worker_panes.py` | write | snapshot, runtime_id, row_operation, slot_operation; worker_admission.publish |
-| `scripts/hooks/conversation_pause.py` | read | local_by_current_session; StaffSnapshot, LiveDoc, WrappedDoc |
+| `scripts/hooks/conversation_pause.py` | read | local_by_current_session, lead_identity; StaffSnapshot, LiveDoc, WrappedDoc |
 | `scripts/hooks/conversation_pause_test_support.py` | write | LiveDoc; fixture_member calls ensure |
 | `scripts/hooks/goal_card.py` | read | Reads staff.json for the current session. StaffRow.from_json, StaffSnapshot, active |
 | `scripts/hooks/herdr_tab_title.py` | read | snapshot |
@@ -550,7 +550,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/promotion.py` | read | snapshot, LiveDoc; identifies the owner of the live document |
 | `scripts/production/proposal_issue.py` | read | snapshot, StaffId |
 | `scripts/production/proposals_folder.py` | read | initial_snapshot |
-| `scripts/production/proposals_table.py` | read | none (StaffSnapshot type) |
+| `scripts/production/proposals_table.py` | read | lead_identity gives the calling session; StaffSnapshot type |
 | `scripts/production/prune_phase_notes.py` | read | snapshot |
 | `scripts/production/question_test_support.py` | read | none (StaffSnapshot type for the legacy question fixture) |
 | `scripts/production/queue_move.py` | read | snapshot, for the rows of the owner queue |
@@ -569,7 +569,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/showrunner_parent.py` | write | cli_result, move, operation, snapshot |
 | `scripts/production/showrunner_tree.py` | read | active, snapshot |
 | `scripts/production/showrunners.py` | read | initial_snapshot, runtime_id, snapshot |
-| `scripts/production/staff.py` | owner | Writes `staff.json` and retains outgoing sessions for the refusal scan. |
+| `scripts/production/staff.py` | owner | Writes `staff.json` and retains outgoing sessions for the refusal scan. `lead_identity` gives the Codex thread of a producer, showrunner or unit, else the Claude session. A Codex worker and its child process can inherit the other ID. |
 | `scripts/production/staff_rows_test_support.py` | read | none (StaffRow, StaffId, StaffRoot, ReportsTo and UnitDetails fixture types) |
 | `scripts/production/staff_move.py` | write | cli_result, main, move, operation, snapshot |
 | `scripts/production/staff_sources.py` | write | active, apply_seed, cli_result, ensure, initial_snapshot, native_id, operation, set_doc, snapshot |

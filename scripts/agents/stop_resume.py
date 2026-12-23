@@ -6293,7 +6293,7 @@ def move_sessions(sessions: list[str], target: str, *, why: str, warn_seconds: i
             try:
                 if isinstance(batch.intent, moves.SelectedGroupMove) and isinstance(batch.progress, MoveBatchProgress):
                     accounts.register_group_batch(batch.intent.group, batch.progress.record.progress)
-                caller = staff.caller_identity()
+                caller = staff.lead_identity(record=record)
                 caller_row = record.by_current_session(caller) if caller else None
                 caller_selected = any(member.reference == caller or (caller_row is not None and member.reference == caller_row.id)
                                       for member in members.values())
@@ -6959,7 +6959,7 @@ def _run_move_pass(sessions: list[str], *, watch: MoveHolderWatch, aliases: dict
                 _write_move_progress(batch, session, results[session])
                 continue
             locks[session] = row
-        caller = staff.caller_identity()
+        caller = staff.lead_identity()
         force_child = _detached_moves.get()
         if (batch.user_command or batch.transfer_held) and held and (
                 force_child or any(row.identity == caller for row in (*locks.values(), *held.values()))):

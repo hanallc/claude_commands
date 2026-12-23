@@ -5142,7 +5142,7 @@ def rename_member(old: str, new: str, record: staff.StaffSnapshot) -> staff.Staf
         if row is not None:
             return row
     rows = [row for row in record.rows if base_kind(row.kind) in {"showrunner", "unit", "worker"}]
-    caller = record.by_current_session(staff.caller_identity())
+    caller = record.by_current_session(staff.lead_identity(record=record))
     local = ([row for row in rows if row.id == caller.id or row.parent == staff.ReportsTo(caller.id)]
              if caller is not None and base_kind(caller.kind) in {"showrunner", "unit"} else [])
     for scope in (local, rows):
