@@ -602,7 +602,8 @@ def list_question_target(path: Path, item: str, number: int, title: str,
                          alert_owner: staff.StaffId | None = None) -> QuestionDeliveryTarget:
     # The command names the record's folder, so a recipient never answers a same-number record in its own folder.
     command = _LIST_ANSWER_PREFIX + f"{{item}} --keeper {shlex.quote(keeper)}" + _LIST_ANSWER_SUFFIX
-    return QuestionDeliveryTarget(path, item, recipient, f"List item {number}", title, command, alert_owner, keeper=keeper)
+    return QuestionDeliveryTarget(record_store.live_list_folder(path), item, recipient, f"List item {number}",
+                                  title, command, alert_owner, keeper=keeper)
 
 
 def image_question_target(path: Path, image: image_store.ImageRecord) -> QuestionDeliveryTarget:
@@ -4197,7 +4198,8 @@ def delivery_failure_alert(failure: DeliveryFailure, tries: int, source: Path, r
 def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, source: Path, row: str,
                             message: str, recipients: tuple[AlertTarget, ...],
                             attempt: str, title: str = "Change review delivery needs attention",
-                            errors: tuple[type[Exception], ...] = SEND_ERRORS, question: bool = False) -> bool:
+                            errors: tuple[type[Exception], ...] = SEND_ERRORS, question: bool = False,
+                            allow_failed_recipient: bool = False) -> bool:
     reached = False
     routes: list[duty_alert.Recipient] = []
     for recipient in recipients:
@@ -4211,6 +4213,8 @@ def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, sour
     for failure in failures:
         alert = delivery_failure_alert(failure, tries, source, row, message, title)
         targets = tuple(route for route in routes if alert_route_allowed(route, failure.recipient))
+        if allow_failed_recipient and not targets:
+            targets = tuple(routes[:1])
         if question and not targets:
             # The alert has its own key. The only showrunner can receive it.
             targets = tuple(routes) or (duty_alert.configured(conf.read("review_links"), "unrouted_alert_recipient", staff.snapshot()),)

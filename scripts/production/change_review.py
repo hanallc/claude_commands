@@ -227,6 +227,7 @@ def _test_path(name: str) -> bool:
     *folders, filename = name.split("/")
     return ((filename.startswith("test_") and filename.endswith(".py"))
             or filename.endswith(("_test_support.py", ".fixture"))
+            or (filename.endswith(".rs") and "tests" in folders)
             or any(folder in ("fixtures", "test_fixtures", "testdata") for folder in folders))
 
 

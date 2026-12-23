@@ -67,7 +67,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         keeper, unit, item, _, _ = self.go_fixture()
         choice = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.CHOICE, target=unit.id,
             what="Which view?", why="The page has two views.", config=False, requester=keeper.id, source=keeper.name,
-            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page."))
+            details=list_records.ChoiceDetails(("Keep", "Undo"), "The team updates the page.")).ask
         token = list_page.signed_token(list_page.form_secret(self.root), keeper.id, item.id,
                                        go_ledger.token_prefix(choice.ask_id))
         body = urlencode(dict(keeper=keeper.id, id=item.id, ask=choice.ask_id, token=token,
@@ -81,8 +81,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             _ = self.server.send_holds.result(cast(str, fields["hold"]), wait=TEST_HANG_GUARD_SECS)
             status, _, replay = self.held_http("POST", go_ledger.GO_PATH, body, headers=headers)
             self.assertEqual((status, replay.get("saved_answer")), (200, "Undo"), replay)
-            sent.assert_called_once()
-            self.assertEqual(sent.call_args.args[0], unit.id)
+            self.assertCountEqual([(call.args[0], call.args[2]) for call in sent.call_args_list],
+                [(person, f"nate answered Undo on item {item.number}.\nQuestion: Which view?") for person in (unit.id, item.producer)])
 
     @patch.object(review_actions, "list_question_action", new=Mock(return_value=None))
     def test_studio_recovery_retries_only_the_answer(self) -> None:
@@ -2319,6 +2319,80 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
 })();
 """)
 
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Needs me browser test.")
+    def test_needs_me_refresh_keeps_only_rows_from_the_unreadable_store(self) -> None:
+        keeper, _, item, _, body = self.go_fixture()
+        members = staff.snapshot()
+        with (patch.object(staff, "snapshot", side_effect=[staff.StaffUnreadable("Single staff failure."), members]),
+              redirect_stderr(StringIO()) as log):
+            failed = self.request(for_you_page.PAGE_PATH)
+        self.assertEqual(failed.status, 200)
+        self.assertIn(b'data-keep-rows="list-go"', failed.body)
+        # The page names the source with one plain reason. The server log keeps the full reason.
+        self.assertIn(b"staff: At least one record could not be read.", failed.body)
+        self.assertNotIn(b"Single staff failure.", failed.body)
+        self.assertIn("For you staff: Single staff failure.", log.getvalue())
+        revision = "b" * 40
+        need.add_need("mac", revision, "Apply settings.", "release")
+        store = ActionStore()
+        action = store.add(title="Restore access", command="github-warmup", machine="mac", cwd="/fixture",
+                           requested_by="release", reason="Access expired.", waits="Release", concerns="console",
+                           dedupe_key="access")
+        evaluate = self.open_for_you_browser()
+
+        def refresh(source: str, *titles: str, initial: bool = False) -> None:
+            evaluate(r"""
+(async()=>{
+ const [source,titles,initial]=EXPECTED;
+ if(!initial) actionFrame.contentWindow.dispatchEvent(new Event('focus'));
+ const notice=()=>stops().querySelector('[data-for-you-sources]').textContent;
+ const shown=()=>[...stops().querySelectorAll('article:not([hidden]) h2')].map(node=>node.textContent).sort();
+ await until(()=>(source ? notice().includes(source) : !notice()) &&
+  JSON.stringify(shown())===JSON.stringify(titles.sort()),14000).catch(()=>{
+   throw Error(JSON.stringify({source,titles,shown:shown(),notice:notice()}));
+  });
+ check(stops().querySelector('[data-stops-count]').textContent===String(titles.length),'The group counts the visible rows.');
+ check(page().querySelector('#filter-show-needs-me').dataset.filterCount===String(titles.length),
+  'The filter counts the visible rows.');
+})();
+""".replace("EXPECTED", json.dumps([source, titles, initial])))
+
+        go = "Merge needsme to main."
+        refresh("", go, "Rebuild mac", action.title, initial=True)
+        with patch.object(staff, "snapshot", side_effect=staff.StaffUnreadable("Fixture staff failure.")):
+            _ = store.mark_done(action.key, evidence="Access works.")
+            refresh("staff", go, "Rebuild mac")
+        _ = list_page.save_go_no(self.root, body)
+        record = list_records.folder(keeper.id) / f"{item.id}.md"
+        saved = record.read_bytes()
+        _ = record.write_bytes(b"unreadable record")
+        refresh("List: At least one record could not be read.", go, "Rebuild mac")
+        # The restored record has no current index row. The page reads the full record, so the closed Go leaves.
+        _ = record.write_bytes(saved)
+        refresh("", "Rebuild mac")
+        with patch.object(need, "read_needs", side_effect=OSError("Fixture requests failure.")):
+            refresh("rebuild needs", "Rebuild mac")
+        pending = store.add(title="Check permissions", command="yes", machine="mac", cwd="/fixture",
+                            requested_by="release", reason="Check access.", waits="Release", concerns="console",
+                            dedupe_key="permissions")
+        refresh("", "Rebuild mac", pending.title)
+        (need.needs_folder() / f"mac-{revision}.json").unlink()
+        need.add_need("natedev", revision, "Apply settings.", "release")
+        is_file = Path.is_file
+
+        def read_file(path: Path) -> bool:
+            if path.parent == store.folder / "cleared-rebuilds":
+                raise PermissionError("Cannot read the receipt.")
+            return is_file(path)
+
+        with (patch.object(ActionStore, "list", side_effect=OSError("Fixture action failure.")),
+              patch.object(Path, "is_file", read_file)):
+            _ = store.mark_done(pending.key, evidence="Permissions work.")
+            refresh("rebuild clear receipt: At least one record could not be read.", "Rebuild natedev", pending.title)
+        refresh("", "Rebuild natedev")
+        (need.needs_folder() / f"natedev-{revision}.json").unlink()
+        refresh("")
+
     def test_for_you_page_shows_readable_cards_when_one_record_is_bad(self) -> None:
         store = ActionStore()
         action = store.add(title="Restore GitHub access", command="github-warmup", machine="natedev",
@@ -2342,6 +2416,15 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertIn(b'<p data-for-you-partial>At least one record could not be read.', reply.body)
                     self.assertIn(b"Unavailable sources", reply.body)
                     self.assertIn(source, reply.body)
+            for name in ("first.json", "second.json"):
+                _ = (need.needs_folder() / name).write_text("{", encoding="utf-8")
+            with redirect_stderr(StringIO()) as log:
+                notice = self.request(for_you_page.PAGE_PATH).body
+            # The page names the source once. The server log names each damaged request.
+            self.assertEqual(notice.count(b"\nrebuild needs: At least one record could not be read."), 1)
+            for name in ("first.json", "second.json"):
+                self.assertEqual(log.getvalue().count(f"\nFor you rebuild needs: Rebuild request {name}:"), 1)
+                (need.needs_folder() / name).unlink()
             _ = (store.folder / "bad.json").write_text("{", encoding="utf-8")
             with patch.object(need, "read_needs", side_effect=OSError("Fixture store read failed.")):
                 failed_store = self.request(for_you_page.PAGE_PATH)
@@ -2445,6 +2528,32 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
  Object.defineProperty(actionFrame.contentWindow.navigator,'clipboard',{value:clipboard});
  access.querySelector('[data-copy-code]').click();
  check(copied==='github-warmup' && badgeCount()==='2','Copy keeps the open action.');
+ const details=rebuild.querySelector('.stop-controls a');
+ check(details?.textContent==='Rebuild details' && details.getAttribute('href')==='/console/?page=rebuilds' &&
+       details.target==='_top' && !access.querySelector('a[href="/console/?page=rebuilds"]'),
+       'Only the rebuild links to Rebuild details.');
+ rebuild.querySelector('[data-for-you-clear]').focus();
+})();
+""")
+            browser = shared_chrome(self)
+            for event in ("rawKeyDown", "keyUp"):
+                _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Tab", "code": "Tab",
+                                                               "windowsVirtualKeyCode": 9}, browser.session)
+            evaluate(r"""
+(async()=>{
+ const original=page(), rebuild=stops().querySelector('[data-action="rebuild/natedev"]');
+ const details=rebuild.querySelector('.stop-controls a');
+ check(original.activeElement===details,'Tab moves from Clear to Rebuild details.');
+ details.click();
+ const frame=document.querySelector('iframe[data-console-page=rebuilds]');
+ await until(()=>frame?.contentDocument?.location.pathname==='/console/rebuilds.html' &&
+                 frame.contentDocument.readyState==='complete');
+ check(new URL(location.href).searchParams.get('page')==='rebuilds' && !frame.hidden &&
+       actionFrame.hidden && !frame.contentDocument.querySelector('#console-shell'),
+       'The console selects Rebuilds without a nested console.');
+ entry.click();
+ check(!actionFrame.hidden && page()===original && rebuild.isConnected && !rebuild.hidden,
+       'The Studio keeps the original rebuild row.');
 })();
 """)
             (need.needs_folder() / f"natedev-{revision}.json").unlink()
@@ -2618,6 +2727,8 @@ const until=async(test,message)=>{
                       waits="The release check", concerns="admin-console", dedupe_key="github-access")
         damaged = store.folder / "bad.json"
         _ = damaged.write_text("{", encoding="utf-8")
+        second = store.folder / ("<bad>&" + "x" * 200 + ".json")
+        _ = second.write_text("[]", encoding="utf-8")
         _ = write_config_fixture(conf.path("statusline"))
         expected = rebuild_row.ExpectedSystems("a" * 40, (), "/nix/store/linux", "/nix/store/mac")
         paths = {machine: expected.path_for(machine) for machine in rebuild_row.MACHINES}
@@ -2636,10 +2747,24 @@ const until=async(test,message)=>{
  check(entry.hasAttribute('data-stale'),'The open Studio keeps the partial count stale.');
  check(stops().querySelector('[data-for-you-sources]').textContent.includes('action bad.json'),
        'The warning names the damaged action record.');
+ const warning=stops().querySelector('[data-for-you-sources]');
+ const lines=warning.textContent.split('\n');
+ check(lines.length===3 && lines[0]==='Unavailable sources' &&
+       lines.includes('action bad.json: At least one record could not be read.') &&
+       lines.includes('action <bad>&'+'x'.repeat(200)+'.json: At least one record could not be read.'),
+       'Each damaged file has one line with its name and the plain reason.');
+ check(!warning.children.length,'The browser treats the filename as text.');
+ for(const width of [1200,390]){
+  actionFrame.style.width=width+'px';
+  check(warning.scrollWidth<=warning.clientWidth && warning.scrollHeight<=warning.clientHeight,
+        'The full warning fits at width '+width);
+ }
+ actionFrame.style.removeProperty('width');
  check(stops().querySelector('[data-for-you-retry]').getBoundingClientRect().width>0,'A partial read offers Retry.');
 })();
 """)
             damaged.unlink()
+            second.unlink()
             evaluate(r"""
 (async()=>{
  actionFrame.contentWindow.postMessage('for-you-completed',location.origin);
@@ -2647,6 +2772,7 @@ const until=async(test,message)=>{
  dispatchEvent(new Event('focus'));
  await until(()=>!entry.hasAttribute('data-stale'));
  check(badgeCount()==='1','A complete read clears the stale marker.');
+ check(stops().querySelector('[data-for-you-sources]').hidden,'Recovery hides the source notice.');
  check(!stops().querySelector('[data-for-you-sources]').textContent &&
        !stops().querySelector('[data-for-you-retry]').getBoundingClientRect().width,
        'A complete read removes the source warning and Retry.');
@@ -4876,15 +5002,17 @@ const until=async(test,message)=>{
         morty, item = self.list_keeper_item("The feedback item")
         sent = threading.Event()
         completed = threading.Event()
-        real_deliver = list_page.deliver
-        def complete_delivery(message: list_page.ListFeedbackDelivery | change_page.NoMessageDelivery) -> None:
-            real_deliver(message)
+        real_deliver = list_page.deliver_with_outcome
+        def complete_delivery(message: list_page.ListFeedbackDelivery | change_page.NoMessageDelivery
+                              ) -> change_page.DeliveryOutcome:
+            outcome = real_deliver(message)
             completed.set()
+            return outcome
         def send(_recipient: staff.StaffId, _sender: str, _message: str, **_options: str) -> None:
             sent.set()
         with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((morty,))),
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(list_page, "deliver", side_effect=complete_delivery),
+              patch.object(list_page, "deliver_with_outcome", side_effect=complete_delivery),
               patch.object(change_page, "send_to_staff", side_effect=send) as delivery):
             request = list_page.ListFormRequestPrefix(uuid4().hex, the_list.unread_update(item)).format()
             # The park deadline must stay in the future of the real clock.

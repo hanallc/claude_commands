@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
-from scripts.production import list_records, staff, the_list, workflow
+from scripts.production import list_records, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
@@ -39,14 +39,25 @@ PAGE_NAME = "console.html"
 # The console posts the open page here and reads which other pages hold new items.
 NEWS_NAME = "news"
 MENU_VERSION = "__MENU_VERSION__"
+ACTION_FIELDS = ("item", "jump", "row", "key", "filter-key", "body")
 REVIEW_PLACE_SCRIPT = (review_legacy.SCRIPT
     + f"const actionCardKey=new RegExp({json.dumps('^(?:' + for_you.CARD_KEY.pattern + ')$')});"
-    + r"""function legacyReviewPlace(params, legacy=''){
+    + f"const actionFields={json.dumps(ACTION_FIELDS)},needsMeQuery={json.dumps(FOR_YOU_QUERY)};"
+    + r"""function actionPlace(params){
+ return actionFields.some(name=>params.getAll(name).some(key=>actionCardKey.test(key)));
+}
+reviewPlaceOptions.actionPlace=actionPlace;
+function legacyReviewPlace(params, legacy=''){
+ if(actionPlace(params)){
+  for(const name of new Set(params.keys())) params.delete(name);
+  if(parent!==window){
+   history.replaceState(null,'',location.pathname);
+   window.frameElement?.openNeedsMe?.();
+  }else location.replace('/console/'+needsMeQuery);
+  return;
+ }
  if(params.get('type')==='for-you'){
   params.delete('type');
-  for(const name of ['item','jump','row','key','filter-key']){
-   for(const key of params.getAll(name)) if(actionCardKey.test(key)) params.delete(name,key);
-  }
   if(!params.has('item')) params.delete('item-kind');
   history.replaceState(null,'',location.pathname+'#'+params);
   if(parent!==window) parent.postMessage('console-place',location.origin);
@@ -655,17 +666,24 @@ class NewsItemCache:
         self._root: Path = root
         self._lock: Lock = Lock()
         self._interval: NewsItemInterval | NewsItemsUnread = NewsItemsUnread()
+        self._view: record_store.ListView = record_store.ListView()
 
     def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
                read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
         """Refresh the item sets when due and record what this tab has seen."""
         seconds = conf.read("review_links").number("page_refresh_seconds")
-        with self._lock:
+        def collect() -> tuple[record_store.ListView, NewsItemInterval]:
             interval = self._interval
-            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
+            view = record_store.list_view()
+            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages or self._view != view
                     or monotonic() - interval.finished_at >= seconds):
                 item_sets = read_items(pages)
-                interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
+                interval = NewsItemInterval(pages, monotonic(), item_sets)
+            return view, interval
+
+        with self._lock:
+            self._view, self._interval = record_store.stable_list_read(collect)
+            interval = self._interval
             # Finish marking seen before a later collection can supply newer item sets.
             return _record_news(self._root, pages, opened, interval.item_sets)
 
@@ -981,7 +999,6 @@ def _menu_document(pages: tuple[ConsolePage, ...], rebuilds: AvailablePage | Una
     content = content.replace("<!-- MENU -->", icon_svg("menu") + '<span class="new-mark" id="menu-new" hidden>' + new_mark + '</span>')
     content = content.replace('<script>', '<script>'+page_frame.DETAIL_END_SCRIPT+record_table.PLACE_SCRIPT+REVIEW_PLACE_SCRIPT, 1)
     content = content.replace("__STUDIO_CARD_PATH__", json.dumps(new_item_dialog.STUDIO_CARD_PATH))
-    content = content.replace("__NEEDS_ME_QUERY__", json.dumps(FOR_YOU_QUERY))
     content = content.replace("/* Phone query */", PHONE_QUERY)
     return content.replace("<!-- NEEDS ME LABEL -->", html.escape(definition.word(list_records.ItemMark.NEEDS_ME)))
 
@@ -1203,6 +1220,12 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
 <script>
 <!-- NAV BADGES SCRIPT -->
 (() => {
+  // A direct request in the Review frame can follow the server redirect here.
+  if (window.frameElement?.dataset.consolePage === 'review' && location.search === needsMeQuery) {
+    window.frameElement.openNeedsMe?.();
+    location.replace(window.frameElement.dataset.reviewPath || '/console/review.html');
+    return;
+  }
   const shell = document.getElementById('console-shell');
   const toggle = document.getElementById('nav-toggle');
   const mobileToggle = document.getElementById('mobile-nav-toggle');
@@ -1284,6 +1307,8 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
       // Accept the page path and the Studio card path for Studio.
       const path = new URL(base, location.href).pathname;
       if (target.origin === location.origin && (target.pathname === path || target.pathname === oldPath)) {
+        // Let Review handle an action link without loading the console in its frame.
+        if (entry === reviewEntry && actionPlace(target.searchParams)) return path + '#' + target.searchParams;
         return path + target.search + target.hash;
       }
       if (target.origin === location.origin && entry.dataset.page === 'studio' &&
@@ -1338,6 +1363,10 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
     frame.dataset.consolePage = entry.dataset.page;
     frame.hidden = true;
     frame.consoleLinkHandler = openFrameLink;
+    if (entry === reviewEntry && studioEntry) {
+      frame.dataset.reviewPath = entry.dataset.url;
+      frame.openNeedsMe = () => openConsolePlace(studioEntry, new URL(mobileNeedsMe.href));
+    }
     const savedPlace = () => placeOf(entry, new URL(location.href).searchParams.get(placeKey(entry.dataset.page)));
     const target = savedPlace();
     const restored = history.state?.reviewPlace;
@@ -1641,7 +1670,7 @@ aria-controls="console-nav" aria-expanded="false" aria-label="Open navigation"><
   const start = new URL(location.href);
   // The For you page left the console. Its old links open the Needs me list of the Studio (List 3193).
   if (start.searchParams.get('page') === 'for-you' && studioEntry) {
-    const needsMe = new URLSearchParams(__NEEDS_ME_QUERY__);
+    const needsMe = new URLSearchParams(needsMeQuery);
     for (const [name, value] of needsMe) start.searchParams.set(name, value);
     history.replaceState(history.state, '', start);
   }

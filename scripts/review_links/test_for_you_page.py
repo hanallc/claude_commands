@@ -1,6 +1,7 @@
 """Test refresh and recovery on the For you page."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import shutil
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta
 from errno import EACCES, EAGAIN
@@ -99,7 +100,7 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("<h2>Confirm the layout</h2>", markup)
         self.assertIn("Console &amp; Studio", markup)
         self.assertIn('<p data-for-you-sources hidden>', markup)
-        self.assertNotIn('Unavailable sources · staff colors.', markup)
+        self.assertNotIn('staff colors:', markup)
 
     def test_refusal_cards_link_to_their_source(self) -> None:
         row = for_you.ForYouRow("question/fixture", "action", "How should the unit proceed?", "", "", "",
@@ -633,7 +634,9 @@ function finish(){
         unit, draft = self.refusal_draft()
         _ = update_registration.file_refusal_question(unit, NOW, draft)
         # Keep the automatic refresh outside the probe.
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+        # The highest page limit keeps the read of the result open while the delivery runs.
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=10\npage_refresh_seconds=60\npage_request_timeout_seconds=300\n")
         delivered = self.watch_answer_delivery()
         read_hold = send_hold.Holds.result
 
@@ -641,8 +644,8 @@ function finish(){
                                 wait: float) -> send_hold.HeldResponse | send_hold.HoldState:
             result = read_hold(holds, hold_id, wait=wait)
             if isinstance(result, send_hold.HeldResponse) and result.status == 200:
-                # Start the refresh after the delivery completes.
-                self.assertTrue(delivered.wait(5), "The answer delivery did not complete.")
+                # Start the refresh after the delivery completes. The delivery syncs many files, so a busy disk slows it.
+                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), "The answer delivery did not complete.")
             return result
 
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
@@ -657,7 +660,7 @@ function finish(){
                 browser.wait_for_load(url)
                 wait_for_stop_rows(browser)
                 probe = r"""
-const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const cards=document.querySelector('[data-for-you-cards]');
 const currentCard=()=>cards.querySelector('[data-stop-refusal]');
 const rowsPath=document.querySelector('[data-stops-now]').dataset.stopsPath;
 const status=document.querySelector('[data-for-you-answer-sent]');
@@ -692,17 +695,22 @@ const observer=new MutationObserver(()=>{
  }
  if(!status.hidden) finish();
 });
-const timer=setTimeout(finish,19000);
+let showResult;
+const shown=new Promise(resolve=>{showResult=resolve;});
 function finish(){
- clearTimeout(timer);observer.disconnect();
- done({held,partial,kept,wordsSaved,removed:!currentCard(),status:status.hidden ? null : status.textContent});
+ observer.disconnect();
+ showResult({held,partial,kept,wordsSaved,removed:!currentCard(),status:status.hidden ? null : status.textContent});
 }
+window.answerResult=()=>{setTimeout(finish,19000);return shown;};
 observer.observe(cards,{attributeFilter:['data-clear-token']});
 observer.observe(status,{attributeFilter:['hidden']});
 currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
 """
-                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
-                                                                {"args": [], "script": probe}))
+                _ = browser.script(probe, [])
+                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), "The answer delivery did not complete.")
+                # The time limit of the page starts after the delivery.
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
+                    "args": [], "script": "window.answerResult().then(arguments[0]);"}))
                 self.assertEqual(result["value"], {
                     "held": True, "partial": True, "kept": True, "wordsSaved": True, "removed": True,
                     "status": "Answer sent.",
@@ -764,9 +772,14 @@ function finish(){clearTimeout(timer);observer.disconnect();done(removed());}
 observer.observe(cards,{childList:true,subtree:true});
 document.dispatchEvent(new Event('visibilitychange'));
 """
-                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
-                                                                {"args": [], "script": after_retry}))
-                self.assertIs(result["value"], True)
+                with (patch.object(ActionStore, "list", side_effect=OSError("Action folder unavailable.")),
+                      redirect_stderr(io.StringIO()) as log):
+                    result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                    {"args": [], "script": after_retry}))
+                    self.assertIs(result["value"], True)
+                    self.assertIn("Action folder unavailable.", log.getvalue())
+                    self.assertIn("At least one record could not be read.", str(browser.script(
+                        "return document.querySelector('[data-for-you-sources]').textContent;", [])))
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
 

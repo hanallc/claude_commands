@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import staff_record
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange
+from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
@@ -417,7 +417,8 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
                     "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
@@ -456,10 +457,6 @@ class LegacyFeedbackRecipient(StrEnum):
 type FeedbackRecipient = staff.StaffId | LegacyFeedbackRecipient
 
 
-class NoAdditionalRecipient(Enum):
-    ABSENT = "absent"
-
-
 class PageNoticeOrigin(StrEnum):
     LIST_PAGE = "List page"
     STUDIO = "Studio"
@@ -489,25 +486,41 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
     recipient: FeedbackRecipient = LegacyFeedbackRecipient.KEEPER
 
-    additional_recipient: staff.StaffId | NoAdditionalRecipient = NoAdditionalRecipient.ABSENT
+    additional_recipients: tuple[staff.StaffId, ...] = ()
     origin: PageNoticeOrigin = PageNoticeOrigin.LIST_PAGE
     carries_action_words: bool = False
     action_words_unconfirmed: bool = False
     priority: PriorityWordsRequest | NoPriorityWordsRequest = NoPriorityWordsRequest.ABSENT
 
+    typed_words: bool = False
+    choice_ids: tuple[str, ...] = ()
+    delivered_at: Timestamp = NoTimestamp.UNSET
+    recipient_names: tuple[tuple[staff.StaffId, str], ...] = ()
+    confirmed_recipients: tuple[staff.StaffId, ...] = ()
+    failed_recipients: tuple[staff.StaffId, ...] = ()
+
+    @property
+    def retry_after_alert(self) -> bool:
+        return self.typed_words or self.studio_save_notice
+
     def can_deliver(self) -> bool:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
 
     @property
+    def assignment_notice(self) -> bool:
+        return self.action in ("producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment")
+
+    @property
     def studio_save_notice(self) -> bool:
         return ((self.action == "action-words" and self.origin is PageNoticeOrigin.CLI)
-                or (self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
+                or (self.action in ("park", "unpause", "moved-form") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -519,10 +532,10 @@ class PageFeedback:
 
     def recipient_ids(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
         recipient = self.recipient_id(keeper)
-        extra = self.additional_recipient
-        if extra is NoAdditionalRecipient.ABSENT or extra == recipient:
-            return (recipient,)
-        return recipient, extra
+        return tuple(dict.fromkeys((recipient, *self.additional_recipients)))
+
+    def remaining_recipients(self, keeper: staff.StaffId) -> tuple[staff.StaffId, ...]:
+        return tuple(person for person in self.recipient_ids(keeper) if person not in self.confirmed_recipients)
 
 
 class AskKind(StrEnum):
@@ -1137,6 +1150,7 @@ class ListItem:
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
     question_history: str = ""
+    record_details: new_records.RecordDetails = data_field(default_factory=dict)
     question_registration: str = ""
     conversation: list_exchange.Conversation | None = None
 
@@ -3008,27 +3022,29 @@ def _detail_cache_limit() -> int:
     return conf.read_or_repository("the_list").value("detail_cache_bytes", conf.positive_whole)
 
 
+def _unseen_size(value: object, seen: set[int]) -> int:
+    if isinstance(value, Enum) or id(value) in seen:
+        return 0
+    seen.add(id(value))
+    total = sys.getsizeof(value)
+    if isinstance(value, (tuple, list, frozenset, set)):
+        return total + sum(_unseen_size(child, seen) for child in cast(Iterable[object], value))
+    if isinstance(value, dict):
+        return total + sum(_unseen_size(key, seen) + _unseen_size(child, seen)
+                           for key, child in cast(dict[object, object], value).items())
+    if is_dataclass(value) and not isinstance(value, type):
+        attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
+        if attributes is not None:
+            return total + _unseen_size(attributes, seen)
+        return total + sum(_unseen_size(cast(object, getattr(value, descriptor.name)), seen)
+                           for descriptor in data_fields(value))
+    return total
+
+
 def _decoded_size(text: str, item: ListItem) -> int:
     """Count the item data and the original text once per entry."""
     seen: set[int] = set()
-
-    def size(value: object) -> int:
-        if isinstance(value, Enum) or id(value) in seen:
-            return 0
-        seen.add(id(value))
-        total = sys.getsizeof(value)
-        if isinstance(value, (tuple, list, frozenset, set)):
-            return total + sum(size(child) for child in cast(Iterable[object], value))
-        if isinstance(value, dict):
-            return total + sum(size(key) + size(child) for key, child in cast(dict[object, object], value).items())
-        if is_dataclass(value) and not isinstance(value, type):
-            attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
-            if attributes is not None:
-                return total + size(attributes)
-            return total + sum(size(cast(object, getattr(value, descriptor.name))) for descriptor in data_fields(value))
-        return total
-
-    return size(text) + size(item)
+    return _unseen_size(text, seen) + _unseen_size(item, seen)
 
 
 def _forget_decoded_item(path: Path) -> None:
@@ -3239,7 +3255,7 @@ KNOWN_HEADERS = frozenset("""
     id number title owner producer unit state next_check eta eta_kind unread_since parked_until blocked_by
     related_to reviews tags marks requested_by opened updated closed closing_words closed_by eta_move_request
     schedule description new_item_draft_id scheduled_check run_deliveries run_delivery questions question_history
-    question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
+    record_details question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
     asks agent_questions item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
     latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports later_report_review_keys
     proofs sections
@@ -3373,6 +3389,7 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
                     closed_by=fields.get("closed_by", ""),
                     question_history=fields.get("question_history", ""),
+                    record_details=new_records.decode(fields.get("record_details", "")),
                     question_registration=fields.get("question_registration", ""),
                     conversation=list_exchange.decode_conversation(fields.get("conversation", "")),
                     part_of=_part_of(int(fields["part_of"]), number) if "part_of" in fields else NoPlan.ABSENT,
@@ -3533,7 +3550,7 @@ def scan_list_records(*, require_root: bool = False,
         return ()
     wanted = tuple(key.encode() for key in naming) if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
     rows: list[ScannedListRow] = []
-    path = record_store.state_root()
+    path = record_store.list_root()
     seen: set[Path] = set()
     held = _held_items.get()
     zone = kept_zone() if held is not None else None
@@ -3837,11 +3854,20 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "not works")
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")
-    additional = field_text(fields.get("additional_recipient", ""), "additional feedback recipient")
+
+    def recipients(name: str) -> tuple[staff.StaffId, ...]:
+        value = fields.get(name, [])
+        if isinstance(value, str) and name == "additional_recipient":
+            return (staff_id(value, name),) if value else ()
+        if not isinstance(value, list):
+            raise ListError(f"invalid {name}")
+        return tuple(staff_id(field_text(person, name), name) for person in cast(list[object], value))
+
     origin = PageNoticeOrigin(field_text(fields.get("origin", PageNoticeOrigin.LIST_PAGE), "feedback origin"))
     _validate_page_source(source, origin=origin, action=action)
     priority: PriorityWordsRequest | NoPriorityWordsRequest = NoPriorityWordsRequest.ABSENT
@@ -3858,12 +3884,24 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
                                             staff.PriorityRequestKey.read(saved.get("delivery_key")))
         except staff.StaffRefused as error:
             raise ListError("invalid priority words delivery key") from error
+    choices = fields.get("choice_ids", [])
+    if not isinstance(choices, list):
+        raise ListError("invalid feedback choices")
+    names = fields.get("recipient_names", {})
+    if not isinstance(names, dict):
+        raise ListError("invalid feedback names")
     return PageFeedback(request, words, state, alerted_to,
                         UnreadUpdate(target) if target else NoUnreadUpdate.ABSENT,
                         ReportVerdict.NOT_FIXED if action == "not works" else action,
                         form_words, parked_until,
                         recipient=staff_id(recipient, "feedback recipient") if recipient else LegacyFeedbackRecipient.KEEPER,
-                        additional_recipient=(staff_id(additional, "additional feedback recipient")
-                                              if additional else NoAdditionalRecipient.ABSENT), origin=origin,
+                        additional_recipients=recipients("additional_recipient"), origin=origin,
+                        typed_words=fields.get("typed_words") is True,
+                        choice_ids=tuple(field_text(value, "feedback choice") for value in cast(list[object], choices)),
+                        delivered_at=time_value(field_text(fields.get("delivered_at", ""), "delivery time")),
+                        recipient_names=tuple((staff_id(person, "recipient"), field_text(name, "recipient name"))
+                                              for person, name in cast(dict[str, object], names).items()),
+                        confirmed_recipients=recipients("confirmed_recipients"),
+                        failed_recipients=recipients("failed_recipients"),
                         carries_action_words=fields.get("carries_action_words") is True,
                         action_words_unconfirmed=fields.get("action_words_unconfirmed") is True, priority=priority)

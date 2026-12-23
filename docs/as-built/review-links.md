@@ -731,6 +731,8 @@ The Studio reads the rows from `/console/for-you.html` and applies its `[data-fo
 A window that opens `/console/for-you.html` changes to the Studio at `#show=needs-me`, so the rows always have their style and controls.
 An old `?page=for-you` link and the old Studio place `#go-requests` open the same place.
 The Needs me chip count adds the rows that stop work now.
+While a stop row shows, Needs me hides the empty result and **Show all items**.
+When neither group shows a row, the empty result returns without a reload.
 Each command row shows the title, reason, machine, working directory, and command.
 The Copy button copies the command and leaves the action open.
 The card kind defines the close line below the reason.
@@ -748,7 +750,7 @@ For a comparison card, the receipt applies to the expected system path and the o
 A changed expected system path gives the card a new ID.
 Clear leaves the rebuild needs in their native store.
 A failed clear restores the row and shows a notice with its title.
-With no row, the group does not show.
+Studio hides the empty group unless it shows a source failure, a notice or a delivery confirmation.
 
 The Studio menu entry shows one Needs me count. The phone header shows the same count as a **Needs me** link.
 The Studio uses the total in `count` from `/console/for-you.json`.
@@ -759,7 +761,10 @@ A count from an incomplete read is stale until a complete read. A failed read sh
 The shell refreshes at `page_refresh_seconds` while visible, on focus, and when a page frame sends `for-you-completed`.
 A completion message during a shell read schedules a second read.
 The Studio rows refresh at the same time, on focus and when the tab becomes visible.
-A failed read keeps the rows and shows **Retry**. An unknown count shows only the Go rows.
+Studio shows **Retry** when a read fails.
+It keeps the rows from each unavailable store and updates the rows from the other stores.
+A new tab has no rows to keep. The next successful read replaces the rows from that store.
+The group and the Needs me filter count the visible rows. The server checks each action when the user presses its button.
 Refresh keeps the selection and Copy confirmation on each unchanged row.
 The JSON response uses `Cache-Control: no-store`.
 Each count reads the rebuild comparison from disk.
@@ -801,7 +806,7 @@ When only the rebuild comparison is stale or incomplete, the badge shows the cou
 The cache distinguishes successful, failed, and skipped probes. A skipped probe keeps the last comparison facts.
 The background refresh writes one system log entry when a probe or evaluation fails.
 A cache path failure leaves the comparison unknown and logs one entry until the path can be read again.
-If the staff read fails, Needs me still shows the action rows.
+If the staff read fails, Needs me keeps its Go rows and updates the available actions and rebuilds.
 The server sends no new count if the action or request store has no usable count.
 If a request fails or gives no count, the navigation entry uses the latest complete count.
 The entry marks a retained count as stale.
@@ -921,10 +926,12 @@ The open row's log scrolls in its own area, like the List log, with the same `li
 A refresh, a detail load, or a save result keeps the log's first visible entry at the same place.
 The question cards show at the top of the open item, above the fields (List 1087).
 
-A Review link with `type=for-you` opens Review with Type All.
+A Review link with `type=for-you` and no action or rebuild key opens Review with Type All.
 Review keeps the requested state or selects Open if the link gives no state.
-It removes the unused type and any action or rebuild key from the address.
-A direct action or rebuild card link opens Needs me in the Studio.
+Review removes the unused type from the address.
+An action or rebuild key in `item`, `jump`, `row`, `key`, `filter-key` or `body` opens Needs me in Studio.
+This rule applies to the query and the fragment, with or without a type.
+A direct link opens the console. A link in the Review frame uses the outer console.
 The Review snapshot reads the action files to report a Bug for each unreadable file.
 The Review index excludes action records. It keeps saved questions about refused actions.
 If the frame shows an error, the console reloads Review at the requested place.
@@ -2233,8 +2240,9 @@ If a refresh removes an open item, its row closes.
 `/console/studio.html` reads the numbered List records when it renders.
 The live console keeps rendered pages and their gzip copies for up to 8 queries (`studio_cache.py`).
 This limit includes the start query, which stays in the cache.
-When the cache is full, a new query drops the query with the oldest read among the other queries without an active render.
-The cache can exceed the limit while renders run.
+When the cache is full, a new query removes the eligible query with the oldest read.
+The query limit protects active renders and each refresh query for one request timeout after its last refresh.
+The cache can exceed the query limit while these protections apply.
 When a render ends, the cache drops eligible queries until it reaches the limit or only protected queries remain.
 A later read of the dropped query renders a new page.
 Each render has an ETag in the HTML and the response headers.
@@ -2264,11 +2272,37 @@ A read gets the kept page while these inputs stay the same.
 - Studio checks the Review copies and inline question targets that the render used.
   A new copy for a missing link also causes a build. Changes to unrelated Review cards leave the page current.
 A Python audit hook records the file stamps on the render thread.
-Otherwise the read renders again, so a read after a write shows the write.
+Studio starts no source check at or after the refresh deadline.
+A check that starts before the deadline can still accept the page after the deadline.
+Studio can skip the source checks if the render started at or after both the read start and the last completed save.
+If the page also shows the saved inputs, Studio accepts it and wakes the worker to check for later changes.
+In all other cases, Studio accepts the page if its inputs and sources are current.
+A save that leaves them unchanged requires no new render.
+
+The live server sets the refresh deadline at half of `page_request_timeout_seconds`. Delivery checks use the same deadline.
+The other half allows time for a check already in progress.
+The browser sends `X-Studio-Refresh: new` with its first request. Only a request with this header has the deadline.
+When the wait ends, the server can return an empty `202` with `Cache-Control: no-store` and the delivery headers.
+A client without the header, such as curl, waits for the complete page and gets no `202`.
+The shared render continues. The browser returns the `X-Studio-Refresh` of the reply on each retry.
+This header identifies the server cache and the original start time on its monotonic clock.
+A malformed time, a nonfinite time, a future time or a different server starts a new read.
+Any later render can serve the read, even after the cache replaces the query slot.
+The slot keeps the last render failure for reads that began before or at that render start.
+A new read can try again. A successful render clears the failure.
+
+The browser waits for a pressed button before it applies the delivery headers.
+A timer gives the browser control before each retry. Each request has its own timeout.
+The browser checks visibility and request ownership again after the timer.
+A hidden page, a save or a newer refresh stops retries.
+The browser keeps the rows, draft, focus, scroll position and version until it can apply a new version.
+A real request failure uses the usual error status.
+
 A page load does not wait for a render that only brings news from the files.
 - It gets the kept page at once and wakes the worker, which renders the new version.
 - The server marks this page with `data-studio-old`. The browser then reads the new version at once and applies it when it is ready.
-- After a save, an answer or an Undo from a browser, a load waits for a page whose render started after that save ended.
+- After a save, an answer or an Undo from a browser, a load uses the kept page only if it is current.
+  Otherwise, the load waits for a render that includes the save.
   An item that the user answered does not come back in an old page.
 - The first load after a server start has no kept page, so it waits for the render.
 - A link to one item gets the old page only if that page shows the item.
@@ -2281,7 +2315,7 @@ A background worker keeps the start query (no filters) and each query read in th
 - Each pass checks the stamp of `review_links.conf` and reuses the parsed settings while the stamp matches.
 - Kept queries share input checks and file stamps within one pass. A render clears the shared checks.
 - The Studio worker reuses the last local staff read while the staff file stamp matches.
-- When the server closes, the worker stops. The close waits up to 5 seconds for a render in progress, so no render reads after the server closes.
+- When the server closes, the cache blocks new renders and waits up to 5 seconds for active renders.
 - After a write, it renders the query again before the next read.
 - The shared inotify reader wakes the Studio worker for a source event.
 - The Studio worker checks stamps as soon as its watch registration changes.
@@ -2293,7 +2327,7 @@ A background worker keeps the start query (no filters) and each query read in th
   The same render bounds a path that the render only tests for existence, which gets no stamp.
 The worker drops a query after its warm time, so the next read of that query renders.
 A clock or warm deadline can wake the worker while its file watches are quiet.
-A failed render keeps no page, and the next read tries again.
+A failed render leaves the last successful page intact.
 A failed start render tries again at the clock age.
 The clock deadline uses the build time.
 The live console writes one journal line for each render (List 1104).
@@ -3296,7 +3330,9 @@ The browser removes each request after confirmed delivery or a final refusal.
 **Retry words** uses the saved recipient, text, and delivery key.
 Each retry button shows the saved words and the recipients for that delivery.
 The retry leaves the current priority and any newer draft edits in place.
-The sender retries pending records and unconfirmed Park words at startup.
+At startup, the sender retries pending records and unconfirmed words.
+After an alert, automatic retries require a Studio save notice or a record with `typed_words` set to true.
+An older alerted Not fixed record without this field requires an explicit retry.
 Existing notices use their usual delivery and alert rules.
 The writer refuses a saved ID with a different action or different words.
 After an unconfirmed directory sync, the writer checks the stored record under the same lock.
@@ -3305,14 +3341,18 @@ The List sender uses the shared `change_page` retry and alert helpers.
 The sender uses the saved recipient's current session on each attempt.
 For older feedback without a saved recipient, the sender uses the record keeper.
 If the recipient is missing or retired, the words stay saved and delivery follows the same alert path.
-A successful send appends the same request ID with the sent state.
+For typed words, the sender records each confirmation and failure in the saved request.
+The row and the open card show “Not sent to <names>.” until the sender confirms delivery.
+A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
 Exhausted tries alert the item owner's showrunner.
 The request becomes alerted only when at least one showrunner receives the alert.
 Failed alerts leave the request pending for repeated POSTs and startup recovery.
-An alerted request shows `not sent to <recipient>; <showrunner> told` until the next item update outside the Studio.
+For notices without typed words, the next item update outside Studio clears the alert line.
 The server startup hook retries pending List requests separately from change and question recovery.
 A repeated POST retries a pending request without adding another pending log entry.
-Sent and alerted requests do not send again.
+The server retries failed Studio words for Mark read, Unpause and Park every five seconds.
+It skips confirmed recipients. A repeated failure sends no second alert after the first alert reaches its recipient.
+The row names the recipient of the latest alert for typed words beside the failure line.
 A process claim prevents concurrent sends of one request without holding the List lock during delivery.
 Delivery is at least once; a crash after a send but before its saved result can cause another send.
 The State cell shows a notice only when delivery fails.
@@ -3324,6 +3364,9 @@ After a lost Park or Close response, the List reads the current item before it r
 It checks the receipt for the exact request, including a Close that saved without a notice.
 Changed feedback uses the fresh signed request from the page.
 A successful send clears the saved request ID and only the text that the user sent.
+The page checks the current text even when the user edits the words and then restores them.
+A complete read removes retries that another browser confirmed. It keeps sends that started during the read.
+The card keeps keyboard focus on **Retry words** when the retry data stays the same.
 Each successful POST returns a fresh signed request ID for the next action.
 A retry retains its original request ID.
 The form disables its action controls while the request runs.
@@ -3384,9 +3427,40 @@ The wide row and the open card show the same buttons.
 The Then line tells nate what happens next.
 A refresh keeps a draft and shows the current choices and approvals.
 A failed save returns focus to the button that nate pressed.
-The item keeps a refusal until the next press or until the row disappears.
+The target, owner and item producer each receive the selected answer once if they belong to staff.
+A choice sends no `go-copies` message. When the answer clears Needs me, the producer also gets the next step in that message.
+Approved and named answers include the words in the open card, including a dialog, even when nate presses the wide row.
+A closed card keeps its draft and sends no words. A successful send clears the submitted words. A failure keeps them.
+The row shows a save or delivery failure once. An open dialog shows it there.
+When the row disappears, the failure appears above the list with the item number.
+Each question shows its own failure. The next press clears a save error.
+A delivery failure stays through other answers and page reloads until the sender confirms delivery.
+Studio shows a separate notice when the sender keeps a message for later delivery.
+Without an open choice, Studio sends typed words only to the usual recipients.
+When a choice stays open, Tell, Mark read, Make top priority, Park, Unpause and Not fixed send a reminder with nate's words.
+The usual recipient, the item owner and each open choice target receive the words once per staff member.
+Studio saves the recipients with the words.
+If someone leaves staff, Studio skips that send and shows the last known name when available.
+Send shows a pending message while delivery runs. A second press with the same words does not send them again.
+If the sender keeps the message, Studio shows "The sender has not confirmed delivery."
+After confirmation, the next refresh clears the matching draft and the message. A newer draft stays.
+Closed cards also offer **Retry words** for each undelivered message.
+The row or open card names the missing recipients of each failed send until delivery succeeds.
+A new list of retries removes entries that another browser confirmed.
+Send with the same words, Retry words and server startup use the saved key for only the missing recipients.
+A showrunner who did not miss the message gets the alert.
+If necessary, Studio tries the item producer, the List keeper and the next showrunner above the owner.
+If all missed the message, Studio alerts the first showrunner again.
+The reminder names each open question and gives its withdrawal command.
+Ask question starts a separate question. Close item and Works make the choice inactive.
+With typed words, both actions tell the usual recipient, owner and each choice target that nate closed the item.
+Each person gets one copy with the words and no withdrawal instruction.
+The same failure notice and retry rules apply.
 A repeated press shows the saved answer and retries delivery only for recipients who still need it.
-The server refuses a different answer. Withdraw the old choice before you ask a new question.
+The server refuses a different answer to an answered choice.
+You can open a different choice while the first stays open.
+A repeat question returns the open ask ID and keeps the original answers.
+Withdraw an open choice only when nate no longer needs to answer it.
 
 #### Asks for nate's Go
 
@@ -3452,9 +3526,9 @@ An accepted click does these steps in this order:
    The file lock `go-ledger/.lock` orders each ledger change across processes and threads.
    The server holds it from this record to the end of the List save in step 2.
 2. The List closes the ask with the go id and logs “**Go** — nate: <what> → <agent>” (or **Approved**).
-   When no ask that shows a box stays open, the item leaves Needs me.
-   The Go clears Needs me on an unparked item when no answerable ask or question stays open.
-   The same write logs the state change and saves a next-step notice for the item's producer, as Mark read does.
+   On an unparked item, a plain Go clears Needs me and its sentence when no answerable ask or question stays open.
+   A choice answer keeps the mark for a separate open sentence.
+   When Go clears the mark, the same write saves a next-step notice for the producer.
    When the Go makes the item read, it also logs “Marked read” after the state change, as Mark read does.
    A later unread walk stops there, so a later Go on the same item can make it read again.
    The notice has the request id `<go id>-next-step`, so its delivery key differs from the key of the Go message.
@@ -3480,7 +3554,8 @@ An accepted click does these steps in this order:
    A producer that is a Go recipient gets the Go message with the next-step line at its end. The notice becomes sent with it.
    Another producer gets the next-step notice alone, through the List Tell sender.
    The server sets `sent` to true for each recipient whose send succeeds or returns `pending`.
-   A `pending` result leaves the words unconfirmed for that recipient.
+   A `pending` result leaves delivery unconfirmed for that recipient, even for a Go without typed words.
+   Only active staff receive messages and alerts. The failure line uses the saved name when the staff record has no name.
    A failed send alerts the item's showrunners with the title “List Go needs attention”.
    It also adds the log line “Go not delivered to <agent>”, so nate sees it.
    The alert and the log line occur once for each recipient of a Go.
@@ -3492,6 +3567,8 @@ The line uses the colors of the Done state.
 
 **Retry Go delivery** uses the saved message and delivery key for each unconfirmed recipient.
 The retry shows the ask's **What** text beside the saved words and recipients.
+An open or closed card lists both answer words and List feedback that still need delivery.
+The page reads the Go ledger for a closed item when you open its card.
 When the item opens after a reload, the page reads the saved delivery and shows the retry button.
 It also sends to any recipient whose original send failed.
 The retry preserves the closed ask and the next-step notice state for each accepted send.

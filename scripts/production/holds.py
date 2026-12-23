@@ -17,6 +17,24 @@ from scripts.list_stop.admission import admitted
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.production import hold_registry
 from scripts.production.hold_registry import Hold
+from scripts.lib.user_zone import user_zone
+
+
+def prompt_context(now: datetime) -> str:
+    """Show the active worker holds on one prompt line."""
+    active = hold_registry.read_in_force(now)
+    if isinstance(active, hold_registry.RegistryReadError):
+        return ""
+    reminder = "A limit on workers in a message is not valid."
+    if not active:
+        return f"Holds in force: none. {reminder}"
+    zone = user_zone()
+    parts: list[str] = []
+    for hold in active:
+        quote = " ".join(hold.quote.splitlines())
+        end = hold.end.astimezone(zone).isoformat()
+        parts.append(f'Holds in force: {hold.scope} until {end}: "{quote}"')
+    return " ".join([*parts, reminder])
 
 
 def _write_registry(path: Path, entries: list[Hold]) -> None:

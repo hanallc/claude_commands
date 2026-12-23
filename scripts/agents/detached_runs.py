@@ -1453,15 +1453,20 @@ def _finish_record_locked(path: Path, record: RunRecord, text: str) -> RunRecord
     dispatch = record.get("pane_dispatch_id")
     if isinstance(dispatch, str) and dispatch and progress_history.worker_pass_stopped(path.parent.parent, identity, dispatch):
         record["after_stop"] = True
-    if (dispatch or record.get("done_message_file")) and not record.get("after_stop"):
-        link: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS
-        if dispatch:
-            link = send.LinkedResultPass(dispatch) if isinstance(dispatch, str) else send.ResultWithoutLink.UNKNOWN
-        # A custom completion message can omit the exit status and log path.
-        send.queue_run_result(identity, record["run_id"], text, result_pass=link,
-                              result_details=resume_details(record) if record.get("done_message_file") else "")
-    else:
-        send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
+    with send.result_origin(path.parent.parent):
+        if (dispatch or record.get("done_message_file")) and not record.get("after_stop"):
+            link: send.LinkedResultPass | send.ResultWithoutLink = send.ResultWithoutLink.OUTSIDE_PASS
+            if dispatch:
+                link = send.LinkedResultPass(dispatch) if isinstance(dispatch, str) else send.ResultWithoutLink.UNKNOWN
+            # A custom completion message can omit the exit status and log path.
+            send.queue_run_result(identity, record["run_id"], text, result_pass=link,
+                                  result_details=resume_details(record) if record.get("done_message_file") else "")
+        elif record.get("done_message_file"):
+            verdict = result_verdict(record, command_result(record))
+            send.queue_run_result(identity, record["run_id"], text, after_stop=True,
+                                  result_details=f"Result: {verdict}\nLog: {record['log']}")
+        else:
+            send.queue_run_result(identity, record["run_id"], text, after_stop=record.get("after_stop", False))
     record["status"] = "finished"
     return _write_record_locked(path, record)
 
@@ -2618,7 +2623,7 @@ def _last_log_line(log: str) -> str:
     return lines[-1] if lines else ""
 
 
-def result_text(record: CommandRunRecord, result: CommandResult) -> str:
+def result_verdict(record: CommandRunRecord, result: CommandResult) -> str:
     from scripts.lib import run_result
 
     exit_code = result.code if isinstance(result, CompletedCommand) else result
@@ -2639,6 +2644,13 @@ def result_text(record: CommandRunRecord, result: CommandResult) -> str:
         verdict = "CANCELLED (exit 77)"
     else:
         verdict = f"FAIL (exit {exit_code})"
+    return verdict
+
+
+def result_text(record: CommandRunRecord, result: CommandResult) -> str:
+    verdict = result_verdict(record, result)
+    exit_code = result.code if isinstance(result, CompletedCommand) else result
+    stop_reason = record.get("stop_reason", "")
     heading = "Run ended with no result" if isinstance(exit_code, SupervisorLost) else "Run finished"
     lines = [f"{heading}: ", f"Result: {verdict}", f"Log: {record['log']}"]
     if stop_reason:
@@ -2747,7 +2759,7 @@ def waiting_worker_result(worker: staff.StaffRow, run: Path, passed: dict[str, o
     owner = send.staff_queue_key(worker.id)
     for entry in send.read_queue(send.queue_path(owner)):
         key = entry["key"] or ""
-        if (entry["reason"] == send.RUN_RESULT and entry["to"] == owner and key.startswith("detached-run:")
+        if (send.worker_result_unread(entry) and entry["to"] == owner and key.startswith("detached-run:")
                 and (not run_id or key == f"detached-run:{run_id}")
                 and ("result_pass" not in entry or entry["result_pass"] == passed.get("instance_id"))
                 and matching_finished_result(worker, run, passed, key.removeprefix("detached-run:")) is not None):
@@ -2828,7 +2840,7 @@ class ResultWake(Enum):
 
 
 def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, membership: staff.StaffSnapshot,
-                         locks: contextlib.ExitStack, *, retry: bool) -> str | ResultWake:
+                         locks: contextlib.ExitStack) -> str | ResultWake:
     """Resume only a worker that parked for this pass."""
     from scripts.direct import progress_history
     from scripts.herdr import worker_panes
@@ -2849,7 +2861,7 @@ def _restore_result_pane(path: Path, record: RunRecord, member: staff.StaffRow, 
     passed = worker_panes.worker_pass(member, run)
     if not progress_history.parked_worker_pass(passed):
         return ""
-    if retry and not waiting_worker_result(member, run, passed, run_id=record["run_id"]):
+    if not waiting_worker_result(member, run, passed, run_id=record["run_id"]):
         return ""
     stage = result_submission_pass(passed)
     if (not isinstance(stage, ResultSubmissionPass)
@@ -2896,10 +2908,10 @@ def _worker_result_message(record: RunRecord, result: CommandResult) -> str:
 
 
 def _request_result_delivery(path: Path, worker: staff.StaffId) -> None:
-    from scripts.message import review_hold
+    from scripts.message import send
 
     try:
-        review_hold.request_kept_delivery(worker)
+        _ = send.request_result_delivery(worker, run_id=path.stem)
     except (Exception, SystemExit) as error:
         print(f"detached_runs: {path.stem}: result queued but wake failed: {error}", file=sys.stderr)
 
@@ -2921,7 +2933,6 @@ def resume_details(record: CommandRunRecord) -> str:
 
 def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
     wake_after_unlock = False
-    timeout: WorkerLockTimeout | None = None
     start = time.monotonic()
     while True:
         failure = ""
@@ -2932,14 +2943,13 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
                     membership = staff.snapshot()
                     member = membership.by_id(staff.StaffId(record["staff_id"]))
                     if member is not None and base_kind(member.kind) == "worker":
-                        reason = _restore_result_pane(path, record, member, membership, locks, retry=retry)
+                        reason = _restore_result_pane(path, record, member, membership, locks)
                         if reason is ResultWake.AFTER_UNLOCK:
                             wake_after_unlock = True
                         else:
                             failure = reason
-                except WorkerLockTimeout as error:
-                    timeout = error
-                    failure = str(error)
+                except WorkerLockTimeout:
+                    raise
                 except (Exception, SystemExit) as error:
                     failure = f"cannot restore the parked worker: {error}"
         if wake_after_unlock or not retry_pane_change(failure, start):
@@ -2948,16 +2958,19 @@ def _send_result(path: Path, record: RunRecord, *, retry: bool = False) -> None:
         from scripts.message import send
 
         failure = " ".join(failure.splitlines())
-        if timeout is None:
-            print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
+        print(f"detached_runs: {path.stem}: {failure}", file=sys.stderr)
         try:
             _ = send.report_resume_failure(staff.StaffId(record["staff_id"]), record["run_id"], failure,
                                            resume_details(record))
         except (Exception, SystemExit) as error:
             print(f"detached_runs: {path.stem}: director notice failed: {error}", file=sys.stderr)
-    if timeout is not None:
-        raise timeout
-    if not wake_after_unlock and (not retry or failure):
+    if wake_after_unlock:
+        return
+    if retry and not failure:
+        from scripts.message import send
+
+        send.request_queued_run_result(staff.StaffId(record["staff_id"]), record["run_id"])
+    else:
         _request_result_delivery(path, staff.StaffId(record["staff_id"]))
 
 
@@ -3229,10 +3242,7 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
                 print(f"detached_runs: {path.stem}: cannot save the result: {error}", file=sys.stderr)
                 return FINISH_RETRY
     # A previous finisher can exit after the queue and record writes but before the pane opens.
-    if not retry:
-        _send_result(path, record)
-    elif record.get("pane_dispatch_id"):
-        _send_result(path, record, retry=True)
+    _send_result(path, record, retry=retry)
     return 0
 
 

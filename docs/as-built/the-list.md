@@ -7,6 +7,53 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+## The cull report and the New list
+
+Run these commands from the repository root. Keep the reports outside the List store.
+
+1. Create the cull report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py cull --next ~/.claude/docs/plans --asked asked.txt --words words.txt --out cull.md
+   ```
+
+2. Read each item or plan line.
+3. Enter `keep as a Proposal` or `close` in each Answer cell.
+4. Enter the reason in the same row.
+5. Check the report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py check cull.md
+   ```
+
+6. Create the New list.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py new --out new.md
+   ```
+
+The cull counts each item outside Closed. It compares the totals with the counts from Dec 5.
+A Proposal with the `efficiency` tag counts in both totals. It has one row under Proposals.
+The report counts Proposals that nate requested but gives them no rows.
+Two moves saved nate as the requester of each Proposal that they made: `moved from Review` and `efficiency ledger`.
+These saved requesters prove nothing, thus each of these Proposals has a row with `requester not known`.
+When the original record shows that nate asked, put the item number and the words of the record on one line of the `--asked` file.
+The report then gives the item no row. It shows the words above the tables.
+When nate only answered questions about the Proposal, put the line in the `--words` file.
+The item keeps its row, and the Requester cell shows the words.
+
+Supply `--next` once for each folder. The tool reads lines that start with `- [ ]` in each `*-next.md` file.
+Git blame supplies the author time for each line. Outside Git, the tool uses the file modification time.
+The reports show the time in nate's zone. Age counts full days since the item opened or the line changed.
+An item without an opening time shows `Unknown`.
+
+Keep the counts and source comments when you edit the report.
+The check names missing rows and incomplete decisions. It returns 1 for errors and 0 for a complete report.
+The New list groups New items by owner and excludes Questions.
+Neither command changes the List. A failed read leaves the previous report intact.
+
+## List pages
+
 Each List page calls `workflow.read()` once per build.
 It uses the words in `config/workflow.conf` for each state, mark and type that it shows.
 Records, `data-` attributes, form values, search keys and script maps keep their fixed values.
@@ -17,8 +64,11 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 7 entry with the current record stamp needs no record read.
-For version 6 or a different stamp, the reader checks the SHA-256 of the record against the saved revision.
+The reader skips the record for a version 9 entry with the current record stamp.
+For versions 6 through 8 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
+The first scan reads each older record once.
+It rebuilds rows with asks, feedback or possible escaped fields.
+The row stores delivery IDs for answers. Studio checks the Go ledger for their current status when it displays an open item.
 Version 6 also requires a record header without `design` or `later_reports`.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
@@ -354,12 +404,59 @@ A refresh clears a failed action notice when the saved row changes or leaves the
 ## Words of the List
 
 `config/workflow.conf` defines the words for states, marks and types.
-No page or tool uses the reader yet.
+Each List page reads the shown words once per build.
 `scripts/production/workflow.py` uses the common config reader once per pass.
 For example, `read().shown("marks", "needs_me")` reads `marks.needs_me.shown`.
 If the live file is missing, the reader uses the repository file.
 If a word is missing or blank, the reader uses the repository word.
 It keeps the other live words.
+
+## Workflow scan
+
+No command or page uses the scan.
+`scripts/production/workflow_scan.py` reads the numbered List records of one keeper.
+`scan(keeper)` takes no List lock and writes no files.
+It continues after a damaged record.
+It skips readable Closed records and records that disappear before the read.
+
+`workflow.read_rules()` reads the workflow for each type from `config/workflow.conf`.
+It reads each workflow, even if no type selects it.
+It applies local host overrides to marks and workflow rules.
+The start states, steps and end states form separate sets.
+`none` gives an empty set. A missing or blank end for Plan also gives an empty set.
+`findings(items, rules)` uses these rules without reading a file or the clock.
+It accepts Answered and Feature.
+
+Each finding gives the item number, kind and cause.
+The cause groups records with the same fault.
+It uses fixed keys and contains no title or item number.
+A change to a shown word leaves the cause unchanged.
+
+| Kind | Condition | Cause |
+| --- | --- | --- |
+| `UNREADABLE` | `list_records.load` cannot read the record, even if its state is Closed. | `unreadable/<error class>` |
+| `NO_TYPE` | `recorded_item_type` returns `NoItemType`. It ignores the title. | `no_type/none/none` |
+| `STATE` | The item is New or Scheduled and the workflow omits that start state. | `state/<workflow>/<state>` |
+| `STEP` | The workflow omits the step that `shown_step` returns. A Task also permits each code step. | `step/<workflow>/<step>` |
+| `STEP_MISSING` | A Working item has no current step and its workflow has steps. | `step_missing/<workflow>/none` |
+| `MARK` | The file omits the mark. An item without a type uses `none` for the workflow. | `mark/<workflow>/<mark>` |
+
+### Clean days
+
+`scripts/production/scan_days.py` uses dates in nate's time zone.
+`with_result` adds the findings from all scans on each date.
+A day counts once as clean if every scan that day finds zero faults.
+`clean_days` counts clean days after the last day with a finding.
+A day without a scan leaves the count unchanged.
+
+The caller supplies the dates and the limits from `config/the_list.conf`.
+`decide` applies the first rule that matches.
+
+1. Return `REMOVE` when the count reaches `workflow_scan.clean_days` (14).
+2. Return `ASK` after `workflow_scan.question_after_days` (30) days from the start if nobody has asked nate.
+3. Return `CONTINUE` otherwise.
+
+After the question, the scan continues until the count reaches the clean day limit.
 
 ## Owner report
 
@@ -395,6 +492,7 @@ The header omits empty fields.
 - `design` has a value of needed, started, ready or skipped. A started design includes the run ID and start time.
 - `working_count` defaults to zero. `not_before` holds an ISO time.
 - `report` holds the first report. Each entry in `later_reports` uses the same format.
+- The optional `record_details` header holds a JSON object by record key. Each update keeps it.
 - A join keeps the original keys in the reports. The header `report_review_key` holds the current key of the first report.
 - The header `later_report_review_keys` holds one string per later report. An empty string means the original key still applies.
 - The writer omits this header if no later key changed. The reader rejects a different number of keys and reports.
@@ -457,11 +555,17 @@ The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
 A moved row stays open until its item has a Queue done entry for that row ID.
 
+When `/unit:queue` creates an item, the unit requests the work.
+The title determines the type. A Proposal title gives an Enhancement because only nate can request a Proposal.
+For `--after`, the queue ignores work on main and items in Delivered or Closed.
+If all referenced items have finished, the queue adds no link, mark or next step.
+If the queue finds no item for unfinished work, it records the reference as words.
+
 `reserve_numbers` reserves consecutive List numbers without creating items.
 `add` accepts a `ReservedNumber` once. Unused numbers stay empty.
 `wait_after` saves all After links together. A link leaves a Queued item in its queue without a Blocked mark.
 It rejects circles. A repeat adds no log entry.
-A Queued item with only After links stays Queued when the last linked item finishes.
+A Queued item with only After links stays Queued when the last linked item finishes. In the new model, a Task starts then.
 For work without an item, it adds the words to the next step, marks the item Blocked and logs the change.
 
 `end_queue_row` saves the Queue done entry and the item change together.
@@ -521,7 +625,9 @@ It keeps the report, proofs, text and log.
 A Task needs an owner. The List refuses New for a Task.
 A Task and a Scheduled item have no mockup or work buttons.
 
-- A Task starts in Working with No ETA yet if no open After item or start time delays it.
+- A unit queue adds a Task without dependencies at the end of the owner's queue.
+  The Task stays Queued until the owner reaches its row with `done`.
+- Outside a unit queue, a Task without open dependencies or a start time starts in Working with No ETA yet.
 - A Task with any open dependency enters the end of the owner's queue.
   The List refuses a start time with an open dependency.
 - When all dependencies finish or the owner removes the last one, the Task leaves the queue and starts.
@@ -753,14 +859,44 @@ Only `done` and `refused` store `result` and `result_at`.
 
 - `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
   The owner, the item producer and the List producer can open a choice.
+  The List checks open choices on the item while it holds the write lock.
+  A repeat question ignores extra spaces and returns the open ask ID with exit code 0.
+  The command prints `L5 A1, already open` and leaves the item and log unchanged.
+  If the target differs, the command names the original target, as in `L5 A1, already open to Sam, Keep / Undo`.
+  If the target, answers or next step differ, the line also shows the original answers.
+  An answer or withdrawal lets you ask the same question again.
   `ChoiceDetails` stores 2 to 4 different labels in `answers` and the next action in `then`.
   Give each label and the next action on one line.
   The first label names the primary button.
   `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
   The current owner can withdraw any choice on the item.
   The State column shows each open choice with its answers. The item log keeps the selected answer.
-  An open or answered choice covers a matching Needs me sentence. A withdrawn choice does not cover it.
-  A different sentence keeps the Needs me mark after a choice.
+  Only a choice that nate can answer covers a matching Needs me sentence. The comparison ignores extra spaces.
+  If no open choice covers the sentence, use the same words in `--what`.
+  Only the item producer or List keeper can change the sentence with `update`.
+  Other callers can ask the named item producer to change it.
+  The List refuses a different question until the sentence changes.
+  If the owner changes the sentence after the choice opens, both questions appear.
+  An answer or withdrawal clears only the matching sentence. A different sentence keeps the Needs me mark.
+  On an unparked item, the mark clears when no sentence, question or answerable ask remains.
+  A parked item keeps its mark after Go, a choice answer, No or withdrawal.
+  When parking ends, the mark appears again. The List sends no next-step notice for this change.
+  The List checks the order of the log entries.
+  A sentence that matches a choice stays hidden after an answer or withdrawal.
+  If the owner sets the sentence again, the same words start a new question.
+  Feedback in words leaves the choice open unless nate closes the item.
+  With **Close item** or **Works**, the message includes the typed words and says that nate closed the item.
+  It gives no withdrawal instruction.
+  The usual recipient, the item owner and each open choice target receive one message per staff member.
+  The List saves the recipients with the words. A later choice or withdrawal does not change the recipients.
+  Without a choice, Studio sends the words to the usual recipients only. It adds no withdrawal instruction.
+  Each failure stays on the row and open card through later updates.
+  **Retry words** and server startup retry only recipients who still need the words.
+  A closed card also offers **Retry answer delivery** for words that an answer recipient still needs.
+  The Tell note uses the time of delivery confirmation when the record includes it.
+  The owner, item producer or List keeper can withdraw the choice if the words answer it.
+  Other recipients must ask the item producer to withdraw it.
+  For example, use `the_list.py withdraw-ask L5 --ask A1 --reason "nate answered in words."`.
   A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List producer, the item producer, or the named team that owns the item can open it.
