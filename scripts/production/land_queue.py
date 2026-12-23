@@ -160,6 +160,8 @@ class UrgentClaim(TypedDict):
     merged: bool
     claim_id: NotRequired[str]
     index: NotRequired[int]
+    # The request IDs of the other rows at the claim, in the order of the line.
+    line: NotRequired[list[str]]
     returned: NotRequired[LineItem]
     released: NotRequired[bool]
     notices: NotRequired[dict[str, list[str]]]
@@ -542,10 +544,11 @@ def _item_numbers(row: LineItem) -> set[str]:
     return {number for item in row.get("items") or [row.get("item", "")] if (number := _item_number(item))}
 
 
-def _kept_place(row: LineItem) -> tuple[LineItem, ...]:
+def _kept_place(row: LineItem, returned: str) -> tuple[LineItem, ...]:
     """The row that keeps the place of a returned change, or no row when the change has no kept place.
 
     A second return in sequence and a return that the line asked for keep no place (nate, Dec 23, List 408).
+    The time limit starts at the return.
     """
     settings = conf.read("build_admission")
     keys = "replace_after_fail.max_times", "replace_after_fail.time_limit_minutes"
@@ -555,20 +558,26 @@ def _kept_place(row: LineItem) -> tuple[LineItem, ...]:
     returns = row.get("returns", 0) + 1
     if row.get("return_requested") or returns > limit or (request := _request_row(row)) is None:
         return ()
+    until = datetime.fromisoformat(returned) + timedelta(minutes=minutes)
+    if until <= datetime.now(timezone.utc):
+        return ()
     destination, branch, policy = _target(row)
     kept = LineItem(label=row["label"], batch="", commits=[], added=row["added"], item=row.get("item", ""),
                     items=row.get("items", []), request_id=uuid4().hex, destination=destination, branch=branch,
                     policy=policy, kept_for=request.unit, returns=returns,
-                    kept_until=(datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(timespec="seconds"))
+                    kept_until=until.isoformat(timespec="seconds"))
     if moved := row.get("moved"):
         kept["moved"] = moved
     return (kept,)
 
 
+def _can_take(kept: LineItem, new: LineItem, unit: str) -> bool:
+    return kept.get("kept_for") == unit and _target(kept)[:2] == _target(new)[:2]
+
+
 def _own_kept_place(items: list[LineItem], new: LineItem, unit: str) -> int | None:
     """The kept place that a new row takes: the place of its own label first, then of its unit and List item."""
-    owned = [index for index, row in enumerate(items)
-             if row.get("kept_for") == unit and _target(row)[:2] == _target(new)[:2]]
+    owned = [index for index, row in enumerate(items) if _can_take(row, new, unit)]
     same_item = (index for index in owned if _item_numbers(items[index]) & _item_numbers(new))
     return next((index for index in owned if items[index]["label"] == new["label"]), next(same_item, None))
 
@@ -626,6 +635,12 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, item: 
         found = _find_list_item(item) if item else None
         if item:
             row["item"] = _item_reference(found.destination) if found is not None else item
+        if not replace:
+            # A kept place holds back no other row, so a place that this row cannot take gives up its label.
+            unit = request.unit if request is not None else ""
+            for entry in [entry for entry in items if entry["label"] == label and entry.get("kept_for")
+                          and not _can_take(entry, row, unit)]:
+                _remove_request(items, entry, "withdraw")
         previous = (position(items, label) if replace else
                     _own_kept_place(items, row, request.unit) if request is not None else None)
         if previous is not None:
@@ -996,6 +1011,7 @@ def _remove_completed_rows(items: list[LineItem], group: merge_group_record.Grou
 
     sent_back = (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE)
     returned = {member.row for member in group.members if member.outcome in sent_back}
+    times = {entry.row: entry.time for entry in group.returns}
     changes: dict[str, tuple[LineItem, ...]] = {
         member.request_id: () for member in group.members
         if member.request_id and member.outcome in (merge_bisect.Outcome.MERGED, *sent_back)}
@@ -1007,7 +1023,7 @@ def _remove_completed_rows(items: list[LineItem], group: merge_group_record.Grou
             row["claimed_by"] = ""
             _ = row.pop("return_requested", None)
         else:
-            changes[_request_id(row)] = _kept_place(row)
+            changes[_request_id(row)] = _kept_place(row, times.get(member) or datetime.now(timezone.utc).isoformat())
     _remove_recorded_rows(items, changes, action="" if preview else group.group_id)
 
 
@@ -1358,6 +1374,19 @@ def _reconcile_urgent(items: list[LineItem]) -> None:
         _reconcile_claim(items, claim)
 
 
+def _claim_place(items: list[LineItem], claim: UrgentClaim) -> int:
+    """The place before the next row that was behind the claimed row, else after the last row that was before it."""
+    index = claim.get("index", 0)
+    if (line := claim.get("line")) is None:
+        # An older command saved the claim.
+        return index
+    places = {_request_id(row): place for place, row in enumerate(items)}
+    behind = next((places[request_id] for request_id in line[index:] if request_id in places), None)
+    if behind is not None:
+        return behind
+    return next((places[request_id] + 1 for request_id in reversed(line[:index]) if request_id in places), 0)
+
+
 def _reconcile_claim(items: list[LineItem], claim: UrgentClaim) -> None:
     if (returned := claim.get("returned")) is None:
         _remove_request(items, claim["row"], f"urgent {_urgent_id(claim)}")
@@ -1365,7 +1394,7 @@ def _reconcile_claim(items: list[LineItem], claim: UrgentClaim) -> None:
     request_id = _request_id(claim["row"])
     if all(_request_id(row) != request_id for row in items):
         returned["request_id"] = request_id
-        items.insert(claim.get("index", 0), returned)
+        items.insert(_claim_place(items, claim), returned)
         write_text_atomic(line_path(), json.dumps(items, indent=1) + "\n")
     _save_urgent({**claim, "released": True})
 
@@ -1785,7 +1814,9 @@ def _take_urgent(kind: OrderKind, serves: Callable[[str], bool], retry_filing: R
             if _ready(row) and (*_target(row)[:2], entry.row) not in active_checkpoints:
                 fixes = _open_red_fixes() if red_fix else {}
                 index = next(place for place, entry in enumerate(items) if entry is row)
-                claim = UrgentClaim(row=row, merged=False, index=index, claim_id=secrets.token_hex(32), notices=notices)
+                line = [_request_id(entry) for entry in items if entry is not row]
+                claim = UrgentClaim(row=row, merged=False, index=index, line=line, claim_id=secrets.token_hex(32),
+                                    notices=notices)
                 _save_urgent(claim)
                 if red_fix:
                     fixes[_red_fix_key(_target(row)[0], entry.row.commit)] = row.get("item", "")
