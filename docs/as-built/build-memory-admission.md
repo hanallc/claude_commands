@@ -2272,7 +2272,9 @@ A Cargo command below a Verify run that holds a slot uses that slot. It does not
 Cargo inside a step that the queue started makes no queue row, so the step counts one time.
 `lanes.natedev.claude_commands` applies the same rule to its repository.
 
-A command that nate starts himself counts and does not wait for the run limit (`named_machines.user_command`):
+A command that nate starts himself counts and does not wait for the run limit (`named_machines.user_command`).
+A limit of 0 closes the lane, and this command does not start either.
+nate starts a command in one of these ways:
 
 - At a terminal: the process chain passes the check of a user terminal, and no Claude or Codex process is above the command.
 - In the editor Zed: a process above the command runs the program file `ZED_PROGRAM`, with no Claude or Codex process between them.
