@@ -503,7 +503,9 @@ Send sets `kept_notice_at` in each new kept row to the send time plus `session_b
 A new worker reads the earliest deadline for each recipient from the queue, even when the previous worker removed the release request.
 The worker restores a deadline for older session rows that report no live session.
 It sends one late notice to each author if delivery takes too long.
+If a busy lock stops the first late notice, the author's mailbox keeps the notice for a retry.
 After the worker confirms absence, it saves the reason and stops retries.
+If the shown sender name is no address, the saved sender IDs select the reader of these notices.
 The session can collect the saved messages when it returns.
 The worker delivers other older rows without `kept_notice_at` without a late notice.
 The worker checks the notice deadline even if the conversation lock stays busy.

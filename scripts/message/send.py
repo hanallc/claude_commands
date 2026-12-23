@@ -10643,7 +10643,12 @@ def queued_reader(entry: QueuedMessage, membership: staff.StaffSnapshot) -> str:
         if isinstance(row, staff.StaffRow):
             return staff_queue_key(row.id)
         return reader_address(native, membership, native)
-    return reader_address(entry["from"], membership, native)
+    if address := reader_address(entry["from"], membership, native):
+        return address
+    # A free name such as "send.py in unit" is no address. The saved IDs still identify its sender.
+    saved = entry.get("sender_staff_id")
+    row = membership.by_id(saved) if saved else _relay_sender_row(read_sender_stamp(native), membership)
+    return staff_queue_key(row.id) if isinstance(row, staff.StaffRow) else ""
 
 
 def origin_stamp(origin: RuntimeSender | ForwardedSender | BatchSender) -> SenderStamp:
@@ -11672,7 +11677,7 @@ def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succe
     if result.outcome not in ("sent", "queued", "kept") and not (
             result.outcome == "skipped" and is_once_accepted_skip(result.detail)):
         operation_deadline.check()
-        raise OSError(result.detail)
+        raise (TimeoutError if result.outcome in ("retry", "pending") else OSError)(result.detail)
     record_once(key)
 
 
@@ -14481,12 +14486,11 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
                         raise TimeoutError("The retry used the notice budget.")
                     with operation_deadline.within(worker_lifecycle.effective_deadline() - 1):
                         send_delay_notice(address, receiver, entry["text"], notice_key, succeeded=succeeded)
-                except review_hold.DirectorReleaseLockBusy:
-                    raise
                 except TimeoutError:
+                    # A busy lock says nothing about the sender. Its mailbox keeps the notice for a retry.
                     body = delay_notice_body(receiver, entry["text"], succeeded)
                     notice = Message(address, "send.py", "Delivery retry", body, notice_key, once_per_key=True)
-                    enqueue(notice, "The retry used the notice budget.", now(), recipient=StableRecipient(address),
+                    enqueue(notice, "The notice needs another attempt.", now(), recipient=StableRecipient(address),
                             membership=membership, kept_after_busy=True)
                     review_hold.request_kept_delivery(staff.StaffId(address.removeprefix(STAFF_PREFIX)))
             except (OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused) as error:

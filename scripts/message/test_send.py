@@ -2143,24 +2143,36 @@ class SendTests(SendFixture):
             _ = transcript.write_text(relay_transcript(body, at + timedelta(seconds=2)))
             self.assertTrue(send.relay_transcript_received(receipt))
 
-    def test_busy_notice_lock_gives_the_notice_to_the_reader_without_delaying_delivery(self) -> None:
+    def test_busy_notice_lock_keeps_the_notice_for_its_sender_without_delaying_delivery(self) -> None:
         self.session("recipient", "Recipient")
-        self.outcome = send.UncertainRelayDelivery("failed", "timeout")
-        identity = staff.StaffId("session:recipient")
-        options = local_options(["--to", identity, "--from", "session:writer", "--text", "Report."])
-        with (mock.patch.object(review_hold, "request_kept_delivery"),
-              mock.patch.object(send, "relay_transcript_received", return_value=False),
-              mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]),
-              mock.patch.object(send, "send_delay_notice", side_effect=review_hold.DirectorReleaseLockBusy()) as notice):
-            self.assertEqual(send.send(options).outcome, "kept")
-            self.outcome = send.Result("sent", "accepted")
-            self.assertEqual(send.deliver_kept(identity), 0)
-            self.assertEqual(send.deliver_kept(identity), 0)
-        notice.assert_called_once()
-        saved, = send.read_queue(send.queue_path("staff:id-1"))
-        self.assertIn("session:writer", saved["text"])
-        self.assertEqual(len(self.relayed), 2)
-        self.assertEqual(self.log()[-1]["outcome"], "sent")
+        self.session("writer", "Writer")
+        identity, writer = staff.StaffId("session:recipient"), staff.StaffId("session:writer")
+        options = local_options(["--to", identity, "--from", writer, "--text", "Report."])
+        attempt = send.send
+
+        def busy(request: send.Options, **values: staff.StaffSnapshot) -> send.Result:
+            if request.sender == "send.py":
+                return send.Result("retry", "the lock .lock is busy")
+            return attempt(request, **values)
+
+        for case, patch in (("exception", mock.patch.object(send, "send_delay_notice",
+                                                            side_effect=review_hold.DirectorReleaseLockBusy())),
+                            ("result", mock.patch.object(send, "send", side_effect=busy))):
+            with (self.subTest(case=case), mock.patch.object(review_hold, "request_kept_delivery") as wake,
+                  mock.patch.object(send, "relay_transcript_received", return_value=False),
+                  mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"])):
+                self.relayed.clear()
+                self.outcome = send.UncertainRelayDelivery("failed", "timeout")
+                self.assertEqual(attempt(options).outcome, "kept")
+                self.outcome = send.Result("sent", "accepted")
+                with patch:
+                    self.assertEqual(send.deliver_kept(identity), 0)
+                self.assertEqual(len(self.relayed), 2)
+                wake.assert_called_with(writer)
+                self.assertEqual(send.deliver_kept(writer), 0)
+                self.assertIn("The retry succeeded for", self.relayed[-1].text)
+                self.assertFalse(send.queue_path("staff:id-1").exists())
+                self.assertEqual(send.read_queue(send.queue_path("session-writer")), [])
 
     def test_move_timeout_accepts_a_late_transcript_without_another_copy(self) -> None:
         self.session("recipient", "Recipient")
@@ -5542,6 +5554,22 @@ with open(sys.argv[1], "a") as log:
             self.relayed.clear()
             self.assertTrue(notice.to.endswith("origin.sock"))
             self.assertEqual(notice.text, f"not delivered: {owner} no longer exists\nMessage: Old report.")
+
+        self.staff_member("origin", "Origin")
+        origin = self.staff_rows["origin"]
+        for kept in (True, False):
+            with self.subTest(sender="a free name", kept=kept):
+                identity = staff.StaffId("session:retired")
+                message = send.Message(identity, "send.py in unit", "", f"Probe {kept}.", None,
+                                       stamp=send.ClaudeSender(str(origin.current_session)))
+                send.enqueue(message, "no live session answers to retired", send.now(),
+                             recipient=send.StableRecipient(identity), kept_after_busy=kept)
+                _ = send.restore_session_retries(send.queue_for(identity))
+                self.check_absence_window(identity)
+                send.release_kept(origin.id, {})
+                notice, = self.relayed
+                self.relayed.clear()
+                self.assertEqual(notice.text, f"not delivered: session:retired no longer exists\nMessage: Probe {kept}.")
 
         owners = {staff.StaffId(f"session:ended-{i}"): staff.StaffId(f"session:origin-{i}") for i in range(7)}
         start = send.now()
