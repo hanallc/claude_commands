@@ -5442,6 +5442,7 @@ The completed move retains the original delivery path if the filing receipt is m
 Recovery preserves attempts that a live request owns.
 Recovery sends List, Mockups and Review questions again.
 `resend_questions` sends each failed or unconfirmed question again while the server runs. An answered or replaced question does not go again.
+A Studio Ask that closes before its message arrives goes with a line that the Ask is closed.
 Recovery and live sends use the same function to alert the team before the result write.
 If the result write fails, the server reports the original failure and the write error on one line.
 If a List or Mockups attempt write fails, the server sends the question again with the same attempt ID.

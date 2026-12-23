@@ -1418,6 +1418,8 @@ class DeliveryStatus:
 
     def keep_unsent_question(self, delivery: MessageDelivery) -> None:
         """Keep a Review question for the next resend. Its saved intent keeps it across a restart."""
+        # The resend can start at once, and it skips a question that a claim still owns.
+        self.release_owned_claims((delivery.attempt,))
         with self.deferred_delivery_lock:
             self.unsent_review_questions[self.path(delivery.page, delivery.row)] = delivery
 

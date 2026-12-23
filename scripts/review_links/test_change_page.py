@@ -5684,6 +5684,21 @@ class ChangePageTests(unittest.TestCase):
                 self.assertIsInstance(current.delivery, change_page.NoDelivery)
                 self.assertTrue(status.answer_question(delivery.page, delivery.row, question.question_id, "All groups."))
 
+    def test_a_resend_beside_the_first_send_does_not_skip_the_question(self) -> None:
+        status = change_page.DeliveryStatus(self.root)
+        delivery = change_page.submit(self.page, urlencode(self.answer(outcome="question", feedback="Which groups?")), status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        keep = status.keep_unsent_question
+
+        def keep_unsent(kept: change_page.MessageDelivery) -> None:
+            keep(kept)
+            self.assertNotIn(kept.attempt, status.request_attempts)
+
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed()),
+              patch.object(status, "keep_unsent_question", side_effect=keep_unsent) as kept):
+            change_page.deliver(delivery, status)
+        kept.assert_called_once()
+
     def test_review_question_alerts_after_a_refusal_before_transport(self) -> None:
         status = change_page.DeliveryStatus(self.root)
         delivery = change_page.submit(self.page, urlencode(self.answer(outcome='question', feedback='Which groups?')), status)
