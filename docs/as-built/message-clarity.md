@@ -238,6 +238,7 @@ Send appends one line under the shared lock.
 Each line contains all edits from one write. A null value removes a key.
 Readers always apply the changes to the current base. The last edit for each key takes precedence.
 If the base changes during a read, the reader tries again up to three reads in total.
+If the base changes during all three reads, the reader takes the shared lock and reads one more time.
 Readers ignore an incomplete final line. The next writer removes that part.
 A strict reader reports damage to a complete line.
 When the changes reach the limit, Send combines both files.

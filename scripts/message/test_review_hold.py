@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager, redirect_stderr
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -23,7 +23,7 @@ import unittest
 from unittest import mock
 
 from scripts.lib import process_stop
-from scripts.lib.atomic_file import prepared_replacement
+from scripts.lib.atomic_file import prepared_replacement, write_text_atomic
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold
 from scripts.production import staff
@@ -914,6 +914,22 @@ class MessageKeyTests(unittest.TestCase):
         with mock.patch.object(review_hold, "_read_changes", replace_base):
             self.assertEqual(review_hold.read_message_keys(self.root, require_readable=True),
                              {"replacement": {}, "one": {"last": {}}})
+
+    def test_reader_takes_the_lock_when_writers_change_every_read(self) -> None:
+        original = cast(Callable[[Path], dict[str, object]], getattr(review_hold, "_read_changes"))
+        writes: list[int] = []
+
+        def write_before(path: Path) -> dict[str, object]:
+            with suppress(review_hold.MessageStateBusy), review_hold.lock_message_state(self.root, timeout=0):
+                writes.append(len(writes))
+                write_text_atomic(self.base, json.dumps({"write": {"count": len(writes)}}))
+            return original(path)
+
+        for require_readable in (True, False):
+            with self.subTest(require_readable=require_readable), mock.patch.object(review_hold, "_read_changes", write_before):
+                self.assertEqual(review_hold.read_message_keys(self.root, require_readable=require_readable),
+                                 {"write": {"count": len(writes)}})
+        self.assertEqual(len(writes), 6)
 
     def test_partial_tail_and_damaged_line(self) -> None:
         records = self.read()
