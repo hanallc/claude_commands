@@ -225,11 +225,11 @@ def refuse_git_link(path: Path) -> None:
     raise git_files.UnreadableGitFiles(path, "a link in a Git path")
 
 
-def saved_repo_files(repo: Path) -> SavedRepoFiles | tmp_sweep.GitWork:
+def saved_repo_files(repo: Path, removal_folder: Path) -> SavedRepoFiles | tmp_sweep.GitWork:
     """Give the tracked files and metadata paths of a saved repository."""
     try:
         checkout = git_files.at(repo, on_link=refuse_git_link)
-        work = tmp_sweep.repo_git_work(repo)
+        work = tmp_sweep.repo_git_work(repo, removal_folder)
         if work is not tmp_sweep.GitWork.SAVED:
             return work
         names = tmp_sweep.checked_git(repo, "ls-files", "--cached", "-z")
@@ -334,7 +334,7 @@ def ended_folder_contents(folder: Path, *, bare_only: bool = False) -> str | int
                         checkout = git_files.at(here, on_link=refuse_git_link)
                         git.metadata_dirs.update((checkout.git_dir, checkout.common_dir))
                     else:
-                        saved = saved_repo_files(here)
+                        saved = saved_repo_files(here, folder)
                         if isinstance(saved, tmp_sweep.GitWork):
                             return f"{SessionKeepReason.GIT_WORK.value} ({here})"
                         git.add(here, saved)

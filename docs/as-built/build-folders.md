@@ -618,6 +618,7 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    Use `refs/remotes/<remote>/main`, or `refs/remotes/<remote>/master` if that remote has no main.
    The remote name must come from `git remote`.
    For a file remote, use the source's `refs/heads/main`, or `refs/heads/master` if the source has no main.
+   Ignore a file remote if the folder under review contains its source or its common Git directory.
    If the source worktree is gone, the sweep reads main from the verified main checkout of the repository.
    The temporary sweep uses the same Git check.
 7. The folder has no loose regular file at any depth. The sweep skips links and keeps unreadable folders.

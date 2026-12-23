@@ -3347,6 +3347,36 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         self.assert_reviewed(repo.parent)
         self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
 
+    def test_only_sources_outside_the_swept_folder_prove_publication(self) -> None:
+        for case in ("pair", "bare", "link", "metadata"):
+            with self.subTest(case=case):
+                repo = self.clone(case)
+                folder = repo.parent
+                self.git(repo, "commit", "-qm", "only in scratch", "--allow-empty")
+                source = folder / "source"
+                if case == "pair":
+                    self.git(repo, "clone", "-q", str(repo), str(source))
+                elif case == "metadata":
+                    source = self.tmp.parent / "outside-checkout"
+                    self.git(repo, "clone", "-q", "--separate-git-dir", str(folder / "metadata"),
+                             str(repo), str(source))
+                else:
+                    self.git(repo, "init", "-q", "--bare", "--initial-branch=main", str(source))
+                    self.git(repo, "push", "-q", str(source), "main")
+                    if case == "link":
+                        alias = self.tmp.parent / "outside-link"
+                        alias.symlink_to(source)
+                        source = alias
+                self.git(repo, "remote", "set-url", "origin", str(source))
+                self.assertIs(tmp_sweep.git_work(folder), tmp_sweep.GitWork.UNSAVED)
+                self.assertIn(str(folder), self.sweep().kept[tmp_sweep.UNSAVED_WORK])
+                if case == "pair":
+                    outside = self.tmp.parent / "published.git"
+                    self.git(repo, "clone", "--bare", "-q", str(repo), str(outside))
+                    for checkout in (repo, source):
+                        self.git(checkout, "remote", "add", "published", outside.as_uri())
+                    self.assertIs(tmp_sweep.git_work(folder), tmp_sweep.GitWork.SAVED)
+
     def test_removed_worktree_uses_the_verified_main_checkout(self) -> None:
         source = self.clone("base")
         origin = "https://example.invalid/team/widget.git"
@@ -3409,9 +3439,9 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                 write_main_checkout_fixture(config, "widget", checkout)
                 self.assertIs(tmp_sweep.git_work(repo), expected)
                 if case == "landed":
-                    self.assertIsInstance(session_sweep.saved_repo_files(repo), session_sweep.SavedRepoFiles)
+                    self.assertIsInstance(session_sweep.saved_repo_files(repo, repo), session_sweep.SavedRepoFiles)
                 if case == "invalid Git":
-                    self.assertIs(session_sweep.saved_repo_files(repo), work.UNREADABLE)
+                    self.assertIs(session_sweep.saved_repo_files(repo, repo), work.UNREADABLE)
 
     def test_alternate_refs_without_a_remote_do_not_save_a_shared_clone(self) -> None:
         repo = self.clone("shared", "--shared")

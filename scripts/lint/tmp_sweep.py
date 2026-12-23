@@ -78,7 +78,9 @@ An unreadable worker record keeps scratch entries and top-level /tmp/claude entr
 the record in the log. Before the sweep lists an idle entry, a Git check searches
 every folder level without following links. A dirty work tree, a stash, or a failed Git check keeps the entry.
 Every own commit must be reachable from the main branch of a named remote, or master if that remote has no main.
-For a file remote, use the source branch. Git commands have a timeout and never fetch.
+For a file remote, use the source branch.
+Ignore a file remote if the folder under review contains its source or its common Git directory.
+Git commands have a timeout and never fetch.
 Timed and manual cleanup use the same checks. The roots stay.
 Staff records each director's open run.
 A run also stays when its ownership record identifies a running director.
@@ -1576,7 +1578,7 @@ def main_tip(refs: dict[str, str], prefix: str) -> str:
     return refs.get(prefix + "main", refs.get(prefix + "master", ""))
 
 
-def repo_git_work(repo: Path) -> GitWork:
+def repo_git_work(repo: Path, removal_folder: Path) -> GitWork:
     """Check for a clean work tree, no stash, and all own commits on a remote main branch."""
     head_path = git_files.at(repo).git_dir / "HEAD"
     try:
@@ -1605,6 +1607,7 @@ def repo_git_work(repo: Path) -> GitWork:
     own_tags = {ref: oid for ref, oid in refs.items() if ref.startswith("refs/tags/")}
     source_objects: list[str] = []
     main: list[str] = []
+    boundary = removal_folder.resolve(strict=True)
     for remote in checked_git(repo, "remote").split("\n")[:-1]:
         url = checked_git(repo, "remote", "get-url", remote).rstrip("\n")
         source = local_git_source(repo, url)
@@ -1622,8 +1625,16 @@ def repo_git_work(repo: Path) -> GitWork:
             clone = repo.resolve()
             if source.is_relative_to(clone) or clone.is_relative_to(source):
                 return GitWork.UNREADABLE
+        source = source.resolve(strict=True)
+        if source.is_relative_to(boundary):
+            continue
         if checked_git(source, "rev-parse", "--show-prefix").strip():
             return GitWork.UNREADABLE
+        common = checked_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").removesuffix("\n")
+        if not os.path.isabs(common):
+            return GitWork.UNREADABLE
+        if Path(common).resolve(strict=True).is_relative_to(boundary):
+            continue
         source_refs = git_refs(source, "refs/heads/main", "refs/heads/master", "refs/tags/")
         if tip := main_tip(source_refs, "refs/heads/"):
             main.append(tip)
@@ -1671,7 +1682,7 @@ def git_checks(path: Path, verified_repos: tuple[Path, ...] = ()) -> Iterator[tu
             if stat.S_ISLNK((repo / ".git").lstat().st_mode):
                 yield repo, GitWork.UNREADABLE
             elif repo not in verified_repos:
-                yield repo, repo_git_work(repo)
+                yield repo, repo_git_work(repo, path)
     except (OSError, UnicodeError, ValueError, subprocess.TimeoutExpired):
         yield path, GitWork.UNREADABLE
 
