@@ -3946,16 +3946,24 @@ def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.St
     if item.key not in index.holders:
         raise review_items.ReviewRecordMissing('This item is no longer on the list.')
     holder = index.items[index.holders[item.key]].item
+
+    def old_row() -> ReviewItem:
+        # The item now holds the change, so a check of the List would hide the old row.
+        old = review_items.read_current(root, item, members, include_filed=True)
+        if change_move.missing(holder, change_move.read(
+                item.key, review_items.source_path(old), holder, members)) is not change_move.HistoryPresent.MATCH:
+            raise list_records.ListError(f'{item.key}: the item holds more than the move wrote.')
+        return old
+
     with item_changes.stored_rows():
         try:
-            # The item now holds the change, so a check of the List would hide the old row.
-            old = review_items.read_current(root, item, members, include_filed=True)
-            same = change_move.missing(holder, change_move.read(
-                item.key, review_items.source_path(old), holder, members)) is change_move.HistoryPresent.MATCH
+            try:
+                old = old_row()
+            except list_records.ListError:
+                # The first check of a press holds no lock, so a write can end during the read.
+                old = old_row()
         except (review_items.ReviewRecordMissing, list_records.ListError) as error:
             raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED) from error
-        if not same:
-            raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED)
         yield old
 
 

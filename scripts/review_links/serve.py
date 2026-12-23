@@ -3239,6 +3239,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     return
                 if not moved:
                     raise
+                if review_items.moved_change(key):
+                    # The change has one item, so its refusal is no message. The page shows "Not saved" and the words.
+                    self.keep_action(fields, str(error), status=409)
+                    return
                 _ = self.moved_action(key, fields, self.moved_request(body), message_only=True)
                 return
             finally:
@@ -4564,7 +4568,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         self.json_response(200, dict(result))
 
     def keep_action(self, fields: dict[str, list[str]], reason: str, attempt: str = "",
-                    review_hold: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE) -> None:
+                    review_hold: str | ReviewHoldAbsent = ReviewHoldAbsent.DIRECT_SAVE, *, status: int = 200) -> None:
         server = cast(ReviewLinksServer, self.server)
         request = self.direct_save.hold if self.direct_save is not None else self.hold_request_id()
         if not send_hold.valid_hold_id(request):
@@ -4586,7 +4590,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if note.row:
             # The card loads again at the reply, before the next Review build ends.
             self.publish_review_delivery(server, note.row)
-        self.json_response(200, note.reply())
+        self.json_response(status, note.reply())
 
     def save_queue_action(self, server: ReviewLinksServer, body: str) -> None:
         """Save a queue action of the org chart view. A fixture saves to its own copy and sends nothing."""
