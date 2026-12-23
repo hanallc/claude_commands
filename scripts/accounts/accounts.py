@@ -10253,7 +10253,7 @@ def _observed_document_job(membership: staff.StaffSnapshot, identity: str) -> Do
     except (OSError, ValueError, KeyError, TypeError):
         return None
     if job.id == job_id and isinstance(job.outcome, astra_work.JobStillRunning):
-        return DocumentJobSession(active.binding.role, active.owner.row.name)
+        return DocumentJobSession(active.binding.role, membership.name_with_runner(active.owner.row))
     return None
 
 
@@ -11068,7 +11068,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 document_workers[identity] = job
         counts.setdefault((directory, role), {})[identity] = session_state.classify(
             member, session_state.LiveActivity(status), detached=detached)
-        record_name(directory, identity, member.name)
+        record_name(directory, identity, membership.name_with_runner(member))
         record_worker_model(directory, identity, family, pid=pid)
 
     def record_start(directory: Path, start: datetime | NoRunningSessionStart) -> None:
@@ -11173,7 +11173,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                     session_state.LiveActivity(session.get("status", "")), detached=detached)
             counts.setdefault((directory, role), {})[identity] = state
             named_staff = owner or member_row
-            record_name(directory, identity, (named_staff.name if named_staff else "") or session["name"])
+            record_name(directory, identity, (membership.name_with_runner(named_staff) if named_staff else "") or session["name"])
             if include_models:
                 try:
                     environment = pane_reader.process_environment(session["pid"])
