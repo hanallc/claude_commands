@@ -4071,7 +4071,7 @@ class HeldForTicketTests(unittest.TestCase):
             self.assertEqual(phase_reservation.read_state(first)["kind"], phase_reservation.PENDING)
             self.assertFalse(any(call[1:3] == ["release", "r1"] for call in self.berth_calls()))
             arguments = ["release-checkpoint", "--phase", "35", "--commit", later_checkpoint]
-            for expected in ("released reservation r2", "no pending bound reservation"):
+            for expected in ("released reservation r2", "no bound reservation released"):
                 with contextlib.redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(phase_reservation.main(arguments), 0)
                 self.assertEqual(output.getvalue(), expected + "\n")
