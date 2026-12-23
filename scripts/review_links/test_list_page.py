@@ -213,7 +213,9 @@ class ListPageTests(ListPageFixture):
         page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         row = page.split(f'data-key="{MORTY.id}/{task.id}"', 1)[1].split("</tbody>", 1)[0]
         self.assertIn('data-state="Queued"', row)
-        self.assertIn(f'<small data-list-waits>After item {first.number}</small>', row)
+        summary = row.split("</tr>", 1)[0]
+        self.assertIn(f'<small data-list-readiness>After item {first.number}</small>', summary)
+        self.assertNotIn("Waits for item", summary)
         self.assertNotIn('Blocked', row)
 
     def test_after_line_in_the_row_and_sequence(self) -> None:
@@ -257,7 +259,7 @@ class ListPageTests(ListPageFixture):
                     row = page.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split("</tr>", 1)[0]
                     cell = row.split('data-label="State">', 1)[1].split("</td>", 1)[0]
                     self.assertIn(f">{pill}</span>", cell)
-                    self.assertEqual(re.findall(r'<small data-list-waits>([^<]*)</small>', cell), [line] if line else [])
+                    self.assertEqual(re.sub(r"<[^>]+>", "", cell), pill + line)
                     group = sequence
                     if item is one or item is follower:
                         group = sequence_section(self.render_sequence_detail(limit if item is one else plan))
@@ -266,6 +268,134 @@ class ListPageTests(ListPageFixture):
                     self.assertEqual(box.findtext("div/span[@class='sequence-state']/span"), pill)
                     self.assertEqual(box.findtext("div[@class='sequence-start']/small", ""),
                                      "Starts 3 days after item 371 is complete" if item is delayed else line)
+
+    def test_rank_and_readiness_in_the_list_and_linked_rows(self) -> None:
+        root = self.root / "reviews"
+        folder = list_records.folder(MORTY.id)
+        state = list_records.ItemState
+        mark = list_records.ItemMark
+        before = self.add("Check the release")
+        link = (list_records.ItemDependency(before.number, the_list.AFTER_CONDITION),)
+        ready = self.add("Publish the notes", state.QUEUED)
+        later = self.add("Read the notes", state.QUEUED)
+        after = self.add("Send the result", state.QUEUED)
+        paused = self.add("Check the report", state.QUEUED, marks=frozenset({mark.PAUSED}))
+        blocked = self.add("Write the report", state.QUEUED)
+        unowned = self.add("Find an owner", state.QUEUED)
+        delayed = self.add("Review the release", state.QUEUED)
+        plan = self.add("Prepare the release", state.QUEUED)
+        other = self.add("Check the build", state.QUEUED, owner=OTHER.id)
+        closed = self.add("Finish the review")
+        _ = the_list.close(MORTY.id, closed.id, "The review is complete.", source="nate")
+        mixed = self.add("Review both changes", state.QUEUED)
+        question = self.add("Which build?", state.QUEUED, item_type=list_records.ItemType.QUESTION)
+        imported = self.add("Check the archive")
+        imported = the_list.close(MORTY.id, imported.id, "The archive is complete.", source="nate")
+        follower = self.add("Read the archive", state.QUEUED)
+        both = self.add("Check both items", state.QUEUED)
+        timed = self.add("Check both items later", state.QUEUED)
+        member = self.add("Deliver the release", state.DELIVERED)
+        finished = self.add("Check the completed Plan", state.QUEUED)
+        pair = (*link, list_records.ItemDependency(ready.number, the_list.AFTER_CONDITION))
+        store = list_records.item_store(MORTY.id)
+        due = NOW + timedelta(hours=1)
+        with store.locked():
+            for item in (
+                replace(both, blocked_by=pair),
+                replace(timed, blocked_by=pair, not_before=due),
+                replace(member, part_of=plan.number),
+                replace(finished, blocked_by=(list_records.ItemDependency(plan.number, the_list.AFTER_CONDITION),)),
+                replace(later, not_before=due),
+                replace(after, blocked_by=link),
+                replace(blocked, marks=frozenset({mark.BLOCKED}), blocked_by=link, not_before=due),
+                replace(unowned, owner=list_records.UnassignedOwner.NOT_RECORDED),
+                replace(delayed, blocked_by=link, start_delay_hours=2),
+                replace(mixed, blocked_by=(*link, list_records.ItemDependency(ready.number, "Review")),
+                        start_delay_hours=2),
+                replace(imported, unread_since=list_records.NoTimestamp.UNSET,
+                        log=(replace(imported.log[0], source=the_list.CLOSED_IMPORT_SOURCE), *imported.log[1:])),
+                replace(follower, blocked_by=(list_records.ItemDependency(imported.number, the_list.AFTER_CONDITION),)),
+                replace(plan, item_type=list_records.ItemType.PLAN),
+            ):
+                the_list.save_item(store, item)
+            the_list.index_closed_imports(MORTY.id, [imported.id])
+        with queue_order.locked(OWNER.id):
+            queue_order.write(OWNER.id, (later.id, ready.id))
+
+        def row(page: str, item: list_records.ListItem) -> str:
+            return page.split(f'data-number="{item.number}"', 1)[1].split("</tbody>", 1)[0]
+
+        def rank_text(body: str) -> str:
+            return body.split('data-label="Rank">', 1)[1].split("</td>", 1)[0]
+
+        old = without_scripts(list_page.render(root, include_counts=False).decode())
+        self.assertNotIn(">Rank<", old)
+        self.assertNotIn('data-label="Rank"', old)
+        self.assertNotIn(">Ready<", old)
+        self.assertIn('colspan="7"', row(old, ready))
+        self.assertEqual(re.findall(r'data-label="([^"]+)"', row(old, ready).split("</tr>", 1)[0]),
+                         ["#", "Owner", "Producer", "ETA", "Item", "State", "Next step"])
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        cases = (
+            (ready, "2", "Ready"), (other, "1", "Ready"), (later, "1", "Not before 14:00 EST"),
+            (after, "3", f"After item {before.number}"), (paused, "4", ""),
+            (blocked, "5", f"After item {before.number}, Not before 14:00 EST"),
+            (unowned, "", "No owner"), (delayed, "6", ""), (mixed, "7", f"After item {ready.number}"),
+            (question, "", "Ready"), (follower, "8", "Ready"), (plan, "", ""), (before, "", ""), (closed, "", ""),
+            (both, "9", f"After items {before.number} and {ready.number}"),
+            (timed, "10", f"After items {before.number} and {ready.number}, Not before 14:00 EST"),
+            (finished, "11", "Ready"),
+        )
+        closed_rows = list_page.render_closed_rows(root).decode()
+        _ = self.enterContext(patch.object(settings_page, "studio_shows_closed", return_value=False))
+        query = f"show=working&item={MORTY.id}/{ready.id}&reveal=1"
+        for source in (list_page.StudioRows.RECORDS, list_page.StudioRows.PUBLISHED):
+            page = without_scripts(list_page.render(root, include_counts=False, rows_from=source, query=query).decode())
+            self.assertIn(f'data-number="{ready.number}"', page.split('<section data-linked-item', 1)[1])
+            if source is list_page.StudioRows.PUBLISHED:
+                self.assertNotIn(f'data-number="{imported.number}"', page)
+            headers = [match[1] for match in re.finditer(r'<thead>(.*?)</thead>', page, re.S)]
+            self.assertEqual(len(headers), 2)
+            for header in headers:
+                self.assertIn("OwnerRankProducer", re.sub(r"<[^>]+>", "", header))
+            for item, rank, reason in cases:
+                with self.subTest(source=source, item=item.title):
+                    body = row(closed_rows if item is closed else page, item)
+                    self.assertIn('colspan="8"', body)
+                    cells = body.split("</tr>", 1)[0]
+                    self.assertEqual(re.findall(r'data-label="([^"]+)"', cells),
+                                     ["#", "Owner", "Rank", "Producer", "ETA", "Item", "State", "Next step"])
+                    self.assertEqual(rank_text(cells), rank)
+                    status = cells.split('data-label="State"', 1)[1].split("</td>", 1)[0]
+                    self.assertEqual(re.findall(r'data-list-readiness[^>]*>([^<]*)<', status), [reason] if reason else [])
+                    self.assertNotIn("Waits for item", status)
+                    if item is delayed or item is mixed:
+                        self.assertIn(f"Starts 2 hours after item {before.number} is complete", status)
+                        self.assertNotIn(f"After item {before.number}", status)
+                    if item is delayed:
+                        self.assertNotIn("After item", status)
+
+        def version(body: str) -> str:
+            return body.split('data-list-card-version="', 1)[1].split('"', 1)[0]
+
+        def published() -> str:
+            return list_page.render(root, include_counts=False, rows_from=list_page.StudioRows.PUBLISHED, query=query).decode()
+
+        with patch("time.time", return_value=due.timestamp()):
+            released = row(published(), later)
+        self.assertIn(">Ready<", released)
+        self.assertEqual(rank_text(released), "1")
+        self.assertNotEqual(version(row(page, later)), version(released))
+        with queue_order.locked(OWNER.id):
+            queue_order.write(OWNER.id, (ready.id, later.id))
+        moved = row(published(), ready)
+        self.assertEqual(rank_text(moved), "1")
+        self.assertNotEqual(version(row(page, ready)), version(moved))
+        _ = queue_order.path(OWNER.id).write_text("{}")
+        damaged = list_page.render(root, include_counts=False).decode()
+        for item, expected in ((ready, ""), (later, ""), (other, "1")):
+            self.assertEqual(rank_text(row(damaged, item)), expected)
+        self.assertIn("Not before 14:00 EST", row(damaged, later))
 
     def test_scheduled_type_filter_and_start_now(self) -> None:
         root = self.root / "reviews"
@@ -3804,6 +3934,46 @@ function refreshAfterNewItem""", 1)
  check(dialog.open && recordIsOpen(row) && original.elements.words.value==='',
   'Saving the linked item keeps the original form and row in place.');
 """, add_item=False, reduced_motion=True, open_number=2)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_linked_overlay_refreshes_rank_and_readiness_in_place(self) -> None:
+        root = self.root / "reviews"
+        source = self.add("Read the result", number=1)
+        target = self.add("Publish the result", list_records.ItemState.QUEUED, number=2)
+        other = self.add("Check the release", list_records.ItemState.QUEUED, number=3)
+        _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
+        store = list_records.item_store(MORTY.id)
+        due = NOW + timedelta(hours=1)
+        with store.locked():
+            the_list.save_item(store, replace(target, not_before=due))
+        list_settings.write_model(store.folder(), list_settings.Model.NEW)
+        initial = self.render_card_fixture(root, include_counts=False).decode()
+        with queue_order.locked(OWNER.id):
+            queue_order.write(OWNER.id, (other.id, target.id))
+        with patch("time.time", return_value=due.timestamp()):
+            fresh = self.render_card_fixture(root, include_counts=False).decode()
+        steps = r"""
+ recordDetails(row).querySelector('[data-list-linked-card]').click();
+ await flush();
+ const item=document.querySelector('[data-list-linked-overlay] [data-list-item]');
+ const words=recordDetails(item).querySelector('[data-feedback-form] textarea');
+ words.value='Keep this draft.';
+ words.focus();
+ const rank=()=>item.querySelector('.list-row [data-label="Rank"]').textContent.trim();
+ const note=()=>item.querySelector('.list-row [data-list-readiness]').textContent.trim();
+ const version=item.dataset.listCardVersion;
+ check(rank()==='1' && note()==='Not before 14:00 EST','The overlay shows the first rank and the time.');
+ refreshMarkup=FRESH_PAGE;
+ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
+ await flush();
+ check(pageReads===1 && rank()==='2' && note()==='Ready','The refresh updates the rank and readiness.');
+ check(JSON.parse(item.dataset.sortValues).at(-1)[0]===2 && item.dataset.listCardVersion===version,
+  'The overlay takes the new sort value. It keeps its card version for the next full refresh.');
+ check(recordIsOpen(item) && document.activeElement===words && words.value==='Keep this draft.' &&
+  recordDetails(item).querySelector('[data-feedback-form] textarea')===words,'The same editor keeps focus and the draft.');
+"""
+        steps = steps.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/"))
+        self.browser_action_sequence(steps, reduced_motion=True, add_item=False, markup=initial)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_linked_overlay_receives_deferred_review_content(self) -> None:

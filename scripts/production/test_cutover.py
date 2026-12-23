@@ -121,6 +121,7 @@ class CutoverTests(unittest.TestCase):
         self.assertIn(WorkStep.WRITING.value, str(log["new"][-1]).lower())
         report = (self.report / "report.md").read_text()
         self.assertIn(report.strip(), output)
+        self.assertIn("## Items that lose Blocked\nNone.\n", report)
         for fact in (REVISION, STARTED, "editor 123", "mac", "natedev"):
             self.assertIn(fact, report)
         self.assertIn("did not end", self.command(expected=1))
@@ -130,6 +131,23 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(list_settings.read_model(self.path.parent), Model.NEW)
         self.assertEqual(self.programs.restarts, [Model.NEW])
         self.assertEqual(self.fixture.notices, [])
+
+    def test_report_lists_items_that_lose_blocked(self) -> None:
+        link = list_records.ItemDependency(int(self.path.stem[1:]), list_records.AFTER_CONDITION)
+        for number, title, step in ((374, "Publish both changes", ""),
+                                    (422, "Check memory use", "Read the report.\nCheck the limit.")):
+            _ = self.fixture.add(title, number=number, changes={
+                "state": ItemState.QUEUED, "item_type": ItemType.BUG, "blocked_by": (link,),
+                "marks": frozenset({list_records.ItemMark.BLOCKED}), "next_step": step,
+            })
+        _ = self.command()
+        report = (self.report / "report.md").read_text()
+        section = report.split("## Items that lose Blocked\n", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(section.splitlines(), [
+            "- Item 374 | Publish both changes | Next step: None.",
+            "- Item 422 | Check memory use | Next step: Read the report. Check the limit.",
+        ])
+        _ = self.command("release")
 
     def test_restore_after_switch(self) -> None:
         old = b'{"model":"old","extra":[1,2]}\n'

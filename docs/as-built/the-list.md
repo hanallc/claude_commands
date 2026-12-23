@@ -495,6 +495,8 @@ Every dependency must have the After condition.
 An Updated entry with Blocked and `next_step` since the mark began identifies other work.
 The List keeps the mark for that work. It keeps all links and other marks.
 For `LINK_MARK`, the log records the remaining marks, the cutover time and the source.
+The cutover report lists these items in number order under **Items that lose Blocked**.
+Each line gives the number, title and next step. An empty section or next step reads **None.**
 
 The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
@@ -809,6 +811,16 @@ It skips unreadable records. An unreadable root or List folder stops the read.
 Each summary includes the step, Plan membership, delivery within a Plan, Plan approval, design and earliest start time.
 It identifies Questions even when an older item has no recorded type.
 One read for several owners groups items by owner and calculates the links and counted Plan states once.
+
+With the new model, Rank follows Owner on the List page.
+Rank shows the place of a Queued item in its owner's queue. A Plan has no rank.
+The page uses the summaries from the same scan. It reads an order file only for an owner with Queued work.
+An unreadable order file leaves that owner's ranks empty. The page still shows readiness.
+Both sort directions put empty ranks last and sort equal ranks by owner name from A to Z.
+
+For Queued items except Plans, the page shows Ready or the reasons for a wait below the state.
+The page omits reasons that the marks already show. An item with no owner shows No owner.
+A start delay replaces the After reason with the delay and the items that must finish.
 
 With the new model, the org chart uses the same rows for each count and the open queue.
 It shows Working, Queued, Scheduled and New in order. A Plan has no queue place.

@@ -31,10 +31,10 @@ class ListPageFirefoxTests(ListPageFixture):
             item = self.add(f"Check the notes {number}", number=number, item_type=list_records.ItemType.BUG)
             _ = the_list.wait_after(MORTY.id, item.id, (before.number,), "", source="runner")
         self.check_list_browser_actions(r"""
- const line=item=>item.querySelector('.list-row [data-list-waits]:not([hidden])')?.textContent;
+ const line=item=>item.querySelector('.list-row [data-list-readiness]:not([hidden])')?.textContent;
  check(row().dataset.state==='Queued' && line(row())==='After item 1','The queued row shows its wait.');
  recordDetails(row()).querySelector('[data-sequence] [data-unlink-item="1"]').click();
- await wait(()=>!line(row()) && !document.querySelector('[data-send-undo]'));
+ await wait(()=>line(row())==='Ready' && !document.querySelector('[data-send-undo]'));
  check(row().dataset.state==='Queued','Removing the last link keeps the item queued.');
  const other=()=>document.querySelector('[data-list-item][data-number="4"]');
  other().querySelector('.list-toggle').click();

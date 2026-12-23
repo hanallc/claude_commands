@@ -2387,7 +2387,10 @@ The result names the type and assignee.
 It includes the List number if the server filed a row.
 For a new filing to a showrunner or unit, it also names the producer.
 
-The columns are #, Owner, Producer, ETA, Item, State, and Next step (List 2263).
+The old model shows #, Owner, Producer, ETA, Item, State and Next step (List 2263).
+The new model adds Rank after Owner. It shows the place of each Queued item in its owner's queue.
+Plans and items without a place have an empty Rank cell.
+Both sort directions put empty ranks last and sort equal ranks by owner name from A to Z.
 The Producer cell shows the name of the record's producer.
 The item title in the row omits the unit name (List 2265).
 A one-time Scheduled row shows its start below the state.
@@ -2401,14 +2404,16 @@ The state pill returns when the item has neither mark.
 A work item with the Needs me mark shows **You:** and its sentence below the pills.
 The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
-With the new model, a New or Queued row shows open After links in muted text below the state.
-The line says **After item 531** or **After items 371 and 372**. Tasks use the same words.
-An open item with Blocked also shows this line. A Working item without Blocked hides it.
-An After link alone leaves the Queued pill visible.
+With the new model, each Queued item except a Plan shows one readiness line below the state.
+It says **Ready** or lists the reasons for the wait. It omits reasons that the marks show.
+Open dependencies share one phrase, as in **After items 371 and 372, Not before 14:00 EST**.
+A start delay shows **Starts 2 days after item N is complete** (List 1126).
+The readiness line omits only the dependencies that the delay names.
+New items, Queued Plans and other open items with Blocked show open After links in muted text.
+An After link alone leaves the Queued pill visible. A Working item without Blocked hides the line.
 The row and Sequence use the counted state of each Plan. They omit the link when the Plan reaches Delivered or Closed.
 With the old model, the line for an After link says **Waits for item N** under Blocked.
 For other conditions, both models show **Waits for item N** in the Blocked color.
-With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
 A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
 The title line shows the next step once. Its links open in a new tab and keep the row open or closed.
 Two cases show — in the title line and put the next step below Description.
@@ -3036,7 +3041,7 @@ The control and the other boxes' delay notes name only the items they still wait
 The delay choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later, and Custom.
 Custom accepts a number in hours, days, or weeks.
 A change saves through `start-delay`.
-The Sequence uses the same After text and visibility rules as the row. The current box keeps its start delay control.
+The Sequence shows **After item 531** or **After items 371 and 372** for New, Queued and open Blocked items.
 
 The Links section shows other blockers and URLs.
 A full snapshot replaces the whole Sequence when its links or any box change.

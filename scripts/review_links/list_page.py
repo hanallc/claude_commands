@@ -22,8 +22,9 @@ from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsp
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
+from scripts.production.readiness import item_names
 from scripts.production import followers, investigation, issues, list_destination
-from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, workflow
+from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, owner_work, workflow
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
@@ -74,6 +75,7 @@ FIELD_LABELS = {
 }
 HEADERS = ("#", FIELD_LABELS["owner"], FIELD_LABELS["producer"], FIELD_LABELS["eta"], "Item",
            FIELD_LABELS["state"], FIELD_LABELS["next_step"])
+RANK_HEADERS = (*HEADERS[:2], "Rank", *HEADERS[2:])
 RELATIVE_REVIEW_URL = re.compile(r"(?m)^[ \t]*(/console/(?:review(?:\.html)?[?#]|studio/card\?|\?page=(?:review|studio)&)[^\s<>]+)[ \t]*$")
 
 
@@ -2702,12 +2704,6 @@ def waiting_befores(item: list_records.ListItem | list_records.ListSummary, link
     return tuple(number for number in the_list.after_numbers(item) if not done(number))
 
 
-def item_names(numbers: Sequence[int]) -> str:
-    """Name items in a sentence: "item 1124", or "items 1079 and 1112"."""
-    return (f"item {numbers[0]}" if len(numbers) == 1
-            else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
-
-
 def shows_after(item: list_records.ListItem | list_records.ListSummary) -> bool:
     return (not the_list.before_done(item)
             and (item.state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
@@ -2726,7 +2722,14 @@ def waits_line_html(numbers: Sequence[int], delay_hours: int = 0, *, model: list
     return f'<small data-list-waits>{prefix} {item_names(numbers)}</small>'
 
 
-def waits_html(item: list_records.ListItem, links: ListLinks, model: list_settings.Model) -> str:
+def waits_html(item: list_records.ListItem, links: ListLinks, model: list_settings.Model,
+               queued: owner_work.QueuedWork | owner_work.NoWork) -> str:
+    if isinstance(queued, owner_work.QueuedWork):
+        delayed = waiting_befores(item, links, model) if item.start_delay_hours else ()
+        text = queued.text(delay_items=delayed)
+        ready = ' data-ready' if queued.ready else ''
+        note = f'<small data-list-readiness{ready}>{html.escape(text)}</small>' if text else ''
+        return note + waits_line_html(delayed, item.start_delay_hours, model=model)
     show = shows_after(item) if model is list_settings.Model.NEW else list_records.ItemMark.BLOCKED in item.marks
     return waits_line_html(waiting_befores(item, links, model), item.start_delay_hours, model=model) if show else ''
 
@@ -4055,7 +4058,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
               inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
               reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "",
-              definition: workflow.Definition) -> str:
+              definition: workflow.Definition,
+              queued: owner_work.QueuedWork | owner_work.NoWork = owner_work.NoWork.NOT_IN_WORK) -> str:
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
@@ -4072,9 +4076,12 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     timed = shows_eta(item, eta, scheduled=scheduled)
     eta_sort = eta_sort_value(eta, today, timed=timed)
     change_unread = replies.change_time
-    values = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
+    values: tuple[object, ...] = (item.number, owner_sort, producer.casefold(), eta_sort, item.title.casefold(),
               shown_state(item, pill).casefold(), progress.next_step.casefold(),
               max(unread_at.timestamp() if unread else 0, change_unread.timestamp() if change_unread else 0))
+    rank = queued.place if isinstance(queued, owner_work.QueuedWork) and isinstance(queued.place, int) else None
+    if model is list_settings.Model.NEW:
+        values += ((rank, owner_sort) if rank is not None else None,)
     parking = (list_records.ParkUntilDelivered.DELIVERED.value
                if item.parked_until is list_records.ParkUntilDelivered.DELIVERED else str(parked).lower())
     key = entry.key
@@ -4141,7 +4148,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         title = TOP_ITEM_MARK + title
     question_late = the_list.question_late(item, entry.keeper)
     state = item_state_badges(item, pill, show_saved_answer=False, question_late=question_late, definition=definition)
-    state += waits_html(item, links, model)
+    waits = waits_html(item, links, model, queued)
+    state += waits
     if late_reason:
         attributes["late-reason"] = late_reason
         state += f'<small class="warning" data-late-reason>{html.escape(late_reason)}</small>'
@@ -4196,6 +4204,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
                     closed_picture_versions(pictures, facts["picture_urls"]), prose_version)
+    if model is list_settings.Model.NEW:
+        cells = (*cells[:2], str(rank) if rank is not None else "", *cells[2:])
+        version_data = (*version_data, rank, waits)
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     extra = ""
@@ -4204,25 +4215,30 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
             approval=partial(approval_form, entry, secret=secret), owner_name=partial(owner_name, names.members),
             text=item_text_html)
         attributes["wait-start"] = start
-        extra = f'<td colspan="{len(HEADERS)}" data-wait-cell>{waits}</td>'
-    return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden, extra=extra)
+        extra = f'<td colspan="{len(cells)}" data-wait-cell>{waits}</td>'
+    return list_row_markup(attributes, panel, cells, card_version, prose_version, hidden=hidden, extra=extra,
+                           labels=RANK_HEADERS if model is list_settings.Model.NEW else HEADERS,
+                           queued_work=isinstance(queued, owner_work.QueuedWork))
 
 
 def list_row_markup(attributes: Mapping[str, str], panel: str, cells: tuple[str, ...], card_version: str,
-                    prose_version: str, *, hidden: bool, extra: str = "") -> str:
+                    prose_version: str, *, labels: tuple[str, ...], hidden: bool, extra: str = "",
+                    queued_work: bool = False) -> str:
     attrs = ''
     for name, value in attributes.items():
         escaped = (record_table.identity_attribute(value) if name in ("key", "owner", "producer")
                    else html.escape(value, quote=True))
         attrs += f' data-{name}="{escaped}"'
     panel = html.escape(panel)
-    row = ''.join(f'<td' + (' class="record-id"' if label == '#' else '')
-                  + f' data-label="{label}">{cell}</td>' for label, cell in zip(HEADERS, cells))
+    marker = ' data-queued-work' if queued_work else ""
+    row = ''.join('<td' + (' class="record-id"' if label == '#' else '')
+                  + (f' data-list-rank="{cell}"{marker}' if label == "Rank" else '')
+                  + f' data-label="{label}">{cell}</td>' for label, cell in zip(labels, cells))
     hidden_attr = ' hidden' if hidden else ''
     return (f'<tbody data-list-item{attrs} data-list-card-version="{card_version}" data-detail-revision="{card_version}"'
             + f' data-list-prose-version="{prose_version}"'
             + f'{hidden_attr}><tr class="list-row">' + row + extra
-            + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(HEADERS)}"></td></tr></tbody>')
+            + f'</tr><tr data-detail id="{panel}" hidden><td colspan="{len(cells)}"></td></tr></tbody>')
 
 
 def detail_revision(item: list_records.ListItem, body: str, secret: str) -> str:
@@ -6186,8 +6202,10 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     producer = owner_name(names.members, item.producer)
     unread = display["unread_at"]
     pill = ListChip.CLOSED if display["question_kind"] or item.kind is list_records.ItemType.QUESTION else None
-    values = (item.number, owner_sort, producer.casefold(), (2, ""), item.title.casefold(),
+    values: tuple[object, ...] = (item.number, owner_sort, producer.casefold(), (2, ""), item.title.casefold(),
               item.state.value.casefold(), "", datetime.fromisoformat(unread).timestamp() if unread else 0)
+    if model is list_settings.Model.NEW:
+        values += (None,)
     attributes = {
         "key": item.key, "number": str(item.number), "owner": str(item.owner), "producer": item.producer,
         "item-type": type_value(item.kind), "state": item.state.value, "marks": "[]", "unread": str(bool(unread)).lower(),
@@ -6239,7 +6257,10 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     sequence = links.group(item, today, model=model).version if links.has_sequence(item.number) else ""
     version_data = (display["revision"], sequence, closed_picture_versions(pictures, display["picture_urls"]), prose_version)
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
-    return list_row_markup(attributes, panel, cells, version, prose_version, hidden=True)
+    if model is list_settings.Model.NEW:
+        cells = (*cells[:2], "", *cells[2:])
+    return list_row_markup(attributes, panel, cells, version, prose_version, hidden=True,
+                           labels=RANK_HEADERS if model is list_settings.Model.NEW else HEADERS)
 
 
 def linked_closed_row(entry: ListRecord, index: int, *, model: list_settings.Model,
@@ -6359,7 +6380,7 @@ TOP_ITEM_BAND_TEMPLATE = top_band("none", '<div class="list-top-what">'
     + '<a data-record-jump></a><div class="list-top-next"></div></div>'
     + '<div class="list-top-meta"><small></small></div>')
 # The Item column takes the remaining width.
-LIST_COLUMNS = ('<colgroup><col class="list-number-column"><col class="list-owner-column"><col class="list-producer-column">'
+LIST_COLUMNS = ('<colgroup><col class="list-number-column"><col class="list-owner-column">{}<col class="list-producer-column">'
                 '<col class="list-eta-column"><col><col class="list-state-column"><col class="list-next-step-column">'
                 '</colgroup>')
 
@@ -6387,12 +6408,17 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     folder_identity = cache(list_records.list_folder_identity)
     show_closed = settings_page.studio_shows_closed(root)
     imports: the_list.DeferredImports = {}
+    model = studio_model(members)
+    work = model is list_settings.Model.NEW
+    summaries: list[list_records.ListSummary] = []
     if rows_from is StudioRows.PUBLISHED:
         fields = parse_qs(query)
         scan = the_list.list_projections(sources=failures, aliases=folder_aliases, source_stamps=source_stamps,
                                          defer_imports=None if show_closed else imports)
         snapshot = [ListRecord(row.summary.keeper, row.studio.display)
                     for row in sorted(scan.rows, key=lambda row: the_list.order(row.summary))]
+        if work:
+            summaries = [row.summary for row in scan.rows]
         facts = {row.summary.key: row.studio.facts for row in scan.rows}
         requested = set(fields.get("item", []) + fields.get("key", []))
         for keeper, identities in imports.items():
@@ -6411,6 +6437,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         unindexed = scan.unindexed
     else:
         snapshot = records(include_closed=True, sources=failures, aliases=folder_aliases)
+        if work:
+            summaries = [the_list.list_summary(entry.keeper, entry.item) for entry in snapshot]
         facts = {entry.key: project_studio_row(entry.keeper, entry.item,
                                               hashlib.sha256(repr(entry.item).encode()).hexdigest())[0]
                  for entry in snapshot}
@@ -6464,7 +6492,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     secret = form_secret(root)
     producers = studio_page.producer_ids(members, (entry.item.producer for entry in (*items, *closed)))
     untyped = any(isinstance(list_records.item_type(entry.item), list_records.NoItemType) for entry in (*items, *closed))
-    model = studio_model(members)
+    closed_imports = (int(identity[1:]) for identities in imports.values() for identity in identities)
+    queued = owner_work.queued_work(summaries, today, zone, closed_imports=closed_imports) if work else {}
     selection = ListQuery.read(query, items, producers, aliases, untyped=untyped, model=model)
     selected_tags = frozenset(selection.tags)
     chip_totals: dict[str, Counter[str]] = {facet.name: Counter() for facet in FILTER_FACETS}
@@ -6541,7 +6570,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                         open_question=open_question, open_followup=open_followup,
                         open_ask=open_ask, agent_question=agent_question, visibility=visibility,
                         replies=replies, schedule=schedule, mark=mark,
-                        hidden=not (visible or linked),
+                        hidden=not (visible or linked), queued=queued.get(entry.key, owner_work.NoWork.NOT_IN_WORK),
                         links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                         change_keys=change_keys, change_versions=linked_changes.items,
                         inline_targets=inline_question_targets(entry, review_records),
@@ -6588,16 +6617,18 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     producer_label = FIELD_LABELS["producer"]
     eta_label = FIELD_LABELS["eta"]
     producer_color = names.label_color("producer")
+    headings = RANK_HEADERS if work else HEADERS
+    columns = LIST_COLUMNS.format('<col class="list-rank-column">' if work else '')
     headers = ''.join(
         f'<th scope="col" aria-sort="none"{" data-list-producer" if label == producer_label else ""}'
         + f'{" data-list-eta" if label == eta_label else ""}>'
         + f'<button type="button" id="list-sort-{index}" data-sort="{index}">{label}'
-        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(HEADERS)
+        + '<span data-sort-mark aria-hidden="true"></span></button></th>' for index, label in enumerate(headings)
     )
     colored_producer = names.role_label("producer", producer_label)
     linked_headers = ''.join(f'<th scope="col"{" data-list-eta" if label == eta_label else ""}>'
                              + f'{colored_producer if label == producer_label else label}</th>'
-                             for label in HEADERS)
+                             for label in headings)
     request_timeout = settings.whole("page_request_timeout_seconds")
     action_hover_hold = settings.whole("studio_action_hover_hold_ms")
     undo_seconds = settings_page.undo_seconds(root, settings)
@@ -6623,7 +6654,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     frozen_controls = (studio_page.tabs(producer_chips, producer_selected) + '<div class="studio-side">'
                        + record_table.words_box('list-search', 'Filter by number, owner, item or state', value=words)
                        + '<div data-list-count role="status" aria-live="polite"></div></div>')
-    work = model is list_settings.Model.NEW
     script, version = (WORK_SCRIPT, WORK_VERSION) if work else (SCRIPT, SCRIPT_VERSION)
     if definition != workflow.FIXED:
         script = list_script(definition, work=work)
@@ -6668,11 +6698,11 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + '<template data-producer-answering-template>' + producer_answering_note(names) + '</template>'
                + for_you_page.stops_section()
                + '<h2 class="stops-group" data-waits-heading hidden>Waits for you · <span data-waits-count>0</span> · oldest first</h2>'
-               + '<div class="list-table">' + studio_page.LIST_TABLE_START + LIST_COLUMNS + '<thead><tr>' + headers + '</tr></thead>'
+               + '<div class="list-table">' + studio_page.LIST_TABLE_START + columns + '<thead><tr>' + headers + '</tr></thead>'
                + ''.join(rows) + '</table>'
                + f'<p data-empty{hide_empty}>No items in this view.</p></div>'
                + f'<section data-linked-item{hide_link}><h2 id="list-linked-heading">Linked item outside filters</h2>'
-               + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + LIST_COLUMNS
+               + '<div class="list-table"><table aria-labelledby="list-linked-heading">' + columns
                + '<thead><tr>' + linked_headers + '</tr></thead>' + linked_row + '</table></div></section>'
                + counts + '</div>' + studio_page.LIST_END + studio_page.ORG_VIEW
                + DIALOGS + SCHEDULE_TEMPLATES + '<script>' + script + '</script>')
@@ -7166,6 +7196,8 @@ width:max-content;max-width:min(28rem,calc(100vw - 4rem));padding:6px 8px;backgr
 border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-eta:focus-visible .list-eta-full{display:block}
 /* List 1088: the approved Studio design of the List rows and the open item. */
+.list-rank-column{width:76px}
+.list-table td[data-list-rank]{font-variant-numeric:tabular-nums}
 .list-producer-column{width:80px}.list-state-column{width:14%}.list-eta-column{width:103px}
 @media(min-width:961px){
 .list-number-column{width:70px}
@@ -7234,9 +7266,10 @@ border:1px solid var(--line);border-radius:6px;overflow-wrap:anywhere}
 .list-table .list-row td[data-label="Producer"]{font-size:inherit}.list-table .list-row td[data-label="Item"]{font-size:17px}
 .list-table .list-row td:is([data-label="Item"],[data-label="State"])::before{content:none}
 .list-table [data-keeper-produces=true] .list-row td[data-label="Producer"]{display:none}
+.list-table .list-row td[data-list-rank]:empty{display:none}
 .list-table .list-row td[data-label="ETA"]{display:flex;gap:4px}
 .list-eta-text{white-space:normal;overflow:visible}
-.list-table .list-row td:is([data-label="Producer"],[data-label="ETA"],[data-label="Next step"])::before{
+.list-table .list-row td:is([data-list-rank],[data-label="Producer"],[data-label="ETA"],[data-label="Next step"])::before{
 content:attr(data-label) ': ';color:var(--ink-3)}
 .list-table .list-row td[data-label="Producer"]::before{color:var(--producer-label-color,var(--ink-3))}
 }
@@ -8687,7 +8720,7 @@ function rowSearchValues(data){
 }
 function loadRowSearch(active){
  const url=content.dataset.rowSearchUrl,version=content.dataset.rowSearchVersion;
- const nextStep=content.querySelector('#list-sort-6')?.parentElement;
+ const nextStep=content.querySelector('thead th:last-child [data-sort]')?.parentElement;
  if(!url || rowSearchRead || rowSearch?.version===version ||
     !(active.query || closedRowsLoaded && nextStep?.getAttribute('aria-sort')!=='none')) return;
  rowSearchRead=(async()=>{
@@ -9026,17 +9059,28 @@ function bindLinkedChange(card,view){
  void load();
 }
 
+function refreshQueuedWork(item,snapshot){
+ const rank=item.querySelector('.list-row [data-list-rank]'),next=snapshot.querySelector('.list-row [data-list-rank]');
+ if(!rank || !next) return;
+ const state=row=>row.querySelector('.list-row [data-label="State"]');
+ const lines=row=>[...state(row).querySelectorAll('[data-list-readiness],[data-start-delay-note],[data-list-waits]')];
+ const before=lines(item),after=lines(snapshot);
+ const values=JSON.parse(item.dataset.sortValues),value=JSON.parse(snapshot.dataset.sortValues)[8];
+ if(rank.isEqualNode(next) && before.length===after.length && before.every((line,i)=>line.isEqualNode(after[i])) &&
+    JSON.stringify(values[8])===JSON.stringify(value)) return;
+ rank.replaceWith(next.cloneNode(true));
+ for(const line of before) line.remove();
+ const cell=state(item),anchor=cell.querySelector(':scope > :not(.list-state)');
+ for(const line of after) cell.insertBefore(line.cloneNode(true),anchor);
+ values[8]=value;
+ item.dataset.sortValues=JSON.stringify(values);
+}
+
 async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapshot,current}={}){
  if(view.openItem!==item) return;
  const request=view.startItemRequest(item.dataset.key);
  if(snapshot){
-''', WorkPreview(r'''  const state=item.querySelector('.list-row [data-label="State"]');
-  const waits=state.querySelector('[data-list-waits]');
-  const nextWaits=snapshot.querySelector('.list-row [data-list-waits]');
-  if(!nextWaits) waits?.remove();
-  else if(waits) waits.replaceWith(nextWaits.cloneNode(true));
-  else [...state.querySelectorAll('.list-state')].at(-1)?.after(nextWaits.cloneNode(true));
-'''), r'''  const shown=recordDetails(item),incoming=recordDetails(snapshot);
+  const shown=recordDetails(item),incoming=recordDetails(snapshot);
   const previous=shown.querySelector('.list-changes'),next=incoming.querySelector('.list-changes');
   const previousLinks=itemLinksBox(shown),nextLinks=itemLinksBox(incoming);
   const form=shown.querySelector('[data-feedback-form]'),nextForm=incoming.querySelector('[data-feedback-form]');
@@ -9050,7 +9094,10 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
    incoming.querySelector('[data-sequence]')?.dataset.sequenceVersion;
   const asks=detail=>[...detail.querySelectorAll('[data-ask]')].map(box=>box.dataset.ask).join();
   const replaceDetails=answersChanged || sequenceChanged || proseChanged || asks(shown)!==asks(incoming);
-  if(!replaceDetails && !changesChanged && !linksChanged) return;
+  if(!replaceDetails && !changesChanged && !linksChanged){
+   refreshQueuedWork(item,snapshot);
+   return;
+  }
   const deferForPark=()=>{
    if(!dateTimePickerOpen(shown)) return false;
    overlayParkRefreshes.add(item);
@@ -9074,6 +9121,7 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
   const restoreFocus=focusChanged ? restoreFocusAfterRefresh() : null;
   const revision=replaceDetails || linksChanged ? snapshot.dataset.detailRevision : item.dataset.detailRevision;
   view.installOwnItemResult(request,revision,(row,detail)=>{
+   refreshQueuedWork(row,snapshot);
    restoreLinkedChanges(next,openLinkedChanges(previous));
    if(replaceDetails){
     form?.retainDraft?.();
@@ -9204,10 +9252,17 @@ function showListState(item,value,marks=item.dataset.marks){
  cell.prepend(pills);
  const note=cell.querySelector('[data-state-note]');
  if(note) note.hidden=!shownMarks.includes(note.dataset.stateNote);
+ const rank=item.querySelector('.list-row [data-queued-work]');
  const waits=cell.querySelector('[data-list-waits]');
  if(waits) waits.hidden=''', WorkPreview(r'''value!=='New' && value!=='Queued' && '''), r'''!itemMarks(item.dataset).includes('Blocked');
  syncNewAnswer(item);
  const sortValues=JSON.parse(item.dataset.sortValues);
+ if(rank){
+  rank.textContent=value==='Queued' ? rank.dataset.listRank : '';
+  sortValues[8]=rank.textContent ? [Number(rank.textContent),sortValues[1]] : null;
+  for(const line of cell.querySelectorAll('[data-list-readiness]'))
+   line.hidden=value!=='Queued' || (line.hasAttribute('data-ready') && Boolean(hiddenStateMark));
+ }
  sortValues[5]=(visibleReply?.[0] ?? primary ?? hiddenStateMark ?? value).toLowerCase();
  item.dataset.sortValues=JSON.stringify(sortValues);
  return cell;
@@ -9522,6 +9577,10 @@ const tableView=createRecordTable({content:()=>content,
  sortValues:data=>{
   const values=Array.isArray(data.sortValues) ? data.sortValues : JSON.parse(data.sortValues);
   if(data.state==='Closed') values[6]=rowSearchValues(data)?.[1] ?? values[6];
+  if(values.length===9){
+   const rank=values[8];
+   return [values[0],values[1],rank && {value:rank[0],secondary:rank[1]},...values.slice(2,8)];
+  }
   return values;
  },
  shows,
@@ -9730,13 +9789,14 @@ function sizeListColumns(){
  }
  // Studio redesign: the Item column is the widest. Owner, State and Next step share the room
  // that the fixed columns leave, so Item stays the widest at each desktop width.
+ const rankWidth=table.querySelector('.list-rank-column')?.getBoundingClientRect().width ?? 0;
  const fixedWidth=['number','producer','eta'].reduce((sum,name)=>
-  sum+table.querySelector('.list-'+name+'-column').getBoundingClientRect().width,0);
+  sum+table.querySelector('.list-'+name+'-column').getBoundingClientRect().width,rankWidth);
  const ownerWidth=Math.min(ownerName,(tableWidth-fixedWidth)*.25);
  const room=tableWidth-fixedWidth-ownerWidth;
  content.style.setProperty('--list-owner-width',ownerWidth+'px');
- content.style.setProperty('--list-state-width',room*.24+'px');
- content.style.setProperty('--list-next-width',room*.36+'px');
+ content.style.setProperty('--list-state-width',room*(rankWidth ? .20 : .24)+'px');
+ content.style.setProperty('--list-next-width',room*(rankWidth ? .29 : .36)+'px');
 }
 addEventListener('resize',sizeListColumns);
 const seenDeliveries=new Set();
@@ -11748,12 +11808,16 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(!item) return;
   const revision=item.dataset.detailRevision;
   const overlayCurrent=()=>current() && saveAllowsApply() && view.openItem===item &&
-   item.dataset.detailRevision===revision && !listEditorOpen(item);
+   item.dataset.detailRevision===revision;
   let snapshot=fresh && rowIn(fresh,item.dataset.key);
   if(!snapshot && fresh && hasClosedRow(fresh,item.dataset.key)){
    try{snapshot=await readListRow(item.dataset.key,signal);}catch(_){return;}
   }
   if(!snapshot || !overlayCurrent()) return;
+  if(listEditorOpen(item)){
+   refreshQueuedWork(item,snapshot);
+   return;
+  }
   // The table carries no detail, so load the overlay item's detail before the compare.
   if(!recordDetails(snapshot).firstElementChild){
    if(snapshot.dataset.listCardVersion===item.dataset.listCardVersion) return;
@@ -11761,7 +11825,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
    catch(_){return;}
    if(!overlayCurrent()) return;
   }
-  await refreshListOverlay(item,view,{snapshot,current:overlayCurrent});
+  await refreshListOverlay(item,view,{snapshot,current:()=>overlayCurrent() && !listEditorOpen(item)});
   return;
  }
  const held=()=>!saveAllowsApply() || editorHoldsRefresh() ||
