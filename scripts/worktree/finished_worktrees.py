@@ -100,6 +100,10 @@ SKIP_OPEN_WORK = SkipOpenWorkCheck()
 
 def run_work_folders(run: Path) -> set[Path]:
     from scripts.direct import pass_record, phase_paths, phase_reservation, recorder_state
+    from scripts.lib import session_folder
+
+    if run.name == session_folder.UNIT and not session_folder.is_unit_folder(run):
+        raise ValueError("Cannot identify the session root for the unit folder")
 
     path = run / recorder_state.STATE_FILENAME
     try:
@@ -109,6 +113,9 @@ def run_work_folders(run: Path) -> set[Path]:
     if not stat.S_ISREG(mode):
         raise ValueError("Invalid recorder file")
     state = recorder_state.read_state(path)
+    names = pass_record.object_dict(state.get(recorder_state.WORK_NAMES_KEY, {}))
+    if names is None or any(not isinstance(name, str) or not name for name in names.values()):
+        raise ValueError("Invalid work_names")
     folders = pass_record.open_worker_folders(state)
     phases = recorder_state.open_phase_ids(state)
     records = state.get(recorder_state.OPEN_PHASES_KEY, [])
@@ -139,16 +146,28 @@ def run_work_folders(run: Path) -> set[Path]:
 
 def open_work(snapshot: staff.StaffSnapshot) -> OpenWork | WorkRecordsUnreadable:
     """Check all open runs once per listing and again before each removal."""
+    if snapshot.completeness is staff.StaffCompleteness.INCOMPLETE:
+        print("cannot check open work because the staff record is incomplete")
+        return WorkRecordsUnreadable()
     folders: set[Path] = set()
-    runs = {row.run.path for row in snapshot.rows if isinstance(row.run, staff.OpenRun)}
+    runs = {row.run.path for row in snapshot.all_rows if isinstance(row.run, staff.OpenRun)}
     for run in runs:
         try:
-            folders.update(worktree_records.resolve_saved_path(folder).resolve()
-                           for folder in run_work_folders(run.resolve()))
+            for folder in run_work_folders(run.resolve()):
+                for saved in {folder, folder.resolve()}:
+                    folders.add(worktree_records.resolve_saved_path(saved).resolve())
         except (OSError, RuntimeError, ValueError) as error:
             print(removal_guard.single_line(f"cannot read the phase and worker task records of {run}: {error}"))
             return WorkRecordsUnreadable()
     return OpenWork(frozenset(folders))
+
+
+def open_work_keep_reason(path: Path, work: UnfinishedWorkCheck) -> WorktreeKeepReason | None:
+    if isinstance(work, WorkRecordsUnreadable):
+        return WorktreeKeepReason.WORK_UNREADABLE
+    if isinstance(work, OpenWork) and any(folder.is_relative_to(path) for folder in work.folders):
+        return WorktreeKeepReason.OPEN_WORK
+    return None
 
 
 def finished_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
@@ -205,12 +224,8 @@ def assess_unit_worktrees(source: Path, unit_folder: Path, unit: str, snapshot: 
         if (in_use := gate_or_lock_keep(path)) is not None:
             rows.append(KeptWorktree(path, in_use))
             continue
-        if isinstance(keep_unfinished_work, WorkRecordsUnreadable):
-            rows.append(KeptWorktree(path, WorktreeKeepReason.WORK_UNREADABLE))
-            continue
-        if isinstance(keep_unfinished_work, OpenWork) and any(
-                folder.is_relative_to(path) for folder in keep_unfinished_work.folders):
-            rows.append(KeptWorktree(path, WorktreeKeepReason.OPEN_WORK))
+        if (reason := open_work_keep_reason(path, keep_unfinished_work)) is not None:
+            rows.append(KeptWorktree(path, reason))
             continue
         if isinstance(keep_unfinished_work, OpenWork) and unstarted(path):
             rows.append(KeptWorktree(path, WorktreeKeepReason.UNSTARTED))

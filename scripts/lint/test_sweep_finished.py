@@ -43,7 +43,7 @@ from scripts.lint.test_removal_bwrap import CANARY
 from scripts.mac_test import floor_claims
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, isolated_staff_file
-from scripts.worktree import finished_worktrees, worktrees
+from scripts.worktree import finished_worktrees, worktree_records, worktrees
 
 # This exceeds the highest assignable PID on Linux and macOS.
 FIRST_FIXTURE_PID = 2**22
@@ -1014,7 +1014,30 @@ class FinishedWorktreeTests(unittest.TestCase):
         listed = f"kept for a manual removal list: {path} (sweep, finished worktree)"
         (state.parent / "phases/invalid/worktree").mkdir(parents=True)
         command = ["assign", "--cwd", str(path)]
+        alias = self.base / "alias"
+        alias.symlink_to(units)
+        move = worktree_records.WorktreeMove(units / "former", path, "proof", "unit", "landed",
+                                             worktree_records.MoveOutput.LIVE_UNIT)
+        identity = worktree_records.FolderIdentity.read(path)
+        with mock.patch.dict(os.environ, {"WORKTREES_STATE_DIR": str(self.base / "moves")}):
+            worktree_records.write_move(worktree_records.MoveJournal(
+                move, identity, identity, "", path / ".git", (), worktree_records.MoveStage.FINISHED))
+            _ = state.write_text(json.dumps({"pass": {"impl": {
+                "status": "active", "launcher_command": ["assign", "--cwd", str(alias / "former")]}}}))
+            with self.subTest(case="moved checkout under an alias"):
+                self.assertIn(busy, self.sweep("report"))
+
+        def worker(*args: str) -> str:
+            return json.dumps({"pass": {"builder": {"status": "active", "launcher_command": args}}})
+
         for case, contents, expected in (
+            ("invalid names", '{"open_phases":[{"id":"edit"}],"work_names":[]}', unreadable),
+            ("empty name", '{"open_phases":[{"id":"edit"}],"work_names":{"edit":""}}', unreadable),
+            ("worker missing command", '{"pass":{"builder":{"status":"active"}}}', unreadable),
+            ("worker empty command", worker(), unreadable),
+            ("worker no cwd", worker("assign"), unreadable),
+            ("worker relative", worker("assign", "--cwd", "landed"), unreadable),
+            ("worker home", worker("assign", "--cwd=~/worktrees/proof/unit/landed"), busy),
             ("open phase", '{"open_phases":[{"id":"edit"}]}', busy),
             ("worker", json.dumps({"pass": {"impl": {"status": "active", "launcher_command": command}}}), busy),
             ("subfolder", json.dumps({"pass": {"impl": {
@@ -1034,8 +1057,32 @@ class FinishedWorktreeTests(unittest.TestCase):
                     diagnostic = f"cannot read the phase and worker task records of {state.parent}: "
                     self.assertEqual(printed.count(diagnostic), 1)
                     self.assertTrue(printed.partition(diagnostic)[2].splitlines()[0].strip())
+                    if case.startswith("worker"):
+                        self.assertIn("builder", printed.partition(diagnostic)[2].splitlines()[0])
                 if expected != listed:
                     self.assertNotIn(listed, printed)
+
+        record = Path(os.environ["STAFF_FILE"])
+        rows = cast(dict[str, list[dict[str, object]]], json.loads(record.read_text()))["rows"]
+        run = rows[0].pop("run")
+        _ = state.write_text('{"open_phases":[{"id":"edit"}]}')
+        producer = {"id": str(uuid4()), "kind": "producer", "name": "retired", "parent": None,
+                    "retired_producer": "old", "run": run}
+        unit = self.base / "unit"
+        unit.mkdir()
+        _ = (unit / state.name).write_text(state.read_text())
+        for case, fields, expected in (
+            ("incomplete", {"rows": rows, "completeness": "incomplete"}, unreadable),
+            ("retained producer", {"rows": [*rows, producer]}, busy),
+            ("unknown session root", {"rows": [*rows, {**producer, "run": str(unit)}]}, unreadable),
+        ):
+            with self.subTest(case=case):
+                _ = record.write_text(json.dumps({"schema": 2, **fields}))
+                printed = self.sweep("report")
+                self.assertIn(expected, printed)
+                self.assertNotIn(listed, printed)
+                if case == "incomplete":
+                    self.assertEqual(printed.count("the staff record is incomplete"), 1)
 
     def test_remove_mode_keeps_finished_worktrees_without_proof(self) -> None:
         record = sweep.FINISHED_WORKTREE_RULE.path()
@@ -1150,7 +1197,25 @@ class FinishedWorktreeTests(unittest.TestCase):
                 printed = self.sweep("remove")
                 self.assertIn(f"kept {str(units / 'landed')!r}: it is no longer a finished worktree", printed)
                 self.assertTrue((units / "landed/.git").exists())
+                if adoption == "phase":
+                    self.assertNotIn("cannot read the phase and worker task records", printed)
+                    self.assertIn("an open phase or worker task uses the worktree", printed)
             _ = record.write_text(original)
+
+        _ = state.write_text("{}")
+        hold = finished_worktrees.hold_checkout_lock
+
+        def start_worker_before_lock(path: Path) -> AbstractContextManager[None]:
+            _ = state.write_text(json.dumps({"pass": {"impl": {
+                "status": "active", "launcher_command": ["assign", "--cwd", str(path)]}}}))
+            return hold(path)
+
+        with (self.subTest(adoption="worker before lock"),
+              mock.patch.object(finished_worktrees, "hold_checkout_lock", start_worker_before_lock),
+              mock.patch.object(worktrees, "git", wraps=worktrees.git) as git):
+            printed = self.sweep("remove")
+            self.assertFalse(any(call.args[1:3] == ("worktree", "remove") for call in git.call_args_list))
+            self.assertIn(f"kept {str(units / 'landed')!r}: an open phase or worker task uses the worktree", printed)
 
     def test_checkout_adoption_after_the_final_read_conflicts_with_removal(self) -> None:
         from scripts.worktree import worktrees

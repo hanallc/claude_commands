@@ -6362,17 +6362,25 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
 def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.StaffSnapshot) -> int:
     from scripts.direct import phase_reservation
 
+    work = finished_worktrees.open_work(snapshot)
     still = finished_worktrees.finished_unit_worktrees(
         row.source, row.unit_folder, row.unit_folder.name, snapshot,
-        keep_unfinished_work=finished_worktrees.open_work(snapshot))
+        keep_unfinished_work=work)
     if row.path not in still:
-        print(f"kept {str(row.path)!r}: it is no longer a finished worktree")
+        reason = finished_worktrees.open_work_keep_reason(row.path, work)
+        detail = f" ({reason.value})" if reason is not None else ""
+        print(f"kept {str(row.path)!r}: it is no longer a finished worktree{detail}")
         return 0
     size = directory_blocks(str(row.path))
     try:
         # A process that takes the checkout lock after the check above makes this removal stop.
         with finished_worktrees.hold_checkout_lock(row.path):
-            _ = phase_reservation.release_before_removal(row.path, row.source, snapshot)
+            current = staff.authority_snapshot()
+            reason = finished_worktrees.open_work_keep_reason(row.path, finished_worktrees.open_work(current))
+            if reason is not None:
+                print(f"kept {str(row.path)!r}: {reason.value}")
+                return 0
+            _ = phase_reservation.release_before_removal(row.path, row.source, current)
             result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
     except phase_reservation.StateRefused as error:
         print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")

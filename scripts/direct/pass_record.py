@@ -661,27 +661,35 @@ def open_worker_folders(state: dict[str, object]) -> set[Path]:
     if raw is None:
         raise ValueError("Invalid worker tasks")
     slots = pass_slots(state)
-    if "instance_id" not in raw and len(slots) != len(raw):
-        raise ValueError("Invalid worker slot")
-    if any(task.get("status") not in ("active", "refused", "completed", "error", "canceled", "interrupted")
-           for task in slots.values()):
-        raise ValueError("Invalid worker status")
+    if "instance_id" not in raw:
+        for slot in raw.keys() - slots.keys():
+            raise ValueError(f"Invalid worker task in slot {slot!r}")
+    for slot, task in slots.items():
+        if task.get("status") not in ("active", "refused", "completed", "error", "canceled", "interrupted"):
+            raise ValueError(f"Invalid worker status in slot {slot!r}")
     folders: set[Path] = set()
-    for task in open_passes(state).values():
-        saved = task.get("launcher_command", [])
+    for slot, task in open_passes(state).items():
+        saved = task.get("launcher_command")
         command = string_list(saved)
-        if saved != command:
-            raise ValueError("Invalid launcher command")
+        if not command or saved != command:
+            raise ValueError(f"Missing or invalid launcher command in slot {slot!r}")
+        found = False
         for index, argument in enumerate(command):
             name, separator, value = argument.partition("=")
             if name != "--cwd":
                 continue
             if not separator and index + 1 < len(command):
                 value = command[index + 1]
-            folder = Path(value)
-            if not folder.is_absolute():
-                raise ValueError("Invalid worker folder")
+            try:
+                folder = Path(value).expanduser()
+            except (RuntimeError, OSError, ValueError) as error:
+                raise ValueError(f"Invalid --cwd in slot {slot!r}: {error}") from error
+            if not folder.is_absolute() or "\0" in value:
+                raise ValueError(f"Invalid --cwd in slot {slot!r}: {value!r}")
             folders.add(folder)
+            found = True
+        if not found:
+            raise ValueError(f"Missing --cwd in slot {slot!r}")
     return folders
 
 
