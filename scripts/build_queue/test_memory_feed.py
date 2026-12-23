@@ -1,6 +1,6 @@
 """Check feed configuration and publication with private queue readings."""
 from __future__ import annotations
-from scripts.build_queue import admission_state
+from scripts.build_queue import admission_state, approved_moves
 from scripts.copies import remote_copy_records
 from scripts.review_links.browser_test_support import Chrome, assert_status_states, chrome_page_dom, shared_chrome
 from scripts.build_queue import admission_alerts
@@ -82,7 +82,7 @@ from scripts.build_queue.memory_feed_test_support import (
     fixture_published_view as fixture_published_view, gate_candidates, icons_as_names as icons_as_names,
     leftover_step, node_executable as node_executable, queued_reading as queued_reading,
     report_fixture, reservation_reading as reservation_reading, setUpModule as setUpModule,
-    with_queue_priority, with_wait_reason,
+    with_wait_reason,
     write_outside_queue_fixture, write_user_slices,
 )
 
@@ -143,6 +143,44 @@ def outside_queue_fixture_groups(root: Path) -> dict[str, str]:
 
 
 class MemoryFeedTests(MemoryFeedFixture):
+    def test_move_notice_ends_with_its_waiting_run_after_restart(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            request = fixture.request(owner=fixture.fixture_owner(200, "200"))
+            _ = fixture.server.handle_request(request)
+            directory = fixture.state_dir
+
+            def notices() -> list[memory_feed.MoveNotice]:
+                return memory_feed.move_notices(directory, UTC, memory_feed.approved_progress(directory))
+
+            refused = fixture.approve_move(200, unit="demo", approval=approved_moves.GrantApproval("missing"))
+            self.assertEqual(refused.refusals[0].step_key, fixture.server.waiters[request.episode].row.get("move_id"))
+            expected = [{"unit": "demo", "detail": "Not applied: no grant missing"}]
+            self.assertEqual(notices(), expected)
+            fixture.restart()
+            self.assertEqual(notices(), expected)
+            fixture.end_fixture_owner(200)
+            _ = fixture.server.run_pass()
+            self.assertEqual(notices(), [])
+
+    def test_a_saved_move_refusal_without_a_queue_key_expires_on_restart(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            request = fixture.request()
+            _ = fixture.server.handle_request(request)
+            _ = fixture.approve_move(request.owner.pid, approval=approved_moves.GrantApproval("missing"))
+            path = fixture.state_dir / "state.json"
+            state = cast(dict[str, object], json.loads(path.read_bytes()))
+            moves = cast(dict[str, object], state["moves"])
+            refusal, = cast(list[dict[str, object]], moves["refusals"])
+            self.assertTrue(refusal.pop("step_key"))
+            _ = path.write_text(json.dumps(state))
+            saved, = admission_state.read_state(fixture.state_dir).moves.refusals
+            self.assertEqual(saved.step_key, "")
+            fixture.restart()
+            self.assertEqual(admission_state.read_state(fixture.state_dir).moves.refusals, ())
+
     def test_report_reuses_only_an_unchanged_index_before_the_deadline(self) -> None:
         path = index.index_path()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -336,7 +374,7 @@ class MemoryFeedTests(MemoryFeedFixture):
         write_scope(scope, members=original_members)
         reading = captured_reading()
         waiter: admission_records.Waiter = {"pid": 8105, "start_time": "8105", "need": 1, "since": 100}
-        ranked = gate.rank_waiter(waiter, admission_records.NormalOrder())
+        ranked = gate.rank_waiter(waiter)
         waiting = replace(reading, ordered=[(Path("/fixture-wait"), ranked)])
         reservation = fixture_reservation(8105, admission_records.GIB)
         occupancy = admission_records.LocalAdmissionOccupancy((reservation,), {})
@@ -1423,13 +1461,27 @@ document.getElementById("result").textContent =
 
     def test_gate_wait_row_gives_one_reason_for_each_refused_target(self) -> None:
         aws = placement.TemporaryExclusion("daily_limit")
-        for guest, because in ((placement.TemporaryExclusion("busy"),
-                                "mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now"),
-                               (placement.AllowedHost(), "aws: the daily spending limit has no room for this gate now")):
-            with self.subTest(guest=guest):
-                candidates = tuple(replace(candidate, eligibility=aws) if candidate.destination.target == "hana-gpu"
-                                   else candidate for candidate in gate_candidates(guest))
-                row, = self.placement_wait_page("/fixture/claude_commands", candidates)["waiters"]
+        memory = admission_records.NeedsMemory()
+        pressure = admission_records.MemoryPressure(30.0)
+        pressure_wait = placement.TemporaryExclusion("memory pressure on natedev")
+        allowed = placement.AllowedHost()
+        busy = placement.TemporaryExclusion("busy")
+        spending = "aws: the daily spending limit has no room for this gate now"
+        for cause, local, guest, because in (
+            (memory, (allowed,), busy, f"mac-linux: the target is busy · {spending}"),
+            (memory, (allowed,), allowed, spending),
+            (memory, (placement.TemporaryExclusion("memory on natedev"),), busy,
+             f"mac-linux: the target is busy · {spending}"),
+            (pressure, (pressure_wait,), allowed, spending),
+            (pressure, (pressure_wait, placement.TemporaryExclusion("AWS is on")), allowed,
+             f"natedev: AWS is on · {spending}"),
+        ):
+            with self.subTest(cause=cause, local=local, guest=guest):
+                host, mac, scaler = gate_candidates(guest)
+                hosts = tuple(replace(host, eligibility=state, destination=replace(host.destination, slot=slot))
+                              for slot, state in enumerate(local))
+                candidates = (*hosts, mac, replace(scaler, eligibility=aws))
+                row, = self.placement_wait_page("/fixture/claude_commands", candidates, reason=cause)["waiters"]
                 self.assertEqual(row.get("because"), because)
                 self.assertEqual(row.get("targets"), ["natedev", "mac-linux", "hana-gpu"])
 
@@ -1591,7 +1643,7 @@ document.getElementById("result").textContent =
                             self.assertIn('<td class="place">—</td><td class="done">—</td>', table)
 
     def test_kept_place_feed_keeps_its_number_and_formats_times_in_the_user_zone(self) -> None:
-        reading = queued_reading(reservation_reading(), ())
+        reading = queued_reading(reservation_reading())
         waiting = reading.view.waiting
         reading = replace(reading, view=replace(reading.view, waiting=(replace(waiting[0], took_place="failed"), *waiting[1:])))
         failed_at = datetime(2026, 11, 24, 6, 7, tzinfo=UTC).timestamp()
@@ -1617,7 +1669,7 @@ document.getElementById("result").textContent =
                 self.assertIn('<use href="#machine-cloud">', cell)
 
     def test_failed_run_replacement_shows_the_full_wait_and_its_parts(self) -> None:
-        base = queued_reading(reservation_reading(), ())
+        base = queued_reading(reservation_reading())
         now = base.explanation.now
         first, second = base.view.waiting[:2]
         retry = replace(first, since=now - 32 * 60, took_place="failed")
@@ -1625,7 +1677,7 @@ document.getElementById("result").textContent =
         earlier = now - 77 * 60
         ordered: list[tuple[Path, admission_records.RankedWaiter]] = [
             (Path(f"/fixture/wait-{step.pid}"), {"pid": step.pid, "start_time": str(step.pid), "need": step.need,
-                "since": step.since, "order_since": earlier, "order": admission_records.NormalOrder()})
+                "since": step.since, "order_since": earlier})
             for step in (retry, ordinary)
         ]
         reading = replace(base, view=replace(base.view, waiting=(retry, ordinary)), ordered=ordered)
@@ -1680,7 +1732,7 @@ document.getElementById("result").textContent =
         self.assertEqual(memory_feed.held_place_row(kept, UTC, names)["failed_step"], "mend")
 
     def test_kept_place_follows_a_ci_job_that_started_before_it(self) -> None:
-        from scripts.build_queue import build_queue
+        from scripts.build_queue import build_move
 
         with AdmissionFixture(private=True) as fixture:
             fixture.free(0)
@@ -1692,7 +1744,7 @@ document.getElementById("result").textContent =
             _ = fixture.server.handle_request(ci)
             published = queue_snapshot.read_view_snapshot(fixture.state_dir)
             ordered, = published.reading.ordered
-            self.assertEqual(gate.waiter_order(ordered[1])[1], now - 30)
+            self.assertEqual(gate.waiter_order(ordered[1])[0], now - 30)
             self.assertEqual(ordered[1]["since"], now)
 
         publish_fixture_view(self.root / "buildlog" / "admission", published.reading, published.written_at)
@@ -1701,7 +1753,7 @@ document.getElementById("result").textContent =
         ci_row, = page["waiters"]
         self.assertEqual((ci_row["since"], ci_row.get("order_since")), (now, now - 30))
         self.assertEqual((ci_row.get("place"), kept["position"]), (1, 2))
-        self.assertEqual([(number, step.pid) for number, step in build_queue.waiting_positions(published.reading).items()],
+        self.assertEqual([(number, step.pid) for number, step in build_move.waiting_positions(published.reading).items()],
                          [(1, ci.owner.pid)])
 
     def test_queue_timeout_keeps_the_last_guest_row_in_running(self) -> None:
@@ -2110,8 +2162,7 @@ document.getElementById("result").textContent =
                     base.explanation.now - 30, admission_records.GIB, admission_records.NeedsMemory(),
                     verify=verify, placement_targets=("hana-gpu",), took_place="failed")
                 ranked: admission_records.RankedWaiter = {"pid": waiter.pid, "start_time": "23457",
-                    "since": waiter.since, "need": waiter.need, "move_id": "hana-wait", "order_since": waiter.since,
-                    "order": admission_records.NormalOrder()}
+                    "since": waiter.since, "need": waiter.need, "move_id": "hana-wait", "order_since": waiter.since}
                 waiting_request = replace(starting_request, episode="hana-wait",
                     owner=placement.SubmittingOwner("natedev", waiter.pid, ranked["start_time"]), since=waiter.since,
                     identity=wire.Identity(waiter.session_id, waiter.session_name, waiter.step, waiter.folder, verify=verify))
@@ -4523,7 +4574,7 @@ def write_browser_fixture(folder: Path) -> None:
                                                basis=admission_records.DoesNotFit())
             head = admission_records.HeadExplanation(held.view.waiting[0], admission_records.NeedSourceNotRecorded(),
                 admission_records.AdmissionDecision("hold", 0, 0, 0, 0), check,
-                admission_records.FreeCheck(held_room.available, check.need, 0, 0, 0, False), False,
+                admission_records.FreeCheck(held_room.available, check.need, 0, 0, 0, False),
                 cause=admission_records.NeedsMemory())
             readings[name] = replace(held, explanation=replace(held.explanation, head=head))
         for name, reason in (
@@ -4669,17 +4720,8 @@ def write_browser_fixture(folder: Path) -> None:
         old_cap["cap"] = admission_records.CapUnavailable(())
         old_cap["cap_text"] = "Cap unavailable because memory use is unavailable for a running build"
         pages["old_cap"] = json.loads(memory_feed.page_json(old_cap))
-        for name, units in (("queued_none", ()), ("queued_one", ("research",)),
-                            ("queued_two", ("research", "cables"))):
-            with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(queued_reading(base, units))):
-                pages[name] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
-        readings["priority"] = with_queue_priority(base)
-        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(readings["priority"])):
-            pages["priority_unmatched"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
-        labels = {base.view.running[0].session_id: unit_labels.UnitLabels("fixture", "fixture-production", "research")}
-        with (mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(readings["priority"])),
-              mock.patch.object(unit_labels, "unit_labels_for", return_value=labels)):
-            pages["priority"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
+        with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(queued_reading(base))):
+            pages["queued_none"] = json.loads(memory_feed.page_json(memory_feed.reading(configuration)))
         _ = write_idle_config(fixture.root)
         _ = write_idle_alert(fixture.root / "mac-idle", base.explanation.now)
         live = write_live_mac_state(fixture.root / "mac-state", block=True)
@@ -4775,28 +4817,45 @@ class LocalMemoryWaitTextTest(unittest.TestCase):
     """List 2603: a waiting run names the machine and the memory it waits for, one time."""
 
     @staticmethod
-    def memory_waiter(reason: admission_records.WaitingStepReason) -> GatePlacementWaiter:
+    def memory_waiter(reason: admission_records.WaitingStepReason,
+                      local: placement.HostEligibility) -> GatePlacementWaiter:
         scope = RepositoryScope("hana")
         candidates = (
-            placement.CandidateEligibility(placement.PlacementDestination("local", "natedev", "natedev", scope),
-                                           placement.AllowedHost()),
+            placement.CandidateEligibility(placement.PlacementDestination("local", "natedev", "natedev", scope), local),
             placement.CandidateEligibility(placement.PlacementDestination("mac", "mac", "mac", scope),
                                            placement.TemporaryExclusion("busy")),
         )
         return GatePlacementWaiter(200, "fixture", "assembly", "nextest", "/fixture", 10, admission_records.GIB,
-                                   reason, placement_candidates=candidates)
+                                   reason, placement_candidates=candidates,
+                                   gate_targets=placement.GateTargets(("natedev", "mac"), ()))
 
     def test_the_row_reason_names_the_need_and_the_free_memory(self) -> None:
-        self.assertEqual(memory_feed.local_memory_wait_text(15.2, 9.5),
-                         "natedev: needs 15.2 GiB of memory; 9.5 GiB is free")
+        for cause, expected in (
+            (admission_records.NeedsMemory(), "natedev: needs 15.2 GiB of memory; 9.5 GiB is free"),
+            (admission_records.MemoryPressure(30.0), "natedev: memory pressure"),
+        ):
+            with self.subTest(cause=cause):
+                self.assertEqual(memory_feed.local_memory_wait_text(cause, 15.2, 9.5), expected)
 
     def test_the_machine_line_leaves_out_the_natedev_memory_wait(self) -> None:
-        self.assertEqual(memory_feed.waiting_candidate_reasons(self.memory_waiter(admission_records.NeedsMemory())),
-                         "mac: busy")
+        for cause, phrase in (
+            (admission_records.NeedsMemory(), "memory on natedev"),
+            (admission_records.MemoryPressure(30.0), "memory pressure on natedev"),
+        ):
+            for local in (placement.AllowedHost(), placement.TemporaryExclusion(phrase)):
+                with self.subTest(cause=cause, local=local):
+                    self.assertEqual(memory_feed.waiting_candidate_reasons(self.memory_waiter(cause, local)), "mac: busy")
 
     def test_the_machine_line_keeps_natedev_for_another_wait(self) -> None:
-        self.assertEqual(memory_feed.waiting_candidate_reasons(self.memory_waiter(admission_records.MemoryPressure(30.0))),
-                         "natedev: memory pressure · mac: busy")
+        gpu = self.memory_waiter(admission_records.GpuSlotWait(1, 1), placement.AllowedHost())
+        self.assertEqual(memory_feed.waiting_candidate_reasons(gpu), "natedev: GPU slot · mac: busy")
+        waiter = self.memory_waiter(admission_records.MemoryPressure(30.0), placement.TemporaryExclusion("AWS is on"))
+        self.assertEqual(memory_feed.waiting_candidate_reasons(waiter), "natedev: AWS is on · mac: busy")
 
     def test_a_follower_says_the_head_waits_for_memory_on_natedev(self) -> None:
-        self.assertEqual(admission_records.reason_phrase(admission_records.NeedsMemory(), ()), "memory on natedev")
+        for cause, expected in (
+            (admission_records.NeedsMemory(), "memory on natedev"),
+            (admission_records.MemoryPressure(30.0), "memory pressure on natedev"),
+        ):
+            with self.subTest(cause=cause):
+                self.assertEqual(admission_records.reason_phrase(cause, ()), expected)

@@ -9,7 +9,7 @@ import re
 import stat
 import subprocess
 import sys
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from inspect import currentframe
 from pathlib import Path
@@ -196,10 +196,13 @@ def idle_gpu_worker(lock_path: Path) -> Generator[None]:
         yield
 
 
-def stop_box_unit(unit: str) -> int:
+def stop_box_unit(unit: str, *, timeout: float = 5, on_absent: Callable[[], None] = lambda: None) -> int:
     stopped = subprocess.run(['systemctl', '--user', '--no-block', 'stop', unit + '.service'],
-                             env=process_stop.user_systemd_environment(), check=False, timeout=5)
-    return 0 if stopped.returncode == 5 else stopped.returncode
+                             env=process_stop.user_systemd_environment(), check=False, timeout=timeout)
+    if stopped.returncode == 5:
+        on_absent()
+        return 0
+    return stopped.returncode
 
 
 def stop_active_controller(trial: str, unit: str) -> None:

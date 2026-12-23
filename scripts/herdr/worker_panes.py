@@ -1089,7 +1089,7 @@ def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnap
 def worker_run(member: staff.StaffRow, *,
                record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
                read: Callable[[Path], dict[str, object]] | None = None,
-               scanned: dict[str, list[str]] | None = None) -> Path:
+               scanned: dict[str, list[str]] | None = None, quiet: bool = False) -> Path:
     """Find dispatches by fixed worker id within the current parent's runs."""
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
     current = record.by_id(member.id)
@@ -1101,9 +1101,10 @@ def worker_run(member: staff.StaffRow, *,
         return unit_runs.staff_run_folder(member.id)
     if scanned is None:
         scanned = parent_run_index(record)
+    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned,
+                          read=read or unit_runs.read_run_fields, quiet=quiet)
     if read is None:
         read = cache(run_state)
-    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
     runs = _parent_runs(parent, held, read=read)
     if base_kind(member.kind) != "worker":
         return runs.default_run
@@ -1182,10 +1183,11 @@ def worker_passes(run: Path, record: staff.StaffSnapshot, *,
 
 
 def worker_pass(row: staff.StaffRow, run: Path, *,
-                record: staff.StaffSnapshot | None = None) -> dict[str, object]:
+                record: staff.StaffSnapshot | None = None,
+                read: Callable[[Path], dict[str, object]] = run_state) -> dict[str, object]:
     """Select the fixed participant after checking its current staff parent."""
     record = staff.local_snapshot() if record is None else record
-    return _pass_in(row, _run_state(run), record)
+    return _pass_in(row, _run_state(run, read), record)
 
 
 def _pass_in(row: staff.StaffRow, fields: dict[str, object], record: staff.StaffSnapshot) -> dict[str, object]:
@@ -1573,13 +1575,15 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
 TRANSCRIPT_TAIL_CHUNK = 1 << 16
 
 
-def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False) -> Generator[tuple[int, bytes]]:
+def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False,
+                             checkpoint: Callable[[], None] = lambda: None) -> Generator[tuple[int, bytes]]:
     """Read complete lines from the end. Raw mode includes line endings and any unfinished line."""
     position = stream.seek(0, os.SEEK_END)
     end = position
     fragments: list[bytes] = []
     tail = True
     while position:
+        checkpoint()
         size = min(TRANSCRIPT_TAIL_CHUNK, position)
         position -= size
         _ = stream.seek(position)

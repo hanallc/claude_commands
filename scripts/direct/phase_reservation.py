@@ -30,7 +30,9 @@ same checkpoint commit and leaves `reservation_released`. A style ticket's check
 releases the reservation from that worktree and clears the record. Released phases take no part in edit
 attribution or lost-record repair while their plan review finishes. A recorder-open phase with no
 state file and no berth mapping of its own was never enrolled, as FinalGate's `final` phase, and is
-no lost record. The hook opens ad hoc work for edits in a folder with no open work.
+no lost record. A mapping to a reservation of another folder is no lost record either, and `repair` refuses it.
+A phase that waits for its first edit takes no edit while it has such a mapping. The ad hoc work of the folder takes it.
+The hook opens ad hoc work for edits in a folder with no open work.
 The release of that work removes its folder. The hook reads the recorder's
 state in process. `progress_history.py finish-phase` clears an inactive state when the
 phase completes. `start-phase` restores a finished phase's enrolled state from the kept board answer and removes the release marker.
@@ -61,6 +63,7 @@ except FileNotFoundError:
 
 import argparse
 import json
+import mmap
 import os
 import shlex
 import subprocess
@@ -149,6 +152,10 @@ LEFT_UNMAPPED = "left_unmapped"
 LEDGER_DIRECTORY = "cargo-berth"
 SESSION_MAP_FILE = "session-identities.json"
 JOURNAL_FILE = "journal.ndjson"
+# A phase keeps the last folder answer here.
+RESERVATION_FOLDER_FILE = "reservation_folder.json"
+# The journal events that set the folder of a reservation, with the field that names the folder.
+FOLDER_EVENTS = {"claim": "worktree_root", "relocate_worktree": "current_root", "rebind_worktree": "current_worktree_root"}
 # A check over a phase's whole files list took 77 s on 2026-10-29, against a ten-second ledger deadline.
 CHECK_TIMEOUT_SECONDS = 90
 
@@ -285,6 +292,93 @@ def _mapped_reservation(identities: dict[str, object], session_id: str) -> tuple
     return (reservation, run) if reservation and run else None
 
 
+class _KeptFolder(NamedTuple):
+    """The last folder answer of a phase, with the journal file and the position that the read reached."""
+
+    folder: str = ""
+    journal: str = ""
+    end: int = 0
+
+
+def _read_kept_folder(directory: Path, reservation: str) -> _KeptFolder:
+    try:
+        saved = _object(cast(object, json.loads((directory / RESERVATION_FOLDER_FILE).read_text(encoding="utf-8"))))
+    except (OSError, ValueError):
+        return _KeptFolder()
+    end = saved.get("end")
+    if saved.get("reservation_id") != reservation or not isinstance(end, int):
+        return _KeptFolder()
+    return _KeptFolder(_string(saved.get("folder")), _string(saved.get("journal")), end)
+
+
+def _keep_folder(directory: Path, reservation: str, kept: _KeptFolder) -> None:
+    # Without a kept answer the next edit reads the full journal again.
+    with suppress(OSError):
+        write_text_atomic(directory / RESERVATION_FOLDER_FILE,
+                          json.dumps({"reservation_id": reservation, **kept._asdict()}) + "\n")
+
+
+def _journal_folder(journal: mmap.mmap, reservation: str, start: int) -> str:
+    """The last folder that the events after `start` give the reservation. A damaged line gives none."""
+    name = json.dumps(reservation).encode("utf-8")
+    folder = ""
+    found = journal.find(name, start)
+    while found >= 0:
+        end = journal.find(b"\n", found)
+        end = end if end >= 0 else len(journal)
+        with suppress(ValueError):
+            event = _object(cast(object, json.loads(journal[journal.rfind(b"\n", 0, found) + 1:end])))
+            if _string(event.get("reservation_id")) == reservation:
+                folder = _string(event.get(FOLDER_EVENTS.get(_string(event.get("op")), ""))) or folder
+        found = journal.find(name, end)
+    return folder
+
+
+def _reservation_folder(root: Path, reservation: str, directory: Path) -> Path | None:
+    """Read the folder that holds a reservation from the berth journal. Return None if no event names it.
+
+    The edit hook calls this. The full board of a large repository takes too long there. The phase keeps the
+    answer, so the next read takes only the events that berth added. A later event changes the answer.
+    """
+    result = _git_common_directory(root)
+    if result.returncode != 0 or not reservation:
+        return None
+    kept = answer = _read_kept_folder(directory, reservation)
+    try:
+        with (Path(result.stdout.strip()) / LEDGER_DIRECTORY / JOURNAL_FILE).open("rb") as source:
+            status = os.fstat(source.fileno())
+            identity = f"{status.st_dev}:{status.st_ino}"
+            start = kept.end if kept.journal == identity and kept.end <= status.st_size else 0
+            # cargo-berth compaction puts a new journal file in place without the claims of expired reservations.
+            # The folder from an earlier file ends there. A folder from the board has no journal and stays.
+            earlier = "" if kept.journal not in ("", identity) else kept.folder
+            with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as journal:
+                folder = _journal_folder(journal, reservation, start)
+                answer = _KeptFolder(str(Path(folder).resolve()) if folder else earlier, identity,
+                                     journal.rfind(b"\n") + 1)
+    except (OSError, ValueError):
+        pass  # An unreadable or empty journal changes no kept answer.
+    if answer != kept and (answer.folder or kept.folder):
+        _keep_folder(directory, reservation, answer)
+    return Path(answer.folder) if answer.folder else None
+
+
+def _board_folder(root: Path, reservation: str, directory: Path) -> Path | None:
+    """Read the folder from the full board for a repair, and keep it for the edit hook."""
+    board = berth_board.read_board(root)
+    if isinstance(board, berth_board.BoardUnavailable):
+        return None
+    holder = next((entry.holder_worktree_root.resolve() for entry in board.reservations()
+                   if entry.reservation_id == reservation), None)
+    if holder is not None:
+        _keep_folder(directory, reservation, _KeptFolder(str(holder)))
+    return holder
+
+
+def _maps_another_folder(root: Path, reservation: str, directory: Path) -> bool:
+    return _reservation_folder(root, reservation, directory) not in (None, root.resolve())
+
+
 def _own_acquisition(answer: CheckAnswer, root: Path, phases: list[OpenPhase], session_id: str,
                     phase: OpenPhase) -> Acquisition | _UnownedAcquisition | None:
     """Identify this phase's acquisition or the reason it cannot record it.
@@ -413,9 +507,14 @@ def _held_acquisition(root: Path, phase: OpenPhase, phase_session: str) -> Acqui
 
 
 def _held_reservation(root: Path, phase: OpenPhase, phase_session: str) -> tuple[Acquisition, dict[str, object]] | None:
-    """The live reservation berth's session map already names for this phase, with the phase baseline."""
+    """The live reservation berth's session map already names for this phase, with the phase baseline.
+
+    A phase that has no reservation on record can still have the mapping of its earlier folder. It does not hold that one here."""
     mapped = session_reservation(root, phase_session)
     if mapped is None:
+        return None
+    if (read_state(phase.directory).get("kind") not in HOLDS_RESERVATION
+            and _maps_another_folder(root, mapped[0], phase.directory)):
         return None
     board = _reservation_board_data(root, mapped[0])
     if _object(board.get("lifecycle")).get("status") != ACTIVE:
@@ -1213,19 +1312,28 @@ def enrolled_phases(phases: list[OpenPhase], root: Path, session_id: str) -> lis
     """The open phases that hold a state file or a berth mapping of their own.
 
     A phase with neither was never enrolled. A phase with a mapping but no state file
-    is a lost record, which `repair` restores."""
+    is a lost record, which `repair` restores. A mapping to a reservation of another folder
+    is no lost record of this folder. A phase that waits for its first edit with such a mapping
+    takes no edit here, because berth refuses its work name in this folder (List 6018)."""
     from scripts.berth import work_name
 
     enrolled: list[OpenPhase] = []
     for phase in phases:
-        if (phase.directory / STATE_FILE).is_file():
+        recorded = (phase.directory / STATE_FILE).is_file()
+        # attribute leaves out a phase of another folder, so read the journal only for this folder.
+        here = phase.worktree.root.resolve() == root.resolve()
+        if recorded and not (here and read_state(phase.directory).get("kind") == AWAITING_FIRST_TOUCH):
             enrolled.append(phase)
             continue
         key = phase_berth_session(run_directory(phase.directory), session_id, phase.phase)
         # Detect a lost legacy record before migration. Only a stored name can authorize an edit.
         if not key:
             key = work_name.legacy_work_name(session_id, phase_name(phase.directory))
-        if session_reservation(root, key) is not None:
+        mapped = session_reservation(root, key)
+        if mapped is None:
+            if recorded:
+                enrolled.append(phase)
+        elif not (here and _maps_another_folder(root, mapped[0], phase.directory)):
             enrolled.append(phase)
     return enrolled
 
@@ -2760,6 +2868,11 @@ def _repair_record(session_dir: Path, phase: str, directory: Path, root: Path) -
                               "--phase", phase, "--repo", str(root)]))
             return 0
         return _repair_refused(session_dir, phase, root, "no live mapped reservation")
+    folder = _reservation_folder(root, mapped[0], directory) or _board_folder(root, mapped[0], directory)
+    if folder is not None and folder != root.resolve():
+        print(f"phase reservation: mapped reservation {mapped[0]} belongs to {folder}, not to {root}; record unchanged",
+              file=sys.stderr)
+        return 2
     try:
         baseline = (directory / BASELINE_FILE).read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):

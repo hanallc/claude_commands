@@ -30,7 +30,7 @@ from scripts.production import (
 from scripts.review_links import (
     console_paths, list_question_delivery, question_answers, console, list_page, page_frame, staff_names,
     studio_page, change_page, question_record, studio_cache, review_actions, review_items,
-    review_page,
+    review_page, send_hold,
 )
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
@@ -1245,16 +1245,16 @@ document.body.append(result);
                 deliver_on_open_page(entry, 6)
                 notice = "document.getElementById('delivered-seen-failure')"
                 self.studio_wait(f"!!{mark}")
-                seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
-                original = seen.read_bytes()
-                seen.unlink()
-                seen.mkdir()
-                try:
-                    self.studio_click(button)
-                    self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('Not saved.') && !{notice}.hidden")
-                finally:
-                    seen.rmdir()
-                    _ = seen.write_bytes(original)
+                _ = self.studio_evaluate(r"""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=async (path,options)=>{
+  if(options?.method!=='POST' || !String(path).includes('delivered-seen=1')) return fetchPage(path,options);
+  window.fetch=fetchPage;
+  return Response.json({reason:'The server refused the save.'},{status:403});
+ };
+})()""")
+                self.studio_click(button)
+                self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('Not saved.') && !{notice}.hidden")
                 if omit_record:
                     path = list_records.folder(MORTY.id) / f"{entry.id}.md"
                     record = path.read_bytes()
@@ -1278,10 +1278,10 @@ document.body.append(result);
  const fetchPage=window.fetch.bind(window);
  window.fetch=async (path,options)=>{
   if(options?.method!=='POST' || !String(path).includes('delivered-seen=1')) return fetchPage(path,options);
-  window.fetch=fetchPage;
-  window.completeDeliveredSave=async()=>(
-   await fetchPage(path,{...options,signal:undefined})
-  ).ok;
+  window.completeDeliveredSave=async()=>{
+   window.fetch=fetchPage;
+   return (await fetchPage(path,{...options,signal:undefined})).ok;
+  };
   throw new DOMException('The save timed out.','TimeoutError');
  };
 })()""")
@@ -1291,12 +1291,45 @@ document.body.append(result);
                 _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
                 self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
 
+            def recover_stored_save(entry: list_records.ListItem) -> None:
+                deliver_on_open_page(entry, 8)
+                notice = "document.getElementById('delivered-seen-failure')"
+                self.studio_wait(f"!!{mark}")
+                _ = self.studio_evaluate(r"""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ window.deliveryPosts=0;
+ window.fetch=async (path,options)=>{
+  if(options?.method==='POST' && String(path).includes('delivered-seen=1')) deliveryPosts++;
+  const response=await fetchPage(path,options);
+  if(response.headers.get('X-Send-Hold')==='pending') window.deliveryPending=response.url;
+  if(response.url===window.deliveryPending && response.status===200) window.deliverySaved=true;
+  return response;
+ };
+})()""")
+                seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+                original = seen.read_bytes()
+                seen.unlink()
+                seen.mkdir()
+                try:
+                    with patch.object(send_hold, "result_wait", return_value=0.1):
+                        self.studio_click(button)
+                        self.studio_wait("window.deliveryPending")
+                        self.assertTrue(self.studio_evaluate(f"(!{mark} || {mark}.hidden) && {notice}.hidden"))
+                finally:
+                    seen.rmdir()
+                    _ = seen.write_bytes(original)
+                self.studio_wait(f"window.deliverySaved && !{mark} && {notice}.hidden && !{notice}.textContent")
+                self.assertEqual(self.studio_evaluate("window.deliveryPosts"), 1)
+                self.assertIn(list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, entry.id)).delivery_key,
+                              list_page.delivered_seen(self.root / "reviews"))
+
             repairs: tuple[tuple[str, Callable[[list_records.ListItem], None]], ...] = (
                 ("click during a save", click_during_save),
                 ("click the New icon", click_the_icon),
                 ("retry a refused save", retry_refused_save),
                 ("refresh after a timed-out save succeeds", refresh_after_late_save),
                 ("retry after a refresh omits the delivery", lambda entry: retry_refused_save(entry, omit_record=True)),
+                ("recover a stored save after a disk failure", recover_stored_save),
             )
             for action, check in repairs:
                 with self.subTest(action=action):
@@ -2195,9 +2228,11 @@ window.fetch=(url,options)=>{
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             list_page.recover_pending(self.root / "reviews")
             list_page.recover_pending(self.root / "reviews")
-        send.assert_not_called()
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], DWIGHT.id)
         saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual(the_list.feedback_requests(saved)[fields["request"]], feedback)
+        notice = the_list.feedback_requests(saved)[fields["request"]]
+        self.assertEqual((notice.state, notice.failed_recipients), ("sent", ()))
 
     def test_unassigned_studio_notice_alerts_the_saved_recipients_team(self) -> None:
         item = self.add("Read the unassigned item", owner=list_records.UnassignedOwner.NATE)

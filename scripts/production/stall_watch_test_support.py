@@ -21,7 +21,7 @@ from typing import ClassVar, cast, override
 from zoneinfo import ZoneInfo
 from scripts.lib import unit_runs
 from scripts.lib.process_supervisor import ManagedProcess, launch
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory, short_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import staff
 from scripts.agents.remote import local_machine
@@ -38,7 +38,7 @@ from scripts.message import rca, sessions
 from scripts.whoami import account, usage_store
 from scripts.production.cli_fixture import invoke_cli
 from scripts.lib.conf_fixture import write_session_retries_fixture
-from scripts.lint.memory_test_support import write_config_fixture
+from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 
 
 SCRIPT = Path(__file__).with_name("stall_watch.py")
@@ -262,7 +262,7 @@ class StallWatchFixture(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(short_socket_directory("sw-")))
+        self.root = Path(self.enterContext(shared_socket_directory()))
         write_session_retries_fixture(self.root)
         _ = cast(object, self.enterContext(mock.patch.multiple(
             unit_runs, RUN_ROOT=self.root / "held", FORMER_RUN_ROOT=self.root / "former-held")))
@@ -277,6 +277,9 @@ class StallWatchFixture(unittest.TestCase):
         }
         for name, contents in configuration.items():
             _ = (self.root / f"{name}.conf").write_text(contents)
+        build_settings = self.root / "build_folders.conf"
+        _ = write_config_fixture(build_settings)
+        write_private_build_roots(build_settings, self.root / "build")
         self.checkpoint_send_settings()
         self.enterContext(mock.patch.dict(os.environ, {"CONF_DIR": str(self.root)}))
         self.environment["HERDR_PANE_RECORD_DIR"] = str(self.root / "pane-records")

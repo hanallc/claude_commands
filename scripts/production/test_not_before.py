@@ -297,7 +297,8 @@ with patch.object(remote, "local_machine", return_value=staff.OWNER_MACHINE), pa
         the_list.fire_scheduled(timedelta(minutes=2))
     row, = owner_work.read(owner)
     assert row.state is list_records.ItemState.QUEUED
-    passed = [entry.what for entry in row.item.log if isinstance(entry.what, list_records.NotBeforePassed)]
+    passed = [entry.what for entry in list_records.load(keeper, row.item.id).log
+              if isinstance(entry.what, list_records.NotBeforePassed)]
     assert passed == [list_records.NotBeforePassed(datetime.fromisoformat(due))]
     result = owner_work.take(keeper, row.item.id, owner, source="show")
     assert isinstance(result, owner_work.Taken) and result.item.state is list_records.ItemState.WORKING

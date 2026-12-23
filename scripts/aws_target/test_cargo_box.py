@@ -16,23 +16,23 @@ from unittest import mock
 from scripts.aws_target import cargo_box, gate_box, gate_source, ledger
 
 TOOL = r'''
-import json, os, subprocess, sys
-from pathlib import Path
-tool = Path(sys.argv[0]).name
+import os, sys
+tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
-case = Path.cwd().parent.name
+case = os.path.basename(os.path.dirname(os.getcwd()))
 if case == 'memory' and tool in ('rustup', 'nix'):
     import signal
     signal.pause()
 if tool == 'rustup':
     assert args == ['toolchain','install','1.90.0','--profile','minimal','--no-self-update','--component','rustfmt']
-    folder = Path(os.environ['RUSTUP_HOME']) / 'toolchains/test/bin'
-    folder.mkdir(parents=True)
-    (folder / 'cargo').symlink_to(Path(__file__).resolve())
+    folder = os.path.join(os.environ['RUSTUP_HOME'], 'toolchains/test/bin')
+    os.makedirs(folder)
+    os.symlink(os.path.realpath(__file__), os.path.join(folder, 'cargo'))
 elif tool == 'nix':
     assert 'develop' in args
     if case in ('prepare-memory-output', 'prepare-timeout-output'):
-        import signal
+        import signal, subprocess
+        from pathlib import Path
         child = subprocess.Popen([sys.executable,'-c','import signal; signal.pause()'], start_new_session=True)
         Path('child').write_text(str(child.pid))
         print('Nix stopped during setup', flush=True)
@@ -88,13 +88,14 @@ elif tool == 'nix':
     if case == 'long':
         print('c'*65536, end='')
     assert args[-4:-1] == ['-c', 'env -0 > "$1"', 'bash']
-    Path(args[-1]).write_text('LIBRARY_PATH=fixture\0PATH=build-tool-tripwires:' + os.environ['PATH'] + '\0')
+    with open(args[-1], 'w') as shell:
+        shell.write('LIBRARY_PATH=fixture\0PATH=build-tool-tripwires:' + os.environ['PATH'] + '\0')
 elif tool == 'curl':
     assert args[-1] == 'https://get.nexte.st/0.9.143/linux-musl'
-    Path(args[args.index('--output')+1]).touch()
+    open(args[args.index('--output')+1], 'a').close()
 elif tool == 'tar':
-    assert Path(args[1]).is_file()
-    (Path(args[-1]) / 'cargo-nextest').symlink_to(Path(__file__).resolve())
+    assert os.path.isfile(args[1])
+    os.symlink(os.path.realpath(__file__), os.path.join(args[-1], 'cargo-nextest'))
 elif tool == 'cargo' and args[0] == 'nextest':
     os.execvp('cargo-nextest', ['cargo-nextest', *args])
 elif tool == 'cargo-nextest' and args == ['nextest', '--version']:
@@ -103,14 +104,16 @@ elif args == ['fetch', '--locked']:
     if case == 'fetch':
         print('Fetch failed https://example.invalid/?signature=private', file=sys.stderr)
         sys.exit(1)
-    Path('fetched').touch()
+    open('fetched', 'a').close()
 else:
+    import json
     assert tool == 'cargo-nextest'
     if case in ('locked','frozen'):
-        assert Path('fetched').exists() and args[:2] == ['nextest','run']
+        assert os.path.exists('fetched') and args[:2] == ['nextest','run']
     else:
-        assert Path('fetched').exists() and args[:3] == ['nextest','run','--locked']
-    Path('arguments').write_text(json.dumps(args))
+        assert os.path.exists('fetched') and args[:3] == ['nextest','run','--locked']
+    with open('arguments', 'w') as output:
+        json.dump(args, output)
     if case in ('empty', 'allowed'):
         print('Starting 0 tests across 0 binaries', file=sys.stderr)
         sys.exit(0)
@@ -118,8 +121,11 @@ else:
         assert args[-4:] == ['--workspace','--','--exact','check']
     else:
         assert args[-1] == '--workspace'
-    Path('environment').write_text(json.dumps(dict(os.environ)))
+    with open('environment', 'w') as output:
+        json.dump(dict(os.environ), output)
     if case in ('timeout', 'orphan'):
+        import subprocess
+        from pathlib import Path
         child = subprocess.Popen([sys.executable,'-c','import signal; signal.pause()'], start_new_session=True)
         Path('child').write_text(str(child.pid))
         if case == 'timeout':
@@ -131,6 +137,7 @@ else:
         print('Test warning https://example.invalid/?signature=private', file=sys.stderr)
     if case == 'live':
         import select
+        from pathlib import Path
         print('Live detail https://example.invalid/?signature=private', file=sys.stderr, flush=True)
         select.select([], [], [], 1)
         assert 'Live detail [redacted]' in Path('../gate.log').read_text()
@@ -151,7 +158,7 @@ else:
             if case == 'signal-text':
                 rendered += '2 | let x: u32 = "signal: 0";\n'
             span = dict(file_name='src/lib.rs', is_primary=True)
-            event = dict(reason='compiler-message', manifest_path=str(Path.cwd() / 'Cargo.toml'),
+            event = dict(reason='compiler-message', manifest_path=os.path.join(os.getcwd(), 'Cargo.toml'),
                 target=dict(kind=['lib']), message=dict(level='error', message=header, rendered=rendered,
                 code=None if case in ('macro', 'panic') else dict(code=code), spans=[] if case == 'no-span' else [span]))
             print(json.dumps(event))
@@ -284,7 +291,7 @@ class CargoBoxTests(unittest.TestCase):
     def test_nextest(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
         tool = root / 'tool'
-        _ = tool.write_text('#!' + sys.executable + '\n' + TOOL)
+        _ = tool.write_text('#!' + sys.executable + ' -IS\n' + TOOL)
         tool.chmod(0o700)
         for name in ('rustup', 'nix', 'curl', 'tar'):
             (root / name).symlink_to(tool)
@@ -312,6 +319,11 @@ class CargoBoxTests(unittest.TestCase):
             with self.subTest(case=case), mock.patch.dict(os.environ, PATH=str(root), SECRET='private',
                                                           LINK='https://example.invalid/?signature=private'):
                 box = root / case
+                address = f'unix:path={box}/bus'
+                if case == 'on':
+                    os.environ['DBUS_SESSION_BUS_ADDRESS'] = address
+                else:
+                    _ = os.environ.pop('DBUS_SESSION_BUS_ADDRESS', None)
                 source = box / 'repo'
                 source.mkdir(parents=True)
                 _ = (source / 'rust-toolchain.toml').write_text('[toolchain]\nchannel="1.90.0"\ncomponents=["rustfmt"]')
@@ -449,6 +461,10 @@ class CargoBoxTests(unittest.TestCase):
                     self.assertEqual(report['crates'], {'alpha': dict(passed=1, failed=0, skipped=0),
                                                         'beta': dict(passed=1, failed=0, skipped=1)})
                     env = ledger.mapping(cast(object, json.loads((source / 'environment').read_text())))
+                    if case == 'on':
+                        self.assertEqual(env['DBUS_SESSION_BUS_ADDRESS'], address)
+                    else:
+                        self.assertNotIn('DBUS_SESSION_BUS_ADDRESS', env)
                     self.assertEqual(env.get('CARGO_PROFILE_DEV_DEBUG'), '0' if case == 'off' else None)
                     for key in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'TMPDIR'):
                         self.assertEqual(env[key], str(box / key))

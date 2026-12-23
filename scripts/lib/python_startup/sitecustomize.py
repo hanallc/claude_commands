@@ -98,6 +98,7 @@ MULTI_TEST_REFUSAL = (
     + "--commit <sha> --item <item> -- ./scripts/lib/py scripts/production/gate.py --affected"
 )
 _TEST_RUN_FOLDER_ENV = "DEVTOOLS_TEST_RUN_FOLDER"
+_LIVE_SESSIONS_ENV = "DEVTOOLS_TEST_LIVE_SESSIONS"
 _WATCHDOG_READY = b"ready\n"
 DATACLASS_CODE_FILENAME = "<string>"
 # dataclasses.py has no __future__ import, so its exec compiles with no flags.
@@ -625,13 +626,42 @@ def _message_guard() -> _MessageGuard:
         if TYPE_CHECKING:
             from typing import cast
 
-            return cast("_MessageGuard", module)
+            return cast("_MessageGuard", cast(object, module))
         return module
     finally:
         sys.dont_write_bytecode = previous
 
 
+def _name_live_sessions() -> None:
+    """Give the write guard the session root of the configuration, before a test selects a private root."""
+    if _LIVE_SESSIONS_ENV in os.environ:
+        return
+    try:
+        from scripts.lib import conf
+    except ModuleNotFoundError:
+        # A test fixture can hold only the startup files.
+        return
+    from contextlib import nullcontext
+    from pathlib import Path
+    from pwd import getpwuid
+
+    recorder = sys.modules.get("scripts.lib.conf_reads")
+    settings = Path(__file__).resolve().parents[3] / "config/build_folders.conf"
+    if not settings.is_file():
+        return
+    try:
+        with getattr(recorder, "without_recording", nullcontext)():
+            root = conf.read(settings).text("roots.session")
+    except (OSError, conf.Unusable, ValueError) as error:
+        print(f"test write guard: {error}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
+    if root.startswith("~/"):
+        root = os.path.join(getpwuid(os.getuid()).pw_dir, root[2:])
+    os.environ[_LIVE_SESSIONS_ENV] = os.path.realpath(root)
+
+
 def _prepare_test_process() -> None:
+    _name_live_sessions()
     _message_guard().install()
     os.environ["DEVTOOLS_TEST_MESSAGE_GUARD"] = "1"
     os.environ["PYTHONPATH"] = startup_pythonpath(os.environ.get("PYTHONPATH", ""))
