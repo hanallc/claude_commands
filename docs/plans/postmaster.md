@@ -576,3 +576,10 @@ On main, a send can still fail and require manual recovery.
 
 ## Phase l2965e — an end notice of a run arrives in time (List 2965)  · status: done (on main a804ee13ca)
 1. Cut (phases l2965e and typekeys, postmaster-typekeys-r1 870c0f6521): the mailbox timer keeps the time of the ordinary retry and the time of the run result apart. A run result is tried again within one minute, also when an ordinary message waits in the same mailbox. A row that passed its notice deadline is due at once.
+2. Measure on Dec 23 from 14:25 to 16:43 +07: 236 results, all arrived, median 7.4 s, longest 48.5 s.
+
+## Phases testtypes and nighttypes3 — the type errors of the nightly check (List 5860)  · status: done (on main f0ca034394)
+1. The two commits (8d44d7437a and 82ab0c614d) remove the 48 errors of the nightly result. No product behavior changes.
+
+## Phase l6014 — a session hears that a result is late (List 6014)  · status: in test (postmaster-lateresult-r1 113eb0fc44)
+1. The notifier tick finds a detached run whose run program died. If the command still runs, the waiting session gets one message. If the command ended, the tick delivers the result.
