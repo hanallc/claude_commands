@@ -749,8 +749,7 @@ unit.director=flex
     def test_approved_set_model_adds_the_first_codex_showrunner_profile(self) -> None:
         _ = self.registry.write_text(REGISTRY)
         previous = registry_rows.parse_registry(REGISTRY)["roles"]["showrunner"]
-        with patch.object(set_model, "_refuse_codex_production"):
-            self.assert_panes(self.invoke("showrunners", "sol", "high"), 0, "100 percent\n")
+        self.assert_panes(self.invoke("showrunners", "sol", "high"), 0, "100 percent\n")
         roles = registry_rows.parse_registry(self.registry.read_text())["roles"]
         self.assertEqual(roles["showrunner"], f"codex:sol:high, {previous}")
 
@@ -3197,18 +3196,38 @@ unit.director=flex
         settings = models_registry.launch_settings("direct", "impl")
         self.assertEqual((settings.kind, settings.model, settings.effort), ("codex", "gpt-6.2-sol", "high"))
 
-    def test_a_live_unit_or_showrunner_cannot_select_codex(self) -> None:
+    def test_a_live_unit_or_showrunner_cannot_move_to_codex(self) -> None:
         for kind in ("unit", "showrunner"):
-            parent = self.member("parent", "showrunner")
-            row = self.row(kind, FakePane("claude", "Fixture history"), member=replace(
-                self.member(kind, kind), parent=staff.ReportsTo(parent.id) if kind == "unit" else staff.StaffRoot()))
+            with self.subTest(kind=kind):
+                parent = self.member("parent", "showrunner")
+                row = self.row(kind, FakePane("claude", "Fixture history"), member=replace(
+                    self.member(kind, kind), parent=staff.ReportsTo(parent.id) if kind == "unit" else staff.StaffRoot()))
+                before = self.registry.read_text()
+                code, _output, error = self.invoke(kind + "s", "sol", "high", "--member", row[0].id,
+                                                   panes=(row,), absent=(parent,))
+                self.assertEqual(code, 2)
+                self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
+                self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
+
+    def test_f007_update_live_codex_showrunners(self) -> None:
+        with patch.object(state_backup_peer, "restore_for_switch", side_effect=AssertionError("Restored a live role.")):
             before = self.registry.read_text()
-            for member in ((), ("--member", row[0].id)):
-                with self.subTest(kind=kind, member=bool(member)):
-                    code, _output, error = self.invoke(kind + "s", "sol", "high", *member, panes=(row,), absent=(parent,))
-                    self.assertEqual(code, 2)
-                    self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
-                    self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
+            director = self.row("director", FakePane("codex", "Fixture history"), "unit")
+            code, output, error = self.invoke("directors", "sol", panes=(director,))
+            self.assertEqual((code, output), (2, ""))
+            self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
+            self.assertEqual(self.registry.read_text(), before)
+            self.assertEqual(FakeHerdr.calls, [])
+
+            showrunner = self.row("showrunner", FakePane("codex", "Fixture history"), "showrunner")
+            self.assert_panes(self.invoke("showrunners", "sol", panes=(showrunner,)), 0, "100 percent\n")
+            config = models_registry.parse_registry(self.registry.read_text())
+            self.assertEqual(config["roles"]["showrunner"], "codex:sol:high, claude:opus:medium")
+            self.assertEqual(models_registry.launch_settings("production", "director").kind, "claude")
+            self.assertEqual(models_registry.launch_settings("production", "showrunner", "claude").kind, "claude")
+            self.assertEqual(FakeHerdr.calls, [
+                ("showrunner", "native-showrunner", "/model gpt-6.2-sol --reasoning=high")
+            ])
 
     def test_retry_saved_producer_override_removal(self) -> None:
         cases = (

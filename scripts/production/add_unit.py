@@ -1987,6 +1987,10 @@ def codex_director_arguments(settings: models_registry.LaunchSettings, folder: P
     return options
 
 
+# A start can read a private model configuration. The new session and the sessions that it starts read the live one.
+CODEX_LAUNCH_REMOVALS = frozenset({"MODELS_CONFIG_FILE"})
+
+
 def launch_codex_director(space: str, name: str, agent: str, folder: Path, prompt: str, home: Path,
                           settings: models_registry.LaunchSettings, environment: dict[str, str],
                           configured: member_launch.ConfiguredLaunch, timeout_ms: int,
@@ -2008,7 +2012,7 @@ def launch_codex_director(space: str, name: str, agent: str, folder: Path, promp
         options = codex_director_arguments(settings, folder, resume, fields)
     launched = herdr.launch_agent(host, space, name, str(folder), environment, kind="codex", agent=agent,
         agent_arguments=options, opening=herdr.NoOpeningPrompt(),
-        timeout_ms=timeout_ms, configured=configured)
+        timeout_ms=timeout_ms, unset_environment=CODEX_LAUNCH_REMOVALS, configured=configured)
     if isinstance(launched, herdr.nix_env.Refused):
         raise Refusal(launched.reason)
     place = herdr.HerdrPlace(host, launched.pane)
@@ -2045,7 +2049,7 @@ def launch_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInten
     _ = herdr.start_server(host, timeout_ms)
     client = herdr.Herdr(host)
     prepared = herdr.prepare_session_environment(resume, str(request.session_cwd), environment,
-                                                herdr.NO_ENVIRONMENT_REMOVALS)
+                                                CODEX_LAUNCH_REMOVALS)
     if isinstance(prepared, herdr.nix_env.Refused):
         raise Refusal(prepared.reason)
     if not fields.get("pane"):

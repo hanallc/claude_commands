@@ -610,7 +610,8 @@ def _default_edit(role: Role, model: str, target: models_registry.LaunchSettings
                   configuration: models_registry.RegistryEditBase,
                   ) -> tuple[tuple[models_registry.RoleDefaultOwner, ...], tuple[registry_rows.RowChange, ...]]:
     names: tuple[str, ...] = (role.kind,)
-    _refuse_codex_production(role.kind, target.kind)
+    if role.kind == "unit":
+        _refuse_codex_production(role.kind, target.kind)
     if role.kind == "worker":
         passes = staff.ORDINARY_WORKER_ROLES if target.kind == "claude" else staff.WORKER_ROLES
         names = role.worker_roles or passes
