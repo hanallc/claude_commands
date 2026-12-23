@@ -231,7 +231,7 @@ class CargoBoxTests(unittest.TestCase):
         tool = root / 'cargo-nextest'
         _ = tool.write_text('#!/bin/sh\necho cargo-nextest 0.9.143\n')
         tool.chmod(0o700)
-        with mock.patch.dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']):
+        with mock.patch.dict(os.environ, BUILDLOG_UNIT='tools', PATH=str(root) + os.pathsep + os.environ['PATH']):
             task = cargo_box.request(repo, 'HEAD', folder, ['--workspace'], {}, guest=root / 'guest')
             with self.assertRaises(ValueError):
                 _ = cargo_box.request(repo, 'HEAD', folder, ['--workspace', '--no-run'], {})
@@ -249,6 +249,7 @@ class CargoBoxTests(unittest.TestCase):
             with mock.patch.object(gate_source, 'archive', side_effect=pack_tree), self.assertRaisesRegex(OSError, 'guest pack'):
                 _ = cargo_box.request(repo, 'HEAD', failed, ['--workspace'], {}, guest=root / 'guest')
             self.assertFalse(list(failed.rglob(gate_source.SOURCE_ARCHIVE)))
+        self.assertEqual(task['unit'], 'tools')
         self.assertEqual(task['cargo_commit'], gate_source.git(repo, 'rev-parse', 'HEAD'))
         self.assertEqual(task['cargo_tree'], gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'))
         def download(name: str, destination: Path) -> None:

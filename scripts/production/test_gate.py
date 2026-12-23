@@ -830,6 +830,12 @@ class GateFolderGuardTests(unittest.TestCase):
 
 
 class GateModuleOwnerTests(unittest.TestCase):
+    def test_aws_trial_uses_the_absolute_worktree_for_the_owner(self) -> None:
+        caller = admission_records.QueueCaller("", "impl", "tools")
+        with mock.patch.object(admission_records, "request_owner", return_value=caller) as owner:
+            self.assertEqual(gate.aws_run_unit(Path(".")), "tools")
+        owner.assert_called_once_with(str(Path.cwd().resolve()))
+
     def test_a_module_with_no_owner_names_the_gate_module(self) -> None:
         for inherited, owner in (({}, {"CLAUDE_SESSION_NAME": gate.GATE_MODULE_OWNER}),
                                  ({"BUILDLOG_OWNER_STAFF_ID": "impl-id"}, {"BUILDLOG_OWNER_STAFF_ID": "impl-id"})):

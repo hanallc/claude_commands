@@ -62,7 +62,7 @@ from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, GateJobNot
 from scripts.build_queue.admission_wire import CloudGroup, Owner, ReservedCloudSlot
 from scripts.build_queue.admission_test_support import AdmissionFixture, caller_admission
 from scripts.build_queue.placement_test_support import PlacementFixture, assignment_for, aws_gate_request, read_aws_gate_evidence
-from scripts.buildlog import aws_report, index, store, treekey
+from scripts.buildlog import aws_costs, aws_report, index, store, treekey
 from scripts.build_targets import target_config
 from scripts.production import affected_modules
 from scripts.production import change_review, gate, nightly_run, the_list
@@ -73,6 +73,7 @@ from scripts.copies import copies
 from scripts.lib import atomic_file, cancellation, conf, file_lock, limit_stops, process_stop, waits
 from scripts.lib.build_steps import (
     CLAIM_FAILURE_SUFFIX, GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS,
+    gate_job_for_command,
 )
 from scripts.lib.checkout_test_support import copy_runtime, write_stdlib_tool
 from scripts.lib.file_lock import LockAvailability, LockResult, exclusive, probe_existing_exclusive, wait_limit
@@ -11165,6 +11166,94 @@ print('200', end='')
         self.assertEqual(fake.launches, [])
         self.assertEqual([(row['attempt'], row['result'], row['gate_job']) for row in book.launches()],
                          [(folder.name, 'fallback', unknown_job), (folder.name, 'finished', unknown_job)])
+
+    def test_second_nightly_type_check_records_the_team_on_aws(self) -> None:
+        from scripts.build_queue import first_step
+
+        assigned = gate.AwsGateAssignment(mock.Mock(spec=placement.PlacementAssignment, destination=mock.Mock(target='aws')))
+        check = gate.GateJobResult('types', 'basedpyright', 0, 1, '', kind=gate.GateJobKind.TYPE_CHECK)
+        for original in ('', 'tools'):
+            with (self.subTest(original=original),
+                  mock.patch.object(first_step, 'gate_targets', return_value=placement.GateTargets(('aws',), ())),
+                  mock.patch.object(first_step, 'admitted_run'),
+                  mock.patch.object(gate, 'gate_target_from_admission', return_value=nullcontext(assigned)),
+                  mock.patch.object(admission_records, 'request_owner', return_value=admission_records.QueueCaller('', 'impl', 'builds')),
+                  mock.patch.object(gate, 'run_gate_suites', return_value=gate.GateRun((check,), 1, 1)) as suites):
+                _ = gate.run_queued_nightly_types(self.repo, ('scripts',), 60, StepJob('test-nightly', original, 'main'),
+                                                  COUNTED_IN_DAILY_LIMIT)
+                assert suites.call_args is not None
+                self.assertEqual(suites.call_args.kwargs['gate_job'], StepJob('test-nightly', original or 'builds', 'main'))
+
+    def test_aws_test_cost_uses_the_caller_from_the_queue(self) -> None:
+        from scripts.production import staff
+
+        builds = staff.StaffRow(staff.StaffId('builds-id'), 'showrunner', 'builds', staff.StaffRoot(),
+                                current_session=staff.StaffId('builds-session'))
+        unit = staff.StaffRow(staff.StaffId('unit-id'), 'unit', 'feedface', staff.ReportsTo(builds.id),
+                              current_session=staff.StaffId('unit-session'))
+        worker_row = staff.StaffRow(staff.StaffId('worker-id'), 'worker', 'impl', staff.ReportsTo(unit.id),
+                                    current_session=staff.StaffId('new-session'))
+        land = staff.StaffRow(staff.StaffId('land-id'), 'showrunner', 'land', staff.StaffRoot(),
+                              current_session=staff.StaffId('land-session'))
+        verify = staff.StaffRow(staff.StaffId('verify-id'), 'unit', 'verify', staff.ReportsTo(builds.id),
+                                current_session=staff.StaffId('verify-session'))
+        members = staff.StaffSnapshot((builds, unit, worker_row, land, verify))
+        cases: tuple[tuple[str, dict[str, str], str, str], ...] = (
+            ('worker', {'CLAUDE_SESSION_NAME': 'impl', 'BUILDLOG_UNIT': 'tools'}, '', 'tools'),
+            ('merge', {'CLAUDE_SESSION_NAME': 'land'}, 'main', 'land'),
+            ('showrunner', {'CLAUDE_SESSION_NAME': 'builds'}, '', 'builds'),
+            ('folder', {'CODEX_THREAD_ID': 'unknown', 'CLAUDE_SESSION_FOLDER': '/home/private'}, '', ''),
+            ('old-session', {'CODEX_THREAD_ID': 'old-session', 'BUILDLOG_OWNER_STAFF_ID': worker_row.id}, '', unit.name),
+            ('unknown', {}, '', ''),
+        )
+        for case, identity, branch, expected in cases:
+            with (self.subTest(case=case), mock.patch.dict(os.environ),
+                  mock.patch.object(admission_records, 'queue_staff', return_value=members),
+                  mock.patch.object(admission_records, 'family_owner', return_value=admission_records.OwnerNotGiven('service')),
+                  mock.patch.object(admission_records, 'folder_owner', return_value=''),
+                  mock.patch.object(copies, 'source_owner', return_value=verify.name)):
+                for key in (*admission_records.OWNER_VARIABLES, 'BUILDLOG_UNIT', 'CLAUDE_SESSION_FOLDER'):
+                    _ = os.environ.pop(key, None)
+                os.environ.update(identity)
+                command = ('gate.py', '--tests-only', '--module', 'fixture/test_one.py')
+                if branch:
+                    command += ('--merge-branch', branch)
+                args = gate.GateArguments(repo=str(self.repo), command=command, gate_job=gate_job_for_command(command),
+                                          tests_only=True, modules=['fixture/test_one.py'], merge_branch=branch)
+                folder = self.root / case
+                directory = self.root / ('cost-' + case)
+                directory.mkdir()
+                book = ledger.CostLedger(directory)
+                now = int(time.time())
+                book.record_inventory(ledger.ResourceInventory(now, (), 'fixture', builder_removed=True))
+                fake = FakeGateAws()
+
+                def launch(repo: Path, *, gate_job: StepJob | GateJobNotRecorded, **_options: object) -> gate.GateRun:
+                    request = cloud_gate_run.prepare(repo, folder, gate.SuiteMode.GATE, 1800, gate_job=gate_job)
+                    worker = cloud_gate.GateWorker(AwsCli('fixture-scaler', 'us-east-2', 1, execute=fake),
+                        book, self.settings, folder / 'sidecar', clock=lambda: now)
+                    self.assertIsInstance(book.reserve_gate(self.settings, ledger.GateReservation(
+                        case, now, ledger.instant(request, 'expires'), Decimal('.8'), Decimal('.02'))), ledger.GateReserved)
+                    deployment: dict[str, object] = {'deployment_id': 'fixture', 'bucket': 'fixture-bucket',
+                        'revision': 'fixture-revision', 'regions': [{'region': 'us-east-2', 'image': 'fixture-image',
+                            'template': 'fixture-template', 'version': '1',
+                            'security_group': 'fixture-group', 'subnets': [{'id': 'fixture-a', 'zone': 'a'}]}]}
+                    self.assertEqual(worker.launch(folder, request, deployment), 'i-fixture')
+                    return gate.GateRun((), 1, 1)
+
+                target = gate.AwsGateAssignment(mock.Mock(spec=placement.PlacementAssignment))
+                with (mock.patch.object(gate, 'run_gate_suites', side_effect=launch),
+                      mock.patch.object(gate, 'gate_recovery', return_value=nullcontext()),
+                      mock.patch.object(gate, 'record_main_red')):
+                    _ = gate.run_tests_only(args, gate.SuiteMode.GATE, target)
+                rows = book.launches()
+                row, = (row for row in rows if row['result'] == 'launched')
+                self.assertEqual(cloud_gate.saved_gate_job(row), StepJob('test-modules', expected, branch, modules=1))
+                day = aws_costs.bill_day(now)
+                charge = ledger.ChargedInterval(now, now + 1, Decimal('.25'), 'gate:' + case, 'instance')
+                spend = ledger.DailySpend(day, 'fixture', (), 1, intervals=(charge,))
+                costs = aws_costs.day_rows(book.read_snapshot(), [spend], (), rows, None, {}, 'us-east-2', now + 1)
+                self.assertEqual(costs[-1]['units'], [{'unit': expected or None, 'runs': 1, 'cost_usd': '0.25'}])
 
     def test_commands_with_different_jobs_resume_one_box_and_keep_its_job(self) -> None:
         mode = gate.SuiteMode.GATE
