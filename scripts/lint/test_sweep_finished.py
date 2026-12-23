@@ -21,6 +21,7 @@ import unittest
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, chdir, nullcontext, redirect_stderr, redirect_stdout
+from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import ClassVar, cast, override
@@ -750,8 +751,9 @@ class FinishedFolderTests(unittest.TestCase):
         def idle(_path: Path, _guard: removal_guard.RemovalGuard) -> str:
             return ""
 
-        for name, reason in (("gone", finished_output.FINISHED_REASON), ("idle", "idle build folder")):
-            with self.subTest(reason=reason):
+        for name, reason in (("gone", finished_output.FINISHED_REASON), ("idle", "idle build folder"),
+                             ("retirement", finished_output.FINISHED_REASON), ("both", finished_output.FINISHED_REASON)):
+            with self.subTest(name=name, reason=reason):
                 path = output(self.build, name)
                 guard = removal_guard.read(build_top=self.build, names=names,
                                            mount_reader=lambda: (Path("/"), self.build))
@@ -764,11 +766,17 @@ class FinishedFolderTests(unittest.TestCase):
                 with isolated_staff_file(staff_file, {}):
                     _ = finished_output.check_whole_folder(guard, path, plan, reason, check_use=idle)
                     (home / "target").symlink_to(path)
-                    self.register_home(home, local_machine())
+                    if name != "retirement":
+                        self.register_home(home, local_machine())
+                    if name in ("retirement", "both"):
+                        claim = staff.RetirementCheckoutClaim("a" * 32, local_machine(), home, home)
+                        record = replace(staff.authority_snapshot(), retirement_cleanup={staff.StaffId(str(uuid4())): claim})
+                        _ = staff_file.write_text(record.encode())
                     result = finished_output.remove_listed_output(
                         plan.rows[path], guard, check_use=idle, record_delete=deleted.append,
                     )
-                self.assertEqual(result, removal_guard.Kept(finished_output.STAFF_HOME_OUTPUT))
+                expected = "an open retirement holds this output" if name == "retirement" else finished_output.STAFF_HOME_OUTPUT
+                self.assertEqual(result, removal_guard.Kept(expected))
                 self.assertEqual((path / "debug" / "output").read_text(), CANARY)
                 self.assertEqual(deleted, [])
 
