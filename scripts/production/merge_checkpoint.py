@@ -19,6 +19,7 @@ import bisect
 import fcntl
 import hashlib
 import json
+from io import StringIO
 import os
 import re
 import shlex
@@ -32,7 +33,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass, field, replace
@@ -46,7 +47,7 @@ from zoneinfo import ZoneInfo
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_records
-from scripts.lib import step_report
+from scripts.lib import recorder_snapshot, step_report
 
 
 def _publication_list(sources: Iterable[Path], record: staff.StaffSnapshot | None,
@@ -2786,39 +2787,44 @@ def notify_style(checkout: Path, branch: str, tip: str) -> bool:
         return False
 
 
+def _record_wait(action: Callable[[], str | None], fallback: str) -> str:
+    # Staff and configuration readers can write warnings to stderr.
+    errors = StringIO()
+    try:
+        with redirect_stderr(errors):
+            result = action()
+        if result is None or result:
+            return result or ""
+    except SystemExit as error:
+        if error.code is not None and not isinstance(error.code, int):
+            print(error.code, file=errors)
+    except (OSError, recorder_snapshot.OldRecorderState) as error:
+        print(error, file=errors)
+    except Exception as error:
+        import traceback
+        traceback.print_exception(error, file=errors)
+    checkpoint_gate.report("wait", "NotRecorded", errors.getvalue().strip() or fallback)
+    return ""
+
+
 @contextmanager
-def _external_merge_wait(arguments: list[str]) -> Generator[None, None, None]:
+def _external_merge_wait(start: Callable[[], str]) -> Generator[None, None, None]:
     if os.environ.get(PROBE_ENV) == "1":
         yield
         return
-    recorder = [PYTHON, str(Path(progress_history.__file__))]
-    wait_id = ""
-    try:
-        started = subprocess.run([*recorder, *arguments], capture_output=True, text=True, check=False)
-        wait_id = started.stdout.strip() if started.returncode == 0 else ""
-        if not wait_id:
-            checkpoint_gate.report("wait", "NotRecorded", started.stderr.strip() or "recorder returned no wait id")
-    except OSError as error:
-        checkpoint_gate.report("wait", "NotRecorded", str(error))
+    wait_id = _record_wait(start, "recorder returned no wait id")
     try:
         yield
     finally:
         if wait_id:
-            try:
-                finished = subprocess.run([*recorder, "finish-external-wait", "--wait-id", wait_id],
-                                          capture_output=True, text=True, check=False)
-                if finished.returncode:
-                    checkpoint_gate.report("wait", "NotRecorded", finished.stderr.strip() or "cannot close the gate wait")
-            except OSError as error:
-                checkpoint_gate.report("wait", "NotRecorded", str(error))
+            _ = _record_wait(partial(progress_history.finish_external_wait, wait_id), "cannot close the gate wait")
 
 
 @contextmanager
 def gate_wait(worktree: Path, phase_id: str, unit: str, checkpoint: str) -> Generator[None, None, None]:
     """Resolve the full checkpoint in durable history, including finished runs."""
-    with _external_merge_wait(["start-checkpoint-wait", "--commit", checkpoint,
-        "--working-dir", str(worktree), "--phase-id", phase_id, "--unit", unit,
-        "--reason", "checkpoint merge tests"]):
+    with _external_merge_wait(partial(progress_history.start_checkpoint_wait, checkpoint, worktree,
+                                      phase_id, unit, "checkpoint merge tests")):
         yield
 
 
@@ -2826,8 +2832,8 @@ def gate_wait(worktree: Path, phase_id: str, unit: str, checkpoint: str) -> Gene
 def child_handoff_wait(production: str, checkpoint: str) -> Generator[None, None, None]:
     """A child branch checkpoint belongs to its production, with no phase."""
     owner = os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("CODEX_THREAD_ID", "")
-    with _external_merge_wait(["start-handoff-wait", "--production", production,
-        "--commit", checkpoint, "--owner-session", owner, "--reason", "child production merge tests"]):
+    with _external_merge_wait(partial(progress_history.start_handoff_wait, production, checkpoint,
+                                      owner, "child production merge tests")):
         yield
 
 
