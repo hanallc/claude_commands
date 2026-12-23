@@ -44,7 +44,7 @@ from scripts.review_links import question_record
 from scripts.review_links.image_store import AnswerDraft as _AnswerDraft, feedback_round as feedback_round
 from scripts.review_links.image_store import images_root as images_root, records as records
 from scripts.review_links import change_browser, change_page, console, image_store, page_frame, page_question, page_version
-from scripts.review_links import review_link, review_submissions, send_hold
+from scripts.review_links import review_link, review_submissions
 
 PAGE_NAME = picture_links.PAGE_NAME
 PAGE_PATH = picture_links.PAGE_PATH
@@ -1975,7 +1975,6 @@ function feedbackReceipt(result) {
 function feedbackWaits(result) {
   return (result?.waits || []).map(({recipient, wait}) => recipient + ' ' + waitWords[wait]).join('\n');
 }
-const unconfirmedSend = """ + json.dumps(send_hold.MAY_HAVE_LEFT) + r""";
 const pictureStates = new Map();
 const forms = root => [...root.querySelectorAll('form[data-image-form]')];
 const imageId = form => form.elements.image.value;
@@ -2425,7 +2424,7 @@ async function submit(event) {
     if (!response.ok && !saved) {
       retryable = response.status >= 500;
       const reason = result?.reason;
-      checkingSend = reason === unconfirmedSend || response.headers.get('X-Send-Hold-Outcome') === 'missing';
+      checkingSend = response.status === 503 && result?.code !== 'console_down' || response.headers.get('X-Send-Hold-Outcome') === 'missing';
       throw response.status < 500 ? new PageSaveRefusal(reason || 'HTTP ' + response.status)
         : new Error(reason || 'HTTP ' + response.status);
     }

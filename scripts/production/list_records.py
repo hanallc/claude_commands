@@ -38,6 +38,10 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
+class ActionChanged(ListError, question_record.AnswerRefused):
+    """The item no longer permits the action on the signed form."""
+
+
 AFTER_CONDITION = "Delivered"
 
 
