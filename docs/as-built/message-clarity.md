@@ -128,7 +128,7 @@ The deadline is one interval after the release time.
 Director groups use `session_batch_minutes`. Producer groups use `producer_batch_minutes`.
 At each retry, the worker checks each message with a deadline.
 The worker delivers older messages without a deadline and sends no late notice for them.
-The worker skips saved delivery notices unless the recipient of an open group has no staff record.
+The worker skips saved delivery notices unless the recipient has no staff record.
 In that case, the worker sends one notice to the current holder of `MESSAGE_OWNER_NOTICES`.
 The worker records a separate receipt for each saved notice after acceptance.
 For a usual late notice, the worker records the attempt after the send ends.
@@ -137,7 +137,7 @@ If a busy lock or an error stops the send, the worker tries the notice again on 
 The worker continues to retry the original message.
 If the sender has no staff row, the worker saves no attempt and checks again on the next retry.
 
-For an ordinary open message with an ID, the worker checks the complete staff list.
+For an ordinary message with an ID, the worker checks the complete staff list.
 If neither the staff ID nor the current session matches, the worker sends “Recipient has no staff record”.
 The notice starts with the recipient address, the message ID and the instruction to contact the producer.
 The worker includes the first ten words of the message and names the sender.
@@ -146,7 +146,13 @@ If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the n
 If the worker cannot find exactly one holder, it checks again on the next retry.
 The worker records this notice after acceptance. A stop before acceptance permits another attempt.
 The same receipt prevents a second notice when the recipient leaves or returns.
-Reservations, director groups, result messages and incomplete staff lists use the usual late notice.
+A reservation without a delivery receipt also gives this notice for a saved delivery notice or a message without a known sender.
+Its other messages use the usual late notice.
+A pause transfer gives this notice for each late message when a worker checks the group.
+The startup scan skips a group that has only a pause transfer and a saved pause file. That group gives no notice.
+For a reservation or a pause transfer, the notice says that the message has no delivery receipt.
+Director groups, result messages and incomplete staff lists use the usual late notice.
+They give no notice about a saved delivery notice.
 
 When a staff member changes Claude sessions, Staff saves a release request after it commits the change.
 The request names the staff ID and the previous session.
