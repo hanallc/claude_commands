@@ -35,95 +35,61 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
   - New code goes into a new module. A shared file gets only the connection. Source: `unit-rules.md`.
   - A thing that nate sees and that no approved picture shows is a question for workqueue. Source: `brief-bashful.md`.
   - A new record field needs a format release. Report it to workqueue. Do not add it. Source: `split.md`, section 4.
-- **Fresh facts:** Phases 4 to 6 use code that other units have not merged. Before the dispatch of each one, merge main and run `/plan:to_phased_plan` on this file.
+- **Fresh facts:** Phases 5 to 8 use code that other units have not merged. Before the dispatch of each one, merge main and run `/plan:to_phased_plan` on this file.
 
 ## Phases
 
 ### Phase 1 — The workflow page (step 24)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
+`/console/workflow.html` shows the workflows of `config/workflow.conf` as tabs, boxes, a flow chart and one example item that moves step by step. The console menu shows it as Workflows, after Studio.
 
-**Goal:** `/console/workflow.html` shows the five workflows as in the approved picture `7f568467980f`, with each word of the model from `config/workflow.conf`.
-
-**Spec:**
-1. The source of the picture is `/home/natepiano/rust/hanadocs/morty/mockups/work-queue/workflow-2d.html`. Move its layout, style, animation, controls and scenario text into the new page. Do not make a new design.
-2. The page is 2D HTML, CSS and SVG. The mockup loads no library, so the page loads no library. three.js belongs to the older mockup `workflow-flow.html`; do not use that one.
-3. `workflow_page.py` has its own reader of the definition. It does not change `scripts/production/workflow.py`. Use `workflow.read()` for the words of states, marks and types. Read the other keys with `conf.read("workflow")`, inside `conf.one_read_per_file()`. A missing or blank key uses the repository value, as `workflow.read()` does.
-4. These parts come from the definition: the workflow tabs and their order in the file, the item types of each workflow (without the entries with `old=yes`), the steps of each workflow, the state, mark, step, type and button words, and the mark icons.
-5. The scenario text is data in the module. In it, write each word of the model as a placeholder with its fixed name, such as `{buttons.add_to_queue}` or `{states.queued}`. The page fills the placeholders. A sentence that uses a common word, such as "the work continues", has no placeholder.
-6. Each event of a scenario names its actor (`you`, `agent` or `list`), its place, its mark, and where needed the count, the sequence and the stopped lines. The mockup guesses the actor with a regular expression (`who`). Do not keep that guess. Store the actor that the pictures show.
-7. Keep these parts of the mockup: the tabs, the Show row, the moving dashed lines, the white card with the mark above it, the flow chart with one row for each actor that the scenario uses, "moves to", "stays in" and "mark gone", the count of a Plan, the sequence rows of a Plan, the Back, Play and Next buttons, the arrow keys, and the address part `#<workflow>/<scenario>/<step>`.
-8. The page has the fixed dark colors of the picture in each console theme. Below its width of 1400 pixels, the page scrolls sideways. A long word stays inside its flow chart box. With `prefers-reduced-motion`, the lines do not move.
-9. Escape each word of the file for HTML. In the script data, also escape `<`.
-10. The route is one branch in `do_GET` of `serve.py`, for `workflow_page.PAGE_PATH`. It has the same access check and Content-Security-Policy as the Settings route. Each request reads the file again. On a read error, the page answers 503 with one sentence, as the Settings route does.
-11. The console menu has the entry "Workflows" after "Studio", as in the approved picture `49a6df679bb4` (nate, Dec 22): http://100.103.14.30:8765/images/49a6df679bb4/image.png. The page has the shared heading of each console page: the owner name and the New item button.
-12. Add one operation to `Operations.pages` in `proof.py`: "browser: a renamed word shows on the workflow page". It stops the page server, copies the config folder to a writable folder of the box, starts the server with `CONF_DIR` on that folder, opens the page, renames `states.queued.shown`, opens the page again and reads the new word in the box, in the flow chart and in "moves to". Then it starts the server with the first config again. It saves one picture before and one after the rename.
+- `workflow_page.read()` returns a `Definition`. Each request reads the file again. A missing or blank key uses the repository value. A read error gives a 503 answer with one sentence.
+- Each `Scenario` holds `Event` rows. An event stores its actor (`you`, `agent` or `list`), its place and its mark. Model words are placeholders with fixed names, such as `{buttons.add_to_queue}`.
+- The page loads no library and has the same dark colors in each console theme. Below 1400 pixels it scrolls sideways.
+- The address part is `#<workflow>/<scenario>/<step>`. The first step is zero.
+- The page has the shared heading, with the owner and the New item button.
 
 **Files:**
-- `scripts/review_links/workflow_page.py` — new: the reader, the scenarios, the page
-- `scripts/review_links/test_workflow_page.py` — new: tests
-- `scripts/review_links/serve.py` — one route, with the shared owner control
-- `scripts/review_links/page_frame.py` — the page in `OWNER_PAGES`
+- `scripts/review_links/workflow_page.py`, `scripts/review_links/test_workflow_page.py` — the reader, the scenarios, the page and the tests
+- `scripts/review_links/serve.py`, `scripts/review_links/page_frame.py` — the route and the owner page
 - `config/console.conf`, `scripts/review_links/console.py`, `scripts/review_links/lucide/workflow.svg` — the menu entry
-- `scripts/review_links/test_console.py`, `scripts/review_links/test_serve_new_items.py` — one more console page
-- `scripts/list_copy/proof.py` — one operation
-- `scripts/list_copy/inside.py`, `config/list_copy.conf` — the reason of a failed tool; the documents of the new productions
+- `scripts/list_copy/proof.py` — the operation that renames a word and reads it on the page
+- `scripts/list_copy/inside.py` — `failure_detail`, the reason of a failed tool
 - `docs/as-built/review-links.md` — the page and its address
 
-**Workers:** 1 writer + 1 tester — the page is one new module.
-- `impl` — `scripts/review_links/workflow_page.py`, `scripts/review_links/serve.py`, `docs/as-built/review-links.md`
-- `test` — `scripts/review_links/test_workflow_page.py`, `scripts/list_copy/proof.py`: each scenario of the mockup is on the page; a rename of one word of each kind (state, mark, step, type, button, workflow) shows and the old word is gone; a missing key; a word with `<`; the route, its access check and its 503 answer
+**Binds later work:** a tool that fails in the sealed copy gives its own reason through `failure_detail`.
 
-**State:** none
+**Gotchas:** the page server sends a pending message again only at its start. A failed send check in the sealed copy restarts the server.
 
-**Constraints from prior phases:** none
+**Ruled out:** three.js, because only the older mockup uses it; an actor that the page guesses from the text of an event.
 
-**Acceptance gate:** `review_links/test_workflow_page.py` passes, the type check is clean and the affected gate passes. `list_copy.py prove` passes with the new operation. A browser opens the nine views of `7f568467980f` (`code/normal/3`, then the views named in `.review-link-image.json`) at 1500 pixels, and each one agrees with its picture. The page is on main before step 9A of grumpy, or this branch merges main again.
+### Phase 2 — The validation run and its four-part record (step 30a, frame)  · status: done
 
-### Phase 2 — The validation run and its four-part record (step 30a, frame)  · status: todo
+#### As-built
 
-**Depends on:** none
+`list_copy.py validate --report <folder>` runs a fixed list of operations on a fresh sealed copy and writes `report.json`. `list_copy.py compare <approved folder> <new folder>` prints each operation and part that is different, and returns 1 for a difference.
 
-#### Work Order
-
-**Goal:** `list_copy.py validate --report <folder>` runs a fixed list of operations on a fresh sealed copy and writes the same four-part result on each run.
-
-**Spec:**
-1. An operation has a fixed name, the test items that it uses, and one action: a tool command of a scripted role, or a press in the box browser. The operations are data in one table, in their run order.
-2. The script makes its own test roles (one producer, two units) and test items in the copy. Each has a name in the list. A result names a role or an item by that name, never by its number or staff ID. Only test items have a test role as owner.
-3. For each operation, record:
-   1. the changed records: each store file that changed, as the changed fields of the named record;
-   2. the outbox lines that the operation added;
-   3. the work read of each test role: for each item its row of the result table, its place and its reason;
-   4. for each test item that the operation changed, the state, marks, step and buttons that its page shows, each by its fixed name in `config/workflow.conf`; for a page action also the kind of result at once and later: `waits`, `applied` or `error`.
-4. The fixed clock is a stand-in file, `stand_ins/clock/usercustomize.py`. The box adds its folder to `PYTHONPATH` for a validation run only. It moves `time.time` and `datetime.now` of each Python process by one offset, which it reads from a file in `/sealed/work`. The run starts at one fixed time. The script changes the offset to move the clock. A trial on Dec 22 showed that `the_list.now()` follows this stand-in through `scripts/lib/py`. The monotonic clock stays real, so each time limit works. The browser of the box gets the same offset.
-5. In a result, write a time that an operation made as the name of that operation. Write each planned time as its difference from the fixed start.
-6. `list_copy.py compare <approved folder> <new folder>` prints each operation whose result is different, with its part, and ends with 1. The cutover uses it in its step 1.
-7. A part that main cannot give yet has the value `not built`, with the step that brings it. The report counts these. This is a scope note of this plan; Phase 5 removes them.
-8. The report names the revision, the number of operations, each failure and each `not built` part.
-9. The first operations prove the frame: add an item for each type that main has, queue, move, start, deliver and close.
+- `validation_list.OPERATIONS` is the table. An `Operation` holds one `Tool` command of a scripted role or one `Press` in the box browser.
+- The run makes one producer and two units, and its own test items. A result names them, never a number or a staff ID.
+- Each `OperationResult` has four parts: the changed record fields, the new outbox lines, the work read of each role, and what the page of each changed item shows. Page words have their fixed names from `config/workflow.conf`.
+- A part that main cannot give is `NotBuilt(step)`. The report lists it as `not built` with its step. Only a failed operation makes `validate` return 1.
+- A read failure names its part. The other parts and the later operations continue.
+- The clock starts at noon UTC on January 1, 2030. Each operation starts one hour after the last one. `box.set_clock` writes the offset, and `stand_ins/clock/usercustomize.py` applies it to `time.time()` and `datetime.now()` of each Python process. The browser uses the same offset.
 
 **Files:**
-- `scripts/list_copy/validation.py` — new: the run in the box and the record
-- `scripts/list_copy/validation_list.py` — new: the operations, the test roles and the test items
-- `scripts/list_copy/validation_result.py` — new: the result form, its names and the comparison
-- `scripts/list_copy/test_validation.py` — new: tests
-- `scripts/list_copy/stand_ins/clock/usercustomize.py` — new: the clock
-- `scripts/list_copy/box.py` — the clock option
+- `scripts/list_copy/validation.py` — the run in the box and the four parts
+- `scripts/list_copy/validation_list.py` — the roles and the operations
+- `scripts/list_copy/validation_result.py` — the result form, its names and the comparison
+- `scripts/list_copy/stand_ins/clock/usercustomize.py`, `scripts/list_copy/box.py` — the clock
 - `scripts/list_copy/list_copy.py` — the commands `validate` and `compare`
-- `docs/as-built/list-copy.md` — the commands and the clock
+- `scripts/list_copy/test_validation.py` — the tests
+- `docs/as-built/list-copy.md` — the commands, the report and the clock
 
-**Workers:** 2 writers — the result form is separate from the run.
-- `impl` — `validation.py`, `validation_list.py`, `box.py`, the clock, `list_copy.py`, `docs/as-built/list-copy.md`; hub: `list_copy.py`
-- `test` — opens as impl: `validation_result.py`, `test_validation.py`
+**Binds later work:** the forms of `Operation`, `OperationResult` and `NotBuilt`; the comparison ignores the revision.
 
-**State:** only files in the sealed copy and the report folder
-
-**Constraints from prior phases:** none. This phase can run beside Phase 1 on its own branch (workqueue, Dec 22). That branch does not change this plan document or `proof.py`. The validation uses `Page`, `ScriptedRole`, `PageServer` and `box_browser` as they are.
-
-**Acceptance gate:** `list_copy/test_validation.py` passes, the type check is clean and the affected gate passes. Two runs on two fresh copies give equal results. A run with one changed operation makes `compare` name that operation. The real stores have no change, as part 4 of the proof of the seal shows.
+**Gotchas:** monotonic time stays real, so time limits work. A projection repeats its item, so the report gives only its name and a change mark. A failed notice can follow a successful save.
 
 ### Phase 3 — The operations that main has (step 30a, first part)  · status: todo
 
@@ -194,7 +160,96 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Acceptance gate:** `review_links/test_sequence_view.py` and the List page tests pass, the type check is clean and the affected gate passes. A browser picture from a sealed copy, with a long sequence, agrees with `a63419d2475f`. Each Sequence control that stays works in the box browser.
 
-### Phase 5 — The operations of the new model (step 30a, second part)  · status: todo
+### Phase 5 — The move of the proposals (step 14D)  · status: todo
+
+**Depends on:** none in this plan. Outside this plan: the general move tool (`origin/grumpy-p12`) for the start; `record_details` and the new record form of sleepy, and the release of step 14C, for the merge.
+
+#### Work Order
+
+**Goal:** the proposal records move into their List items with one tool run, and each writer uses the item when the route says "moved".
+
+**Spec:**
+1. `/home/natepiano/rust/hanadocs/showrunners/workqueue/proposal-move-contract.md` is the specification. Its tables of destinations, fields, history, old links and writers are the acceptance list.
+2. Add the row `Family.PROPOSALS` to `FAMILY_MOVES` in `family_move.py`. Use the general tool of grumpy. Do not make a second move tool.
+3. The stop makes the map, and the move uses only this map. A record that changes after the map stops the move before the first write. The route changes at the release only.
+4. Each writer in section 6 of the contract finds the item by the old key and writes to `record_details` or to the item. No writer changes a proposal file after the move.
+5. The creation of new records belongs to sleepy. Changes to `serve.py` and `review_actions.py` go to grumpy as text.
+6. The move changes no title, state, type, owner, producer, queue place, mark or updated time. It sends no message.
+7. The proof runs the full move on a fresh sealed copy, stops it at the first item write, at the last item write and at the route change, and restores each time.
+
+**Files:**
+- `scripts/production/family_move.py` — the row for the proposals
+- `scripts/production/proposal_move.py` — new: read, compare, join and save of one proposal
+- `scripts/production/proposal_issue.py` — the writers
+- `scripts/review_links/decision_items.py` — the writers of the List part
+- `scripts/review_links/decision_store.py` — the store of an answer
+- `scripts/style/style_proposals.py` — the style decisions
+- `scripts/production/new_records.py` — the form of the proposal details
+- `scripts/production/the_list.py` — `_record_decision` only
+- `scripts/production/family_move_proof.py` — the connection to the proof of the family
+- `scripts/production/proposal_move_proof.py` — new: the actions of this family on a sealed copy
+- `scripts/production/test_proposal_move.py` — new: tests, one for each writer with the route at "moved"
+- `commands/next.md` — the changed commands
+- `commands/issue.md` — the changed commands
+- `commands/unit/direct.md` — the changed commands
+- `commands/showrunner/proposal.md` — the changed commands
+- `commands/showrunner/nightly.md` — the changed commands
+- `docs/direct/final_gate_commit.md` — the changed commands
+- `docs/style_production.md` — the changed commands
+- `docs/as-built/style-showrunner.md` — the changed commands
+- `docs/as-built/the-list.md` — the move of the proposals
+
+**Workers:** 1 writer + 1 tester — the move and its writers share one record form.
+- `impl` — the tool files and the documents
+- `test` — `test_proposal_move.py` and the changed expectations of the present proposal tests
+
+**State:** on the real List nothing before the live stop. Proofs use a sealed copy.
+
+**Constraints from prior phases:** none from this plan.
+
+**Acceptance gate:** the tests pass, the type check is clean, the affected gate passes, and the proof passes on a sealed copy. An independent review compares the contract with the code. The commit goes to simone before Dec 24, 06:00 +07. The live stop is planned for Dec 24, 14:00 +07.
+
+### Phase 6 — The move of the efficiency lines (step 14E)  · status: todo
+
+**Depends on:** Phase 5. Outside this plan: the release of step 14D for the merge.
+
+#### Work Order
+
+**Goal:** the ledger lines of the nightly review move into their List items, and the nightly review works with List items when the route says "moved".
+
+**Spec:**
+1. `/home/natepiano/rust/hanadocs/showrunners/workqueue/efficiency-move-contract.md` is the specification. Its tables are the acceptance list.
+2. Add the row `Family.EFFICIENCY` to `FAMILY_MOVES`. Use the parts of Phase 5 that fit both families.
+3. The move makes exactly one new item, for line 35. Lines 6, 7 and 34 stay stored, and their old links show the stored line read only.
+4. Each writer in section 6 of the contract uses the item. `candidates.py next` keeps the order of gain. `candidates.py outcome` accepts `L<n>` and the old `E<n>`.
+5. The creation of new records belongs to sleepy. The read-only view of a stored line is in `serve.py`: grumpy gets that change as text.
+6. The proof is the proof of Phase 5 with this family.
+
+**Files:**
+- `scripts/production/family_move.py` — the row for the efficiency lines
+- `scripts/production/efficiency_move.py` — new: read, compare, join and save of one line
+- `scripts/nightly_review/candidates.py` — the writers of the nightly review
+- `scripts/review_links/efficiency_reviews.py` — the review records
+- `scripts/review_links/decision_items.py` — the writers of the List part
+- `scripts/review_links/decision_store.py` — the store of an answer
+- `scripts/review_links/review_page.py` — the two readers of a linked card that expect a ledger position
+- `scripts/production/family_move_proof.py` — the connection to the proof of the family
+- `scripts/production/efficiency_move_proof.py` — new: the actions of this family on a sealed copy
+- `scripts/production/test_efficiency_move.py` — new: tests, one for each writer with the route at "moved"
+- `commands/showrunner/nightly.md` — the changed commands
+- `docs/as-built/the-list.md` — the move of the efficiency lines
+
+**Workers:** 1 writer + 1 tester — as in Phase 5.
+- `impl` — the tool files and the documents
+- `test` — `test_efficiency_move.py` and the changed expectations of the present nightly review tests
+
+**State:** on the real List nothing before the live stop. Proofs use a sealed copy.
+
+**Constraints from prior phases:** Phase 5 sets the form of a family row and of its proof.
+
+**Acceptance gate:** the tests pass, the type check is clean, the affected gate passes, and the proof passes on a sealed copy. An independent review compares the contract with the code. The commit goes to simone before Dec 24, 11:00 +07. The live stop is planned for Dec 24, 19:00 +07.
+
+### Phase 7 — The operations of the new model (step 30a, second part)  · status: todo
 
 **Depends on:** Phase 3. Outside this plan: steps 21B, 22B, 23B, 25 and 26B.
 
@@ -206,16 +261,18 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 1. The copy of a validation run has the model switch on (`list_settings`). The switch is a setting of the copy only.
 2. Add one operation for each row of: the step events (late, repeated, equal time, old count), the readiness table, the result table of the work read, the take and the design take with two takers at once, the "not before" wake, the 11 cases of rule 12, each row of the approval buttons table with both buttons, the counted state table, and the counted states of decision 5.
 3. The operations of Phase 3 run again with the switch on. Part 3 of each result comes from the work read of sneezy.
-4. A repeating role, a restart and a failed send use the tools that `inside.py` has.
+4. A repeating role, a restart and a failed send use the tools that `inside.py` has. A failed send restarts the page server, because the server sends a pending message again only at its start.
+5. Connect the count of the Sequence heading ("14 of 31 closed") to the closed count that the unit happy makes. This is one line in `sequence_view.py`, with one test.
 
 **Files:**
 - `scripts/list_copy/validation_list.py` — the operations
 - `scripts/list_copy/validation.py` — the switch, the work read
 - `scripts/list_copy/test_validation.py` — the coverage
+- `scripts/review_links/sequence_view.py`, `scripts/review_links/test_sequence_view.py` — the closed count
 
 **Workers:** 1 writer + 1 tester — the operations are one table.
-- `impl` — `validation_list.py`, `validation.py`
-- `test` — `test_validation.py`
+- `impl` — `validation_list.py`, `validation.py`, `sequence_view.py`
+- `test` — `test_validation.py`, `test_sequence_view.py`
 
 **State:** only files in the sealed copy and the report folder
 
@@ -223,9 +280,9 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Acceptance gate:** `list_copy/test_validation.py` passes, the type check is clean and the affected gate passes. The report has no `not built` entry. Two runs give equal results.
 
-### Phase 6 — The report for nate (step 30, parts b to e)  · status: todo
+### Phase 8 — The report for nate (step 30, parts b to e)  · status: todo
 
-**Depends on:** Phase 5. Outside this plan: steps 17, 27B, 28B and 29, and the result of step 29a.
+**Depends on:** Phase 7. Outside this plan: steps 17, 27B, 28B and 29, and the result of step 29a.
 
 #### Work Order
 

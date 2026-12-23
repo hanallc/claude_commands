@@ -1139,7 +1139,7 @@ class MemoryHoverTests(unittest.TestCase):
     def test_priority_tooltips_color_each_name_before_joining(self) -> None:
         entries = [{"unit": name} for name in ("builder", "helper", "<unknown>")]
         # One bump line for a unit entry and one for a run entry.
-        lines = ['builder (natemerge: "natemerge can bump at will")',
+        lines = ['builder (natemerge: "nate asked: bump this run.")',
                  'helper · nextest (one run) (nate (plain shell): "typed by nate in a plain shell")']
         data = {"unmatched_priority_entries": entries, "unmatched_priority_lines": lines,
                 "walk": [{"name": "Compile", "priority_entries": entries, "priority_lines": lines, "queued": True}]}
