@@ -200,9 +200,11 @@ class MovedSubmissionTests(ReviewLinksServerFixture):
         planned = family_move.PlannedRecord(key=key, path=str(saved.path), digest="", item=row.item.id,
                                             open=True, group="history")
         plan = family_move.Plan(family, row.keeper, (planned,))
+        original = saved.path.read_bytes()
         family_move.write_plan(plan)
         family_move.missing_words(plan)[row.item.id].save()
         list_settings.write_routes(list_records.folder(row.keeper), {family: list_settings.Route.MOVED})
+        self.assertEqual(saved.path.read_bytes(), original)
         with review_submissions.submission_for_delivery(saved.address) as located:
             assert isinstance(located, review_submissions.LocatedSubmission)
             self.assertTrue(located.saved().awaiting_reply)
