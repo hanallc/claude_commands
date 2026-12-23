@@ -98,7 +98,7 @@ Stored references keep the staff id and resolve current staff facts when used.
 ## Test-role routes
 
 `is_test_kind` in `scripts/production/development_roles.py` checks the stored staff kind.
-Live rows use the legacy route.
+Live and test members use the same claim and recovery path for account moves.
 
 A new child takes its test status from its parent's stored kind.
 A test producer can start a root showrunner with `add_showrunner.py --production NAME --doc PATH`.
@@ -128,7 +128,9 @@ The `i1716-` prefix selects the test kind for a new producer without a parent.
 | `scripts/message/send.py` | `_submit_codex_pane`, `_submit_codex_batch_pane`, `_save_transport_proof`, `_release_codex_pane_claim` | Save transport proof and classify a released claim by its staff reservation. |
 | `scripts/message/notifier.sh` | `cmd_new`, `instance_tick`, `cmd_tick` | Store the test role and read its recorded owner at fire time. Start notice recovery for a pending live or test document job. |
 | `scripts/production/broadcast.py` | `_recorded_test_recipient`, `_broadcast`, `_orchestrate`, `_remote_broadcast`, `_retry_delivery_id`, `main` | Use a delivery ID for recorded test recipients. Share it with the peer for a selected test recipient or a retry. |
-| `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Use the recorded owner to recover a test unit. |
+| `scripts/accounts/accounts.py` | `_member_pin_command`, `move`, `quota_recovery_target` | Use the staff kind to select permitted accounts. Limit test pin expiry to test members. |
+| `scripts/accounts/moves.py` | `move_member`, `development_move_member` | Read local staff on the authority. Identify test members for test routes, paused profile publication and test pin expiry. |
+| `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Check the recorded owner. Match the native claim to the pending request for a live or test unit. |
 | `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `_watch_pass` | Track test stalls by the recorded owner generation. Skip live Codex panes before unit lookup. |
 | `scripts/herdr/turn_end.py` | `_native_sender`, `_document_job_turn` | Check recorded sender evidence and the native owner of a live or test document job. |
 
