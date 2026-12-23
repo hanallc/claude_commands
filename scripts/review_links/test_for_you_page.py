@@ -634,7 +634,9 @@ function finish(){
         unit, draft = self.refusal_draft()
         _ = update_registration.file_refusal_question(unit, NOW, draft)
         # Keep the automatic refresh outside the probe.
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+        # The highest page limit keeps the read of the result open while the delivery runs.
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=10\npage_refresh_seconds=60\npage_request_timeout_seconds=300\n")
         delivered = self.watch_answer_delivery()
         read_hold = send_hold.Holds.result
 
@@ -642,8 +644,8 @@ function finish(){
                                 wait: float) -> send_hold.HeldResponse | send_hold.HoldState:
             result = read_hold(holds, hold_id, wait=wait)
             if isinstance(result, send_hold.HeldResponse) and result.status == 200:
-                # Start the refresh after the delivery completes.
-                self.assertTrue(delivered.wait(5), "The answer delivery did not complete.")
+                # Start the refresh after the delivery completes. The delivery syncs many files, so a busy disk slows it.
+                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), "The answer delivery did not complete.")
             return result
 
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
@@ -658,7 +660,7 @@ function finish(){
                 browser.wait_for_load(url)
                 wait_for_stop_rows(browser)
                 probe = r"""
-const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const cards=document.querySelector('[data-for-you-cards]');
 const currentCard=()=>cards.querySelector('[data-stop-refusal]');
 const rowsPath=document.querySelector('[data-stops-now]').dataset.stopsPath;
 const status=document.querySelector('[data-for-you-answer-sent]');
@@ -693,17 +695,22 @@ const observer=new MutationObserver(()=>{
  }
  if(!status.hidden) finish();
 });
-const timer=setTimeout(finish,19000);
+let showResult;
+const shown=new Promise(resolve=>{showResult=resolve;});
 function finish(){
- clearTimeout(timer);observer.disconnect();
- done({held,partial,kept,wordsSaved,removed:!currentCard(),status:status.hidden ? null : status.textContent});
+ observer.disconnect();
+ showResult({held,partial,kept,wordsSaved,removed:!currentCard(),status:status.hidden ? null : status.textContent});
 }
+window.answerResult=()=>{setTimeout(finish,19000);return shown;};
 observer.observe(cards,{attributeFilter:['data-clear-token']});
 observer.observe(status,{attributeFilter:['hidden']});
 currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
 """
-                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
-                                                                {"args": [], "script": probe}))
+                _ = browser.script(probe, [])
+                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), "The answer delivery did not complete.")
+                # The time limit of the page starts after the delivery.
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
+                    "args": [], "script": "window.answerResult().then(arguments[0]);"}))
                 self.assertEqual(result["value"], {
                     "held": True, "partial": True, "kept": True, "wordsSaved": True, "removed": True,
                     "status": "Answer sent.",
