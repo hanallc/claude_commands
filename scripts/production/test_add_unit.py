@@ -7,7 +7,7 @@ from scripts.production.staff_test_support import (
     ClaudeBackendFixture, StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_runtime_id, unit_membership,
 )
 
-from scripts.lib import build_folders, names
+from scripts.lib import build_folders, models_registry, names
 from scripts.lib.groups_file_test_support import fixture_groups_file
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_names import fixture_names
@@ -211,6 +211,13 @@ class NativeClaudeUnitTests(StaffTestCase):
                     for path in (old, newest):
                         _ = compressed_copy(path)
                 self.assertEqual(add_unit.transcript_model(native), "saved-model")
+
+    def test_codex_director_starts_without_the_daemon(self) -> None:
+        settings = models_registry.LaunchSettings("codex", "gpt-test", "medium", "")
+        for resume in ("", fixture_runtime_id("director")):
+            with self.subTest(resume=resume):
+                arguments = add_unit.codex_director_arguments(settings, self.root, resume, {})
+                self.assertEqual(arguments.count("--no-daemon"), 1)
 
     def test_resume_uses_the_renamed_native_owner_for_arguments_and_tab(self) -> None:
         document = self.production("demo")
@@ -570,6 +577,21 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(prompts, ["/unit:direct docs/plans/given.md"])
         self.assert_staff_folder("alpha", self.unit_tree("alpha"))
         self.assertEqual(stub.read_bytes(), source)
+
+    def test_launch_keeps_an_outside_plan_off_the_merge_branch(self) -> None:
+        plan = self.root / "outside.md"
+        refused = self.cli("alpha", str(plan))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(str(plan), refused.stderr)
+        _ = plan.write_bytes(self.plan.read_bytes())
+        refused = self.cli("alpha", os.path.relpath(plan, self.checkout))
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("inside the production checkout", refused.stderr)
+        _ = self.successful("alpha", str(plan))
+        saved = unit_config.read(self.unit_tree("alpha"))
+        assert isinstance(saved, unit_config.UnitConfig)
+        self.assertEqual(saved.plan, unit_config.PlanFile(plan))
+        self.assertIn(f"/unit:direct {plan}", self.opening_prompt())
 
     def test_name_only_uses_the_plan_in_unit_config(self) -> None:
         worktree = self.unit_tree("alpha")
@@ -1282,7 +1304,7 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(UUID(arguments[1]).version, 4)
         self.assertNotIn("--resume", arguments)
         self.assertEqual(arguments,
-            ["--session-id", arguments[1], "--model", "opus", "--effort", "xhigh", "--remote-control", "alpha", "-n", "alpha", "--settings", '{"disableAgentView": true}'])
+            ["--session-id", arguments[1], "--model", "opus", "--effort", "xhigh", "-n", "alpha", "--remote-control", "alpha", "--settings", '{"disableAgentView": true}'])
         self.assertEqual(self.opening_prompt(), "/unit:direct docs/plans/given.md")
         self.assertEqual(len([row for row in self.herdr_calls() if row[2:4] == ["agent", "prompt"]]), 1)
         # Adding a unit registers nothing: the showrunner's update timer already names the doc.
@@ -1292,13 +1314,23 @@ class AddUnitLaunchTests(AddUnitTestCase):
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
         self.assertIn("alpha started: herdr session attach agents, workspace build-followups, tab alpha", result.stdout)
 
-    def test_code_mode_starts_without_remote_control_and_marks_the_staff_row(self) -> None:
+    def test_code_mode_starts_with_remote_control_and_marks_the_staff_row(self) -> None:
         with patch.object(add_unit, "wait_for_remote_control") as waited:
             _ = self.successful("alpha", "docs/plans/given.md", "--code-mode")
-        waited.assert_not_called()
+        waited.assert_called_once()
         arguments = self.agent_arguments()
-        self.assertNotIn("--remote-control", arguments)
-        self.assertEqual(arguments[arguments.index("-n"):], ["-n", "alpha", "--settings", '{"disableAgentView": true}'])
+        self.assertEqual(arguments[arguments.index("-n"):], ["-n", "alpha", "--remote-control", "alpha", "--settings", '{"disableAgentView": true}'])
+        self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
+        self.assertEqual(row.code_mode, staff.CodeMode())
+
+    def test_the_unit_setting_starts_a_new_session_in_code_mode(self) -> None:
+        _ = write_registry(self.agent_config, {"code_mode": {"unit": "true"}}, update=True)
+        with patch.object(add_unit, "wait_for_remote_control") as waited:
+            _ = self.successful("alpha", "docs/plans/given.md")
+        waited.assert_called_once()
+        self.assertIn("--remote-control", self.agent_arguments())
         self.assertEqual(self.pane_environment()["CLAUDE_CODE_EXPERIMENTAL_CODE_MODE"], "1")
         with patch.dict(os.environ, self.env):
             row = next(row for row in staff.find(kind="unit") if row.name == "alpha")
@@ -1393,7 +1425,10 @@ class AddUnitLaunchTests(AddUnitTestCase):
     def test_brief_commits_stub_with_verbatim_words_and_approval_prompt(self) -> None:
         self.pin_launch_clock()
         words = "Investigate the slow build.\nKeep the user's exact wording."
+        base = self.git("rev-parse", "build-followups")
         result = self.successful("alpha", words)
+        self.assertEqual(self.git("rev-parse", "build-followups^"), base)
+        self.assertEqual(self.git("rev-parse", "build-followups", cwd=self.origin), base)
         stub = self.checkout / "docs/plans/build-followups-alpha.md"
         self.assertTrue(stub.exists())
         content = stub.read_text()

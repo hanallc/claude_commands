@@ -37,13 +37,11 @@ from scripts.production.issues import Issue, PROPOSAL_TAG, source_paths
 from scripts.production.proposal_issue import DeclinedDecision, InProgress, decision_answer, proposal_progress
 from scripts.production.proposal_issue import REVIEW_MARK_FIELD, review_log, review_mark
 from scripts.production.production_doc import production_field, Refusal
-from scripts.for_you.action import ActionStore
 from scripts.review_links.question_path import NoLaterTime as NoLaterTime
 from scripts.review_links import question_path, efficiency_reviews, new_item_dialog, review_events, review_later, review_submissions
 from scripts.review_links import refusal_answer_index, reply_proofs, review_save_bug
 from scripts.review_links.efficiency_reviews import EFFICIENCY_LINE, split_efficiency_line as split_efficiency_line
 from scripts.review_links.review_keys import split_row_key
-from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links.review_events import ReviewLog as ReviewLog, ReviewMark
 from scripts.review_links.validation_log import (
     LegacyValidationLog as LegacyValidationLog, ValidationLogStart as ValidationLogStart,
@@ -330,7 +328,6 @@ class ReviewType(StrEnum):
     EFFICIENCY = 'efficiency'
     BUG = 'bug'
     RESPONSE = 'response'
-    FOR_YOU = 'for-you'
 
 
 class ReviewState(StrEnum):
@@ -340,7 +337,7 @@ class ReviewState(StrEnum):
     DONE = 'Done'
 
 
-REVIEW_TYPES = tuple(kind for kind in ReviewType if kind != ReviewType.FOR_YOU)
+REVIEW_TYPES = tuple(ReviewType)
 QUESTION_TYPES = (ReviewType.QUESTION, ReviewType.RESPONSE)
 INVESTIGATION_TYPES = (ReviewType.INVESTIGATION, ReviewType.BUG)
 REVIEW_STATES = tuple(ReviewState)
@@ -480,6 +477,7 @@ class ColdQuestionSource:
     path: Path
     revision: record_store.FileStamp
     unowned: bool
+    origin: new_item_dialog.SubmissionOrigin
 
 
 @dataclass(frozen=True)
@@ -498,14 +496,8 @@ class EfficiencySource:
     line: str
 
 
-@dataclass(frozen=True)
-class ForYouSource:
-    row: ForYouRow
-    reread: Callable[[str, ForYouRow, staff.StaffSnapshot], ReviewItem] = field(compare=False, repr=False)
-
-
 type ReviewSource = (ChangeSource | QuestionSource | UnownedQuestionSource | InvestigationSource
-                     | ProposalSource | ProposalLedgerSource | EfficiencySource | ForYouSource | ColdQuestionSource)
+                     | ProposalSource | ProposalLedgerSource | EfficiencySource | ColdQuestionSource)
 
 
 class AnswerTimeFromLog(StrEnum):
@@ -645,14 +637,14 @@ def source_path(item: ReviewItem) -> Path:
     source = item.source
     if isinstance(source, (ProposalSource, QuestionSource, UnownedQuestionSource)):
         return source.record.path
-    if isinstance(source, ForYouSource):
-        return ActionStore().folder
     return source.path
 
 
 def submission_origin(item: ReviewItem) -> new_item_dialog.SubmissionOrigin:
-    """Read the origin from the retained native record."""
+    """Read the submission origin without loading a cold question."""
     source = item.source
+    if isinstance(source, ColdQuestionSource):
+        return source.origin
     if isinstance(source, (QuestionSource, UnownedQuestionSource, ProposalSource, InvestigationSource)):
         return review_submissions.native_origin(source.record)
     return new_item_dialog.NoReviewSubmission()
@@ -661,7 +653,7 @@ def submission_origin(item: ReviewItem) -> new_item_dialog.SubmissionOrigin:
 def track_reply_proof(sources: ReviewSourceStamps, origin: new_item_dialog.SubmissionOrigin, number: str) -> None:
     """Track the exact proof path before reading it."""
     if isinstance(origin, new_item_dialog.ReviewSubmission):
-        sources.append(reply_proofs.path_for(origin.proof_identity(number)))
+        sources.append(record_store.view_store_path(reply_proofs.path_for(origin.proof_identity(number))))
 
 
 @dataclass(frozen=True)
@@ -1353,7 +1345,7 @@ def question_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 continue
             index_owner(owner.id, doc)
         if include_unowned:
-            with guard_source(state_root() / "review-folders", sources, stage='question stores'):
+            with guard_source(record_store.list_root() / "review-folders", sources, stage='question stores'):
                 registered = record_store.store_owners(record_store.RecordKind.QUESTION, members,
                                                        strict=sources is not None, sources=sources)
                 for identity, member in registered.items():
@@ -1423,9 +1415,12 @@ def _cold_question(item: ReviewItem, stamps: Mapping[Path, record_store.FileStam
     if (item.state is ReviewState.DONE and isinstance(source, (QuestionSource, UnownedQuestionSource))
             and not question_moved(item) and (revision := stamps.get(source.record.path)) is not None
             and revision != record_store.MISSING_STAMP):
+        details = source.record.item.get("review_submission")
+        origin = new_item_dialog.read_submission(details) if details else new_item_dialog.NoReviewSubmission()
         return replace(item, title='', text='', log=(), response=None, followup_log_copies=(),
                        body_answer_events=frozenset(),
-                       source=ColdQuestionSource(source.record.path, revision, isinstance(source, UnownedQuestionSource)))
+                       source=ColdQuestionSource(source.record.path, revision,
+                                                 isinstance(source, UnownedQuestionSource), origin))
     return item
 
 
@@ -1454,9 +1449,10 @@ class QuestionQueueProjection:
     zone: ZoneInfo
     records: tuple[ReviewItem, ...]
     sources: QuestionQueueSources
+    view: record_store.ListView = field(default_factory=record_store.list_view)
 
     def applies(self, members: staff.StaffSnapshot, zone: ZoneInfo) -> bool:
-        return self.members == members and self.zone == zone and not self.sources.notices
+        return self.view == record_store.list_view() and self.members == members and self.zone == zone and not self.sources.notices
 
     def current(self, members: staff.StaffSnapshot, zone: ZoneInfo) -> bool:
         if not self.applies(members, zone):
@@ -1560,7 +1556,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                         linked_ids: Mapping[staff.StaffId, set[str]] | None = None
                         ) -> list[ReviewItem]:
     zone = zone or user_zone()
-    root = investigation.state_root()
+    root = record_store.list_root()
     selected = owners
     with guard_source(root, sources, stage='investigation root'):
         if isinstance(selection, ExactReviewRecord):
@@ -1570,7 +1566,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                                                               strict=sources is not None, sources=sources)))
     found: list[ReviewItem] = []
     for identity in selected:
-        folder = investigation.folder(identity)
+        folder = record_store.view_store_path(investigation.folder(identity))
         with guard_source(folder, sources, stage='investigation folder'):
             if isinstance(selection, ExactReviewRecord):
                 paths = (selection.path,)
@@ -1617,7 +1613,7 @@ def investigation_items(members: staff.StaffSnapshot, *, owners: tuple[staff.Sta
                                         and (encoded := header.get('review_submission')) is not None):
                                     proof = new_item_dialog.saved_submission_proof_identity(encoded.text, number)
                                     if proof is not None:
-                                        sources.append(reply_proofs.path_for(proof))
+                                        sources.append(record_store.view_store_path(reply_proofs.path_for(proof)))
                                 content = record_store.RecordText(fields, issue_store.read_numbered_body(stream))
                             except (ValueError, KeyError) as error:
                                 raise list_destination.InvestigationError(f'{path}: {error}') from error
@@ -1673,7 +1669,7 @@ def pending_list_move(item: ReviewItem) -> investigation.ListFilingMode | invest
 
 
 def can_move_wait(item: ReviewItem) -> bool:
-    return (item.type != ReviewType.FOR_YOU and item.state in (ReviewState.WAITING, ReviewState.VALIDATING)
+    return (item.state in (ReviewState.WAITING, ReviewState.VALIDATING)
             and not on_list(item) and pending_list_move(item) is investigation.NoListMove.ABSENT)
 
 
@@ -1834,7 +1830,7 @@ investigation_record_key = investigation.investigation_record_key
 
 
 def proposal_record_key(path: Path) -> str:
-    return f"proposal/{path}"
+    return f"proposal/{record_store.live_list_folder(path)}"
 
 
 def submission_review_key(saved: review_submissions.SavedSubmission) -> str:
@@ -1941,7 +1937,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
             if member is not None and (local_doc := record_store.local_document(member)) is not None:
                 scopes[local_doc] = member.id
     if include_registered:
-        with guard_source(state_root() / "review-folders", sources, stage='proposal folders'):
+        with guard_source(record_store.list_root() / "review-folders", sources, stage='proposal folders'):
             if exact:
                 registered: dict[staff.StaffId, staff.StaffRow | None] = {row.id: row for row in members.rows}
                 _ = registered.setdefault(selection.owner, None)
@@ -1961,7 +1957,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
         folders: dict[Path, list[Path | staff.StaffId]] = {}
         for scope, owner in scopes.items():
             if exact:
-                if selection.key == 'proposal/'+str(selection.path):
+                if selection.key == proposal_record_key(selection.path):
                     paths_by_scope.setdefault(selection.path, []).append(scope)
                 continue
             member = members.by_id(owner)
@@ -1995,7 +1991,12 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
     references: dict[Path | staff.StaffId, dict[str, set[Path]]] = {scope:{} for scope in scopes}
     selected_issues: dict[Path | staff.StaffId, list[Issue]] = {scope:[] for scope in scopes}
 
+    linked_issues: list[Issue] = []
+
     def add_issue(issue: Issue, candidates: Iterable[Path | staff.StaffId]) -> None:
+        if (isinstance(selection, ReviewRecordPaths) and selection.includes(issue.path)
+                and issue.value('record_type') != 'question'):
+            linked_issues.append(issue)
         sent = isinstance(sent_proposal_origin(issue, sources), new_item_dialog.ReviewSubmission)
         if not sent and not is_open_proposal(issue):
             return
@@ -2041,7 +2042,7 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                 source_loaded(sources, issue.path)
                 if item.state in states:
                     found[item.key] = item
-        if not isinstance(scope, Path) or exact and (owner != selection.owner or selection.key == 'proposal/'+str(selection.path)):
+        if not isinstance(scope, Path) or exact and (owner != selection.owner or selection.key == proposal_record_key(selection.path)):
             continue
         ledgers: list[Path] = []
         with guard_source(scope, sources, stage='proposal scope'):
@@ -2058,6 +2059,15 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                         source_loaded(sources, path, row.proposal)
                         if ReviewState.OPEN in states and selection.includes(path, item.key) and item.key not in found:
                             found[item.key] = item
+    for issue in linked_issues:
+        # A List link needs the status after the author leaves the staff and after the proposal closes.
+        if proposal_record_key(issue.path) in found:
+            continue
+        with guard_record(issue.path, sources) as readable:
+            if readable and proposal_state(issue) in states:
+                item = issue_item(issue, proposal_issue.proposal_owner(issue, members=members), members, zone=zone, sources=sources)
+                source_loaded(sources, issue.path)
+                found[item.key] = item
     if owner_options is not None:
         for item in found.values():
             owner_options[item.owner] = owner_name(item.owner, members)
@@ -2241,10 +2251,33 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
     """Resolve a reply key without reading unrelated record bodies or queue state."""
     zone = user_zone()
     kind, _, value = key.partition('/')
-    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QI][1-9][0-9]*)', key)
+    if key.startswith("submission/question/"):
+        try:
+            if key.count("/") == 2:
+                request = new_item_dialog.read_request_id(key.rsplit("/", 1)[1])
+                question = new_item_dialog.SubmissionKind.QUESTION
+                recipient = new_item_dialog.request_recipient(question, request)
+                address = review_submissions.SubmissionAddress(question, recipient, request)
+                with review_submissions.submission_for_delivery(address) as native:
+                    if isinstance(native, review_submissions.LocatedSubmission):
+                        return submission_item(native.saved(), members)
+            else:
+                scoped = new_item_dialog.read_submission_key(key)
+                with review_submissions.scoped_submission(scoped, members=members) as located:
+                    return submission_item(located.saved(), members)
+        except record_store.SubmissionError as error:
+            raise ReviewRecordMissing(str(error)) from error
+        raise ReviewRecordMissing("The sent question does not exist.")
+    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QIL][1-9][0-9]*)', key)
     if shown_id is not None:
         shown_owner, number = shown_id.groups()
         owner_id = next((row.id for row in members.rows if row.name == shown_owner), staff.StaffId(shown_owner))
+        if number.startswith('L'):
+            for path in update_registration.list_question_paths(owner_id):
+                if path.stem == number and update_registration.question_number_at(path) == number:
+                    question = update_registration.read_question_record(path, owner_id)
+                    return question_item(question, members, zone=zone)
+            raise ReviewRecordMissing('The Review item does not exist.')
         kind = 'question' if number.startswith('Q') else 'investigation'
         value = f'{owner_id}/{number}'
     selected: list[ReviewItem] = []
@@ -2312,8 +2345,6 @@ def read_current(root: Path, item: ReviewItem, members: staff.StaffSnapshot, *,
                  include_filed: bool = False, sources: list[Path] | None = None) -> ReviewItem:
     """Reread the exact record. Use the snapshot owner for an Efficiency ledger."""
     source = item.source
-    if isinstance(source, ForYouSource):
-        return source.reread(item.key, source.row, members)
     prerequisite = Path(item.queue_after) if isinstance(source, ProposalSource) and item.queue_after else None
     selection = ExactReviewRecord(source_path(item), item.key, item.owner, prerequisite)
     zone = user_zone()
@@ -2557,10 +2588,11 @@ def with_later(items: list[ReviewItem], sources: list[Path] | None = None, *,
             raise error
 
     times: dict[str, datetime] = {}
-    with guard_source(review_later.path(), sources, reports_load=True):
+    later = record_store.view_store_path(review_later.path())
+    with guard_source(later, sources, reports_load=True):
         times = review_later.times(sources, zone=zone, skipped=skip_time if sources is not None else None)
         for key in times:
-            source_loaded(sources, review_later.path(), key)
+            source_loaded(sources, later, key)
     return [replace(item, times=replace(item.times, later=times.get(item.key, item.times.later)))
             if item.state != ReviewState.VALIDATING and item.key in times else item
             for item in items if item.key not in invalid or item.state == ReviewState.VALIDATING]

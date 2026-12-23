@@ -52,7 +52,7 @@ from scripts.whoami import run_out
 from scripts.whoami import account
 from scripts.whoami import agent_accounts
 from scripts.whoami import agent_notes
-from scripts.whoami import usage_store
+from scripts.whoami import usage_store, weekly_windows
 from scripts.whoami import quota_alert
 
 local_staff_snapshot = staff.local_snapshot
@@ -262,6 +262,7 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.enterContext(patch.object(refusal_watch, "datetime", WatchTime))
         # Readings are stored at NOW; status re-reads a login live once its reading is older than STALE_AFTER.
         _ = self.enterContext(patch.object(accounts, "datetime", WatchTime))
+        _ = self.enterContext(patch.object(weekly_windows, "datetime", WatchTime))
         _ = self.enterContext(patch.object(accounts, "session_started_at", return_value=NOW - timedelta(minutes=1)))
         _ = self.enterContext(patch.object(sessions, "live_sessions",
             side_effect=lambda: self.running_registry_records(self.read_session_registry())))
@@ -677,6 +678,56 @@ class RefusalWatchTests(unittest.TestCase):
         self.assertIn("units 1 → claude2 due, claude2 has no fresh reading since 04:05", lines)
         self.assertNotIn("by hand", "\n".join(lines))
         self.assertEqual(accounts.login_renewal_attempts()["claude2"].result, accounts.LoginProbeRefused(detail))
+
+    def test_weekly_reset_allows_one_early_login_probe_after_a_refusal(self) -> None:
+        refused = NOW - timedelta(minutes=50)
+        self.reading("main@example.invalid", 0, at=refused, reset=NOW)
+        usage_store.save([agent_accounts.Report("Claude", email="main@example.invalid",
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], refused)
+        held = usage_store.load()["main@example.invalid"]
+        assert "weekly" in held
+        self.assertEqual(held["weekly"]["resets"], NOW.isoformat())
+        result = accounts.LoginProbeRefused("no weekly usage left")
+        accounts.save_login_renewal_attempt("claude2", accounts.LoginRenewalAttempt(refused, result))
+        with patch.object(accounts, "renew_login", return_value=result) as probe:
+            for minutes, count in ((-1, 0), (1, 1), (2, 1), (60, 1), (61, 2)):
+                with self.subTest(minutes=minutes):
+                    _ = refusal_watch.renew_expired_logins(NOW + timedelta(minutes=minutes), False)
+                    self.assertEqual(probe.call_count, count)
+                    if minutes < 0:
+                        before = usage_store.load()["main@example.invalid"]
+                        assert "weekly" in before
+                        self.assertEqual(before["weekly"]["left"], 0)
+
+    def test_first_pass_after_weekly_reset_renews_and_saves_full_usage(self) -> None:
+        login = "main@example.invalid"
+        refused = NOW - timedelta(minutes=50)
+        self.reading(login, 0, at=refused, reset=NOW)
+        usage_store.save([agent_accounts.Report("Claude", email=login,
+            usage_read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)], refused)
+        detail = (b"accounts: claude2 has credit use off and no weekly usage left. "
+                  b"Weekly usage resets at 2026-10-14 12:00 +0000.")
+        report = agent_accounts.Report("Claude", email=login, usage_read_outcome=agent_accounts.UsageReadOutcome.OK,
+            quotas=[agent_accounts.Quota("Weekly", 0, NOW + timedelta(days=7))])
+        with (patch.object(subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 2, b"", detail), subprocess.CompletedProcess([], 0, b"", b"")]) as probe,
+              patch.object(agent_accounts, "claude_live", return_value=report) as read):
+            WatchTime.at = refused
+            self.assertEqual(refusal_watch.renew_expired_logins(refused, False),
+                             [f"claude2 login probe refused: {detail.decode('ascii')}"])
+            probe.assert_called_once()
+            WatchTime.at = NOW - timedelta(minutes=1)
+            self.assertEqual(refusal_watch.renew_expired_logins(WatchTime.at, False), [])
+            probe.assert_called_once()
+            read.assert_not_called()
+            WatchTime.at = NOW + timedelta(minutes=1)
+            self.assertEqual(refusal_watch.renew_expired_logins(WatchTime.at, False), ["claude2 login renewed"])
+            self.assertEqual(probe.call_count, 2)
+            read.assert_called_once()
+        saved = usage_store.load()[login]
+        assert "weekly" in saved
+        self.assertEqual(saved["weekly"]["left"], 100)
+        self.assertEqual(saved["weekly"]["at"], WatchTime.at.isoformat())
 
     def test_expired_login_dry_run_and_fresh_account_do_not_probe(self) -> None:
         self.expired_login()
@@ -5115,7 +5166,8 @@ class RefusalWatchTests(unittest.TestCase):
         _ = self.owner(member.current_session, host="unit")
         self.live[-1]["name"] = "owner unit"
         output, error = io.StringIO(), io.StringIO()
-        with redirect_stdout(output), redirect_stderr(error):
+        with (patch.object(accounts, "_local_codex_processes", return_value={}),
+              redirect_stdout(output), redirect_stderr(error)):
             code = accounts.main(["--detail"])
         self.assertEqual((code, error.getvalue()), (0, ""))
         line = next(line for line in output.getvalue().splitlines() if "owner unit" in line)

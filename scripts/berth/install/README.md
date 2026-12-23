@@ -26,9 +26,29 @@ It gives the payload to `cargo-berth hook post-tool-use`, with the worker's work
 cargo-berth compares the worktree with its saved fingerprint, so a command that changed no file claims nothing.
 cargo-berth widens or claims a changed path itself.
 When the response sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
+A stop only for an overlap with another worktree is a notice, and the worker continues.
+That notice has the report of cargo-berth first. The hook then checks each changed path again and adds the result.
+A stop with a cause that the hook does not know stays a stop.
 Any other response goes to the worker as context.
-When the response has no `berth.stop` (an older cargo-berth, or no response), the hook runs the earlier check.
+When cargo-berth exits 0 and prints nothing, the hook claims nothing for a read.
+The earlier check gets each new changed path and applies the refusals that need no claim.
+The hook reads `cargo-berth board`. A path that only another worktree holds is an overlap: the hook names it in a notice and asks no check.
+Only two kinds of path go to `cargo-berth check`.
+The first kind is a path that this worktree and another worktree hold.
+The second kind is a path that this worktree released and then wrote again; the check claims it.
+A plain, a kept (`--keep-work`) and an abandoned release all count.
+The hook records the content of a released path, so a `touch` or a `chmod` that Git does not record makes no claim.
+The first check of a Codex session has no recorded content, so there the change time decides.
+For each overlap, the hook records no claim and no order, and it does not stop the worker. It names the paths and the holders, and the next command checks these paths again.
+The hook ends its steps after 25 seconds, before Codex ends it. It clears its record of the checked paths, so the next command checks each path again.
+After a fault in its check, it does the same and names the fault. The worker gets the answer of cargo-berth in each case, and a stop stays a stop.
+When the board is not readable, each new changed path goes to `cargo-berth check`.
+When the response has no `berth.stop` (an older cargo-berth, a failed call or output that is not readable), the hook runs the earlier check.
 That check gives the changed paths from `git status` to `berth_edit_check.check_edit`, and a refusal stops the turn.
+The hook runs in a director session and in each unit worker pane; a worker pane has `CARGO_BERTH_SESSION_ID` and no `CLAUDE_CODE_SESSION_ID`.
+
+Known gap: Codex sends no `PostToolUse` after a shell command that fails (Codex 0.179 `core/src/tools/registry.rs`, the post-hook payload needs a successful result).
+A change that such a command leaves in the worktree is found at the next successful command, because both checks read the worktree, not the command.
 `scripts/hooks/codex_hooks.py install` registers and trusts it as a Codex `PostToolUse` hook on `Bash`.
 
 Each wrapper checks for `cargo-berth` on PATH.
@@ -50,7 +70,8 @@ The command builds `cargo-berth`, installs it in
 `${CARGO_HOME:-$HOME/.cargo}/bin`, and restores the preceding engine if
 publication fails.
 
-As its last step, the command runs the installed-hook check, `scripts.berth.tests.check_installed_hooks` (4 tests), from the checkout root.
+As its last step, the command runs the installed-hook check, `scripts.berth.tests.check_installed_hooks` (5 tests), from the checkout root.
+The check gets its own test folder in `/tmp`, so the command also works in a detached run and in an agent session.
 The output shows each failed test.
 A failed check makes the command exit 1. The new engine stays installed.
 ## Registration

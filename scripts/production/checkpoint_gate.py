@@ -1,4 +1,4 @@
-"""Run checkpoint tests and record and deliver bump gate results."""
+"""Run checkpoint tests and record and deliver after-merge gate results."""
 from __future__ import annotations
 
 import fcntl
@@ -25,7 +25,8 @@ from typing import Literal, NamedTuple, NotRequired, Protocol, TypedDict, cast, 
 
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
 from scripts.build_queue import placement
-from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT, TIMED_OUT as NEXTEST_TIMED_OUT
+from scripts.buildlog.parse import NOT_RESULT, SUMMARY, summary_counts
+from scripts.buildlog.parse import PASSED as NEXTEST_PASSED, TEST_LINE as NEXTEST_RESULT
 from scripts.copies import copies
 from scripts.direct.verify_metadata import CargoMetadata
 from scripts.lib.atomic_file import write_text_atomic
@@ -42,6 +43,7 @@ from scripts.production.production_doc import ProductionDocument
 
 CHANGED_CRATES_AND_DEPENDENTS = ("changed crates and their dependents",)
 TREE_CHANGED_STATUS = 77
+MAIN_GATE_ENV = "CLAUDE_MAIN_GATE"
 _TEST_RUN_KIND = ContextVar[placement.RunKind]("checkpoint_test_run_kind", default=placement.STANDARD_RUN)
 
 
@@ -53,6 +55,21 @@ def merge_test_run() -> Generator[None]:
         yield
     finally:
         _TEST_RUN_KIND.reset(token)
+
+
+@contextmanager
+def merge_first_run(order: placement.MergeFirst | placement.NotMergeFirst) -> Generator[None]:
+    """Give nate's Merge first order to each step that the merge starts (List 408)."""
+    if isinstance(order, placement.NotMergeFirst):
+        yield
+        return
+    values = order.environment()
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for name in values:
+            _ = os.environ.pop(name, None)
 
 
 _FAIL_FAST = ContextVar[bool]("checkpoint_fail_fast", default=False)
@@ -405,6 +422,15 @@ def gate_copy_command(command: Sequence[str]) -> list[str]:
     return arguments
 
 
+def main_gate_command(command: Sequence[str]) -> list[str]:
+    """Give only the test gate the mark. Copies saves the env prefix with the child command."""
+    start = copies.gate_program_start(command)
+    if not copies.is_test_gate(command[start:]):
+        return list(command)
+    prefix = command[:start] or ["env"]
+    return [*prefix, f"{MAIN_GATE_ENV}=1", *command[start:]]
+
+
 def gate_step_command(command: list[str], folder: Path, locks: tuple[int, ...]) -> list[str]:
     """Place a gate in its prepared checkout and keep the existing copy leases.
 
@@ -582,6 +608,8 @@ def run_gate_step_command(command: list[str], folder: Path, locks: tuple[int, ..
 def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
                      raise_start_errors: bool = False) -> subprocess.CompletedProcess[str]:
     command = fail_fast_command(command)
+    if isinstance(_TEST_RUN_KIND.get(), placement.MergeTestRun):
+        command = main_gate_command(command)
     locks = copies.COMMAND_LOCKS.get()
     submitted = command
     scripts = Path(__file__).resolve().parents[1]
@@ -623,15 +651,6 @@ def run_test_command(command: list[str], folder: Path, *, merge_head: str = "",
         return subprocess.CompletedProcess(command, 127, "", f"{error}\n")
 
 
-# A nextest failure row: `FAIL [  12.2s] (1012/1067) <binary> <test>`.
-NEXTEST_FAIL = re.compile(r"^\s+FAIL \[[^]]*\] \([^)]*\) \S+ (\S+)\s*$", re.MULTILINE)
-
-
-def failed_tests(output: str) -> frozenset[str]:
-    """Return unique names of tests that nextest reports as failed."""
-    return frozenset(NEXTEST_FAIL.findall(output))
-
-
 NEXTEST_FLAKY = re.compile(r"^[ \t]*FLAKY \d+/\d+ (\[[^\r\n]+)", re.MULTILINE)
 VERIFY_MEMORY_RETRY = re.compile(r"^killed for memory: (.+); retrying once$", re.MULTILINE)
 TERMINAL_COLOR = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -649,6 +668,56 @@ def verify_retry_names(output: str) -> frozenset[str]:
             if status in NEXTEST_PASSED and (flaky or (attempt and int(attempt) > 1)):
                 names.add(f"{binary} {test}")
     return frozenset(names)
+
+
+def _nextest_failures(output: str, retried: frozenset[str]) -> dict[str, str]:
+    """Keep one final failure row per binary and test."""
+    failures: dict[str, str] = {}
+    for line in output.splitlines():
+        row = NEXTEST_RESULT.match(TERMINAL_COLOR.sub("", line))
+        if not row:
+            continue
+        _, status, _, progress, binary, test = row.groups()
+        if (status in NEXTEST_PASSED or status in NOT_RESULT or status == "SLOW"
+                or (progress and "/" not in progress)):
+            continue
+        name = f"{binary} {test}"
+        if name not in retried:
+            failures[name] = line
+    return failures
+
+
+def _filter_names(failures: Mapping[str, str]) -> frozenset[str]:
+    return frozenset(name.partition(" ")[2] for name in failures)
+
+
+def failed_tests(output: str) -> frozenset[str]:
+    """Return the test names that Verify can use as filters."""
+    return _filter_names(_nextest_failures(output, verify_retry_names(output)))
+
+
+def _confirmed_failures(output: str) -> dict[str, str]:
+    """Use only the final list from one complete nextest run for a filtered retry."""
+    text = TERMINAL_COLOR.sub("", output)
+    if VERIFY_MEMORY_RETRY.search(text):
+        return {}
+    lines = text.splitlines()
+    summaries = [(i, match) for i, line in enumerate(lines) if (match := SUMMARY.match(line))]
+    if len(summaries) != 1:
+        return {}
+    index, summary = summaries[0]
+    if summary[0].startswith("/", summary.end(1)):
+        return {}
+    for prefix in ("Nextest run ID ", "Starting "):
+        starts = [i for i, line in enumerate(lines) if line.lstrip().startswith(prefix)]
+        if len(starts) > 1 or (starts and starts[0] > index):
+            return {}
+    rows = takewhile(lambda line: not line.startswith("error: test run failed"), lines[index + 1:])
+    failures = _nextest_failures("\n".join(rows), frozenset())
+    if len(_filter_names(failures)) != summary_counts(summary[2])["failed"]:
+        return {}
+    # A test can print its own summary before the real run stops.
+    return failures if _nextest_failures(text, verify_retry_names(text)).keys() <= failures.keys() else {}
 
 
 # The gate starts its headings at column 0 and indents module output.
@@ -867,27 +936,81 @@ def test_group_call(steps: Sequence[CheckpointTestStep], folder: Path) -> Checkp
     if len(steps) == 1:
         return first._replace(folder=folder)
     names = [step.command[-1] for step in steps]
-    command = [*first.command, *(word for name in names[1:] for word in ("+", "test", name))]
+    command = [*first.command[:-1], ",".join(names)]
     return CheckpointTestStep(f"packages {', '.join(names)}", command, folder)
 
 
-def package_test_results(packages: Sequence[CheckpointTestStep], folder: Path, log: Path
-                         ) -> Generator[tuple[CheckpointTestStep, subprocess.CompletedProcess[str]]]:
-    """Run packages from one folder. Report a red as its own package step."""
+def nextest_package(name: str) -> str:
+    return name.partition(" ")[0].partition("::")[0]
+
+
+class JoinedPackageFailure(subprocess.CompletedProcess[str]):
+    """Keep the shared summary check with the failure rows for one package."""
+
+    def __init__(self, step: CheckpointTestStep, status: int, rows: Mapping[str, str], complete: bool) -> None:
+        super().__init__(step.command, status, "\n".join(rows.values()) + "\n", "")
+        self.complete: bool = complete
+
+
+class PackageResult(NamedTuple):
+    step: CheckpointTestStep
+    result: subprocess.CompletedProcess[str]
+    retried: frozenset[str]
+    names: frozenset[str] = frozenset()
+
+
+def ordinary_test_failure(status: int) -> bool:
+    return 0 < status < 125 and status != TREE_CHANGED_STATUS
+
+
+def package_rounds(packages: Sequence[CheckpointTestStep], folder: Path,
+                   run: Callable[[CheckpointTestStep], subprocess.CompletedProcess[str]],
+                   ) -> Generator[list[PackageResult]]:
+    """Yield the results that each call proves. Only status zero proves a pass."""
+    retries: dict[str, set[str]] = {step.command[-1]: set() for step in packages}
     while len(packages) > 1:
-        joined = test_group_call(packages, folder)
-        result = run_logged_step(joined, log)
-        lines = set(result.stderr.splitlines())
-        failed = next((index for index, step in enumerate(packages)
-                       if f"verify.sh: step result: test {step.command[-1]} exit={result.returncode}" in lines), None)
-        if test_passed(result) or failed is None:
-            yield joined, result
+        call = test_group_call(packages, folder)
+        result = run(call)
+        if result.returncode and not ordinary_test_failure(result.returncode):
+            break
+        output = result.stdout + "\n" + result.stderr
+        retried = verify_retry_names(output)
+        current = {step.command[-1]: step for step in packages}
+        for name in retried:
+            package = nextest_package(name)
+            retries[package if package in current else packages[0].command[-1]].add(name)
+        if test_passed(result):
+            yield [PackageResult(step, result, frozenset(retries[key])) for key, step in current.items()]
             return
-        yield packages[failed], result
-        # A Verify step list ends at the first red. Run any packages it did not reach.
-        packages = packages[failed + 1:]
+        failures: dict[str, dict[str, str]] = {}
+        confirmed = _confirmed_failures(output)
+        for name, line in (confirmed or _nextest_failures(output, retried)).items():
+            package = nextest_package(name)
+            if package in current:
+                failures.setdefault(package, {})[name] = line
+        if not failures:
+            break
+        reds: list[PackageResult] = []
+        for key, step in current.items():
+            if rows := failures.get(key):
+                red = JoinedPackageFailure(step, result.returncode, rows, bool(confirmed))
+                reds.append(PackageResult(step, red, frozenset(retries[key]), frozenset(rows)))
+        yield reds
+        packages = [step for key, step in current.items() if key not in failures]
     for step in packages:
-        yield step, run_logged_step(step._replace(folder=folder), log)
+        yield [PackageResult(step, run(step._replace(folder=folder)), frozenset(retries[step.command[-1]]))]
+
+
+def package_test_results(packages: Sequence[CheckpointTestStep], folder: Path, log: Path, *, batch: bool = False
+                         ) -> Generator[tuple[CheckpointTestStep, subprocess.CompletedProcess[str]]]:
+    def run(step: CheckpointTestStep) -> subprocess.CompletedProcess[str]:
+        return run_logged_step(step, log, require_result=not step.label.startswith("packages "))
+
+    for results in package_rounds(packages, folder, run):
+        if batch and len(results) > 1 and results[0].names:
+            raise unit_red(tuple(RedStep(row.step, failed_tests(row.result.stdout)) for row in results), log)
+        for row in results:
+            yield row.step, row.result
 
 
 def test_call_groups(steps: Sequence[CheckpointTestStep]
@@ -909,12 +1032,12 @@ def first_test_call(steps: Sequence[CheckpointTestStep]) -> CheckpointTestStep |
     return None
 
 
-def initial_test_results(steps: Sequence[CheckpointTestStep], log: Path, *, merge_head: str
+def initial_test_results(steps: Sequence[CheckpointTestStep], log: Path, *, merge_head: str, batch: bool
                          ) -> Generator[tuple[CheckpointTestStep, subprocess.CompletedProcess[str]]]:
     """Group package tests that can run from the same Cargo workspace root."""
     for folder, group in test_call_groups(steps):
         if len(group) > 1:
-            yield from package_test_results(group, folder, log)
+            yield from package_test_results(group, folder, log, batch=batch)
         else:
             step = group[0]
             yield step, run_logged_step(step._replace(folder=folder), log, merge_head=merge_head)
@@ -949,19 +1072,6 @@ GATE_DID_NOT_START = re.compile(
     r"^--- \S+ (?:rerun alone )?exit=124 ---\r?\ndid not start before the time limit$"
     + r"|^[^:\n]+: RED \(did not start\)$", re.MULTILINE,
 )
-NEXTEST_FAILURE = NEXTEST_TIMED_OUT | {"FAIL"}
-
-
-def _nextest_failures(output: str) -> frozenset[str]:
-    names: set[str] = set()
-    for line in output.splitlines():
-        result = NEXTEST_RESULT.match(line)
-        if result is None:
-            continue
-        _, status, _, progress, binary, test = result.groups()
-        if status in NEXTEST_FAILURE and (not progress or "/" in progress):
-            names.add(f"{binary} {test}")
-    return frozenset(names)
 
 
 def restore_test_tree(checkout: Path, tip: str, log: Path, label: str) -> None:
@@ -1051,27 +1161,60 @@ def _only_load_reds(output: str, retried: frozenset[str]) -> bool:
             and not GATE_IMPORT_ERROR.search(output) and not GATE_DID_NOT_START.search(output))
 
 
+@contextmanager
+def _test_tree(step: CheckpointTestStep, log: Path, merge_head: str, checkout: Path) -> Generator[None]:
+    if merge_head:
+        restore_test_tree(checkout, merge_head, log, f"Checkout before {step.label}")
+    try:
+        yield
+    finally:
+        if merge_head:
+            restore_test_tree(checkout, merge_head, log, step.label)
+
+
+def land_package_runs(packages: Sequence[CheckpointTestStep], folder: Path, log: Path, tip: str, checkout: Path
+                      ) -> Generator[CommandRun]:
+    log.parent.mkdir(parents=True, exist_ok=True)
+
+    def run(step: CheckpointTestStep) -> subprocess.CompletedProcess[str]:
+        with _test_tree(step, log, tip, checkout):
+            return run_logged_step(step, log, merge_head=tip, require_result=False)
+
+    for results in package_rounds(packages, folder, run):
+        for row in results:
+            if row.names:
+                yield CommandRun(row.step, merge_bisect.Failed(row.names), row.retried)
+            elif test_passed(row.result) and len(results) > 1:
+                yield CommandRun(row.step, merge_bisect.PASSED, row.retried)
+            else:
+                output = TERMINAL_COLOR.sub("", row.result.stdout + "\n" + row.result.stderr)
+                single = _full_step_result(row.step, row.result, tip, checkout, output, verify_retry_names(output))
+                yield single._replace(retried=single.retried | row.retried)
+                if isinstance(single.result, merge_bisect.Failed):
+                    return
+
+
 def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkout: Path) -> CommandRun:
-    gate = is_gate_command(step.command)
     retried = frozenset[str]()
     try:
-        if merge_head:
-            restore_test_tree(checkout, merge_head, log, f"Checkout before {step.label}")
-        try:
+        with _test_tree(step, log, merge_head, checkout):
             result = run_logged_step(step, log, merge_head=merge_head, require_result=False)
             output = TERMINAL_COLOR.sub("", result.stdout + "\n" + result.stderr)
-            retried = gate_rerun_red(step.command, output) if gate else verify_retry_names(output)
-        finally:
-            if merge_head:
-                restore_test_tree(checkout, merge_head, log, step.label)
+            retried = gate_rerun_red(step.command, output) if is_gate_command(step.command) else verify_retry_names(output)
     except (Stop, OSError, ValueError, subprocess.CalledProcessError) as error:
         return CommandRun(step, merge_bisect.NoVerdict(str(error)), retried)
+    return _full_step_result(step, result, merge_head, checkout, output, retried)
+
+
+def _full_step_result(step: CheckpointTestStep, result: subprocess.CompletedProcess[str], merge_head: str,
+                      checkout: Path, output: str, retried: frozenset[str]) -> CommandRun:
+    gate = is_gate_command(step.command)
     status = result.returncode
     command = shlex.join(step.command)
     if status == 0:
         return CommandRun(step, merge_bisect.PASSED, retried)
     if (status in (GATE_MACHINE_FAILURE_STATUS, GATE_PRELAUNCH_REFUSED_STATUS, GATE_UNSETTLED_LAUNCH_STATUS)
-            or not 0 < status < 125 or status == TREE_CHANGED_STATUS):
+            or not ordinary_test_failure(status)):
         return CommandRun(step, merge_bisect.NoVerdict(failure_detail(result)), retried)
     if gate and _only_load_reds(output, retried):
         # Each red module passed when it ran again alone. The group merges whole and files each module at once.
@@ -1081,7 +1224,7 @@ def _run_full_step(step: CheckpointTestStep, log: Path, merge_head: str, checkou
         alone = frozenset(match[1] for match in GATE_RED_ALONE.finditer(output) if match["status"] != "0")
         names = failure.names if isinstance(failure, merge_bisect.Failed) else frozenset[str]()
         return CommandRun(step, failure, retried, names & alone)
-    names = _nextest_failures(output) - retried
+    names = frozenset(_nextest_failures(output, retried))
     if names:
         return CommandRun(step, merge_bisect.Failed(names), retried)
     words = gate_command_words(step.command)
@@ -1121,15 +1264,19 @@ def run_test_steps(production: ProductionDocument, steps: Sequence[CheckpointTes
         return tuple(_run_full_step(step, log, merge_head, production.checkout) for step in steps)
     failed: list[tuple[RedStep, frozenset[str]]] = []
     count = 0
-    for count, (step, result) in enumerate(initial_test_results(steps, log, merge_head=merge_head), 1):
-        output_text = result.stdout + result.stderr
+    for count, (step, result) in enumerate(initial_test_results(steps, log, merge_head=merge_head, batch=not retry_failed_steps), 1):
+        output_text = result.stdout + "\n" + result.stderr
         rerun_red: frozenset[str] = frozenset() if retry_failed_steps else gate_rerun_red(step.command, output_text)
         if not test_passed(result) or rerun_red:
             names = red_names(step.command, output_text)
             if not retry_failed_steps:
                 report("test", "ok", f"{count} commands ran; 1 red; log {log}")
                 raise unit_red((RedStep(step, names | rerun_red),), log)
-            failed.append((RedStep(step, names, mac_gate_red(step, result, names)), failed_tests(output_text)))
+            if isinstance(result, JoinedPackageFailure):
+                tests = failed_tests(output_text) if result.complete else frozenset[str]()
+            else:
+                tests = _filter_names(_confirmed_failures(output_text))
+            failed.append((RedStep(step, names, mac_gate_red(step, result, names)), tests))
     red_steps: list[RedStep] = []
     for first, tests in failed:
         step = first.step
@@ -1169,11 +1316,21 @@ def test_passed(result: subprocess.CompletedProcess[str]) -> bool:
     return result.returncode == 0
 
 
-# The detail of a gate that ran no tests because placement failed; such a bump gate can run once more.
+# The detail of a gate that ran no tests because placement failed; such an after-merge gate can run once more.
 PLACEMENT_FAULT = "could not complete placement"
 
 
-class BumpGateRecord(TypedDict):
+class BypassMerge(TypedDict):
+    item: NotRequired[str]
+    commit: str
+    producer: str
+    commands: str
+
+
+type Recipient = Literal["unit", "showrunner", "producer"]
+
+
+class AfterMergeGateRecord(TypedDict):
     """The gate plan and its process or completed result, owned by one merge."""
 
     tip: str
@@ -1189,7 +1346,9 @@ class BumpGateRecord(TypedDict):
     production_log: str
     zone: str
     unit: str
-    delivered_to: list[Literal["unit", "showrunner"]]
+    delivered_to: list[Recipient]
+    bypass: NotRequired[BypassMerge]
+    test_error: NotRequired[str]
     paths: list[str]
     merge_tests: list[list[str]]
     flakes: list[str]
@@ -1206,6 +1365,7 @@ class BumpGateRecord(TypedDict):
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str
+
 
 _held_record_locks: ContextVar[frozenset[Path]] = ContextVar("held_record_locks", default=frozenset())
 
@@ -1226,33 +1386,37 @@ def record_lock(path: Path) -> Generator[None]:
             _held_record_locks.reset(token)
 
 
-def read_record(path: Path) -> BumpGateRecord:
+def read_record(path: Path) -> AfterMergeGateRecord:
     raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
     if not isinstance(raw, dict):
-        raise ValueError(f"invalid bump gate record: {path}")
-    return cast(BumpGateRecord, cast(object, raw))
+        raise ValueError(f"invalid after-merge gate record: {path}")
+    return cast(AfterMergeGateRecord, cast(object, raw))
 
 
-def save_record(path: Path, record: BumpGateRecord) -> None:
+def save_record(path: Path, record: AfterMergeGateRecord) -> None:
     write_text_atomic(path, json.dumps(record, indent=2) + "\n")
 
 
-def same_gate_runner(first: BumpGateRecord, second: BumpGateRecord) -> bool:
+def same_gate_runner(first: AfterMergeGateRecord, second: AfterMergeGateRecord) -> bool:
     return (first["tip"], first["pid"], first["proc_start"]) == (second["tip"], second["pid"], second["proc_start"])
 
 
-def send_result(path: Path, record: BumpGateRecord) -> None:
+def send_result(path: Path, record: AfterMergeGateRecord, lookup: Callable[[str], str] | None = None) -> None:
     """Deliver each pending notice to the current recipient. Save each successful delivery."""
     with record_lock(path):
         current = read_record(path)
         if not same_gate_runner(current, record) or current["result"] == "pending":
-            print("bump gate delivery superseded; no notice sent", flush=True)
+            print("after-merge gate delivery superseded; no notice sent", flush=True)
             return
-        text = (f"Bump gate {current['result']}: {current['unit']}; tip {current['tip']}; "
+        text = (f"After-merge gate {current['result']}: {current['unit']}; tip {current['tip']}; "
                 + f"{current['detail']}; log {current['log']}")
-        script = tool("send.py", session_send.SEND_SCRIPT, "MERGE_CHECKPOINT_SEND")
-        recipients: tuple[Literal["unit", "showrunner"], ...] = (
+        script = tool("send.py", session_send.default_send_script(), "MERGE_CHECKPOINT_SEND")
+        recipients: tuple[Recipient, ...] = (
             ("showrunner",) if current["result"] == "green" else ("unit", "showrunner"))
+        bypass = current.get("bypass") if current["result"] != "green" else None
+        if bypass:
+            recipients = (*recipients, "producer")
+            text += "\n" + bypass["commands"]
         delivered = current.get("delivered_to", [])
         current["delivered_to"] = delivered
         for recipient in recipients:
@@ -1263,9 +1427,19 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     members = staff.snapshot().rows_by_id
                     owner = members[staff.StaffId(current["owner_id"])]
                     target = members[staff.StaffId(current["unit_id"])] if recipient == "unit" else owner
+                    if recipient == "producer" and bypass:
+                        if not bypass["producer"] or staff.StaffId(bypass["producer"]) not in members:
+                            bypass["producer"] = lookup(bypass.get("item", "")) if lookup else ""
+                            if not bypass["producer"] or staff.StaffId(bypass["producer"]) not in members:
+                                error_text = f"Cannot find the List producer for {bypass.get('item', '')}."
+                                if error_text not in current["detail"]:
+                                    current["detail"] += " " + error_text
+                                save_record(path, current)
+                                raise ValueError(error_text)
+                        target = members[staff.StaffId(bypass["producer"])]
                     address = f"session:{target.current_session}"
                     result = subprocess.run(
-                        session_send.send_argv("--to", address, "--from", owner.name, "--text", text, send_script=Path(script), urgent=False),
+                        session_send.send_argv("--to", address, "--from", owner.name, "--text", text, send_script=Path(script), urgent=bypass is not None),
                         capture_output=True, text=True, check=False, env=session_send.notice_environment(),
                     )
                     if result.returncode:
@@ -1273,22 +1447,22 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     delivered.append(recipient)
                     save_record(path, current)
                     break
-                except (OSError, ValueError, KeyError) as error:
-                    print(f"bump gate send {recipient} attempt {attempt} failed: {error}", flush=True)
+                except (OSError, ValueError, KeyError, staff.StaffRefused) as error:
+                    print(f"after-merge gate send {recipient} attempt {attempt} failed: {error}", flush=True)
 
 
-def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str, *,
-                  tests_started: bool | None = None) -> bool:
+def complete_gate(path: Path, record: AfterMergeGateRecord, result: Literal["green", "red", "blocked"], detail: str, *,
+                  lookup: Callable[[str], str], tests_started: bool | None = None) -> bool:
     """Save the result and send its notice. Return False when another gate runner superseded this one."""
     with record_lock(path):
         current = read_record(path)
         if not same_gate_runner(current, record):
-            print("bump gate completion superseded; no result saved or notice sent", flush=True)
+            print("after-merge gate completion superseded; no result saved or notice sent", flush=True)
             return False
         current["result"] = result
         current["detail"] = " ".join(detail.splitlines())
         if tests_started is not None:
             current["tests_started"] = tests_started
         save_record(path, current)
-    send_result(path, current)
+    send_result(path, current, lookup)
     return True

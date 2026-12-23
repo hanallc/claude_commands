@@ -109,15 +109,23 @@ def replay_failures(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO
     """Send failed tests and the final Summary. Keep the tail for other errors."""
     scan_bytes = conf.read("mac_test").whole("nextest.summary_scan_bytes")
     summary = b""
+    final_rows = False
     header = ""
     copying = False
     sent = False
     for line in parse.bounded_displayed_lines(log, scan_bytes):
         if parse.SUMMARY.match(line):
             summary = line.encode()[:limits.summary_bytes]
+            final_rows = True
             copying = False
             header = ""
-        elif match := parse.TEST_LINE.match(line):
+        elif final_rows:
+            row = b"\n" + line.encode()
+            if line.startswith("error: test run failed") or len(summary) + len(row) > limits.summary_bytes:
+                final_rows = False
+            else:
+                summary += row
+        if match := parse.TEST_LINE.match(line):
             copying = False
             word = match[2]
             failed = word != "SLOW" and word not in parse.NOT_RESULT and parse.result_status(word) != "passed"
@@ -134,22 +142,27 @@ def replay_failures(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO
             copying = True
             sent = True
             header = ""
-    if not sent:
-        replay_tail(log, limits, output)
+    if not sent and replay_tail(log, limits, output):
+        return
     if summary:
         _ = output.write(summary + b"\n")
 
 
-def replay_tail(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO) -> None:
+def replay_tail(log: BinaryIO, limits: NextestOutputLimits, output: BinaryIO) -> bool:
+    """Send the complete tail. Report whether it includes a readable summary."""
     size = log.seek(0, os.SEEK_END)
     start = max(0, size - limits.tail_bytes)
-    _ = log.seek(start)
-    if start:
-        _ = output.write(b"mac_test: tail fragment: ")
+    _ = log.seek(max(0, start - 1))
+    boundary = not start or log.read(1) == b"\n"
     tail = log.read(size - start)
+    lines = parse.clean_lines(tail.decode(errors="replace"))
+    if start and not (boundary and parse.SUMMARY.match(lines[0])):
+        _ = output.write(b"mac_test: tail fragment: ")
+        lines = lines[1:]
     _ = output.write(tail)
     if tail and not tail.endswith(b"\n"):
         _ = output.write(b"\n")
+    return any(parse.SUMMARY.match(line) for line in lines)
 
 
 def replay_log(log: BinaryIO, path: Path, status: int, limits: NextestOutputLimits, output: BinaryIO) -> None:
@@ -160,7 +173,7 @@ def replay_log(log: BinaryIO, path: Path, status: int, limits: NextestOutputLimi
         try:
             replay_failures(log, limits, output)
         except conf.Unusable:
-            replay_tail(log, limits, output)
+            _ = replay_tail(log, limits, output)
             raise
     else:
         shutil.copyfileobj(log, output)

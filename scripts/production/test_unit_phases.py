@@ -1586,7 +1586,7 @@ class UnitPhasesTests(unittest.TestCase):
                               worktree=staff.PresentWorktree(remote.local_machine(), idle_tree))
         with land_queue.edited() as items:
             items.clear()
-        land_queue.add("cargo-liner pending", batch="", commits=[pending], first=False, before=None)
+        land_queue.add("cargo-liner pending", batch="", commits=[pending])
         idle_units = [unit(member.name, live(member.name)) for member in (*members, idle)]
         with (land_runs.landing([carrier], ["cargo-liner carrier"]),
               patch.object(subprocess, "run", wraps=subprocess.run) as processes):
@@ -1652,7 +1652,7 @@ class UnitPhasesTests(unittest.TestCase):
                 with land_queue.edited() as items:
                     items.clear()
                 if not running:
-                    land_queue.add("cargo-liner carrier", batch="", commits=[carrier], first=False, before=None)
+                    land_queue.add("cargo-liner carrier", batch="", commits=[carrier])
                 output = io.StringIO()
                 with (land_runs.landing([carrier] if running else [], ["handler carrier"] if running else []),
                       patch.object(live_units, "read_units", return_value=listing),
@@ -1724,7 +1724,7 @@ class UnitPhasesTests(unittest.TestCase):
                     with land_runs.landing([retry_carrier], ["aws-owner retry"]):
                         rendered = table_of(retry_units, {}, repository)
                 else:
-                    land_queue.add("aws-owner retry", batch="", commits=[retry_carrier], first=False, before=None)
+                    land_queue.add("aws-owner retry", batch="", commits=[retry_carrier])
                     rendered = table_of(retry_units, {}, repository)
                 self.assertIn(("Now", "Spend tool (spendtool)", merge_state), detail_rows(rendered, remote_member.name))
                 self.assertTrue(any(row.work == "Review other (other)" and row.state.endswith(dependency_state)
@@ -2390,6 +2390,78 @@ class UnitPhasesTests(unittest.TestCase):
                         self.assertIn(("Later", "Last delivery (3)" if source == "plan" else "Last delivery",
                                        "Not started" if source == "plan" else "Ready"), rows)
 
+    def test_list_work_shares_one_scan_and_omits_open_phases(self) -> None:
+        from scripts.production import list_design, list_records, list_settings, owner_work, queue_order, the_list, unit_queue_map
+        from scripts.production.staff_test_support import fixture_list_producer
+
+        keeper = fixture_list_producer().id
+        doc = self.root / "production.md"
+        owner = fixture_member("showrunner", name="sdlc", doc=staff.LiveDoc("natedev", doc))
+        member = fixture_member("unit", name="repair", parent=owner.id,
+                                worktree=staff.PresentWorktree("natedev", self.root))
+        (self.root / "review").mkdir()
+        other = fixture_member("unit", name="review", parent=owner.id,
+                               worktree=staff.PresentWorktree("natedev", self.root / "review"))
+        _ = (self.root / ".unit.toml").write_text('plan = "plan.md"\nresponsibilities = []\n')
+        _ = (self.root / "plan.md").write_text("### Phase 9 — Old plan entry · status: todo\n")
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        _ = self.queue(member, unit_queue.QueuedItem("Old queue entry"))
+        for row in (member, other):
+            unit_queue_map.save(row.id, ())
+
+        def add(title: str, state: list_records.ItemState) -> list_records.ListItem:
+            return the_list.add(keeper, title, owner=member.id, source="nate",
+                                changes={"item_type": list_records.ItemType.BUG, "state": state},
+                                mockup=list_design.MockupChoice.FIRST)
+
+        opened = add("Repair the window", list_records.ItemState.WORKING)
+        working = add("Check the window", list_records.ItemState.WORKING)
+        held = add("Check the text", list_records.ItemState.NEW)
+        ready = add("Check the color", list_records.ItemState.NEW)
+        for item in (held, ready):
+            _ = the_list.queue_item(keeper, item.id, top=False, source="nate")
+        _ = the_list.update(keeper, held.id, {"marks": frozenset({list_records.ItemMark.PAUSED})}, source="nate")
+        design = add("Design the page", list_records.ItemState.NEW)
+        _ = self.write_run(member, "repair", [(str(working.number), opened.title)])
+        path = self.root / "runs" / "repair" / unit_runs.STATE_FILE
+        state = cast(dict[str, object], json.loads(path.read_text()))
+        cast(list[dict[str, object]], state["open_phases"])[0]["item"] = opened.id
+        _ = path.write_text(json.dumps(state))
+        with patch.object(phase_table, "build_plan", wraps=phase_table.build_plan) as build:
+            current = unit_phases.production_records(doc)
+        build.assert_not_called()
+        records: dict[str, object] = {member.name: {"phases": [
+            {"phase": "old", "title": "Old plan entry", "status": "todo"}]}}
+        with patch.object(the_list, "display_projected_list_records", wraps=the_list.display_projected_list_records) as scan:
+            rendered = self.blocks([member, other], records)
+        self.assertEqual(scan.call_count, 1)
+        rows = detail_rows(rendered, member.name)
+        self.assertEqual(sum(opened.title in row.work for row in rows), 1, rendered)
+        self.assertEqual([row for row in rows if row.item.startswith(("Next", "Later"))], [
+            ("Next", f"{working.id} Check the window", "Working"),
+            ("Later 1", f"{held.id} Check the text", "Paused"),
+            ("Later 2", f"{ready.id} Check the color", "Ready"),
+            ("Later 3", f"{design.id} Design the page", "Take design")])
+        self.assertIn("Nothing queued", rendered)
+        self.assertNotIn("Old plan entry", rendered)
+        self.assertNotIn("Old queue entry", rendered)
+
+        self.assertEqual(self.blocks([member, other], current), rendered)
+        order = queue_order.path(other.id)
+        order.parent.mkdir(parents=True, exist_ok=True)
+        _ = order.write_text("{}")
+        errors = io.StringIO()
+        with (contextlib.redirect_stderr(errors),
+              patch.object(the_list, "display_projected_list_records", wraps=the_list.display_projected_list_records) as scan):
+            partial = self.blocks([member, other], current)
+        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(detail_rows(partial, member.name), rows)
+        self.assertIn("Queue unavailable", partial)
+        self.assertEqual(len(errors.getvalue().splitlines()), 1)
+        self.assertIn(other.id, errors.getvalue())
+        with self.assertRaisesRegex(ValueError, "queue order"):
+            _ = owner_work.read(other.id)
+
     def test_unit_waits_name_the_reason_at_each_target_and_set_the_bucket(self) -> None:
         member = self.member("reasons")
         base = self.repository()
@@ -2496,7 +2568,7 @@ class UnitPhasesTests(unittest.TestCase):
                     {**hold, "target_work": "delivery"}])
                 _ = self.queue(member)
                 if merge_state == "in line":
-                    land_queue.add("reasons delivery", batch="", commits=[commit], first=False, before=None)
+                    land_queue.add("reasons delivery", batch="", commits=[commit])
                 if merge_state in ("failed", "merged"):
                     land_runs.record_result(commit=commit, production="sdlc", unit="reasons", phase="delivery",
                         landed=merge_state == "merged", step="tests", state="failed", detail="release test failed")
@@ -2525,11 +2597,11 @@ class UnitPhasesTests(unittest.TestCase):
                 with land_queue.edited() as items:
                     items.clear()
                 if name in ("carried line", "direct line"):
-                    land_queue.add("other first", batch="", commits=[base], first=False, before=None)
+                    land_queue.add("other first", batch="", commits=[base])
                     land_queue.add("merge c", batch=str(batch) if name == "direct line" else "",
-                        commits=[] if name == "direct line" else [carrier], first=False, before=None)
+                        commits=[] if name == "direct line" else [carrier])
                 elif name == "single":
-                    land_queue.add("merge a", batch="", commits=[first], first=False, before=None)
+                    land_queue.add("merge a", batch="", commits=[first])
                 elif name == "unused":
                     land_queue.line_path().unlink(missing_ok=True)
                 running = [carrier] if name == "carried running" else [first, second] if name == "direct running" else []

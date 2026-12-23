@@ -39,7 +39,7 @@ from scripts.lib import conf, file_lock, models_registry, nix_env, operation_dea
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.lib.transcripts import open_transcript, uncompressed_path
 from scripts.whoami import note_file, quota_state
-from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
+from scripts.production import hold_registry, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
@@ -1089,7 +1089,7 @@ def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnap
 def worker_run(member: staff.StaffRow, *,
                record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
                read: Callable[[Path], dict[str, object]] | None = None,
-               scanned: dict[str, list[str]] | None = None) -> Path:
+               scanned: dict[str, list[str]] | None = None, quiet: bool = False) -> Path:
     """Find dispatches by fixed worker id within the current parent's runs."""
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
     current = record.by_id(member.id)
@@ -1101,9 +1101,10 @@ def worker_run(member: staff.StaffRow, *,
         return unit_runs.staff_run_folder(member.id)
     if scanned is None:
         scanned = parent_run_index(record)
+    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned,
+                          read=read or unit_runs.read_run_fields, quiet=quiet)
     if read is None:
         read = cache(run_state)
-    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
     runs = _parent_runs(parent, held, read=read)
     if base_kind(member.kind) != "worker":
         return runs.default_run
@@ -1182,10 +1183,11 @@ def worker_passes(run: Path, record: staff.StaffSnapshot, *,
 
 
 def worker_pass(row: staff.StaffRow, run: Path, *,
-                record: staff.StaffSnapshot | None = None) -> dict[str, object]:
+                record: staff.StaffSnapshot | None = None,
+                read: Callable[[Path], dict[str, object]] = run_state) -> dict[str, object]:
     """Select the fixed participant after checking its current staff parent."""
     record = staff.local_snapshot() if record is None else record
-    return _pass_in(row, _run_state(run), record)
+    return _pass_in(row, _run_state(run, read), record)
 
 
 def _pass_in(row: staff.StaffRow, fields: dict[str, object], record: staff.StaffSnapshot) -> dict[str, object]:
@@ -1573,13 +1575,15 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
 TRANSCRIPT_TAIL_CHUNK = 1 << 16
 
 
-def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False) -> Generator[tuple[int, bytes]]:
+def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False,
+                             checkpoint: Callable[[], None] = lambda: None) -> Generator[tuple[int, bytes]]:
     """Read complete lines from the end. Raw mode includes line endings and any unfinished line."""
     position = stream.seek(0, os.SEEK_END)
     end = position
     fragments: list[bytes] = []
     tail = True
     while position:
+        checkpoint()
         size = min(TRANSCRIPT_TAIL_CHUNK, position)
         position -= size
         _ = stream.seek(position)
@@ -1942,8 +1946,7 @@ def _configured_worker_profile(row: staff.StaffRow | None,
                                               member_launch.Effort(settings.effort))
     if row is not None:
         group = "workers" if settings.kind == "codex" else "showrunners"
-        test_pin = development_roles.is_test_kind(row.kind)
-        pin = moves.member_pin(row.id, group, test_pin=test_pin)
+        pin = moves.member_pin(row.id, group, test_member=is_test_kind(row.kind))
         if isinstance(pin, note_file.NumberedAccountLabel):
             return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
                                                   member_launch.Effort(settings.effort))
@@ -2523,6 +2526,12 @@ def first_turn_session(client: herdr.Herdr, pane: str, terminal: str) -> str:
     settings = conf.read("direct")
     deadline = time.monotonic() + settings.number("worker_first_turn_seconds")
     with operation_deadline.within(deadline):
+        ready = client.wait_for_prompt_input(pane, int(operation_deadline.remaining() * 1000), codex=True)
+        if isinstance(ready, herdr.PromptInputTimedOut):
+            screen = ready.screen if isinstance(ready.screen, str) else "Herdr could not read the screen."
+            command = shlex.join(client.argv("pane", "list"))
+            raise herdr_types.HerdrFailure(
+                f"The Codex start screen has no empty input line. Run `{command}` to see the open panes.\n{screen}")
         client.prompt_terminal(pane, terminal, settings.text("worker_first_turn_text"))
         return wait_first_turn(client, pane, deadline)
 
@@ -2546,8 +2555,8 @@ def wait_first_turn(client: herdr.Herdr, pane: str, deadline: float, *, session:
     raise herdr_types.HerdrFailure(failure)
 
 
-def _codex_start_session(client: herdr.Herdr, pane: str, *,
-                         pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
+def codex_start_session(client: herdr.Herdr, pane: str, *,
+                        pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
     row = client.pane_row(pane) if isinstance(pane_row, pane_reader.PaneNotRead) else pane_row
     if isinstance(row, pane_reader.NoPane):
         raise herdr_types.HerdrFailure("Codex pane is missing")
@@ -2678,7 +2687,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                         return AdmissionRefused(str(error))
                 recorder_lock.close()
                 try:
-                    native = (_codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
+                    native = (codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
                               client.native_session(identity, policy.settings.kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane))
                     if policy.settings.kind == "codex":
                         entry = client.codex_launch(identity)
@@ -2917,7 +2926,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         if not identity and policy.settings.kind == "codex":
             if isinstance(outcome, herdr.PromptNotSubmitted) and deferred_opening is None:
                 raise herdr_types.HerdrFailure(outcome.reason)
-            native = _codex_start_session(client, launched.pane)
+            native = codex_start_session(client, launched.pane)
             command = member_launch.codex_command(arguments, environment=prepared.env)
             entry = pane_launch.launch(launched.pane, native, str(prepared.directory),
                 command.environment, command.argv, kind="codex")
@@ -3240,7 +3249,7 @@ def main(arguments: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     start = commands.add_parser("start-or-resume")
     _ = start.add_argument("name")
-    _ = start.add_argument("--role", required=True)
+    _ = start.add_argument("--role", choices=staff.ORDINARY_WORKER_ROLES, required=True)
     _ = start.add_argument("--account", default="")
     end = commands.add_parser("close")
     _ = end.add_argument("name")
@@ -3273,13 +3282,10 @@ def main(arguments: list[str] | None = None) -> int:
             return ExitCode.REFUSED
         role = cast(WorkerRole, args.role)
         account = DestinationWorkerAccount(args.account) if args.account else ConfiguredWorkerAccount.CURRENT
-        existing = worker_admission.find_worker(record, owner.id, name.value)
         configuration: models_registry.LaunchModelConfiguration | None = None
 
         def preflight_kind() -> Literal["claude", "codex"] | None:
             nonlocal configuration
-            if role.startswith("astra-"):
-                return resume_launch_kind(role, existing)
             try:
                 configuration = models_registry.launch_snapshot()
             except (OSError, ValueError, subprocess.SubprocessError):

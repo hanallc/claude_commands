@@ -13,13 +13,16 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
-from scripts.list_copy.manifest import CopySettings, Store
+from scripts.list_copy import base
+from scripts.list_copy.manifest import CopySettings, Store, with_productions
 
 CODE = Path(__file__).resolve().parents[2]
 # The parts of the checkout that the List programs read. The box shows them read only at the installed place.
@@ -32,6 +35,7 @@ SYSTEM_FILES = ("/etc/passwd", "/etc/group", "/etc/hosts", "/etc/nsswitch.conf",
                 "/etc/fonts", f"/etc/profiles/per-user/{HOME.name}")
 # The box folder is outside each real path.
 SEALED = Path("/sealed")
+CLOCK_OFFSET = SEALED / "work/clock-offset"
 OUTBOX = SEALED / "work/outbox.jsonl"
 SEND_OUTCOME = SEALED / "work/send-outcome"
 LIBRARY = SEALED / "work/library"
@@ -44,10 +48,19 @@ REPLACED = ("scripts/message/send.py", "scripts/notify/pushover.py")
 
 
 @dataclass(frozen=True)
+class Layer:
+    shared: base.SharedStore
+    upper: Path
+    work: Path
+
+
+@dataclass(frozen=True)
 class SealedCopy:
     """The folder of one copy. `root` mirrors the real paths; `work` holds the outbox and the results."""
     folder: Path
     code: Path = CODE
+    stores: tuple[Store, ...] = ()
+    layers: tuple[Layer, ...] = ()
 
     @property
     def root(self) -> Path:
@@ -58,7 +71,7 @@ class SealedCopy:
         return self.folder / "work"
 
     def path(self, real: Path) -> Path:
-        """Give the place of a real path in the copy."""
+        """Only the box shows the full view of a shared store at its real path."""
         return self.root / real.relative_to("/")
 
     def command(self, arguments: Sequence[str], *, environment: Mapping[str, str] | None = None) -> list[str]:
@@ -70,6 +83,9 @@ class SealedCopy:
         for place in self._writable_places():
             binds.extend(("--bind", str(self.path(place)), str(place)))
         binds.extend(("--bind", str(self.folder / "tmp"), "/tmp", "--bind", str(self.work), str(SEALED / "work")))
+        for layer in self.layers:
+            binds.extend(("--overlay-src", str(layer.shared.source), "--overlay", str(layer.upper),
+                          str(layer.work), str(layer.shared.store.path)))
         for part in CODE_PARTS:
             if (self.code / part).exists():
                 for place in (INSTALLED, REAL_CODE):
@@ -93,6 +109,11 @@ class SealedCopy:
                 "--symlink", f"{Path(os.path.realpath('/usr/bin/env'))}", "/usr/bin/env",
                 "--remount-ro", "/", *variables, "--chdir", str(HOME), "--", *arguments]
 
+    def validation_command(self, arguments: Sequence[str], start: datetime) -> list[str]:
+        """Start the validation clock for this command and its children."""
+        set_clock(self.work / CLOCK_OFFSET.name, start)
+        return self.command(arguments, environment={"PYTHONPATH": str(SEALED / "stand_ins/clock")})
+
     def run(self, arguments: Sequence[str], *, timeout: float, environment: Mapping[str, str] | None = None
             ) -> subprocess.CompletedProcess[str]:
         """Run one program in the box and wait for it."""
@@ -103,6 +124,14 @@ class SealedCopy:
         """Give the real paths that the copy holds: the home, then each store outside it."""
         listed = (self.folder / "outside-home").read_text(encoding="utf-8").splitlines()
         return [HOME, *map(Path, listed)]
+
+
+def set_clock(path: Path, at: datetime) -> None:
+    """Replace the offset in one write. The caller can also use the validation clock."""
+    temporary = path.with_suffix(".new")
+    offset = at.timestamp() - time.clock_gettime(time.CLOCK_REALTIME)
+    _ = temporary.write_text(str(offset), encoding="ascii")
+    _ = temporary.replace(path)
 
 
 def _make_folder(source: Path, target: Path) -> None:
@@ -122,6 +151,8 @@ def copy_store(store: Store, target: Path) -> None:
     for current, folders, files in os.walk(store.path):
         place = PurePosixPath(Path(current).relative_to(store.path).as_posix())
         folders[:] = [name for name in folders if not store.leaves_out(place / name)]
+        # Copy Git refs before objects so a concurrent commit cannot leave a ref without its object.
+        folders.sort(key=lambda name: name == "objects")
         _make_folder(Path(current), target / place)
         # A link to a folder is in `folders`, and the walk does not go into it.
         links = [name for name in folders if (Path(current) / name).is_symlink()]
@@ -163,18 +194,33 @@ def make_checkouts(copy: SealedCopy, settings: CopySettings) -> None:
 
 @contextmanager
 def fresh_copy(settings: CopySettings, *, code: Path = CODE, parent: Path | None = None,
-               with_library: bool = True) -> Generator[SealedCopy]:
+               with_library: bool = True, new_base: bool = False) -> Generator[SealedCopy]:
     """Make a copy from the manifest and remove it at the end of the block."""
-    with tempfile.TemporaryDirectory(prefix="list-copy-", dir=parent) as name:
+    with (base.acquire(settings.base, copy_store, new_base=new_base) as shared,
+          tempfile.TemporaryDirectory(prefix="list-copy-", dir=parent) as name):
         copy = SealedCopy(Path(name), code)
         for folder in (copy.path(INSTALLED), copy.work / REPORT.name, copy.folder / "tmp"):
             folder.mkdir(parents=True)
         _ = shutil.copytree(code / DOCUMENTS, copy.path(INSTALLED / DOCUMENTS), symlinks=True)
-        outside: list[str] = []
         for store in settings.stores:
-            copy_store(store, copy.path(store.path))
-            if not store.path.is_relative_to(HOME):
-                outside.append(str(store.path))
+            if store.name == "staff":
+                copy_store(store, copy.path(store.path))
+                settings = with_productions(settings, copy.path(store.path))
+                break
+        layers: list[Layer] = []
+        for index, source in enumerate(shared):
+            folder = copy.folder / "layers" / str(index)
+            layer = Layer(source, folder / "upper", folder / "work")
+            layer.upper.mkdir(parents=True, mode=0o700)
+            layer.work.mkdir(mode=0o700)
+            layers.append(layer)
+        copy = replace(copy, stores=settings.stores, layers=tuple(layers))
+        shared_stores = {source.store for source in shared}
+        private = [store for store in copy.stores if store not in shared_stores]
+        for store in private:
+            if store.name != "staff":
+                copy_store(store, copy.path(store.path))
+        outside = [str(store.path) for store in private if not store.path.is_relative_to(HOME)]
         _ = (copy.folder / "outside-home").write_text("\n".join(outside), encoding="utf-8")
         (copy.work / OUTBOX.name).touch()
         if with_library:

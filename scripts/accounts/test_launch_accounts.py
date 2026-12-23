@@ -230,7 +230,9 @@ class ExecLaunchShellTests(unittest.TestCase):
         _ = self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected subprocess")))
 
     def launch_arguments(self, tool: str, arguments: list[str]) -> list[str]:
-        return ["--session-id", str(self.launch_id), *arguments] if tool == "claude" else arguments
+        if tool == "claude":
+            return ["--session-id", str(self.launch_id), *arguments]
+        return arguments if arguments[:1] == ["update"] else ["--no-daemon", *arguments]
 
     def run_exec(self, label: str) -> tuple[int, str, str]:
         output, error = io.StringIO(), io.StringIO()
@@ -423,6 +425,42 @@ class ExecLaunchShellTests(unittest.TestCase):
                 ensure.assert_called_once_with(self.folder, os.environ)
                 self.assertEqual(launch.call_args.args[:2], (program, [program, *self.launch_arguments(tool, ["argument with spaces"])]))
 
+    def test_configured_codex_start_disables_the_daemon(self) -> None:
+        identity = staff.StaffId(str(self.launch_id))
+        unit = staff.StaffRow(identity, "unit", "fixture-unit", staff.STAFF_ROOT, current_session=identity)
+        configured = member_launch.ConfiguredLaunch(accounts.numbered_account_label("codex2", "codex"),
+            member_launch.ModelId("gpt-test"), member_launch.Effort("high"))
+        with (patch.object(member_launch, "launch_member", return_value=unit),
+              patch.object(member_launch, "configured_launch", return_value=configured),
+              patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
+              patch.object(os, "execvpe") as launch):
+            self.assertEqual(self.run_exec("codex2"), (0, "", ""))
+        self.assertEqual(launch.call_args.args[1], ["/fixture/codex", "--no-daemon", "--model", "gpt-test",
+            "-c", 'model_reasoning_effort="high"', "argument with spaces"])
+
+    def test_plain_and_prepared_codex_starts_disable_the_daemon_only_for_local_interactive_sessions(self) -> None:
+        interactive: tuple[list[str], ...] = ([], ["--model", "fixture"], ["resume", str(self.launch_id)],
+                                              ["resume", "--last"], ["write a test"])
+        unchanged = (["--no-daemon"], ["exec", "task"], ["login"], ["mcp", "list"], ["queue"],
+                     ["remote-control"], ["app-server"], ["--version"], ["--help"], ["--remote=ws://fixture"])
+        with (patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
+              patch.object(os, "execvpe") as launch):
+            for label in ("codex1", "codex2"):
+                for arguments in (*interactive, *unchanged):
+                    with self.subTest(label=label, arguments=arguments):
+                        launch.reset_mock()
+                        self.assertEqual(accounts.main(["exec", label, *arguments]), 0)
+                        launch.assert_called_once()
+                        expected = ["--no-daemon", *arguments] if arguments in interactive else arguments
+                        self.assertEqual(launch.call_args.args[1], ["/fixture/codex", *expected])
+
+            for arguments, expected in (([], ["--no-daemon"]), (["--no-daemon"], ["--no-daemon"]),
+                                        (["resume", "--last"], ["--no-daemon", "resume", "--last"])):
+                with self.subTest(prepared=arguments):
+                    launch.reset_mock()
+                    _ = accounts.exec_prepared_agent("codex", "/fixture/codex", arguments, dict(os.environ))
+                    self.assertEqual(launch.call_args.args[1], ["/fixture/codex", *expected])
+
     def test_numbered_codex_uses_the_callers_override_before_loading_the_shell(self) -> None:
         default = fixtures.installed_program(self.home, "codex")
         override = fixtures.installed_program(self.root / "overrides", "custom-codex")
@@ -434,7 +472,7 @@ class ExecLaunchShellTests(unittest.TestCase):
                   patch.object(os, "execvpe") as launch):
                 self.assertEqual(self.run_exec(label), (0, "", ""))
                 program, argv, environment = cast(tuple[str, list[str], dict[str, str]], launch.call_args.args)
-                self.assertEqual((program, argv), (override, [override, "argument with spaces"]))
+                self.assertEqual((program, argv), (override, [override, "--no-daemon", "argument with spaces"]))
                 self.assertEqual(environment["CODEX_HOME"], str(self.home / ".codex2"))
                 self.assertEqual(environment["IN_NIX_SHELL"], "impure")
 

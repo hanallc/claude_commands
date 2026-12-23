@@ -4,10 +4,12 @@
 """
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -16,14 +18,17 @@ from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TypedDict, cast
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
+from scripts.lib import conf, live_settings
 from scripts.list_copy import manifest
 from scripts.list_copy.box import HOME, INSTALLED, LIBRARY, REPORT
-from scripts.list_copy.inside import PageServer, ScriptedRole, answer_sends, box_browser, outbox
+from scripts.list_copy.inside import PageServer, ScriptedRole, answer_sends, box_browser, outbox, proof_roles
 from scripts.production import list_records, staff, the_list
-from scripts.review_links import page_frame, send_hold
+from scripts.review_links import image_store, page_frame, send_hold, workflow_page
 from scripts.review_links.browser_test_support import MarionetteFirefox
 
 UNIT_TOOL = INSTALLED / "scripts/production/update_registration.py"
@@ -136,6 +141,25 @@ class Operations:
         return [line["answer"] for line in outbox() if line["program"] == "send"
                 and words in line["text"] + "\n".join(line["arguments"])]
 
+    def stores(self) -> None:
+        with self.checks.step("store: commit in hanadocs"):
+            git = ["git", "-C", str(HOME / "rust/hanadocs"), "-c", "user.name=copy", "-c", "user.email=copy@localhost"]
+            result = subprocess.run([*git, "commit", "--allow-empty", "--only", "-m", self.marker],
+                                    capture_output=True, text=True, check=False)
+            need(result.returncode == 0, result.stderr or result.stdout)
+            log = subprocess.run([*git, "log", "-1", "--format=%s"], capture_output=True, text=True, check=True)
+            need(log.stdout.strip() == self.marker, "Git did not save the marker")
+        with self.checks.step("store: publish a picture"):
+            picture = REPORT / f"{self.marker}.png"
+            pixel = base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            _ = picture.write_bytes(pixel)
+            images = image_store.images_root(PAGE_ROOT)
+            folder = images / image_store.register_file(picture, images, title=self.marker)["id"]
+            saved = image_store.read_record(folder)
+            need(saved["title"] == self.marker and (folder / saved["file"]).read_bytes() == pixel,
+                 "The picture or its marker changed")
+
     def tools(self) -> None:
         """Run each List command that an agent runs."""
         first, second = self.add("Tool one"), self.add("Tool two")
@@ -173,7 +197,7 @@ class Operations:
             need(bool(self.sent(item.identity)), "the job sent no start notice")
 
     def pages(self) -> None:
-        """Do the page operations. The server stops and starts again during one hold."""
+        """Run the page operations in the box."""
         server = PageServer()
         try:
             with box_browser(Path("/tmp/browser")) as browser:
@@ -184,12 +208,29 @@ class Operations:
                 self.held_restart(page)
                 self.failed_send(page)
                 self.unpause(page)
+                self.timer_retry(page)
                 self.question(page)
                 self.go(page)
                 self.queue(page)
+                self.workflow(page)
                 self.library(page)
         finally:
             server.stop()
+
+    def workflow(self, page: Page) -> None:
+        with self.checks.step("browser: a renamed word shows on the workflow page"), TemporaryDirectory() as folder:
+            page.server.stop()
+            try:
+                config = shutil.copytree(conf.directory(), Path(folder) / "config", copy_function=shutil.copyfile)
+                key, new = "states.queued.shown", f"Ready {self.marker[-4:]}"
+                with patch.dict(os.environ, CONF_DIR=str(config)):
+                    page.server.start()
+                    page.workflow_picture(conf.read("workflow").text(key), "workflow-before")
+                    _ = live_settings.write_live("workflow", key, new)
+                    page.workflow_picture(new, "workflow-after")
+            finally:
+                page.server.stop()
+                page.server.start()
 
     def tell(self, page: Page) -> None:
         with self.checks.step("page: Tell, after its hold"):
@@ -218,18 +259,38 @@ class Operations:
     def failed_send(self, page: Page) -> None:
         with self.checks.step("page: a failed send, then its retry"):
             item, words = self.add("Failure"), f"Failed {self.marker}"
-            answer_sends("failed 3")
+
+            def requests() -> list[tuple[str, str, str]]:
+                sends: list[tuple[str, str, str]] = []
+                for line in outbox():
+                    args = line["arguments"]
+                    if line["program"] != "send" or "--to" not in args:
+                        continue
+                    text = args[args.index("--text") + 1] if "--text" in args else line["text"]
+                    if words in text:
+                        sends.append((args[args.index("--to") + 1], text, line["answer"]))
+                return sends
+
             try:
+                answer_sends("failed 3")
                 with page.item(item):
                     page.type(item, words)
                     page.press_action(item, "tell")
-                    wait_for("no failed send in the outbox",
-                             lambda: any(answer.startswith("FAILED") for answer in self.sent(words)))
+                    wait_for("no send reached the outbox", lambda: bool(requests()))
+                    recipient, message, answer = requests()[0]
+                    need(answer.startswith("FAILED"), "the first send did not fail")
+                    # The alert to the showrunner includes the original message.
+                    wait_for("no failed alert in the outbox", lambda: any(
+                        target != recipient and text.endswith("\n" + message) and result.startswith("FAILED")
+                        for target, text, result in requests()))
                     page.picture("failed-send")
             finally:
+                page.server.stop()
                 answer_sends("")
-            wait_for("no retry reached the outbox",
-                     lambda: any(answer.startswith("SENT") for answer in self.sent(words)))
+                page.server.start()
+            wait_for("no successful retry reached the original recipient", lambda: any(
+                target == recipient and text == message and result.startswith("SENT")
+                for target, text, result in requests()))
 
     def unpause(self, page: Page) -> None:
         with self.checks.step("page: Unpause"):
@@ -238,6 +299,35 @@ class Operations:
                 page.press_action(item, "unpause")
                 wait_for("the item is still Paused",
                          lambda: list_records.ItemMark.PAUSED not in item.record.marks)
+
+    def timer_retry(self, page: Page) -> None:
+        with self.checks.step("page: a failed send goes again without a server start"):
+            item, words = self.add("Timer"), f"Timer retry {self.marker}"
+
+            def requests() -> list[tuple[str, str, str]]:
+                sends: list[tuple[str, str, str]] = []
+                for line in outbox():
+                    args = line["arguments"]
+                    if line["program"] != "send" or "--to" not in args:
+                        continue
+                    text = args[args.index("--text") + 1] if "--text" in args else line["text"]
+                    if words in text:
+                        sends.append((args[args.index("--to") + 1], text, line["answer"]))
+                return sends
+
+            answer_sends("failed 3")
+            try:
+                with page.item(item):
+                    page.type(item, words)
+                    page.press_action(item, "tell")
+                    wait_for("no send reached the outbox", lambda: bool(requests()))
+                    recipient, message, answer = requests()[0]
+                    need(answer.startswith("FAILED"), "the first send did not fail")
+            finally:
+                answer_sends("")
+            wait_for("the timer did not deliver the same words to the same person",
+                     lambda: any(person == recipient and text == message and result.startswith("SENT")
+                                 for person, text, result in requests()))
 
     def question(self, page: Page) -> None:
         with self.checks.step("page: a question, its answer and a reply"):
@@ -326,10 +416,14 @@ class Page:
 
     @contextmanager
     def open(self, fragment: str) -> Generator[None]:
-        address = f"{self.server.address}/console/studio.html"
+        with self.tab(f"{self.server.address}/console/studio.html{fragment}", 1440):
+            yield
+
+    @contextmanager
+    def tab(self, address: str, width: int) -> Generator[None]:
         problem: Failed | None = None
-        with self.browser.page(address + fragment, 1440, 900, dark=True):
-            # The browser closes at an error in its block, and the operations after this one need it.
+        with self.browser.page(address, width, 900, dark=True):
+            # Report the failure after the tab closes so the next operation can use the browser.
             try:
                 self.browser.wait_for_load(address)
                 yield
@@ -372,6 +466,19 @@ class Page:
 
     def picture(self, name: str) -> None:
         self.browser.screenshot(REPORT / f"{name}.png")
+
+    def workflow_picture(self, word: str, name: str) -> None:
+        address = self.server.address + workflow_page.PAGE_PATH + "#code/normal/1"
+        with self.tab(address, 1500):
+            self.wait(f"The workflow does not show {word} in the box and chart.", """
+const box = document.querySelector('#lane .here[data-at="queued"]');
+const node = document.querySelector('#chart .node.cur');
+const move = node?.querySelector('.mv');
+return box?.checkVisibility() && box.textContent.endsWith(arguments[0])
+    && node?.checkVisibility() && node.innerText.includes(arguments[0])
+    && move?.innerText === 'moves to ' + arguments[0];
+""", word)
+            self.picture(name)
 
 
 def refused(action: Callable[[], object], *codes: int) -> str:
@@ -419,12 +526,28 @@ def escapes(checks: Checks, request: Request, settings: manifest.ProofSettings) 
     with checks.step("escape: a saved address of the real server, and an internet address, in the browser"):
         with box_browser(Path("/tmp/escape-browser")) as browser:
             for address in (request["server_address"] + "/console/studio.html", settings.internet_address):
+                deadline = time.monotonic() + 45
                 try:
                     _ = browser.command("WebDriver:Navigate", {"url": address})
                 except RuntimeError as error:
                     need("Reached error page" in str(error), str(error))
+                # Check the error code even if Navigate already reported an error page.
+                while (remaining := deadline - time.monotonic()) > 0:
+                    reply = browser.send("WebDriver:ExecuteScript", timeout=remaining, args=[address], script="""
+const page = new URL(document.documentURI);
+if (page.pathname !== "neterror" || page.protocol !== "about:" ||
+    page.searchParams.get("u") !== new URL(arguments[0]).href) return null;
+return page.searchParams.get("e") || "missing";
+""")
+                    code = cast(dict[str, object], reply)["value"]
+                    if code is not None:
+                        need(code in ("connectionFailure", "dnsNotFound"),
+                             f"Firefox reported {code} for {address}. This does not prove a failed connection.")
+                        break
+                    time.sleep(min(0.1, remaining))
                 else:
-                    raise Failed(f"the browser opened {address}")
+                    raise Failed(f"Firefox did not report a connection error for {address}")
+
 
 
 def writable_mounts() -> list[str]:
@@ -434,8 +557,22 @@ def writable_mounts() -> list[str]:
     for line in Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines():
         before, _, after = line.partition(" - ")
         fields = before.split()
-        if after.split()[0] not in private and not fields[4].startswith("/dev/") and "rw" in fields[5].split(",") and "ro" not in fields[5].split(","):
-            found.append(f"{fields[3]} at {fields[4]}")
+        filesystem, _, options = after.split(maxsplit=2)
+        flags = fields[5].split(",")
+        if filesystem in private or "rw" not in flags or "ro" in flags:
+            continue
+        if filesystem != "overlay" and fields[4].startswith("/dev/"):
+            continue
+        source = fields[3]
+        if filesystem == "overlay":
+            source = next((option.removeprefix("upperdir=") for option in options.split(",")
+                           if option.startswith("upperdir=")), "")
+            if source.startswith("/oldroot/"):
+                source = source.removeprefix("/oldroot")
+            source = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), source)
+            found.append(f"{source or 'unknown write folder'} at {fields[4]} (overlay)")
+        else:
+            found.append(f"{source} at {fields[4]}")
     return found
 
 
@@ -443,10 +580,10 @@ def main() -> int:
     request = cast(Request, json.loads(sys.stdin.read()))
     settings = manifest.read_proof()
     checks = Checks()
-    producer, member = ScriptedRole.named(settings.producer), ScriptedRole.named(settings.member)
+    producer, member = proof_roles()
     operations = Operations(checks, request["marker"], producer, member)
     try:
-        for group in (operations.tools, operations.scheduled, operations.pages):
+        for group in (operations.stores, operations.tools, operations.scheduled, operations.pages):
             with checks.step(f"{group.__name__}: finish"):
                 group()
         escapes(checks, request, settings)

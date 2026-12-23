@@ -16,29 +16,64 @@ from unittest import mock
 from scripts.aws_target import cargo_box, gate_box, gate_source, ledger
 
 TOOL = r'''
-import json, os, subprocess, sys
-from pathlib import Path
-tool = Path(sys.argv[0]).name
+import os, sys
+tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
-case = Path.cwd().parent.name
+case = os.path.basename(os.path.dirname(os.getcwd()))
 if case == 'memory' and tool in ('rustup', 'nix'):
     import signal
     signal.pause()
 if tool == 'rustup':
     assert args == ['toolchain','install','1.90.0','--profile','minimal','--no-self-update','--component','rustfmt']
-    folder = Path(os.environ['RUSTUP_HOME']) / 'toolchains/test/bin'
-    folder.mkdir(parents=True)
-    (folder / 'cargo').symlink_to(Path(__file__).resolve())
+    folder = os.path.join(os.environ['RUSTUP_HOME'], 'toolchains/test/bin')
+    os.makedirs(folder)
+    os.symlink(os.path.realpath(__file__), os.path.join(folder, 'cargo'))
 elif tool == 'nix':
     assert 'develop' in args
     if case in ('prepare-memory-output', 'prepare-timeout-output'):
-        import signal
+        import signal, subprocess
+        from pathlib import Path
         child = subprocess.Popen([sys.executable,'-c','import signal; signal.pause()'], start_new_session=True)
         Path('child').write_text(str(child.pid))
         print('Nix stopped during setup', flush=True)
         print('Nix detail https://example.invalid/?signature=private', file=sys.stderr, flush=True)
+        if case == 'prepare-timeout-output':
+            print('first-priv', end='', flush=True)
         Path('printed').touch()
         signal.pause()
+    if case == 'cut-overlap':
+        os.write(1, b'private-X\xc3')
+        sys.exit(1)
+    if case in ('label-overlap', 'link-overlap', 'value-overlap'):
+        print({'label-overlap': 'TEST_API_KEY=fixture',
+               'link-overlap': 'https://example.invalid/?signature=private after',
+               'value-overlap': 'left-middle-right'}[case])
+        sys.exit(1)
+    if case == 'cut-utf8':
+        os.write(1, 'private-é'.encode()[:-1])
+        sys.exit(1)
+    if case == 'embedded-assignment':
+        print('first-private TOKEN=second-private')
+        sys.exit(1)
+    if case == 'repeated':
+        print('e')
+        sys.exit(1)
+    if case == 'multiline':
+        print('TEST_API_KEY = "synthetic-nix";')
+        print('first-private\nsecond-private')
+        print('d'*65531 + ' first-private\nsecond-private end')
+        print('f'*131072 + ' https://example.invalid/?X-Amz-Security-Token=private trailing detail')
+        print('https://example.invalid/' + 'q'*131072 + '?signature=hidden after')
+        sys.exit(1)
+    if case == 'long':
+        print('a'*65530 + ' TEST_API_KEY = "synthetic-nix";')
+        print('b'*65530 + ' https://example.invalid/?signature=private end')
+        print('x'*65530 + ' TOKEN_β=hidden')
+        print('https://'*2048 + ' plain')
+        print('KEY_'*262144)
+        print('z'*1048576)
+        print('omit-me' + 'w'*1048570)
+        os.write(2, b'k'*65535 + b'\xff\xff\n')
     if case == 'hook-secret':
         print('Shell failure TEST_API_KEY=synthetic-example')
         print('Value from request: synthetic-received', file=sys.stderr)
@@ -50,14 +85,17 @@ elif tool == 'nix':
         print('Missing system library')
         sys.exit(1)
     print('Shell startup')
+    if case == 'long':
+        print('c'*65536, end='')
     assert args[-4:-1] == ['-c', 'env -0 > "$1"', 'bash']
-    Path(args[-1]).write_text('LIBRARY_PATH=fixture\0PATH=build-tool-tripwires:' + os.environ['PATH'] + '\0')
+    with open(args[-1], 'w') as shell:
+        shell.write('LIBRARY_PATH=fixture\0PATH=build-tool-tripwires:' + os.environ['PATH'] + '\0')
 elif tool == 'curl':
     assert args[-1] == 'https://get.nexte.st/0.9.143/linux-musl'
-    Path(args[args.index('--output')+1]).touch()
+    open(args[args.index('--output')+1], 'a').close()
 elif tool == 'tar':
-    assert Path(args[1]).is_file()
-    (Path(args[-1]) / 'cargo-nextest').symlink_to(Path(__file__).resolve())
+    assert os.path.isfile(args[1])
+    os.symlink(os.path.realpath(__file__), os.path.join(args[-1], 'cargo-nextest'))
 elif tool == 'cargo' and args[0] == 'nextest':
     os.execvp('cargo-nextest', ['cargo-nextest', *args])
 elif tool == 'cargo-nextest' and args == ['nextest', '--version']:
@@ -66,14 +104,16 @@ elif args == ['fetch', '--locked']:
     if case == 'fetch':
         print('Fetch failed https://example.invalid/?signature=private', file=sys.stderr)
         sys.exit(1)
-    Path('fetched').touch()
+    open('fetched', 'a').close()
 else:
+    import json
     assert tool == 'cargo-nextest'
     if case in ('locked','frozen'):
-        assert Path('fetched').exists() and args[:2] == ['nextest','run']
+        assert os.path.exists('fetched') and args[:2] == ['nextest','run']
     else:
-        assert Path('fetched').exists() and args[:3] == ['nextest','run','--locked']
-    Path('arguments').write_text(json.dumps(args))
+        assert os.path.exists('fetched') and args[:3] == ['nextest','run','--locked']
+    with open('arguments', 'w') as output:
+        json.dump(args, output)
     if case in ('empty', 'allowed'):
         print('Starting 0 tests across 0 binaries', file=sys.stderr)
         sys.exit(0)
@@ -81,8 +121,11 @@ else:
         assert args[-4:] == ['--workspace','--','--exact','check']
     else:
         assert args[-1] == '--workspace'
-    Path('environment').write_text(json.dumps(dict(os.environ)))
+    with open('environment', 'w') as output:
+        json.dump(dict(os.environ), output)
     if case in ('timeout', 'orphan'):
+        import subprocess
+        from pathlib import Path
         child = subprocess.Popen([sys.executable,'-c','import signal; signal.pause()'], start_new_session=True)
         Path('child').write_text(str(child.pid))
         if case == 'timeout':
@@ -92,9 +135,21 @@ else:
         sys.exit(101)
     if case == 'nextest-stderr-link':
         print('Test warning https://example.invalid/?signature=private', file=sys.stderr)
+    if case == 'live':
+        import select
+        from pathlib import Path
+        print('Live detail https://example.invalid/?signature=private', file=sys.stderr, flush=True)
+        select.select([], [], [], 1)
+        assert 'Live detail [redacted]' in Path('../gate.log').read_text()
     if case == 'compile-progress':
         print('   Compiling proc-macro2 v1.0.106', file=sys.stderr)
-    if case in ('compile-and-ice', 'unsupported', 'compile-progress', 'identifier-killed', 'panic', 'rustc', 'compile', 'killed', 'disk', 'unknown', 'io', 'oom', 'signal-text', 'macro', 'process', 'second', 'no-span'):
+    faults = {'llvm':'LLVM ERROR: IO failure', 'rustc-llvm':'rustc-LLVM ERROR: IO failure on output stream: No space left on device',
+              'bare-killed':'signal: 9, SIGKILL', 'bare-disk':'No space left on device',
+              'bare-io':'Input/output error', 'bare-oom':'out of memory',
+              'bare-process':"  process didn't exit successfully: rustc (signal: 9, SIGKILL)"}
+    if case in faults:
+        print(faults[case], file=sys.stderr)
+    if case in faults or case in ('compile-and-ice', 'unsupported', 'compile-progress', 'identifier-killed', 'panic', 'rustc', 'compile', 'killed', 'disk', 'unknown', 'io', 'oom', 'signal-text', 'macro', 'process', 'second', 'no-span'):
         if case != 'unknown':
             header = {'macro': 'Too many open files', 'identifier-killed': 'cannot find value `killed` in this scope',
                       'panic': 'proc macro panicked: Too many open files (os error 24)'}.get(case, 'mismatched types')
@@ -103,7 +158,7 @@ else:
             if case == 'signal-text':
                 rendered += '2 | let x: u32 = "signal: 0";\n'
             span = dict(file_name='src/lib.rs', is_primary=True)
-            event = dict(reason='compiler-message', manifest_path=str(Path.cwd() / 'Cargo.toml'),
+            event = dict(reason='compiler-message', manifest_path=os.path.join(os.getcwd(), 'Cargo.toml'),
                 target=dict(kind=['lib']), message=dict(level='error', message=header, rendered=rendered,
                 code=None if case in ('macro', 'panic') else dict(code=code), spans=[] if case == 'no-span' else [span]))
             print(json.dumps(event))
@@ -183,7 +238,7 @@ class CargoBoxTests(unittest.TestCase):
         tool = root / 'cargo-nextest'
         _ = tool.write_text('#!/bin/sh\necho cargo-nextest 0.9.143\n')
         tool.chmod(0o700)
-        with mock.patch.dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']):
+        with mock.patch.dict(os.environ, BUILDLOG_UNIT='tools', PATH=str(root) + os.pathsep + os.environ['PATH']):
             task = cargo_box.request(repo, 'HEAD', folder, ['--workspace'], {}, guest=root / 'guest')
             with self.assertRaises(ValueError):
                 _ = cargo_box.request(repo, 'HEAD', folder, ['--workspace', '--no-run'], {})
@@ -201,26 +256,42 @@ class CargoBoxTests(unittest.TestCase):
             with mock.patch.object(gate_source, 'archive', side_effect=pack_tree), self.assertRaisesRegex(OSError, 'guest pack'):
                 _ = cargo_box.request(repo, 'HEAD', failed, ['--workspace'], {}, guest=root / 'guest')
             self.assertFalse(list(failed.rglob(gate_source.SOURCE_ARCHIVE)))
+        self.assertEqual(task['unit'], 'tools')
         self.assertEqual(task['cargo_commit'], gate_source.git(repo, 'rev-parse', 'HEAD'))
         self.assertEqual(task['cargo_tree'], gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'))
-        for name, prefix, pack in (('guest', '', folder), ('cargo', 'cargo_', folder / 'cargo')):
-            archive = pack / gate_source.SOURCE_ARCHIVE
-            links = {'commit': str(task[prefix + 'commit']), 'tree': str(task[prefix + 'tree']),
-                     'source_sha256': gate_source.archive_sha256(archive)}
-            revision: dict[str, object] = {'origin_main': links['commit'], 'origin_main_tree': links['tree']}
-            def download(_name: str, destination: Path, path: Path = archive) -> None:
-                _ = shutil.copyfile(path, destination)
-            box = root / (name + '-box')
+        def download(name: str, destination: Path) -> None:
+            pack = {'source': folder, 'cargo_source': folder / 'cargo'}[name]
+            _ = shutil.copyfile(pack / gate_source.SOURCE_ARCHIVE, destination)
+
+        links = {'commit': str(task['commit']), 'tree': str(task['tree']), 'origin': str(task['origin']),
+                 'source_sha256': gate_source.archive_sha256(folder / gate_source.SOURCE_ARCHIVE)}
+        guest = root / 'guest-box'
+        guest.mkdir()
+        checkout = gate_box.restore_current_files(guest, links, task, download)
+        self.assertEqual((checkout / 'guest').read_text(), 'guest')
+        with self.assertRaisesRegex(gate_box.GuestSourceRejected, 'checksum'):
+            _ = gate_box.restore_current_files(guest, {**links, 'source_sha256': 'bad'}, task, download)
+
+        def restore_cargo(box: Path, checksum: str) -> Path:
             box.mkdir()
-            checkout = gate_box.restore_current_files(box, links, revision, download)
-            self.assertEqual((checkout / name).read_text(), name)
-            with self.assertRaisesRegex(gate_box.GuestSourceRejected, 'checksum'):
-                _ = gate_box.restore_current_files(box, {**links, 'source_sha256': 'bad'}, revision, download)
+            config = box / 'repo/config'
+            config.mkdir(parents=True)
+            _ = shutil.copyfile(Path(__file__).resolve().parents[2] / 'config/cloud_gate.conf', config / 'cloud_gate.conf')
+            cargo_links = {'cargo_sha256': checksum, 'expires': '4102444800', 'module_time_limit_s': '30'}
+            with mock.patch.object(cargo_box, 'run', return_value={}):
+                _ = cargo_box.run_guest(box, task, cargo_links, download)
+            return box / 'cargo/repo'
+
+        cargo = restore_cargo(root / 'cargo-box', gate_source.archive_sha256(folder / 'cargo' / gate_source.SOURCE_ARCHIVE))
+        self.assertEqual((cargo / 'cargo').read_text(), 'cargo')
+        self.assertEqual(gate_source.git(cargo, 'remote'), '')
+        with self.assertRaisesRegex(gate_box.GuestSourceRejected, 'checksum'):
+            _ = restore_cargo(root / 'bad-cargo-box', 'bad')
 
     def test_nextest(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory()))
         tool = root / 'tool'
-        _ = tool.write_text('#!' + sys.executable + '\n' + TOOL)
+        _ = tool.write_text('#!' + sys.executable + ' -IS\n' + TOOL)
         tool.chmod(0o700)
         for name in ('rustup', 'nix', 'curl', 'tar'):
             (root / name).symlink_to(tool)
@@ -230,6 +301,12 @@ class CargoBoxTests(unittest.TestCase):
         self.assertEqual(lost, cargo_box.NotRun('lost'))
         for case, verdict in (('off', 'pass'), ('on', 'pass'), ('prepare', 'error'), ('version', 'error'),
                               ('missing', 'error'), ('compile', 'fail'), ('failure', 'fail'), ('network', 'error'),
+                              ('bare-killed', 'error'), ('bare-disk', 'error'), ('bare-io', 'error'),
+                              ('bare-oom', 'error'), ('bare-process', 'error'), ('long', 'pass'), ('live', 'pass'),
+                              ('label-overlap', 'error'), ('cut-overlap', 'error'),
+                              ('link-overlap', 'error'), ('value-overlap', 'error'),
+                              ('cut-utf8', 'error'), ('embedded-assignment', 'error'),
+                              ('multiline', 'error'), ('repeated', 'error'), ('llvm', 'error'), ('rustc-llvm', 'error'),
                               ('killed', 'error'), ('disk', 'error'), ('unknown', 'error'), ('io', 'error'), ('oom', 'error'),
                               ('hook', 'pass'), ('fetch', 'error'), ('signal-text', 'fail'), ('macro', 'error'),
                               ('compile-and-ice', 'error'), ('unsupported', 'error'), ('final-record', 'error'),
@@ -242,6 +319,11 @@ class CargoBoxTests(unittest.TestCase):
             with self.subTest(case=case), mock.patch.dict(os.environ, PATH=str(root), SECRET='private',
                                                           LINK='https://example.invalid/?signature=private'):
                 box = root / case
+                address = f'unix:path={box}/bus'
+                if case == 'on':
+                    os.environ['DBUS_SESSION_BUS_ADDRESS'] = address
+                else:
+                    _ = os.environ.pop('DBUS_SESSION_BUS_ADDRESS', None)
                 source = box / 'repo'
                 source.mkdir(parents=True)
                 _ = (source / 'rust-toolchain.toml').write_text('[toolchain]\nchannel="1.90.0"\ncomponents=["rustfmt"]')
@@ -255,6 +337,22 @@ class CargoBoxTests(unittest.TestCase):
                 if case == 'exact':
                     task['arguments'] = ['--workspace', '--', '--exact', 'check']
                 task['test_environment'] = {'TEST_API_KEY': 'synthetic-received'} if case == 'hook-secret' else {'CASE': 'yes'}
+                if case == 'label-overlap':
+                    task['test_environment'] = {'TEST_API_KEY': 'KEY'}
+                if case == 'cut-overlap':
+                    task['test_environment'] = {'TOKEN': 'private-X', 'PASSWORD': 'Xé-end'}
+                if case == 'link-overlap':
+                    task['test_environment'] = {'TOKEN': 'https://example.invalid/'}
+                if case == 'value-overlap':
+                    task['test_environment'] = {'TOKEN': 'left-middle', 'PASSWORD': 'middle-right'}
+                if case == 'cut-utf8':
+                    task['test_environment'] = {'TEST_API_KEY': 'private-é-end'}
+                if case == 'embedded-assignment':
+                    task['test_environment'] = {'TEST_API_KEY': 'first-private TOKEN=second-private'}
+                if case == 'repeated':
+                    task['test_environment'] = {'TEST_API_KEY': 'e\n'*30}
+                if case in ('multiline', 'prepare-timeout-output'):
+                    task['test_environment'] = {'TEST_API_KEY': 'first-private\nsecond-private'}
                 if case in ('orphan', 'timeout', 'prepare-memory-output', 'prepare-timeout-output'):
                     child = subprocess.run([sys.executable, '-c', CHILD_CASE, str(source)],
                         cwd=Path(__file__).resolve().parents[2], input=json.dumps(task), text=True,
@@ -269,6 +367,51 @@ class CargoBoxTests(unittest.TestCase):
                     report = ledger.mapping(cast(object, json.loads(child.stdout.splitlines()[1])))
                 else:
                     report = run_fixture(source, task)
+                if case == 'long':
+                    text = log.read_text()
+                    self.assertTrue('a'*65530 + ' TEST_API_KEY =[redacted]' in text)
+                    self.assertTrue('b'*65530 + ' [redacted] end' in text)
+                    self.assertTrue('Shell startup\n' + 'c'*65536 + '\n' in text)
+                    with self.subTest(record='unicode'):
+                        self.assertTrue(' TOKEN_β=[redacted]' in text)
+                    with self.subTest(record='invalid'):
+                        self.assertTrue('k'*65535 + '\ufffd\ufffd\n' in text)
+                    self.assertTrue('\n' + 'KEY_'*262144 + '\n' in text)
+                    with self.subTest(record='limit'):
+                        self.assertTrue('z'*1048576 + '\n[record over 1 MiB omitted]\n' in text)
+                        self.assertFalse('omit-me' in text)
+                    self.assertTrue('https://'*2048 + ' plain' in text)
+                    self.assertNotIn('synthetic-nix', text)
+                if case == 'label-overlap':
+                    self.assertIn('TEST_API_[redacted]=[redacted]', log.read_text().splitlines())
+                if case == 'link-overlap':
+                    self.assertIn('[redacted] after', log.read_text().splitlines())
+                if case in ('cut-overlap', 'value-overlap'):
+                    self.assertIn('[redacted]', log.read_text().splitlines())
+                if case == 'cut-utf8':
+                    self.assertNotIn('private-', log.read_text())
+                    self.assertIn('[redacted]', log.read_text().splitlines())
+                if case == 'embedded-assignment':
+                    self.assertNotIn('first-private', log.read_text())
+                    self.assertNotIn('second-private', log.read_text())
+                    self.assertIn('[redacted]', log.read_text().splitlines())
+                if case == 'disk':
+                    self.assertEqual(log.read_text().count('error: No space left on device'), 1)
+                if case == 'repeated':
+                    self.assertLess(log.stat().st_size, 256)
+                if case == 'prepare-timeout-output':
+                    self.assertNotIn('first-priv', log.read_text())
+                    self.assertIn('Nix stopped during setup\n[redacted]\n', log.read_text())
+                if case == 'live':
+                    self.assertEqual(log.read_text().count('Live detail'), 1)
+                if case == 'multiline':
+                    self.assertNotIn('synthetic-nix', log.read_text())
+                    self.assertNotIn('first-private', log.read_text())
+                    self.assertNotIn('second-private', log.read_text())
+                    self.assertTrue('d'*65531 + ' [redacted]\n[redacted] end' in log.read_text())
+                    self.assertTrue('[redacted] trailing detail' in log.read_text())
+                    self.assertIn('[redacted] after', log.read_text())
+                    self.assertNotIn('example.invalid', log.read_text())
                 if case == 'memory':
                     self.assertIn('memory limit', str(report['error']))
                     self.assertGreaterEqual(int(str(report['memory_peak_bytes'])), 10 * 1024**3)
@@ -318,6 +461,10 @@ class CargoBoxTests(unittest.TestCase):
                     self.assertEqual(report['crates'], {'alpha': dict(passed=1, failed=0, skipped=0),
                                                         'beta': dict(passed=1, failed=0, skipped=1)})
                     env = ledger.mapping(cast(object, json.loads((source / 'environment').read_text())))
+                    if case == 'on':
+                        self.assertEqual(env['DBUS_SESSION_BUS_ADDRESS'], address)
+                    else:
+                        self.assertNotIn('DBUS_SESSION_BUS_ADDRESS', env)
                     self.assertEqual(env.get('CARGO_PROFILE_DEV_DEBUG'), '0' if case == 'off' else None)
                     for key in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'TMPDIR'):
                         self.assertEqual(env[key], str(box / key))

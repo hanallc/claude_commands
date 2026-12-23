@@ -7,8 +7,10 @@ import shutil
 import tempfile
 import subprocess
 import sys
+import threading
 import unittest
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, redirect_stderr
 from io import StringIO
 from pathlib import Path
@@ -18,6 +20,7 @@ from uuid import UUID
 
 from scripts.lib import build_folders, file_lock, folder_publication, session_folder
 from scripts.lib.session_folder import Member
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records
 from scripts.production import staff
 
@@ -84,6 +87,19 @@ class SessionFolderTests(unittest.TestCase):
         self.assertEqual(observed, ["lock", "index"])
         with build_folders.hold_publication_names(names, borrow=False):
             self.assertEqual(session_folder.folder_for(self.root, "caller"), folder)
+
+        shared = build_folders.path_change_names(tuple(self.root / name for name in (
+            session_folder.HOLDS, session_folder.INDEX, session_folder.LOCK)))
+        outer = build_folders.path_change_names((self.root / "source",))
+        for borrowed in ((), shared):
+            with (self.subTest(borrowed=borrowed), build_folders.hold_publication_names(outer, shared=borrowed),
+                  session_folder.hold_folder_publication(self.root, (folder,))):
+                with build_folders.hold_publication_names((), shared=shared, borrow=False):
+                    require_publication("borrow")
+                for name in shared:
+                    with self.assertRaises(build_folders.PublicationNameHeld), build_folders.hold_publication_names(
+                            (name,), borrow=False):
+                        self.fail(f"{name.path} was available")
 
     def test_prepare_launch_selects_the_session_folder_or_keeps_the_environment(self) -> None:
         for case, expected in (("member", "verify"), ("saved", "previous"), ("cwd", "checkout"),
@@ -179,6 +195,7 @@ class SessionFolderTests(unittest.TestCase):
         for cause, fails, told in ((held, False, ""), (held, True, f"session folder: {held}\n"),
                                    (OSError("no space"), False, "session folder: no space\n")):
             with (self.subTest(cause=cause, fails=fails), redirect_stderr(StringIO()) as errors,
+                  patch.object(session_folder, "_lock_wait_seconds", return_value=0),
                   patch.object(session_folder, "hold_folder_publication", side_effect=cause) as publication):
                 try:
                     with session_folder.prepare_launch(launch, environment, self.root) as prepared:
@@ -189,6 +206,35 @@ class SessionFolderTests(unittest.TestCase):
                     self.assertTrue(fails)
                 publication.assert_called_once()
                 self.assertEqual(errors.getvalue(), told)
+
+    def test_launch_retries_when_cleanup_releases_the_holds_name(self) -> None:
+        self.root.mkdir()
+        names = folder_publication.path_change_names((self.root / session_folder.HOLDS,))
+        self.assertTrue(names)
+        refused = threading.Event()
+        publish = session_folder.hold_folder_publication
+
+        @contextmanager
+        def observe(root: Path, folders: Iterable[Path], *, migrate: bool = False) -> Generator[None]:
+            try:
+                with publish(root, folders, migrate=migrate):
+                    yield
+            except folder_publication.PublicationNameHeld as error:
+                self.assertEqual(error.key.components[-1], session_folder.HOLDS)
+                refused.set()
+                raise
+
+        def start() -> str:
+            with session_folder.prepare_launch(session_folder.claude_launch([]), {}, self.root / "checkout") as prepared:
+                return prepared["TMPDIR"]
+
+        with (patch.object(session_folder, "hold_folder_publication", new=observe),
+              patch.object(session_folder, "_lock_wait_seconds", return_value=TEST_HANG_GUARD_SECS),
+              ThreadPoolExecutor(max_workers=1) as pool):
+            with folder_publication.hold_publication_names(names):
+                result = pool.submit(start)
+                self.assertTrue(refused.wait(TEST_HANG_GUARD_SECS))
+            self.assertEqual(result.result(), str(session_folder.temp_folder(self.root / "checkout")))
 
     def test_a_worker_start_does_not_tell_a_held_name(self) -> None:
         self.root.mkdir()
@@ -225,6 +271,52 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
         with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.environ), cwd) as folder:
             self.assertEqual(Path(folder["TMPDIR"]), session_folder.temp_folder(cwd))
 
+    def test_fifty_simultaneous_starts_keep_their_temp_folders(self) -> None:
+        self.root.mkdir()
+        sessions = [f"session-{index}" for index in range(50)]
+        for name in sessions:
+            folder = self.root / name
+            folder.mkdir()
+            session_folder.write_record(folder, {"owner": name, "session_id": name})
+            with session_folder.ended_folder_hold(folder, create=True) as acquired:
+                self.assertTrue(acquired)
+        start = threading.Barrier(len(sessions), timeout=TEST_HANG_GUARD_SECS)
+
+        def slow_registry(*, deadline: float) -> session_records.RegistryRead:
+            del deadline
+            _ = threading.Event().wait(0.2)
+            return session_records.RegistryRead((), ())
+
+        def resume(name: str) -> str:
+            launch = session_folder.claude_launch(["--resume", name])
+            _ = start.wait()
+            with session_folder.prepare_launch(launch, {}, self.root / name,
+                                               member=session_folder.FolderOwner.UNSTAFFED) as prepared:
+                return prepared.get("TMPDIR", "")
+
+        with (patch.object(session_folder, "_lock_wait_seconds", return_value=TEST_HANG_GUARD_SECS),
+              patch.object(session_records, "read_registry", new=slow_registry),
+              ThreadPoolExecutor(max_workers=len(sessions)) as pool):
+            actual = list(pool.map(resume, sessions))
+        self.assertEqual(actual.count(""), 0)
+        self.assertEqual(actual, [str(session_folder.temp_folder(self.root / name)) for name in sessions])
+
+    def test_simultaneous_starts_of_one_session_use_separate_folders(self) -> None:
+        self.root.mkdir()
+        together = threading.Barrier(2, timeout=TEST_HANG_GUARD_SECS)
+
+        def start() -> str:
+            launch = session_folder.claude_launch(["--resume", "conversation"])
+            _ = together.wait()
+            with session_folder.prepare_launch(launch, {}, self.root / "checkout") as prepared:
+                _ = together.wait()
+                return prepared["TMPDIR"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(start) for _ in range(2)]
+            self.assertEqual({result.result() for result in results},
+                             {str(session_folder.temp_folder(self.root / name)) for name in ("checkout", "checkout-2")})
+
     def test_resume_selects_another_folder_when_the_indexed_folder_is_held(self) -> None:
         self.root.mkdir()
         cwd = self.root / "checkout"
@@ -260,7 +352,12 @@ with session_folder.prepare_launch(session_folder.claude_launch([]), dict(os.env
             seen.append(registry)
             return self.session_liveness(session_id, registry, deadline=deadline)
 
-        with (patch.object(session_records, "read_registry", return_value=reading) as read,
+        def read_unlocked(*, deadline: float) -> session_records.RegistryRead:
+            del deadline
+            with session_folder.root_lock(self.root, deadline=0):
+                return reading
+
+        with (patch.object(session_records, "read_registry", side_effect=read_unlocked) as read,
               patch.object(session_records, "session_liveness", side_effect=liveness)):
             launch = session_folder.claude_launch(["--session-id", "new"])
             with session_folder.prepare_launch(launch, {}, cwd, member=unstaffed) as folder:

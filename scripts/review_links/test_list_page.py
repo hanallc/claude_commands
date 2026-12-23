@@ -26,8 +26,8 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 from scripts.production import (
-    investigation, list_destination, list_records, change_record_alert, change_review, change_routing, list_exchange, record_store,
-    showrunners, staff, the_list, update_registration,
+    delivery_state, investigation, list_design, list_destination, list_records, list_settings, change_record_alert, change_review, change_routing, list_exchange, queue_order, record_store,
+    repeat_rule, showrunners, staff, the_list, update_registration, workflow,
 )
 from scripts.agents.remote import local_machine
 from scripts.lib import build_folders, conf, file_lock, scratch
@@ -39,7 +39,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
-    console, fuzzy_search, image_store, list_page, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
+    console, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
     review_page,
 )
@@ -54,6 +54,797 @@ from scripts.worktree import worktree_records, worktrees
 
 
 class ListPageTests(ListPageFixture):
+    def test_a_video_link_has_no_thumbnail(self) -> None:
+        root = self.root / "reviews"
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = image_store.register_file(video, image_store.images_root(root), "Movement", allow_video=True)
+        link = f"/console/images.html#image={record['id']}"
+        item = self.add("Check the video", evidence=link)
+        detail = list_page.render_item_detail(root, list_page.ListRecord(MORTY.id, item),
+                                             status=change_page.DeliveryStatus(root),
+                                             review_records=list_page.LinkedReviewRead.FROM_DISK).decode()
+        links = detail.split('<section class="item-links">', 1)[1].split("</section>", 1)[0]
+        self.assertIn(f'data-list-picture="{record["id"]}"', links)
+        self.assertIn(f'href="{link}"', links)
+        self.assertNotIn("<img", links)
+
+    def test_item_log_shows_unit_values_as_owners(self) -> None:
+        folder = list_records.folder(MORTY.id)
+        other_unit = replace(OTHER, kind="unit")
+        members = staff.StaffSnapshot((MORTY, DWIGHT, OWNER, other_unit))
+        with staff.supplied_snapshot(members):
+            list_settings.write_model(folder, list_settings.Model.OLD)
+            item = the_list.add(MORTY.id, "Check the release", owner=other_unit.id, source="nate",
+                                changes={"item_type": list_records.ItemType.BUG, "unit": other_unit.name})
+            keys = MORTY.id, item.id
+            _ = the_list.update(*keys, {"owner": OWNER.id, "unit": "unknown-team",
+                                        "next_step": "Read the release notes."}, source="nate")
+            _ = the_list.update(*keys, {"unit": other_unit.name}, source="nate")
+            _ = the_list.update(*keys, {"unit": ""}, source="nate")
+            saved = the_list.update(*keys, {"unit": "last-team"}, source="nate")
+            old = self.render_sequence_detail(saved)
+            list_settings.write_model(folder, list_settings.Model.NEW)
+            new = self.render_sequence_detail(saved)
+
+        def rows(detail: str) -> dict[str, str]:
+            log = detail.split('<ol class="list-log">', 1)[1].split("</ol>", 1)[0]
+            return dict(re.findall(r'data-log-index="([0-9]+)">(.*?)</li>', log, re.DOTALL))
+
+        previous = rows(old)
+        self.assertEqual(list(previous), ["4", "3", "2", "1", "0"])
+        self.assertIn("Log <b>5</b>", old)
+        for row in previous.values():
+            self.assertIn(">Unit<", row)
+        self.assertIn("Not recorded", previous["3"])
+        self.assertIn("unknown-team", previous["1"])
+        self.assertIn(other_unit.name, previous["2"])
+        self.assertEqual(previous["0"].count(">Owner<"), 1)
+
+        current = rows(new)
+        self.assertEqual(list(current), ["4", "2", "1", "0"])
+        self.assertIn("Log <b>4</b>", new)
+        self.assertNotIn(">Unit<", new)
+        self.assertEqual(current["0"].count(">Owner<"), 1)
+        owner_row = re.search(r"<dt>[^<]*Owner</dt><dd>.*?</dd>", previous["0"])
+        assert owner_row is not None
+        self.assertIn(owner_row.group(), current["0"])
+        self.assertIn(owner_row.group(), current["2"])
+        self.assertEqual(current["1"].count(">Owner<"), 2)
+        self.assertLess(current["1"].index(OWNER.name), current["1"].index("unknown-team"))
+        self.assertIn("Read the release notes.", current["1"])
+        self.assertIn(">Owner</dt><dd>last-team</dd>", current["4"])
+        added = saved.log[0]
+        assert isinstance(added.what, list_records.FieldChange)
+        named = replace(added, what=replace(added.what, fields={**added.what.fields, "owner": other_unit.name}))
+        with staff.supplied_snapshot(members):
+            legacy = rows(self.render_sequence_detail(replace(saved, log=(named, *saved.log[1:]))))
+        self.assertEqual(legacy["0"].count(">Owner<"), 1)
+        record = list_records.load(*keys)
+        self.assertEqual(record.unit, "last-team")
+        self.assertEqual(record.log, saved.log)
+
+    def test_workflow_words_and_fixed_values(self) -> None:
+        root = self.root / "reviews"
+        bug = self.add("Check the page", item_type=list_records.ItemType.BUG)
+        request = self.add("Choose the layout")
+        request = the_list.update(MORTY.id, request.id, {
+            "marks": frozenset({list_records.ItemMark.NEEDS_ME}),
+            "needs_me_sentence": "Choose a layout."}, source=DWIGHT.name)
+        question = self.answered_list_question()
+        for title in ("Read the report", "Check the result"):
+            item = self.add(title)
+            _ = the_list.close(MORTY.id, item.id, "Complete.", source="nate")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        original = list_page.render(root, include_counts=False).decode()
+        self.assertIn(f'data-script-version="{list_page.WORK_VERSION}"', original)
+        text = text.replace("types.bug.shown=Bug", "types.bug.shown=Defect")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+        renamed = list_page.render(root, include_counts=False).decode()
+        version = renamed.split('data-script-version="', 1)[1].split('"', 1)[0]
+        self.assertNotEqual(version, list_page.WORK_VERSION)
+        self.assertIn('"Working": "working"', renamed.split("const stateSearchText=", 1)[1].split(";", 1)[0])
+        self.assertIn('"Needs me": "needs me"', renamed.split("const markSearchText=", 1)[1].split(";", 1)[0])
+
+        text = text.replace("states.working.shown=Working", "states.working.shown=In progress")
+        text = text.replace("states.delivered.shown=Delivered", "states.delivered.shown=Ready")
+        text = text.replace("states.closed.shown=Closed", "states.closed.shown=Finished")
+        text = text.replace("marks.needs_me.shown=Needs me", "marks.needs_me.shown=My turn")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
+
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            page = list_page.render(root, include_counts=False).decode()
+        reads.assert_called_once()
+        row = page.split(f'data-key="{MORTY.id}/{bug.id}"', 1)[1].split("</tbody>", 1)[0]
+        self.assertIn('data-state="Working"', row)
+        self.assertIn('>In progress</span>', row)
+        self.assertIn('aria-label="Defect" title="Defect" data-item-type="bug"', row)
+        mark = page.split(f'data-key="{MORTY.id}/{request.id}"', 1)[1].split("</tbody>", 1)[0]
+        self.assertIn('data-marks="[&quot;Needs me&quot;]"', mark)
+        self.assertIn('>My turn</span>', mark)
+        self.assertIn('data-state-note="Needs me">You: Choose a layout.</small>', mark)
+        chip = page.split('id="filter-type-bug"', 1)[1].split("</button>", 1)[0]
+        self.assertIn('data-filter-value="bug"', chip)
+        self.assertIn('</span>Defect', chip)
+        self.assertIn('"Working": "in progress"', page.split("const stateSearchText=", 1)[1].split(";", 1)[0])
+        self.assertIn('"Needs me": "my turn"', page.split("const markSearchText=", 1)[1].split(";", 1)[0])
+        for words, match, other in (("In progress", bug, question), ("My turn", request, bug)):
+            with self.subTest(search=words):
+                result = list_page.render(root, include_counts=False, query=urlencode({"q": words})).decode()
+                rows = {row_match[1]: row_match[2].endswith(" hidden") for row_match in re.finditer(
+                    r'<tbody data-list-item data-key="([^"]+)"([^>]*)>', result)}
+                self.assertFalse(rows[f"{MORTY.id}/{match.id}"])
+                self.assertTrue(rows[f"{MORTY.id}/{other.id}"])
+        self.assertIn("Click Ready to retry.", page)
+        request_detail = self.render_sequence_detail(request)
+        self.assertIn("The next item starts when all items before it are Ready.", request_detail)
+        self.assertIn("<dt>My turn</dt><dd>Choose a layout.</dd>", request_detail)
+        saved = list_page.action_state(MORTY.id, bug, status=change_page.DeliveryStatus(root), include_detail=True,
+                                       top_priority=list_page.TopPriority.SHOWN, include_top_band=True)
+        self.assertIn("The next item starts when all items before it are Ready.", saved.get("detail_html", ""))
+
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            detail = self.render_sequence_detail(question)
+        reads.assert_called_once()
+        self.assertIn('value="turn-into" data-target="Bug"><b>Defect</b>', detail)
+
+        with patch.object(workflow, "read", wraps=workflow.read) as reads:
+            closed = list_page.render_closed_rows(root).decode()
+        reads.assert_called_once()
+        self.assertEqual(closed.count('data-state="Closed"'), 2)
+        self.assertEqual(closed.count('>Finished</span>'), 2)
+
+    def test_turn_into_choices_and_plan_owner(self) -> None:
+        root = self.root / "reviews"
+        question = self.answered_list_question()
+        study = self.add("Check the layout", item_type=list_records.ItemType.INVESTIGATION)
+        self.assertIn("Make it a work item", self.render_sequence_detail(question))
+        self.assertNotIn("Turn into", self.render_sequence_detail(study))
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for item, expected in ((question, ["Bug", "Enhancement", "Investigation", "Proposal", "Task", "Plan"]),
+                               (study, ["Plan"])):
+            detail = self.render_sequence_detail(item)
+            self.assertIn("Turn into ▾", detail)
+            self.assertNotIn("Make it a work item", detail)
+            self.assertEqual(re.findall(r'value="turn-into" data-target="(.*?)"', detail), expected)
+            self.assertIn("Write the plan document first, then approve it.", detail)
+        fields = self.fields(study, "turn-into", target="Plan")
+        _, state = list_page.save_action(root, urlencode(fields), include_detail=True)
+        assert state is not None
+        self.assertEqual(state.get("item_type"), "plan")
+        assert "task_assignment" in state
+        self.assertEqual(state["task_assignment"]["owner"], study.producer)
+        _ = list_page.save_action(root, urlencode(fields))
+        plan = list_records.load(MORTY.id, study.id)
+        self.assertEqual((plan.owner, plan.item_type), (study.producer, list_records.ItemType.PLAN))
+
+    def test_delivered_study_actions_and_report_by_model(self) -> None:
+        for kind, url in ((list_records.ItemType.INVESTIGATION, "https://example.org/study"),
+                          (list_records.ItemType.PROPOSAL, "/tmp/study  notes.md")):
+            item = self.add("Study the page", item_type=kind)
+            report = list_records.ListReport(list_records.ReportKind(kind.value), "investigation/L1", "Study the page")
+            facts = the_list.DeliveryFacts("Read the report", "Studio", url)
+            delivered = replace(the_list.deliver(MORTY.id, item.id, facts, source="morty").item, report=report)
+            for model in list_settings.Model:
+                with self.subTest(model=model, kind=kind):
+                    list_settings.write_model(list_records.folder(MORTY.id), model)
+                    detail = self.render_sequence_detail(delivered)
+                    actions = detail.split('<div class="list-actions">', 1)[1].split('<div class="list-parking-actions">', 1)[0]
+                    buttons = re.findall(r'>(Turn into [^<]+|Close item)</button>', actions)
+                    if model is list_settings.Model.OLD:
+                        self.assertEqual(buttons, ["Close item"])
+                        self.assertIn('value="works"', detail)
+                        self.assertIn('value="not works"', detail)
+                        self.assertIn('<span>Proof</span>', detail)
+                    else:
+                        self.assertEqual(buttons, ["Close item"])
+                        self.assertEqual(re.findall(r'role="menuitem" name="action" value="turn-into" data-target="(.*?)"', detail),
+                                         ["Bug", "Enhancement", "Plan"])
+                        self.assertNotIn("data-task-choice", detail)
+                        self.assertNotIn('value="works"', detail)
+                        self.assertNotIn('value="not works"', detail)
+                        self.assertNotIn('<span>Proof</span>', detail)
+                        if url.startswith("/"):
+                            self.assertIn(f'<span>Report</span><span>{url}</span>', detail)
+                            self.assertNotIn('file:///tmp/study', detail)
+                        else:
+                            self.assertIn(f'<span>Report</span><span><a class="item-url" href="{url}"', detail)
+
+    def test_browser_study_menu_keeps_the_draft_after_a_failed_save(self) -> None:
+        item = self.add("Study the page", list_records.ItemState.DELIVERED, item_type=list_records.ItemType.INVESTIGATION)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        self.browser_action_sequence("""
+ form.elements.words.value='Keep this draft';
+ for(const target of ['Bug','Enhancement','Plan']){
+  form.querySelector('[data-work-item-toggle]').click();
+  form.querySelector('[data-work-item-menu] [data-target="'+target+'"]').click();
+  const request=requests.at(-1);
+  check(request.get('action')==='turn-into' && request.get('target')===target && request.get('request'),target);
+  finishPost({reason:'Cannot save '+target});
+  await flush();await finishRowMotion();
+  check(form.querySelector('[data-send-status]').textContent.includes('Cannot save '+target),'failure '+target);
+  check(form.elements.words.value==='Keep this draft','draft '+target);
+ }
+""", add_item=False, open_number=item.number)
+
+    def test_queued_task_shows_the_wait_without_a_blocked_mark(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        first = self.add("Read the page")
+        link = list_records.ItemDependency(first.number, the_list.AFTER_CONDITION)
+        task = the_list.add(MORTY.id, "Send the result", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.TASK, "blocked_by": (link,)})
+        with patch.object(list_settings, "read_model", wraps=list_settings.read_model) as reads:
+            studio = list_page.render(self.root / "reviews", include_counts=False).decode()
+        self.assertIn(first.title, studio)
+        self.assertIn(task.title, studio)
+        reads.assert_called_once_with(list_records.folder(MORTY.id))
+        page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
+        row = page.split(f'data-key="{MORTY.id}/{task.id}"', 1)[1].split("</tbody>", 1)[0]
+        self.assertIn('data-state="Queued"', row)
+        self.assertIn(f'Waits for item {first.number}', row)
+        self.assertNotIn('Blocked', row)
+
+    def test_scheduled_type_filter_and_start_now(self) -> None:
+        root = self.root / "reviews"
+        _ = self.add("Working task")
+        self.assertNotIn('id="filter-type-scheduled"', self.render_card_fixture(root, include_counts=False).decode())
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = the_list.add(MORTY.id, "Check the page", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.SCHEDULED, "state": list_records.ItemState.SCHEDULED,
+                                     "schedule": list_records.ScheduledRun(NOW + timedelta(days=1), "Check the page")})
+        page = self.render_card_fixture(root, include_counts=False, query="type=scheduled").decode()
+        self.assertRegex(page, r'id="filter-type-scheduled" data-filter-value="scheduled" aria-pressed="true" data-filter-count="1"')
+        self.assertIn('role="img" aria-label="Scheduled"', page)
+        self.assertIn(list_page.CLOCK_ICON, page.split('aria-label="Scheduled"', 1)[1].split('</span>', 1)[0])
+        detail = self.render_sequence_detail(item)
+        self.assertIn('value="start-now">Start now', detail)
+        self.assertIn('value="remove">Close item', detail)
+        self.assertNotRegex(detail, r'value="(work-on-now|add-to-queue|choose-mockup)"')
+
+    def test_working_repeat_close_scope(self) -> None:
+        run = list_records.ScheduledRun(NOW, "Check the page")
+        series = list_records.ScheduledSeries(run, repeat_rule.parse("FREQ=DAILY;COUNT=3"), 730).finish_runs((1,))
+        item = self.add("Check the page")
+        working = replace(item, schedule=series)
+        for model in list_settings.Model:
+            list_settings.write_model(list_records.folder(MORTY.id), model)
+            detail = self.render_sequence_detail(working)
+            self.assertEqual('data-rule="FREQ=DAILY;COUNT=3"' in detail, model is list_settings.Model.NEW)
+            self.assertIn('value="remove">Close item', detail)
+
+    def test_turn_conversation_into_work(self) -> None:
+        root = self.root / "reviews"
+        store = list_records.item_store(MORTY.id)
+        list_settings.write_model(store.folder(), list_settings.Model.NEW)
+        first = list_exchange.Message("first", list_exchange.Nate.USER, "Which size?", NOW, recipient=OWNER.id)
+        reply = list_exchange.Message("second", OWNER.id, "Use 800 pixels.", NOW, reply_to=first.id,
+                                      action=list_exchange.ConversationAction.REPLY)
+        conversation = list_exchange.Conversation(list_exchange.ConversationOrigin.FROM_NATE, first.id,
+                                                  list_exchange.ConversationTurn.NATE, (first, reply))
+        for state in (list_records.ItemState.SCHEDULED, list_records.ItemState.QUEUED, list_records.ItemState.WORKING):
+            with self.subTest(state=state):
+                changes: the_list.ItemChanges = {"state": state, "item_type": list_records.ItemType.QUESTION}
+                if state is list_records.ItemState.SCHEDULED:
+                    changes["schedule"] = list_records.ScheduledRun(NOW + timedelta(days=1), "Check the size.")
+                item = the_list.add(MORTY.id, first.words, owner=OWNER.id, source="nate", changes=changes)
+                with store.locked():
+                    the_list.save_item(store, replace(item, conversation=conversation))
+                item = list_records.load(MORTY.id, item.id)
+                detail = self.render_sequence_detail(item)
+                if state is list_records.ItemState.SCHEDULED:
+                    self.assertNotIn("Turn into", detail)
+                    with self.assertRaisesRegex(list_records.ListError, "Scheduled"):
+                        _ = the_list.turn_into(MORTY.id, item.id, list_records.ItemType.BUG, "scheduled")
+                    continue
+                self.assertIn("Turn into", detail)
+                if state is list_records.ItemState.QUEUED:
+                    with queue_order.locked(OWNER.id):
+                        queue_order.write(OWNER.id, (item.id,))
+                    fields = self.fields(item, "turn-into", target="Task", assignee_id=DWIGHT.id)
+                    delivery = list_page.submit(root, urlencode(fields))
+                    self.assertNotIn(item.id, queue_order.read(OWNER.id))
+                    with queue_order.locked(OWNER.id):
+                        queue_order.write(OWNER.id, (item.id,))
+                    _ = list_page.submit(root, urlencode(fields))
+                    self.assertNotIn(item.id, queue_order.read(OWNER.id))
+                    with patch.object(change_page, "send_to_staff") as sent:
+                        _ = list_page.deliver_with_outcome(delivery)
+                    self.assertCountEqual([call.args[0] for call in sent.call_args_list], [DWIGHT.id, OWNER.id])
+                    continue
+                fields = self.fields(item, "turn-into", target="Bug")
+                _ = the_list.ask_question(MORTY.id, item.id, OWNER, "What height?", waits=False, request="height")
+                _, result = list_page.save_action(root, urlencode(fields), include_detail=True)
+                assert result is not None
+                self.assertEqual(result["unread"], "true")
+                self.assertEqual((result["item_state"], result.get("conversation_chip")), ("New", ""))
+                changed = list_records.load(MORTY.id, item.id)
+                assert changed.conversation is not None
+                self.assertEqual(changed.conversation.messages, conversation.messages)
+                ask = self.fields(changed, "question", words="How tall is the window?")
+                _ = list_page.submit(root, urlencode(ask))
+                follow = list_records.load(MORTY.id, item.id)
+                self.assertIs(list_page.conversation_membership(follow), list_exchange.ConversationMembership.WAITING)
+
+    def test_browser_turn_into_sends_the_target_and_task_assignee(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = self.answered_list_question()
+        with self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check("""
+ const item=row(1),detail=await openRow(item);
+ const fetchOriginal=window.fetch;
+ const requests=[];
+ window.fetch=(path,options)=>{
+  if(options?.body?.get?.('action')!=='turn-into') return fetchOriginal(path,options);
+  requests.push(options.body);
+  const reason='Cannot convert to '+options.body.get('target');
+  return Promise.resolve(new Response(JSON.stringify({reason}),{status:400}));
+ };
+ for(const target of ['Bug','Enhancement','Investigation','Proposal','Task','Plan']){
+  detail.querySelector('[data-work-item-toggle]').click();
+  if(target==='Task') detail.querySelector('[data-task-choice]').click();
+  const button=detail.querySelector('[data-target="'+target+'"]');
+  if(!button) throw new Error('Missing choice '+target);
+  button.click();
+  const data=requests.at(-1);
+  check(data.get('target')===target,'target '+target);
+  check(data.get('assignee_id')===(target==='Task'?item.dataset.owner:null),'assignment '+target);
+  await paint();
+  check(detail.querySelector('[data-send-status]').textContent.includes('Cannot convert to '+target),'failure '+target);
+ }
+""")
+
+    def test_question_back_keeps_the_question_and_wait_until_the_answer(self) -> None:
+        root = self.root / "reviews"
+        folder = list_records.folder(MORTY.id)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        item = self.add("Check the view")
+        question = the_list.ask_question(MORTY.id, item.id, OWNER, "Which view?", waits=True, request="view")
+        saved = list_records.load(MORTY.id, item.id)
+        detail = self.render_sequence_detail(saved)
+        self.assertIn("The work waits for your answer.", detail)
+        self.assertIn("Which view?", detail)
+        self.assertIn("Ask question back", detail)
+        form = detail.split('data-agent-reply="W1"', 1)[1].split('</form>', 1)[0]
+        fields = {match[1]: html.unescape(match[2]) for match in
+                  re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+        fields.update(action="question", words="Which views are available?")
+        _ = list_page.save_action(root, urlencode(fields))
+        asked = list_records.load(MORTY.id, item.id)
+        self.assertEqual(asked.agent_questions, (question,))
+        self.assertIn(list_records.ItemMark.WAITING_ON_QUESTION, asked.marks)
+        self.assertEqual(asked.questions[-1].recipient_id(MORTY.id), OWNER.id)
+        answer = self.fields(asked, "answer-question", question_id=question.question_id, answer="words", words="Use the wide view.")
+        delivery, state = list_page.save_action(root, urlencode(answer), include_detail=True)
+        self.assertIsInstance(delivery, list_page.ListFeedbackDelivery)
+        with (patch.object(change_page, "send_to_staff", side_effect=OSError("offline")),
+              patch.object(change_page, "alert_delivery_failures", return_value=True)):
+            self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.FailedDelivery)
+        retry = list_page.action_words_request(root, {key: [value] for key, value in answer.items()})
+        with patch.object(change_page, "send_to_staff") as sent:
+            self.assertIsInstance(list_page.deliver_with_outcome(retry, retry_words=True), change_page.DeliveryConfirmed)
+        sent.assert_called_once()
+        self.assertEqual(sent.call_args.args[0], OWNER.id)
+        self.assertIn("Use the wide view.", cast(str, sent.call_args.args[2]))
+        assert state is not None
+        self.assertNotIn('data-agent-reply=', state.get("detail_html", ""))
+        self.assertIn("You answered W1", state.get("detail_html", ""))
+        self.assertNotIn("Waiting on question", state.get("item_marks", ""))
+        list_settings.write_model(folder, list_settings.Model.OLD)
+        self.assertNotIn("Question to you", self.render_sequence_detail(saved))
+
+    def test_question_back_uses_the_owner_at_send(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        for stop in ("before save", "retry", "startup", "failed", "sent", "claimed", "recipient saved"):
+            with self.subTest(stop=stop), patch.object(change_page, "send_question", return_value=question_outcome()) as send:
+                status = change_page.DeliveryStatus(root)
+                item = self.add("Check the view")
+                _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which view?", waits=True, request="view")
+                detail = self.render_sequence_detail(list_records.load(MORTY.id, item.id))
+                form = detail.split('data-agent-reply="W1"', 1)[1].split('</form>', 1)[0]
+                fields = {match[1]: html.unescape(match[2]) for match in
+                          re.finditer(r'<input type="hidden" name="([^"]+)" value="([^"]*)">', form)}
+                body = urlencode(dict(fields, action="question", words="Which views are available?"))
+                if stop == "before save":
+                    with patch.object(the_list, "save_message", side_effect=OSError("Stopped")), self.assertRaises(OSError):
+                        _ = list_page.submit(root, body, status)
+                else:
+                    first = list_page.submit(root, body, status)
+                    assert isinstance(first, list_page.ListQuestionDelivery)
+                    delivery = first.delivery
+                    assert isinstance(delivery, change_page.PageQuestionSend)
+                    assert isinstance(delivery.job, change_page.QuestionJob)
+                    if stop in ("retry", "startup"):
+                        _ = delivery.job.release()
+                    elif stop == "failed":
+                        with (patch.object(change_page, "send_question", return_value=question_outcome("refused", "Offline")) as refused,
+                              patch.object(change_page, "send_to_staff")):
+                            self.assertIsInstance(list_page.deliver_with_outcome(first), change_page.FailedDelivery)
+                            self.assertEqual(refused.call_args.args[0], OWNER.id)
+                    elif stop == "sent":
+                        list_page.deliver(first)
+                    else:
+                        self.assertTrue(the_list.move_owner(MORTY.id, item.id, OWNER.id, OTHER.id, source="nate"))
+                        if stop == "recipient saved":
+                            with patch.object(change_page, "advance_question_attempt", side_effect=SystemExit), self.assertRaises(SystemExit):
+                                list_page.deliver(first)
+                        else:
+                            list_page.deliver(first)
+                if stop not in ("claimed", "recipient saved"):
+                    self.assertTrue(the_list.move_owner(MORTY.id, item.id, OWNER.id, OTHER.id, source="nate"))
+                if stop not in ("startup", "claimed"):
+                    list_page.deliver(list_page.submit(root, body, status))
+                if stop in ("startup", "sent"):
+                    change_page.recover_pending(change_page.DeliveryStatus(root))
+                    list_page.recover_pending(root)
+                expected = OWNER if stop == "sent" else OTHER
+                send.assert_called_once()
+                self.assertEqual(send.call_args.args[0], expected.id)
+                saved = list_records.load(MORTY.id, item.id)
+                question, = saved.questions
+                self.assertEqual(question.recipient_id(MORTY.id), expected.id)
+                self.assertIn(f"{expected.name} will answer.", re.sub("<[^>]+>", "", self.render_sequence_detail(saved)))
+                target = list_question_delivery.list_question_target(MORTY.id, saved, expected.id).saved(question)
+                path = status.path(target.page(), target.source.row)
+                attempt = change_page.read_question_attempt(path)
+                self.assertEqual((attempt.recipient_id, attempt.state), (expected.id, delivery_state.QuestionSendState.SENT))
+                if stop == "startup":
+                    args = ["answer", item.id, "--keeper", MORTY.id, "--question", question.question_id, "--text", "Wide."]
+                    with patch.object(staff, "caller_identity", return_value=OWNER.current_session):
+                        self.assertNotEqual(the_list.main(args), 0)
+                    self.answer_studio_question(saved)
+
+    def test_found_work_answers_use_the_signed_page_action(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the chart")
+        for choice in list_records.FoundWorkAnswer:
+            with self.subTest(choice=choice):
+                subject = list_records.FoundWork("Fix the chart", "The chart skips jobs.", "All jobs show.",
+                                                 list_records.ItemType.BUG, choice, "The chart must include each job.")
+                q = the_list.found_work(MORTY.id, item.id, OWNER, subject, request=choice.value)
+                current = list_records.load(MORTY.id, item.id)
+                detail = self.render_sequence_detail(current)
+                self.assertIn("The work continues.", detail)
+                self.assertIn("All jobs show.", detail)
+                self.assertIn(f'data-answer="{choice.value}" data-suggested>{choice.label}', detail)
+                self.assertEqual(re.findall(r'data-answer="(.*?)"', detail), ["add", "deny", "start", "queue"])
+                fields = self.fields(current, "answer-question", question_id=q.question_id, answer=choice.value)
+                delivery, state = list_page.save_action(root, urlencode(fields), include_detail=True)
+                if choice in (list_records.FoundWorkAnswer.START, list_records.FoundWorkAnswer.QUEUE):
+                    fields["request"] += "." + "a" * 32
+                    retry, _ = list_page.save_action(root, urlencode(fields))
+                    self.assertIsInstance(delivery, list_page.ListFeedbackDelivery)
+                    self.assertEqual(retry, delivery)
+                    fields["words"] = "Different words after a reload."
+                    with self.assertRaises(list_records.ActionChanged):
+                        _ = list_page.save_action(root, urlencode(fields))
+                assert state is not None
+                self.assertIn(choice.label, state.get("detail_html", ""))
+                self.assertEqual(state.get("work_question"), "false")
+
+    def test_browser_found_work_save_keeps_the_other_question_draft(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the controls")
+        subject = list_records.FoundWork("Show the label", "A button has no label.", "Each button has a label.",
+                                         list_records.ItemType.BUG, list_records.FoundWorkAnswer.ADD, "The label helps readers.")
+        _ = the_list.found_work(MORTY.id, item.id, OWNER, subject, request="label")
+        other = the_list.ask_question(MORTY.id, item.id, OWNER, "Which font?", waits=False, request="font")
+        with patch.object(change_page, "send_once", return_value=[]), self.studio_review_server() as origin:
+            self.open_studio_review_fixture(origin, "#show=all")
+            self.studio_review_check("""
+ const detail=await openRow(row(1));
+ const draft=()=>detail.querySelector('[data-agent-reply="W2"] textarea');
+ draft().value='Use the body font.';
+ draft().dispatchEvent(new Event('input',{bubbles:true}));
+ const reply=detail.querySelector('[data-agent-reply="W1"]');
+ check(reply.querySelector('[value="question"]').disabled,'Ask question back needs words');
+ const fill=button=>getComputedStyle(button).backgroundColor;
+ const accent=fill(reply.querySelector('[data-suggested]'));
+ const plain=fill(reply.querySelector('[value="question"]'));
+ check(plain!==accent,'The recommendation has a distinct color.');
+ for(const button of detail.querySelectorAll('[data-agent-reply] button')){
+  check(fill(button)===(button.matches('[data-suggested],[data-answer="words"]')?accent:plain),button.textContent);
+ }
+ reply.querySelector('[data-answer="add"]').click();
+ check(reply.hidden,'immediate response');
+ await until(()=>detail.textContent.includes('You answered W1') || reply.querySelector('[role=alert]').textContent);
+ check(!detail.querySelector('[data-agent-reply="W1"]'),'completed answer');
+ check(draft().value==='Use the body font.','other draft');
+""")
+        withdrawn = the_list.withdraw_question(MORTY.id, item.id, OWNER, other.question_id, "The design specifies the font.")
+        detail = self.render_sequence_detail(withdrawn)
+        self.assertIn("Withdrew W2", detail)
+        self.assertIn("The design specifies the font.", detail)
+        self.assertNotIn("Question to you", detail)
+
+    def test_browser_question_chip_and_failed_replies_keep_the_words(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Check the colors")
+        _ = the_list.ask_question(MORTY.id, item.id, OWNER, "Which color?", waits=True, request="color")
+        self.browser_action_sequence("""
+ const chip=document.querySelector('[data-filter-row="show"] [data-filter-value="question"]');
+ check(chip.textContent.includes('Questions to me') && chip.dataset.filterCount==='1','question count');
+ check(document.querySelector('[data-filter-value="needs-me"]').dataset.filterCount==='0','no to-do');
+ show('question');
+ check(!row.hidden,'item under Questions to me');
+ const reply=recordDetails(row).querySelector('[data-agent-reply]');
+ const field=reply.elements.words;
+ check([...reply.querySelectorAll('button')].every(button=>button.disabled),'words required');
+ field.value='Use blue.';
+ field.dispatchEvent(new Event('input',{bubbles:true}));
+ for(const action of ['answer-question','question']){
+  submit(action,reply);
+  check(!reply.getClientRects().length,'immediate response');
+  check(requests.at(-1).get('question_id')==='W1','question identity');
+  finishPost({reason:'Cannot save '+action});
+  await flush();await flush();
+  check(reply.getClientRects().length && reply.querySelector('[role=alert]').textContent==='Cannot save '+action,'failure');
+  check(field.value==='Use blue.','keep the words');
+ }
+""", add_item=False, open_number=item.number)
+
+    def test_work_buttons_by_model_type_state_and_owner(self) -> None:
+        item = self.add("Check the controls", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        for model in list_settings.Model:
+            list_settings.write_model(list_records.folder(MORTY.id), model)
+            for kind, state in product(list_records.ItemType, list_records.ItemState):
+                with self.subTest(model=model, kind=kind, state=state):
+                    row = replace(item, item_type=kind, state=state)
+                    actions = list_page.work_buttons(list_page.ListRecord(MORTY.id, row))
+                    expected: list[str] = []
+                    if model is list_settings.Model.NEW and kind.value in ("Bug", "Enhancement", "Feature", "Investigation", "Proposal"):
+                        expected = {"New": ["Work on now", "Add to queue"], "Queued": ["Work on now"]}.get(state, [])
+                    self.assertEqual(re.findall(r'>([^<]+)</button>', actions), expected)
+            unassigned = replace(item, owner=list_records.UnassignedOwner.NOT_RECORDED)
+            self.assertEqual(list_page.work_buttons(list_page.ListRecord(MORTY.id, unassigned)), "")
+            for design, label in ((list_records.DesignNeeded(), "No mockup"),
+                                  (list_records.DesignStarted("first", NOW), "No mockup"),
+                                  (list_records.DesignSkipped(), "Mockup first"), (list_records.DesignReady(), "")):
+                row = replace(item, design=design)
+                detail = self.render_sequence_detail(row)
+                choice = re.findall(r'value="choose-mockup"[^>]*>([^<]+)</button>', detail)
+                self.assertEqual(choice, [label] if model is list_settings.Model.NEW and label else [])
+                chips = [(m[1], m[2]) for m in re.finditer(r'data-choice="(?:first|none)" aria-pressed="(true|false)">([^<]+)</button>', detail)]
+                if choice:
+                    self.assertEqual([text for _, text in chips], ["Mockup first", "No mockup"])
+                    self.assertEqual([text for pressed, text in chips if pressed == "false"], [label])
+                    self.assertIn('role="group" aria-label="Mockup"', detail)
+                else:
+                    self.assertEqual(chips, [])
+
+    def test_work_actions_send_one_start_message_and_keep_other_marks(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW,
+                                     "marks": frozenset({list_records.ItemMark.PAUSED, list_records.ItemMark.NEEDS_ME})},
+                            mockup=list_design.MockupChoice.FIRST)
+        skip = urlencode(self.fields(item, "choose-mockup", words="none"))
+        _ = list_page.save_action(root, skip)
+        skipped = list_records.load(MORTY.id, item.id)
+        self.assertIsInstance(skipped.design, list_records.DesignSkipped)
+        _ = list_page.save_action(root, urlencode(self.fields(skipped, "choose-mockup", words="first")))
+        _ = list_page.save_action(root, skip)
+        restored = list_records.load(MORTY.id, item.id)
+        self.assertIsInstance(restored.design, list_records.DesignNeeded)
+        queue = urlencode(self.fields(restored, "add-to-queue"))
+        _ = list_page.save_action(root, queue)
+        queued = list_records.load(MORTY.id, item.id)
+        self.assertIs(queued.state, list_records.ItemState.QUEUED)
+        start = urlencode(self.fields(queued, "work-on-now"))
+        delivery, _ = list_page.save_action(root, start)
+        self.assertIsInstance(delivery, list_page.ListFeedbackDelivery)
+        started = list_records.load(MORTY.id, item.id)
+        self.assertIs(started.state, list_records.ItemState.WORKING)
+        self.assertEqual(started.marks, {list_records.ItemMark.NEEDS_ME})
+        notice, = the_list.feedback_requests(started).values()
+        self.assertEqual(notice.recipient, OWNER.id)
+        self.assertIn(f"started item {item.number}", notice.words)
+        _ = list_page.save_action(root, start)
+        _ = list_page.save_action(root, queue)
+        self.assertEqual(list_records.load(MORTY.id, item.id), started)
+
+        _ = the_list.update(MORTY.id, item.id, {"owner": OTHER.id, "eta": NOW + timedelta(hours=1)}, source="morty")
+        changed = list_records.load(MORTY.id, item.id)
+        repeat, _ = list_page.save_action(root, start)
+        self.assertEqual(repeat, delivery)
+        self.assertEqual(list_records.load(MORTY.id, item.id), changed)
+        retry, = list_page.saved_words_retries(root, self.root, parse_qs(start))
+        self.assertIn(f"started item {item.number}", retry["preview"]["words"])
+        signed = {key: [value] for key, value in retry["fields"].items()}
+        pending = list_page.action_words_request(root, signed)
+        self.assertEqual(pending, delivery)
+        with patch.object(change_page, "send_once", return_value=[]) as send:
+            list_page.deliver(pending)
+        self.assertEqual(send.call_args.args[1:], ((OWNER.id,), notice.words))
+        sent, = the_list.feedback_requests(list_records.load(MORTY.id, item.id)).values()
+        self.assertEqual(sent.state, "sent")
+        self.assertIsInstance(list_page.save_action(root, start)[0], change_page.NoMessageDelivery)
+
+    def priority_number(self, producer: staff.StaffId) -> int:
+        row = staff.local_snapshot().by_id(producer)
+        assert row and isinstance(row.top_item, staff.TopItem)
+        return row.top_item.number
+
+    def test_priority_starts_only_assigned_work_in_the_new_model(self) -> None:
+        state, kind, model = list_records.ItemState, list_records.ItemType, list_settings.Model
+        for mode, before, owner, category, after in (
+            (model.NEW, state.NEW, OWNER.id, kind.BUG, state.WORKING),
+            (model.NEW, state.QUEUED, OWNER.id, kind.INVESTIGATION, state.WORKING),
+            (model.NEW, state.WORKING, OWNER.id, kind.BUG, state.WORKING),
+            (model.NEW, state.NEW, list_records.UnassignedOwner.NOT_RECORDED, kind.BUG, state.NEW),
+            (model.NEW, state.NEW, OWNER.id, kind.TASK, state.NEW),
+            (model.OLD, state.NEW, OWNER.id, kind.BUG, state.NEW),
+            (model.OLD, state.QUEUED, OWNER.id, kind.BUG, state.QUEUED),
+        ):
+            with self.subTest(mode=mode, state=before, owner=owner, category=category):
+                folder = list_records.folder(MORTY.id)
+                legacy_task = category is kind.TASK and before is state.NEW and mode is model.NEW
+                list_settings.write_model(folder, model.OLD if legacy_task else mode)
+                item = self.add("Review the layout", state.NEW if before is state.QUEUED else before,
+                                owner=owner, item_type=category)
+                if legacy_task:
+                    list_settings.write_model(folder, mode)
+                if before is state.QUEUED:
+                    item = the_list.queue_item(MORTY.id, item.id, top=False, source="nate")
+                words = "Review it first." if category is kind.INVESTIGATION else ""
+                body = urlencode(self.fields(item, "top", words=words))
+                delivery, _ = list_page.save_action(self.root / "reviews", body, top_priority=list_page.TopPriority.SHOWN)
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertIs(saved.state, after)
+                self.assertEqual(self.priority_number(item.producer), item.number)
+                with patch.object(change_page, "send_once", return_value=[]) as send:
+                    list_page.deliver(delivery)
+                messages = [(call.args[1], call.args[2]) for call in send.call_args_list]
+                self.assertEqual(len(messages), int(before != after) + int(bool(words)))
+                if before != after:
+                    self.assertEqual(messages[0], ((OWNER.id,), the_list.start_words(MORTY.id, saved)))
+                    self.assertNotIn(item.id, queue_order.read(OWNER.id))
+                if words:
+                    self.assertEqual(messages[1][0], (item.producer,))
+                    self.assertIn(words, cast(str, messages[1][1]))
+
+    def test_priority_refusal_and_retry_keep_one_start(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        first = self.add("Current priority")
+        item = self.add("Review the layout", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        _ = the_list.make_top_priority(MORTY.id, first.id)
+        body = urlencode(self.fields(item, "top"))
+        with (patch.object(the_list, "work_on_now", side_effect=list_records.ListError("Start refused")),
+              self.assertRaisesRegex(list_records.ListError, "Start refused")):
+            _ = list_page.save_action(root, body, top_priority=list_page.TopPriority.SHOWN)
+        self.assertEqual(list_records.load(MORTY.id, item.id), item)
+        self.assertEqual(self.priority_number(item.producer), first.number)
+        for words, write in (("", "set_producer_top_item"), ("Check this first.", "settle_priority_request")):
+            with self.subTest(words=words), patch.object(change_page, "send_once", return_value=[]) as send:
+                if words:
+                    _ = the_list.make_top_priority(MORTY.id, first.id)
+                    item = self.add("Second review", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+                    body = urlencode(self.fields(item, "top", words=words))
+                with (patch.object(staff, write, side_effect=OSError("Disk full")),
+                      self.assertRaisesRegex(OSError, "Disk full")):
+                    _ = list_page.save_action(root, body, top_priority=list_page.TopPriority.SHOWN)
+                started = list_records.load(MORTY.id, item.id)
+                self.assertIs(started.state, list_records.ItemState.WORKING)
+                self.assertEqual(self.priority_number(item.producer), first.number)
+                delivery, _ = list_page.save_action(root, body, top_priority=list_page.TopPriority.SHOWN)
+                self.assertEqual(len(list_records.load(MORTY.id, item.id).log), len(started.log))
+                list_page.deliver(delivery)
+                self.assertEqual(send.call_count, 2 if words else 1)
+                self.assertEqual(send.call_args_list[0].args[1], (OWNER.id,))
+                if words:
+                    self.assertIn(words, cast(str, send.call_args_list[1].args[2]))
+                self.assertEqual(self.priority_number(item.producer), item.number)
+                saved = list_records.load(MORTY.id, item.id)
+                self.assertEqual(len(saved.log), len(started.log))
+                if words:
+                    # The words keep their place in the log. The sent start notice can come after them.
+                    prepared, = (notice for notice in the_list.feedback_requests(started).values() if notice.typed_words)
+                    receipt = the_list.feedback_requests(saved)[prepared.request]
+                    self.assertEqual((prepared.state, receipt.state, receipt.form_words), ("pending", "sent", words))
+                    self.assertIsInstance(receipt.delivered_at, datetime)
+
+    def test_work_requests_repair_an_interrupted_queue_write(self) -> None:
+        root = self.root / "reviews"
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = self.add("Repair the queue", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        other = self.add("Next item", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        queue = urlencode(self.fields(item, "add-to-queue"))
+        with patch.object(queue_order, "write", side_effect=OSError("Disk full")), self.assertRaises(OSError):
+            _ = list_page.save_action(root, queue)
+        queued = list_records.load(MORTY.id, item.id)
+        self.assertIs(queued.state, list_records.ItemState.QUEUED)
+        _ = list_page.save_action(root, queue)
+        _ = the_list.queue_item(MORTY.id, other.id, top=False, source="morty")
+        _ = list_page.save_action(root, queue)
+        self.assertEqual(queue_order.read(OWNER.id), (item.id, other.id))
+        start = urlencode(self.fields(queued, "work-on-now"))
+        with patch.object(queue_order, "write", side_effect=OSError("Disk full")), self.assertRaises(OSError):
+            _ = list_page.save_action(root, start)
+        started = list_records.load(MORTY.id, item.id)
+        self.assertIs(started.state, list_records.ItemState.WORKING)
+        notice, = the_list.feedback_requests(started).values()
+        self.assertEqual(notice.state, "pending")
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.OLD)
+        delivery, _ = list_page.save_action(root, start)
+        self.assertEqual(delivery, list_page.ListFeedbackDelivery(MORTY.id, item.id, notice.request))
+        self.assertEqual(queue_order.read(OWNER.id), (other.id,))
+        self.assertEqual(list_records.load(MORTY.id, item.id), started)
+
+    def test_work_actions_check_the_current_type_and_model(self) -> None:
+        root = self.root / "reviews"
+        folder = list_records.folder(MORTY.id)
+        for action, model in product(("work-on-now", "add-to-queue"), list_settings.Model):
+            with self.subTest(action=action, model=model):
+                list_settings.write_model(folder, list_settings.Model.NEW)
+                item = self.add("Review the plan", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+                body = urlencode(self.fields(item, action))
+                if model is list_settings.Model.NEW:
+                    _ = the_list.update(MORTY.id, item.id, {"item_type": list_records.ItemType.PLAN}, source="morty")
+                else:
+                    list_settings.write_model(folder, model)
+                before = list_records.load(MORTY.id, item.id)
+                with self.assertRaisesRegex(list_records.ListError, "unavailable"):
+                    _ = list_page.save_action(root, body)
+                self.assertEqual(list_records.load(MORTY.id, item.id), before)
+
+    def test_work_on_now_replaces_a_retired_eta(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        store = list_records.item_store(MORTY.id)
+        item = self.add("Set the time", list_records.ItemState.NEW, item_type=list_records.ItemType.BUG)
+        fields, body = store.read(item.id)
+        store.write(item.id, {**fields, "eta": list_records.LegacyEtaWord.NO_TIME_YET}, body)
+        _ = list_page.save_action(self.root / "reviews", urlencode(self.fields(item, "work-on-now")))
+        self.assertEqual(store.read(item.id)[0]["eta"], list_records.EtaStatus.NO_ETA_YET)
+
+    def test_browser_work_buttons_show_a_failed_save_on_the_item(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = the_list.add(MORTY.id, "Fix the view", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.NEW},
+                            mockup=list_design.MockupChoice.FIRST)
+        self.browser_action_sequence("""
+ const actions=form.querySelector('.list-actions');
+ check(actions.firstElementChild.textContent==='Work on now','first action');
+ const chips=form.querySelector('.mockup-setting');
+ const first=chips.querySelector('[data-choice="first"]'),none=chips.querySelector('[data-choice="none"]');
+ check(!actions.contains(chips) && chips.getBoundingClientRect().bottom<=form.elements.words.getBoundingClientRect().top,'above words');
+ first.click();
+ check(requests.length===0 && first.ariaPressed==='true','current choice does nothing');
+ form.elements.words.value='Keep this draft';
+ for(const action of ['work-on-now','add-to-queue','choose-mockup']){
+  submit(action);
+  const request=requests.at(-1);
+  check(request.get('action')===action && request.get('words')===(action==='choose-mockup'?'none':''),action);
+  if(action==='choose-mockup') check(none.ariaPressed==='true' && first.ariaPressed==='false','preview choice');
+  finishPost({reason:'Cannot save '+action});
+  await flush();await finishRowMotion();
+  check(form.querySelector('[data-send-status]').textContent.includes('Cannot save '+action),'failure '+action);
+  check(form.elements.words.value==='Keep this draft','draft '+action);
+  check(first.ariaPressed==='true' && none.ariaPressed==='false','restore choice');
+ }
+""", add_item=False, open_number=item.number)
+
+    def test_browser_priority_previews_work_and_restores_a_refused_start(self) -> None:
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        item = the_list.add(MORTY.id, "Review the layout", owner=OWNER.id, source="nate",
+                            changes={"item_type": list_records.ItemType.ENHANCEMENT, "state": list_records.ItemState.NEW},
+                            mockup=list_design.MockupChoice.FIRST)
+        self.browser_action_sequence("""
+ const start=form.querySelector('[value="work-on-now"]'),chips=form.querySelector('.mockup-setting');
+ submit('top');
+ check(row.dataset.state==='Working' && row.querySelector('.list-top-mark'),'preview start and flag');
+ check(!start.offsetWidth && !chips.offsetWidth,'hide settings and start');
+ finishPost({reason:'Start refused'});
+ await flush();await finishRowMotion();
+ check(row.dataset.state==='New' && !row.querySelector('.list-top-mark'),'restore state and flag');
+ check(start.offsetWidth && chips.offsetWidth,'restore choices');
+ check(form.querySelector('[data-send-status]').textContent.includes('Start refused'),'refusal');
+""", add_item=False, open_number=item.number)
+
     def test_late_chip_counts_and_filters_working_items(self) -> None:
         first = self.add("First")
         second = self.add("Second")
@@ -140,7 +931,8 @@ class ListPageTests(ListPageFixture):
         members = staff.snapshot()
         form = list_page.feedback_form(list_page.ListRecord(MORTY.id, item), list_page.form_secret(status.root),
                                        members=members, parking_label="", schedule=list_records.NoSchedule.UNSET,
-                                       today=NOW, routing=the_list.ListQuestionRouting(members), unread_answers=frozenset())
+                                       today=NOW, routing=the_list.ListQuestionRouting(members), unread_answers=frozenset(),
+                                       definition=workflow.FIXED)
         self.assertIn('data-later-preset="soon"', form)
         self.assertNotIn("Until delivered", form)
         _, fields = self.cut_question_form(item, status)
@@ -370,6 +1162,36 @@ class ListPageTests(ListPageFixture):
                 summary = list_page.review_summary(item, reviews, NOW)
                 self.assertIn(list_page.REVIEW_UNAVAILABLE, summary)
                 self.assertNotIn("Reviews done", summary)
+
+    def test_a_removed_proposal_counts_as_done(self) -> None:
+        removed = f"proposal/{self.root / 'removed proposal.md'}"
+        unknown = f"proposal/{self.root / 'no folder' / 'proposal.md'}"
+        item = self.add("Linked work")
+        closed = replace(item, state=list_records.ItemState.CLOSED)
+        for record, keys, expected in ((item, (removed,), "Reviews done — decide: close, keep or park"),
+                                       (closed, (removed,), "Reviews done"),
+                                       (closed, (removed, unknown), list_page.REVIEW_UNAVAILABLE)):
+            with self.subTest(expected=expected):
+                self.assertEqual(list_page.review_summary(replace(record, reviews=keys), {}, NOW), expected)
+
+    def test_closed_rows_wait_for_the_status_of_their_reviews(self) -> None:
+        root = self.root / "reviews"
+        expected: dict[str, tuple[str, str]] = {}
+        for key, status in ((f"proposal/{self.root / 'removed proposal.md'}", "Reviews done"),
+                            ("sdlc/C1", list_page.REVIEW_UNAVAILABLE)):
+            item = self.add("Closed work")
+            _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            expected[f"{MORTY.id}/{item.id}"] = (list_page.review_version(list_records.load(MORTY.id, item.id)), status)
+        rows = list_page.render_closed_rows(root).decode()
+        updates = list_page.render_closed_review_updates(root, staff.snapshot())
+        self.assertEqual(rows.count("Checking linked reviews…"), len(expected))
+        self.assertNotIn(f">{list_page.REVIEW_UNAVAILABLE}<", rows)
+        for key, (version, status) in expected.items():
+            with self.subTest(status=status):
+                self.assertIn(f'data-closed-review-version="{version}"', rows)
+                self.assertIn(f'<template data-list-review-key="{key}" data-list-review-version="{version}">'
+                              + f'<span data-list-review-summary>{status}</span></template>', updates)
 
     def test_linked_change_card_uses_the_last_row_for_its_key(self) -> None:
         item, _, status = self.linked_change_records()
@@ -712,7 +1534,7 @@ window.fetch=withDeliveredSeenResponse(async (path,options={})=>{
         self.browser_actions(initial, setup, probe, reduced_motion=True, window_size=(1280, 720))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_new_item_retry_refreshes_without_revealing_the_saved_row(self) -> None:
+    def test_browser_new_item_repeated_send_refreshes_without_revealing_the_saved_row(self) -> None:
         root = self.root / "reviews"
         for number in range(1, 25):
             _ = self.add(f"List item {number}", number=number)
@@ -772,24 +1594,23 @@ window.fetch=async (path,options={})=>{
   check(!dialog.querySelector('[data-capture-slot]').hidden && !dialog.querySelector('[data-taking]').hidden &&
         !send.disabled,'Send is available while the screenshot is pending.');
   let address,top;
-  for(let attempt=1;attempt<=2;attempt++){
-   send.click();
-   await until(dialog,()=>dialog.open && !dialog.querySelector('.new-item-error').hidden && !send.disabled,
-               'Retry after send '+attempt);
-   check(sends.length===attempt && send.textContent==='Retry' && !cancel.hidden && !cancel.disabled &&
-         dialog.querySelector('[data-later-draft]').hidden && words.readOnly && words.value==='The first Send',
-         'A failed send offers only Retry and Cancel and locks the words.');
-   if(attempt===1){address=location.href;top=scrollY;}
-   else check(location.href===address && scrollY===top,'A failed retry keeps the List address and scroll position.');
-  }
-  check(top>0,'The List has scrolled before the last retry.');
   send.click();
+  for(let attempt=1;attempt<=2;attempt++){
+   await until(dialog,()=>sends.length===attempt && dialog.open && send.textContent==='Sending…' && !cancel.disabled,
+               'the wait after send '+attempt);
+   check(send.disabled && !cancel.hidden && dialog.querySelector('.new-item-error').hidden &&
+         dialog.querySelector('[data-later-draft]').hidden && words.readOnly && words.value==='The first Send',
+         'A failed send shows no error, offers Cancel and locks the words.');
+   if(attempt===1){address=location.href;top=scrollY;}
+   else check(location.href===address && scrollY===top,'A repeated Send keeps the List address and scroll position.');
+  }
+  check(top>0,'The List has scrolled before the last Send.');
   const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(savedKey)+'"]');
   await until(document.body,()=>row() && !row().hidden,'the saved row');
   await frame();
   check(captures.length===1 && captures[0] && sends[0]?.capture_key===captures[0] &&
         sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
-        'Both retries use the original draft and capture key.');
+        'Both repeated sends use the original draft and capture key.');
   check(!dialog.open && !recordIsOpen(row()),'The save closes the dialog and keeps the row closed.');
   check(location.href===address && scrollY===top,'The refresh keeps the List address and scroll position.');
  }catch(error){failures.push(String(error));}
@@ -1098,6 +1919,9 @@ window.fetch=(path,options)=>new URL(path,location.href).searchParams.has('org-c
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check the org chart actions.")
     def test_browser_org_chart_actions_change_at_the_press_and_roll_back_on_failure(self) -> None:
+        text = (conf.repository_root() / "config/workflow.conf").read_text(encoding="utf-8")
+        text = text.replace("states.working.shown=Working", "states.working.shown=In progress")
+        _ = conf.path("workflow").write_text(text, encoding="utf-8")
         _ = self.add("Check the new row", list_records.ItemState.NEW, number=51)
         for title, number in (("First queued", 52), ("Second queued", 53)):
             queued = self.add(title, list_records.ItemState.NEW, number=number)
@@ -1110,7 +1934,7 @@ localStorage.setItem('studio-view','org-chart');
 localStorage.setItem('studio-org-person',OWNER_ID);
 const studioTestFetch=window.fetch.bind(window);
 window.orgTest={chartFails:false,save:null,pause:null};
-const refused=reason=>({ok:false,status:409,json:async()=>({reason})});
+const refused=reason=>Response.json({reason},{status:409});
 window.fetch=(path,options)=>{
  const url=new URL(path,location.href);
  if(url.searchParams.has('org-chart')) return Promise.resolve(orgTest.chartFails
@@ -1142,6 +1966,13 @@ window.fetch=(path,options)=>{
   check(await until(()=>part(row())==='New'),'A failed save puts the row back.');
   check(await until(()=>chart.querySelector('[data-org-error]')?.textContent==='The queue save failed.'),
    'The queue head shows the save failure.');
+  await settle();
+  save=gate();orgTest.save=save.promise;
+  row().querySelector('[data-org-action="queue-start"]').click();
+  check(part(row())==='Working' && chart.querySelector('[data-org-part="Working"] h3')?.textContent==='In progress',
+   'Start now creates the Working section with the configured heading.');
+  save.release();
+  check(await until(()=>part(row())==='New'),'A failed start restores the New row.');
   await settle();
   save=gate();orgTest.save=save.promise;
   const order=queued();
@@ -1183,6 +2014,80 @@ window.fetch=(path,options)=>{
 </script>'''.replace('OWNER_ID', json.dumps(OWNER.id))
         self.browser_actions(markup, setup, probe)
 
+    def check_queue_moves(self, actions: str) -> None:
+        root = self.root / "reviews"
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        fragment = page_frame.complete_detail(org_chart.fragment(root, OWNER.id).encode()).decode()
+        setup = r'''<script>
+localStorage.setItem('studio-view','org-chart');
+localStorage.setItem('studio-org-person',OWNER_ID);
+const studioFetch=window.fetch.bind(window),moves=[];
+window.fetch=async(path,options)=>{
+ if(new URL(path,location.href).searchParams.has('org-chart')) return {ok:true,text:async()=>ORG_MARKUP};
+ if(options?.method==='POST'){
+  moves.push(Object.fromEntries(options.body));
+  return {ok:true,json:async()=>({})};
+ }
+ return studioFetch(path,options);
+};
+</script>'''.replace('ORG_MARKUP', json.dumps(fragment).replace('<', r'\u003c')).replace('OWNER_ID', json.dumps(OWNER.id))
+        probe = r'''<script>
+(async()=>{
+ const failures=[],chart=document.querySelector('[data-org-view]');
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ try{
+  for(let i=0;i<300 && !chart.querySelector('.org-queue');i++) await new Promise(resolve=>setTimeout(resolve,10));
+  ACTIONS
+ }catch(error){failures.push(String(error));}
+ const result=parent.document.createElement('p');result.id='probe-results';
+ result.textContent=JSON.stringify(failures);parent.document.body.append(result);
+})();
+</script>'''.replace('ACTIONS', actions)
+        self.browser_actions(markup, setup, probe)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to move queue rows.")
+    def test_browser_queue_moves_stop_before_a_plan(self) -> None:
+        _ = self.add("First", list_records.ItemState.QUEUED, number=51)
+        _ = self.add("Second", list_records.ItemState.QUEUED, number=52)
+        plan = self.add("Prepare the release", list_records.ItemState.QUEUED, number=53)
+        _ = self.add("New task", list_records.ItemState.NEW, number=54)
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(plan, item_type=list_records.ItemType.PLAN))
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        self.check_queue_moves(r'''
+  const list=chart.querySelector('[data-org-part="Queued"] ol');
+  const order=()=>[...list.children].map(node=>node.dataset.orgRow).join(',');
+  const [first,last]=list.querySelectorAll('[data-org-grip]');
+  const down=grip=>grip.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+  down(last);
+  check(order()==='L51,L52,L53' && !moves.length,'The last item must stay in place without a save.');
+  down(first);
+  check(order()==='L52,L51,L53' && moves.length===1 && moves[0].words==='','Arrow Down must send an empty target.');
+  // A synthetic pointer has no capture in the browser.
+  last.setPointerCapture=()=>{};
+  const pointer=(type,y)=>last.dispatchEvent(new PointerEvent(type,{bubbles:true,clientY:y,pointerId:1}));
+  pointer('pointerdown',last.getBoundingClientRect().top);
+  pointer('pointermove',list.lastElementChild.getBoundingClientRect().bottom+10);
+  pointer('pointerup',0);
+  check(order()==='L51,L52,L53' && moves.length===2 && moves[1].words==='','The drop must end before the Plan.');
+  chart.querySelector('[data-org-action="queue-bottom"]').click();
+  check(order()==='L51,L52,L54,L53','Bottom of queue must keep the Plan last.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check queue sections.")
+    def test_browser_queue_opens_before_scheduled(self) -> None:
+        _ = self.add("New task", list_records.ItemState.NEW)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = the_list.add(MORTY.id, "Check the page", owner=OWNER.id, source="nate", changes={
+            "item_type": list_records.ItemType.SCHEDULED, "state": list_records.ItemState.SCHEDULED,
+            "schedule": list_records.ScheduledRun(NOW + timedelta(days=1), "Check the page")})
+        self.check_queue_moves(r'''
+  chart.querySelector('[data-org-action="queue-bottom"]').click();
+  const parts=[...chart.querySelectorAll('[data-org-part]')].map(node=>node.dataset.orgPart);
+  check(parts.join(',')==='Queued,Scheduled,New','Queued must open before Scheduled.');
+''')
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check refresh position.")
     def test_browser_studio_refresh_keeps_open_row_below_the_grown_header(self) -> None:
         root = self.root / "reviews"
@@ -1214,6 +2119,35 @@ window.fetch=(path,options)=>{
   'The fresh status shows the failure on more lines.');
  check(later.picturesHeight===earlier.picturesHeight,'The picture tabs keep their height.');
 ''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check the first refresh.")
+    def test_browser_reads_the_new_version_at_once_when_the_first_page_is_old(self) -> None:
+        _ = self.add("Read the kept page", number=1)
+        current = self.render_card_fixture(self.root / "reviews", include_counts=False).decode().replace(
+            "data-page-facts ", 'data-page-facts data-studio-etag="W/&quot;first&quot;" ', 1)
+        old = current.replace("data-page-facts ", "data-page-facts data-studio-old ", 1)
+        setup = r"""<script>
+window.pageReads=[];
+const fixtureFetch=window.fetch;
+window.fetch=(path,options)=>{
+ if(path!==location.pathname) return Promise.resolve(Response.json({}));
+ pageReads.push(new Headers(options.headers).get('If-None-Match'));
+ return Promise.resolve(new Response(null,{status:304,headers:{ETag:'W/"first"'}}));
+};
+</script>"""
+        probe = r"""<script>
+addEventListener('load',async()=>{
+ const failures=[];
+ for(let i=0;i<50 && pageReads.length<EXPECTED;i++) await new Promise(resolve=>setTimeout(resolve,20));
+ await new Promise(resolve=>setTimeout(resolve,200));
+ if(JSON.stringify(pageReads)!==JSON.stringify(Array(EXPECTED).fill('W/"first"'))) failures.push('Page reads: '+JSON.stringify(pageReads));
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+});
+</script>"""
+        for state, markup, reads in (("old", old, 1), ("current", current, 0)):
+            with self.subTest(page=state):
+                self.browser_actions(markup, setup, probe.replace("EXPECTED", str(reads)))
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check typing during refresh.")
     def test_browser_coalesces_refreshes_until_typing_stops(self) -> None:
@@ -2274,6 +3208,44 @@ window.fetch=(path,options)=>{
         self.assertEqual(restored.title, item.title)
         self.assertEqual(restored.log[-1].source, "nate")
         self.assertEqual(restored.log[-1].what, list_records.FieldChange("Updated", {"title": item.title}))
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_kept_edits_close_and_reload_the_item(self) -> None:
+        _ = self.studio_avatars(MORTY.id)
+        item = self.add("Earlier title", number=1)
+        _ = the_list.update(MORTY.id, item.id, {"description": "Earlier description"}, source="morty")
+        with self.studio_title_browser() as browser:
+            _ = self.title_eval(browser, """
+ const originalFetch=window.fetch;
+ window.fetch=(url,options)=>['edit-title','edit-description'].includes(options?.body?.get?.('action'))
+  ? Promise.resolve(Response.json({state:'saved',applied:false})) : originalFetch(url,options);
+ titleRow(1).querySelector('.list-toggle').click();
+ titleWait(()=>recordDetails(titleRow(1))?.querySelector('[data-description-editor]'));
+""")
+            for field in ("title", "description"):
+                with self.subTest(field=field):
+                    if field == "title":
+                        _ = the_list.update(MORTY.id, item.id, {"title": "Original title"}, source="morty")
+                    else:
+                        _ = the_list.update(MORTY.id, item.id, {"description": "Original description"}, source="morty")
+                    self.assertEqual(self.title_eval(browser, """
+(async field=>{
+ const row=titleRow(1);
+ const scope=row=>field==='title' ? row : recordDetails(row);
+ scope(row).querySelector('[data-edit-'+field+']').click();
+ const form=scope(row).querySelector('[data-'+field+'-editor]');
+ form.elements[field].value='Changed '+field;
+ form.requestSubmit();
+ await titleWait(()=>{
+  const current=titleRow(1);
+  if(!current || !scope(current)?.querySelector('[data-'+field+'-editor]')?.hidden) return false;
+  const value=field==='title' ? titleText(1) : scope(current).querySelector('[data-description]').dataset.description;
+  return value==='Original '+field;
+ });
+ const fresh=scope(titleRow(1));
+ return [fresh.querySelector('[data-'+field+'-editor]').hidden,
+         field==='title' ? titleText(1) : fresh.querySelector('[data-description]').dataset.description];
+})(""" + json.dumps(field) + ")"), [True, "Original " + field])
 
     def test_studio_shows_the_sequence_the_order_and_the_items_each_item_waits_for(self) -> None:
         first = self.add("Ship the store", list_records.ItemState.DELIVERED, number=1)
@@ -4509,7 +5481,7 @@ window.fetch=()=>new Promise(resolve=>{
  };
  thumb(1,'not works').click();
  const toast=()=>document.querySelector('[data-send-undo]');
- await ready(toast,'the Undo toast');
+ await ready(toast,'the Undo toast',null);
  check(toast().querySelector('span').textContent==='Sent to builds and morty.',
        'The Undo toast names the owner and producer.');
  check(!change(1).querySelector('details').open,'The change stays collapsed.');
@@ -4718,7 +5690,7 @@ window.fetch=()=>new Promise(resolve=>{
             self.check_studio_linked_changes(r"""
  itemRead().click();
  const detail=()=>recordDetails(row(1));
- await ready(()=>detail().querySelector('[data-send-status]')?.textContent.includes('A new answer arrived'),
+ await ready(()=>detail().querySelector('.unapplied-save')?.textContent.includes('A new answer arrived'),
              'the stale read message');
  check(state()==='Answered','The stale read keeps the Question open.');
 """)
@@ -4946,7 +5918,7 @@ window.fetch=()=>new Promise(resolve=>{
 let holdChartRead=false;
 window.fetch=async(path,options)=>{
  if(options?.body?.get('action')==='edit-title')
-  return {ok:true,json:async()=>({title:'Camera view',title_sort:'camera view'})};
+  return Response.json({title:'Camera view',title_sort:'camera view'},{status:200});
  if(holdChartRead && new URL(path,location.href).searchParams.has('org-chart')) return new Promise(()=>{});
  return {ok:true,text:async()=>ORG_MARKUP};
 };
@@ -5092,8 +6064,9 @@ assert.equal(fuzzyMatches(half+'b',[half+'c']),true);
 assert.equal(fuzzyPairs.comparisons.size,0);
 checkCache();
 '''
-        result = subprocess.run([node, '--max-old-space-size=32', '-e', probe], cwd=self.root,
-                                capture_output=True, text=True, timeout=40)
+        # A background compile job holds the last search array until it ends. Compile on the main thread.
+        result = subprocess.run([node, '--max-old-space-size=32', '--no-concurrent-recompilation', '-e', probe],
+                                cwd=self.root, capture_output=True, text=True, timeout=40)
         self.assertEqual(result.returncode, 0, result.stderr)
 
 

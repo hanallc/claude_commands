@@ -20,7 +20,7 @@ import unittest
 from unittest import mock
 
 from scripts.aws_target import aws_target
-from scripts.lib import conf, conf_reads, live_settings, main_publish, main_sync, waiting_rows
+from scripts.lib import conf, conf_reads, index_move, live_settings, main_publish, main_sync, waiting_rows
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import NO_DETACHED_MAINTENANCE
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -942,7 +942,7 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), head)
         self.assertFalse(waiting_rows.move_marker(self.checkout).exists())
         self.assertFalse((self.checkout / ".git/index.lock").exists())
-        self.assertFalse(waiting_rows.private_index(self.checkout).exists())
+        self.assertFalse(index_move.private_index(self.checkout).exists())
         self.assertEqual(file.read_text(), before)
         self.assertEqual(self.output("diff", "--cached", "--name-only"), "")
 
@@ -968,7 +968,7 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         self.assertEqual(self.output("rev-parse", "HEAD").strip(), target)
         self.assertEqual(self.output("status", "--porcelain"), "")
         self.assertFalse((self.checkout / ".git/index.lock").exists())
-        self.assertFalse(waiting_rows.private_index(self.checkout).exists())
+        self.assertFalse(index_move.private_index(self.checkout).exists())
 
     def test_recovery_keeps_a_matching_index_entry_without_a_recorded_write(self) -> None:
         relative = "config/example.conf"
@@ -1009,14 +1009,14 @@ waiting_rows.move_to(Path.cwd(), sys.argv[1], fast_forward=True)
         stopped = self.stop_move(target, "give")
         self.assertEqual(stopped.returncode, -signal.SIGKILL, stopped.stderr)
         self.assertEqual(self.output("show", f":{relative}"), SETTINGS)
-        self.assertTrue(waiting_rows.private_index(self.checkout).exists())
+        self.assertTrue(index_move.private_index(self.checkout).exists())
 
         waiting_rows.restore_live(self.checkout)
 
         self.assertEqual(self.output("rev-parse", "HEAD"), head)
         self.assertEqual(self.output("show", f":{relative}"), SETTINGS)
         self.assertEqual(path.read_text(), before)
-        self.assertFalse(waiting_rows.private_index(self.checkout).exists())
+        self.assertFalse(index_move.private_index(self.checkout).exists())
         self.assertFalse((self.checkout / ".git/index.lock").exists())
         self.assertFalse(waiting_rows.move_marker(self.checkout).exists())
 

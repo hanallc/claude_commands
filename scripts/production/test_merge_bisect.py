@@ -696,6 +696,72 @@ class MergeBisectTests(unittest.TestCase):
             self.assertIsNone(bisect.next_action(plan), witness)
             self._no_extra_attempts(fixture)
 
+    def test_short_red_on_main_cannot_blame_a_row_for_an_unrun_command(self) -> None:
+        for scope in (_SCOPE, frozenset({"q/src/lib.rs"})):
+            with self.subTest(scope=scope):
+                self.check_short_main(scope)
+
+    def check_short_main(self, scope: frozenset[str]) -> None:
+        row = _Gate((_CommandResult(_TEST), _CommandResult(_SECOND, ("Y",))))
+        fixture = _GateTable(("A", "B"), table={
+            (_MAIN, ("A", "B")): (_red("X"),),
+            (_MAIN, ()): (_red("X"),),
+            (_MAIN, ("A",)): (row,),
+        })
+        plan = fixture.start()
+        for _ in range(2):
+            run = self._run(plan, bisect.Purpose.MAIN, _MAIN, ())
+            gate = bisect.prepare_gate(plan, run, _MAIN, "main-tree", (_TEST, _SECOND))
+            assert isinstance(gate, bisect.GateToRun)
+            result = bisect.GateResult(_MAIN, "main-tree", (_TEST,), {_TEST: bisect.Failed(frozenset({"X"}))})
+            plan = bisect.observe(plan, gate, result)
+        self.assertEqual(plan.stop, bisect.Hold.MAIN_RED)
+        plan = fixture.finish(bisect.continue_after_input_refusal(plan, "B", scope))
+        self.assertIsNone(bisect.next_action(plan))
+        self.assertEqual(fixture.tries[_MAIN, ("A",)], 2)
+        self.assertEqual(plan.stop, bisect.Hold.UNSETTLED)
+        self.assertFalse(any(decision.row == "A" for decision in plan.decided))
+
+    def test_main_pass_proves_the_same_command_after_a_scope_change(self) -> None:
+        main = _Gate((_CommandResult(_SECOND), _CommandResult(_TEST, ("X",))))
+        fixture = _GateTable(("A", "B"), table={
+            (_MAIN, ("A", "B")): (_red("X"),),
+            (_MAIN, ()): (main,),
+            (_MAIN, ("A",)): (_red("Y", command=_SECOND),),
+        })
+        plan = fixture.start()
+        for _ in range(2):
+            plan = fixture.observe(plan, self._run(plan, bisect.Purpose.MAIN, _MAIN, ()))
+        self.assertEqual(plan.stop, bisect.Hold.MAIN_RED)
+        plan = fixture.finish(bisect.continue_after_input_refusal(plan, "B", frozenset({"q/src/lib.rs"})))
+        self.assertEqual(fixture.tries[_MAIN, ("A",)], 2)
+        self.assertEqual(plan.stop, bisect.Hold.DONE)
+        self._outcomes(plan, A=bisect.Outcome.SENT_BACK, B=bisect.Outcome.SENT_BACK)
+
+    def test_short_red_keeps_only_executed_evidence_and_requires_authorization(self) -> None:
+        fixture = _GateTable(("A",), bad={"A": "X"})
+        plan = fixture.start()
+        run = self._run(plan, bisect.Purpose.MAIN, _MAIN, ())
+        gate = bisect.prepare_gate(plan, run, "commit", "tree", (_TEST, _SECOND))
+        assert isinstance(gate, bisect.GateToRun)
+        red = bisect.Failed(frozenset({"X"}))
+        for wrong in (
+            bisect.GateResult("other", "tree", (_TEST,), {_TEST: red}),
+            bisect.GateResult("commit", "other", (_TEST,), {_TEST: red}),
+            bisect.GateResult("commit", "tree", (_SELECT,), {_SELECT: red}),
+            bisect.GateResult("commit", "tree", (_TEST,), {_TEST: bisect.PASSED}),
+            bisect.GateResult("commit", "tree", (_TEST,), {_TEST: bisect.NoVerdict("stopped")}),
+        ):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "must match the authorized gate"):
+                _ = bisect.observe(plan, gate, wrong)
+        plan = bisect.observe(plan, gate, bisect.GateResult("commit", "tree", (_TEST,), {_TEST: red}))
+        loaded = bisect.Plan.from_json(_json_round_trip(plan.to_json()))
+        self.assertEqual(loaded, plan)
+        self.assertEqual(bisect.command_attempts(loaded, "tree", _SECOND), 0)
+        again = bisect.next_action(loaded)
+        assert isinstance(again, bisect.Run)
+        self.assertIsInstance(bisect.prepare_gate(loaded, again, "commit", "tree", (_SECOND,)), bisect.GateToRun)
+
     def test_json_round_trip_keeps_different_commits_of_one_tree(self) -> None:
         fixture = _GateTable(("A",), table={(_MAIN, ("A",)): (
             _Gate((_CommandResult(_TEST, ("X",)),), commit="red-commit", tree="shared-tree"),
@@ -727,6 +793,33 @@ class MergeBisectTests(unittest.TestCase):
                          [bisect.Run(bisect.Purpose.RECHECK, _MAIN, ("A", "B"))])
         self.assertEqual({(event.entry.tree, event.state.name) for event in bisect.results(plan).events},
                          {("first-tree", "UNEXPLAINED"), ("part-tree", "INTERMITTENT")})
+
+    def test_main_move_after_a_green_group_runs_the_whole_group_once(self) -> None:
+        # List 5961: a move of main after a green group run split the group, so the green rows ran again in parts.
+        fixture = _GateTable(("A", "B", "C"))
+        plan = fixture.start()
+        _ = self._publication(plan, "M+A,B,C", ("A", "B", "C"))
+        for main in ("N", "P"):
+            fixture.in_base[main] = frozenset()
+            plan = bisect.main_moved(plan, main, _SCOPE)
+            self.assertEqual(bisect.next_action(plan), bisect.Run(bisect.Purpose.BISECT, main, ("A", "B", "C")))
+            self.assertEqual(bisect.Plan.from_json(_json_round_trip(plan.to_json())), plan)
+        boundary = len(fixture.runs)
+        plan = fixture.finish(plan)
+        self.assertEqual([record.run for record in fixture.runs[boundary:]],
+                         [bisect.Run(bisect.Purpose.BISECT, "P", ("A", "B", "C"))])
+        self.assertEqual([action.rows for action in fixture.publications], [("A", "B", "C")])
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED, C=bisect.Outcome.MERGED)
+
+    def test_a_red_whole_run_after_a_main_move_splits_the_group(self) -> None:
+        fixture = _GateTable(("A", "B", "C"), table={("N", ("A", "B", "C")): (_red("X"),), ("N", ("C",)): (_red("X"),)})
+        fixture.in_base["N"] = frozenset()
+        plan = fixture.start()
+        boundary = len(fixture.runs)
+        plan = fixture.finish(bisect.main_moved(plan, "N", _SCOPE))
+        self.assertEqual([record.run for record in fixture.runs[boundary:boundary + 2]],
+                         [bisect.Run(bisect.Purpose.BISECT, "N", ("A", "B", "C")), bisect.Run(bisect.Purpose.MAIN, "N", ())])
+        self._outcomes(plan, A=bisect.Outcome.MERGED, B=bisect.Outcome.MERGED, C=bisect.Outcome.SENT_BACK)
 
     def test_main_move_keeps_the_split_parts(self) -> None:
         # Group 7 (Dec 11): each move of main started the search again, so a main that moved often held the row.
@@ -794,7 +887,7 @@ class MergeBisectTests(unittest.TestCase):
         self._no_extra_attempts(fixture)
 
     def test_main_move_sends_back_a_row_that_does_not_merge_alone_before_any_gate(self) -> None:
-        # List 2467 (group 7, Dec 11): a main check has no rows, so it finds no conflict. Each bump moved main and the
+        # List 2467 (group 7, Dec 11): a main check has no rows, so it finds no conflict. Each urgent moved main and the
         # group ran only main checks, so a row that no longer merged never went back. The move sends it back at once.
         fixture = _GateTable(("A", "B", "C"), bad={"A": "X"}, contains={"C": frozenset({"B"})})
         plan = fixture.start()

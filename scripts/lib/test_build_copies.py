@@ -393,6 +393,45 @@ class BuildCopiesTests(unittest.TestCase):
             self.assertFalse(os.path.lexists(entry), entry)
         self.assertNotIn(str(path), self.git(self.source, "worktree", "list", "--porcelain"))
 
+    def test_remove_numbered_copy_rechecks_a_missing_repository_after_deletion(self) -> None:
+        temporary = build_folders.build_root() / "copies-source"
+        lstat = Path.lstat
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                with self.take_queue_copy() as copy:
+                    path = copy.path
+                temporary.mkdir()
+                removed = False
+
+                def check(folder: Path) -> os.stat_result:
+                    nonlocal removed
+                    if folder == temporary and not removed and not path.exists():
+                        temporary.rmdir()
+                        removed = True
+                        try:
+                            return lstat(folder)
+                        finally:
+                            if replaced:
+                                temporary.mkdir()
+                    return lstat(folder)
+
+                with mock.patch.object(Path, "lstat", check):
+                    if replaced:
+                        with self.assertRaisesRegex(build_copies.BuildFolderInUse, "cannot check numbered copy source"):
+                            _ = build_copies.remove_numbered_copy(path)
+                    else:
+                        _ = build_copies.remove_numbered_copy(path)
+                self.assertTrue(removed)
+                self.assertFalse(path.exists())
+                entries = self.git(self.source, "worktree", "list", "--porcelain")
+                self.assertEqual(str(path) in entries, replaced)
+                for entry in (build_folders.lease_path(path), path.with_suffix(".lock")):
+                    self.assertEqual(os.path.lexists(entry), replaced, entry)
+                if replaced:
+                    _ = build_copies.remove_numbered_copy(path)
+                    self.assertNotIn(str(path), self.git(self.source, "worktree", "list", "--porcelain"))
+                    self.assertFalse(os.path.lexists(build_folders.lease_path(path)))
+
     def test_remove_numbered_copy_leaves_unrelated_git_registration(self) -> None:
         with self.take_queue_copy() as copy:
             path = copy.path
@@ -960,8 +999,7 @@ class BuildCopiesTests(unittest.TestCase):
                     self.assertEqual(send.call_count, expected)
                 if check is not None:
                     assert send.call_args is not None
-                    self.assertEqual(send.call_args.args[0], path)
-                    self.assertEqual(send.call_args.args[2], f"{path}: {reason}")
+                    self.assertEqual(send.call_args.args[0], ((path, f"{path}: {reason}"),))
                 self.assertTrue(path.is_dir())
 
     def test_copies_remove_copy_refuses_another_units_copy(self) -> None:

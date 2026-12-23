@@ -9,20 +9,23 @@ except FileNotFoundError:
 
 import base64
 import json
+import math
 import os
 import socket
 import struct
+import subprocess
 import time
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
-from enum import Enum
+from dataclasses import dataclass, replace
+from enum import Enum, StrEnum
 from pathlib import Path
-from typing import cast, final
+from typing import TypedDict, cast, final
 
-from scripts.lib import conf
+from scripts.lib import conf, operation_deadline
 
 _clock = time.monotonic
+CLIENT_PROOF_SECONDS = 2.0
 
 
 def timeout_seconds() -> float:
@@ -60,14 +63,85 @@ class DaemonRead:
     sessions: list[DaemonSession] | DaemonUnreadable
 
 
+class ClientPresence(StrEnum):
+    UNCHECKED = "not checked"
+    ATTACHED = "attached"
+    ABSENT = "absent"
+
+
+@dataclass(frozen=True)
+class UnknownClient:
+    reason: str
+    recipient: str = ""
+
+    @property
+    def warning(self) -> str:
+        return (f"Codex accepted the message. Arrival is not sure for {self.recipient}. "
+                "Do not send it again. " + " ".join(self.reason.split())[:300])
+
+
+Arrival = ClientPresence | UnknownClient
+ARRIVAL_REPORT = "CODEX_ARRIVAL "
+
+
+class SavedUnknownClient(TypedDict):
+    recipient: str
+    reason: str
+
+
+SavedArrival = ClientPresence | SavedUnknownClient
+
+
+def encode_arrival(state: Arrival) -> SavedArrival:
+    if isinstance(state, UnknownClient):
+        return SavedUnknownClient(recipient=state.recipient, reason=state.reason)
+    return state
+
+
+def decode_arrival(value: object) -> Arrival:
+    if isinstance(value, str) and value in ClientPresence:
+        return ClientPresence(value)
+    fields = _as_dict(value)
+    recipient, reason = fields.get("recipient"), fields.get("reason")
+    if isinstance(recipient, str) and isinstance(reason, str) and recipient and reason:
+        return UnknownClient(reason, recipient)
+    return ClientPresence.UNCHECKED
+
+
+def reported_arrival(stderr: str) -> Arrival:
+    for line in reversed(stderr.splitlines()):
+        if line.startswith(ARRIVAL_REPORT):
+            try:
+                return decode_arrival(json.loads(line.removeprefix(ARRIVAL_REPORT)))
+            except (ValueError, RecursionError):
+                break
+    return ClientPresence.UNCHECKED
+
+
+@dataclass(frozen=True)
+class Submission:
+    """Save the last client check before the daemon write."""
+    arrival: Arrival
+    start: Callable[[Arrival], None]
+
+    def __call__(self) -> None:
+        self.start(self.arrival)
+
+
 @dataclass(frozen=True)
 class Queued:
     """Codex accepted the message for the requested thread."""
+    arrival: Arrival = ClientPresence.UNCHECKED
+
+    @property
+    def warning(self) -> UnknownClient | None:
+        return self.arrival if isinstance(self.arrival, UnknownClient) else None
 
 
 @dataclass(frozen=True)
 class QueueFailed:
     reason: str
+    arrival: Arrival = ClientPresence.UNCHECKED
 
 
 class QueueDisconnected(QueueFailed):
@@ -78,11 +152,13 @@ class QueueDisconnected(QueueFailed):
 class QueueTimedOut:
     seconds: float
     submitted: bool = False
+    arrival: Arrival = ClientPresence.UNCHECKED
 
 
 @dataclass(frozen=True)
 class QueueUnconfirmed:
     reason: str
+    arrival: Arrival = ClientPresence.UNCHECKED
 
 
 QueueResult = Queued | QueueFailed | QueueTimedOut | QueueUnconfirmed
@@ -162,7 +238,9 @@ def prove_thread(home: Path, pid: int, clients: Mapping[int, str], sessions: lis
     if isinstance(sessions, DaemonUnreadable):
         raise refusal(sessions.reason)
     if pid not in clients or len(clients) != len(threads):
-        raise refusal("The client and thread counts do not match")
+        raise refusal("The client and thread counts do not match. A Codex session started with a -c option runs "
+                      + "without the daemon. End that session, start it again with a plain codex resume <thread>, "
+                      + "then run the command again")
     claims = {client: thread for client, thread in clients.items() if thread in threads}
     free = threads.keys() - set(claims.values())
     if len(free) != len(clients) - len(claims):
@@ -449,9 +527,10 @@ def _queue_socket(socket_path: Path, thread_id: str, text: str, timeout: float,
         }
 
         def before_write() -> None:
-            _ = deadline.remaining_seconds()
+            remaining = deadline.remaining_seconds()
             if before_request is not None:
-                before_request()
+                with operation_deadline.within(time.monotonic() + remaining):
+                    before_request()
 
         _ = client.call("thread/queue/add", request, before_write=None if before_request is None else before_write)
         _ = deadline.remaining_seconds()
@@ -479,6 +558,59 @@ class ConfiguredQueueTimeout(Enum):
     CURRENT = "current"
 
 
+def client_proof_deadline() -> float:
+    """Reserve at least half the remaining operation time for delivery."""
+    return time.monotonic() + min(CLIENT_PROOF_SECONDS, operation_deadline.remaining() / 2)
+
+
+@dataclass(frozen=True)
+class AccountClients:
+    claims: frozenset[str]
+    problem: str
+
+    def attachment(self, thread: str) -> Arrival:
+        if thread in self.claims:
+            return ClientPresence.ATTACHED
+        if self.problem or self.claims:
+            return UnknownClient(self.problem or "The client can show another thread after launch.", f"codex:{thread}")
+        return ClientPresence.ABSENT
+
+
+@dataclass(frozen=True)
+class CodexClients:
+    by_home: dict[Path, dict[int, str]]
+    problems: list[str]
+
+    def account(self, home: Path) -> AccountClients:
+        try:
+            claims = frozenset(self.by_home.get(home.resolve(strict=True), {}).values())
+        except (OSError, ValueError) as error:
+            return AccountClients(frozenset(), f"Cannot check Codex account {home}: {error}")
+        if self.problems:
+            return AccountClients(claims, "Cannot check Codex clients: " + ", ".join(self.problems))
+        if "" in claims:
+            return AccountClients(claims, f"A Codex client in {home} has no thread claim")
+        return AccountClients(claims, "")
+
+
+def scan_clients(deadline: float = math.inf) -> CodexClients:
+    from scripts.herdr import pane_reader
+    from scripts.herdr.herdr_types import HerdrFailure
+
+    try:
+        with operation_deadline.within(min(deadline, client_proof_deadline())):
+            operation_deadline.check()
+            clients = CodexClients(*pane_reader.codex_process_scan().read_claims(for_delivery=True))
+            operation_deadline.check()
+            return clients
+    except (OSError, ValueError, HerdrFailure, subprocess.SubprocessError) as error:
+        return CodexClients({}, [str(error)])
+
+
+def client_attached(daemon: CodexDaemon, thread: str, *, deadline: float = math.inf) -> Arrival:
+    return scan_clients(deadline).account(daemon.home).attachment(thread)
+
+
 def queue(
     daemon: CodexDaemon,
     thread_id: str,
@@ -490,11 +622,23 @@ def queue(
 ) -> QueueResult:
     """Queue only through the live daemon that supplied the recipient's row."""
     seconds = queue_timeout_seconds() if isinstance(timeout, ConfiguredQueueTimeout) else timeout
-    if before_request is not None:
-        return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id,
-                             before_request=before_request)
-    if message_id:
-        return _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id)
+
+    arrival: Arrival = ClientPresence.UNCHECKED
+
+    def check_client() -> None:
+        nonlocal arrival
+        arrival = client_attached(daemon, thread_id)
+        if arrival is ClientPresence.ABSENT:
+            raise ConnectionError(f"codex:{thread_id} waits for a Codex client")
+        if isinstance(before_request, Submission):
+            before_request.start(arrival)
+        elif before_request is not None:
+            before_request()
+
+    if message_id or before_request is not None:
+        result = _queue_socket(daemon.socket, thread_id, text, seconds, message_id=message_id,
+                               before_request=check_client)
+        return replace(result, arrival=arrival)
     return _queue_socket(daemon.socket, thread_id, text, seconds)
 
 

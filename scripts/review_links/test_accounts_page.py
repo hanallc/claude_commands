@@ -23,6 +23,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import threading
@@ -46,7 +47,9 @@ from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import session_records, sessions
 from scripts.production import document_job, staff, worker_admission
-from scripts.review_links import accounts_page, console_theme, console_tune, new_item_dialog, page_frame, serve
+from scripts.review_links import (
+    accounts_page, accounts_ready, console_theme, console_tune, new_item_dialog, page_frame, serve, studio_cache,
+)
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
     assert_shared_switches, copy_console_config_fixture, write_accounts_console_config,
@@ -228,7 +231,7 @@ class MovesBoardTests(unittest.TestCase):
         older = replace(finished, batch_id="b" * 32, selection_id="b" * 32, stopped=moves.StoppedGroupMove("claude4", end, restored=False))
         card = accounts_page.moves_board((finished, older), end, timezone.utc,
                                          shown_after_end=shown_after_end)
-        self.assertNotIn(older.batch_id, card)
+        self.assertIn(older.batch_id, card)
         dialog = accounts_page.moves_dialog((finished, older), timezone.utc)
         self.assertIn(f'data-move-back="{finished.batch_id}">Move the 2 back to claude6</button>', dialog)
         self.assertIn(f'data-move-back="{older.batch_id}">Move the 2 back to claude4</button>', dialog)
@@ -401,20 +404,22 @@ class MovesBoardTests(unittest.TestCase):
                        selection_id="d" * 32, initiator=moves.MoveInitiator.AUTOMATIC)
         end = start - timedelta(days=1)
 
-        def batch(key: str, gap: float, count: int) -> moves.MoveProgress:
+        def batch(key: str, started: datetime, finished: datetime, gap: float, count: int) -> moves.MoveProgress:
             rows = tuple(moves.MoveMemberProgress(moves.MoveMember(str(i), str(i)), moves.MemberMoved(
-                end - timedelta(seconds=i * gap), timedelta(seconds=10), target="claude1")) for i in range(count))
-            return replace(move, batch_id=key * 32, selection_id="a" * 32, started=end - timedelta(minutes=5),
-                           ended_at=end, members=(*rows, replace(move.members[1], state=moves.MemberAlreadyOnTarget(
-                               end - timedelta(seconds=count * gap), timedelta(), "claude1"))))
+                finished - timedelta(seconds=i * gap), timedelta(seconds=10), target="claude1")) for i in range(count))
+            return replace(move, batch_id=key * 32, selection_id="a" * 32, started=started,
+                           ended_at=finished, members=(*rows, replace(move.members[1], state=moves.MemberAlreadyOnTarget(
+                               finished - timedelta(seconds=count * gap), timedelta(), "claude1"))))
 
-        first = batch("a", 5.1134, 46)
-        second = batch("b", 3.0013, 11)
-        other = replace(batch("c", 30, 2), ended_at=start - timedelta(seconds=1), selection_id="c" * 32)
+        first = batch("a", end - timedelta(minutes=5), end - timedelta(seconds=50), 5.1134, 46)
+        second = batch("b", end - timedelta(seconds=90), end, 3.0013, 11)
+        other_end = start - timedelta(seconds=1)
+        other = replace(batch("c", other_end - timedelta(seconds=90), other_end, 30, 2), selection_id="c" * 32)
         manual = replace(other, cause="by hand", initiator=moves.MoveInitiator.HAND,
-                         members=(replace(move.members[0], state=moves.MemberMoved(end, timedelta(seconds=393))),))
+                         started=other_end - timedelta(seconds=393),
+                         members=(replace(move.members[0], state=moves.MemberMoved(other_end, timedelta(seconds=393))),))
         for clock, queued, starting, failed, expected in (
-            ("05:58:30", 28, 7, 0, "2 min 13 s"), ("05:59:30", 6, 16, 0, "73 s"), ("06:00:15", 0, 1, 1, "5 s"),
+            ("05:58:30", 28, 7, 0, "3 min 44 s"), ("05:59:30", 6, 16, 0, "2 min 21 s"), ("06:00:15", 0, 1, 1, "7 s"),
         ):
             now = datetime.fromisoformat(f"2026-12-20T{clock}+07:00")
             moving = replace(move.members[2], state=moves.MemberMoving(now, "claude1", stopped=True))
@@ -423,10 +428,30 @@ class MovesBoardTests(unittest.TestCase):
             for excluded in (manual, replace(other, group="producers"), replace(other, machine="mac"),
                              replace(other, selection_id=move.selection_id), replace(other, retry_of=first.batch_id),
                              replace(other, writer_dead=True), replace(other, ended_at=now),
-                             replace(other, stopped=moves.StoppedGroupMove("claude2", end, True))):
+                             replace(other, stopped=moves.StoppedGroupMove("claude2", other_end, True))):
                 with self.subTest(clock=clock, excluded=excluded.batch_id):
                     card = accounts_page.moves_board((active,), now, timezone.utc, saved=(excluded, first, second))
                     self.assertIn(f"about {expected} left", card)
+
+    def test_parallel_group_estimate_includes_time_before_the_first_success(self) -> None:
+        move = move_progress_fixture()
+        started = AT - timedelta(minutes=5)
+        members = tuple(moves.MoveMember(str(i), f"unit-{i}") for i in range(49))
+        active = replace(move, members=tuple(moves.MoveMemberProgress(member, moves.MoveQueued()) for member in members))
+        successes = tuple(moves.MoveMemberProgress(member, moves.MemberMoved(
+            started + timedelta(seconds=100 + 50 * i / 48), timedelta(seconds=10), target="claude1"))
+            for i, member in enumerate(members))
+        later = replace(move.members[0], state=moves.MemberMoved(
+            started + timedelta(seconds=200), timedelta(seconds=10), target="claude1", later=True))
+        past = replace(move, batch_id="a" * 32, started=started, ended_at=started + timedelta(seconds=155),
+                       members=successes)
+        for sample in (successes, (successes[-1],), (successes[-1], later)):
+            for age, expected in ((10, "2 min 20 s"), (40, "1 min 50 s")):
+                with self.subTest(members=len(sample), age=age):
+                    card = accounts_page.moves_board((active,), AT + timedelta(seconds=age), timezone.utc,
+                                                     saved=(replace(past, members=sample),))
+                    self.assertIn(f"about {expected} left", card)
+                    self.assertNotIn("Taking longer than expected", card)
 
     def test_group_starts_do_not_reset_the_default_budget(self) -> None:
         _ = write_config_fixture(Path(os.environ["CONF_DIR"]) / "accounts.conf", "move.start_default_seconds=73\n")
@@ -543,7 +568,7 @@ class MovesBoardTests(unittest.TestCase):
         unrelated = replace(retry, retry_of="")
         separate = accounts_page.join_move_retries((unrelated, old))
         self.assertEqual(len(separate), 2)
-        for attempt, text, count in ((retry, "praxis starts on claude1.", "1 starting, 1 running"),
+        for attempt, text, count in ((retry, 'data-move-stage="starting">starting</span><span class="mv-name">praxis</span>', "1 starting, 1 running"),
                                      (replace(retry, members=(replace(row, state=moves.MemberMoved(
                                          at, timedelta(seconds=30), target="claude1")),)), "praxis moved.", "2 running")):
             history, actions = accounts_page.checked_move_history((attempt, old), sort_reading())
@@ -566,8 +591,9 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn(f'data-retry-move="{move.batch_id}" data-move-member="member-2">Move praxis again', board)
         self.assertNotIn("The retry did not start.", board)
         self.assertNotIn("Try again", board)
-        for name in ("fastest", "report", "lfo"):
-            self.assertNotIn(name, board)
+        self.assertIn('data-move-stage="waiting">waiting</span><span class="mv-name">report</span>', board)
+        self.assertIn('data-move-stage="stopping">stopping</span><span class="mv-name">fastest</span>', board)
+        self.assertNotIn("lfo", board)
         self.assertNotIn("Earlier moves", board)
 
     def test_confirmed_units_show_the_move_result_separately_from_message_delivery(self) -> None:
@@ -702,8 +728,11 @@ class MovesBoardTests(unittest.TestCase):
                                             shown_after_end=timedelta(minutes=10))
         for view in (two_dialog, two_card):
             self.assertIn('aria-label="2 starting, 1 running, 1 not moved"', view)
-        self.assertNotIn("fastest", board)
-        self.assertNotIn("report", board)
+        self.assertIn('data-move-stage="stopping">stopping</span><span class="mv-name">report</span>', board)
+        self.assertIn('data-move-stage="starting">starting</span><span class="mv-name">fastest</span>', board)
+        self.assertNotIn('class="mv-names"', two_dialog)
+        self.assertIn('>fastest</span><span class="mv-name">report</span>', two_card)
+        self.assertNotIn('>stopping</span>', two_card)
         self.assertIn('<div class="mv-current" data-move-active>', board)
 
     def test_an_ended_move_does_not_ask_for_the_move_refresh(self) -> None:
@@ -723,6 +752,7 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("data-move-active", board)
         self.assertIn("<strong>Waits for the quota check to end.</strong>", board)
         self.assertNotIn("Another move is in progress", board)
+        self.assertNotIn('class="mv-names"', board)
 
     def test_every_ended_move_stays_until_a_clear_and_a_running_move_cannot_be_cleared(self) -> None:
         scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -792,7 +822,7 @@ class MovesBoardTests(unittest.TestCase):
         board = accounts_page.moves_board((move,), AT, timezone.utc)
         self.assertIn("<small>1 unit · by hand", board)
         self.assertIn('aria-label="1 starting"', board)
-        self.assertNotIn("fastest", board)
+        self.assertIn('<span class="mv-name">fastest</span>', board)
 
     def test_group_refusal_has_no_unit_details_or_progress_count(self) -> None:
         move = move_progress_fixture()
@@ -811,7 +841,7 @@ class MovesBoardTests(unittest.TestCase):
             for marker in ('class="mv-count"', 'class="mv-bar"', 'data-move-stage=', 'mv-attention'):
                 self.assertNotIn(marker, view)
         running = accounts_page.moves_board((move, refused), AT, timezone.utc, shown_after_end=shown)
-        self.assertNotIn(refused.batch_id, running)
+        self.assertIn(refused.batch_id, running)
 
     def test_timer_cause_and_waiting_count(self) -> None:
         move = move_progress_fixture()
@@ -1005,15 +1035,24 @@ class MovesBoardTests(unittest.TestCase):
         self.assertIn("automatic · claude3 at 0%", accounts_page.moves_board(
             (automatic,), end, timezone.utc, shown_after_end=timedelta(minutes=3)))
 
-    def test_moves_card_shows_only_the_running_move_even_if_another_move_just_ended(self) -> None:
+    def test_moves_card_shows_running_moves_before_each_unexpired_result(self) -> None:
         current = replace(move_progress_fixture(), group="showrunners")
         earlier = replace(current, batch_id="a" * 32, group="units", target="claude2",
                           members=current.members[:2], ended_at=AT + timedelta(minutes=1))
         now = AT + timedelta(minutes=2)
-        for history in ((current, earlier), (earlier, current)):
-            card = accounts_page.moves_board(history, now, timezone.utc)
+        latest = replace(earlier, group="producers", batch_id="b" * 32, ended_at=now - timedelta(seconds=12))
+        for history in ((current, earlier, latest), (latest, earlier, current)):
+            card = accounts_page.moves_board(history, now, timezone.utc, shown_after_end=timedelta(minutes=2))
             self.assertIn("showrunners → claude1", card)
-            self.assertNotIn("units → claude2", card)
+            self.assertLess(card.index("showrunners → claude1"), card.index("producers → claude2"))
+            self.assertLess(card.index("producers → claude2"), card.index("units → claude2"))
+            self.assertIn("goes away in <b>1:48</b>", card)
+            self.assertIn("goes away in <b>1:00</b>", card)
+            later = accounts_page.moves_board(history, now + timedelta(minutes=1), timezone.utc,
+                                               shown_after_end=timedelta(minutes=2))
+            self.assertIn("goes away in <b>0:48</b>", later)
+            self.assertNotIn("units → claude2", later)
+            self.assertNotIn("goes away", accounts_page.moves_dialog(history, timezone.utc))
 
     def test_completed_moves_show_the_end_and_origins_in_earlier_moves(self) -> None:
         move = move_progress_fixture()
@@ -1038,9 +1077,10 @@ class MovesBoardTests(unittest.TestCase):
         summary = accounts_page.moves_board((finished, earlier, automatic), AT + timedelta(minutes=1), zone,
                                             shown_after_end=timedelta(minutes=10))
         self.assertIn("units → claude1", summary)
-        self.assertNotIn("producers → claude2", summary)
-        self.assertNotIn("units → claude4", summary)
-        self.assertEqual(summary.count('class="mv-attention"'), 1)
+        self.assertIn("producers → claude2", summary)
+        self.assertIn("units → claude4", summary)
+        self.assertEqual(summary.count('class="mv-attention"'), 3)
+        self.assertNotIn('class="mv-names"', summary)
         self.assertIn("Ended Sun 07:01 PST", summary)
         self.assertNotIn('class="mv-current"', board)
         self.assertIn('<button type="button" class="mv-clear" data-clear-move="all">Clear all</button>', board)
@@ -1232,6 +1272,159 @@ MOVE_DIALOG_PROBE = '''<script>
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
 
+class ReadyProgramTests(unittest.TestCase):
+    def page_environment(self, home: Path) -> dict[str, str]:
+        config = home / "config"
+        settings = write_accounts_console_config(config)
+        # Use the private settings as the template so the helper skips the checkout.
+        overrides = (LOGIN_CARD_SETTINGS + "# whole: 1..\nfault_bug.after_minutes=5\n"
+                     + "# whole: 1..\ngithub_unlock_remote_read_minutes=5\n# whole: 1..\ngithub_unlock_days=7\n")
+        _ = write_config_fixture(config / "accounts.conf", overrides, template=str(config / "accounts"))
+        return {**settings, "HOME": str(home), "PATH": os.environ["PATH"], "PYTHONPATH": str(home),
+                "REVIEW_LINKS_ROOT": str(home / "review-links")}
+
+    def test_page_child_finishes_after_the_full_write_and_keeps_errors(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(__file__).resolve().parents[2]
+        environment = self.page_environment(home)
+        registry = Path(environment["MODELS_CONFIG_FILE"])
+        _ = (home / "sitecustomize.py").write_text("""
+import atexit, sys
+atexit.register(lambda: print('normal exit', file=sys.stderr))
+""")
+        command = (sys.executable, "-m", "scripts.review_links.accounts_page")
+        for args, prefix in (((), b""), (("--ready",), accounts_ready.READY)):
+            with self.subTest(args=args):
+                result = subprocess.run((*command, *args), cwd=root, env=environment, input=b"page\n", capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.startswith(prefix + b"<!doctype html>"))
+                self.assertIn(b"<title>Accounts</title>", result.stdout)
+                self.assertTrue(result.stdout.endswith(page_frame.complete_detail(b"</body></html>")))
+                self.assertNotIn(b"normal exit", result.stderr)
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as pipe:
+            broken = subprocess.run(command, cwd=root, env=environment, stdout=pipe, stderr=subprocess.PIPE)
+        self.assertNotEqual(broken.returncode, 0)
+        _ = registry.write_text("[invalid registry")
+        error = subprocess.run(command, cwd=root, env=environment, capture_output=True)
+        self.assertEqual(error.returncode, 1)
+        self.assertIn(b"ValueError: Cannot read max context from the model registry", error.stderr)
+        self.assertIn(b"normal exit", error.stderr)
+
+    def test_ready_child_has_all_page_modules_before_the_request(self) -> None:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(__file__).resolve().parents[2]
+        probe = """
+import sys
+from scripts.review_links import accounts_page as child
+if child.accounts_ready.accept_request(child.LOAD_STARTED_NS):
+    loaded = set(sys.modules)
+    print('scripts.agents.shutdown_record' in loaded)
+    child.page()
+    print(sorted(name for name in sys.modules.keys() - loaded if name.startswith('scripts.')))
+"""
+        result = subprocess.run((sys.executable, "-c", probe), cwd=root, input=b"page\n", capture_output=True,
+                                env=self.page_environment(home))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, accounts_ready.READY + b"True\n[]\n")
+
+    def program(self) -> tuple[accounts_ready.ReadyProgram, accounts_ready.Child, Path]:
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"HOME": str(home)})))
+        source = home / "fixture.py"
+        _ = source.write_text("first")
+        os.utime(source, (1, 1))
+        module = home / "scripts/review_links/accounts_ready.py"
+        module.parent.mkdir(parents=True)
+        module.touch()
+        os.utime(module, (1, 1))
+        script = """
+import sys, time
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from scripts.review_links import accounts_ready as ready
+home = Path.home()
+if '--ready' in sys.argv:
+    ready.__file__ = str(home / 'scripts/review_links/accounts_ready.py')
+    __file__ = str(home / 'fixture.py')
+    sys.stderr.write('x' * 200000)
+    if ready.accept_request(time.time_ns()):
+        print((home / 'data').read_text(), end='')
+else:
+    print('fresh', end='')
+"""
+        program = accounts_ready.ReadyProgram((sys.executable, "-c", script, str(Path(__file__).resolve().parents[2])))
+        self.addCleanup(program.close)
+        program.prepare()
+        child = program.idle
+        assert isinstance(child, accounts_ready.Child)
+        self.assertIs(child.state(TEST_HANG_GUARD_SECS), accounts_ready.ProgramState.READY)
+        return program, child, source
+
+    def test_ready_child_reads_data_after_the_request_and_exits(self) -> None:
+        program, child, source = self.program()
+        _ = (source.parent / "data").write_text("page")
+        result = program.run(time.perf_counter() + TEST_HANG_GUARD_SECS)
+        self.assertEqual(result.stdout, b"page")
+        self.assertEqual(child.process.returncode, 0)
+        self.assertIsInstance(program.idle, accounts_ready.Child)
+        self.assertIsNot(program.idle, child)
+
+    def test_timeout_kills_and_reaps_the_child(self) -> None:
+        program, child, _ = self.program()
+        timeout = subprocess.TimeoutExpired(program.command, 1)
+        with patch.object(child.process, "communicate", side_effect=timeout), self.assertRaises(subprocess.TimeoutExpired):
+            _ = program.run(time.perf_counter() + TEST_HANG_GUARD_SECS)
+        self.assertIsNotNone(child.process.returncode)
+
+    def test_gone_child_uses_a_fresh_program(self) -> None:
+        program, child, _ = self.program()
+        child.process.kill()
+        _ = child.process.wait(timeout=TEST_HANG_GUARD_SECS)
+        program.reap()
+        self.assertIs(program.idle, accounts_ready.ProgramState.GONE)
+        self.assertEqual(program.run(time.perf_counter() + TEST_HANG_GUARD_SECS).stdout, b"fresh")
+
+        with self.subTest(exit_during_load=True):
+            script = """
+import sys
+if '--ready' in sys.argv:
+    sys.stdin.buffer.readline()
+    sys.exit(1)
+print('fresh', end='')
+"""
+            loading = accounts_ready.ReadyProgram((sys.executable, "-c", script))
+            self.addCleanup(loading.close)
+            loading.prepare()
+            failed = loading.idle
+            assert isinstance(failed, accounts_ready.Child)
+            self.assertIs(failed.state(), accounts_ready.ProgramState.LOADING)
+            result = loading.run(time.perf_counter() + TEST_HANG_GUARD_SECS)
+            self.assertEqual(failed.process.returncode, 1)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(result.stdout, b"fresh")
+
+    def test_changed_or_missing_code_requires_a_fresh_program(self) -> None:
+        for removed in (False, True):
+            with self.subTest(removed=removed):
+                program, child, source = self.program()
+                if removed:
+                    source.unlink()
+                else:
+                    _ = source.write_text("changed code")
+                result = program.run(time.perf_counter() + TEST_HANG_GUARD_SECS)
+                self.assertEqual(child.process.returncode, accounts_ready.CHANGED)
+                self.assertEqual(result.stdout, b"fresh")
+                program.close()
+
+    def test_end_of_input_exits_without_a_page(self) -> None:
+        _, child, _ = self.program()
+        output, _ = child.process.communicate(timeout=TEST_HANG_GUARD_SECS)
+        self.assertEqual(child.process.returncode, 0)
+        self.assertEqual(output, accounts_ready.READY)
+
+
 class AccountsPageTests(unittest.TestCase):
     review_root: Path = Path()
     reminder_state: Path = Path()
@@ -1277,10 +1470,11 @@ class AccountsPageTests(unittest.TestCase):
             self.test_empty_pilot_roster_keeps_next_on_the_account_form.__name__,
             self.test_reopen_after_a_family_switch_reads_the_new_profile.__name__,
             self.test_changed_profile_submits_each_when_choice.__name__,
-            self.test_lost_now_result_blocks_scheduling_until_the_same_request_returns.__name__,
+            self.test_lost_now_result_reads_the_move_from_the_server.__name__,
             self.test_workers_next_schedules_a_test_group_profile_change.__name__,
             self.test_live_next_does_not_wait_for_pilot_data.__name__,
-            self.test_default_accounts_render_omits_private_move_markup.__name__,
+            self.test_default_accounts_render_includes_member_moves.__name__,
+            self.test_live_member_move_on_the_normal_page.__name__,
         ):
             _ = write_accounts_console_config(configuration)
             _ = cast(object, self.enterContext(patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(scratch / "showrunners")})))
@@ -1332,7 +1526,7 @@ class AccountsPageTests(unittest.TestCase):
         self.assertIn(b'<dialog id="accounts-moves-dialog"', page)
         self.assertLess(page.index(b'</main>'), page.index(b'<dialog id="accounts-moves-dialog"'))
 
-    def test_moves_card_hides_ordinary_members_in_a_large_move(self) -> None:
+    def test_moves_card_lists_ordinary_members_until_they_run(self) -> None:
         move = move_progress_fixture()
         queued = tuple(moves.MoveMemberProgress(moves.MoveMember(f"unit-{number}", f"Unit {number}"), moves.MoveQueued())
                        for number in range(1, 47))
@@ -1341,7 +1535,14 @@ class AccountsPageTests(unittest.TestCase):
         self.assertIn('data-move-stage="waiting">46</b> waiting', card)
         self.assertEqual(card.count("<tr>"), 2)
         self.assertIn("praxis", card)
-        self.assertNotIn("Unit 1", card)
+        self.assertEqual(card.count('class="mv-name"'), 46)
+        self.assertIn('<span class="mv-name">Unit 1</span>', card)
+        started = replace(queued[0], state=move.members[0].state)
+        special = replace(queued[1], member=moves.MoveMember("unit-2", "team/<alpha>"))
+        updated = accounts_page.moves_board((replace(move, members=(started, special, *queued[2:])),), AT, timezone.utc)
+        self.assertNotIn('>Unit 1</span>', updated)
+        self.assertIn('>&lt;alpha&gt;</span>', updated)
+        self.assertNotIn("<alpha>", updated)
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required")
     def test_refresh_with_no_shown_time_shows_the_card_only_for_a_running_move_and_updates_the_dialog(self) -> None:
@@ -1413,22 +1614,30 @@ window.fetch=(path,options)=>path===location.pathname
         running = replace(move, members=(*move.members[:3], second_moved))
         finished = replace(running, members=(*running.members[:2],
                                              replace(running.members[2], state=move.members[0].state), second_moved))
+        _ = write_config_fixture(conf.path("review_links"), f"{accounts_page.MOVES_SHOWN_AFTER_END_KEY}=1\n")
+        older = replace(finished, batch_id="f" * 32, ended_at=reading.checked_at - timedelta(seconds=57))
+        newest = replace(finished, ended_at=reading.checked_at - timedelta(seconds=55))
         pages: list[bytes] = []
         with (patch.object(accounts, "read_status", return_value=reading),
               patch.object(staff, "local_snapshot", return_value=staff.StaffSnapshot(()))):
-            for progress in (move, running, finished, waiting):
-                with patch.object(moves, "read_move_progress", return_value=(progress,)):
+            for history in ((move,), (running,), (finished,), (waiting,), (older, newest)):
+                with patch.object(moves, "read_move_progress", return_value=history):
                     pages.append(accounts_page.AccountsRender(accounts_page.page(), .1, reading.checked_at.timestamp())
                                  .with_recent_times((.1,)))
         initial = page_frame.with_owner(pages[0], "accounts", page_frame.NoShownOwner(), staff.StaffSnapshot(()),
                                         lambda: "", recipient=page_frame.OwnerNewItem.UNAVAILABLE,
                                         actions=accounts_page.page_actions()).decode()
+        # Give only the countdown a local clock. The refresh still uses the browser timers.
+        countdown = "function countDownMoves(card){"
+        self.assertIn(countdown, initial)
+        initial = initial.replace(countdown, countdown + "const {Date,setTimeout,clearTimeout}=moveClock;", 1)
         setup = r"""<script>
+let moveClock=window;
 const movePages=PAGES, realFetch=fetch;
-let movePage=0, posts=0;
+let movePage=0, posts=0, reads=0;
 window.fetch=(path,options)=>{
  if(path!==location.pathname) return realFetch(path,options);
- if(options?.method==='POST') posts++;
+ if(options?.method==='POST') posts++; else reads++;
  return Promise.resolve(new Response(movePages[movePage]));
 };
 </script>""".replace("PAGES", json.dumps([page.decode() for page in pages]).replace("</", "<\\/"))
@@ -1486,9 +1695,41 @@ window.fetch=(path,options)=>{
   show()?.click();
   check(!dialog.open && card()?.hidden===false && card().textContent.includes(waitText),'Show opens the waiting card.');
   check(posts===0,'Close and Show send no move command.');
+  let now=CHECKED,timer;
+  moveClock={
+   Date:{now:()=>now},
+   setTimeout(run,delay){
+    timer={run,due:now+delay};
+    return timer;
+   },
+   clearTimeout(id){if(id===timer) timer=undefined;}
+  };
+  function advance(ms){
+   now+=ms;
+   if(!timer || timer.due>now) throw new Error('No countdown update was due.');
+   const {run}=timer;
+   timer=undefined;
+   run();
+  }
+  await refresh(4);
+  const clocks=()=>[...document.querySelectorAll('[data-accounts] .mv-away b')].map(b=>b.textContent);
+  const before=reads;
+  check(clocks().join()==='0:05,0:03','Use the two end times.');
+  advance(1000);
+  check(clocks().join()==='0:04,0:02','Update both clocks after one second.');
+  // A stalled browser runs one late callback for the two seconds.
+  advance(2000);
+  check(clocks().length===1 && clocks()[0]==='0:02','Remove only the earlier result.');
+  advance(1000);
+  check(clocks().join()==='0:01','Keep the last result until its end time.');
+  advance(1000);
+  check(!card(),'Remove the card when the last move expires.');
+  check(reads===before,'Count down and remove both results without a page read.');
+  await refresh(4);
+  check(!card(),'Ignore expired results from an old render.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
-})();</script>"""
+})();</script>""".replace("CHECKED", str(int(reading.checked_at.timestamp() * 1000)))
         page = initial.replace("</head>", setup + "</head>").replace("</body>", probe + "</body>")
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
@@ -3765,6 +4006,7 @@ window.fetch=(url,options)=>url===location.pathname && options?.cache==='no-stor
               patch.object(staff, "local_snapshot",
                            return_value=staff.StaffSnapshot((configured, launched, standard, paused))),
               patch.object(session_state, "running_detached_work", return_value=session_state.NO_DETACHED_WORK),
+              patch.object(accounts, "_local_codex_processes", return_value={}),
               patch.object(accounts, "account_dir", return_value=directory),
               patch.object(accounts, "_session_config_dir", return_value=account.ConfiguredClaudeFolder(directory)),
               patch.object(pane_reader, "process_environment",
@@ -4648,6 +4890,28 @@ realFetch('/probe',{method:'POST',body:JSON.stringify(failures)});
         self.assertNotIn(">37.7%</td>", markup)
         self.assertIn('title="No usage rate is available."><span class="next-muted">—</span>', markup)
 
+    def test_unread_weekly_usage_explains_the_red_dot_across_four_cells(self) -> None:
+        _ = write_config_fixture(conf.path("accounts"), "login_renewal_interval_minutes=60\n")
+        read = AT.replace(hour=11, minute=6)
+        reset = AT.replace(hour=12)
+        now = reset + timedelta(minutes=5)
+        row = replace(status_row("claude1"), roles=("units", "workers"), read_at=read,
+                      weekly_left_percent=accounts.WeeklyNotReadSince(read, agent_accounts.StaleTokenSkip()),
+                      stored_weekly_reset=reset, resets_at=accounts.StatusUnavailable(), fable_left_percent=45,
+                      read_outcome=agent_accounts.UsageReadOutcome.STALE_TOKEN)
+        reading = accounts.StatusReading((row,), (), (), timezone.utc, now)
+        attempt = accounts.LoginRenewalAttempt(reset + timedelta(minutes=1), accounts.LoginProbeRefused("refused"))
+        with patch.object(accounts, "login_renewal_attempts", return_value={row.label: attempt}):
+            markup = accounts_page.board(reading)
+        first, second = [part.split("</tr>", 1)[0] for part in markup.split('data-account-row="claude1"')[1:]]
+        message = "not read since 11:06: login failed, next try 13:01"
+        self.assertIn(f'title="{message}" aria-label="{message}"><span class="error">●</span>', first)
+        self.assertIn(f'<span class="weekly-unread">{message}</span></td>' + '<td class="right"></td>' * 3, first)
+        self.assertNotIn(message, second)
+        for line in (first, second):
+            self.assertEqual(line.count("<td"), 15)
+            self.assertNotIn("colspan", line)
+
     def test_partial_page_rate_tooltip_and_empty_at_use_the_mixed_rate(self) -> None:
         line = self._rate_after_units_move(partial=True)
         self.assertIn('title="Partial data: 10 min of readings since Sun 11-15 09:50 EST, '
@@ -5148,7 +5412,7 @@ window.fetch=()=>{reads++;return Promise.resolve({ok:true,text:async()=>FRESH_PA
         reader = accounts.SessionModelReader()
         model = "gpt-6.2-sol"
         arguments = ["codex", f"--model={model}", "--config=model_reasoning_effort=high"]
-        with (patch.object(reader, "_footer", side_effect=[(f"{model} high · fixture",), ()]),
+        with (patch.object(reader, "_footer", side_effect=[(f"{model} high | fixture",), ()]),
               patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             footer = reader.worker(home, "fixture-footer", "codex", staff_pane="fixture:footer")
             launch = reader.worker(home, "fixture-launch", "codex", staff_pane="fixture:launch")
@@ -5958,6 +6222,14 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         self.assertIn('data-move-percent="0"', markup)
         self.assertIn(f'data-move-targets="{html.escape(targets, quote=True)}"', markup)
         self.assertIn('data-workers-targets="[]"', markup)
+        workers = replace(rows[2], roles=("workers",), selected_roles=("workers",))
+        with_picker = replace(reading, rows=(*rows[:2], workers, *rows[3:]),
+                              first_next_moves=accounts.FirstNextMoveEntries())
+        workers_markup = accounts_page.board(with_picker)
+        self.assertNotIn('data-workers-targets="[]"', workers_markup)
+        for picker, board in ((False, markup), (True, workers_markup)):
+            with self.subTest(workers_picker=picker):
+                self.assertIn('data-scheduled-targets="[]"', board)
         settings = Path(os.environ["CONF_DIR"]) / "accounts.conf"
         _ = settings.write_text(settings.read_text().replace("move.next_percent=0", "move.next_percent=2.5"),
                                 encoding="utf-8")
@@ -6228,10 +6500,18 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         def account_home(label: str) -> Path:
             return home / f".{accounts.numbered_account_label(label, 'claude').label}"
 
+        def no_studio_inputs() -> studio_cache.StudioInputs:
+            raise AssertionError("The Accounts route must not read the Studio.")
+
         class AccountsPostServer(ThreadingHTTPServer):
+            studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(lambda _query: b"", no_studio_inputs)
+            root: Path = home
             bound_address: str = "127.0.0.1"
             mode: serve.ServerMode = serve.ServerMode.LIVE
             accounts_cache: serve.AccountsPageCache = serve.AccountsPageCache()
+
+            def reset_accounts_cache(self) -> None:
+                self.accounts_cache = serve.AccountsPageCache(render_page=self.accounts_cache.render_page)
 
             def request_tailscale_address(self) -> str:
                 return self.bound_address
@@ -6351,15 +6631,15 @@ realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
                     settings = {"units": [configured_percent, "all-models", *saved]}
                     self.assertIn(html.escape(json.dumps(settings), quote=True), page)
 
-    def test_default_accounts_render_omits_private_move_markup(self) -> None:
+    def test_default_accounts_render_includes_member_moves(self) -> None:
         with (patch.object(accounts, "read_status", return_value=sort_reading()),
               staff.supplied_snapshot(staff.StaffSnapshot(()))):
             markup = re.sub(r"<script\b[^>]*>.*?</script>", "", accounts_page.page().decode(), flags=re.S)
         self.assertIn('<dialog class="move-dialog"', markup)
-        self.assertIsNone(re.search(r'<[^>]+\bclass="[^"]*\brole-profiles\b', markup))
+        self.assertIn('<section class="card role-profiles" hidden>', markup)
         for attribute in ("data-move-results", "data-pilot-fields", "data-move-preview"):
             with self.subTest(attribute=attribute):
-                self.assertIsNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
+                self.assertIsNotNone(re.search(rf'<[a-z][^>]*\s{attribute}\b', markup))
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_move_now_disables_save_for_empty_weekly_quota_and_the_roles_model_family(self) -> None:
@@ -6638,7 +6918,7 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
     def pilot_form_fixture(self, *, duplicate_names: bool = False, include_workers_choice: bool = False,
                            delay_move_data: bool = False, pilot_workers: bool = False,
                            mixed_showrunners: bool = False, all_targets: bool = False, empty_units: bool = False,
-                           live_showrunner: bool = False, live_workers: bool = False) -> str:
+                           live_showrunner: bool = False, live_workers: bool = False, normal: bool = False) -> str:
         self.write_login_notes("claude2", "codex1", "codex2")
         if not include_workers_choice or all_targets:
             self.write_login_notes("claude1", "claude3", "codex3")
@@ -6675,12 +6955,12 @@ fetch('/results',{method:'POST',body:JSON.stringify(errors)});
                                           staff.ReportsTo(unit.id), current_session=staff.StaffId(f"live-{role}-session"),
                                           role=staff.KnownWorkerRole(role)) for role in worker_roles)
         with (patch.object(accounts, "read_status", return_value=reading),
-              patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: os.environ["MODELS_CONFIG_FILE"]}),
+              patch.dict(os.environ, {moves.PROFILE_PILOT_REGISTRY_ENV: "" if normal else os.environ["MODELS_CONFIG_FILE"]}),
               patch.object(accounts, "account_for_unscoped_launch",
                            return_value=accounts.NamedAccount("claude2", self.review_root.parent / "fixture-home/.claude2"))):
-            content = accounts_page.page(document_jobs=staff.StaffSnapshot(roster), serve_move_form=True)
+            content = accounts_page.page() if normal else accounts_page.page(document_jobs=staff.StaffSnapshot(roster), serve_move_form=True)
             html = accounts_page.AccountsRender(content, 0.5, 200).with_recent_times((0.5,)).decode()
-        roles = [dict(role=role, group=group, name=name, editable=True,
+        roles = [dict(role=role, group=group, name=name, editable=not normal,
                      profile="claude:opus:high" if group in ("units", "showrunners", "producers") else "codex:sol:high")
                  for role, group, _, name in moves.PROFILE_ROLES]
         script = r"""<script>
@@ -6693,6 +6973,12 @@ if(MIXED_SHOWRUNNERS) members.push({id:'test-showrunner',name:'i1716-fixture-sho
  group:'showrunners',profile:'claude:opus:high',family:'claude',account:'claude3',override:false});
 members.push({id:'test-worker',name:'test worker',role:'impl',group:'workers',role_label:'implementation worker',
  profile:'codex:sol:high',family:'codex',account:'codex1',override:false});
+if(NORMAL_PAGE){
+ members.push({id:'producer-1',name:'morty',live:true,role:'producer',group:'producers',
+  profile:'claude:opus:high',family:'claude',account:'claude3',override:false});
+ members.push({id:'worker-1',name:'gomez/impl',sessionName:'impl',live:true,role:'impl',group:'workers',
+  profile:'codex:sol:high',family:'codex',account:'codex2',override:false});
+}
 const profiles=['claude:opus:high','claude:opus:medium','claude:sonnet:xhigh','claude:fable:medium',
  'codex:sol:high','codex:astra:xhigh'];
 const labels={'claude:opus':'claude-opus-5-5','claude:sonnet':'claude-sonnet-4-6','claude:fable':'claude-fable-5-1',
@@ -6704,6 +6990,7 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
  'claude:fable':[{label:'claude2',left:'60.0%',fable:'68.0%',picked:true}]};
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
+let submitReply, failSubmit='', runs=[];
 const queuedProfiles=[];
 let loseSchedule=false, updateRoleDefault=false;
 let releaseMoveData, failMoveData=false;
@@ -6713,7 +7000,7 @@ function getRows({scope,target}){
  return (scope.role ? members.filter(member=>(scope.role==='worker' ? member.group==='workers' : member.role===scope.role) &&
    (target.profile ? !member.override : member.family===family)) :
   members.filter(member=>member.id===scope.member)).map(member=>({
-   member_id:member.id,name:member.name,actual_profile:member.profile,
+   member_id:member.id,name:member.sessionName ?? member.name,actual_profile:member.profile,
    desired_profile:target.profile || (target.remove_override ?
     roles.find(role=>role.role===member.role).profile : member.profile),
    actual_account:member.account,desired_account:target.account || member.account,
@@ -6723,8 +7010,10 @@ function getRows({scope,target}){
 window.fetch=async(path,options)=>{
  if(path===location.pathname+'?view=move-data'){
   if(moveDataGate) await moveDataGate;
+  if(failMoveData instanceof Error || failMoveData instanceof DOMException) throw failMoveData;
   if(failMoveData) return {ok:false};
-  return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[],queued_profiles:queuedProfiles});
+  return reply({members,roles,profiles,model_labels:labels,capacity,receipts,accounts:[],
+   queued_profiles:queuedProfiles,moves:runs});
  }
  if(options?.method!=='POST') return {ok:true,text:async()=>fresh};
  if(options.headers['Content-Type']==='application/x-www-form-urlencoded'){
@@ -6744,7 +7033,14 @@ window.fetch=async(path,options)=>{
   return reply({state:'scheduled'});
  }
  if(rejectSubmit){rejectSubmit=false;throw new Error('Fixture connection closed.');}
+ if(submitReply){const response=submitReply;submitReply=null;return response;}
+ if(failSubmit){
+  const {scope,target,request_id}=request;
+  runs=[{scope,target,request_id,state:'failed',reason:failSubmit}];failSubmit='';
+  return reply({state:'moving'});
+ }
  if(delaySubmit) await new Promise(resolve=>{respondSubmit=resolve;});
+ runs=[];
  const result=getRows(request);
  for(const row of result){
   const member=members.find(member=>member.id===row.member_id);
@@ -6754,16 +7050,185 @@ window.fetch=async(path,options)=>{
  }
  if(updateRoleDefault && request.scope.role && request.target.profile)
   roles.find(role=>role.role===request.scope.role).profile=request.target.profile;
- const saved=result.map(row=>({...row,state:'saved',operation_id:request.request_id}));
+ const saved=result.map(row=>({...row,state:'saved',operation_id:request.request_id,request_id:request.request_id}));
  receipts.push(...saved);
- return reply({members:saved});
+ return reply({state:'moving'});
 };
-</script>""".replace("ROLES", json.dumps(roles)).replace(
+</script>""".replace("NORMAL_PAGE", json.dumps(normal)).replace("ROLES", json.dumps(roles)).replace(
             "MEMBER_NAMES", json.dumps(["report", "report" if duplicate_names else "release"])
         ).replace("MIXED_SHOWRUNNERS", json.dumps(mixed_showrunners)).replace(
             "UNIT_COUNT", "0" if empty_units else "14").replace(
             "DELAY_MOVE_DATA", json.dumps(delay_move_data)).replace("PAGE", json.dumps(html).replace("</", "<\\/"))
         return html.replace("<script>", script + "<script>", 1)
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
+    def test_live_member_move_on_the_normal_page(self) -> None:
+        probe = r"""<script>
+(async()=>{
+ const failures=[],check=(ok,label)=>{if(!ok) failures.push(label);};
+ const flush=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+ const find=selector=>document.querySelector(selector);
+ const toggle=()=>find('[data-role-toggle=producer]');
+ const row=()=>find('[data-profile-member=producer-1]');
+ const dialog=find('[data-move-dialog]'), field=selector=>dialog.querySelector(selector);
+ const visible=node=>Boolean(node.getClientRects().length);
+ const when=()=>[...dialog.querySelectorAll('[name=when]')].filter(visible).map(input=>input.value).join();
+ try{
+  const card=()=>find('.role-profiles');
+  const warning='The Accounts move data could not be read.';
+  const refresh=async failure=>{
+   failMoveData=failure;
+   document.dispatchEvent(new Event('visibilitychange'));await flush();
+  };
+  failMoveData=true;releaseMoveData();await flush();
+  check(visible(card()) && card().innerText.trim().replace(/\s+/g,' ')==='Role profiles '+warning,
+   'Show only the heading and the read failure before the first good reply.');
+  await refresh(false);
+  check(!card().innerText.includes(warning),'Clear the first read failure.');
+  check(!find('[data-pilot-role] [data-move-profile-entry]') && !find('[data-role-toggle=designer]') &&
+   !find('[data-role-toggle=reviewer]') && !find('[data-role-toggle=showrunner]'),'Only roles with members expand.');
+  check(visible(toggle()) && !visible(row()) && toggle().getAttribute('aria-expanded')==='false','Start closed.');
+  toggle().click();
+  check(visible(row()) && toggle().getAttribute('aria-expanded')==='true','Show the producer.');
+  toggle().click();
+  check(!visible(row()),'Hide the producer.');
+  const old=toggle();old.click();
+  await refresh(new TypeError('Connection lost'));
+  check(visible(row()) && card().innerText.includes(warning),'Keep the rows and report the failed refresh.');
+  await refresh(false);
+  check(!card().innerText.includes(warning),'Clear the warning after recovery.');
+  await refresh(new DOMException('Page hidden','AbortError'));
+  check(visible(row()) && !card().innerText.includes(warning),'Ignore a cancelled refresh.');
+  await refresh(false);
+  check(!old.isConnected && visible(row()) && toggle().getAttribute('aria-expanded')==='true','Keep the role open.');
+  row().querySelector('button').click();await flush();
+  const model=field('[data-pilot-model]');model.click();
+  const options=field('[role=listbox]').innerText;
+  check(options.includes('opus') && !options.includes('gpt-'),'Show only Claude models.');
+  model.blur();
+  check([...dialog.querySelectorAll('[name=target]')].map(input=>input.value).join()==='claude1,claude2,claude3,',
+   'Show Claude accounts and Keep current account.');
+  field('[name=target][value=claude2]').click();await flush();
+  const preview=requests.at(-1), previewId='preview-'+requests.length;
+  check(when()==='now' && preview.action==='preview' && preview.scope.member==='producer-1' &&
+   preview.scope.group==='producers' && JSON.stringify(preview.target)==='{"account":"claude2"}','Preview one producer.');
+  delaySubmit=true;field('[data-move-submit]').click();
+  check(!dialog.open && row().innerText.includes('Moving'),'Show the move at once.');
+  const saved=submits.at(-1);
+  check(saved.request_id===preview.request_id && saved.preview_id===previewId &&
+   JSON.stringify(saved.scope)===JSON.stringify(preview.scope) && JSON.stringify(saved.target)===JSON.stringify(preview.target)
+   && !saved.when,'Submit the same move now.');
+  respondSubmit();await flush();await flush();
+  row().querySelector('button').click();
+  field('[name=target][value=claude1]').click();await flush();
+  rejectSubmit=true;field('[data-move-submit]').click();await flush();
+  await flush();
+  const failed=()=>row().querySelector('button[data-move-member-mark]');
+  check(!dialog.open && failed()?.textContent==='Not moved: The server did not answer. Try again.' &&
+   JSON.stringify(submits.at(-1).target)==='{"account":"claude1"}','Show a lost account move.');
+  failed().click();await flush();
+  check(dialog.open && field('[name=target][value=claude1]').checked,'The failure opens the saved account.');
+  failSubmit='Move failed.';field('[data-move-submit]').click();await flush();await flush();
+  check(failed()?.textContent==='Not moved: Move failed.','Show a failed member.');
+  row().querySelector('button').click();
+  const effort=field('[data-pilot-effort]');
+  effort.value='medium';effort.dispatchEvent(new Event('change',{bubbles:true}));await flush();
+  check(when()==='now' && requests.at(-1).target.profile==='claude:opus:medium','A live profile changes now.');
+  rejectSubmit=true;field('[data-move-submit]').click();await flush();
+  const lost=submits.at(-1).target;
+  await flush();
+  check(!dialog.open && failed()?.textContent.startsWith('Not moved: ') && lost.profile==='claude:opus:medium' && lost.account,
+   'Show a lost profile and account move.');
+  failed().click();await flush();
+  submitReply={...reply({state:'refused',reason:'Account full.'}),ok:false,status:400};
+  field('[data-move-submit]').click();await flush();
+  check(!dialog.open && failed()?.textContent==='Not moved: Account full.','Show a refused move.');
+  failed().click();await flush();
+  check(dialog.open && effort.value==='medium','Keep the failed edit.');
+  delaySubmit=false;field('[data-move-submit]').click();await flush();await flush();
+  check(visible(row().querySelector('[data-move-profile-entry=remove]')),'Offer Remove for the saved profile.');
+  row().querySelector('[data-move-profile-entry=remove]').click();await flush();
+  failSubmit='The member is busy.';field('[data-move-submit]').click();
+  check(!dialog.open && row().querySelector('[data-move-running]')?.textContent==='Removing' &&
+   document.activeElement===row().querySelector('[data-move-running]'),'Show the removal at once and keep the focus in the row.');
+  await flush();await flush();
+  check(failed()?.textContent==='Not removed: The member is busy.','Show a failed removal.');
+  find('[data-role-toggle=impl]').click();
+  const workerRow=()=>find('[data-profile-member=worker-1]');
+  const worker=workerRow(), move=worker.querySelector('button');
+  const oneLine=(node,text)=>{
+   const range=document.createRange();range.selectNodeContents(node.firstChild);
+   return node.firstChild.textContent===text && range.getClientRects().length===1 &&
+    range.getBoundingClientRect().right<=node.getBoundingClientRect().right;
+  };
+  check(oneLine(worker.cells[0],'gomez/impl') && move.getAttribute('aria-label')==='Move gomez/impl',
+   'Identify the worker in the row and the Move button label.');
+  move.click();await flush();
+  check(oneLine(field('#move-title'),'Move gomez/impl') &&
+   oneLine(field('[data-move-member-id=worker-1]'),'gomez/impl'),'Keep the full name in the title and preview.');
+  const targets=()=>[...dialog.querySelectorAll('[name=target]')].map(input=>input.value);
+  check(targets().join()==='codex1,' && field('[name=target][value=codex1]').checked &&
+   !visible(field('[data-move-capacity-note]')),'Offer both accounts when each has capacity.');
+  field('[data-move-cancel]').click();
+  const current=members.find(member=>member.id==='worker-1');
+  const openWorker=()=>workerRow().querySelector('[data-move-profile-entry=change]')?.click();
+  const [pool,home]=codexCapacity;
+  codexCapacity.pop();await refresh(false);openWorker();
+  check(JSON.stringify(targets())==='["codex1"]' && field('[name=target][value=codex1]').checked &&
+   !visible(field('[data-move-capacity-note]')),'Offer only the workers account when the current account is full.');
+  field('[data-move-cancel]').click();
+  codexCapacity[0]=home;
+  for(const currentModelFull of [false,true]){
+   capacity['codex:sol']=currentModelFull ? [] : codexCapacity;
+   await refresh(false);openWorker();
+   const onlyKeep=()=>dialog.open && JSON.stringify(targets())==='[""]' &&
+    field('[name=target]').checked && !field('[name=target]').matches(':disabled') &&
+    !visible(field('[data-move-capacity-note]'));
+   check(currentModelFull ? dialog.open && !targets().length : onlyKeep(),'Offer Keep according to model capacity.');
+   if(!dialog.open) continue;
+   model.value='astra';model.dispatchEvent(new Event('input',{bubbles:true}));
+   model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();
+   check(onlyKeep() && requests.at(-1).target.account==='codex2' && requests.at(-1).target.profile==='codex:astra:xhigh',
+    'Preview a model change on the current account when the workers account is full.');
+   field('[data-move-cancel]').click();
+  }
+  capacity['codex:sol']=codexCapacity;
+  codexCapacity.unshift(pool);
+  current.account='codex1';current.override=true;
+  await refresh(false);
+  workerRow().querySelector('[data-move-profile-entry=change]').click();
+  check(JSON.stringify(targets())==='["codex1",""]' && !field('[name=target][value=""]').disabled,
+   'Offer Keep current account when the worker uses the workers account.');
+  field('[data-move-cancel]').click();
+  const original=fresh;
+  codexCapacity.shift();
+  for(const unavailable of ['full','unknown']){
+   if(unavailable==='unknown') fresh=original.replace('data-workers-account="codex1"','data-workers-account=""');
+   await refresh(false);
+   check(workerRow().innerText.includes('Remove') && !workerRow().querySelector('[data-move-profile-entry=change]'),
+    'Keep only Remove when the workers account is '+unavailable+'.');
+  }
+  codexCapacity.unshift(pool);
+  await refresh(false);openWorker();
+  check(dialog.open && JSON.stringify(targets())==='[""]' && field('[name=target]').checked,
+   'Keep the current account when the workers account is unknown and capacity returns.');
+  field('[data-move-cancel]').click();
+  fresh=original;
+  Object.assign(current,{account:'claude1',family:'claude',profile:'claude:opus:high'});
+  await refresh(false);
+  workerRow().querySelector('[data-move-profile-entry=change]').click();
+  check(targets().join()==='claude1,claude2,claude3,','Keep all Claude worker choices.');
+  field('[data-move-cancel]').click();
+  find('[data-profile-member=test-worker] button').click();
+  field('[name=target][value=claude1]').click();await flush();
+  check(when().split(',').length===3 && field('[data-pilot-model]').value.startsWith('claude'),
+   'A test worker can change family and schedule the move.');
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = self.pilot_form_fixture(normal=True, include_workers_choice=True, all_targets=True, delay_move_data=True)
+        self.assertEqual(firefox_probe_results(page.replace("</body>", probe + "</body>").encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
     def test_queued_profile_row_shows_the_pending_reason(self) -> None:
@@ -6973,7 +7438,7 @@ window.fetch=async(path,options)=>{
  const search=query=>{model.focus();model.value=query;model.dispatchEvent(new Event('input',{bubbles:true}));};
  const choose=query=>{search(query);key(model,'ArrowDown');key(model,'Enter');};
  const accountChoices=()=>[...dialog.querySelectorAll('[name=target]')].map(row=>row.value);
- const openRole=()=>find('[data-pilot-role=unit] button');
+ const openRole=()=>find('[data-pilot-role=unit] [data-move-profile-entry]');
  const openNext=()=>find('[data-next-button][data-move-group=units]');
  const when=value=>field('[name=when][value='+value+']');
  const form=dialog.querySelector('form');
@@ -7097,6 +7562,7 @@ window.fetch=async(path,options)=>{
    'Restoring the profile keeps the unsaved reset choice.');
   cancel.click();
 
+  find('[data-role-toggle=unit]').click();
   const memberMove=id=>find('[data-move-selected-member="'+id+'"][data-move-profile-entry=change]');
   check(find('[data-profile-member=test-unit-0] th').textContent===find('[data-profile-member=test-unit-1] th').textContent &&
    memberMove('test-unit-0').dataset.moveSelectedMember!==memberMove('test-unit-1').dataset.moveSelectedMember,
@@ -7115,10 +7581,13 @@ window.fetch=async(path,options)=>{
   check(title.textContent==='Move report' && !submit.disabled && requests.at(-1).scope.member==='test-unit-1' &&
    requests.at(-1).target.account==='claude1','Member Move previews the chosen profile and current account.');
   rejectSubmit=true;submit.click();await flush();
-  check(dialog.open && !submit.disabled && visible(field('[data-move-error]')),'An unknown result permits a retry.');
+  await flush();
+  const lostMove=find('[data-profile-member=test-unit-1] button[data-move-member-mark]');
+  check(!dialog.open && lostMove?.textContent.startsWith('Not moved: '),'The row shows an unknown result.');
+  lostMove.click();await flush();
   delaySubmit=true;submit.click();submit.click();
-  check(submits.length===2 && JSON.stringify(submits[0])===JSON.stringify(submits[1]),
-   'A retry sends the original request once.');
+  check(submits.length===2 && JSON.stringify(submits[0].target)===JSON.stringify(submits[1].target) &&
+   submits[0].request_id!==submits[1].request_id,'A second Save sends one new request.');
   respondSubmit();delaySubmit=false;await flush();await flush();
   const override=find('[data-profile-override]');
   check(!dialog.open && override?.dataset.profileMember==='test-unit-1' &&
@@ -7127,6 +7596,7 @@ window.fetch=async(path,options)=>{
   check(roles.find(role=>role.role==='unit').profile==='claude:opus:high' && !members[0].override,
    'A member change keeps the role default and the other member.');
 
+  find('[data-role-toggle=impl]').click();
   memberMove('test-worker').click();
   choose('fbl51');await flush();
   check(accountChoices().join(',')==='claude1,claude2,claude3,codex1,codex2,codex3,' &&
@@ -7166,7 +7636,7 @@ window.fetch=async(path,options)=>{
   const otherFamily={...worker,id:'claude-override',name:'Claude override',account:'claude2',
    family:'claude',profile:'claude:opus:high',override:true};
   members.push(overridden,otherFamily);
-  const openWorkerRole=()=>find('[data-pilot-role=impl] button').click();
+  const openWorkerRole=()=>find('[data-pilot-role=impl] [data-move-profile-entry]').click();
   openWorkerRole();await flush();
   const workerPreview=requests.at(-1);
   const workerRows=[...preview.querySelectorAll('[data-move-member-id]')].map(row=>row.dataset.moveMemberId);
@@ -7451,7 +7921,7 @@ window.fetch=async(path,options)=>{
         self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser behavior")
-    def test_lost_now_result_blocks_scheduling_until_the_same_request_returns(self) -> None:
+    def test_lost_now_result_reads_the_move_from_the_server(self) -> None:
         probe = r"""<script>
 (async()=>{
  const failures=[],check=(ok,words)=>{if(!ok) failures.push(words);};
@@ -7473,16 +7943,11 @@ window.fetch=async(path,options)=>{
    return reply;
   };
   field('[data-move-submit]').click();await flush();
-  const percent=field('[name=when][value=percent]'), reset=field('[name=when][value=reset]');
-  check(dialog.open && submits.length===1 && saved && !saved.when && !saved.request_id.startsWith('timed-'),
-   'Send Now and keep the draft open after losing the result.');
-  check(percent.matches(':disabled') && reset.matches(':disabled'),'Disable both scheduled timing options.');
-  percent.click();reset.click();
-  dialog.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-  check(dialog.open && field('[name=when][value=now]').checked,'Keep the original Now selection.');
-  field('[data-move-submit]').click();await flush();
-  check(!dialog.open && submits.length===2 && JSON.stringify(submits[1])===JSON.stringify(saved),
-   'Resolve the unknown result with the same request.');
+  await flush();
+  check(!dialog.open && submits.length===1 && saved && !saved.when && !saved.request_id.startsWith('timed-') &&
+   !document.querySelector('[data-pilot-role=unit] [data-move-member-mark]') &&
+   members.filter(member=>member.role==='unit').every(member=>member.profile==='codex:sol:high'),
+   'A move that the server has shows no failure.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -7515,6 +7980,19 @@ window.fetch=async(path,options)=>{
   check(!dialog.open && submit?.scope.role==='worker' && submit?.target.account==='claude2' &&
    submit?.target.profile==='claude:fable:medium' && submit?.when.reset===FIXTURE_RESET &&
    !accountPosts.length,'The reset request includes the test group profile and account.');
+  document.querySelector('[data-next-button][data-move-group=workers]').click();
+  model.value='fbl51';model.dispatchEvent(new Event('input',{bubbles:true}));
+  model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));
+  field('[name=target][value=claude2]').click();
+  field('[name=when][value=now]').click();await flush();
+  failSubmit='No worker can move.';field('[data-move-submit]').click();
+  const mark=()=>document.querySelector('[data-next-button][data-move-group=workers]').nextElementSibling;
+  check(!dialog.open && mark()?.textContent==='Moving','The account card shows the move of the workers.');
+  await flush();await flush();
+  check(mark()?.textContent==='Not moved: No worker can move.' && !mark().hasAttribute('aria-label'),
+   'The account card shows the failure.');
+  mark().click();await flush();
+  check(dialog.open && field('#move-title').textContent==='Move workers','The failure opens the workers form.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -7580,8 +8058,8 @@ const claudeCapacity=[
 ];
 const capacity={'claude:opus':claudeCapacity,'claude:fable':claudeCapacity,
  'codex:sol':[{label:'codex1',left:'60.0%',picked:true}]};
-const previews=[],applies=[],publications=new Map();
-let previewRows=[],resultRows=[],refuse='',applyReason='';
+const previews=[],applies=[],publications=new Map(),runs=new Map();
+let previewRows=[],resultRows=[],refuse='',applyReason='',moving=false,lost=false;
 const row=(member,profile,account,source,revision)=>({
  member_id:member.id,name:member.name,actual_profile:member.profile,desired_profile:profile,
  actual_account:member.account,desired_account:account,eligible:true,reason:'',source,revision,
@@ -7593,7 +8071,7 @@ window.fetch=async(path,options)=>{
   const setting=refreshed.querySelector('[data-job-profile=designer] [data-job-setting]');
   return data({members:[...unitMembers,worker,producer,{...designer,profile:setting.textContent,source:setting.title}],
    roles,profiles:[actual,desired,worker.profile,'codex:sol:high','codex:astra:xhigh','codex:astra:medium'],
-   model_labels:{},capacity,receipts:[...publications.values()],accounts:[]});
+   model_labels:{},capacity,receipts:[...publications.values()],accounts:[],moves:[...runs.values()]});
  }
  if(options?.method!=='POST' || options.headers['Content-Type']!=='application/json') return fixtureFetch(path,options);
  const {action,...request}=JSON.parse(options.body);
@@ -7603,13 +8081,17 @@ window.fetch=async(path,options)=>{
   return data({preview_id,members:previewRows});
  }
  applies.push(request);
- if(refuse) return data({state:'refused',reason:refuse},false);
+ if(lost) throw new TypeError('The connection dropped.');
+ const failed=resultRows.find(result=>result.state==='failed');
+ const reason=refuse || failed?.reason || applyReason;
+ runs.set(JSON.stringify(request.scope),{...request,state:moving ? 'moving' : reason ? 'failed' : 'ended',reason});
+ if(refuse || moving) return data({state:'moving'});
  for(const result of resultRows){
   const published=publications.get(result.operation_id);
   publications.set(result.operation_id,published ? {...published,state:result.state,proof:result.proof,reason:result.reason} :
    {...result,scope:request.scope,target:request.target,request_id:request.request_id,preview_id:request.preview_id});
  }
- return data({members:resultRows,reason:applyReason});
+ return data({state:'moving'});
 };
 </script>""".replace("FIXTURE_PREFIX", json.dumps(prefix)).replace("FIXTURE_SOURCE", json.dumps(source))
         probe = r"""<script>
@@ -7622,9 +8104,12 @@ window.fetch=async(path,options)=>{
  const submit=field('[data-move-submit]'),cancel=field('[data-move-cancel]');
  const preview=field('[data-move-preview]'),alert=field('[data-move-error]');
  const results=()=>document.querySelector('[data-move-results]').textContent;
- const openRole=()=>document.querySelector('[data-pilot-role=unit] button').click();
- const openMember=(member,action='change')=>document.querySelector(
-  '[data-move-selected-member="'+member.id+'"][data-move-profile-entry='+action+']').click();
+ const openRole=()=>document.querySelector('[data-pilot-role=unit] [data-move-profile-entry]').click();
+ const openMember=(member,action='change')=>{
+  const button=document.querySelector('[data-move-selected-member="'+member.id+'"][data-move-profile-entry='+action+']');
+  if(button.closest('tr').hidden) document.querySelector('[data-role-toggle="'+member.role+'"]').click();
+  button.click();
+ };
  function selectModel(value){
   const model=field('[data-pilot-model]');
   model.value=value;model.dispatchEvent(new Event('input',{bubbles:true}));
@@ -7643,6 +8128,7 @@ window.fetch=async(path,options)=>{
   const applied=applies.at(-1);
   check(applied?.request_id===expected.request_id && applied.preview_id===expected.preview_id &&
    same(applied.scope,expected.scope) && same(applied.target,expected.target),'Save uses the original preview.');
+  await refresh();await flush();
  };
  try{
   await flush();
@@ -7676,9 +8162,9 @@ window.fetch=async(path,options)=>{
   const failure={...failed,operation_id:prefix+'-failed-op',state:'failed',reason:'The unit did not restart.'};
   resultRows=[pending,failure];
   await send(accountPreview);
-  check(dialog.open && alert.textContent===failure.reason && receipt(unitMembers[0],'pending') &&
+  check(!dialog.open && receipt(unitMembers[0],'pending') &&
    receipt(unitMembers[3],'failed') && counts()==='1 pending · 1 failed' &&
-   mark(unitMembers[0])==='pending' && mark(unitMembers[3])==='failed','Results and member rows show the same failure.');
+   mark(unitMembers[0])==='pending' && mark(unitMembers[3])==='not moved: the unit did not restart.','Results and member rows show the same failure.');
   cancel.click();openRole();await flush();
   const beforeRetry=previews.length;
   resultRows=[{...pending,state:'proved',proof:{...proof(pending),account:'claude1'}},
@@ -7769,16 +8255,31 @@ window.fetch=async(path,options)=>{
   check(previous?.textContent.includes(pending.operation_id),'The earlier result keeps its operation ID.');
 
   openMember(unit);selectModel('opus');selectModel('fable');await flush();
-  resultRows=[];applyReason='The target has no capacity.';
-  submit.click();await flush();
-  check(dialog.open && !submit.disabled && alert.textContent===applyReason,'The alert shows the supplied reason.');
+  resultRows=[];moving=true;
+  const row_=()=>document.querySelector('[data-profile-member="'+unit.id+'"]');
+  const again=()=>row_().querySelector('button[data-move-member-mark]');
+  submit.click();
+  check(!dialog.open && mark(unit)==='moving' && !row_().querySelector('button'),'The row changes at the press.');
+  await flush();await refresh();await flush();
+  check(mark(unit)==='moving' && !row_().querySelector('button'),'A refresh keeps the running move.');
+  moving=false;
+  const run=[...runs.values()].find(move=>move.state==='moving');
+  Object.assign(run,{state:'failed',reason:'The target has no capacity.'});
+  await refresh();await flush();
+  check(mark(unit)==='not moved: the target has no capacity.','The row shows the failure reason.');
+  again().click();await flush();
+  check(dialog.open && field('[data-pilot-effort]').value==='medium' && same(previews.at(-1).target,run.target) &&
+   previews.at(-1).request_id!==run.request_id,'The failure opens the saved choices with a new request ID.');
   refuse='The preview is stale.';
-  submit.click();await flush();
-  const refusedId=applies.at(-1).request_id;
-  check(dialog.open && submit.disabled && alert.textContent===refuse,'A refused preview cannot be submitted again.');
-  selectModel('opus');selectModel('fable');await flush();
-  check(previews.at(-1).request_id!==refusedId,'A new preview uses a new request ID.');
-  cancel.click();
+  submit.click();await flush();await refresh();await flush();
+  check(!dialog.open && mark(unit)==='not moved: the preview is stale.','The row shows a refusal.');
+  refuse='';lost=true;
+  again().click();await flush();submit.click();await flush();await flush();
+  check(mark(unit)==='not moved: the server did not answer. try again.','The row shows a lost answer.');
+  const lostId=applies.at(-1).request_id;
+  lost=false;resultRows=[{...combined,operation_id:prefix+'-again-op',state:'saved'}];
+  again().click();await flush();submit.click();await flush();await refresh();await flush();
+  check(applies.at(-1).request_id!==lostId && mark(unit)==='saved','A second Save sends a new request.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
@@ -8019,7 +8520,7 @@ window.fetch=async(path,options)=>{
         def render_page() -> accounts_page.AccountsRender:
             return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
 
-        def read_model(home: Path, identity: str, _family: str, **_native: object) -> accounts.ObservedSessionModel:
+        def read_model(home: Path, identity: str, _family: str, **_native: object) -> accounts.CountedSessionModel:
             return observed.models[home, identity]
 
         def read_status(**_options: object) -> accounts.StatusReading:
@@ -8076,7 +8577,7 @@ window.fetch=async(path,options)=>{
                 server.shutdown()
                 worker_thread.join(TEST_HANG_GUARD_SECS)
         live, move_form = pages
-        self.assertNotIn('<section class="card role-profiles"', live)
+        self.assertIn('<section class="card role-profiles" hidden>', live)
         self.assertIn('<section class="card role-profiles"', move_form)
         expected_move_form = render(local_reading, capacity=True, document_jobs=replace(
             observed, counts={
@@ -8186,7 +8687,7 @@ window.fetch=async(path,options)=>{
                     self.assertIn(f'data-refresh-seconds="{float(seconds)}" data-move-refresh-seconds="3.0"', page)
                     self.assertEqual(page.count(page_frame.REFRESH_SCRIPT), 1)
                     self.assertIn("createPageRefresh(refresh, movePeriod, hold)", page)
-                    self.assertIn("view.querySelector('[data-move-active]') ? main.dataset.moveRefreshSeconds", page)
+                    self.assertIn("view.querySelector('[data-move-active]') || memberMoves().some(move=>move.state==='moving') ? main.dataset.moveRefreshSeconds", page)
                     self.assertNotIn('<input type="color"', page)
                     self.assertNotIn('showPicker', page)
                     self.assertIn('data-color-area role="slider"', page)
@@ -8278,7 +8779,8 @@ window.fetch=async(path,options)=>{
         output = io.BytesIO()
         reading = accounts.StatusReading((status_row("claude1"),), (), (), timezone.utc, AT)
         with (patch.dict(sys.modules, {"scripts.review_links.console_tune": None, "scripts.review_links.change_page": None}),
-              patch.object(sys, "stdout", SimpleNamespace(buffer=output)),
+              patch.object(sys, "stdout", SimpleNamespace(buffer=output, flush=output.flush)),
+              patch.object(os, "_exit", side_effect=sys.exit),
               patch.object(accounts, "read_status", return_value=reading),
               self.assertRaises(SystemExit) as result):
             _ = runpy.run_path(accounts_page.__file__, run_name="__main__")
@@ -8339,7 +8841,11 @@ window.requestAnimationFrame=run=>setTimeout(()=>run(performance.now()),0);
 window.setInterval=(load,ms)=>{intervals.set(++nextTimer,{load,ms});return nextTimer;};
 window.clearInterval=id=>intervals.delete(id);
 // A save fault report is not a page read.
-window.fetch=async path=>{if(path===PAGE_SAVE_REPORT) return {ok:true,json:async()=>({})};calls++;return {ok:true,text:async()=>FRESH_PAGE};};
+window.fetch=async path=>{
+ if(path===location.pathname+'?view=move-data') return {ok:false};
+ if(path===PAGE_SAVE_REPORT) return {ok:true,json:async()=>({})};
+ calls++;return {ok:true,text:async()=>FRESH_PAGE};
+};
 </script>'''.replace("FRESH_PAGE", json.dumps(fresh).replace("</", "<\\/")).replace(
             "PAGE_SAVE_REPORT", json.dumps(page_frame.PAGE_SAVE_REPORT_PATH))
         probe = '''<script>

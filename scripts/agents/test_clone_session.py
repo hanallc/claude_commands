@@ -432,7 +432,7 @@ class CloneCommandTests(StaffTestCase):
         stop.assert_called_once_with(clone.current_session, "claude")
         started.assert_called_once()
         self.assertEqual(started.call_args.args[1:3], (pane, "codex"))
-        self.assertEqual(cast(list[str], started.call_args.args[3])[4:], settings)
+        self.assertEqual(cast(list[str], started.call_args.args[3])[4:], ["--no-daemon", *settings])
         resumed = staff.by_id(clone.id)
         assert resumed is not None
         self.assertEqual((resumed.current_session, resumed.home, resumed.clone_of),
@@ -560,7 +560,7 @@ class CloneCommandTests(StaffTestCase):
     def test_codex_clone_forks_the_native_id_with_current_settings_and_a_separate_row(self) -> None:
         home = self.clone_scratch / ".codex4"
         self.source("codex", home, ["codex", "--model", "gpt-5", "-c", 'model_reasoning_effort="low"'],
-                    footer="GPT-5.6 Luna high · Standard")
+                    footer="GPT-5.6 Luna high | 1,000")
         home.mkdir()
         _ = (home / "models_cache.json").write_text(json.dumps({"models": [
             {"slug": "gpt-5.6-luna", "display_name": "GPT-5.6 Luna"}
@@ -605,18 +605,13 @@ class CloneCommandTests(StaffTestCase):
         rows = ({"type": "session_meta", "payload": {"id": SOURCE}},
                 {"type": "turn_context", "payload": {"model": "gpt-6.2-sol", "effort": "high"}})
         _ = transcript.write_text("".join(json.dumps({**row, "timestamp": at}) + "\n" for row in rows))
-        diagnostic = io.StringIO()
-        with (patch.object(self.client, "command_footer", return_value=("alpha showrunner",)),
-              redirect_stderr(diagnostic)):
-            self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
-        self.assertIn("cannot prove the current model and effort", diagnostic.getvalue())
-        cast(Mock, self.launch).assert_not_called()
         complete = transcript.read_text()
         _ = transcript.write_text(complete + '{"type":')
         with (patch.object(time, "sleep", side_effect=AssertionError("a live Codex clone waited")),
               redirect_stderr(io.StringIO()) as errors):
             self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 2)
         self.assertIn("cannot prove the current model and effort", errors.getvalue())
+        cast(Mock, self.launch).assert_not_called()
         _ = transcript.write_text(complete)
         self.assertEqual(shutdown.main(["clone", SOURCE, "alpha-copy"]), 0)
         call = cast(Mock, self.launch).call_args

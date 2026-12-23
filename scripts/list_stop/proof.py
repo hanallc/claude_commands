@@ -1,6 +1,6 @@
 """The proof of the List stop on the real data of a sealed copy. It runs only in the box:
 
-`list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/list_stop/proof.py`
+`list_copy.py run --new-base -- ~/.claude/scripts/lib/py ~/.claude/scripts/list_stop/proof.py`
 
 It measures the drain, the backup and the restore, and ends the tool with SIGKILL in each state.
 Exit 0 only when each check passes.
@@ -160,6 +160,7 @@ def main() -> int:
         return 2
     if sys.argv[1:2] == ["die"]:
         die(StopState(sys.argv[2]))
+    admission.prepare()
     proof = Proof()
     before = content()
     print(f"{sum(len(entries) for entries in before.values())} paths in the backup, {len(records())} List records")

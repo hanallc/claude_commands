@@ -51,6 +51,9 @@ def member_family_pins(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         return {}
     fields = cast(dict[str, object], value)
+    families = fields.get("families")
+    if isinstance(families, dict):
+        return cast(dict[str, object], families).copy()
     label = fields.get("label")
     if isinstance(label, str) and isinstance(account := parse_account_label(label), NumberedAccountLabel):
         return {account.tool: fields}
@@ -268,8 +271,6 @@ class TestAccountRouteChange:
             label = selected["label"] if isinstance(selected, dict) else selected
             if label and parse_account_label(label) == parse_account_label(self.claude):
                 raise RoleMapWriteRefused(f"{self.claude}: the live {group} group uses this account")
-        if routes.workers and parse_account_label(routes.workers) == parse_account_label(self.codex):
-            raise RoleMapWriteRefused(f"{self.codex}: the live workers group uses this account")
 
 
 class RoleMapUnavailable(ValueError):

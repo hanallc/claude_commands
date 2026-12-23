@@ -31,6 +31,7 @@ from scripts.aws_target import aws_trial, cloud_gate, cloud_gate_run, gate_box, 
 from scripts.aws_target import test_aws_trial as trial_tests
 from scripts.aws_target.test_aws_trial import unpack_boot_script as unpack_boot_script
 from scripts.aws_target.ledger_test_support import write_gate_config
+from scripts.build_queue import queue_view
 from scripts.direct.wait_for_test_state import wait_until
 from scripts.lib.process_group import open_descendant_pidfd
 from scripts.lib.process_stat import process_fields
@@ -651,6 +652,55 @@ curl() {
                         session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'))
         self.assertLess(session.index('export FONTCONFIG_FILE="$box_dir/fonts.conf"'), check)
 
+    def test_the_boot_reads_the_chromium_files_and_continues_when_they_are_absent(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        folder = root / 'unwrapped/libexec/chromium'
+        for name in ('bin', 'stubs'):
+            (root / name).mkdir()
+        reads = root / 'reads'
+        for tool, text in (('bin/chromium', f'#!/bin/sh\nexec "{folder}/chromium"  "$@"\n'),
+                           ('stubs/dd', '#!/bin/sh\nprintf "%s\\n" "$1 $3 $4 $5" >> "$DD_LOG"\n')):
+            _ = (root / tool).write_text(text)
+            (root / tool).chmod(0o700)
+        # A folder of links gives the shell tools without the browser of this machine.
+        for name in ('awk', 'cut', 'date', 'du', 'find', 'grep', 'sh', 'bash', 'xargs'):
+            found = shutil.which(name)
+            assert found is not None
+            (root / 'stubs' / name).symlink_to(os.path.realpath(found))
+        stubs = str(root / 'stubs')
+
+        def boot(tools: str, options: str = '-ec') -> str:
+            _ = reads.write_text('')
+            result = subprocess.run(['bash', options, gate_box.BROWSER_READ + 'wait\necho boot continued\n'],
+                                    env={'PATH': tools, 'DD_LOG': str(reads)}, cwd=root, text=True, capture_output=True,
+                                    timeout=TEST_HANG_GUARD_SECS, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('stage=', result.stdout)
+            self.assertTrue(result.stdout.endswith('boot continued\n'), result.stdout)
+            return result.stdout
+
+        self.assertEqual(boot(stubs), 'boot continued\n')
+        with self.subTest('the files are absent'):
+            self.assertEqual(boot(f'{root / "bin"}:{stubs}'), 'boot continued\n')
+            self.assertEqual(reads.read_text(), '')
+        with self.subTest('the command names no program file'):
+            command = (root / 'bin/chromium').read_text()
+            _ = (root / 'bin/chromium').write_text('#!/bin/sh\n')
+            # A shell that continues after an error must also read nothing: the boot folder is the disk root.
+            with (root / 'large').open('wb') as other:
+                _ = other.truncate(2 * 1048576)
+            for options in ('-ec', '-c'):
+                self.assertEqual(boot(f'{root / "bin"}:{stubs}', options), 'boot continued\n')
+                self.assertEqual(reads.read_text(), '')
+            _ = (root / 'bin/chromium').write_text(command)
+        folder.mkdir(parents=True)
+        with (folder / 'chromium').open('wb') as program:
+            _ = program.truncate(20 * 1048576)
+        _ = (folder / 'small').write_text('a small file')
+        self.assertIn(' browser files read: ', boot(f'{root / "bin"}:{stubs}'))
+        self.assertEqual(sorted(reads.read_text().splitlines()), sorted(
+            f'if={folder}/chromium bs=1M count=8 skip={part}' for part in (0, 8, 16)))
+
     def test_the_tool_profile_links_each_pinned_tool_and_the_first_folder_wins(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -747,6 +797,7 @@ curl() {
             gate_source.archive(repo, root, (candidate, main))
             archive = root / gate_source.SOURCE_ARCHIVE
             links = {'commit': candidate, 'tree': gate_source.git(repo, 'rev-parse', 'HEAD^{tree}'),
+                     'origin': 'https://example.invalid/team/project.git',
                      'source_sha256': gate_source.archive_sha256(archive)}
             request: dict[str, object] = {'origin_main': main,
                 'origin_main_tree': gate_source.git(repo, 'rev-parse', main + '^{tree}')}
@@ -767,6 +818,36 @@ curl() {
                 input=f'{previous}\n{historical_blob}\n', text=True, capture_output=True, check=True)
             self.assertEqual(lookup.stdout.splitlines(), [f'{previous} missing', f'{historical_blob} missing'])
             self.assertFalse((box / gate_source.SOURCE_ARCHIVE).exists())
+
+            paired = root / 'paired'
+            paired.mkdir()
+            paired_request: dict[str, object] = {
+                **request, 'task': 'paired',
+                'base': {'commit': main, 'tree': request['origin_main_tree']},
+                'changed': {'commit': candidate, 'tree': links['tree']},
+            }
+            changed = gate_box.restore_current_files(paired, links, paired_request, get)
+            # Load the queue reader without starting the Mac process scan.
+            reader: dict[str, object] = {}
+            script = queue_view.mac_build_script().partition('\n')[2]
+            exec(script.partition('print(json.dumps(read_reading()))')[0], reader)
+            repository_name = cast(Callable[[str], str], reader['repository_name'])
+            for worktree in (checkout, paired / 'base', changed):
+                with self.subTest(checkout=worktree.name, reader='queue'):
+                    self.assertEqual(repository_name(str(worktree)), 'project')
+                with self.subTest(checkout=worktree.name, reader='git'):
+                    self.assertEqual(gate_source.git(worktree, 'remote', 'get-url', 'origin'), links['origin'])
+
+            relative = root / 'relative'
+            relative.mkdir()
+            origin = '--cache/project.git'
+            local = gate_box.restore_current_files(relative, {**links, 'origin': origin}, request, get)
+            self.assertEqual(gate_source.git(local, 'remote', 'get-url', 'origin'), origin)
+
+            missing = root / 'missing'
+            missing.mkdir()
+            with self.assertRaises(gate_box.GuestSourceRejected):
+                _ = gate_box.restore_current_files(missing, {k: v for k, v in links.items() if k != 'origin'}, request, get)
 
             for field, diagnostic in (('source_sha256', 'source checksum'),
                                       ('tree', 'commit or tree'), ('origin_main_tree', 'commit or tree')):
@@ -792,12 +873,18 @@ curl() {
         self.assertIn('shell "$@"', script)
         self.assertIn("message='GateToolsUnavailable'", script)
 
-    def test_production_boot_stages_and_errors_with_local_stubs(self) -> None:
-        self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable',
-                                    'source ready', 'tests start', 'result upload', 'overlap', 'overlap bwrap unavailable',
-                                    'overlap version start', 'overlap copy exited', 'overlap signal',
-                                    'overlap timing 503', 'saved guest', 'old summary',
-                                    'image tools', 'image bwrap unavailable', 'image overlap'))
+    def test_production_boot_early_errors_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('', 'boot', 'nix', 'tools shell', 'tools ready', 'bwrap unavailable'))
+
+    def test_production_boot_later_stages_and_saved_files_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('source ready', 'tests start', 'result upload', 'saved guest', 'old summary'))
+
+    def test_production_boot_overlap_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('overlap', 'overlap bwrap unavailable', 'overlap version start',
+                                    'overlap copy exited', 'overlap signal', 'overlap timing 503'))
+
+    def test_production_boot_prepared_image_with_local_stubs(self) -> None:
+        self.production_boot_stubs(('image tools', 'image bwrap unavailable', 'image overlap'))
 
     def test_guest_compresses_filtered_results_and_log_errors(self) -> None:
         self.production_boot_stubs(('', 'final log upload'), compressed=True)
@@ -1292,7 +1379,15 @@ esac
                 boot_script = root / 'boot.sh'
                 _ = boot_script.write_text(script)
                 environment = dict(os.environ)
-                _ = environment.pop('PYTHONPATH', None)
+                # The guest selects the candidate checkout after the clone. Load only the guard before that step.
+                startup = root / 'startup'
+                startup.mkdir()
+                guard = ROOT / 'scripts/lib/python_startup/message_guard_test_support.py'
+                _ = (startup / 'sitecustomize.py').write_text(
+                    'import runpy\ntry:\n'
+                    + f'    runpy.run_path({str(guard)!r})["install"]()\n'
+                    + 'except Exception as error:\n    raise SystemExit(str(error)) from error\n')
+                environment['PYTHONPATH'] = str(startup)
                 # A Nix store folder on PATH, as the AWS box has, makes the boot link each of its tools.
                 # The bash folder holds few tools, so the loop runs with few links.
                 bash_tools = Path(os.path.realpath(shutil.which('bash') or '/')).parent

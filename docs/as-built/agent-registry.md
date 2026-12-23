@@ -9,7 +9,7 @@ Agent launchers resolve their family, model, effort, and service tier from `conf
 Python uses `scripts/lib/models_registry.py`. Bash uses `scripts/agents/models_config.sh`.
 Consumers include unit workers, production unit directors and CLI aliases.
 The registry gives each task one source for its launch settings.
-`/default_models` changes a function's family or a task's model and effort.
+`/default_models` uses the role names in `config/models.conf` to change families, models, efforts, and tiers.
 
 ## How it works
 
@@ -27,6 +27,8 @@ A switch with a new model keeps the old entry for the other family.
 
 Use the same keys in `[compact_windows]` for Claude and in `[service_tiers]` for Codex.
 The resolver checks the named row, then the role default.
+`[code_mode]` has one row for `unit` and one row for `showrunner`, with the value `true` or `false`.
+`code_mode.start_mode()` reads it when `add_unit.py` or `add_showrunner.py` starts a new Claude session.
 For a worker, it checks the staff ID, the kind, then the worker default.
 The worker kinds are implement, test, fix, and review.
 With no tier row, Codex uses its native setting.
@@ -63,6 +65,10 @@ producer=383000
 showrunner=283800
 unit=283800
 
+[code_mode]
+unit=false
+showrunner=false
+
 [service_tiers]
 worker.test=flex
 ```
@@ -76,15 +82,21 @@ The `claude_account` launch option selects the Claude account for a task.
 Use `claude_account.<subtask>` for a task override.
 The default is `workers`. A `caller` task uses the caller's account.
 
-A function names a consumer. A task has the form `<function>.<subtask>`.
-A family change keeps each role that lacks a model entry for that family.
+The resolver uses internal task IDs. Saved launcher commands keep their original arguments.
+The command accepts the role names in the first column.
+New pass records and agent files use these settings names.
+The history report calls `recorded_role_name` to group old and current names for each role.
+The report leaves old records and unknown names unchanged.
 
-| Function | Sub-tasks |
+| Role or tool | Internal task ID |
 | --- | --- |
-| `direct` | `impl`, `test`, `fix`, `review` |
-| `cli` | `merge_branch`, `interactive` |
-| `production` | `director` |
-| `design_roles` | `designer`, `reviewer` |
+| `producer` | `producer_defaults.model` |
+| `showrunner` | `production.showrunner` |
+| `unit` | `production.director` |
+| `worker.implement` | `direct.impl` |
+| `worker.test`, `worker.fix`, `worker.review` | `direct.test`, `direct.fix`, `direct.review` |
+| `designer`, `design_reviewer` | `design_roles.designer`, `design_roles.reviewer` |
+| `cli.merge_branch`, `cli.interactive`, `message_review.reviewer` | Same as the public name |
 
 `[codex.agents]` and `[codex.families]` come from catalog synchronization.
 Family aliases such as `sol` resolve to a concrete model from `[codex.families]`.
@@ -276,9 +288,9 @@ Sourcing the file defines functions without reading or synchronizing the registr
 |---|---|
 | `models_config_trim <value>` | Removes surrounding whitespace. |
 | `agents_resolve <task>` | Sets the four resolved launch values. |
-| `agents_resolve_print <task>` | Prints task, family, agent, effort, and tier. |
-| `agents_list_assignments [filter]` | Lists each active task once and reports invalid rows. |
-| `agents_list_function <function>` | Lists both family sets and marks active rows. |
+| `agents_resolve_print <task>` | Prints the role or tool name in `task=`, then family, agent, effort, and tier. |
+| `agents_list_assignments [filter]` | Lists each active role or tool once and reports invalid rows. |
+| `agents_list_function <function>` | Lists the entries for an internal function or task ID and marks active rows. |
 | `agents_set_assignment <function> <family>` | Selects an existing family entry for each role in the function. For `cli`, saves eligible tool families in `cli.conf`. |
 | `agents_set_all_assignments <family>` | Selects existing family entries across roles and leaves CLI choices in effect. |
 | `agents_set_model <agent> [function]` | Changes role models and preserves valid efforts. |
@@ -356,25 +368,30 @@ Reviews can run in parallel after submission.
 
 ### Catalog sync (`scripts/agents/sync_codex_catalog.sh`)
 
-Synchronization adds Codex models and efforts and advances family aliases.
-It preserves existing catalog entries and unrelated rows.
-It requires `jq` and reads the selected model from the Codex config.
-It reads visible models and supported reasoning efforts from the Codex model cache.
-A selected model absent from the visible list is included with its available cache efforts.
+The shell entry starts one Python process through `scripts/lib/py`.
+The process reads the selected model from the top level of the Codex config.
+It reads one complete cache snapshot for visible models, reasoning efforts and family targets.
+It also includes the selected model with its available efforts when the visible list omits it.
 
-The synchronizer skips slugs that do not match `^[[:alnum:]][[:alnum:]./_-]*$` and prints a warning.
-Parsed task assignments identify models that a refresh would remove.
-The synchronizer preserves each assigned model's previous catalog row and warns with an editor command.
-An assigned missing model without a previous row produces an error.
-Missing Claude aliases produce warnings without automatic edits.
-Unavailable Claude help produces no alias warning.
+The sync warns about slugs outside `^[[:alnum:]][[:alnum:]./_-]*$` and skips them.
+A visible model without efforts keeps its previous efforts if available.
+Otherwise the sync omits that model.
+Each family uses the latest visible release with known efforts.
+The sync compares numeric version components and resolves ties by slug order.
 
-Synchronization takes `sync.lock` before its registry snapshot and parses that snapshot once.
-Transformations use `MODELS_REGISTRY_BASE`.
-Both generated sections use one parse of the temporary result.
-Publication uses `store_registry` with additive replay.
-A complete successful synchronization updates `CODEX_CATALOG_SYNC_STATE_FILE`. An incomplete catalog leaves the freshness gate open for the next synchronization.
-`--check` reports stale data with exit 1 and publishes nothing.
+The sync warns about missing assigned models and gives a correction command for each assignment.
+It preserves the previous row or reports an error if that row does not exist.
+It checks Claude aliases in `claude --help` and warns about missing aliases without changing them.
+Unavailable help produces no warning.
+
+The writer takes `sync.lock` before it reads the registry and CLI settings.
+A second writer skips the sync. The writer removes an empty lock after five minutes.
+The sync uses the same registry snapshot for assignments and the catalog merge.
+It compares catalog rows in memory and calls `store_registry` even for a current catalog to recover unpublished changes.
+Additive replay preserves peer models, efforts, newer family targets and unrelated rows.
+Only a complete successful sync updates `CODEX_CATALOG_SYNC_STATE_FILE`.
+`--check` skips the lock and writes nothing. It returns 1 for stale catalog data.
+`--registry PATH` selects the registry for a write.
 
 The launchd job `com.natemccoy.codex-agent-catalog-sync.plist` runs at login and every 300 seconds.
 Fresh `launch_configuration` and `edit_base` reads also check catalog freshness before taking their snapshot.
@@ -398,17 +415,22 @@ No-mode `shell` reads and `store` bypass the gate, so synchronization cannot cal
 | Arguments | Operation |
 |---|---|
 | None | Lists active assignments and usage. |
-| `skills` | Lists function names. |
-| `<function>` | Lists both family sets. |
+| `skills` | Lists role names, `worker`, `cli`, and `message_review`. |
+| `<role>` | Lists the entries for that role and marks the active entry. |
+| `worker` | Lists all four worker roles. |
 | `<family>` | Selects the family for roles with a matching entry. |
 | `<agent>` | Changes supported model rows and keeps their efforts. |
-| `<function> <family or agent>` | Changes one function. |
-| `<function>.<subtask> <agent>[:<effort>]` | Changes one task row. |
-| A tier, alone or after a function or task | Changes the matching service-tier override. |
+| `<role> <family>` | Selects a family for one role. |
+| `<role> <agent>[:<effort>]` | Changes one role. An omitted effort selects the client default. |
+| `worker <agent>` | Changes all four worker models and keeps each effort. |
+| A tier alone or after a role or tool | Sets the Codex tier. Use `inherit` to clear it. |
 
-The output lists roles that keep their family and marks inactive entries.
-Invalid argument counts print usage and return 1.
-`commands/default_models.md` relays the script output and renders resolved rows as a table.
+Use `/default_models unit opus:high` for the unit director.
+Use `/default_models worker.review sol:high` for the review worker.
+Use `/default_models worker.test flex` for the test worker tier.
+A change for all roles excludes the producer.
+A family change reports each role that lacks an entry for the new family or must stay on Claude.
+The command refuses internal task IDs and lists the public names.
 
 `agents set-model ROLE MODEL [EFFORT]` saves a role default.
 `agents set-model astra-designer astra xhigh` writes `designer=codex:astra:xhigh` in `[roles]`.

@@ -229,8 +229,15 @@ def patch_for(runner: GitRunner, repo: Path, paths: list[str]) -> bytes:
         if not existing:
             return b""
         _ = runner.git(repo, "add", "--force", "--all", "--", *existing, environment=environment)
-        result = runner.run_bytes(repo, "diff", "--cached", "--binary", "--full-index",
-                                  "--no-renames", "HEAD", "--", *existing, environment=environment)
+        # Git lets GIT_DIFF_OPTS override --unified. Recovery needs the original patch bytes.
+        _ = environment.pop("GIT_DIFF_OPTS", None)
+        result = runner.run_bytes(
+            repo, "-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false",
+            "diff", "--cached", "--binary", "--full-index", "--no-renames", "--default-prefix",
+            "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv", "-O", os.devnull,
+            "--unified=3", "--inter-hunk-context=0", "--diff-algorithm=myers", "--indent-heuristic",
+            "--ignore-submodules=none", "--submodule=short", "HEAD", "--", *existing, environment=environment,
+        )
         if result.returncode:
             raise Refused(result.stderr.decode(errors="replace"))
         return result.stdout
@@ -353,7 +360,7 @@ def pending(runner: GitRunner, repo: Path, unit: str, settings_read: conf.Config
     for row in rows:
         if row["unit"] == unit and row["review"] == "pending":
             print(f"\n## Fast-track {row['commit']} — {row['why']}\n")
-            print(runner.git(repo, "show", "--format=fuller", "--binary", row["commit"]))
+            print(runner.git(repo, "show", "--format=fuller", "--binary", "--no-relative", row["commit"]))
 
 
 def mark_reviewed(unit: str, commits: list[str], review_pass: str) -> None:
@@ -940,4 +947,9 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # A push and its check wait for a test machine. Their late imports must keep the code that they started with (List 6098).
+    if not {"--pending", "--mark-reviewed", "--close-restore"} & set(sys.argv):
+        from scripts.production.gate import pin_checkout_code
+
+        pin_checkout_code()
     raise SystemExit(main())

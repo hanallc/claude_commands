@@ -23,14 +23,15 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import Future
 from contextlib import closing, redirect_stderr
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from decimal import Decimal
 from enum import Enum, auto
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, assert_never, cast, final, overload
+from typing import TYPE_CHECKING, Literal, NotRequired, TypeGuard, TypedDict, assert_never, cast, final, overload
 
 
 class CodeRootArguments(argparse.Namespace):
@@ -65,12 +66,12 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use, rustc_cpu
 from scripts.build_queue import scheduled_runs
 from scripts.build_queue import snapshot_codec as codec
-from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
+from scripts.build_queue import approved_moves, cloud_progress, limits_view, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
 from scripts.build_queue import admission_alerts
-from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, head_facts, kill_action, queue_view
+from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
 from scripts.build_queue.snapshot_codec import owner_name, row_what
@@ -87,7 +88,7 @@ from scripts.build_queue.queue_wait import (SHELLS, NoNamedStep, QueueKind, comm
                                            public_queue_text, recorded_step, verify_value_options)
 from scripts.build_queue.scope_activity import LiveBuildRun, NoLiveBuildRun, NotServiceSlice, ScopeProcesses
 from scripts.build_queue import admission_records, target_availability
-from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder
+from scripts.build_queue.memory_files import DATA_NAME, PAGE_NAME, PAGE_SOURCE, configured_output_folder, viewer_present
 from scripts.build_targets import target_config
 from scripts.copies import remote_copy_records
 from scripts.herdr import pane_reader
@@ -97,9 +98,10 @@ from scripts.herdr.herdr_types import HerdrFailure
 from scripts.lint import memory_admit as gate
 from scripts.message import sessions, unit_labels
 from scripts.production import hold_words, land_queue, land_runs, merge_bisect, merge_group_record, staff, list_records
-from scripts.lib import agent_program, code_version, conf, process_start, showrunner_state, waits
+from scripts.lib import agent_program, background_read, code_version, conf, process_start, showrunner_state, waits
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.proc_text import read_proc_text
+from scripts.lib.release_waiter import local_release_waiter
 from scripts.lib.user_zone import user_zone
 from scripts.mac_test import claim_state
 from scripts.review_links import console_theme, item_links, page_frame, review_link, setting_controls
@@ -131,7 +133,8 @@ def feed_code_paths() -> tuple[str, ...]:
                   "config/memory_feed.conf"))
     paths.update(f"scripts/review_links/lucide/{icon}.svg" for icon in BUILD_LIMIT_ICONS.values())
     # Keep the offload sources in the version check without loading the Mac runner.
-    paths.update(("scripts/mac_test/offload.py", "scripts/mac_test/fix_return.py",
+    paths.update(("scripts/mac_test/offload.py", "scripts/mac_test/offload_folder_record.py",
+                  "scripts/mac_test/fix_return.py",
                   "scripts/buildlog/transfer_bytes.py", "scripts/mac_test/abandoned_sessions.py",
                   "scripts/lib/berth_board.py", "scripts/mac_test/nextest_log.py",
                   "scripts/mac_test/leftover_alert.py", "scripts/lib/mac_process_executable.py",
@@ -142,11 +145,12 @@ def feed_code_paths() -> tuple[str, ...]:
 
 
 FEED_CODE_PATHS = feed_code_paths()
+FEED_SOURCES = code_version.InstalledSources(FEED_CODE_PATHS)
 
 
 def installed_feed_code_version(code_root: Path) -> str:
     """Hash the fixed feed sources and startup files in the installed copy."""
-    return code_version.source_version(code_root, FEED_CODE_PATHS)
+    return FEED_SOURCES.version(code_root)
 
 
 def loaded_feed_code_version(code_root: Path) -> str:
@@ -748,10 +752,7 @@ class RowQueueNotes(CallNotes):
     # True on the step the queue admits next; only that step shows its room.
     first_in_line: NotRequired[bool]
     head_room: NotRequired[HeadRoom]
-    # The run of the step, when the step has a live run; a run entry marks only the rows of its run.
-    priority_entries: NotRequired[list[admission_records.PriorityEntry]]
-    # Each line names the unit or the one run, the actor that asked, and the user's words.
-    priority_lines: NotRequired[list[str]]
+    approved_move: NotRequired[ApprovedMoveNote]
     ci_label: NotRequired[str]
     runs_on: NotRequired[str]
     # The AWS region of a run on an AWS machine, as the box reported it.
@@ -795,7 +796,7 @@ def running_cost_state(admission: Path, _stamp: conf.ConfigurationStamp
                        ) -> admission_state.ServiceState | AdmissionStateUnavailable:
     """Read the saved assignments for this version of the queue state."""
     try:
-        return admission_state.read_state(admission)
+        return admission_state.read_state_without_replies(admission)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return AdmissionStateUnavailable()
 
@@ -1331,15 +1332,15 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
     runs_on = step_runs_on(route, routes, step, folder, package, candidates=candidates)
     route_excludes_mac = isinstance(route, target_config.LocalRequired) or (
         isinstance(route, target_config.PinnedTarget) and not routes.is_mac(route.target))
-    owns_hold = mac_hold_owned_by(routes, waiting_session)
+    passes_hold = mac_hold_passes(routes, waiting_session, candidates)
     notes: TargetNotes = {"runs_on": runs_on.text(), "targets": list(runs_on.targets),
                           "because": route_reason(runs_on.reason), "mac_text": ""}
     if not route_excludes_mac:
         fit = routes.route_fit(route, step, folder, package)
         # For a held Mac, an allowed route gets its note from the hold.
-        if not (owns_hold and isinstance(fit, target_availability.Allowed)):
+        if not (passes_hold and isinstance(fit, target_availability.Allowed)):
             notes["mac_text"] = target_availability.mac_reason(fit)
-    if not owns_hold and mac_only_route(route, routes) and (holds := mac_wait_reason(routes, folder, candidates)):
+    if not passes_hold and mac_only_route(route, routes) and (holds := mac_wait_reason(routes, folder, candidates)):
         notes["because"] = route_reason(holds)
         notes["mac_state"] = holds
         notes["mac_text"] = ""
@@ -1354,7 +1355,8 @@ def target_notes(route: target_config.StepRoute, routes: target_availability.Mac
                 " — " + state.reason if state.reason else ""))
             if parts and parts[-1]["kind"] == "text":
                 parts[-1]["text"] = parts[-1]["text"].rstrip(".")
-            parts.extend(staff_names.text_parts(" | " + hold_words.words_line(state.words)))
+            if suffix := hold_words.saved_words(state.words, prefix=" | "):
+                parts.extend(staff_names.text_parts(suffix))
             notes["because_parts"] = parts
     return notes
 
@@ -1403,9 +1405,25 @@ def saved_gate_reason_label(selection: placement.GateTargets | None, named: tupl
     return remaining[0] if len(remaining) == 1 else ""
 
 
+def local_memory_wait_phrase(step: admission_records.WaitingStep | admission_records.RunningStep) -> str:
+    """Return the admission phrase when the waiting row names the local memory wait."""
+    if isinstance(step, admission_records.RunningStep) or step.placement_targets:
+        return ""
+    cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
+    return reason_phrase(cause, ()) if names_local_memory_wait(cause) else ""
+
+
+def repeats_memory_wait(candidate: placement.CandidateEligibility, phrase: str) -> bool:
+    # A gate can publish the local admission decision as a temporary exclusion.
+    return (bool(phrase) and candidate.destination.provider == "local"
+            and isinstance(candidate.eligibility, placement.TemporaryExclusion)
+            and candidate.eligibility.reason == phrase)
+
+
 def gate_target_reasons(selection: placement.GateTargets | None,
                         candidates: tuple[placement.CandidateEligibility, ...],
                         named: tuple[str, ...], *, running: str = "",
+                        local_memory_phrase: str = "",
                         machines: tuple[str, ...] = placement.GATE_REASON_LABELS) -> str:
     """Give each excluded machine one reason in machine order."""
     excluded = dict(selection.exclusions) if selection is not None else {}
@@ -1421,6 +1439,10 @@ def gate_target_reasons(selection: placement.GateTargets | None,
             continue
         if any(isinstance(row.eligibility, placement.AllowedHost) for row in matching):
             continue
+        if matching and local_memory_phrase:
+            matching = tuple(row for row in matching if not repeats_memory_wait(row, local_memory_phrase))
+            if not matching:
+                continue
         reason = next((row.eligibility.reason for row in matching
             if not isinstance(row.eligibility, placement.AllowedHost) and row.eligibility.reason), "")
         reason = reason or excluded.get(machine, "")
@@ -1476,6 +1498,7 @@ def gate_placement_notes(step: admission_records.WaitingStep | admission_records
         return None
     notes: TargetNotes = {"runs_on": RunsOn(route.targets).text(), "targets": list(route.targets), "mac_text": "",
         "because": gate_target_reasons(step.gate_targets, step.placement_candidates, route.targets,
+                                       local_memory_phrase=local_memory_wait_phrase(step),
                                        running=gate_running_target(step), machines=route.reason_machines)}
     providers: dict[str, placement.PlacementProvider] = {
         item.destination.target: item.destination.provider for item in step.placement_candidates
@@ -2352,10 +2375,10 @@ def _merge_stop_words(stop: land_runs.LandResult) -> str:
 
 @dataclass(frozen=True)
 class _MergeLine:
-    """What a merge group can wait for: a failed land, a bump, or the group that runs now."""
+    """A group can wait for a failed land, an order, a fix for main, or another group."""
 
     stops: dict[str, land_runs.LandResult]
-    bumps: dict[str, str]
+    urgents: dict[str, str]
     running_changes: int
 
 
@@ -2386,8 +2409,8 @@ def _merge_group_state(group: merge_group_record.GroupRecord, view: MergeGroup, 
         return f"held, because {_MERGE_HOLD_WORDS[group.hold.reason]}. Waits for {_MERGE_RELEASE_WORDS[group.hold.release]}"
     if (stop := line.stops.get(group.group_id)) is not None:
         return _merge_stop_words(stop)
-    if bump := line.bumps.get(group.pinned.production):
-        return f"waits for the bump of {bump} to merge first"
+    if urgent := line.urgents.get(group.group_id):
+        return f"waits for {urgent}"
     if line.running_changes:
         return f"waits for the merge group of {line.running_changes} changes to finish"
     return f"waits for the merge unit to start test run {group.run_count + 1}" if group.run_count else "waits for its first test run"
@@ -2502,9 +2525,18 @@ def _land_queue_views(merge_archive: MergeArchive, members: FeedStaff) -> tuple[
                if key in visible_ids and key not in archived and group.step is not merge_group_record.Step.DONE}
     linked_items = _list_items_for({member.item for group in visible.values() for member in group.members})
     views = {key: _merge_group_view(group, linked_items, waiting=key not in running) for key, group in visible.items()}
-    bumps = land_queue.pending_bumps() if claimed - running else []
+    urgents: dict[str, str] = {}
+    for key, group in visible.items():
+        if key in claimed - running:
+            order = land_queue.open_order(items, group.pinned.production, group.pinned.merge_branch)
+            if order is None:
+                fix = land_queue.pending_urgent(group.pinned.production)
+                if fix and not fix.get("order"):
+                    order = fix
+            if order:
+                urgents[key] = land_queue.urgent_label(order)
     line = _MergeLine(_merge_group_stops() if claimed - running else {},
-                      {row.get("destination", ""): row["label"] for row in bumps},
+                      urgents,
                       sum(views[key]["changes"] for key in running if key in views))
     for key in views:
         views[key]["now"] = _merge_group_state(visible[key], views[key], running=key in running, line=line)
@@ -2527,6 +2559,7 @@ class MemoryWaitRow(WaitRow):
     move: NotRequired[admission_records.QueueMoveMember]
     order_note: NotRequired[str]
     show_reason: NotRequired[bool]
+    show_reason_in_tip: NotRequired[bool]
     job_start: NotRequired[str]
 
 
@@ -2550,10 +2583,12 @@ class HeldPlaceRow(TypedDict):
     # The Verify and Step cells of the kept run, in the form of a run row.
     verify: str
     step: str
+    approved_move: NotRequired[ApprovedMoveNote]
 
 
 def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: StepNames,
-                   move: admission_records.QueueMoveMember | None = None) -> HeldPlaceRow:
+                   move: admission_records.QueueMoveMember | None = None,
+                   approved: ApprovedMoveNote | None = None) -> HeldPlaceRow:
     """Show the kept place and its times in the user's zone."""
     unit = public_queue_text(place.unit)
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
@@ -2572,6 +2607,8 @@ def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: Step
         "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
     if move is not None:
         row["move"] = move
+    if approved is not None:
+        row["approved_move"] = approved
     return row
 
 
@@ -2701,9 +2738,12 @@ def report_body(report: ReportSections | charts.IndexUnavailable, costs: aws_cos
     """Keep the encoded charts and costs until the next cost refresh."""
     payload = codec.snapshot_value(report)
     assert isinstance(payload, dict)
-    if costs is not None:
-        payload["aws_costs"] = costs
-    return json.dumps(payload, separators=(",", ":"))
+    encoded = json.dumps(payload, separators=(",", ":"))
+    return encoded if costs is None else with_aws_costs(encoded, costs)
+
+
+def with_aws_costs(encoded: str, costs: aws_costs.AwsCosts) -> str:
+    return encoded[:-1] + ',"aws_costs":' + json.dumps(costs, separators=(",", ":")) + "}"
 
 
 def schedule_field(schedule: scheduled_runs.Timeline | scheduled_runs.TimelineUnavailable) -> str:
@@ -2762,9 +2802,20 @@ def build_reserve_basis(room: admission_records.MemoryRoom, share_percent: int) 
             "unread_bytes": sum(part.unread for part in parts)}
 
 
-class BumpNotice(TypedDict):
+class MoveNotice(TypedDict):
+    """A saved move record that waits for the queue, or the reason the queue refused it."""
     unit: str
     detail: str
+
+
+class ApprovedMoveNote(TypedDict):
+    """The approved move of the exact waiting run or kept place (List 408)."""
+    from_place: int
+    to_place: int
+    at: str
+    by: str
+    words: str
+    grant: bool
 
 
 class OutsideQueueProcess(TypedDict):
@@ -2815,12 +2866,7 @@ class MemoryPage(TypedDict):
     move_revision: NotRequired[str]
     move_line: NotRequired[admission_records.QueueMoveLine]
     swap_by: list[SwapRow]
-    priority_text: str
-    queued_priority_units: list[str]
-    bump_notices: list[BumpNotice]
-    unmatched_priority_text: str
-    unmatched_priority_entries: list[admission_records.PriorityEntry]
-    unmatched_priority_lines: list[str]
+    move_notices: list[MoveNotice]
     mac_idle_alert: str
     targets: list[target_availability.TargetRow]
     local_targets: NotRequired[list[str]]
@@ -3377,18 +3423,26 @@ def wait_why(reason: admission_records.WaitingStepReason) -> str:
             assert_never(reason)
 
 
-def mac_hold_owned_by(routes: target_availability.MacRoutes, session_id: str) -> bool:
-    """Check whether the session owns the hold on this Mac target."""
+def mac_hold_passes(routes: target_availability.MacRoutes, session_id: str,
+                    candidates: Sequence[placement.CandidateEligibility]) -> bool:
+    """Use the queue decision for a kept run from another session."""
     mac = routes.mac
-    return (bool(session_id) and isinstance(mac, targets.TargetSnapshot)
-            and isinstance(state := mac.states[0], targets.Held)
-            and state.holder_session == targets.HolderSession(session_id))
+    if not isinstance(mac, targets.TargetSnapshot) or not isinstance(state := mac.states[0], targets.Held):
+        return False
+    if session_id and state.holder_session == targets.HolderSession(session_id):
+        return True
+    return any(row.destination.target == mac.target.name and row.destination.provider == "mac"
+               and (isinstance(row.eligibility, placement.AllowedHost)
+                    or isinstance(row.eligibility, placement.TemporaryExclusion)
+                    # The queue gives these reasons only after the hold and block checks pass.
+                    and row.eligibility.reason in ("busy", placement.MAC_OUTAGE_WAIT))
+               for row in candidates)
 
 
 def mac_wait_reason(routes: target_availability.MacRoutes, folder: str,
                     candidates: Sequence[placement.CandidateEligibility], *, session_id: str = "") -> str:
     """Name the current Mac wait and use the repository scope from placement."""
-    if mac_hold_owned_by(routes, session_id):
+    if mac_hold_passes(routes, session_id, candidates):
         return ""
     mac = routes.mac
     if isinstance(mac, targets.TargetSnapshot):
@@ -3442,13 +3496,23 @@ def machine_wait_reasons(waiter: admission_records.WaitingStep, notes: TargetNot
     return result
 
 
-def local_memory_wait_text(need: float, free: float) -> str:
-    """Name the machine, the memory the step needs and the free memory (List 2603)."""
+def names_local_memory_wait(
+    cause: admission_records.WaitingStepReason,
+) -> TypeGuard[admission_records.NeedsMemory | admission_records.MemoryPressure]:
+    """The row names the local machine for a memory wait. A retry has its own reason."""
+    return (isinstance(cause, (admission_records.NeedsMemory, admission_records.MemoryPressure))
+            and not isinstance(cause.attempt, admission_records.RetryAfterMemoryStop))
+
+
+def local_memory_wait_text(cause: admission_records.NeedsMemory | admission_records.MemoryPressure,
+                           need: float, free: float) -> str:
+    if isinstance(cause, admission_records.MemoryPressure):
+        return f"{LOCAL_TARGET}: {wait_why(cause)}"
     return f"{LOCAL_TARGET}: needs {need:.1f} GiB of memory; {free:.1f} GiB is free"
 
 
 def home_hold_reason(wait: admission_records.HomeHeld) -> str:
-    return admission_records.held_text(wait) + " | " + hold_words.words_line(wait.words)
+    return admission_records.held_text(wait) + hold_words.saved_words(wait.words, prefix=" | ")
 
 
 AWS_SLOT_WAIT = "Waits for an AWS slot."
@@ -3480,29 +3544,31 @@ def waiting_candidate_reasons(step: admission_records.WaitingStep) -> str:
     mac_assignment_wait = False
     local_cause = step.reason.cause if isinstance(step.reason, admission_records.HeadAdmissionStatus) else step.reason
     # The row reason names the natedev memory wait (List 2603), so this line leaves it out.
-    named_in_reason = (isinstance(local_cause, admission_records.NeedsMemory)
-                       and not isinstance(local_cause.attempt, admission_records.RetryAfterMemoryStop))
+    memory_phrase = local_memory_wait_phrase(step)
     for candidate in step.placement_candidates:
         state = candidate.eligibility
         destination = candidate.destination
         if isinstance(state, placement.FixedExclusion) or (aws and destination.provider == "scaler"):
+            continue
+        if repeats_memory_wait(candidate, memory_phrase):
             continue
         if destination.provider == "local" and isinstance(local_cause, admission_records.HomeHeld):
             reason = home_hold_reason(local_cause)
         elif destination.provider == "local" and isinstance(local_cause, admission_records.BuildSpaceHold):
             reason = reason_phrase(local_cause, ())
         elif isinstance(state, placement.AllowedHost):
-            if destination.provider == "local" and named_in_reason:
+            if destination.provider == "local" and memory_phrase:
                 continue
             reason = wait_why(local_cause) if destination.provider == "local" else "eligible"
         else:
             reason = placement.candidate_reason_words(state.reason)
-            if destination.provider == "mac" and reason.startswith(placement.MAC_ASSIGNMENT_HOLD_PREFIX):
+            if destination.provider == "mac" and reason.startswith(
+                    (placement.MAC_ASSIGNMENT_HOLD_PREFIX, placement.LOST_MAC_CLAIM_PREFIX)):
                 mac_assignment_wait = True
             if reason == placement.PLACEMENT_REASON_TEXT["busy"]:
                 reason = "busy"
         _ = reasons.setdefault(destination.target, route_reason(reason) or GATE_REASON_NOT_RECORDED)
-    if len(reasons) + named_in_reason > 1 or mac_assignment_wait or aws:
+    if len(reasons) + bool(memory_phrase) > 1 or mac_assignment_wait or aws:
         parts = [f"{target}: {reason}" for target, reason in reasons.items()]
         if aws:
             parts.append(aws)
@@ -3696,13 +3762,51 @@ def tokens_by_run(holders: TokenHolders, run_pids: set[int]) -> dict[int, int]:
     return counts
 
 
-def report_reading(days: int) -> ReportSections | charts.IndexUnavailable:
+class ReportRefresh:
+    """Reuse the report between scheduled reads until SQLite reports a commit."""
+
+    def __init__(self, days: int) -> None:
+        self.days: int = days
+        self.page: charts.PageIndex | None = None
+        self.identity: tuple[int, int] = (0, 0)
+        self.version: int = -1
+        self.encoded: str = ""
+
+    def close(self) -> None:
+        if self.page is not None:
+            self.page.close()
+            self.page = None
+
+    def current(self, *, scheduled: bool) -> tuple[str, bool]:
+        """Return the report and whether this call read it again."""
+        try:
+            status = index.read_path_in(root()).stat()
+            identity = status.st_dev, status.st_ino
+            if self.page is None or identity != self.identity:
+                self.close()
+                self.page = charts.PageIndex(index.read_only())
+                self.identity = identity
+                self.version = -1
+            version = cast(tuple[int], self.page.connection.execute("PRAGMA data_version").fetchone())[0]
+            if not scheduled and self.version == version:
+                return self.encoded, False
+            report = report_reading(self.days, self.page)
+            self.encoded = report_body(report, None)
+            self.version = version if isinstance(report, ReportSections) else -1
+            return self.encoded, True
+        except (OSError, sqlite3.Error):
+            # Use the ordinary provider error when the index cannot stay open.
+            self.close()
+            return report_body(report_reading(self.days), None), True
+
+
+def report_reading(days: int, page: charts.PageIndex | None = None) -> ReportSections | charts.IndexUnavailable:
     """Read the top costs from one provider result."""
     try:
         recent_days = conf.read("buildlog").whole("top_cost_recent_days")
         if days < recent_days:
             raise conf.Unusable(f"history_days={days} must be at least top_cost_recent_days={recent_days}")
-        report = charts.page_data(days, n=3)
+        report = charts.page_data(days, n=3) if page is None else charts.page_data(days, n=3, page=page)
         if isinstance(report, charts.IndexUnavailable):
             return report
         top = report.top
@@ -5341,30 +5445,49 @@ def memory_status(explanation: admission_records.QueueExplanation, room: admissi
             "next_need_bytes": check.need, "check_room_bytes": check.room}
 
 
-def bump_notices(directory: Path, zone: tzinfo, progress: person_actions.BumpProgress) -> list[BumpNotice]:
-    notices: list[BumpNotice] = []
+def action_name(action: approved_moves.MoveRun | approved_moves.GrantMoves | approved_moves.RevokeGrant) -> str:
+    return ("Move" if isinstance(action, approved_moves.MoveRun)
+            else "Grant" if isinstance(action, approved_moves.GrantMoves) else "End of a grant")
+
+
+def move_notices(directory: Path, zone: tzinfo, progress: approved_moves.MoveProgress) -> list[MoveNotice]:
     try:
-        status = person_actions.bump_status(directory, progress)
+        status = approved_moves.action_status(directory, progress)
     except (OSError, ValueError, TypeError) as error:
-        print(f"builds: cannot read bump records: {error}", file=sys.stderr)
-        return notices
-    for bump in status:
-        if isinstance(bump, person_actions.BumpNotApplied):
-            detail = f"not applied: {bump.reason}"
+        print(f"builds: cannot read move records: {error}", file=sys.stderr)
+        return []
+    notices: list[MoveNotice] = []
+    for entry in status:
+        if isinstance(entry, approved_moves.ActionNotApplied):
+            detail = f"Not applied: {entry.reason}"
         else:
-            saved = datetime.fromtimestamp(bump.written_at, zone).strftime("%H:%M %Z")
-            detail = f"saved at {saved}, waiting for the queue"
-        notices.append({"unit": bump.unit, "detail": detail})
+            saved = datetime.fromtimestamp(entry.written_at, zone).strftime("%H:%M %Z")
+            detail = f"{action_name(entry.action)} saved at {saved}, waiting for the queue"
+        notices.append({"unit": entry.unit, "detail": detail})
     return notices
 
 
-def move_progress(directory: Path) -> person_actions.BumpProgress:
-    """Keep only the offset and refusals after the ledger reader validates all moves."""
+def approved_progress(directory: Path) -> approved_moves.MoveProgress:
     try:
-        return replace(person_actions.bump_progress(directory), moves={})
+        return approved_moves.move_progress(directory)
     except (OSError, ValueError, TypeError) as error:
-        print(f"builds: cannot read applied bumps: {error}", file=sys.stderr)
-        return person_actions.BumpProgress()
+        print(f"builds: cannot read applied moves: {error}", file=sys.stderr)
+        return approved_moves.MoveProgress()
+
+
+def approved_move_notes(progress: approved_moves.MoveProgress, zone: tzinfo, members: staff.StaffSnapshot
+                        ) -> dict[str, ApprovedMoveNote]:
+    """Name, for each moved run or kept place, who moved it and nate's words for the move."""
+    notes: dict[str, ApprovedMoveNote] = {}
+    for key, move in progress.moves.items():
+        reference = move.agent or move.actor
+        member = members.by_member_reference(reference) if reference else None
+        by = (member.name if member is not None
+              else "nate in a plain shell" if move.actor == admission_records.PLAIN_SHELL_ACTOR else move.actor)
+        notes[key] = {"from_place": move.from_place, "to_place": move.to_place,
+                      "at": datetime.fromtimestamp(move.at, zone).strftime("%H:%M %Z"), "by": by, "words": move.words,
+                      "grant": isinstance(move.approval, approved_moves.GrantApproval)}
+    return notes
 
 
 @target_config.command_configuration()
@@ -5410,7 +5533,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
              *target_availability.holder_sessions(snapshots)], os.environ)
     members = FeedStaff(staff_display.members)
     zone = user_zone()
-    bump_progress = move_progress(admission)
+    applied_moves = approved_progress(admission)
+    move_notes = approved_move_notes(applied_moves, zone, staff_display.members)
     routes = target_availability.MacRoutes(snapshots, labels, zone)
     if isinstance(snapshots, target_availability.SnapshotsUnreadable):
         mac_routes_by_target = {MAC_TARGET: routes}
@@ -5935,6 +6059,7 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
         targets = waiter.placement_targets
         cause = waiter.reason.cause if isinstance(waiter.reason, admission_records.HeadAdmissionStatus) else waiter.reason
         target_text = " or ".join(targets)
+        local_memory_reason = False
         if floor_wait and isinstance(cause, admission_records.NeedsMemory):
             reason = admission_client.memory_safety_floor_text(cause.reserve)
         elif isinstance(cause, admission_records.HomeHeld):
@@ -5951,8 +6076,9 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 wait_reason_places.add(blocker.place)
             reason = admission_records.blocking_wait_phrase(waiter.reason, numbered_waiters, follower_place=numbered_place,
                                                             blocker_places=blocker_places)
-        elif isinstance(cause, admission_records.NeedsMemory) and not isinstance(cause.attempt, admission_records.RetryAfterMemoryStop):
-            reason = local_memory_wait_text(gib(need), free)
+        elif names_local_memory_wait(cause):
+            reason = local_memory_wait_text(cause, gib(need), free)
+            local_memory_reason = True
         else:
             reason = reason_phrase(waiter.reason, numbered_waiters)
         job = NotGateStep() if ci_label else local_job(waiter)
@@ -6013,6 +6139,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["wait_lines"] = list(wait_lines)
         elif candidate_reasons := waiting_candidate_reasons(waiter):
             waiters[place]["candidate_reasons"] = candidate_reasons
+            if local_memory_reason:
+                waiters[place]["show_reason"] = True
+        if local_memory_reason and waiter.placement_candidates:
+            waiters[place]["show_reason_in_tip"] = True
         if waiter.speculative_copy:
             waiters[place]["order_note"] = "Newest eligible copy starts first"
         elif waiter.took_place:
@@ -6023,6 +6153,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
+            if (note := move_notes.get(member.row_id)) is not None:
+                waiters[place]["approved_move"] = note
     for place, wait_row in waiters.items():
         step = parsed.view.waiting[place - 1]
         if numbered_places.get((step.pid, step.since), 0) in wait_reason_places:
@@ -6201,25 +6333,6 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                 machine_wait = MachineWait(machine=target, place=target_places[target], reason=wait_reason)
             named_wait["machine_waits"].append(machine_wait)
         waiting_rows.append(named_wait)
-    unmatched_priority_entries: list[admission_records.PriorityEntry] = []
-    unmatched_priority_lines: list[str] = []
-    unmatched_priority_text = ""
-    queued_priority_units: list[str] = []
-    if isinstance(explanation.priority, admission_records.QueuePriority):
-        entries = explanation.priority.entries
-        matched: set[int] = set()
-        for work_row in (*work_rows, *waiting_rows):
-            covering = [index for index, entry in enumerate(entries)
-                        if not admission_records.is_run_entry(entry) and entry["unit"] == work_row["unit"]]
-            if covering:
-                work_row["priority_lines"] = [head_facts.priority_entry_text(entries[index]) for index in covering]
-                work_row["priority_entries"] = [entries[index] for index in covering]
-                matched.update(covering)
-        queued_priority_units = list(dict.fromkeys(row["unit"] for row in waiting_rows if "priority_entries" in row))
-        unmatched_priority_entries = [entry for index, entry in enumerate(entries) if index not in matched]
-        unmatched_priority_lines = [head_facts.priority_entry_text(entry) for entry in unmatched_priority_entries]
-        unmatched_priority_text = head_facts.priority_text(
-            admission_records.QueuePriority(tuple(unmatched_priority_entries)))
     head = explanation.head
     for waiting_row in waiting_rows:
         if not waiting_row.get("place"):
@@ -6294,14 +6407,10 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                  "swap_in_window_bytes": captured.returning_swap, "window_seconds": host.swap_in_window_seconds},
         "build_reserve": build_reserve_basis(captured, explanation.policy.build_reserve_share_percent),
         "walk": work_rows, "waiters": waiting_rows, "swap_by": swap.rows, "psi": pressure_values,
-        "held_places": [held_place_row(place, zone, names, kept_members.get(admission_records.kept_id(place)))
+        "held_places": [held_place_row(place, zone, names, kept_members.get(admission_records.kept_id(place)),
+                                       move_notes.get(admission_records.kept_id(place)))
                         for place in held_places],
-        "priority_text": head_facts.priority_text(explanation.priority),
-        "queued_priority_units": queued_priority_units,
-        "bump_notices": bump_notices(admission, zone, bump_progress),
-        "unmatched_priority_text": unmatched_priority_text,
-        "unmatched_priority_entries": unmatched_priority_entries,
-        "unmatched_priority_lines": unmatched_priority_lines,
+        "move_notices": move_notices(admission, zone, applied_moves),
         "mac_idle_alert": "\n".join(text for text in (
             mac_idle.view_alert_line(time.time(), zone,
                 block=mac_idle_alert.BlockText.OMITTED if routes.blocked() else mac_idle_alert.BlockText.SHOWN) or "",
@@ -6381,6 +6490,24 @@ def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
             admission_state.SourceAlert(source.alert_key("", script.program), message))
 
 
+def check_mac_builds(notified: set[tuple[int, float]]) -> None:
+    """Read the Mac builds and send their alerts. This work needs no open page."""
+    queue_view.refresh_mac_builds()
+    mac_reading = queue_view.read_mac_builds()
+    notify_unplaced_mac_runs(mac_reading, notified)
+    notify_mac_script_sources(mac_reading)
+
+
+def wait_for_viewer(configuration: FeedConfiguration) -> None:
+    """Wait one feed interval, or until a browser reads the page."""
+    folder = configuration.output_folder
+    with local_release_waiter(folder, folder) as changes:
+        # Watch before the check, so a read between the two still ends the wait.
+        changes.arm()
+        if not viewer_present(folder):
+            changes.wait(configuration.interval_seconds)
+
+
 def main(argv: Sequence[str]) -> int:
     args = page_arguments(argv)
     if args.command == "link":
@@ -6390,6 +6517,12 @@ def main(argv: Sequence[str]) -> int:
         write_text_atomic(folder / REPORT_REFRESH_REQUEST, os.urandom(16).hex() + "\n", new_file_mode=0o600)
         return 0
     configuration = read_configuration()
+    with closing(ReportRefresh(configuration.history_days)) as reports:
+        return run_feed(args, configuration, reports)
+
+
+def run_feed(args: PageArguments, configuration: FeedConfiguration, reports: ReportRefresh) -> int:
+    """Publish the page data while a browser reads it. The Mac check runs at all times."""
     program_memory = program_memory_feed.configured_feed()
     ci_history = CIRunnerHistory()
     outside_cpu = OutsideCpuReadings()
@@ -6406,8 +6539,11 @@ def main(argv: Sequence[str]) -> int:
     timeline = ""
     timeline_refresh = None
     timeline_due = False
-    body = ""
+    encoded = body = ""
     report_costs: aws_costs.AwsCosts | None = None
+    cost_read: Future[aws_costs.AwsCosts] | None = None
+    costs_due = False
+    costs_at = 0
     feed_names = staff_names.FeedStaffNames()
     limit_refresh = limits_view.LimitsRefresh(configuration.report_refresh_seconds, configuration.token_dump_seconds)
     mac_refresh = limits_view.MacRefresh(configuration.interval_seconds)
@@ -6422,6 +6558,8 @@ def main(argv: Sequence[str]) -> int:
         return mac_refresh.current(snapshots, time.monotonic(), once=args.once)
 
     next_mac_at = 0.0
+    mac_check: Future[None] | None = None
+    paused = False
     holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET
     next_tokens_at = 0.0
     notified_mac_runs: set[tuple[int, float]] = set()
@@ -6430,26 +6568,54 @@ def main(argv: Sequence[str]) -> int:
             print("The installed feed code changed. Restart the feed.", file=sys.stderr)
             return 1
         now = time.monotonic()
+        if now >= next_mac_at and mac_check is None:
+            mac_check = background_read.start(queue_view.refresh_mac_builds if args.once
+                                              else partial(check_mac_builds, notified_mac_runs), "mac-builds-refresh")
+            next_mac_at = now + queue_view.mac_activity_refresh_seconds()
+        if mac_check is not None and (args.once or mac_check.done()):
+            try:
+                mac_check.result()
+            except Exception as error:
+                print(f"Mac builds: {error}", file=sys.stderr)
+            mac_check = None
+        if not args.once and not viewer_present(configuration.output_folder):
+            paused = True
+            wait_for_viewer(configuration)
+            continue
+        resumed, paused = paused, False
+        if resumed:
+            # A CPU share or a runner reading from before the pause is not a present number.
+            ci_history, outside_cpu, step_cpu = CIRunnerHistory(), OutsideCpuReadings(), StepCpuReadings()
+            next_tokens_at = now
         try:
             requested = refresh_request.read_text(encoding="utf-8")
         except FileNotFoundError:
             requested = ""
-        refresh_report = now >= next_report_at or requested != last_refresh_request
+        # The first reading after a pause goes out before the report.
+        refresh_report = not resumed and (now >= next_report_at or requested != last_refresh_request)
         if refresh_report:
-            report_sections = report_reading(configuration.history_days)
-            instant = int(time.time())
+            encoded, read_again = reports.current(scheduled=now >= next_report_at)
+            costs_due = True
+            last_refresh_request = requested
+            if read_again:
+                next_report_at = now + configuration.report_refresh_seconds
+        # Keep each refresh due while its previous read is pending.
+        timeline_due |= refresh_report
+        if costs_due and cost_read is None:
+            costs_due = False
+            costs_at = int(time.time())
+            cost_read = background_read.start(partial(aws_costs.read_saved_costs, costs_at), "aws-costs-refresh")
+        if cost_read is not None and (args.once or cost_read.done()):
             try:
-                report_costs = aws_costs.read_saved_costs(instant)
+                report_costs = cost_read.result()
             except aws_costs.SPEND_READ_ERRORS as error:
                 print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
                 if report_costs is None:
-                    report_costs = aws_costs.empty_costs(instant)
-            body = report_body(report_sections, report_costs)
-            del report_sections
-            last_refresh_request = requested
-            next_report_at = now + configuration.report_refresh_seconds
-        # Keep the refresh due while the previous read is pending.
-        timeline_due |= refresh_report
+                    report_costs = aws_costs.empty_costs(costs_at)
+            cost_read = None
+            refresh_report = True
+        if refresh_report and report_costs is not None:
+            body = with_aws_costs(encoded, report_costs)
         completed = None
         if timeline_refresh is not None and timeline_refresh.done():
             completed, timeline_refresh = timeline_refresh, None
@@ -6469,7 +6635,8 @@ def main(argv: Sequence[str]) -> int:
             print(f"Scheduled runs: {error}", file=sys.stderr)
             timeline = schedule_field({"error": "Scheduled runs are unavailable."})
             refresh_report = True
-        if refresh_report:
+        # The page keeps the last published report until the first cost read ends.
+        if refresh_report and body:
             completed = None
             report = published_report(body, timeline)
             if report.version != report_version:
@@ -6478,14 +6645,6 @@ def main(argv: Sequence[str]) -> int:
                 report_version = report.version
             del report
         try:
-            if now >= next_mac_at:
-                queue_view.refresh_mac_builds()
-                if not args.once:
-                    mac_reading = queue_view.read_mac_builds()
-                    notify_unplaced_mac_runs(mac_reading, notified_mac_runs)
-                    notify_mac_script_sources(mac_reading)
-                    del mac_reading
-                next_mac_at = now + queue_view.mac_activity_refresh_seconds()
             if now >= next_tokens_at:
                 # Read the dump that the previous request wrote, then ask for the next one.
                 holders = newest_token_holders(configuration.token_dump_seconds)
@@ -6493,7 +6652,9 @@ def main(argv: Sequence[str]) -> int:
                 if refused:
                     holders = TokenHoldersUnknown(refused)
                 # Count from after the request, so slow reads before it never shorten the interval.
-                next_tokens_at = time.monotonic() + configuration.token_dump_seconds
+                # After a pause, read the new dump in the next pass.
+                next_tokens_at = time.monotonic() + (configuration.interval_seconds if resumed
+                                                     else configuration.token_dump_seconds)
             payload: MemoryPage | RetainedReading | PageUnavailable = reading(configuration, report_version, holders,
                 staff_source=feed_names.read, program_memory=program_memory, ci_history=ci_history,
                 outside_cpu=outside_cpu, outside_sampled_at=now,

@@ -23,9 +23,8 @@ from unittest import mock
 import unittest
 
 
-from scripts.mac_test import command_capture
+from scripts.mac_test import command_capture, offload_folder_record
 from scripts.build_queue import admission_state
-from scripts.build_hold.build_hold_test_support import fixture_hold_words
 from scripts.build_hold.owning_session import NoOwningSession, OwningSession
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
 from scripts.build_targets import build_targets
@@ -471,7 +470,7 @@ class StatusTests(IsolatedBuildTargetTest):
         _ = write_live_mac_state(self.mac_state, block=True)
         config = self.write_config("targets=natedev\nkind.natedev=local\nplatform.natedev=linux\n")
         expected = ("MAC BLOCKED by research since 13:50 (P15 F11 L0 run): 7 steps wait for the Mac, "
-                    "idle 10 min; /build:mac unblock clears it. | nate's words: not recorded")
+                    "idle 10 min; /build:mac unblock clears it.")
         with mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}), \
              mock.patch.object(time, "time", return_value=NOW.timestamp()):
             for terminal in (False, True):
@@ -1000,12 +999,12 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
         def start(pid: int) -> process_identity.ProcessStart:
             return process_identity.Started("cleanup-owner") if pid == args.pid else process_identity.Gone()
 
-        for checked in (offload.LeftoversRemain(1), offload.LeftoversEnded(),
+        for checked in (offload_folder_record.LeftoversRemain(1), offload_folder_record.LeftoversEnded(),
                         copies.BusyRemoteMirror("fixture busy mirror"), OSError("fixture SSH error")):
             with self.subTest(checked=checked):
                 mac_test.write_json(path, record)
 
-                def check(*_args: object, **_kwargs: object) -> offload.LeftoverCheckResult:
+                def check(*_args: object, **_kwargs: object) -> offload_folder_record.LeftoverCheckResult:
                     taken, = mac_test.read_claims(paths)
                     self.assertEqual(taken.record["pid"], args.pid)
                     if isinstance(checked, (OSError, copies.BusyRemoteMirror)):
@@ -1089,11 +1088,11 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
               mock.patch.object(process_identity, "process_start", return_value=process_identity.Started("cleanup-owner")),
               mock.patch.object(eligibility, "read_connection_settings", return_value=connection),
               mock.patch.object(offload, "mac_cleanup_lease", return_value=nullcontext()),
-              mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversRemain(1)) as cleanup):
+              mock.patch.object(offload, "check_leftovers", return_value=offload_folder_record.LeftoversRemain(1)) as cleanup):
             build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
 
         saved = offload.fixed_folder_record(claim_state.claim_identity(record), "mac", "hana")
-        cleanup.assert_called_once_with(connection, "test-mac", offload.ALL_MIRRORS, "mac", 1, saved_folder=saved,
+        cleanup.assert_called_once_with(connection, "test-mac", offload_folder_record.ALL_MIRRORS, "mac", 1, saved_folder=saved,
                                         identity=claim_state.claim_identity(record))
         release.assert_not_called()
 
@@ -1113,7 +1112,7 @@ class EligibleCommandTests(IsolatedBuildTargetTest):
 
         with (mock.patch.object(mac_test, "target_claim_scope", return_value=mac_test.RepositoryScope("hana")),
               mock.patch.object(process_identity, "process_start", side_effect=owner_start),
-              mock.patch.object(offload, "check_leftovers", return_value=offload.LeftoversEnded()) as cleanup):
+              mock.patch.object(offload, "check_leftovers", return_value=offload_folder_record.LeftoversEnded()) as cleanup):
             build_targets.cleanup_refused_claims(target, args, session=WAITING_SESSION)
 
         cleanup.assert_not_called()
@@ -1507,7 +1506,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
         _ = self.enterContext(mock.patch.object(build_targets, "wait_clock", return_value=NOW))
 
     def begin_hold(self) -> None:
-        _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
+        _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("hana", "hana"), "render checks", build_hold.NoReleaseEta(), NOW)
 
     def release_hold(self, _seconds: float) -> None:
         self.sleeps += 1
@@ -1833,7 +1832,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_holder_session_launch_is_admitted_without_changing_hold_or_release(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
+                                  "render checks", build_hold.NoReleaseEta(), NOW)
         cycle = build_hold.read_cycle()
         assert not isinstance(cycle, build_hold.NoCycle)
         cycle_file = self.root / "release" / cycle["id"] / "cycle.json"
@@ -1857,7 +1856,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_another_session_launch_is_refused_by_the_session_hold(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
+                                  "render checks", build_hold.NoReleaseEta(), NOW)
         self.assertEqual(self.check_launch("other-session"), (
             10, "natedev is held by hana for render checks; launch after the release.\n", "",
         ))
@@ -1869,11 +1868,11 @@ class WaitLocalTests(IsolatedBuildTargetTest):
             _ = (directory / "stat").write_text(f"{pid} (gate) " + " ".join(fields))
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
                                   "render checks", build_hold.NoReleaseEta(), NOW,
-                                  words=fixture_hold_words(), keep=(build_hold.ProcessIdentity(10, "1000"),
+                                  keep=(build_hold.ProcessIdentity(10, "1000"),
                                         build_hold.ProcessIdentity(50, "4999")))
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("kept-session", "peer"),
                                   "peer checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1),
-                                  words=fixture_hold_words(), keep=(build_hold.ProcessIdentity(10, "1000"),
+                                  keep=(build_hold.ProcessIdentity(10, "1000"),
                                         build_hold.ProcessIdentity(40, "4000"),
                                         build_hold.ProcessIdentity(50, "4999")))
         for pid, session, owns_hold, admitted in (
@@ -1887,7 +1886,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
         ):
             if owns_hold:
                 _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity(session, "caller"),
-                                          "caller checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1), words=fixture_hold_words())
+                                          "caller checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1))
             with self.subTest(caller_pid=pid, session=session, owns_hold=owns_hold), \
                  mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}), \
                  mock.patch.object(build_hold, "PROC_ROOT", proc), \
@@ -1908,9 +1907,9 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_holder_session_launch_is_refused_when_another_hold_is_in_force(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
+                                  "render checks", build_hold.NoReleaseEta(), NOW)
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("other-session", "research"),
-                                  "timing", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1), words=fixture_hold_words())
+                                  "timing", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1))
         self.assertEqual(self.check_launch("holder-session"), (
             10, "natedev is held by research for timing; launch after the release.\n", "",
         ))
@@ -1923,7 +1922,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
                 for offset, session in enumerate(sessions):
                     _ = build_hold.start_hold(
                         self.holders, build_hold.HolderIdentity(session, session),
-                        f"{session} checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=offset), words=fixture_hold_words())
+                        f"{session} checks", build_hold.NoReleaseEta(), NOW + timedelta(seconds=offset))
                 others = tuple(session for session in sessions if session != owner)
                 try:
                     with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": owner}):
@@ -1987,7 +1986,7 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_holder_session_verify_passes_its_own_hold_without_queueing(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
+                                  "render checks", build_hold.NoReleaseEta(), NOW)
         with mock.patch.object(build_targets, "wait_sleep", side_effect=AssertionError("The holder must not wait")), \
              mock.patch.object(build_hold, "register_wait", wraps=build_hold.register_wait) as register:
             self.assertEqual(self.verify_calls("holder-session"), (0, 0, 0))
@@ -1997,9 +1996,9 @@ class WaitLocalTests(IsolatedBuildTargetTest):
 
     def test_holder_session_verify_waits_while_another_hold_is_in_force(self) -> None:
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("holder-session", "hana"),
-                                  "render checks", build_hold.NoReleaseEta(), NOW, words=fixture_hold_words())
+                                  "render checks", build_hold.NoReleaseEta(), NOW)
         _ = build_hold.start_hold(self.holders, build_hold.HolderIdentity("other-session", "research"),
-                                  "timing", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1), words=fixture_hold_words())
+                                  "timing", build_hold.NoReleaseEta(), NOW + timedelta(seconds=1))
 
         def other_releases(_seconds: float) -> None:
             self.sleeps += 1

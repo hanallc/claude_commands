@@ -1,5 +1,12 @@
 # herdr adoption
 
+## Resume an interrupted unit cast
+
+Repeat the printed `agents cast SESSION unit NAME --showrunner SHOWRUNNER` command with its options.
+The saved record identifies the conversation even when no client runs.
+After admission, a live client receives the opening only if its transcript lacks the prompt and its input is empty.
+An ordinary pending opening belongs to the original `add_unit.py` command.
+
 ## What it is
 
 Every showrunner, unit director, and standalone Claude session uses a tab in the shared herdr session, `agents`, on both machines.
@@ -28,7 +35,7 @@ The implementation uses `scripts/herdr/`, `scripts/production/`, `scripts/messag
 | `scripts/production/unit_lookup.py` | Units selected by native runtime ids on herdr panes. |
 | `scripts/production/session_pane.py` | Read, type, send keys and locate a unit or session pane. |
 | `scripts/production/add_unit.py` | Starts and restores unit directors in herdr. |
-| `scripts/production/add_showrunner.py`, `promote_showrunner.py` | Start a lower showrunner in herdr; turn a unit into one. |
+| `scripts/production/add_showrunner.py`, `promote_showrunner.py` | Start a lower showrunner in Herdr or promote a unit with `agents promote UNIT`. |
 | `scripts/production/fake_unit_host.py` | Production fixtures over the fake herdr CLI and a fake `/proc`. |
 | `scripts/message/roster.py` | Joins units with session labels and interactive Codex panes into the roster. |
 | `scripts/agents/session_types.py` | Host wire types, including the legacy tmux forms. |
@@ -272,6 +279,9 @@ On the Mac, Herdr supplies both the PID and argv.
 
 Claude processes use their Claude session id.
 Codex processes use their Codex thread id.
+The launchers pass `--no-daemon` once for local interactive Codex starts, resumes and forks.
+The builder leaves a remote connection unchanged.
+The builder preserves noninteractive commands such as `exec` and `mcp list`.
 A fresh Codex process with `--no-daemon` uses its pane session report.
 The reader ignores the Herdr session report for daemon clients.
 The daemon can send the report to the pane where the daemon started.
@@ -284,6 +294,13 @@ The reader checks each Codex home separately.
 3. Require equal counts. A client with `resume X` claims X only if X is a loaded user thread.
 4. Require equal counts of unclaimed threads and clients without claims.
 5. Accept each unique claim. Match a client without a claim only if one client and one thread remain and their working folders match.
+
+An existing client or a client of the plain Codex program can have a loaded user thread before the first prompt.
+The reader counts an interactive process with `-c` as a possible client unless its arguments include `--no-daemon`.
+Codex can run a process with `-c` without the daemon.
+If the counts differ, end that session.
+Start it again with `codex resume <thread>`.
+Run the command again.
 
 Restart can confirm the expected thread without a pane report.
 If the reader cannot prove the thread, it reports the home, candidate PIDs and thread IDs with this instruction.
@@ -341,7 +358,16 @@ The opening is `/showrunner:produce <doc>` with `resume` when the conversation r
 The launcher proves prompt submission before it completes the start.
 The command waits for the showrunner's registration before it attaches the child to its caller.
 
-**Promotion.** `promote_showrunner.stop` types `/exit` with `type_place`. It waits up to `PROMOTE_STOP_WAIT_S` (60 s) for the Claude pid to go, then closes its tab with `close_agent(place.session, place.pane)`. `add_showrunner.main --resume <id> --cwd <worktree> --config-dir <showrunners account dir>` then resumes the same conversation as the child's showrunner. A failed start prints the `add_unit.py --resume` line that brings the unit back. Before stopping, promotion saves the unit, conversation, child doc and target account in `promotions/<unit>.json` in the parent's Git directory. A rerun uses that record when the unit is gone and resumes the saved conversation. If the child tab already holds that conversation, it finishes its opening and waits for its update timer without a second start. It repeats the same-parent attach so routing notices can finish. It clears the record after attachment succeeds and its retirement is reported.
+**Promotion.** `agents promote UNIT [NEW_NAME]` checks the showrunner profile before it stops the unit.
+It saves the conversation, document, account and unit type in `promotions/<unit>.json` in the parent's Git directory.
+The shared stop preserves workers. The child resumes the same conversation through `add_showrunner`.
+A failed start prints the `add_unit.py --resume` command for recovery.
+A retry completes the opening and attachment of a running child without another start.
+The command removes the journal after attachment and worker restoration.
+
+**Demotion.** `agents demote SHOWRUNNER` stops the child and resumes its conversation through `add_unit`.
+The journal in `demotions/<showrunner>.json` records the source and each completed step.
+The command keeps the stopped notifier until it finishes the change.
 
 ### Roster
 
@@ -507,19 +533,19 @@ Every pane keeps its shell when its agent ends.
 - Darwin server readiness waits `min(10 s, timeout)`. `restore_server`'s Mac window waits `min(15 s, timeout)`. Conductor and fixer readiness is 15 s. `list --on` is 15 s.
 - Agent exit detection polls the CLI every 0.05 s and asks herdr at most every 0.5 s.
 - Session names are at most 64 bytes. Agent names are at most 32 characters.
-- `add_showrunner` waits 180 s and polls every 2 s. Promotion waits 60 s for `/exit`. Mac restart windows are spaced 1.2 s apart.
+- `add_showrunner` waits 180 s and polls every 2 s. Promotion uses the shared stop, then waits up to `stop_grace_seconds` plus `kill_grace_seconds` from `shutdown.conf` for the shell of the director. Mac restart windows are spaced 1.2 s apart.
 - `fake_herdr.py` startup can pass 100 ms under load, so tests that bound a herdr call need at least 10 000 ms. Prove that launches overlap with a barrier, never a wall-clock bound.
 
 **herdr behavior.**
 
 - herdr 0.9.5 on natedev carries a local input patch (`herdr-mouse.patch`, overlay in `/etc/nixos`, commit 7755470). Over ssh a mouse wheel report can stop right after `ESC [`. herdr's timeout then sent Alt+[, and the rest (`<65;80;73M`) reached the pane as typed text. The patch sets `csi_introducer_recently_flushed` when a timeout flushes `ESC [`, and the next input drops a complete SGR mouse tail or holds a partial one, as herdr already did after a lone ESC. The test is `sgr_wheel_report_split_at_any_byte_after_timeout_never_reaches_the_pane`. The input parser runs in the `herdr session attach` client, so a new attach after the rebuild has the fix and no server restart is needed. It does not reach a program run in a plain ssh shell outside herdr.
-- herdr's downloaded Claude detection rules read a permission dialog as idle when the screen above it holds a stray `─` rule and a `❯` line. The idle rule (`live_prompt_box`, priority 950) takes the text between the last two rules as the input box, and while a dialog is open the last rule is the dialog's top border. Idle then outranks the dialog's blocked rule (`bash_permission_prompt`, 850). Seen 2026-10-21: cargo-liner-style-types sat at a Bash permission dialog from 10:54 to 16:21 AST and herdr showed it idle. `scripts/herdr/detection_rules.py` builds a local override, `~/.config/herdr/agent-detection/claude.toml`, from the downloaded rules (`~/.local/state/herdr/agent-detection/remote/claude.toml`) with two edits. `live_prompt_box` matches only a box that opens with its `❯` line, and a new rule, `live_permission_prompt` (blocked, 980, region `after_last_horizontal_rule`), reads a dialog at the bottom of the screen. The version gets an added `.1` segment (herdr takes only dotted numeric versions). Herdr uses the override for the full rule set. Each upkeep pass calls `detection_rules.refresh` with the running herdr sessions and `herdr.reload_agent_rules`. The upkeep pass reads its interval and time limit from `config/herdr_upkeep.conf`. An upstream rules update gets the edits again within one pass. If upstream changes either edited rule, refresh keeps the old override and writes `kept the old override` on stderr. With no downloaded rules file, refresh does nothing. `herdr agent explain <pane>` (or `--file <screen> --agent claude`) names the rule that set a pane's state and the rules file in use. The upstream issue is a draft, `docs/herdr-issue-draft.md`; nothing is filed until the user approves it.
+- herdr's downloaded Claude detection rules read a permission dialog as idle when the screen above it holds a stray `─` rule and a `❯` line. The idle rule (`live_prompt_box`, priority 950) takes the text between the last two rules as the input box, and while a dialog is open the last rule is the dialog's top border. Idle then outranks the dialog's blocked rule (`bash_permission_prompt`, 850). Seen 2026-10-21: cargo-liner-style-types sat at a Bash permission dialog from 10:54 to 16:21 AST and herdr showed it idle. `scripts/herdr/detection_rules.py` builds a local override, `~/.config/herdr/agent-detection/claude.toml`, from the downloaded rules (`~/.local/state/herdr/agent-detection/remote/claude.toml`) with two edits. `live_prompt_box` matches only a box that opens with its `❯` line, and a new rule, `live_permission_prompt` (blocked, 980, region `after_last_horizontal_rule`), reads a dialog at the bottom of the screen. The version gets an added `.1` segment (herdr takes only dotted numeric versions). Herdr uses the override for the full rule set. Each upkeep pass calls `detection_rules.refresh` with the running herdr sessions and `herdr.reload_agent_rules`. The upkeep pass reads its interval and time limit from `config/herdr_upkeep.conf`. Each pass applies both edits to the current download. If the edits no longer fit, refresh preserves any existing override and reload receipt. It logs the reason and whether it kept an override. After the pane sweep, scheduled List check and producer upkeep, the job uses the remaining time to notify the `unit-anomalies` duty holder. If nobody holds the duty, the default console owner receives the notice. The notice gives the first 12 characters of the download hash, the reason and the file to repair. Without a local override, it warns that a permission dialog may not show as blocked. The sender accepts one notice per SHA-256 hash of the downloaded text while it retains the key. If time expires or delivery fails, upkeep logs the failure and tries again on the next pass. With no downloaded rules file, refresh does nothing. `herdr agent explain <pane>` (or `--file <screen> --agent claude`) names the rule that set a pane's state and the rules file in use. The upstream issue is a draft, `docs/herdr-issue-draft.md`; nothing is filed until the user approves it.
   - **The reload receipt.** A reload resets herdr's per-pane detection: a pane marked `done` (finished, not yet seen) reads `idle` after it. So refresh reloads a session only when that session has not loaded the current override. Beside the override it keeps a receipt, `claude.loaded`. Line 1 is the SHA-256 of the built override, and each next line names a session that reloaded that version.
   - When the override file and the receipt hash both match the build, refresh reloads only the running sessions that are not in the receipt. When no session is missing, refresh changes nothing.
   - When the build differs from the override file, refresh writes the file and reloads every running session. A missing receipt, or a receipt with an old hash, also reloads every running session, also when the override file already matches.
   - Before refresh replaces the override or starts a reload, it deletes the old receipt. It writes the override and the new receipt each to a staged file and renames that file into place. A stop or an exception before the receipt rename makes the next refresh reload every running session.
   - Each reload is `herdr.reload_agent_rules(name: str) -> bool`, which runs `herdr --session <name> server reload-agent-manifests`. It returns True after a reload. On a `HerdrFailure` it writes `herdr <name>: detection rules not reloaded: <error>` to stderr and returns False. A failed reload stays out of the receipt, so the next pass tries that session again. Upkeep finishes and the next scheduled refresh can retry.
-  - Refresh returns True only when it writes the override file. The upkeep job does not use the result.
+  - Refresh returns True only when it writes the override file. Upkeep uses the `KeptOverride` result to report a rejected download.
   - The `reload` callback must return True only for a confirmed reload. A callback that catches the error and returns True puts a failed session in the receipt, and that session never tries again.
   - herdr reads only its own rule files in `~/.config/herdr/agent-detection/`, so the receipt there does not change detection.
 - `herdr agent start --kind <kind>` adds the binary itself. An `agent_arguments` starting with it would reach Claude as a stray first prompt.

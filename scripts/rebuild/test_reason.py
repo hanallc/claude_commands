@@ -10,13 +10,12 @@ import unittest
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
-from zoneinfo import ZoneInfo
 
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import staff
 from scripts.rebuild import need
-from scripts.review_links import change_browser, change_page, for_you, review_page, staff_names
-from scripts.statusline import assignment, rebuild_row
+from scripts.review_links import change_browser, for_you, for_you_page
+from scripts.statusline import rebuild_row
 
 
 class RebuildReasonTests(unittest.TestCase):
@@ -98,13 +97,7 @@ class RebuildReasonTests(unittest.TestCase):
         self.assertEqual(answer.configured_revision(), target)
         return answer
 
-    def review_card(self, row: for_you.ForYouRow) -> str:
-        members = staff.snapshot()
-        inputs = review_page.ReviewBodyInputs(change_page.ReviewBrowser("fixture"), members, 4,
-                                              {}, ZoneInfo("America/New_York"), staff_names.StaffNames(members))
-        return review_page.details(for_you.review_item(row, members), inputs)
-
-    def test_comparison_shows_the_same_commit_subjects_on_review_and_rebuilds(self) -> None:
+    def test_comparison_shows_the_same_commit_subjects_on_needs_me_and_rebuilds(self) -> None:
         active = self.commit("Running settings", ("settings.nix",))
         subjects = [f"Apply setting <{index}>" for index in range(7)]
         for subject in subjects[:-1]:
@@ -116,14 +109,14 @@ class RebuildReasonTests(unittest.TestCase):
         with patch("subprocess.run", side_effect=AssertionError("A cache reader ran a command.")):
             row, = for_you.read(self.config).rows
             page = change_browser.render_rebuilds().decode()
-            card = self.review_card(row)
+            card = for_you_page.card(row)
         self.assertEqual(row.reason, " · ".join(reversed(subjects[-5:])) + " · +2 more")
         for markup in (card, page):
             for index in range(2, 7):
                 self.assertIn(f"Apply setting &lt;{index}&gt;", markup)
             self.assertNotIn("Apply setting &lt;1&gt;", markup)
             self.assertIn("+2 more", markup)
-        self.assertIn("<dt>Asked by</dt><dd>Found by the system check</dd>", card)
+        self.assertIn('<dt>Asked by</dt><dd><span class="stop-owner">Found by the system check</span>', card)
         self.assertNotIn("No reason given", card)
 
     def test_comparison_with_unknown_revision_uses_changed_paths(self) -> None:
@@ -156,8 +149,7 @@ class RebuildReasonTests(unittest.TestCase):
         self.assertEqual(rebuild_row.read_recorded_changes(self.config)["natedev"], retained)
         self.assertNotIn("natedev", rebuild_row.read_compared_changes(self.config, answer))
         row, = for_you.read(self.config).rows
-        status = for_you.read_for_status_line(self.config, include_reasons=True).status_line_actions()
-        for words in (self.review_card(row), change_browser.render_rebuilds().decode(), status.rebuild_text()):
+        for words in (for_you_page.card(row), change_browser.render_rebuilds().decode()):
             self.assertIn("Changes not read yet · New target settings", words)
             self.assertNotIn("Old target settings", words)
 
@@ -171,8 +163,9 @@ class RebuildReasonTests(unittest.TestCase):
 
         row, = for_you.read(self.config).rows
         self.assertEqual(row.requests[0].reason, "")
-        for markup in (self.review_card(row), change_browser.render_rebuilds().decode()):
-            self.assertIn("No reason given", markup)
+        page = change_browser.render_rebuilds().decode()
+        self.assertIn("No reason given", page)
+        for markup in (for_you_page.card(row), page):
             self.assertIn("Update the editor", markup)
 
     def test_both_pages_exclude_commits_with_filed_reasons(self) -> None:
@@ -190,12 +183,13 @@ class RebuildReasonTests(unittest.TestCase):
         _ = request.write_text(request.read_text().replace('"Legacy reason"', '""'), encoding="utf-8")
 
         row, = for_you.read(self.config).rows
-        for markup in (self.review_card(row), change_browser.render_rebuilds().decode()):
-            for subject in (*subjects, "Legacy cached subject", "Filed explanation", "No reason given"):
-                self.assertIn(subject, markup)
+        page = change_browser.render_rebuilds().decode()
+        for subject in (*subjects, "Legacy cached subject", "No reason given", "+1 more"):
+            self.assertIn(subject, page)
+        for markup in (for_you_page.card(row), page):
+            self.assertIn("Filed explanation", markup)
             self.assertNotIn("Oldest cached subject", markup)
             self.assertNotIn("Subject already explained", markup)
-            self.assertIn("+1 more", markup)
             self.assertNotIn("+2 more", markup)
 
     def test_legacy_need_filters_its_commit_subject_after_cache_refresh(self) -> None:
@@ -218,9 +212,10 @@ class RebuildReasonTests(unittest.TestCase):
         self.assertEqual(next(iter(answer.needs)).newest["nixos_commit"], prefix)
         with patch("subprocess.run", side_effect=AssertionError("A cache reader ran a command.")):
             row, = for_you.read(self.config).rows
-            for markup in (self.review_card(row), change_browser.render_rebuilds().decode()):
-                for subject in subjects:
-                    self.assertIn(subject, markup)
+            page = change_browser.render_rebuilds().decode()
+            for subject in subjects:
+                self.assertIn(subject, page)
+            for markup in (for_you_page.card(row), page):
                 self.assertIn("Filed explanation", markup)
                 self.assertNotIn("Subject with a filed reason", markup)
                 self.assertNotIn("+1 more", markup)
@@ -237,8 +232,7 @@ class RebuildReasonTests(unittest.TestCase):
                          ((), ("new-limits.nix",), True))
         with patch("subprocess.run", side_effect=AssertionError("A cache reader ran a command.")):
             row, = for_you.read(self.config).rows
-            status = for_you.read_for_status_line(self.config, include_reasons=True).status_line_actions()
-            for words in (self.review_card(row), change_browser.render_rebuilds().decode(), status.rebuild_text()):
+            for words in (for_you_page.card(row), change_browser.render_rebuilds().decode()):
                 self.assertIn("Files changed between revisions: new-limits.nix", words)
                 self.assertNotIn("old-limits.nix", words)
 
@@ -260,9 +254,7 @@ class RebuildReasonTests(unittest.TestCase):
                 _ = self.refresh_changes(f"{commit}-dirty", configured)
                 with patch("subprocess.run", side_effect=AssertionError("A cache reader ran a command.")):
                     row, = for_you.read(self.config).rows
-                    status = for_you.read_for_status_line(self.config, include_reasons=True).status_line_actions()
-                    for words in (self.review_card(row), change_browser.render_rebuilds().decode(),
-                                  status.rebuild_text()):
+                    for words in (for_you_page.card(row), change_browser.render_rebuilds().decode()):
                         self.assertIn("The running build has local changes.", words)
                         self.assertNotIn("The two revisions have the same files.", words)
 
@@ -275,25 +267,3 @@ class RebuildReasonTests(unittest.TestCase):
         self.assertEqual((changes.active_revision, changes.commits, changes.paths), (absent, (), ("settings.nix",)))
         row, = for_you.read(self.config).rows
         self.assertEqual(row.reason, "Files changed in the configured commit: settings.nix")
-
-    def test_status_text_uses_cached_subjects_and_keeps_the_count_when_truncated(self) -> None:
-        active = self.commit("Running settings", ("settings.nix",))
-        _ = self.commit("Set the memory limit for builds", ("settings.nix",))
-        subject = "Raise the builds swap limit from 4 GiB to 8 GiB for concurrent builds"
-        target = self.commit(subject, ("settings.nix",))
-        _ = self.refresh_changes(active, target)
-        need.add_need("mac", "b" * 40, "Apply the Mac settings.", "console")
-        with (patch.object(rebuild_row, "DEFAULT_CONFIG", self.config),
-              patch("subprocess.run", side_effect=AssertionError("A status reader ran a command."))):
-            actions = assignment.read_actions(remote=False)
-            folder = self.root / "actions"
-            folder.mkdir()
-            _ = (folder / "corrupt.json").write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
-            damaged = assignment.read_actions(remote=False)
-        self.assertEqual(actions.value.waiting_rebuilds,
-                         "rebuild natedev: Raise the builds swap limit from 4 GiB to 8 GiB for conc… +1, "
-                         + "rebuild mac: Apply the Mac settings.")
-        changes = rebuild_row.changes_path(self.cache)
-        self.assertEqual(actions.sources.stamps[changes], assignment.file_stamp(changes))
-        self.assertEqual(damaged.value.other_count, "unavailable")
-        self.assertEqual(damaged.value.waiting_rebuilds, actions.value.waiting_rebuilds)

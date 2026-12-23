@@ -1,11 +1,13 @@
 """Placement decisions keep submitting owners separate from remote executions."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum, auto
+import json
 from pathlib import Path
 import re
-from typing import Literal
+from typing import Literal, cast
 
 from scripts.aws_target.gate_pin import NO_PIN, UNPINNED, GatePin, Pinned, Unpinned
 from scripts.build_queue import execution_identity
@@ -22,7 +24,9 @@ GUEST_GATE_REASON_LABEL = "mac-linux"
 SCALER_GATE_REASON_LABEL = "aws"
 GATE_REASON_LABELS = (LOCAL_GATE_REASON_LABEL, GUEST_GATE_REASON_LABEL, SCALER_GATE_REASON_LABEL)
 CLOUD_SLOTS_FULL_REASON = "cloud slots full"
+AWS_SPENDING_CHECK_WAIT = "waiting for the AWS spending check"
 MAC_ASSIGNMENT_HOLD_PREFIX = "held by "
+LOST_MAC_CLAIM_PREFIX = "Mac held by a lost run of "
 HANA_GPU_RUN_LIMIT_WAIT = "All Hana GPU claims are in use"
 TARGET_READING_UNAVAILABLE = "the target reading is unavailable"
 
@@ -33,14 +37,40 @@ class StandardRun:
 
 
 @dataclass(frozen=True)
+class NotMergeFirst:
+    """No order of nate puts the tests of this merge first."""
+
+
+@dataclass(frozen=True)
+class MergeFirst:
+    """nate's order puts the tests of this merge at place 1 of the build line (List 408)."""
+    words: str
+    session: str
+
+    def environment(self) -> dict[str, str]:
+        """Give the order to each step that the merge starts."""
+        return {MERGE_FIRST_ENV: json.dumps([self.words, self.session])}
+
+
+@dataclass(frozen=True)
 class MergeTestRun:
     """The run tests an integration merge."""
+    first: MergeFirst | NotMergeFirst = NotMergeFirst()
 
 
 RunKind = StandardRun | MergeTestRun
 STANDARD_RUN = StandardRun()
 MERGE_TEST_RUN = MergeTestRun()
 MERGE_TEST_RUN_ENV = "BUILDLOG_MERGE_TEST_RUN"
+MERGE_FIRST_ENV = "BUILDLOG_MERGE_FIRST"
+
+
+def merge_test_run(environment: Mapping[str, str]) -> MergeTestRun:
+    """Read the run kind of a merge test, with the order of a Merge first run."""
+    if not (saved := environment.get(MERGE_FIRST_ENV)):
+        return MERGE_TEST_RUN
+    words, session = cast(list[str], json.loads(saved))
+    return MergeTestRun(MergeFirst(words, session))
 
 
 @dataclass(frozen=True)
@@ -534,7 +564,7 @@ class ReservedHost:
 
 @dataclass(frozen=True)
 class NoLocalHoldOwner:
-    """Remote host evidence does not depend on a local caller lineage."""
+    """This provider needs no local process identity for hold or block checks."""
 
 
 @dataclass(frozen=True)
@@ -711,21 +741,27 @@ class AllTargetsExcluded:
 def waits_for_capacity(reason: str) -> bool:
     """The queue can send either a reason code or its display text."""
     return (reason in ("busy", PLACEMENT_REASON_TEXT["busy"], "starting", "blocked", TARGET_HELD,
-                       HANA_GPU_RUN_LIMIT_WAIT, CLOUD_SLOTS_FULL_REASON, "waiting for an earlier request",
+                       HANA_GPU_RUN_LIMIT_WAIT, CLOUD_SLOTS_FULL_REASON, AWS_SPENDING_CHECK_WAIT,
+                       "waiting for an earlier request",
                        "a newer copy has priority")
-            or reason.startswith((MAC_ASSIGNMENT_HOLD_PREFIX, "GPU test slot", CARGO_FOLDER_WAIT_REASON))
+            or reason.startswith((MAC_ASSIGNMENT_HOLD_PREFIX, LOST_MAC_CLAIM_PREFIX, "GPU test slot", CARGO_FOLDER_WAIT_REASON))
             or reason.startswith("Hana GPU region ") and reason.endswith(" is busy")
             or re.match(r"\d+ of [1-9]\d* .+ runs on ", reason) is not None)
 
 
-def all_targets_excluded(candidates: tuple[CandidateEligibility, ...]) -> AllTargetsExcluded | None:
-    """An empty reading or pending evidence cannot establish that every target is excluded."""
+def all_targets_excluded(candidates: tuple[CandidateEligibility, ...], *, name_full_cloud_slots: bool = False
+                         ) -> AllTargetsExcluded | None:
+    """An empty reading or pending evidence cannot establish that every target is excluded.
+
+    A capacity wait gives no answer. name_full_cloud_slots also names full AWS gate slots, so a run log shows
+    that wait in place of the reason before it.
+    """
     exclusions: list[TargetExclusion] = []
     for candidate in candidates:
         state = candidate.eligibility
         if not isinstance(state, (FixedExclusion, TemporaryExclusion)):
             return None
-        if waits_for_capacity(state.reason):
+        if waits_for_capacity(state.reason) and not (name_full_cloud_slots and state.reason == CLOUD_SLOTS_FULL_REASON):
             return None
         exclusions.append(TargetExclusion(candidate.destination.target, state.reason))
     return AllTargetsExcluded(tuple(dict.fromkeys(exclusions))) if exclusions else None
@@ -736,28 +772,47 @@ TARGET_HELD = "build hold"
 TARGET_HOLD_CHANGING = "build hold changing"
 
 
+class SpendingRun(Enum):
+    """The kind of AWS run whose booking a spending check adds."""
+    GATE = "gate"
+    HANA = "hana"
+
+
+def spending_refusal(destination: PlacementDestination, reason: str) -> bool:
+    """The AWS place of a Hana step refused for a spending limit. A new cost day or month can give room again."""
+    if destination.provider != "ssh" or destination.target not in ("hana-gpu", "cargo-aws"):
+        return False
+    from scripts.aws_target.ledger import LIMIT_REASONS
+
+    return reason in LIMIT_REASONS
+
+
 def _retry_closed_scaler(reason: str) -> bool:
+    from scripts.aws_target.ledger import LIMIT_REASONS
+
     # The worker uses aws_closed for both a temporary closure and a settings refusal.
     words = reason.removeprefix("AWS gate took no run. ").removeprefix("The AWS scaler is ")
-    return words in ("off", CLOUD_GATE_OFF_REASON, "daily_limit", "monthly_limit", "AWS daily limit reached",
+    return words in LIMIT_REASONS or words in ("off", CLOUD_GATE_OFF_REASON, "AWS daily limit reached",
                      "Spot capacity is unavailable in every configured region") or words.startswith((
                          "The Spot interruption retry limit is reached", "The box failure retry limit is reached"))
 
 
 def retry_decision(destination: PlacementDestination, reason: str | execution_identity.HanaCommandAdmissionRefused,
                    now: float, wait_seconds: float, kind: DeclineKind = "temporary", *,
-                   gate_pin: GatePin = NO_PIN) -> RetryDecision:
+                   gate_pin: GatePin = NO_PIN, pinned_host: bool = False) -> RetryDecision:
     """Keep the remote decline wait separate from evidence age.
 
     An AWS decline can close the target for wait_seconds. The run uses another target or waits.
     """
     if isinstance(reason, execution_identity.HanaCommandAdmissionRefused):
         return DoNotRetry(reason.reason)
+    if kind == "run_ends":
+        return DoNotRetry(reason)
+    if spending_refusal(destination, reason) and not pinned_host:
+        return RetryAt(now + wait_seconds)
     if destination.target == "cargo-aws":
         return DoNotRetry(reason)
     if destination.target == "hana-gpu" and reason not in ("busy", "blocked", HANA_GPU_RUN_LIMIT_WAIT):
-        return DoNotRetry(reason)
-    if kind == "run_ends":
         return DoNotRetry(reason)
     if kind == "aws_closed":
         if destination.provider == "scaler" and not gate_pin.pinned and _retry_closed_scaler(reason):

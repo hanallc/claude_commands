@@ -883,7 +883,7 @@ def _deliver_document_job_notice(folder: Path, job: astra_work.DocumentJob,
     command = session_send.send_argv(
         "--to", caller, "--recipient-kind", target.row.kind, "--from", job.name, "--text", text,
         "--key", outcome.notice_id, "--once-per-key", *options, urgent=False,
-        send_script=script / "message/send.py", python_interpreter=script / "lib/py")
+        python_interpreter=script / "lib/py")
     done = subprocess.run(command, capture_output=True, text=True, check=False)
     if isinstance(target, staff.StaffOwner):
         return staff.delivery_recorded(caller, outcome.notice_id)

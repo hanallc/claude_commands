@@ -19,7 +19,7 @@ from typing import cast, override
 from unittest import mock
 
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.transcript_test_support import compressed_copy
 from scripts.agents.test_support import ShutdownTestCase
 from scripts.message import sessions, session_records
@@ -70,7 +70,7 @@ class SessionLookupTests(ShutdownTestCase):
         self.sessions = self.root / "sessions"
         self.sessions.mkdir()
         self.addCleanup(self.socket.close)
-        self.socket_path = Path(self.enterContext(short_socket_directory())) / "live.sock"
+        self.socket_path = Path(self.enterContext(shared_socket_directory())) / "live.sock"
         self.socket.bind(str(self.socket_path))
         self.members = {}
         _ = self.enterContext(mock.patch.object(staff, "snapshot",
@@ -209,7 +209,7 @@ class SessionLookupTests(ShutdownTestCase):
     def test_a_relay_named_like_a_session_is_never_found_or_listed(self) -> None:
         relay_socket = socket.socket(socket.AF_UNIX)
         self.addCleanup(relay_socket.close)
-        relay_path = Path(self.enterContext(short_socket_directory())) / "relay.sock"
+        relay_path = Path(self.enterContext(shared_socket_directory())) / "relay.sock"
         relay_socket.bind(str(relay_path))
         self.record("session.json", name="natedev", session_id="sid-session", updated=10, entrypoint="cli")
         # send.py's relay is a newer `claude -p` run started with `-n natedev`.
@@ -258,6 +258,21 @@ class SessionLookupTests(ShutdownTestCase):
         self.assertEqual((replacement.returncode, replacement.stdout, replacement.stderr),
                          (0, str(self.socket_path) + "\n", ""))
 
+    def test_member_socket_prefers_the_exact_staff_id_to_an_old_live_session(self) -> None:
+        with socket.socket(socket.AF_UNIX) as old:
+            previous = self.socket_path.with_name("old.sock")
+            old.bind(str(previous))
+            self.record("old.json", session_id="original", socket_path=previous)
+            self.record("new.json", session_id="replacement")
+            member = replace(self.members["original"], current_session=staff.StaffId("replacement"))
+            for row in (member, replace(member, worktree=staff.RemovedWorktree("natedev", self.root / "old")),
+                        replace(member, doc=staff.WrappedDoc("natedev", self.root / "wrapped.md"))):
+                with self.subTest(row=row):
+                    self.members[row.id] = row
+                    result = self.run_cli("member-socket", "session:original")
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (0, str(self.socket_path) + "\n", ""))
+
     def test_a_saved_pid_identifies_a_live_relay_without_a_name_or_entrypoint_hint(self) -> None:
         self.record("relay.json", name="ordinary-looking-name", session_id="sid-relay")
         write_relay_record(self.root / "state/message", os.getpid(), "natedev")
@@ -293,7 +308,7 @@ class SessionLookupTests(ShutdownTestCase):
     def test_newest_live_match_wins(self) -> None:
         other = socket.socket(socket.AF_UNIX)
         self.addCleanup(other.close)
-        other_path = Path(self.enterContext(short_socket_directory())) / "newer.sock"
+        other_path = Path(self.enterContext(shared_socket_directory())) / "newer.sock"
         other.bind(str(other_path))
         self.record("old.json", name="same", session_id="same-id", updated=10)
         self.record("new.json", name="same", session_id="same-id", socket_path=other_path, updated=20)

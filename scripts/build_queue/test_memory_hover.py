@@ -181,6 +181,7 @@ def write_page_proof_fixture(folder: Path) -> None:
     _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False, with_past=False)))
     page = folder / "memory_live.html"
     _ = write_config_fixture(folder / "review_links.conf")
+    _ = write_config_fixture(folder / "user_zone.conf")
     with patch.dict(os.environ, {"CONF_DIR": str(folder)}):
         _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
                                                    staff.StaffSnapshot(()), new_item_dialog.render))
@@ -1135,40 +1136,22 @@ class MemoryHoverTests(unittest.TestCase):
                     self.assertEqual("".join(owner.itertext()), "Holder " + holder)
                     self.assertEqual(len(owner.findall("span")), int(holder == "builder"))
 
-    def test_priority_tooltips_color_each_name_before_joining(self) -> None:
-        entries = [{"unit": name} for name in ("builder", "helper", "<unknown>")]
-        # One bump line for a unit entry and one for a run entry.
-        lines = ['builder (natemerge: "natemerge can bump at will")',
-                 'helper · nextest (one run) (nate (plain shell): "typed by nate in a plain shell")']
-        data = {"unmatched_priority_entries": entries, "unmatched_priority_lines": lines,
-                "walk": [{"name": "Compile", "priority_entries": entries, "priority_lines": lines, "queued": True}]}
-        for key in ("walkhead", "row:fixture-run-0"):
-            with self.subTest(key=key):
-                body = str(self.page_expression("(()=>{" + self.role_setup()
-                    + "return tooltipHtml(" + json.dumps(key) + ",data);})()", data, walk=True))
-                grid = ElementTree.fromstring(body)
-                priority = next(grid[index + 1] for index, cell in enumerate(grid) if cell.text == "Priority")
-                self.assertEqual("".join(priority.itertext()), "builder, helper, <unknown>")
-                self.assertEqual([span.text for span in priority.findall("span")], ["builder", "helper"])
-                self.assertEqual(["".join(grid[index + 1].itertext()) for index, cell in enumerate(grid)
-                                  if cell.text == "Bump"], lines)
-
-    def test_bump_notices_use_the_unit_color_and_escape_the_detail(self) -> None:
-        data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "bump_notices": [
-            {"unit": "builder", "detail": "saved at 16:30 PST, waiting for the queue"},
-            {"unit": "", "detail": "not applied: <reason>"},
+    def test_move_notices_use_the_unit_color_and_escape_the_detail(self) -> None:
+        data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "move_notices": [
+            {"unit": "builder", "detail": "Move saved at 16:30 PST, waiting for the queue"},
+            {"unit": "", "detail": "Not applied: <reason>"},
         ]}
         body, shown, hidden = cast(tuple[str, bool, bool], self.page_expression("(() => {" + self.role_setup()
-            + "renderWalk(data);const notices = $('bump-notices');"
+            + "renderWalk(data);const notices = $('move-notices');"
             + "const body = notices.innerHTML, shown = !notices.hidden;"
-            + "renderWalk({...data, bump_notices: []});return [body, shown, notices.hidden];})()", data, walk=True))
+            + "renderWalk({...data, move_notices: []});return [body, shown, notices.hidden];})()", data, walk=True))
         self.assertTrue(shown)
         self.assertTrue(hidden)
         notices = ElementTree.fromstring(f"<root>{body}</root>")
         self.assertEqual([notice.tag for notice in notices], ["div", "div"])
-        self.assertEqual("".join(notices[0].itertext()), "Bump for builder saved at 16:30 PST, waiting for the queue")
+        self.assertEqual("".join(notices[0].itertext()), "builder: Move saved at 16:30 PST, waiting for the queue")
         self.assertEqual(notices[0][0].get("data-color-text"), "role.unit-director")
-        self.assertEqual("".join(notices[1].itertext()), "Bumps not applied: <reason>")
+        self.assertEqual("".join(notices[1].itertext()), "Not applied: <reason>")
 
     def test_the_tables_have_no_moved_column_even_for_a_row_with_a_saved_move(self) -> None:
         # nate, 11-30 (List 919): the Moved column is removed; a saved move shows nothing.
@@ -1276,12 +1259,9 @@ class MemoryHoverTests(unittest.TestCase):
                     self.assertEqual(moved, "running" if kind == "row" else "queued")
 
     def test_queued_titles_share_the_header_row_and_free_shows_in_the_waiting_title(self) -> None:
-        for units, expected in (([], "Queued, in order of submission"),
-                                (["research"], "Queued, research first, then in submission order"),
-                                (["research", "cables"], "Queued, research followed by cables and then in submission order"),
-                                (["a<&", "b"], "Queued, a<& followed by b and then in submission order")):
-            with self.subTest(units=units):
-                data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "queued_priority_units": units,
+        for revision, expected in (("", "Queued, in order of submission"), ("moved", "Waiting, in queue order")):
+            with self.subTest(revision=revision):
+                data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "move_revision": revision,
                     "walk": [{"name": "running", "queued": True}, {"name": "second running", "queued": True}],
                     "waiters": [{"name": "first", "since": 100, "detail": "research", "pid": 200}]}
                 running_title, rendered = cast(list[str], self.page_expression(
@@ -3670,14 +3650,6 @@ document.querySelector('#result').textContent = JSON.stringify(
         fields = {row["label"]: row["value"] for row in rows}
         self.assertEqual(fields["Swap coming back"], "1.0 GiB")
         self.assertEqual(fields["Target"], "2.0 GiB")
-
-    def test_heading_keeps_all_structured_priority_entries(self) -> None:
-        data = {"unmatched_priority_entries": [{"unit": "research", "why": "first"},
-                                                {"unit": "cables", "why": "second"}],
-                "unmatched_priority_text": "text is not parsed"}
-        heading = self.page_expression("tipText('walkhead', data)", data)
-        self.assertIn("Priority  research, cables", str(heading))
-        self.assertNotIn("text is not parsed", str(heading))
 
     def test_equal_group_members_keep_their_process_identity(self) -> None:
         data = {"read_at": 220, "walk": [{"name": "Codex servers", "group": "codex", "used": 0.4,

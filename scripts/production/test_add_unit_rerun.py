@@ -30,12 +30,13 @@ from scripts.direct.assign_launcher_test_support import AssignLauncherFixture
 from scripts.production import production_admission, unit_lookup
 from scripts.production.admission_test_support import write_legacy_receipt
 from scripts.message import sessions
-from scripts.lib import atomic_file, build_folders, main_push_lock, models_registry, registry_rows
+from scripts.lib import atomic_file, build_folders, land_main, main_publish, main_push_lock, models_registry, output_sweep_request, registry_rows
 from scripts.lib.models_registry import LaunchSettings
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib.test_models_registry import write_registry
 from scripts.lint.memory_test_support import config_environment, write_config_fixture, write_main_checkout_fixture
 from scripts.production.cli_fixture import invoke_cli
+from scripts.production.rename_rerun_test_support import saved_fixture
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production import staff, unit_config
 from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
@@ -303,6 +304,119 @@ class AddUnitRerunTests(AddUnitTestCase):
         launch.assert_called_once()
         self.assertFalse(pending.exists(), "execution retained the dead pending opening")
 
+    def test_main_brief_publishes_only_the_stub_before_launch(self) -> None:
+        _ = self.git("switch", "-c", "main")
+        _ = self.doc.write_text(self.production_doc("main"))
+        _ = self.git("commit", "-am", "Use main for this production")
+        _ = self.git("push", "origin", "main")
+        _ = self.git("symbolic-ref", "HEAD", "refs/heads/main", cwd=self.origin)
+        head = self.git("rev-parse", "main")
+        words = "Keep the committed brief in the unit worktree."
+        with (saved_fixture(self.root) as restore, saved_fixture(self.staff.root) as restore_staff,
+              patch.object(output_sweep_request, "submit_unused_folder_sweep")):
+            for case in ("current", "behind", "settings", "push failure", "lost reply",
+                         "interrupted", "plan transition", "attach"):
+                with self.subTest(case=case):
+                    restore_staff()
+                    restore()
+                    unit = "beta" if case == "attach" else "alpha"
+                    stub = f"docs/plans/build-followups-{unit}.md"
+                    base = head
+                    if case == "current":
+                        hook = self.checkout / ".claude/config/post_push.sh"
+                        hook.parent.mkdir(parents=True, exist_ok=True)
+                        _ = hook.write_text("exit 7\n")
+                    if case == "settings":
+                        setting = self.checkout / "config/local.conf"
+                        setting.parent.mkdir(exist_ok=True)
+                        _ = setting.write_text("pending=true\n")
+                        _ = self.git("add", str(setting))
+                        _ = self.git("commit", "-m", "tune(local): pending change")
+                    if case == "behind":
+                        base = self.git("commit-tree", "main^{tree}", "-p", head, "-m", "Advance main")
+                        _ = self.git("push", "origin", f"{base}:main")
+                    if case in ("plan transition", "attach"):
+                        _ = (self.checkout / stub).write_text(f"# {unit}\n")
+                        _ = self.git("add", stub)
+                        _ = self.git("commit", "-m", f"production(build-followups): add unit {unit} (brief)")
+                        _ = self.git("push", "origin", "main")
+                        base = self.git("rev-parse", "main")
+                        _ = self.git("worktree", "add", "-b", unit, str(self.unit_tree(unit)), "main")
+                        _ = unit_config.write(self.unit_tree(unit), unit_config.UnitConfig(
+                            unit_config.PlanFile(Path(stub)), unit_config.NoAppPort(), ()))
+                    _ = self.plan.write_text("Staged plan\n")
+                    _ = self.git("add", str(self.plan))
+                    _ = (self.checkout / ".gitignore").write_text("local-only\n")
+                    remit = stub if case == "plan transition" else words
+                    if case == "attach":
+                        identity = "62ccbd64-f22e-5647-b20e-7899aa39d766"
+                        _, trace = self.prepare_attach()
+                        with patch.object(main_publish, "publish_paths", side_effect=main_publish.Refusal("push failed")):
+                            result = self.cli(unit, stub, "--attach", identity, "--cwd", str(self.unit_tree(unit)))
+                        self.assertEqual(trace, ["stop"], result.stderr)
+                        self.assertIn(shlex.join(["--resume", identity, "--cwd", str(self.unit_tree(unit))]), result.stderr)
+                        self.assertNotIn("--attach", result.stderr)
+                        continue
+                    if case == "push failure":
+                        hook = self.origin / "hooks/pre-receive"
+                        hook.parent.mkdir(exist_ok=True)
+                        _ = hook.write_text("#!/bin/sh\necho 'fixture refused push' >&2\nexit 1\n")
+                        hook.chmod(0o755)
+                        result = self.cli("alpha", remit)
+                        hook.unlink()
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("push", result.stderr)
+                        self.assertEqual(self.git("diff-files", "--name-only", "--", stub), "")
+                        self.assertEqual(self.git("ls-files", "--", stub), "")
+                        self.assertEqual(self.git("show", ":docs/plans/given.md"), "Staged plan")
+                        self.assertIn(shlex.join(["--production", self.production_name, "alpha", remit]), result.stderr)
+                        self.assertEqual(self.git("rev-parse", "main", cwd=self.origin), base)
+                        self.assertEqual(self.git("rev-parse", "main"), base)
+                    if case == "lost reply":
+                        land = land_main.land
+
+                        def lose_reply(checkout: Path, commit: str) -> None:
+                            _ = land(checkout, commit)
+                            raise land_main.LandError("lost push reply")
+
+                        with patch.object(land_main, "land", side_effect=lose_reply):
+                            result = self.cli("alpha", remit)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                        self.assertIn("lost push reply", result.stderr)
+                        self.assertIn(shlex.join(["--production", self.production_name, "alpha", remit]), result.stderr)
+                        self.assertEqual(self.git("rev-parse", "main"), base)
+                        self.assertNotEqual(self.git("rev-parse", "main", cwd=self.origin), base)
+                    if case in ("interrupted", "plan transition"):
+                        with patch.object(main_publish, "install_live_checkout", side_effect=OSError("interrupted after push")):
+                            result = self.cli("alpha", remit)
+                        self.assertIn("interrupted after push", result.stderr)
+                        self.assertEqual(self.git("rev-parse", "main"), base)
+                        self.assertNotEqual(self.git("rev-parse", "main", cwd=self.origin), base)
+                    self.assertFalse(any(fixture_claude_pane_launch(call) for call in self.herdr_calls()))
+                    result = self.successful("alpha", remit)
+                    if case == "current":
+                        self.assertIn("post-push hook: failed (exit 7)", result.stderr)
+                        self.assertIn("--retry-hook", result.stderr)
+                    tip = self.git("rev-parse", "main", cwd=self.origin)
+                    if case == "plan transition":
+                        self.assertIn(self.git("rev-list", "--count", f"{base}..{tip}"), ("1", "2"))
+                        self.assertEqual(self.git("log", "-1", "--format=%s", tip),
+                                         "production(build-followups): add unit alpha (plan)")
+                    else:
+                        self.assertEqual(self.git("rev-parse", "main^", cwd=self.origin), base)
+                    if case == "settings":
+                        self.assertEqual(self.git("rev-parse", "main^"), tip)
+                        self.assertEqual(self.git("show", "main:config/local.conf"), "pending=true")
+                        self.assertFalse((self.unit_tree("alpha") / "config/local.conf").exists())
+                    else:
+                        self.assertEqual(self.git("rev-parse", "main"), tip)
+                    self.assertEqual(self.git("rev-parse", "HEAD", cwd=self.unit_tree("alpha")), tip)
+                    self.assertEqual(self.git("diff", "--name-only", base, tip), "" if case == "plan transition" else stub)
+                    self.assertEqual(self.git("diff", "--cached", "--name-only"), "docs/plans/given.md")
+                    self.assertEqual(self.git("show", ":docs/plans/given.md"), "Staged plan")
+                    self.assertEqual((self.checkout / ".gitignore").read_text(), "local-only\n")
+                    self.assertTrue(any(fixture_claude_pane_launch(call) for call in self.herdr_calls()))
+
     def test_retry_after_brief_commit_updates_the_worktree_before_launch(self) -> None:
         commit = add_unit.commit_unit
 
@@ -513,7 +627,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             staff.remove_unit_for_retirement(member, pilot.parent, (), token)
             staff.finish_unit_retirement(member.id, token)
             with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new",
                                          unit_type="direct")
 
@@ -539,7 +653,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             staff.remove_unit_for_retirement(member, pilot.parent, (), token)
             staff.finish_unit_retirement(member.id, token)
             with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new",
                                          unit_type="direct")
 
@@ -663,7 +777,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             staff.remove_unit_for_retirement(member, pilot.parent, (), token)
             staff.finish_unit_retirement(member.id, token)
             with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assert_fresh_codex_unit(production, pilot.name, case="reuse-retired-name", native_suffix="-new")
             self.assertFalse(add_unit.opening_record(production, pilot.name).exists())
             self.assertEqual(pending.read_text(), saved)
@@ -692,7 +806,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                     staff.remove_unit_for_retirement(member, pilot.parent, (), token)
                     staff.finish_unit_retirement(member.id, token)
                     with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                        models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                        models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     self.assertNotIn(f"unit.{name}", models_registry.parse_registry(pilot.registry.read_text())["roles"])
                 self.assert_fresh_codex_unit(production, name, case="reuse-retired-name", native_suffix="-reused",
                                              unit_type=unit_type)
@@ -884,7 +998,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 staff.remove_unit_for_retirement(current, pilot.parent, (), token)
                 staff.finish_unit_retirement(member.id, token)
                 with patch.object(remote, "run_remote", return_value=(0, "absent")):
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 if legacy:
                     saved = legacy_path.read_bytes()
                     wrong = add_unit.read_opening(legacy_path)
@@ -1268,7 +1382,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
             with (patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record)):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer_reservation)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=peer_reservation)
         self.assertNotIn(key.removesuffix(".model"), models_registry.parse_registry(registry.read_text()).get("roles", {}))
 
     def test_prune_requires_the_peer_to_confirm_the_pilot_is_absent(self) -> None:
@@ -1289,7 +1403,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                 with self.subTest(reply=reply):
                     peer.reset_mock(return_value=True)
                     peer.return_value = reply
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     peer.assert_called_once_with(["_pilot-intent-active", key, PILOT_PROFILE])
                     roles = models_registry.parse_registry(registry.read_text()).get("roles", {})
                     self.assertEqual(key.removesuffix(".model") in roles, reply != (0, "absent"))
@@ -1312,7 +1426,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                     peer.reset_mock()
                     clear.reset_mock()
                     peer.return_value = reply
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                     peer.assert_called_once_with(["_pilot-intent-active", key])
                     expected: frozenset[str] = frozenset((key,)) if reply == (0, "absent") else frozenset()
                     clear.assert_called_once_with(expected)
@@ -1366,7 +1480,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                   patch.object(remote, "other_machine", return_value="mac"),
                   patch.object(remote, "run_remote", side_effect=OSError("fixture check failed")) as peer,
                   redirect_stderr(stderr)):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 self.assertEqual(stderr.getvalue(), f"Kept {key} because {reason}.\n")
                 self.assertEqual(peer.call_count, calls)
                 self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key.removesuffix(".model")], PILOT_PROFILE)
@@ -1385,7 +1499,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             record = replace(staff.authority_snapshot(), retired_test_model_keys=frozenset((key,)))
             with (patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record)):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=peer)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=peer)
         self.assertEqual(models_registry.parse_registry(registry.read_text())["roles"][key.removesuffix(".model")], updated)
 
     def test_prune_preserves_an_older_pilot_before_retry_after_a_document_move(self) -> None:
@@ -1410,7 +1524,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                   patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(staff, "local_snapshot", return_value=record),
                   patch.object(remote, "run_remote", return_value=(0, "absent")) as peer):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assertEqual(pilot.registry.read_bytes(), before)
             peer.assert_not_called()
             moved = production_admission.complete_document_rebind(pilot.parent, destination)
@@ -1470,7 +1584,7 @@ class AddUnitRerunTests(AddUnitTestCase):
                       self.git("--git-dir", str(pilot.remote), "show", f"{commit}:config/models.conf"))
         before_prune = pilot.registry.read_bytes()
         with patch.dict(os.environ, self.env):
-            models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+            models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
         self.assertEqual(pilot.registry.read_bytes(), before_prune)
         with self.subTest(operation="prune after the production document moves"):
             moved = replace(pilot.parent, doc=staff.LiveDoc("mac", self.root / "moved-production.md"))
@@ -1478,7 +1592,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
                   patch.object(staff, "authority_snapshot", return_value=record),
                   patch.object(remote, "run_remote", return_value=(0, "absent")) as peer):
-                models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
             self.assertEqual(pilot.registry.read_bytes(), before_prune)
             peer.assert_not_called()
         with self.subTest(operation="prune without retirement evidence or a launch intent"):
@@ -1487,7 +1601,7 @@ class AddUnitRerunTests(AddUnitTestCase):
             try:
                 with (patch.dict(os.environ, {**self.env, "MODELS_CONFIG_PUBLISH": "0"}),
                       patch.object(remote, "run_remote", return_value=(0, "absent"))):
-                    models_registry.remove_retired_test_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
+                    models_registry.remove_retired_models(None, frozenset(), pilot_reserved=add_unit.pilot_profile_reserved)
                 self.assertEqual(pilot.registry.read_bytes(), before_prune)
             finally:
                 _ = intent.write_bytes(saved_intent)

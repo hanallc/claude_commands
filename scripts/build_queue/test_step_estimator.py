@@ -33,6 +33,12 @@ class FilteredNextestHistoryTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.root / "admission").mkdir()
 
+    def test_progress_mode_does_not_filter_a_package_list(self) -> None:
+        command = ["cargo", "nextest", "run", "--workspace", "-E", "(package(=a) | package(=b))",
+                   "--status-level", "pass", "--show-progress", "none", "--no-tests=warn"]
+        self.assertEqual(step_estimator.test_selection(command).scope, "full")
+        self.assertEqual(step_estimator.test_selection(command + ["smoke"]).scope, "filtered")
+
     def sample(self, step: str, gib: float, *, package: str = "", filtered: bool = False,
                call_id: str = "") -> None:
         with (self.root / "admission/anon_peaks.jsonl").open("a", encoding="utf-8") as output:
@@ -99,6 +105,17 @@ class FilteredNextestHistoryTests(unittest.TestCase):
         self.index_sample("nextest", 40, arguments, self.repository.name, "https://example.org/other/workspace")
         self.assertEqual(self.estimate("new"),
                          ExpectedPeak(int(10 * GIB * step_estimator.ANON_SHARE), "buildlog", 1))
+
+    def test_a_new_schema_uses_the_older_index_until_its_own_is_complete(self) -> None:
+        self.index_sample("nextest", 10, ["cargo", "nextest", "run", "--workspace"],
+                          self.repository.name, self.repository.key)
+        with closing(sqlite3.connect(index.index_path_in(self.root))) as database, database:
+            database.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)").close()
+            database.execute("INSERT INTO meta VALUES ('updated_at', '100')").close()
+        changed = {"fixture_rows": ([("src", "TEXT", "source")], "", "fixture")}
+        with mock.patch.dict(index.TABLES, changed):
+            self.assertEqual(self.estimate("new"),
+                             ExpectedPeak(int(10 * GIB * step_estimator.ANON_SHARE), "buildlog", 1))
 
     def test_renamed_checkout_uses_the_repository_key_for_indexed_workspace_peaks(self) -> None:
         renamed = RepositoryIdentity(self.repository.key, self.repository.name)

@@ -28,7 +28,7 @@ import unittest.mock
 from scripts.copies import copies
 from scripts.copies.copies_test_support import copies_environment
 from scripts.production.cli_fixture import ImmutableGitSeed
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint import tmp_sweep, folder_audit, sweep
 from scripts.lib import build_folder_lock, build_folders, cargo_output, conf, copy_record, git_files, scratch, session_folder
 from scripts.lib import removal_guard
@@ -96,7 +96,7 @@ class FolderAuditTests(unittest.TestCase):
             + f"roots.build={configuration / 'build'}\nroots.build.natedev={configuration / 'build'}\n"
             + f"roots.workspace={configuration / 'worktrees'}\n")
         _ = cast(object, self.enterContext(unittest.mock.patch.dict(os.environ, environment)))
-        self.root = Path(self.enterContext(short_socket_directory())).resolve()
+        self.root = Path(self.enterContext(shared_socket_directory())).resolve()
         self.home = self.root / "home"
         self.rust = self.home / "rust"
         self.temp = self.root / "tmp"
@@ -488,6 +488,13 @@ class FolderAuditTests(unittest.TestCase):
                                   proc=str(self.root / "proc"), sockets=str(self.root / "unix"),
                                   mac=mac, free_space=lambda _: free_space)
 
+    def test_audit_keeps_unsaved_work_five_levels_down(self) -> None:
+        root = self.temp / "deep"
+        repo = folder(root / "a/b/c/d/repo")
+        git(repo, "init", "-q")
+        age(root, 8)
+        self.assertEqual(self.judge_clones([root], removing=False)[root], tmp_sweep.UNSAVED_WORK)
+
     def test_clone_age_comes_from_runtime_config_without_changing_other_folders_limits(self) -> None:
         old = self.clone_folder("old", 3)
         young = self.clone_folder("young", 2)
@@ -730,6 +737,26 @@ class FolderAuditTests(unittest.TestCase):
         self.assertEqual((clone / copy_record.RECORD).read_bytes(), before)
         _ = self.judge_clones([clone], mac=True, free_space=0)
         self.assertEqual((checkout / "asset").read_text(), "unsaved source")
+
+        for order in ("dirty-first", "unreadable-first", "dirty-only"):
+            with self.subTest(order=order):
+                clone = self.clone_folder(order, 0.25)
+                target = clone / "target"
+                for name in ("a", "z"):
+                    (target / name).mkdir()
+                first, second = [entry for entry in target.iterdir() if entry.is_dir()]
+                dirty, broken = (second, first) if order == "unreadable-first" else (first, second)
+                repo = folder(dirty / "b/c/repo")
+                git(repo, "init", "-q")
+                if order != "dirty-only":
+                    (broken / ".git").mkdir()
+                age(clone, 0.25 / 24)
+                expected = tmp_sweep.UNSAVED_WORK if order == "dirty-only" else tmp_sweep.UNREADABLE
+                for removing in (False, True):
+                    with self.subTest(removing=removing):
+                        result = self.judge_clones([clone], mac=True, free_space=0, removing=removing)
+                        self.assertEqual(result[clone], expected)
+                        self.assertEqual((repo / "file").read_text(), "x")
 
     def test_below_the_mac_floor_lists_external_cargo_output_without_freeing_space(self) -> None:
         clone = self.clone_folder("external-output-clone", 0.25, dirty=True)
@@ -1218,8 +1245,11 @@ class FolderAuditTests(unittest.TestCase):
         source.mkdir()
         git(source, "init", "-q")
         git(source, "commit", "-q", "--allow-empty", "-m", "c")
-        git(source, "remote", "add", "origin", str(source))
-        git(source, "update-ref", "refs/remotes/origin/main", "HEAD")
+        # The commit needs a store outside the container. A remote inside it goes with the container.
+        saved = folder(self.root / "saved.git")
+        git(saved, "init", "-q", "--bare")
+        git(source, "remote", "add", "origin", str(saved))
+        git(source, "push", "-q", "origin", "HEAD:refs/heads/main")
         git(source, "worktree", "add", "-q", "--detach", str(container / "child"), "HEAD")
         self.assertEqual(folder_audit.worktree_sources(container), [source / ".git"])
         proc = folder(self.root / "proc")

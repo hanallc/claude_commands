@@ -22,7 +22,7 @@ from typing import ClassVar, cast, override
 import unittest
 from unittest import mock
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.production import staff
 from scripts.production.staff_test_support import (
@@ -169,7 +169,7 @@ class UnitStatusFixture(unittest.TestCase):
                 if unit in missing_units:
                     continue
                 if unit not in stopped_units:
-                    address = Path(self.enterContext(short_socket_directory())) / f"{unit}.sock"
+                    address = Path(self.enterContext(shared_socket_directory())) / f"{unit}.sock"
                     held = socket.socket(socket.AF_UNIX)
                     held.bind(str(address))
                     self.addCleanup(held.close)

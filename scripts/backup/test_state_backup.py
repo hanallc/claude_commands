@@ -1435,6 +1435,46 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         self.assertEqual(state_backup_peer.read_revision(member_archive), revision)
         self.assertEqual(state_backup_peer.read_revision(self.peer_archive(1)), prior)
 
+    def test_a_test_worker_with_an_open_pass_and_no_work_order_completes_the_switch(self) -> None:
+        self.use_private_recovery_config()
+        _ = shutil.copyfile(ROOT / "config/catch_up.conf", self.root / "config/catch_up.conf")
+        self.env["USER_ZONE"] = "UTC"
+        producer, showrunner, unit, reviewer = self.staff_for_recovery("claude", phase="3g")
+        run = self.root / "no-work-order-run"
+        unit = replace(unit, run=staff.OpenRun(run))
+        _ = self.save_recovery_staff((producer, showrunner, unit, reviewer))
+        instance, operation = str(uuid4()), str(uuid4())
+        key = pass_record.AssignmentRecoveryKey(str(uuid4()), str(uuid4()), reviewer.id, "review", instance, instance)
+        self.recorder_fixture(run, unit, reviewer, key, True, pass_record.AssignmentDeliveryState.PREPARED)
+        (run / "phases/3/work-order.md").unlink()
+        state = pass_record.read_state(run)
+        passed = pass_record.pass_slots(state)["review"]
+        for phase in (*cast(list[dict[str, object]], state["open_phases"]), cast(dict[str, object], passed["phase"])):
+            del phase["work_order_file"]
+        pass_record.write_state(run, state)
+        transcript = self.root / "worker-transcript.jsonl"
+        _ = transcript.write_text('{"type":"user","message":{"content":"worker fixture context"}}\n', encoding="utf-8")
+        destination, home = staff.StaffId(str(uuid4())), self.root / ".codex1"
+        proof = staff.NativeOwnerStart("codex", "natedev", datetime.now(UTC))
+        with (patch.dict(os.environ, self.env, clear=True), patch("socket.gethostname", return_value="natedev"),
+              patch.object(catch_up, "find_transcript", return_value=transcript),
+              patch.object(state_backup_peer, "_foreground_account", return_value=str(home))):
+            state_backup_peer.preflight_for_switch(members=(reviewer.id,))
+            self.stop_switch_fixture(operation, proof.started_at, (reviewer,))
+            state_backup_peer.export_for_switch(operation=operation, members=(reviewer.id,))
+            archive, = state_backup_peer.queued_revisions(self.state / "test-role-peer")
+            files = state_backup_peer.read_revision(archive).files
+            self.assertFalse([name for name in files if name.startswith("work-orders/")])
+            _ = self.prove_switch_fixture(reviewer.id, operation, proof.started_at, destination)
+            state_backup_peer.restore_for_switch(member=reviewer.id, destination=destination,
+                                                 native_start=proof.encode(), account_home=home)
+            owner = staff.resolve_owner(staff.authority_snapshot(), reviewer.id)
+            assert isinstance(owner, staff.StaffOwner), owner
+            self.assertEqual((owner.native_session, owner.generation), (destination, 2))
+        restored = pass_record.pass_slots(pass_record.read_state(run))["review"]
+        for field in ("worker_id", "instance_id", "status", "phase", "prompt_file", "prompt_digest"):
+            self.assertEqual(restored[field], passed[field], field)
+
     def test_switch_export_requires_a_claim_for_its_operation(self) -> None:
         self.use_private_recovery_config()
         producer, _, _, reviewer = self.staff_for_recovery("claude", phase="3e")
@@ -1814,8 +1854,8 @@ with patch('scripts.agents.stop_resume.resume', side_effect=AssertionError('watc
         started_move = ClaudeUp(unrelated.current_session, "private-move-pane", "claude2")
 
         def start_private_move(move: pane_moves.WorkerMove, hold: worker_panes.WorkerLockHold,
-                               _claim_renewals: ExitStack, *, test_move: bool) -> ClaudeUp:
-            self.assertTrue(test_move)
+                               _claim_renewals: ExitStack) -> ClaudeUp:
+            self.assertEqual(move.row.kind, "test_worker")
             self.assertEqual(move.row.id, unrelated.id)
             self.assertTrue(hold.owns(unrelated))
             return started_move

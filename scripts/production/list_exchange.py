@@ -66,6 +66,7 @@ class ExchangeAnswer:
 @dataclass(frozen=True)
 class QuestionRecord:
     identity: str
+    slot_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,9 +112,7 @@ class ExchangeBinding:
     def slot_id(self) -> str:
         if isinstance(self.question, QuestionSlot):
             return self.question.identity
-        if isinstance(self.question, QuestionEvent):
-            return self.question.slot_id
-        return ""
+        return self.question.slot_id
 
 
 class UnboundExchange(StrEnum):
@@ -214,8 +213,10 @@ def _store_binding(binding: ExchangeBinding) -> dict[str, dict[str, str | int]]:
                 question["slot_id"] = slot_id
         case QuestionSlot(identity):
             question = {"kind": "slot", "id": identity}
-        case QuestionRecord(identity):
+        case QuestionRecord(identity, slot_id):
             question = {"kind": "record", "id": identity}
+            if slot_id:
+                question["slot_id"] = slot_id
     match binding.reply:
         case TaggedReply(tag):
             reply: dict[str, str | int] = {"kind": "tag", "tag": tag}
@@ -252,7 +253,7 @@ def _read_binding(value: object) -> tuple[ExchangeBinding, str]:
         case "slot":
             origin = QuestionSlot(_nonempty_field(question, "id"))
         case "record":
-            origin = QuestionRecord(_nonempty_field(question, "id"))
+            origin = QuestionRecord(_nonempty_field(question, "id"), _nonempty_field(question, "slot_id") if "slot_id" in question else "")
         case _:
             raise ValueError("invalid exchange question origin")
     match _field(reply, "kind"):
@@ -406,6 +407,11 @@ class Conversation:
     turn: StaffId | ConversationTurn
     messages: tuple[Message, ...]
     cancelled: frozenset[str] = frozenset()
+
+    def cancel_closed(self, exchanges: Iterable[FiledExchange]) -> Conversation:
+        closed = frozenset(exchange_message_id(row) for row in exchanges if row.answer is QuestionWithoutAnswer.CLOSED)
+        changed = replace(self, cancelled=self.cancelled | closed)
+        return replace(changed, turn=changed.next_turn(end=self.turn is ConversationTurn.CLOSED))
 
     def membership(self) -> ConversationMembership:
         if self.turn is ConversationTurn.CLOSED:

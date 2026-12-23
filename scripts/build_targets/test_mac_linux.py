@@ -89,6 +89,8 @@ if real := os.environ.get('FIXTURE_REAL_BWRAP'):
     for name in ('FIXTURE_ROUTE_ROOT', 'FIXTURE_SOURCE_TREE'):
         path = Path(os.environ[name])
         setup.extend(['--bind', str(path), str(path)])
+    if report := os.environ.get('DEVTOOLS_TEST_MESSAGE_REPORT'):
+        setup.extend(['--bind', report, report])
     os.execv(real, [real, *flags, *setup, *binding, *sys.argv[offset:]])
 command = sys.argv[offset:]
 os.execvp(command[0], command)
@@ -596,7 +598,7 @@ class GuestFactCacheTests(unittest.TestCase):
     def test_other_gate_state_stays_in_the_run_folder(self) -> None:
         with self.cache():
             _ = self.run_cache.write_bytes(b'first facts')
-            _ = self.run_cache.with_name('full-required').write_text('run state')
+            _ = self.run_cache.with_name('other-state').write_text('run state')
         self.assertEqual(set(self.kept.parent.iterdir()), {self.kept, self.kept.with_suffix('.lock')})
 
     def test_copy_out_failure_preserves_the_kept_file(self) -> None:

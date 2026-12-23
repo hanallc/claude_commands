@@ -540,7 +540,7 @@ class GuestSourceRejected(ValueError):
 
 
 def restore_current_files(root: Path, links: Mapping[str, str], request: dict[str, object],
-                          get: Callable[[str, Path], None]) -> Path:
+                          get: Callable[[str, Path], None], *, cargo_source: bool = False) -> Path:
     """Verify the source and check out the requested trees."""
     repo = root / 'repo'
     package = root / 'current-files.pack'
@@ -554,6 +554,8 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
             raise GuestSourceRejected('GuestSourceRejected: the requested commit or tree differs')
 
     try:
+        if not cargo_source and not links.get('origin', '').strip():
+            raise GuestSourceRejected('GuestSourceRejected: missing origin URL')
         origin_main = str(request['origin_main'])
         revisions: dict[str, tuple[str, str]] = {}
         if request.get('task') == 'paired':
@@ -597,6 +599,8 @@ def restore_current_files(root: Path, links: Mapping[str, str], request: dict[st
                 # Share the objects and preserve the shallow history in each checkout.
                 _ = (checkout / '.git/objects/info/alternates').write_text(str(repo.resolve() / '.git/objects') + '\n')
                 _ = (checkout / '.git/shallow').write_text(shallow)
+            if not cargo_source:
+                _ = git(checkout, 'remote', 'add', '--', 'origin', links['origin'])
             _ = git(checkout, 'update-ref', 'refs/remotes/origin/main', origin_main)
             _ = git(checkout, 'checkout', '--detach', commit)
         return root / 'changed' if request.get('task') == 'paired' else repo
@@ -1387,6 +1391,20 @@ log_push_pid=$!
 '''
 
 
+# A new disk loads each block from its snapshot at the first read. Read the Chromium files in parallel before the
+# first test starts Chromium. The log line has no stage, because a boot error names the last stage in the log.
+BROWSER_READ = r'''read_browser() {
+    # The chromium command is a script that names the program file.
+    program=$(grep -o -m 1 '/[^" ]*/libexec/chromium/chromium' "$1") || return 0
+    folder=${program%/chromium}
+    if [ -z "$program" ] || [ ! -d "$folder" ]; then return 0; fi
+    find "$folder" -type f -size +1M -printf '%s %p\n' | awk '{for (part = 0; part < $1 / 1048576; part += 8) print part, $2}' |
+        xargs -r -P 16 -L 1 sh -c 'dd if="$1" of=/dev/null bs=1M count=8 skip="$0" status=none'
+    printf '%s browser files read: %s MiB\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')" "$(du -sm "$folder" | cut -f 1)"
+}
+if browser=$(command -v chromium); then read_browser "$browser" & fi
+'''
+
 BWRAP_UNAVAILABLE_STAGE = 'bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial'
 
 
@@ -1503,7 +1521,7 @@ fi
     session = '''set +x +v
 umask 022
 ''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
-''' + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
+''' + BROWSER_READ + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
     printf '%s\\n' {cpu_work_unavailable} >> "$box_dir/boot.log" || :
 ''' + box_metadata_log() + downloads
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"

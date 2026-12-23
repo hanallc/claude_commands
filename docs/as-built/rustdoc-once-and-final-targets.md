@@ -34,24 +34,49 @@ The example scan refuses tests inside examples before a build starts.
 
 1. It reads the repository root through `git rev-parse --show-toplevel`.
 2. It resolves the original target directory from `CARGO_TARGET_DIR` or `cargo metadata` and exports this target for rustdoc.
-   It starts `copies.py hold` without a tree argument.
-   `hold` computes the staged tree and creates `StagedSource(tree)`.
-   It prints the tree identity and standing checkout path on separate lines.
-   `verify.sh` reads both lines.
-   The copies owner leases the standing checkout for the whole run.
-   The checkout has its own index.
-   The copies owner updates staged content and preserves unchanged modification times.
-   It removes a stale index lock before index writes.
-   It repairs a damaged private index under the checkout lease.
+   It passes the staged tree to `copies.py hold` with `--tree`.
+   On natedev, `hold --step doc` runs rustdoc in a numbered copy.
+   For a remote machine, `hold --scratch` prints the path of a scratch checkout, and `verify.sh` keeps it open through a file descriptor.
+   If the tree is the tree of `HEAD`, both forms of `hold` use that commit.
+   Otherwise, they make a private commit of the staged tree in the source repository. This is refused in a numbered copy that `build_copies.py run` holds.
+   A step that already runs in a numbered copy and goes to a Linux SSH machine uses `copies.remote_step_source`. That function always makes the private commit.
    Source files and the source index stay unchanged.
 3. If `lint.conf` has `doc=off`, it prints one line that says it ignores the switch.
 4. It runs `LINT_CONFIG_FORCE=1 invoke_doc --workspace` against the staged snapshot.
    Local execution uses the Cargo token and memory gate.
+   The leased copy uses its own Cargo target.
    Remote execution sends the snapshot through `--source-root` with the original repository identity.
    A named package owns feature names without a slash.
    Without a package, feature names pass unchanged.
 5. On exit 0, `doc_record` computes the staged tree id again. If the staged tree changed during the run, it prints a notice and writes no record.
 6. Otherwise it writes `~/.local/state/verify/doc_pass/<tree_id>.json`.
+
+### Recovery after an incomplete documentation build
+
+After admission, the machine that runs Cargo starts `scripts/lint/doc_index.py`.
+This applies to both `verify.sh doc` and `lint doc`.
+The helper selects `--target-dir`, then `CARGO_TARGET_DIR`, then the target from `cargo metadata --no-deps`.
+With `--target` or `--target=...`, Cargo uses another documentation folder.
+The helper starts Cargo directly and skips marks and recovery for these commands.
+
+Each other run locks its own file before it publishes the file as `<target>/doc/.rustdoc-run-<run id>`.
+The helper holds the lock until it exits. Cargo does not inherit the lock.
+A successful run removes its mark. A failed or stopped run leaves an unlocked mark.
+
+The helper ignores locked marks.
+If it finds an unlocked mark, it tries to take the existing Cargo locks and the rustdoc lock on `doc/.lock` without waiting.
+It uses `flock` on Linux and a POSIX record lock on macOS for rustdoc.
+It checks for unlocked marks again under these locks.
+If any remain, it removes `doc/search.index` if present, then removes those unlocked marks.
+The helper refuses links at the target, doc folder, and search index.
+It releases the repair locks before Cargo starts.
+A busy lock or a repair error gives a diagnostic and lets Cargo run.
+A damaged index without a mark can cause one failure before the next run repairs it.
+
+The documentation pages stay in place. Cargo documents only changed crates.
+Search lists the other crates again only after Cargo documents them again.
+
+### Development features
 
 At call start, `verify.sh` reads `[workspace.metadata.dev] features = [...]` once from the repository root `Cargo.toml`.
 It adds this list to check, test, final, doc, and build without `--release`.
@@ -152,7 +177,7 @@ It never writes state or prunes records. `--tree` requires `--saved`.
 ### The example scan
 
 `verify_metadata.py` answers `untested-examples:<scope>` from the call's saved metadata before the cache lookup and any build.
-It runs for `final` and `verify.sh test [<package>]`, with or without `--features`.
+It runs for `final` and `verify.sh test [<package>[,<package>...]]`, with or without `--features`.
 It does not run for `--filter` or `--test <name>`.
 For each example, it scans for source lines that start with `#[cfg(test)]` or `#[...test]`, with optional `path::` segments.
 For a directory example (`examples/<name>/main.rs`), it scans every `.rs` file in that folder.
@@ -164,8 +189,9 @@ Each violation gets two stderr lines, a reason and a correction:
 
 One example can get both refusals; the test refusal comes first. Offenders follow metadata order: package, then target. A blank line separates two offenders. Any offender gives exit 2.
 
-The `test-targets` answer in `verify_metadata.py` selects targets for `verify.sh test [<package>]`.
-`take_test_targets` reads that answer into `TEST_SELECTION`.
+`verify_metadata.py` selects targets with `test-targets` for `verify.sh test [<package>[,<package>...]]`.
+For a package list, verify combines the target flags for all named packages and removes duplicates.
+`take_test_targets` reads the flags into `TEST_SELECTION`.
 Without a package, it reads every workspace member.
 For a named package, it selects `--lib` when present, binaries, and test-enabled `test` and `bench` targets.
 It never selects examples.
@@ -178,11 +204,11 @@ It also adds `--lib` when the package has a library.
 - `doc` always covers the whole workspace. A change in one member can break the intra-doc links of another member.
 - The doc record path is `~/.local/state/verify/doc_pass/<tree_id>.json`, and its keys are `repo_top`, `tree_id`, `time` and `call_id`. `verify.sh` and the hook must agree on both.
 - `doc_tree` writes the staged tree from a private copy of the index. It runs no `git add` and never changes the real index. Unstaged and untracked files are not in the tree.
-- `doc` prepares its staged snapshot through `copies.py hold` with `StagedSource`.
-  Local rustdoc runs there and stores artifacts in the original target directory.
-  Remote rustdoc copies that snapshot to its mirror and uses the mirror's build output.
+- `doc` prepares its staged snapshot through `copies.py hold`.
+  Local rustdoc runs in a numbered copy and uses the Cargo target of that copy.
+  Remote rustdoc copies a scratch checkout to its mirror and uses the mirror's build output.
   The record names the original repository top.
-  The checkout and private index persist for later reuse.
+  The numbered copy stays for later reuse. The scratch checkout lasts until the step ends.
 - A staged tree that changes during a `doc` run writes no record. An unstaged edit during the run does not stop the record. A failed `doc` writes no record.
 - `lint` does not run rustdoc and refuses `--features`.
 - The hook fails closed for Cargo checkpoints and opaque commands with git commit/merge words plus explicit checkpoint text in any cwd (or unreadable messages in a Cargo cwd). Modeled constructs never use quote-removed fallback evidence. Unrelated opaque calls and default merges pass. The first check stays cheap: every Bash call reaches it.
@@ -206,8 +232,8 @@ It also adds `--lib` when the package has a library.
 - Both hooks ignore example checkpoint text in other commands. Both hooks pass help requests before repository and message checks.
 - Both hooks refuse `--trailer` on checkpoints and merges, or when the message or merge state is unknown. Supply the complete message through literal `-m` text, a `-F` file, or a supported heredoc.
 - `doc` judges only the staged tree. A plain `git commit` also leaves out unstaged and untracked files, so they need no action. With `-a`, `--only`, `--include` or paths, the commit writes working changes that `doc` did not judge. The record then matches only if those changes were staged before `doc`.
-- Local `doc` uses the original target directory and a standing checkout from `copies.py hold`.
-  Its lease covers the whole doc run.
+- Local `doc` runs in a numbered copy from `copies.py hold` and uses the Cargo target of that copy.
+  The lease of the copy covers the build step. A wait for memory holds no copy and no lease.
   `StagedSource` preserves unchanged source mtimes.
   The copies owner repairs the private index and removes stale private index locks under that lease.
 - A local doc step can wait for memory even when rustdoc itself needs little time.

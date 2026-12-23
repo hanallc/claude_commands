@@ -25,7 +25,7 @@ The staff row stores each unit's type: `direct`, `merge`, or `style`.
 
 An absent type reads as `direct`; invalid values make the row unreadable.
 Readers discard the field on other staff kinds; the next write removes it.
-Promotion removes the type; demotion selects an explicit type with `--unit-type`, default `direct`.
+`agents promote UNIT` removes the type. `agents demote SHOWRUNNER` uses `--unit-type` or defaults to `direct`.
 Pending admission and demotion records keep the selected type until the operation completes.
 Launch, resume, account move, rename, and compaction select the command from this type.
 
@@ -282,6 +282,10 @@ A run that stopped, failed, or waits on a decision has no finish in its record, 
    recommend. Its answer settles it: act on it, and on a design change it
    sends unasked, without waiting for the user. Where `/unit:direct` says to
    stop and ask the user about one of these, ask the showrunner.
+
+   After the owner moves to the List, nate settles each add-on. The director
+   asks it under "Found work" in `~/.claude/docs/direct_plan_format.md`. A later
+   showrunner answer to an old add-on is only recorded, as that section says.
 
    Two kinds stay the user's, and no showrunner message is the user's approval
    for them: an action that cannot be undone, and a choice only the user knows

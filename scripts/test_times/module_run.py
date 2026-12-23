@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, ClassVar, Final, Literal, NamedTuple, Protocol
 import unittest
 import unittest.case as unittest_case
 
+from scripts.lib.python_startup.message_guard_test_support import end_write_path_answers, write_path_answers
 from scripts.lib.python_startup.sitecustomize import UnverifiedGateParent, checkout_root, gate_parent
 
 if TYPE_CHECKING:
@@ -788,7 +789,12 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
     open_path, read_link, close, lstat = os.open, os.readlink, os.close, os.lstat
     path_flag = getattr(os, "O_PATH", 0) if sys.platform == "linux" else 0
 
-    def canonical(path: str) -> str:
+    def canonical(path: str, answers: dict[str, str]) -> str:
+        if (resolved := answers.get(path)) is None:
+            resolved = answers[path] = kernel_path(path)
+        return resolved
+
+    def kernel_path(path: str) -> str:
         if path_flag:
             try:
                 name = ""
@@ -815,14 +821,14 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
                 pass
         return realpath(path)
 
-    def entry_path(path: str) -> str:
+    def entry_path(path: str, answers: dict[str, str]) -> str:
         parent, _, name = path.rstrip("/").rpartition("/")
-        resolved = canonical(parent or "/")
+        resolved = canonical(parent or "/", answers)
         if name in {"", ".", ".."}:
             return os.path.normpath(os.path.join(resolved, name))
         return resolved.rstrip("/") + "/" + name
 
-    roots = (entry_path(folder), canonical(folder))
+    roots = (entry_path(folder, {}), canonical(folder, {}))
     prefixes = tuple(root.rstrip(os.sep) + os.sep for root in roots)
     reported = False
     write_flags = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
@@ -834,7 +840,7 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
             return os.fsdecode(raw)
         return read_link(f"/proc/self/fd/{descriptor}")
 
-    def check(value: object, directory_fd: object = -1, *, follow_entry: bool) -> None:
+    def check(value: object, directory_fd: object, answers: dict[str, str], *, follow_entry: bool) -> None:
         nonlocal reported
         try:
             if isinstance(value, int):
@@ -849,7 +855,7 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
                     absolute = os.path.join(descriptor_path(directory_fd), path)
                 if not absolute.startswith("/"):
                     absolute = os.path.join(os.getcwd(), absolute)
-            resolved = canonical(absolute) if follow_entry else entry_path(absolute)
+            resolved = canonical(absolute, answers) if follow_entry else entry_path(absolute, answers)
         except (OSError, ValueError):
             return
         if resolved in roots or resolved.startswith(prefixes):
@@ -866,34 +872,45 @@ def install_live_config_guard(folder: str, violation_log: str, startup_hook: str
                 reported = True
             raise AssertionError(f"Test attempted to write live configuration at {absolute}")
 
-    def check_entry(value: object, directory_fd: object = -1) -> None:
-        check(value, directory_fd, follow_entry=False)
+    def check_entry(value: object, directory_fd: object, answers: dict[str, str]) -> None:
+        check(value, directory_fd, answers, follow_entry=False)
+
+    write_events = frozenset({"os.rename", "os.link", "os.symlink", "os.mkdir", "os.remove", "os.rmdir",
+                              "shutil.rmtree", "os.chmod", "os.chown", "os.utime", "os.setxattr",
+                              "os.removexattr", "os.truncate"})
 
     def audit(event: str, arguments: tuple[object, ...]) -> None:
         if event == "open":
             flags = arguments[2]
             if not isinstance(flags, int) or not flags & write_flags:
                 return
-            path = arguments[0]
-            # The event omits dir_fd. The working directory may be wrong.
-            if isinstance(path, (str, bytes)) and os.path.isabs(path):
-                exclusive = flags & os.O_CREAT and flags & os.O_EXCL
-                check(path, follow_entry=not (flags & os.O_NOFOLLOW or exclusive))
-        elif event not in {"os.rename", "os.link", "os.symlink", "os.mkdir", "os.remove", "os.rmdir",
-                            "shutil.rmtree", "os.chmod", "os.chown", "os.utime", "os.setxattr",
-                            "os.removexattr", "os.truncate"}:
+        elif event not in write_events:
             return
+        answers = write_path_answers(audit, arguments)
+        try:
+            check_write(event, arguments, answers)
+        except BaseException:
+            end_write_path_answers()
+            raise
+
+    def check_write(event: str, arguments: tuple[object, ...], answers: dict[str, str]) -> None:
+        if event == "open":
+            path, flags = arguments[0], arguments[2]
+            # The event omits dir_fd. The working directory may be wrong.
+            if isinstance(path, (str, bytes)) and os.path.isabs(path) and isinstance(flags, int):
+                exclusive = flags & os.O_CREAT and flags & os.O_EXCL
+                check(path, -1, answers, follow_entry=not (flags & os.O_NOFOLLOW or exclusive))
         elif event in {"os.rename", "os.link"}:
-            check_entry(arguments[0], arguments[2])
-            check_entry(arguments[1], arguments[3])
+            check_entry(arguments[0], arguments[2], answers)
+            check_entry(arguments[1], arguments[3], answers)
         elif event == "os.symlink":
-            check_entry(arguments[1], arguments[2])
+            check_entry(arguments[1], arguments[2], answers)
         elif event in {"os.setxattr", "os.removexattr"}:
-            check_entry(arguments[0])
+            check_entry(arguments[0], -1, answers)
         elif event == "os.truncate":
-            check(arguments[0], follow_entry=True)
+            check(arguments[0], -1, answers, follow_entry=True)
         else:
-            check_entry(arguments[0], arguments[-1])
+            check_entry(arguments[0], arguments[-1], answers)
 
     sys.addaudithook(audit)
 
@@ -917,7 +934,8 @@ import sys
 from importlib.machinery import PathFinder
 from importlib.util import module_from_spec
 
-""" + getsource(install_live_config_guard)
+""" + getsource(write_path_answers) + "\n\n" + getsource(end_write_path_answers) + "\n\n"
+        + getsource(install_live_config_guard)
         + f"\ninstall_live_config_guard({str(folder)!r}, {str(violation_log)!r}, __file__)\n"
         + used_hook
         + """
@@ -1574,10 +1592,16 @@ def run_with_descendant_cleanup(
     """Use kernel events while the supervisor reaps every adopted descendant."""
     global startup_cpu_s
     from scripts.lib.descendants import adopt_descendants
+    from scripts.lib.python_startup.message_guard_test_support import check_failures, private_report
 
     if not adopt_descendants():
         start_collection()
-        run(owner, cleanup.enter_context(private_run_roots(owner)))
+        run_root = cleanup.enter_context(private_run_roots(owner))
+        with private_report(str(run_root)):
+            try:
+                run(owner, run_root)
+            finally:
+                check_failures()
         return
     parent = gate_parent(consume=True)
     libc = ctypes.CDLL(None, use_errno=True)
@@ -1598,6 +1622,7 @@ def run_with_descendant_cleanup(
         if cast(int, libc.prctl(1, 0, 0, 0, 0)) != 0:
             raise OSError(ctypes.get_errno(), "cannot watch the gate parent")
     run_root = cleanup.enter_context(private_run_roots(owner))
+    _ = cleanup.enter_context(private_report(str(run_root)))
     watch = (start_watch(owner.root, run_root / "used-reads.log") if isinstance(owner, GateModuleLease)
              else NoChildReadWatch())
     watch_fds = [watch.descriptor] if isinstance(watch, ChildReadWatch) else []
@@ -1678,6 +1703,12 @@ def run_with_descendant_cleanup(
         add_used_reads(Path(os.environ["TEST_TIMES_OUT"]), run_root / "used-reads.log", watch,
                        Path(__file__).absolute().parents[2], watch.root / "config-reads" / "reads")
         watch.close()
+    try:
+        check_failures()
+    except (OSError, AssertionError) as error:
+        print(f"module_run.py: {error}", file=sys.stderr, flush=True)
+        if exit_code == 0:
+            exit_code = 1
     cleanup.close()
     if received or exit_code < 0:
         number = received or -exit_code

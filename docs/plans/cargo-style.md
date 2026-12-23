@@ -47,7 +47,13 @@ The reader phases 1 to 5 ran verify.sh directly in scratch clones, so they built
 
 Production refill selection uses `cargo style next`. The Python adapter applies its effects and writes phases.
 
-Python reader tests use checked-in replies for blob facts, withdrawal and declaration follow. The Python gate runs without a Rust toolchain or an installed `cargo-style`. The cargo-liner gate tests `cargo-style` in its own workspace.
+Python reader tests use checked-in replies for blob facts, withdrawal and declaration follow. The refill tests run only where `cargo-style` is installed.
+Use Rust commit `9ef289049b2b164fe3532cdfd9eb27fa85b9b900` or later for the AWS pack.
+The older reader fails five tests.
+
+Refill prints `dropped <id>` when the selector requests removal of a queued ticket.
+It prints `skipped <id>` when the ledger refuses the reservation during assignment.
+Both paths release the queued ticket. After a refusal, refill selects again.
 
 ## Part 1: the move
 
@@ -60,7 +66,7 @@ Python reader tests use checked-in replies for blob facts, withdrawal and declar
 3. `cargo style` works: cargo passes `style` as the first argument; the binary accepts both forms.
 4. `cargo-style --version` prints the crate version and the request protocol version (an integer). The Python client checks both (M2).
 5. Git fixtures use `cargo-berth-test-support`.
-6. An install script in cargo-liner, the same shape as cargo-berth's `install.sh`: staging target, `~/.cargo/bin`, rollback. cargo-liner's merge script runs `cargo install --path crates/cargo-style --locked` on natedev, under the memory admission of the build queue, only when the merge changed `crates/cargo-style` or `Cargo.lock`. Other merges pay nothing. The Mac installs only through `mac_queue_run.py --kind install`, on the same condition.
+6. The install command is `scripts/install-cargo-style.sh <cargo-liner repo path>`. The script is in cargo-liner. It builds two release files with `--locked` in a staging folder: the `cargo-style` binary, and the ticket extension from `crates/cargo-style/src/ticket/extension`. It puts both files in `$CARGO_HOME/bin` (default `~/.cargo/bin`). The extension is `libcargo_style_ticket.so`, or `libcargo_style_ticket.dylib` on the Mac. If a step fails, the script restores the two earlier files. Do not use `cargo install --path crates/cargo-style`: it installs only the binary, and then the Python client cannot write tickets. No script on cargo-liner main runs the install after a merge. Install on natedev under the memory admission of the build queue, and only when a merge changed `crates/cargo-style` or `Cargo.lock`. The Mac installs only through `mac_queue_run.py --kind install`, on the same condition.
 7. The crate joins the existing workspace CI job. No new job.
 
 **Gates (every checkpoint, through verify.sh):** `cargo +nightly fmt`, `cargo mend` clean, clippy with the workspace lints, the style guide, nextest with each test under 1 s (natedev load under 32, Mac under 12). Change-Review line with an image on each checkpoint message.

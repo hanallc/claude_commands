@@ -6,12 +6,52 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from scripts.agents import remote
 from scripts.berth import work_name
 from scripts.direct import phase_reservation
-from scripts.lib import session_folder, unit_runs
+from scripts.lib import berth_board, copy_record, session_folder, unit_runs
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.production import staff
 from scripts.production.development_roles import base_kind
+
+
+@dataclass(frozen=True)
+class Overlap:
+    """Changed paths that another holder has. No claim and no order were recorded."""
+
+    paths: tuple[str, ...]
+    holders: str
+    # The other paths of the same request. It claimed none of them, so they need a new check.
+    unclaimed: tuple[str, ...] = ()
+
+
+def holder_name(entry: berth_board.Reservation) -> str:
+    """Name the unit that holds the reservation, with its branch and its reservation id."""
+    root = entry.holder_worktree_root
+    unit = ""
+    try:
+        row = staff.local_snapshot().by_worktree(remote.local_machine(), root)
+        unit = row.name if row is not None else ""
+    except (OSError, ValueError):
+        pass
+    if not unit:
+        # A worktree of the model is at <worktree root>/<repo>/<unit>/<short name>.
+        try:
+            parts = root.relative_to(copy_record.worktree_root()).parts
+        except (OSError, ValueError):
+            parts = ()
+        unit = parts[1] if len(parts) == 3 else ""
+    facts = f"branch {entry.holder_branch.removeprefix('refs/heads/')}, reservation {entry.reservation_id}"
+    return f"unit {unit} ({facts})" if unit else f"{root} ({facts})"
+
+
+def _overlap(root: Path, scopes: list[str], holders: str) -> Overlap:
+    """Name only the paths that another worktree blocks. With no answer from the board, name each path."""
+    board = berth_board.read_board(root) if len(scopes) > 1 else None
+    entries = board.reservations() if isinstance(board, berth_board.Board) else ()
+    foreign = [entry for entry in entries if entry.holder_worktree_root.resolve() != root.resolve()]
+    blocked = tuple(scope for scope in scopes if any(entry.blocks_foreign(scope) for entry in foreign)) or tuple(scopes)
+    return Overlap(blocked, holders, tuple(scope for scope in scopes if scope not in blocked))
 
 
 @dataclass(frozen=True)
@@ -21,6 +61,7 @@ class EditCheck:
     reason: str = ""
     ledger_unread: bool = False
     native_claude: bool = False
+    overlaps: tuple[Overlap, ...] = ()
 
 
 def _seat_session_dir(session_id: str) -> Path | None:
@@ -97,9 +138,21 @@ def _edits(cwd: Path, paths: list[str], *, claude: bool) -> dict[Path, list[str]
     return edits
 
 
+def _verify_without_claim(root: Path, session_dir: Path, session_id: str, phase: phase_reservation.OpenPhase | None, *,
+                          unit_owner: bool, bound: bool) -> None:
+    """Raise the refusals of the edit check that need no call to `cargo-berth check` or `cargo-berth claim`."""
+    if phase is not None:
+        phase_reservation.verify_phase_edit(root, session_id, phase)
+        return
+    if bound or not unit_owner:
+        _ = phase_reservation.phase_berth_session(session_dir, session_id)
+    if unit_owner:
+        phase_reservation.verify_adhoc_edit(session_dir, root)
+
+
 def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id: str,
                     phases: list[phase_reservation.OpenPhase], owner: staff.StaffRow | None, *,
-                    claude: bool, bound: bool) -> EditCheck:
+                    claude: bool, bound: bool, asked: set[str] | None, may_order: bool) -> EditCheck:
     enrolled = phase_reservation.enrolled_phases(phases, root, session_id)
     missing = phase_reservation.missing_record_phases(enrolled, scopes, root)
     if missing:
@@ -110,19 +163,30 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
         return EditCheck(phase_reservation.refusal_reason(enrolled, attribution.refused))
     groups = list(attribution.by_phase.items()) if isinstance(attribution, phase_reservation.Attribution) else [(None, scopes)]
     ledger_unread = False
+    overlaps: list[Overlap] = []
+    unit_owner = owner is not None and base_kind(owner.kind) == "unit"
     for phase, phase_scopes in groups:
+        if asked is not None:
+            _verify_without_claim(root, session_dir, session_id, phase, unit_owner=unit_owner, bound=bound)
+            phase_scopes = [scope for scope in phase_scopes if scope in asked]
+            if not phase_scopes:
+                continue
         if phase is not None:
             exact = claude or phase.phase.startswith(phase_reservation.EDIT_WORK_PREFIX)
             answer = phase_reservation.check_phase_edit(root, phase_scopes, session_id, phase, enrolled,
-                                                       exact=exact, owner=owner)
-        elif owner is not None and base_kind(owner.kind) == "unit":
+                                                       exact=exact, owner=owner, may_order=may_order)
+        elif unit_owner:
             if bound:
                 _ = phase_reservation.phase_berth_session(session_dir, session_id)
-            answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id, owner=owner)
+            answer = phase_reservation.check_adhoc_edit(session_dir, root, phase_scopes, session_id, owner=owner,
+                                                        may_order=may_order)
         else:
             key = phase_reservation.phase_berth_session(session_dir, session_id)
             answer = phase_reservation.check(root, phase_scopes, key)
         if bound and answer.status == phase_reservation.UNCONFIGURED:
+            continue
+        if answer.status == phase_reservation.ORDER_NEEDED or (not may_order and answer.status == "blocked_by_overlap"):
+            overlaps.append(_overlap(root, phase_scopes, answer.message))
             continue
         if answer.status in phase_reservation.FAILS_OPEN:
             if bound:
@@ -133,12 +197,17 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
             message = answer.message.strip() or "no detail"
             suffix = "" if message.endswith((".", "!", "?")) else "."
             return EditCheck(f"{answer.status}: {message}{suffix}")
-    return EditCheck(ledger_unread=ledger_unread)
+    return EditCheck(ledger_unread=ledger_unread, overlaps=tuple(overlaps))
 
 
 def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None = None, *,
-               claude: bool = False) -> EditCheck:
-    """Check paths from the hook payload or from the shell status scan."""
+               asked: list[str] | None = None, claude: bool = False, may_order: bool = True) -> EditCheck:
+    """Check paths from the hook payload or from the shell status scan.
+
+    With `asked`, only those paths go to cargo-berth, which claims a path that it finds free. The other paths
+    get the refusals that need no claim. Without `may_order`, an overlap with another holder is no refusal:
+    the claim records nothing, and `overlaps` names its paths, relative to their checkout.
+    """
     bound = os.environ.get(BOUND_PHASE_ENVIRONMENT) == "1"
     director = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
     payload_session = fields.get("session_id")
@@ -181,18 +250,23 @@ def check_edit(fields: dict[str, object], cwd: str = "", paths: list[str] | None
         edits = _edits(Path(cwd), paths, claude=exact_claude)
         if not edits:
             return EditCheck(native_claude=claude)
+        asked_edits = None if asked is None else _edits(Path(cwd), asked, claude=exact_claude)
         work_name.require_native_session(session_id)
         try:
             phases = phase_reservation.open_phases(session_dir)
         except ValueError:
             phases = phase_reservation.held_phases(session_dir)
         ledger_unread = False
+        overlaps: tuple[Overlap, ...] = ()
         for root, scopes in edits.items():
             answer = _check_checkout(root, scopes, session_dir, session_id, phases, owner,
-                                     claude=exact_claude, bound=bound)
+                                     claude=exact_claude, bound=bound,
+                                     asked=None if asked_edits is None else set(asked_edits.get(root, [])),
+                                     may_order=may_order)
             if answer.reason:
                 return answer
             ledger_unread |= answer.ledger_unread
-        return EditCheck(ledger_unread=ledger_unread)
+            overlaps += answer.overlaps
+        return EditCheck(ledger_unread=ledger_unread, overlaps=overlaps)
     except (OSError, ValueError) as error:
         return EditCheck(str(error))
