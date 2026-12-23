@@ -26,7 +26,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lint.memory_test_support import write_private_build_roots
-from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
+from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunner_parent, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
 from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_session
@@ -276,6 +276,48 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual((row.kind, row.parent, row.current_session),
                          ("unit", staff.ReportsTo(self.parent.id), self.child.current_session))
 
+    def test_agents_demote_brings_back_a_unit_whose_promotion_did_not_start(self) -> None:
+        self.unit_type = "merge"
+        parent = read_production(self.parent)
+        _ = unit_config.write(self.child_tree, unit_config.UnitConfig(unit_config.PlanFile(self.plan_relative), self.port, ()))
+        self.observed.side_effect = None
+        self.observed.return_value = session_staff.SessionLabelObservations(())
+        code, _, err = self.agents_demote()
+        self.assertEqual(code, 2, err)
+        self.assertIn("cannot read the live pane", err)
+
+        promotion = promote_showrunner.promotion_record(parent, "former-name")
+        promotion.parent.mkdir()
+        write_text_atomic(promotion, json.dumps({
+            "unit": "former-name", "session_id": self.child.current_session, "session": "fixture", "pane": "w1:p1",
+            "socket": "fixture.sock", "pid": "4242", "worktree": str(self.child_tree), "unit_type": "merge"}))
+        showrunner_parent.save_notice(self.child_name, showrunner_parent.PendingParentNotice("attach", self.parent_name))
+
+        def detach(args: list[str]) -> int:
+            self.assertEqual(args, ["detach", self.child_name])
+            with mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery((), ())):
+                showrunner_parent.detach_parent(self.child_name)
+            self.events.append("detach")
+            return 0
+
+        def stop(name: str, _marked: unit_lookup.LabeledSession, claude: unit_lookup.LiveClaude) -> bool:
+            self.assertEqual((name, claude.session_id), (self.child_name, self.child.current_session))
+            self.events.append("stop")
+            return True
+
+        self.detach.side_effect, self.stop.side_effect = detach, stop
+        self.start.side_effect = None
+        self.start.return_value = 2
+        code, _, err = self.agents_demote()
+        self.assertEqual(code, 1, err)
+        self.assertTrue(promotion.exists())
+        self.start.side_effect = self.start_unit
+        code, out, err = self.agents_demote()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.events, ["detach", "timer", "stop", "start", "place"])
+        self.assertFalse(promotion.exists())
+        self.assertFalse(self.journal().exists())
+
     def test_agents_demotion_preview_keeps_a_finished_journal(self) -> None:
         journal = self.journal()
         demote.save(journal, {"source": self.child.to_json()}, demote.Step.PLACED)
@@ -305,7 +347,7 @@ class DemoteShowrunnerTests(StaffTestCase):
         _ = self.git("push", "origin", "main")
         base = self.git("rev-parse", "main")
         with mock.patch.object(output_sweep_request, "submit_unused_folder_sweep"):
-            demote.finish_demotion(child, read_production(self.parent), self.checkout / self.plan_relative)
+            demote.finish_demotion(child, read_production(self.parent), self.plan_relative)
         tip = self.git("-C", str(self.root / "origin.git"), "rev-parse", "main")
         self.assertEqual(self.git("rev-parse", "main"), tip)
         self.assertEqual(self.git("diff", "--name-only", base, tip), "child.md")
@@ -425,7 +467,7 @@ class DemoteShowrunnerTests(StaffTestCase):
             self.assertEqual(self.git("-C", str(self.child_tree), "status", "--porcelain", "--", "child.md"), "")
             head = self.git("-C", str(self.child_tree), "rev-parse", "HEAD")
             document = self.child_doc.read_bytes()
-            demote.finish_demotion(read_production(self.child), read_production(self.parent), self.plan)
+            demote.finish_demotion(read_production(self.child), read_production(self.parent), self.plan_relative)
             self.assertEqual(self.git("-C", str(self.child_tree), "rev-parse", "HEAD"), head)
             self.assertEqual(self.child_doc.read_bytes(), document)
         self.start.assert_called_once()

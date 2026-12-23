@@ -1042,12 +1042,14 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assertEqual((code, err), (1, ""), out)
         self.assert_native_promotion(unit)
 
-    def test_prompted_showrunner_not_yet_attached_reports_the_promotion(self) -> None:
+    def test_prompted_showrunner_not_yet_attached_names_the_owed_attachment(self) -> None:
         self.started = 1
-        code, out, err = self.run_main()
-        self.assertEqual((code, err), (1, ""))
-        self.assertIn("demo is now the showrunner of child", out)
-        self.assertNotIn("add_unit.py", out)
+        code, out, err = self.agents("promote", "demo", "child", "--doc", str(self.child_doc))
+        self.assertEqual(code, 1, (out, err))
+        self.assertIn("demo runs as showrunner child, but it is not attached to parent.", out)
+        self.assertEqual(shlex.split(out.rpartition("run ")[2]),
+                         ["agents", "promote", "demo", "child", "--doc", str(self.child_doc)])
+        self.assertNotIn("is now the showrunner", out)
 
     def test_promotion_refuses_unconfigured_showrunners_before_stopping_unit(self) -> None:
         """F004: promotion does not inherit the unit's previous account."""
@@ -1247,7 +1249,8 @@ class PromoteShowrunnerTests(unittest.TestCase):
         self.assert_native_promotion(unit)
         stops = [event for event in self.events if event.startswith("stop member ")]
         self.started = 0
-        program, *words = shlex.split(out.rpartition("then run ")[2])
+        self.assertIn("To bring it back as a unit, run agents demote child\n", out)
+        program, *words = shlex.split(out.rpartition("then run ")[2].splitlines()[0])
         self.assertEqual(program, "agents")
         code, out, err = self.agents(*words)
         self.assertEqual(code, 0, (out, err))
