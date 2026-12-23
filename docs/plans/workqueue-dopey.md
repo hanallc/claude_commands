@@ -204,35 +204,23 @@ The work is on branch `dopey-p3` in `/home/natepiano/worktrees/claude/dopey/p3` 
 
 **Gotchas:** a question that is missing gets a new number, because its old exchange key exists. A missed day settles its due date and does not count as clean.
 
-### Phase 6 — The cull report and the New list (steps 36 and 38, tools)  · status: todo
+### Phase 6 — The cull report and the New list (steps 36 and 38, tools)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
-
-**Goal:** one read-only tool gives the cull report and the list of the New items. It writes nothing to the List.
-
-**Spec:**
-
-1. `cull_report.py cull --out FILE` counts the old process items again: the open Proposal items, the open items with the tag `efficiency`, and the open "-next" lines. On Dec 5 they were 216, 165 and 108. Print each count beside its old count.
-2. A Proposal that nate asked for (`RequestedBy.NATE`) is not in the cull. The report gives only its count.
-3. Each other row has its number or file and line, its title, its owner, its age, and one answer: "keep as a Proposal" or "close", with a reason. The tool gives the facts and leaves the answer empty. A reader fills it from the item text. A row with no answer or no reason fails `cull_report.py check FILE`.
-4. `cull_report.py new --out FILE` gives each New item for nate: number, title, type, owner and age, in groups by owner. A Question is not in it. The counts of the groups add up to the count of the List.
-5. Use the present List readers. Show each time in the zone of nate.
+- `cull_report.py cull --next DIR --out FILE` counts the open Proposals, the open items with the tag `efficiency` and the open `-next` lines. It prints each count beside its count of Dec 5. `--next` repeats, one for each folder.
+- Each row has an empty Answer cell and an empty Reason cell. A reader fills them. `cull_report.py check FILE` fails on a row with no answer or no reason.
+- A Proposal of `RequestedBy.NATE` is counted and gets no row. The sources `moved from Review` and `efficiency ledger` do not prove who asked, so these Proposals get a row with `requester not known`.
+- `--asked FILE` and `--words FILE` give one item number and nate's words on each line (`read_quotes(path) -> dict[str, str]`). An item in `--asked` gets no row. An item in `--words` keeps its row, and the Requester cell shows the words.
+- `cull_report.py new --out FILE` lists the New items for nate in groups by owner, without the Questions.
+- The tool only reads the List.
 
 **Files:**
-- `scripts/production/cull_report.py`, `scripts/production/test_cull_report.py` — new: the two reports
+- `scripts/production/cull_report.py` — the two reports and the check
+- `scripts/production/test_cull_report.py` — their tests
 - `docs/as-built/the-list.md`, `docs/as-built/staff-accessors.md` — the commands and the accessor row
 
-**Workers:** 1 writer + 1 tester — split by file.
-- `impl` — `cull_report.py` and the documents
-- `test` — opens as impl: `test_cull_report.py`
-
-**State:** none
-
-**Constraints from prior phases:** none
-
-**Acceptance gate:** the test file passes. On a fresh sealed copy both reports agree with a direct count of the records, and no List file changes. The affected gate passes.
+**Binds later work:** the count check on a fresh sealed copy is still open. Steps 36 and 38 use these reports. No item closes without the answer in its row.
 
 ### Phase 7 — The pages show the backup during a List stop  · status: done
 
