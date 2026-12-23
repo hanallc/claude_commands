@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.lib import urgency  # noqa: E402
+from scripts.lib.garbage_test_support import loop_objects
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.urgency import Entry, Urgency, UrgencyError  # noqa: E402
 
@@ -58,6 +59,11 @@ class OrderTest(unittest.TestCase):
         self.assertEqual(keys(urgency.order([Entry("a", "", after="gone")])), ["a"])
         cycle = urgency.order([Entry("a", "", after="b"), Entry("b", "", after="a")])
         self.assertEqual(sorted(keys(cycle)), ["a", "b"])
+
+    def test_order_leaves_no_reference_loop(self) -> None:
+        entries = [Entry("a", "", after="b"), Entry("b", "", after="c"), Entry("c", "", after="b"), Entry("d", "")]
+        self.assertEqual(keys(urgency.order(entries)), ["c", "b", "a", "d"])
+        self.assertEqual(loop_objects(lambda: urgency.order(entries)), 0)
 
     def test_current_leads_while_open(self) -> None:
         entries = [Entry("quiet", "", Urgency(urgency.LATER)), Entry("loud", "", urgency.mark(at(4)))]

@@ -375,6 +375,8 @@ class ProfileSwitchPaneTests(unittest.TestCase):
                   patch.object(client, "command_terminal", return_value=pane.terminal),
                   patch.object(client, "pane_row", side_effect=pane_row),
                   patch.object(client, "foreground_launch", side_effect=observe),
+                  patch.object(client, "result", return_value={"agent": {"agent_status": "idle"}}),
+                  patch.object(client, "_visible_screen", return_value="› Ask Codex to do anything"),
                   patch.object(client, "prompt_terminal", side_effect=prompt),
                   patch.object(client, "native_session", return_value=identity),
                   patch.object(client, "wait_turn_end"),

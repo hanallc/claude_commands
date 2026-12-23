@@ -13,10 +13,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 from scripts.list_copy.manifest import CopySettings, Store, with_productions
@@ -32,6 +34,7 @@ SYSTEM_FILES = ("/etc/passwd", "/etc/group", "/etc/hosts", "/etc/nsswitch.conf",
                 "/etc/fonts", f"/etc/profiles/per-user/{HOME.name}")
 # The box folder is outside each real path.
 SEALED = Path("/sealed")
+CLOCK_OFFSET = SEALED / "work/clock-offset"
 OUTBOX = SEALED / "work/outbox.jsonl"
 SEND_OUTCOME = SEALED / "work/send-outcome"
 LIBRARY = SEALED / "work/library"
@@ -94,6 +97,11 @@ class SealedCopy:
                 "--symlink", f"{Path(os.path.realpath('/usr/bin/env'))}", "/usr/bin/env",
                 "--remount-ro", "/", *variables, "--chdir", str(HOME), "--", *arguments]
 
+    def validation_command(self, arguments: Sequence[str], start: datetime) -> list[str]:
+        """Start the validation clock for this command and its children."""
+        set_clock(self.work / CLOCK_OFFSET.name, start)
+        return self.command(arguments, environment={"PYTHONPATH": str(SEALED / "stand_ins/clock")})
+
     def run(self, arguments: Sequence[str], *, timeout: float, environment: Mapping[str, str] | None = None
             ) -> subprocess.CompletedProcess[str]:
         """Run one program in the box and wait for it."""
@@ -104,6 +112,14 @@ class SealedCopy:
         """Give the real paths that the copy holds: the home, then each store outside it."""
         listed = (self.folder / "outside-home").read_text(encoding="utf-8").splitlines()
         return [HOME, *map(Path, listed)]
+
+
+def set_clock(path: Path, at: datetime) -> None:
+    """Replace the offset in one write. The caller can also use the validation clock."""
+    temporary = path.with_suffix(".new")
+    offset = at.timestamp() - time.clock_gettime(time.CLOCK_REALTIME)
+    _ = temporary.write_text(str(offset), encoding="ascii")
+    _ = temporary.replace(path)
 
 
 def _make_folder(source: Path, target: Path) -> None:
