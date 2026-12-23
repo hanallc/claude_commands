@@ -536,6 +536,8 @@ On main, a send can still fail and require manual recovery.
 2. Second row (phase laterun2, postmaster-laterun2-r1 965d06f15d) is on main f7ea600960: each unmatched stopped run reports its reason and one director notice; worker results stay after staff read errors; one director attempt per drain.
 3. Third row (phases laterun3, laterun4 and laterun5, postmaster-laterun4-r2 2274d132b9) is on main c0cf95c44b: a run result goes to the worker first. After three copies or 15 minutes it goes to the director. A result after a stop goes only to the director. Old and new programs can run together.
 4. Fourth row (phase laterun6, postmaster-laterun6-r2 206fda5fed) is on main 070f5cdcd1: the repeat guard no longer holds the notice of a run result to the director. Five old results waited behind the guard.
+5. Fifth row (phase laterun7, postmaster-urgentfast-r2 63e391e408) is on main 0d337c35de: a run result leaves the queue after its director receives it.
+6. Sixth row (phase loadtests, postmaster-loadtests-r1 90e3161b71) is on main 0d337c35de: two tests pass on a slow computer. Send saves the receipt of an accepted relay when the message lock is busy.
 
 ## Phase retire — a message to a removed recipient reaches a person (List 5893)  · status: done (on main 2c878c230e)
 1. Cut (phase retire2, postmaster-retire2-r1 60da10732c, main 2c878c230e): when a saved group has no staff recipient, Send uses its late notice to tell the sender. A sender with no staff row gives the notice to the holder of `MESSAGE_OWNER_NOTICES`.
@@ -562,7 +564,11 @@ On main, a send can still fail and require manual recovery.
 2. Second part (postmaster-keylog-r10 963ea4d5a2): once each day the tool removes finished event keys that are more than 7 days old.
 3. The content of three saved groups of Dec 15 is not known. Their records have no delivery stage. No message was lost without a notice after Dec 17.
 4. The step that writes only the changed keys starts after one day of records shows no program from an older copy.
+5. Third part (phase copysend, postmaster-copysend-r1 e91abc383b) is on main 0d337c35de: outside tests, each program uses the installed send program. The day of records started again at 14:07 +07 on Dec 23.
 
 ## Phase stopname — one name for a stopped run (List 5828)  · status: first part done (on main cd6087130d)
 1. First part: the tools read the old and the new name, and write only the old name.
 2. The second part writes only the new name. It starts when no program from before the first part runs.
+
+## Phase l6077 — an urgent message waits seconds for a busy lock (List 6077)  · status: done (on main 0d337c35de)
+1. Cut (postmaster-urgentfast-r2 63e391e408): an urgent message that meets a busy message lock is tried again in seconds. The text of KEPT gives the real release time.
