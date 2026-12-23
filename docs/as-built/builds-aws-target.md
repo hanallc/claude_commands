@@ -2089,11 +2089,20 @@ Preparation, its worker, the service launcher, and the online worker hold folder
 The locks and cleanup receipts stay in `.locks` under the trial root.
 New trials store inputs in `<build root>/claude/.aws/trial-<id>`.
 The target folder stays available after preparation ends.
-After AWS confirms that no machine remains open, the stop step removes the assigned Hana run's input folder.
-If preparation stops, the runner ends the preparation program and starts a removal service.
-The service waits for the runner to end and removes the input folder for this trial.
-If the service cannot start, the runner removes the folder.
-If SIGKILL stops the runner before it starts the service, the input folder stays.
+On SIGTERM, SIGINT or SIGHUP, a direct Hana runner creates `stop-requested` in the trial folder.
+During preparation, the runner requests input removal before it waits for the preparation program to end.
+After submission, the runner requests a stop of its own service by name.
+If systemd cannot find the service, the runner requests input removal.
+A late worker reads the request under the trial lock and starts no machine.
+The removal service waits for the trial lock and leaves online trials to service cleanup.
+If the removal service cannot start, the runner tries to remove the inputs.
+SIGKILL can interrupt the runner before it finishes these steps.
+
+Service cleanup first waits for AWS to confirm that no machine remains open.
+It removes the build folder of an assigned Hana run, including any partial upload.
+For a direct Hana run, it removes the folder only after completion or a recorded stop request.
+A failed direct run keeps its inputs for a retry.
+A manual service stop alone does not record a request.
 Manifest schema 3 uses the trial ID to find the inputs.
 Manifest schema 2 reads the inputs from the state folder.
 
