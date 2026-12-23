@@ -31,7 +31,7 @@ from scripts.production.update_registration import scheduled_prompt
 from scripts.production.staff_test_support import isolated_staff_file, fixture_runtime_id, recorded_showrunner
 from scripts.message.process_test_support import OwnedTestProcesses
 from scripts.direct.wait_for_test_state import wait_until
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.checkout_test_support import copy_runtime
 from scripts.lib import user_zone
@@ -127,7 +127,7 @@ class NotifierTests(unittest.TestCase):
         launcher.chmod(0o755)
         self.launcher_dir = launcher_dir
         self.addCleanup(self.live_socket.close)
-        self.socket_path = Path(self.enterContext(short_socket_directory())) / "live.sock"
+        self.socket_path = Path(self.enterContext(shared_socket_directory())) / "live.sock"
         self.live_socket.bind(str(self.socket_path))
         self.record("sid-1")
 
@@ -940,7 +940,7 @@ env -u STAFF_FILE "$@" > {shlex.quote(str(result))} 2>&1
         self.assertIn(" | skip hold", self.lines()[-1])
         other = socket.socket(socket.AF_UNIX)
         self.addCleanup(other.close)
-        new_path = Path(self.enterContext(short_socket_directory())) / "replacement.sock"
+        new_path = Path(self.enterContext(shared_socket_directory())) / "replacement.sock"
         other.bind(str(new_path))
         self.record("sid-1", new_path, updated=2)
         _ = self.successful("tick", now=MINUTE + 360)
