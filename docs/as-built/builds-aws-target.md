@@ -4,7 +4,8 @@
 
 AWS runs temporary Spot boxes for gate jobs, paired AWS trials, and the GPU size trial.
 No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
-The `cargo-aws` target uses one CPU Spot box for one direct cargo-liner merge test.
+The `cargo-aws` target uses one CPU Spot box per direct `cargo nextest run` command for cargo-liner.
+Unit and merge tests can use it. The queue sends macOS tests to the Mac.
 The lane permits four simultaneous tests. The hourly Spot cap of 0.157 USD keeps 180 seconds of compute below 0.01 USD.
 If the price exceeds the cap or the box returns no verdict, the queue tries the next target.
 The queue accepts a failed test as final. It never retries this step on `cargo-aws`.
@@ -73,7 +74,7 @@ The AWS target switches and repository lanes are in `config/build_targets.conf`.
   The hourly job reads no placement scores.
   The refusal gives the reason `cloud gates are off (check the switch and lane in build_targets.conf)`.
 - `enabled.hana-gpu` switches the pinned Hana GPU target.
-- `enabled.cargo-aws` switches the cargo-liner merge tests on AWS.
+- `enabled.cargo-aws` controls AWS placement for cargo-liner unit and merge tests.
 
 AWS account work stops when all three switches are off.
 Then `aws-target.service` reads no account charges, and the hourly job reads no prices or quotas.
@@ -384,6 +385,8 @@ scripts/lib/py -m scripts.aws_target.aws_trial --repo REPO --commit SHA \
 ```
 
 The controller sends separate Git packs for the guest and the local cargo-liner commit.
+For a queued test, the local commit includes edits, deletions and untracked files that Git does not ignore.
+The box does not receive files inside Git submodules.
 The queued Cargo worker saves the offer order before it uploads the two packs in sequence.
 Each pack uses the same host lock as a Python gate.
 The worker checks the key after it gets each pack lock and before each launch attempt.
@@ -1683,6 +1686,13 @@ The worker ignores invalid Spot price evidence when it resumes a box.
 A fallback records the offer in `launch_unknown` if an inconclusive EC2 reply prevents a retry before the deadline.
 Every launch, refusal, fallback, and finish row in this file includes `gate_job`.
 It uses the queue's tagged `StepJob` record with `step`, `unit`, `branch`, and `modules`.
+For AWS tests, `unit` contains the name of the unit that starts the run.
+If the run has no unit, the gate uses the caller's name from the staff list.
+For example, a merge test can have the name of the showrunner that starts it.
+If the caller has no unit and no entry in the staff list, the gate leaves `unit` empty.
+CPU trials, including Cargo trials, save the name in `cpu-gate-trial-launches.jsonl`. GPU trials and other Cargo runs save it in `cloud-gate-launches.jsonl`.
+The daily cost report reads both files and groups charges by this name.
+The gate leaves unknown branches empty.
 When the job is unknown, the field contains `{"kind":"GateJobNotRecorded"}`.
 Readers accept rows with missing or unreadable `gate_job` values.
 The controller saves the job with the attempt ID in `current.json`.

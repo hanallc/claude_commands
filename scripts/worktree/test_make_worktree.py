@@ -101,7 +101,7 @@ class MakeWorktreeTests(unittest.TestCase):
                         held = workspace / "claude/another" / unit
                     add_tree(held)
                     recorded = root / "legacy checkout"
-                    directories = checkout_safety.ProcessDirectoriesRead((root,))
+                    directories = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, root),))
                     destination = unit_folder / "new"
                     expected: tuple[Path, ...] = ()
                     match unit:
@@ -118,9 +118,10 @@ class MakeWorktreeTests(unittest.TestCase):
                         case "untracked":
                             _ = (held / "untracked.txt").write_text("keep\n")
                         case "occupied":
-                            directories = checkout_safety.ProcessDirectoriesRead((held / "subdirectory",))
+                            directories = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, held / "subdirectory"),))
                         case "sealed":
-                            directories = checkout_safety.ProcessDirectoriesRead((root,), sealed_folders=(held / "home",))
+                            directories = checkout_safety.ProcessDirectoriesRead(
+                                (checkout_safety.ProcessDirectory(42, root),), sealed_folders=(held / "home",))
                         case "unreadable":
                             directories = checkout_safety.ProcessDirectoriesUnreadable()
                         case "linux-thread" | "linux-foreign-process" | "linux-permission-denied":

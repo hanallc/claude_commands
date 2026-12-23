@@ -43,8 +43,8 @@ class PassEndListTests(unittest.TestCase):
                 raise build_copies.BuildFolderInUse(f"{path}: the lease owner is live")
             return mock.MagicMock()
 
-        with (mock.patch.object(checkout_safety, "process_directories",
-                                return_value=checkout_safety.ProcessDirectoriesRead(directories)),
+        scan = checkout_safety.ProcessDirectoriesRead(tuple(checkout_safety.ProcessDirectory(42, path) for path in directories))
+        with (mock.patch.object(checkout_safety, "process_directories", return_value=scan),
               mock.patch.object(build_copies, "claim_unused_build_folder", side_effect=claim),
               redirect_stdout(io.StringIO())):
             published = pass_end.list_pass_end_folders("unit", run)

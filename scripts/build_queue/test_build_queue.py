@@ -133,7 +133,7 @@ class QueueTests(unittest.TestCase):
             ("", "lone-session", "lone-session", (), records.UnstaffedSession("lone-session")),
             ("", "", "nate (plain shell)", (), records.PlainShellAsker()),
         )
-        words = "natemerge can bump at will"
+        words = "nate asked: bump this run."
         for claude, codex, name, members, asker in cases:
             actor = claude or codex or "user"
             with (self.subTest(actor=actor),
