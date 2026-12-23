@@ -9004,7 +9004,10 @@ function bindLinkedChange(card,view){
     setCardSubmitting(form,true);
    },
    confirmedSave:result=>{
-    refresh=saved=true;
+    refresh=true;
+    saved=result.applied!==false;
+    // A fresh card shows the saved verdict and accepts a new one.
+    if(!saved){pendingChangeVerdicts.delete(key);undoAll();}
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
    saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
@@ -10865,9 +10868,10 @@ function bindFeedbackForm(form,view=tableView){
      throw new Error(result.reason || 'The server has not confirmed the priority save.');
     return result;
    };
-   const readSavedItem=async()=>{
-    const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper'),
-     'park-request':attempt.request});
+   // Without the receipt, the reply also carries the detail of a Closed item.
+   const readSavedItem=async({receipt=true}={})=>{
+    const query=new URLSearchParams({'item-state':data.get('id'),keeper:data.get('keeper')});
+    if(receipt) query.set('park-request',attempt.request);
     try{
      const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
      if(response.ok) return await response.json();
@@ -10888,7 +10892,7 @@ function bindFeedbackForm(form,view=tableView){
     if(result?.applied===false){
      notApplied=true;
      delete item.dataset.undoPending;
-     const current=await readSavedItem();
+     const current=await readSavedItem({receipt:false});
      if(!latestRequest()) return;
      stale=!currentRequest();
      clearConfirmedDraft();
@@ -11193,13 +11197,14 @@ function bindFeedbackForm(form,view=tableView){
      await view.rowSettled(item);
     if(pendingRepairDelivery) void followRepairDelivery(pendingRepairDelivery);
     saving--;pageRefresh.changed();
-    if(hadFocus){
+    if(hadFocus || (notApplied && focus)){
      document.removeEventListener('focusin',trackFocus);
      if(!stale && listOwnsFocus()){
       if(item.hidden && (!focusChoice || recordDetails(item).contains(focusChoice))) focusAfterQuestion(item);
       else if(!item.hidden && (!focusChoice?.isConnected || focusChoice===submitter) &&
        (document.activeElement===document.body || document.activeElement===submitter)){
-       const target=!saved && submitter?.matches(':enabled') ? submitter : item.querySelector('.list-toggle');
+       const again=notApplied ? recordDetails(item).querySelector('[data-feedback-form] button[value="'+CSS.escape(action)+'"]') : submitter;
+       const target=(!saved || notApplied) && again?.matches(':enabled') ? again : item.querySelector('.list-toggle');
        target.focus({preventScroll:true});
       }
      }

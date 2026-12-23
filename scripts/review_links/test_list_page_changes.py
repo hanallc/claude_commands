@@ -115,11 +115,11 @@ class ListPageTests(ListPageFixture):
  };
  const save=()=>form().querySelector('button[type="submit"]').click();
  save();
- await ready(()=>kept(),'the kept title edit');
+ await ready(()=>kept() && form().hidden,'the kept title edit');
  check(kept().includes('Your Edit title at') && kept().includes('The title changed.'),
        'The item says that the title edit was not applied, and why.');
  check(kept().includes('Keep my title draft'),'The item keeps the words of the title edit.');
- check(dialog.open && form().hidden,'The dialog stays open and the editor closes.');
+ check(dialog.open,'The dialog stays open after the editor closes.');
  check(reads===1 && title()==='Read the new title' && dialog.querySelector('h2').textContent.endsWith(title()),
        'One refresh applies the current title to the row and dialog.');
 """)
