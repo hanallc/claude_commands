@@ -186,6 +186,8 @@ Its `conf_value` uses shell builtins for valid integer and text settings and cal
 
 `/tune` saves one user-approved setting through `scripts/lib/tune.py`.
 It validates the requested value and preserves the line's comments and spacing.
+In a file with sections, `<section>.<key>` selects the row. The key alone selects it only when one section has the key.
+`conf.full_name` gives the one name that the live writes, the waiting list, the save orders and the commit use.
 Tune accepts a hex value such as `#af875f`.
 It refuses a `#` after whitespace and refuses outer whitespace.
 `scripts/lib/live_settings.py` writes the value live on natedev before any Git step.
