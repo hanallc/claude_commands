@@ -9609,7 +9609,8 @@ class StopResumeTests(unittest.TestCase):
         times = member.step_times
         inside = (step.DIRECTOR_RELEASE, step.PROGRESS_LOCK_WAIT, step.PROGRESS_FILE_LOCK_WAIT,
                   step.PROGRESS_PUBLISH, step.PROMPT_RETIRE, step.RESUME_SETUP, step.REBOOT_LOCK_WAIT,
-                  step.SHUTDOWN_CONFIG_READ, step.RESUME_ROW_LOCK_WAIT, step.PANE_READ, step.REGISTRY_READ,
+                  step.SHUTDOWN_CONFIG_READ, step.RESUME_CLAIM_LOCK_WAIT, step.RESUME_RESERVE,
+                  step.RESUME_ROW_LOCK_WAIT, step.PANE_READ, step.REGISTRY_READ,
                   step.CONVERSATION_PLACE, step.LAUNCH_SELECTION, step.RETITLE, step.WORKER_RECOVERY,
                   step.OPENING_BUILD, step.COMMAND_BUILD, step.CODE_MODE, step.TRANSCRIPT_OFFSETS, step.PANE_PROOF)
         for key in (step.RESUME_SETUP, step.COMMAND_BUILD, step.PANE_PROOF):
