@@ -97,6 +97,7 @@ if __name__ == "__main__" and _director_command(sys.argv[1:]):
     raise SystemExit(_run_director_command(sys.argv[1:]))
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -104,7 +105,7 @@ import shlex
 import signal
 import subprocess
 import time
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from threading import Thread
 from contextvars import copy_context
 from dataclasses import dataclass, replace
@@ -4191,17 +4192,58 @@ def unit_workspace_use(folder: Path, names: tuple[build_folders.PublicationName,
     return ""
 
 
+def hold_retired_output_lock(output: Path, held: ExitStack) -> tuple[frozenset[str], Callable[[], None]]:
+    from scripts.lib import build_folder_lock, session_move
+
+    root = build_folders.build_root()
+    name = output.name + ".lock"
+    try:
+        directory = held.enter_context(build_folder_lock.open_folder_parent(output, root, create=False))
+        inode = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return frozenset(), lambda: None
+    if inode.st_nlink != 1 or not build_folder_lock.is_marked_lock(name, directory, inode):
+        return frozenset(), lambda: None
+
+    changed = session_move.UnexpectedEntry("the build folder lock changed")
+    descriptor = held.enter_context(build_folder_lock.hold_named_lock(
+        output, root, mode=fcntl.LOCK_EX, create=False,
+        busy=BlockingIOError("another process holds the build folder lock"), changed=changed))
+    if descriptor is None:
+        raise changed
+
+    def check_lock() -> None:
+        inode = os.fstat(descriptor)
+        if not (build_folder_lock.parent_current(output, directory)
+                and build_folder_lock.lock_current(output, directory, descriptor)
+                and inode.st_nlink == 1
+                and build_folder_lock.is_marked_lock(name, directory, inode)):
+            raise changed
+
+    return frozenset({name}), check_lock
+
+
 def remove_test_unit_folders(folders: tuple[Path, ...], *, kind: Literal["output", "workspace"]) -> None:
     from scripts.lib import session_move
 
     names = build_folders.publication_names(folders)
-    with build_folders.hold_publication_names(names):
+    with build_folders.hold_publication_names(names), ExitStack() as held:
+        allowed: frozenset[str] = frozenset()
+        before_remove: Callable[[], None] = lambda: None
+        if kind == "output":
+            try:
+                allowed, before_remove = hold_retired_output_lock(folders[0], held)
+            except (BlockingIOError, session_move.UnexpectedEntry) as error:
+                report_kept_folder(folders[0], error)
+                return
         for folder in folders:
             try:
                 reason = (build_folders.staff_home_output_use(folder, build_folders.build_root())
                           if kind == "output" else unit_workspace_use(folder, names))
                 if not reason:
-                    session_move.remove_retired_folder(folder.parent, folder.name, allowed=frozenset())
+                    session_move.remove_retired_folder(
+                        folder.parent, folder.name, allowed=allowed if folder == folders[0].parent else frozenset(),
+                        before_remove=before_remove)
                     continue
             except session_move.UnexpectedEntry as error:
                 reason = error

@@ -62,7 +62,7 @@ Each new event starts from its source. The existing service and sample provide r
 
 ## Repeat and clear rules
 
-1. **Launch.** Save one line per cause in `aws-launch-problems.json`.
+1. **Launch.** Save one line per cause in `aws-launch-causes.json`.
    Merge old lines by cause once. Set the replay cutoff to the time of that change.
    Send one notice on the next occurrence with alert 70 on if the cause has no notice.
    Count repeats without another notice. Accept a unique key prefix for `mark` and `clear`.

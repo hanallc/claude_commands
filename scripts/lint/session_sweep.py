@@ -19,6 +19,7 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    A cache exemption stops at a repository root. Git metadata directories ignore cache exemptions.
    A bad tag keeps the folder. A Git ignored file also keeps the folder outside a valid cache.
    An unreadable folder stays.
+8. No repository outside the folder uses its Git objects. A borrower check that cannot read each candidate keeps the folder.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
 A clone is a folder one to removal_guard.SESSION_CLONE_DEPTH levels down that holds .git and Cargo.toml.
@@ -359,7 +360,8 @@ def ended_folder(folder: Path, owners: SessionOwners, uses: tmp_sweep.ProcessUse
         return reason.value
     if use := finished_output.path_use(uses, folder):
         return f"{SessionKeepReason.IN_USE.value} ({use})"
-    return ended_folder_contents(folder)
+    size = ended_folder_contents(folder)
+    return scratch.borrower_reason(folder) or size if isinstance(size, int) else size
 
 
 def old_target(row: SessionTarget, cutoff: float, use: str) -> str | int:
@@ -431,6 +433,8 @@ def remove_ended_folder(folder: Path, cutoff: float) -> Removed | str:
         size = ended_folder_contents(folder)
         if isinstance(size, str):
             return size
+        if reason := scratch.borrower_reason(folder):
+            return reason
         with guard.check_session(folder, removal_guard.SessionForm.FOLDER) as checked:
             removal_guard.remove_session_folder(checked)
     return Removed(size)

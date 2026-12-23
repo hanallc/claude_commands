@@ -599,13 +599,20 @@ If the names and the phone footer exceed the push limit, the message gives a com
 The group and target identify the phone push for repeat suppression.
 For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
-A standalone resume failure uses a keyed `shutdown.restart_failed` push.
-Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
+No automatic start uses an account with 0% of its weekly usage left and no paid credits.
+The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
+An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
+A standalone resume failure uses a keyed `accounts.restart_failed` push.
+If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
+Standalone failures, watchdog recovery, and manual retries share one active failure ID per session, on each account.
+One outage of a session sends one phone message, whatever the number of starts.
 The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
 The watchdog keeps the ID when it removes the outage.
 The watchdog keeps one notice per failure ID while the outage stays open.
 If recovery finishes and the unit stays down, the watchdog attempts each pending notice and keeps any failed delivery pending.
 The launch observer checks the same process at its `shutdown.stay_seconds` deadline and closes only the ID it captured.
+A standalone start keeps the ID until its early-exit window ends.
+If the account has 0% left at that deadline, the ID stays active until the reset of the account.
 The move check observes the process for `stay_seconds` from the start of the move check.
 If the process exits early, the ID stays active. If the process start time is unavailable, the check measures the stay from observation.
 A failure after a confirmed stay gets a new ID and can send within the previous alert's repeat window.
@@ -663,13 +670,18 @@ Test units, showrunners, workers, pauses, exits, restarts and renames produce no
 Retirement removes folders only for a test unit when it keeps no work.
 The journal saves the verified build output path before checkout removal.
 After retirement clears the staff receipt, it checks the path again.
-It removes the empty output folder and then its empty parent.
+Retirement takes the build folder lock without a wait if the lock file has the build lock mark.
+Before each removal, retirement checks the parent, the lock file, its link count, and its mark.
+If another process holds the lock or the first check fails, retirement keeps both folders and reports the reason.
+Otherwise, retirement removes the empty output folder.
+If the second check fails, retirement keeps the parent and reports the reason.
+It removes the parent if the parent is empty or contains only the free, marked lock file with one link.
 If retirement cannot verify the output, it reports the reason and keeps the output.
 
 Retirement also checks the checkout parent, even without a verified output.
 It removes the empty parent only if it matches the workspace folder for the production repository and unit name.
 If retirement cannot read the repository name, it reports the reason and keeps the folder.
-Retirement keeps and reports folders with files, active staff homes, open retirement claims, or unresolved publications or unit moves.
+Retirement keeps and reports folders with other files, active staff homes, open retirement claims, or unresolved publications or unit moves.
 If removal fails, the journal stays.
 Run `agents retire STAFF_ID` again to finish the removal.
 Live units keep their build and workspace folders.

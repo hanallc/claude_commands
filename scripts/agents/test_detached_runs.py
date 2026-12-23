@@ -3696,7 +3696,7 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
             self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
         repeated, = send.read_queue(queue)
-        self.assertEqual(repeated["kept_id"], first["kept_id"])
+        self.assertEqual(send.required_kept_id(repeated), send.required_kept_id(first))
         self.assertEqual(send.deliver_kept(self.worker_id), 0)
         self.assertEqual(len(self.sent), 1)
 
@@ -4241,6 +4241,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
     interrupt_after_input: bool = False
     defer_transcript: bool = False
     pending_transcripts: list[tuple[Path, str]] = []
+    real_request: staticmethod[[staff.StaffId], bool] = staticmethod(review_hold.request_kept_delivery)
+    real_start: staticmethod[[staff.StaffId], bool] = staticmethod(review_hold.start_kept_delivery)
 
     @override
     def setUp(self) -> None:
@@ -4299,8 +4301,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         _ = self.enterContext(patch.object(self.fixture.world, "run", input_line))
         _ = self.enterContext(patch.object(send, "STATE", self.fixture.root / "messages"))
-        self.real_request = review_hold.request_kept_delivery
-        self.real_start = review_hold.start_kept_delivery
         _ = self.enterContext(patch.object(review_hold, "request_kept_delivery", side_effect=send.deliver_kept))
         _ = self.enterContext(patch.object(review_hold, "start_kept_delivery"))
         self.transport = self.enterContext(contextlib.ExitStack())
@@ -4790,11 +4790,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
                       patch.object(review_hold, "release_inbox", return_value=inbox),
                       process_stop.run_file_lock(path, inbox / "owner") as held):
                     self.assertTrue(held)
-                    request, _ = review_hold.release_request(review_hold.kept_command(director))
-                    request.mkdir()
+                    request_folder, _ = review_hold.release_request(review_hold.kept_command(director))
+                    request_folder.mkdir()
                     with self.assertRaises(staff.StaffUnreadable):
                         send.deliver_kept(row.id)
-                    request.rmdir()
+                    request_folder.rmdir()
                     self.assertFalse(send.take_kept_request(director))
                     with self.assertRaises(staff.StaffUnreadable):
                         send.deliver_kept(row.id)

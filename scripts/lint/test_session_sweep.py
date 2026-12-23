@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import final, override
 from unittest import mock
 
-from scripts.lib import cargo_output, finished_output, removal_guard, scratch
+from scripts.lib import cargo_output, finished_output, removal_guard, scratch, session_folder
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
@@ -257,6 +257,8 @@ class EndedFolderTests(unittest.TestCase):
         self.folder.mkdir()
         self.cutoff = time.time()
         _ = self.enterContext(mock.patch.object(session_sweep.SessionOwners, "keep", return_value=None))
+        self.enterContext(mock.patch.dict(os.environ, {
+            session_folder.ROOT_ENV: str(self.root), session_folder.FORMER_ROOT_ENV: str(self.root / "former")}))
 
     def write(self, name: str, text: str = CANARY) -> Path:
         path = self.folder / name
@@ -299,6 +301,16 @@ class EndedFolderTests(unittest.TestCase):
         self.saved_repo()
         path = self.write("ignored")
         self.assert_kept(REASON.LOOSE_FILE, path)
+
+    def test_folder_stays_while_another_session_folder_borrows_its_objects(self) -> None:
+        self.saved_repo()
+        borrower = self.root / "other/deep/clone"
+        borrower.parent.mkdir(parents=True)
+        self.git("clone", "--shared", "-q", str(self.folder), str(borrower))
+        reason = f"borrowed: {borrower} still uses its git objects"
+        self.assertEqual(self.ended(), reason)
+        self.assertEqual(self.remove(), reason)
+        self.assertTrue((self.folder / "tracked").is_file())
 
     def test_removal_keeps_the_target_of_a_link_outside_the_folder(self) -> None:
         outside = self.root / "keep.txt"

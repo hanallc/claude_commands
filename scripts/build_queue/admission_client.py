@@ -1784,7 +1784,7 @@ def _silence_notice(last_valid: float) -> None:
     print(f"admission service not answering since {since}", file=sys.stderr)
 
 
-def _mutation(request: wire.ReleaseRequest | wire.WidthRequest | wire.PrioritySetRequest | wire.PriorityClearRequest | wire.TokenWaitRequest,
+def _mutation(request: wire.ReleaseRequest | wire.WidthRequest | wire.TokenWaitRequest,
               configuration: records.MemoryConfig | wire.CleanupTiming | ReadConfigurationAtUse = READ_CONFIGURATION_AT_USE) -> wire.Ok | wire.Refused:
     return cast(wire.Ok | wire.Refused, _call(request, lambda waiting: None, configuration=configuration))
 
@@ -1934,15 +1934,6 @@ def _print_machine_permission(member: str, machine: str, until: str, words: str)
     print(f"Allowed: the next run of {answer.member} goes to {answer.machine}. "
           + f"The permission ends at {ends} if no run uses it.")
     return 0
-
-
-def priority_set(unit: str, why: str | wire.WordsNotGiven, actor: str) -> wire.Ok | wire.Refused:
-    return _mutation(wire.PrioritySetRequest(uuid.uuid4().hex, unit, why, actor))
-
-
-def priority_clear(actor: str, unit: str = "",
-                   why: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN) -> wire.Ok | wire.Refused:
-    return _mutation(wire.PriorityClearRequest(uuid.uuid4().hex, actor, unit, why))
 
 
 def token_wait(reservation: str, configuration: records.MemoryConfig | wire.CleanupTiming) -> wire.Ok | wire.Refused:
@@ -2630,10 +2621,9 @@ def saved_cleanup_timing() -> wire.CleanupTiming:
 class ClientArguments(argparse.Namespace):
     command: str = ""
     session_id: str = ""
+    words: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN
     reservation: str = ""
     value: int = 0
-    words: str | wire.WordsNotGiven = wire.WORDS_NOT_GIVEN
-    unit: str = ""
     member: str = ""
     machine: str = ""
     until: str = ""
@@ -3003,12 +2993,8 @@ def main(argv: list[str] | None = None) -> int:
         _ = mutation.add_argument("reservation")
         if name != "token-wait":
             _ = mutation.add_argument("value", type=int)
-    priority_parser = subcommands.add_parser("priority-set")
-    _ = priority_parser.add_argument("unit")
-    clear_parser = subcommands.add_parser("priority-clear")
     reload_parser = subcommands.add_parser("reload", help="reload the service in place (a producer or a showrunner)")
-    for words_parser in (priority_parser, clear_parser, reload_parser):
-        _ = words_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
+    _ = reload_parser.add_argument("--words", default=wire.WORDS_NOT_GIVEN, help="the user's words")
     allow_parser = subcommands.add_parser(
         "allow-machine", help="a producer pins the next run of one staff member to one machine (List 2602)")
     _ = allow_parser.add_argument("member", help="the staff member whose next run goes to the machine: a staff id, a current session id or one exact name")
@@ -3079,15 +3065,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "allow-machine":
             return _print_machine_permission(args.member, args.machine, args.until,
                                              "" if isinstance(args.words, wire.WordsNotGiven) else args.words)
-        def command_actor() -> str:
-            from scripts.build_queue import admission_records as records
-            return records.queue_command_actor()
 
         result = (view() if args.command == "view" else explain() if args.command == "explain" else
                   mine(args.session_id) if args.command == "mine" else width(args.reservation, args.value)
-                  if args.command == "width" else token_wait(args.reservation, saved_cleanup_timing()) if args.command == "token-wait" else
-                  priority_set(args.unit, args.words, command_actor()) if args.command == "priority-set" else
-                  priority_clear(command_actor(), why=args.words))
+                  if args.command == "width" else token_wait(args.reservation, saved_cleanup_timing()))
         if isinstance(result, wire.Refused):
             return 2
         print(wire.encode_record(result))

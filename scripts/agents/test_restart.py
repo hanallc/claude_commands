@@ -6097,7 +6097,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
               patch.object(stop_resume, "monotonic", side_effect=lambda: elapsed)):
             self.assertTrue(stop_resume.send_restart_failure(identity, notice))
             self.assertEqual(restart.start_row(row, staff.StaffSnapshot(self.rows), herdr.Herdr("agents")), "w1:p0")
-            self.assertTrue(stop_resume.restart_failure_recorded(identity, "claude2"))
+            self.assertTrue(stop_resume.restart_failure_recorded(identity))
             detach.assert_called_once()
             args = cast(list[str], detach.call_args.args[0])
             with patch.object(time, "sleep", side_effect=advance):

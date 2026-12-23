@@ -4570,6 +4570,34 @@ class WorkerCommandTests(unittest.TestCase):
     def test_stopped_run_restores_the_worker_after_park_close(self) -> None:
         self.check_stopped_parked_worker(prior_done=False, close_pending=True)
 
+    def test_run_result_does_not_start_a_parked_worker_on_an_account_without_quota(self) -> None:
+        self.agent.finish_after = 1
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        path, _ = self.detached_record(row, row.name)
+        with pane_fixtures.live_detached_run(self.run_dir, row):
+            record = worker_lifecycle.read_json_object(path)
+            record.update(pane_dispatch_id=str(worker_panes.worker_pass(row, self.run_dir)["instance_id"]))
+            atomic_file.write_text_atomic(path, json.dumps(record))
+            self.agent.complete(pane)
+            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+        self.assertNotIn(pane, self.fixture.world.locations)
+        parent = self.fixture.parent.id
+        empty = accounts.ExhaustedAccount("codex2", datetime.now(timezone.utc) + timedelta(days=2))
+        request = worker.ParkedRestoreRequest(frozenset({row.id}), worker_panes.ConfiguredWorkerAccount.CURRENT,
+                                              {}, herdr.CodexLaunchRead.CURRENT)
+        with (worker_panes.worker_lock(parent, staff.WorkerName.parse(row.name)) as hold,
+              patch.object(accounts, "exhausted_start_account", return_value=empty) as read,
+              patch.object(worker_panes, "start_or_resume", side_effect=RuntimeError("started")) as start):
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            self.assertEqual(worker.restore_parked_worker(row, parent, hold), empty.reason)
+            self.assertEqual(read.call_args.kwargs, {"worker_family": "codex"})
+            start.assert_not_called()
+            # A restore command starts the worker on the account that it names.
+            with self.assertRaisesRegex(RuntimeError, "started"):
+                _ = worker.restore_parked_worker(row, parent, hold, request=request)
+
     def test_park_retry_accepts_a_closed_worker_from_before_terminal_ids(self) -> None:
         row, pane, park = self.worker_ready_to_park()
         launch = progress_history.ParkedWorkerLaunch(str(row.current_session), "codex", "fixture-model", "", "", "", "")
