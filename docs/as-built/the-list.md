@@ -452,16 +452,15 @@ Another start returns the same item.
 
 The List folder holds `.workflow-scan.json`.
 It records the Scheduled item number, first date, daily counts, affected items, Bug numbers, question, removal Task and end status.
-Without this file, the scheduler handles each item as usual.
-If the file is unreadable, the job identifies the scan by its original title and log source.
-It reports the file path and error on standard error and leaves the scan due.
-Other Scheduled items still run.
-For the scan item, the scheduler calls `workflow_scan_job.run_due` before it takes the List write lock.
+The scheduler identifies the scan item by the source and title of its first log entry and by its repeat.
+It loads the scan code only for this item, after all other Scheduled items and reminders, and holds no List lock.
+A fault of the scan code or of the file goes to standard error. The scan stays due, and other Scheduled items still run.
+If nate removes the repeat, the item becomes an ordinary Scheduled item and starts one time for its owner.
 The job takes its own lock and sends no start notice.
-`workflow_scan.time_limit` in `config/the_list.conf` allows 15 seconds for the whole job, including writes.
+`workflow_scan.limit_seconds` in `config/the_list.conf` allows 15 seconds for the whole job, including writes.
 An earlier scheduler deadline takes priority.
 If a lock is busy or time expires, the run stays due.
-The job can interrupt the scan but lets a write finish.
+The job checks the time before each record and each write. It uses no signal.
 An interrupted scan saves no result.
 
 The job saves the scan result before it files items.
@@ -472,14 +471,14 @@ The job resumes a saved result only for the same run number and day.
 It settles all due dates through the scan date without counting missed days as clean.
 It restores one run to the series allowance for each run it settles.
 
-`workflow_scan.owner` in `config/the_list.conf` names simone as the owner of the scan, its Bugs and the removal Task.
+`workflow_scan.owner` in `config/the_list.conf` holds the staff ID of the owner of the scan, its Bugs and the removal Task.
 Each cause gets one Bug with the affected item numbers.
 The job adds new numbers to the Bug log.
 If the cause returns after closure, the job reopens the same Bug.
 The job records each completed cause so a retry skips it.
-If a Bug read or write fails, the job reports the error and continues with other causes and the end decision.
-The next scan retries the cause if it persists.
-If settlement fails, a retry of the same run also retries the failed cause.
+If a Bug read or write fails, the job reports the error and continues with other causes.
+The run stays due, without an end decision, until each cause has its Bug.
+A new day or a new run keeps the item numbers of each cause that has no Bug yet.
 
 `scripts/production/workflow_scan.py` reads the numbered List records of one keeper.
 `scan(keeper)` takes no List lock and writes no files.

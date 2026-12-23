@@ -4,10 +4,12 @@ from __future__ import annotations
 import fcntl
 import io
 import os
+import sys
 import time
 import unittest
 from contextlib import redirect_stderr
 from datetime import datetime, timedelta
+from pathlib import Path
 from threading import Timer
 from typing import override
 from unittest.mock import patch
@@ -17,6 +19,7 @@ from scripts.lib import conf, file_lock, operation_deadline
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, list_records as r, list_settings, test_the_list, the_list, workflow_scan
 from scripts.production import update_registration, workflow_scan_job as job
+from scripts.production.issues import source_paths
 from scripts.production.list_records import ItemState, ItemType
 from scripts.production.scan_days import DayResult
 from scripts.production.staff_rows_test_support import RUNNER
@@ -41,8 +44,8 @@ class WorkflowScanJobTests(unittest.TestCase):
         config = self.fixture.list_config
         defaults = conf.repository_root() / "config"
         with config.open("a") as settings:
-            _ = settings.write(f"workflow_scan.owner={RUNNER.name}\n")
-            for key, value in (("clean_days", 14), ("question_after_days", 30), ("time_limit", 15)):
+            _ = settings.write(f"workflow_scan.owner={RUNNER.id}\n")
+            for key, value in (("clean_days", 14), ("question_after_days", 30), ("limit_seconds", 15)):
                 _ = settings.write(f"# whole: 1..\nworkflow_scan.{key}={value}\n")
         _ = config.with_name("workflow.conf").write_text((defaults / "workflow.conf").read_text())
         list_settings.write_model(r.folder(KEEPER), list_settings.Model.NEW)
@@ -200,7 +203,7 @@ class WorkflowScanJobTests(unittest.TestCase):
         store.write(identity, {**fields, "marks": '["Unknown"]'}, body)
         with patch.object(workflow_scan, "scan", return_value=findings), redirect_stderr(io.StringIO()) as errors:
             self.fire(4)
-        self.check_settled(4)
+        self.assertEqual(self.next_start(), START + timedelta(days=4))
         self.assertIn(identity, errors.getvalue())
         store.write(identity, fields, body)
         bugs = self.state().bugs
@@ -262,23 +265,86 @@ class WorkflowScanJobTests(unittest.TestCase):
         self.fire(2)
         self.check_settled(2)
 
+    def test_a_fault_of_the_scan_code_stops_no_other_item(self) -> None:
+        scan = job.start(KEEPER)
+        assert isinstance(scan, r.ListItem)
+        for model in (list_settings.Model.OLD, list_settings.Model.NEW):
+            with (self.subTest(model=model), patch.dict(sys.modules, {job.__name__: None}),
+                  redirect_stderr(io.StringIO()) as errors):
+                list_settings.write_model(r.folder(KEEPER), list_settings.Model.NEW)
+                ordinary = self.ordinary(0)
+                list_settings.write_model(r.folder(KEEPER), model)
+                self.fire(0)
+                self.check_notices(ordinary)
+                self.assertEqual("ModuleNotFoundError" in errors.getvalue(), model is list_settings.Model.NEW)
+                self.assertEqual(self.next_start(), START)
+
+    def test_a_run_stays_due_until_each_cause_has_its_bug(self) -> None:
+        _ = self.legacy_task()
+        _ = job.start(KEEPER)
+        with patch.object(the_list, "add", side_effect=OSError("No write.")), redirect_stderr(io.StringIO()) as errors:
+            self.fire(0)
+        self.assertIn("No write.", errors.getvalue())
+        self.assertEqual(self.next_start(), START)
+        self.fire(0)
+        self.check_settled(0)
+        self.assertEqual(self.numbers(ItemType.BUG), {self.state().bugs[CAUSE]})
+
+    def test_a_new_day_keeps_the_findings_without_a_bug(self) -> None:
+        first = self.legacy_task()
+        _ = job.start(KEEPER)
+        with patch.object(the_list, "add", side_effect=OSError("No write.")), redirect_stderr(io.StringIO()):
+            self.fire(0)
+        _ = the_list.close(KEEPER, first.id, "Complete.", source="nate")
+        self.fire(1)
+        self.check_settled(1)
+        self.assertEqual([day.findings for day in self.state().days], [1, 0])
+        self.assertIn(first.id, r.load(KEEPER, f"L{self.state().bugs[CAUSE]}").description)
+
+    def test_a_wrong_number_in_the_state_claims_no_other_item(self) -> None:
+        scan = job.start(KEEPER)
+        assert isinstance(scan, r.ListItem)
+        ordinary = self.ordinary(0)
+        state = self.state()
+        state.scheduled = ordinary.number
+        state.save(r.folder(KEEPER))
+        with redirect_stderr(io.StringIO()) as errors:
+            self.fire(0)
+        self.check_notices(ordinary)
+        self.assertIn(f"does not name {scan.id}", errors.getvalue())
+        self.assertEqual(r.load(KEEPER, scan.id), scan)
+
+    def test_a_scan_item_without_a_repeat_starts_once_for_its_owner(self) -> None:
+        scan = job.start(KEEPER)
+        assert isinstance(scan, r.ListItem)
+        code, output, errors = self.fixture.command("update", "--id", scan.id, "--source", "nate", "--scope", "all",
+                                                    "--repeat", "")
+        self.assertEqual(code, 0, output + errors)
+        self.assertIsInstance(r.load(KEEPER, scan.id).schedule, r.ScheduledRun)
+        self.fire(0)
+        self.check_notices(scan)
+        self.fire(0)
+        self.assertEqual(self.sent, [])
+        saved = r.load(KEEPER, scan.id)
+        self.assertEqual((saved.state, len(saved.run_deliveries)), (ItemState.WORKING, 1))
+
     def test_timeout_leaves_the_run_due(self) -> None:
         config = self.fixture.list_config
-        _ = config.write_text(config.read_text().replace("workflow_scan.time_limit=15", "workflow_scan.time_limit=1"))
+        _ = config.write_text(config.read_text().replace("workflow_scan.limit_seconds=15", "workflow_scan.limit_seconds=1"))
 
-        def timeout(keeper: str) -> None:
-            self.assertEqual(keeper, KEEPER)
+        def slow(folder: Path, pattern: str, *, sources: list[Path]) -> list[Path]:
+            self.check_notices(ordinary)
             with file_lock.exclusive(r.item_store(KEEPER).lock_path(), wait=False) as lock:
                 self.assertIs(lock, file_lock.LockResult.ACQUIRED)
             self.assertLessEqual(operation_deadline.remaining(), 1)
-            time.sleep(1.5)
-            self.fail("The timer did not interrupt the scan.")
+            time.sleep(1.1)
+            return source_paths(folder, pattern, sources=sources)
 
         _ = job.start(KEEPER)
         ordinary = self.ordinary(0)
-        with patch.object(workflow_scan, "scan", side_effect=timeout):
+        with patch.object(workflow_scan, "source_paths", side_effect=slow) as paths:
             self.fire(0)
-        self.check_notices(ordinary)
+        paths.assert_called_once()
         self.assertEqual(self.state().days, ())
         self.assertEqual(self.next_start(), START)
         self.fire(0)

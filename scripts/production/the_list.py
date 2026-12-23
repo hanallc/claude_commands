@@ -26,7 +26,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from contextvars import ContextVar
 from dataclasses import dataclass, fields as data_fields, replace
 from datetime import UTC, date, datetime, time, timedelta, tzinfo
-from enum import Enum, StrEnum
+from enum import Enum, StrEnum, auto
 from functools import cache, cached_property, lru_cache, partial
 from importlib import import_module
 from pathlib import Path
@@ -6531,18 +6531,42 @@ def _deliver_scheduled_notice(store: record_store.NumberedRecords, identity: str
     return False
 
 
+WORKFLOW_SCAN_SOURCE = "Workflow scan"
+WORKFLOW_SCAN_TITLE = "Check List items against the workflow rules"
+
+
+class FiringResult(Enum):
+    COMPLETE = auto()
+    DEFERRED = auto()
+    WORKFLOW_SCAN = auto()
+
+
+def _is_workflow_scan(item: ListItem) -> bool:
+    """Read the first log entry. Without a repeat, the item is an ordinary Scheduled item."""
+    return isinstance(item.schedule, ScheduledSeries) and any(
+        entry.source == WORKFLOW_SCAN_SOURCE and isinstance(entry.what, FieldChange)
+        and entry.what.fields.get("title") == WORKFLOW_SCAN_TITLE for entry in item.log[:1])
+
+
+def _run_workflow_scan(keeper: staff.StaffId, identity: str) -> None:
+    """Report each fault of the scan. The run stays due."""
+    try:
+        run_due = cast(Callable[[staff.StaffId, str, datetime], None],
+                       import_module("scripts.production.workflow_scan_job").run_due)
+        run_due(keeper, identity, now())
+    except Exception as error:
+        print(f"the_list: {identity}: {type(error).__name__}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+
+
 def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, moment: datetime,
-                         normal_window: timedelta) -> bool:
-    """Return whether the item has notices deferred by a deadline."""
-    run_scan = cast(Callable[[staff.StaffId, str, datetime], bool],
-                    import_module("scripts.production.workflow_scan_job").run_due)
-    if run_scan(store.owner, identity, moment):
-        return False
+                         normal_window: timedelta) -> FiringResult:
     with exclusive(store.lock_path(), wait=False) as lock:
         if lock is LockResult.BUSY:
-            return False
+            return FiringResult.COMPLETE
         item = list_records.load(store.owner, identity)
         model = list_settings.read_model(store.folder())
+        if _is_workflow_scan(item):
+            return FiringResult.COMPLETE if model is list_settings.Model.OLD else FiringResult.WORKFLOW_SCAN
         prepared = _prepare_scheduled_runs(item, moment, normal_window, model)
         if prepared != item:
             _save(store, prepared)
@@ -6559,7 +6583,7 @@ def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, mom
         except (OSError, ValueError, ListError, staff.StaffRefused, subprocess.SubprocessError) as error:
             print(f"the_list: {identity}: {' '.join(str(error).splitlines())}", file=sys.stderr)
     if not any(notice.needs_check() for run in prepared.run_deliveries for notice in run.notices):
-        return False
+        return FiringResult.COMPLETE
     wait = _confirmation_wait()
     attempted = deferred = False
     try:
@@ -6577,8 +6601,8 @@ def _fire_scheduled_item(store: record_store.NumberedRecords, identity: str, mom
                         deferred = True
                     attempted = attempted or notice.state is NoticeState.READY
     except TimeoutError:
-        return True
-    return deferred
+        return FiringResult.DEFERRED
+    return FiringResult.DEFERRED if deferred else FiringResult.COMPLETE
 
 
 def fire_scheduled(interval: timedelta) -> None:
@@ -6619,6 +6643,7 @@ def fire_scheduled(interval: timedelta) -> None:
         last_inspected = previous
         resume_after = previous
         deferred_after = ""
+        workflow_scan = ""
         for index, path in enumerate(ordered):
             try:
                 operation_deadline.check()
@@ -6633,7 +6658,10 @@ def fire_scheduled(interval: timedelta) -> None:
                     fields = record_store.read_header(path, keys=_SCHEDULED_CHECK_FIELDS)
                     moment = now()
                     due = _schedule_due(fields, moment, lambda name: store.field(path.stem, name))
-                if due and _fire_scheduled_item(store, path.stem, moment, 2 * interval) and index and not deferred_after:
+                result = _fire_scheduled_item(store, path.stem, moment, 2 * interval) if due else FiringResult.COMPLETE
+                if result is FiringResult.WORKFLOW_SCAN:
+                    workflow_scan = path.stem
+                if result is FiringResult.DEFERRED and index and not deferred_after:
                     deferred_after = ordered[index - 1].name
             except TimeoutError:
                 resume_after = last_inspected
@@ -6650,6 +6678,9 @@ def fire_scheduled(interval: timedelta) -> None:
             members = staff.snapshot()
             remind_unanswered_questions(store, members)
             remind_late_producers(store, members, now())
+        if workflow_scan:
+            # The scan comes last so that it cannot delay another item.
+            _run_workflow_scan(keeper, workflow_scan)
 
 
 def remind_late_producers(store: record_store.NumberedRecords, members: staff.StaffSnapshot, moment: datetime) -> None:

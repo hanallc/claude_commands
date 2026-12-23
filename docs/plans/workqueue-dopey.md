@@ -198,7 +198,7 @@ The work is on branch `dopey-p3` in `/home/natepiano/worktrees/claude/dopey/p3` 
 **Files:**
 - `scripts/production/workflow_scan_job.py` — the job, its words and its state file
 - `scripts/production/the_list.py` — the one call
-- `config/the_list.conf` — `workflow_scan.owner=simone`, `workflow_scan.time_limit=15`
+- `config/the_list.conf` — `workflow_scan.owner` (a staff ID), `workflow_scan.limit_seconds=15`
 
 **Binds later work:** only the cutover (step 31) runs `start` on the real List. The merge waits for step 23B on main, and the affected gate runs on the join with main. After step 37 the owner changes on the word of morty.
 
