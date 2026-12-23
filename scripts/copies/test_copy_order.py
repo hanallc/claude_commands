@@ -31,6 +31,12 @@ from scripts.production.staff_test_support import fixture_member
 
 
 class CopyOrderTests(CopyOrderFixture):
+    def test_cargo_in_a_copy_uses_one_link_in_a_fifo_pool(self) -> None:
+        process = self.start_shell_cargo(self.root / "no-bus", shell=False)
+        self.assertEqual(Path(self.next_step(process)["cwd"]), self.copy_root / "origin/copy-order/1")
+        self.finish_step(process)
+        self.finish(process)
+
     def test_shell_cargo_admits_in_its_leased_copy_and_runs_the_app(self) -> None:
         self.queue.hold_starts()
         runtime = self.queue.socket_dir

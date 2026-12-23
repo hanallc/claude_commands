@@ -19,6 +19,7 @@ from unittest import mock
 from scripts.lib import build_folders, finished_output, removal_approval, removal_guard, target_leftovers
 from scripts.lint import session_sweep, sweep
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.production import retired_units
 
 
 class SweepArgumentTests(unittest.TestCase):
@@ -100,6 +101,8 @@ class SweepArgumentTests(unittest.TestCase):
 
         with (mock.patch.object(build_folders, "build_root", return_value=build),
               mock.patch.object(sweep, "finished_worktree_rows", return_value=[]),
+              mock.patch.object(retired_units, "free_names",
+                                return_value=retired_units.CleanupNames(frozenset(), ())),
               mock.patch.object(session_sweep, "session_rows", return_value=session_sweep.SessionRows()),
               mock.patch.object(sweep, "sweep_leftover_parts", side_effect=list_parts),
               redirect_stdout(printed := io.StringIO())):

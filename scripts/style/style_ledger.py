@@ -56,7 +56,7 @@ from scripts.style import finding_sites
 from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingEligibleWithoutHistory,
                            FindingAnchor as FindingAnchor, NeedsJudgment as NeedsJudgment,
                            SiteEvidence as SiteEvidence, UnchangedSite as UnchangedSite)
-from scripts.style import style_rules
+from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
@@ -3673,6 +3673,7 @@ class Ledger:
                 raise
             if access == LedgerAccess.READ_ONLY:
                 return
+        self.style_counts: style_item.TicketCounts = style_item.TicketCounts(self._connection)
         try:
             _ = self._connection.execute("PRAGMA foreign_keys=ON")
             _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -3734,7 +3735,7 @@ class Ledger:
     @contextmanager
     def selection_write(self) -> Generator[None]:
         """Hold the write lock and commit completed effects even if a later effect fails."""
-        with self._write_transaction(immediate=True):
+        with self.style_counts.selection(), self._write_transaction(immediate=True):
             self._publishing_selection = True
             try:
                 yield
@@ -6560,6 +6561,8 @@ class Ledger:
                 if row["id"] != finding.finding_id or json_object(reply["observed"])["ledger_revision"] != expected:
                     raise ChangedBeforeLock("the ledger changed while Rust read finding proofs; rerun")
                 return style_finding.applied_check(row["rename_applied"])
+            except ChangedBeforeLock:
+                raise
             except (KeyError, ValueError, style_reader.ReaderError) as error:
                 raise LedgerError(f"cannot decode cargo style finding applied proofs: {error}") from error
         rename = binding_rename(finding.kind, finding.before, finding.after, finding.line, finding.text)
@@ -6652,6 +6655,8 @@ class Ledger:
         try:
             reply = style_finding.rename_proofs(self.repo, self.database, ids, commit,
                                                 ticket=self._proof_read if self._ticket_writer is not None else None)
+        except ChangedBeforeLock:
+            raise
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(str(error)) from error
         self._check_finding_reply(reply, revision)
@@ -7178,6 +7183,8 @@ class Ledger:
                 result = retry_on_change(attempt)
         else:
             result = retry_on_change(attempt)
+        if target in ("assigned", "merged", "dropped"):
+            self.style_counts.changed(staff.StaffId(self._ticket(id)["unit"]))
         if target == "dropped" and self._ticket_writer is not None:
             if _decision(self._ticket_writer, "pipeline-cleanup", id, required_state == "queued"):
                 self._drop_ticket_phases(self._ticket(id))
@@ -7817,13 +7824,13 @@ class Ledger:
             now = _now()
             if self._ticket_source is style_config.ReaderSource.RUST:
                 self._apply_rust_ticket("restore-checkpoint", {"id": id, "revision": self.revision(), "recorded_at": now})
-                self._check_ticket_pipelines(ticket["unit"])
-                return
-            _ = self._connection.executemany(
-                "UPDATE held_findings SET state='filed',build_ticket=?,updated_at=? WHERE finding_id=?",
-                [(id, now, finding_id) for finding_id in ticket["finding_ids"]])
-            _ = self._connection.execute("UPDATE tickets SET state='checkpointed',updated_at=? WHERE id=?", (now, id))
+            else:
+                _ = self._connection.executemany(
+                    "UPDATE held_findings SET state='filed',build_ticket=?,updated_at=? WHERE finding_id=?",
+                    [(id, now, finding_id) for finding_id in ticket["finding_ids"]])
+                _ = self._connection.execute("UPDATE tickets SET state='checkpointed',updated_at=? WHERE id=?", (now, id))
             self._check_ticket_pipelines(ticket["unit"])
+        self.style_counts.changed(staff.StaffId(ticket["unit"]))
 
     def _check_restorable_checkpoint(self, ticket: TicketRecord) -> None:
         """Check the retained ticket and its rule withdrawal evidence."""
@@ -10204,7 +10211,7 @@ class Ledger:
             return {name: (rule.tier, rule.input_scope, rule.family)
                     for name, rule in catalog.items() if name in names}
 
-        def attempt() -> Withdrawal:
+        def attempt() -> tuple[Withdrawal, tuple[str, ...]]:
             catalog = {rule.rule_id: rule for rule in self._load_rules()} if writer is not None else {}
             reply = self._withdrawal_proof(definitions) if writer is not None else None
             plan, cancelled, generations = read(reply)
@@ -10213,7 +10220,7 @@ class Ledger:
             identities = (tuple(map(text, json_list(reply["cancelled"]))) if reply is not None
                           else tuple(ticket["id"] for ticket in cancelled))
             if not plan.withdrawn and not identities and not generations:
-                return plan
+                return plan, identities
             with self._proof_write() if reply is not None else self._write_transaction(immediate=True):
                 if reply is not None:
                     if json_object(reply["observed"])["ledger_revision"] != {"revision": self.revision()}:
@@ -10248,7 +10255,7 @@ class Ledger:
                                                   else {"rule_body_changed": item.verdict.rule_blob})}
                                       for item in plan.withdrawn],
                     })
-                    return plan
+                    return plan, identities
                 # Drop obsolete tickets before withdrawing their findings in the same transaction.
                 _ = self._connection.executemany("UPDATE tickets SET state='dropped',updated_at=? WHERE id=?",
                                                  [(now, ticket["id"]) for ticket in cancelled])
@@ -10270,12 +10277,14 @@ class Ledger:
                         _ = self._connection.execute(
                             "INSERT INTO rule_body_withdrawals VALUES (?,?) ON CONFLICT(finding_id) DO UPDATE SET rule_blob=excluded.rule_blob",
                             (item.finding.finding_id, item.verdict.rule_blob))
-            return plan
+            return plan, identities
 
         # Read the catalog again under the lock through the same process.
         writer = self._ticket_writer
         with _rule_request.session(_requirements(writer)) if writer is not None else nullcontext():
-            plan = retry_on_change(attempt)
+            plan, cancelled_ids = retry_on_change(attempt)
+        for unit in {self._ticket(identity)["unit"] for identity in cancelled_ids}:
+            self.style_counts.changed(staff.StaffId(unit))
         if self._has_berth_table("pending_ticket_drops"):
             pending = cast(list[tuple[str]], self._connection.execute(
                 "SELECT ticket FROM pending_ticket_drops ORDER BY ticket").fetchall())
@@ -13026,9 +13035,9 @@ class Ledger:
         source = (_decision(self._ticket_writer, "search-follow", ids)
                   if locked and self._ticket_writer is not None else None)
 
-        def follow(rules: Path, approvals: Path) -> dict[str, object]:
+        def follow(rules: Path, approvals: Path, pending: Sequence[str]) -> dict[str, object]:
             request: dict[str, object] = {
-                "operation": "follow", "ids": ids, "tip": at, "rules": str(rules),
+                "operation": "follow", "ids": pending, "tip": at, "rules": str(rules),
                 "approvals": str(approvals), "outcomes_only": self._follow_outcomes_only, "revalidate": locked,
             }
             if endpoints is not None:
@@ -13051,7 +13060,11 @@ class Ledger:
 
         try:
             reply = style_finding.follow_proofs(self.repo, self.database, ids, self._catalog, pins, approved,
-                                                recheck=recheck, follow=follow if self._ticket_writer is not None else None)
+                                                recheck=recheck, follow=follow if self._ticket_writer is not None else None,
+                                                scope="batch" if endpoints is not None or changes is not None else "rows",
+                                                changed=ChangedBeforeLock)
+        except ChangedBeforeLock:
+            raise
         except (KeyError, ValueError, style_reader.ReaderError) as error:
             raise LedgerError(f"cannot read cargo style finding declaration proofs: {error}") from error
         try:

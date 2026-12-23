@@ -80,7 +80,9 @@ def _git(cwd: str, *arguments: str) -> str | None:
     import subprocess
 
     try:
-        result = subprocess.run(["git", "-C", cwd, *arguments], capture_output=True, check=False, text=True)
+        # A file name can have bytes that are not UTF-8. Python gives the same bytes back to the file system.
+        result = subprocess.run(["git", "-C", cwd, *arguments], capture_output=True, check=False, text=True,
+                                encoding="utf-8", errors="surrogateescape")
     except OSError:
         return None
     return result.stdout if result.returncode == 0 else None

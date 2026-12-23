@@ -21,7 +21,7 @@
 - **Test lanes:** none (tests sit beside each module as `test_<module>.py`).
 - **Build:** none (Python).
 - **Test:** `python3 -m unittest discover -s scripts/<folder> -p '<test file>'` from the worktree root.
-  Checkpoint gate: `env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/targeted_test.py --checkout <tree>`.
+  Checkpoint gate: `env HERDR_BIN=/nonexistent/herdr python3 ~/.claude/scripts/production/gate.py --checkout <tree> --tests-only`.
 - **Lint:** `basedpyright <each changed .py file>` passes when its output has the `0 errors, 0 warnings` line.
 - **Invariants:**
   - Tests use fixtures only: no live staff file, no live config, no live panes (user rule, relayed by sdlc 2026-11-13).
