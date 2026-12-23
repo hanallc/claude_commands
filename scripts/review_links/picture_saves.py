@@ -90,9 +90,8 @@ def _notice(root: Path, target: send_hold.PictureDestination, key: str, line: st
         _send(recipient, target["image"] + "/" + target["question"], key, line)
         return
     if target["kind"] == "answer":
-        route = images.attach_answer_picture(root, target["image"], target["answer"], line)
-        if not isinstance(route, images.JoinedAnswer):
-            _send(route, target["image"], key, line)
+        for recipient in images.attach_answer_picture(root, target["image"], target["answer"], line):
+            _send(recipient, target["image"], key, line)
         return
     if target["kind"] == "unknown":
         # A repeat cannot find a destination. The picture stays saved, and the log gives its place.
