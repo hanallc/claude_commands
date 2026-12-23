@@ -1245,8 +1245,11 @@ class FolderAuditTests(unittest.TestCase):
         source.mkdir()
         git(source, "init", "-q")
         git(source, "commit", "-q", "--allow-empty", "-m", "c")
-        git(source, "remote", "add", "origin", str(source))
-        git(source, "update-ref", "refs/remotes/origin/main", "HEAD")
+        # The commit needs a store outside the container. A remote inside it goes with the container.
+        saved = folder(self.root / "saved.git")
+        git(saved, "init", "-q", "--bare")
+        git(source, "remote", "add", "origin", str(saved))
+        git(source, "push", "-q", "origin", "HEAD:refs/heads/main")
         git(source, "worktree", "add", "-q", "--detach", str(container / "child"), "HEAD")
         self.assertEqual(folder_audit.worktree_sources(container), [source / ".git"])
         proc = folder(self.root / "proc")
