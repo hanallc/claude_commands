@@ -664,7 +664,7 @@ If retirement cannot verify the output, it reports the reason and keeps the outp
 Retirement also checks the checkout parent, even without a verified output.
 It removes the empty parent only if it matches the workspace folder for the production repository and unit name.
 If retirement cannot read the repository name, it reports the reason and keeps the folder.
-Retirement keeps and reports folders with files, active staff homes, or unresolved publications or unit moves.
+Retirement keeps and reports folders with files, active staff homes, open retirement claims, or unresolved publications or unit moves.
 If removal fails, the journal stays.
 Run `agents retire STAFF_ID` again to finish the removal.
 Live units keep their build and workspace folders.

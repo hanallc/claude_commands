@@ -715,6 +715,7 @@ The POST requires a same-origin Origin header and the current request token.
 A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
 The console saves a held request when the hold ends. Undo cancels it before the save.
 The console refuses a held request from any other page with HTTP 400.
+The server checks the token before it stores a request that waits for an earlier save. Clear in For you and Kill use the same check.
 A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
@@ -1930,6 +1931,13 @@ The child has three states.
 1. **Loading.** The child imports the code for `accounts_page.py`. A request can use the child during this step.
 2. **Ready.** The child signals readiness and waits for one request. It then reads the current data, writes one page and exits.
 3. **Gone.** The request starts a new child on demand.
+
+Before the ready signal, the child also imports `shutdown_record` for move retries.
+This import loads the staff, unit, build log, build path, Git exclusion and lock modules.
+After the request, the child runs Bash once for each distinct model command, input text and environment.
+The child uses the same result for repeated calls on that page.
+After a complete write, the child flushes stdout and stderr and calls `os._exit(0)` to skip Python cleanup.
+A render or output error follows the normal Python exit path.
 
 The child compares the modification times and sizes of its loaded source files before it reads the page data.
 A changed or unreadable file makes the server use a fresh child within the same deadline.
@@ -3864,7 +3872,7 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - A showrunner shows under its own producer. It also shows under the producer of each of its shown units, with only the units of that producer.
 - A unit shows only when it owns an open item. A unit with no active showrunner stands at the showrunner level.
 - A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
-- The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
+- The chart counts the rows in each person's queue. It sorts people by count, then by name.
 
 Each producer, showrunner, and unit has a Run switch. A press starts `agents pause` or `agents resume` in the background.
 The switch changes at the press. No press disables another switch.
@@ -3876,17 +3884,23 @@ A paused member appears grey. A member paused with its parent has a disabled swi
 
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
 The old queue closes at the press. A failed read opens the old queue again and shows the reason above the chart.
-The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
-It has three parts in this order: Working, Queued and New. An empty part does not show.
+The old model uses `the_list.owner_queue` and `the_list.queue_json` for Working, Queued and New, in that order.
+The new model uses `owner_work.read_many` for the counts and the open queue.
+It counts a Plan by the state of its members across all owners. It excludes Delivered work.
+The new model shows and counts Scheduled rows between Queued and New.
+The right end of each Scheduled row shows the start time or the repeat rule and the next start time.
+The chart hides empty parts. An unreadable order file stops only that owner's queue from opening.
+
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
 - A blue bar runs along the left side of the whole open queue.
 - A Working row shows its ETA. Marks show with the row in its saved queue part.
-- A Queued row shows a grip and its place. Drag the grip, or press Arrow Up or Arrow Down on it, to move the row.
+- In the new model, a Queued Plan follows the other Queued rows. It has no grip or place.
+- Drag a grip or press Arrow Up or Arrow Down on it to move a row among rows with grips.
 - A New row has three buttons: **Bottom of queue**, **Top of queue** and **Start now**.
 - The item number switches to the List view and opens the item.
 
 Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
-`queue-move` puts the item before the item named in the words, or at the end when the words are empty.
+`queue-move` puts the item before the row that the words name. Empty words put it after the last row with a grip.
 With the new model, nate can drag a Queued item to any place in the owner's queue, across List folders.
 Before a drag or **Bottom of queue**, the server appends missing Queued items to the saved order by item number.
 This keeps the order that the page shows until the move.
@@ -5187,6 +5201,17 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   The kernel holds connections that arrive during the restart, and the new process answers them, so no request is refused.
   A failed process replacement or new start exits 1, and the service manager starts the service again.
 - The server percent-decodes the path and removes the query. A path with a `..` segment gets 404. The server resolves the path under the root and follows symlinks. The result must be a regular file under the root. Folders and targets outside the root get 404. Index names, the `.review-link-` prefix, and atomic temporary names get 404. The server never lists a folder.
+- The live server starts no automatic full memory cleanup (`full_cleanup.py`, List 6017).
+  A full cleanup of Python stops each thread while it reads each object of the process. The smaller cleanups stay automatic.
+  Every 0.5 s, the serve loop checks if a full cleanup is due. The interval constants are in `full_cleanup.py`.
+  - Quiet moment: no request and no page build is in progress, and the last one ended 2 seconds ago or earlier.
+    A cleanup then runs if the process holds 1.1 times the memory blocks that stayed after the last cleanup.
+  - No quiet moment: a cleanup runs at 2 times those memory blocks, so the memory has a limit.
+  Each full cleanup writes one journal line with its seconds, the number of removed objects and the memory blocks that stay.
+  The server does not use `gc.freeze`, because it does not make the smaller cleanups shorter.
+  In page code, do not write an inner function that calls itself. Its objects stay until a full cleanup.
+  Python 3.14.0 to 3.14.4 ignore the third value of `gc.set_threshold`, which stops the automatic full cleanup. Python 3.14.5 uses it again.
+  After each Python update, run `test_no_full_cleanup_starts_by_itself`. It fails when that value has no effect.
 - `/console/` is rendered at each request, as [Hana console](#hana-console) states. Older console, browser and rebuild links get a 303 to the fixed address.
 - The server renders a published `changes.html` with a private manifest from the review record. A published console page, such as `memory_live.html`, gets HTTP 200 with no validator. For other regular files, it sends `ETag` and `Last-Modified` with HTTP 200 or 304. A matching `If-None-Match` gives HTTP 304. HTTP 200 also includes `Content-Type`, `Content-Length` and `X-Content-Type-Options: nosniff`.
 - Content types: `.html` and `.htm`, in any case, go out as `text/html; charset=utf-8`. A type that Python's `mimetypes` lists under `image/` keeps that type. All other files, `.md`, `.txt`, `.json` and `.pdf` included, go out as `text/plain; charset=utf-8`.

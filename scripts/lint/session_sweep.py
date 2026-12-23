@@ -225,11 +225,11 @@ def refuse_git_link(path: Path) -> None:
     raise git_files.UnreadableGitFiles(path, "a link in a Git path")
 
 
-def saved_repo_files(repo: Path) -> SavedRepoFiles | tmp_sweep.GitWork:
+def saved_repo_files(repo: Path, removal_folder: Path) -> SavedRepoFiles | tmp_sweep.GitWork:
     """Give the tracked files and metadata paths of a saved repository."""
     try:
         checkout = git_files.at(repo, on_link=refuse_git_link)
-        work = tmp_sweep.repo_git_work(repo)
+        work = tmp_sweep.repo_git_work(repo, removal_folder)
         if work is not tmp_sweep.GitWork.SAVED:
             return work
         names = tmp_sweep.checked_git(repo, "ls-files", "--cached", "-z")
@@ -315,8 +315,8 @@ def folder_size_or_loose_file(folder: Path, git: SavedSessionGit) -> str | int:
     return total
 
 
-def ended_folder_contents(folder: Path) -> str | int:
-    """Give the folder size or the reason that rule 6 or 7 keeps it."""
+def ended_folder_contents(folder: Path, *, bare_only: bool = False) -> str | int:
+    """Check for bare repositories. For session storage, also apply rules 6 and 7."""
     git = SavedSessionGit()
     possible_bare: list[Path] = []
     has_entries = False
@@ -330,17 +330,21 @@ def ended_folder_contents(folder: Path) -> str | int:
                     mode = entries[GIT].st_mode
                     if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
                         return f"{SessionKeepReason.GIT_WORK.value} ({here})"
-                    saved = saved_repo_files(here)
-                    if isinstance(saved, tmp_sweep.GitWork):
-                        return f"{SessionKeepReason.GIT_WORK.value} ({here})"
-                    git.add(here, saved)
+                    if bare_only:
+                        checkout = git_files.at(here, on_link=refuse_git_link)
+                        git.metadata_dirs.update((checkout.git_dir, checkout.common_dir))
+                    else:
+                        saved = saved_repo_files(here, folder)
+                        if isinstance(saved, tmp_sweep.GitWork):
+                            return f"{SessionKeepReason.GIT_WORK.value} ({here})"
+                        git.add(here, saved)
                 if {"head", "objects", "refs"} <= {name.casefold() for name in entries}:
                     possible_bare.append(here)
         for here in possible_bare:
             if here not in git.metadata_dirs:
                 return f"{SessionKeepReason.GIT_WORK.value} (a bare repository at {here})"
-        return folder_size_or_loose_file(folder, git) if has_entries else 0
-    except (OSError, RecursionError):
+        return folder_size_or_loose_file(folder, git) if has_entries and not bare_only else 0
+    except (OSError, RecursionError, git_files.GitFilesError):
         return tmp_sweep.UNREADABLE
 
 

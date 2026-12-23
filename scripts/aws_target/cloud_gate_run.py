@@ -7,7 +7,7 @@ except FileNotFoundError:
 
 import argparse
 import ast
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -390,7 +391,7 @@ def request_test_modules(repo: Path, tree: str, selected: gate.AllModules | gate
     return sorted(modules, key=lambda name: Path(name).parts)
 
 
-def lost_box_passes(text: str, modules: Sequence[str]) -> dict[str, float]:
+def lost_box_passes(lines: Iterator[str], modules: Sequence[str]) -> dict[str, float]:
     """Return the seconds of each requested module that passed on a box that AWS ended.
 
     A module with a red or stopped result on that box runs again on the next box with the first-run rules.
@@ -398,7 +399,7 @@ def lost_box_passes(text: str, modules: Sequence[str]) -> dict[str, float]:
     requested = set(modules)
     passed: dict[str, float] = {}
     red: set[str] = set()
-    for line in text.splitlines():
+    for line in (part for raw in lines for part in raw.splitlines()):
         result = re.fullmatch(r'(\S+) exit=(-?\d+) seconds=(\d+\.\d+)( stopped)?', line)
         if result is None or 'scripts/' + result[1] not in requested:
             continue
@@ -451,8 +452,8 @@ def lost_box(repo: Path, folder: Path, *, aws_ended: bool, head: str, tree: str)
     if aws_ended and log.exists():
         request = spot_pass_source(repo, folder, head, tree)
         if isinstance(request.get('modules'), list):
-            with suppress(OSError):
-                passes = lost_box_passes(log.read_text(), cast(list[str], request['modules']))
+            with suppress(OSError), log.open() as lines:
+                passes = lost_box_passes(lines, cast(list[str], request['modules']))
             source = {key: request[key] for key in ('commit', 'tree')}
     # The worker writes launch.json when AWS accepts the box, and gate.log when it reads a new push.
     ended = log if log.exists() else outcome
@@ -1635,7 +1636,9 @@ def _complete_outcome(repo: Path, folder: Path, request: dict[str, object],
     if record is None:
         print(f'AWS gate failed: {guest_error}', file=sys.stderr, flush=True)
     else:
-        print((folder / 'gate.log').read_text(), end='', flush=True)
+        with (folder / 'gate.log').open() as log:
+            shutil.copyfileobj(log, sys.stdout)
+        _ = sys.stdout.flush()
     return completed
 
 
