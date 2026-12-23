@@ -3669,7 +3669,7 @@ def recover_relay_body(message: Message, stable: StableRecipient, addresses: tup
             if attempt is None or reservation is None or reservation["stage"] != "relay-unconfirmed":
                 continue
             receipt = reservation.get("transcript_receipt")
-            if receipt is None and (result_handoff or key.startswith("worker-completion:")):
+            if receipt is None and (isinstance(message.result_context, dict) or key.startswith("worker-completion:")):
                 target = attempt.get("recipient")
                 session = (target["conversation"] if target is not None and target["kind"] != "relay-process"
                            else address.removeprefix(SESSION_PREFIX) if address.startswith(SESSION_PREFIX) else "")
@@ -12529,9 +12529,13 @@ def select_kept_store(owner: str, mixed: bool, delivery: ExitStack) -> tuple[boo
 class ResultRetrySchedule:
     owner: str
     next_attempt: float
+    source_retry: float
     earliest_deferred: float = math.inf
     due: set[str] = field(default_factory=set)
     started: bool = False
+
+    def deadline(self, entry: QueuedMessage) -> float:
+        return self.next_attempt if result_transport(entry) else self.source_retry
 
 
 _result_retries: ContextVar[ResultRetrySchedule | None] = ContextVar("result_retries", default=None)
@@ -12579,7 +12583,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 retry_key = "retry:" + entry["kept_id"]
                 if schedule and retry_key in saved and (result_transport(entry) or not active_kept(entry)):
                     deadline = float(saved[retry_key])
-                    if deadline > at:
+                    if at < deadline <= schedule.next_attempt:
                         schedule.earliest_deferred = min(schedule.earliest_deferred, deadline)
                         other_claims[retry_key] = saved[retry_key]
                         if entry["kept_id"] in saved:
@@ -12685,7 +12689,7 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             for item in entries:
                 claim["turn:" + item["kept_id"]] = ticket
                 if schedule and result_message(item):
-                    claim["retry:" + item["kept_id"]] = str(schedule.next_attempt)
+                    claim["retry:" + item["kept_id"]] = str(schedule.deadline(item))
         if claim and claim != saved:
             path = kept_claim_path(owner)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -13873,9 +13877,15 @@ def send_kept(entry: QueuedMessage, receipt: str) -> Result:
         arguments.extend(("--recipient-key", _saved_mailbox_key(entry)))
     options = parse(arguments)
     options = options._replace(timeout=operation_deadline.remaining(options.timeout))
+    try:
+        stamp = read_sender_stamp(entry.get("sender_native_id", "unavailable"))
+    except ValueError:
+        stamp = UnavailableSender()
     if key is None and not result_transport(entry):
         owner = _saved_mailbox_key(entry)
-        previous = Message(owner, entry["from"], entry["summary"], entry["text"], receipt)
+        previous = Message(owner, entry["from"], entry["summary"], entry["text"], receipt,
+                           entry.get("shown_sender", entry["from"]), stamp=stamp,
+                           result_context=entry.get("result_context", OrdinaryMessage.ORDINARY))
         recovered = recover_relay_body(previous, StableRecipient(owner), (owner,), options.timeout,
                                        retry_kept=True, batch_key=entry["key"])
         if recovered:
@@ -13883,10 +13893,6 @@ def send_kept(entry: QueuedMessage, receipt: str) -> Result:
     if entry.get("urgent"):
         # The command line refuses --urgent with --once-per-key for a pause continuation; this is an ordinary send.
         options = options._replace(urgent=True)
-    try:
-        stamp = read_sender_stamp(entry.get("sender_native_id", "unavailable"))
-    except ValueError:
-        stamp = UnavailableSender()
     if "peer_host" in entry:
         options = options._replace(scope=NamedMachine(entry["peer_host"]), selection=RosterLookup(entry["to"]))
     result = send(options._replace(sender_origin=ForwardedSender(stamp),
@@ -15601,18 +15607,25 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
 
 def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, float] | None, *, ready: bool) -> None:
     at = now().timestamp()
-    if not ready and retries is not None and retries.get(identity, 0) > at:
+    first_delay = 60.0
+    owner = identity if identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")) else staff_queue_key(identity)
+
+    def has_result() -> bool:
+        return any(isinstance(row, ReadableQueueRow) and result_message(row.message) and needs_release(row.message)
+                   for row in _read_queue_rows(queue_path(owner), claims_needed=False))
+
+    if not ready and retries is not None and at < retries.get(identity, 0) <= at + first_delay:
         return
     path = review_hold.kept_marker(identity).with_suffix(".retry")
     previous = 0.0
-    first_delay = 60.0
     expiry = math.inf
     try:
         peer = identity.startswith("peer:")
         parked = peer and any(parked_peer(item) for item in read_queue(queue_path(identity)))
         if path.exists():
             deadline, previous = map(float, path.read_text().split())
-            if (parked or not ready) and deadline > at:
+            # A lost wake can leave a new result behind an ordinary retry.
+            if (parked or not ready) and deadline > at and (deadline <= at + first_delay or not has_result()):
                 if retries is not None:
                     retries[identity] = deadline
                 return
@@ -15638,7 +15651,9 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             # A new arrival can wake the mailbox before an older result is due.
             delay = min(previous * 2 if previous else first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
             expiry = at + delay
-            schedule = ResultRetrySchedule(identity if identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")) else staff_queue_key(identity), expiry)
+            # A result must not inherit the backoff of earlier messages.
+            next_attempt = min(expiry, at + first_delay)
+            schedule = ResultRetrySchedule(owner, next_attempt, min(next_attempt, at + review_hold.batch_retry_seconds()))
             token = _result_retries.set(schedule)
             try:
                 delivery = deliver_kept(identity)
@@ -15661,9 +15676,11 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
                 finished = not delivery and not review_hold.kept_marker(identity).exists()
             if schedule.due or schedule.earliest_deferred < math.inf:
                 finished = False
-            if not finished and not identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")):
-                for entry in read_queue(queue_path(staff_queue_key(identity))):
-                    if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
+            if not finished:
+                for entry in read_queue(queue_path(owner)):
+                    if result_message(entry) and needs_release(entry):
+                        expiry = min(expiry, schedule.deadline(entry))
+                    if owner.startswith(STAFF_PREFIX) and active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
                         deadline = entry.get("kept_notice_at", 0)
                         if deadline > at:
                             expiry = min(expiry, deadline)
@@ -15677,6 +15694,11 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
                 _ = retries.pop(identity, None)
             return
     except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, subprocess.SubprocessError, SystemExit) as error:
+        try:
+            if has_result():
+                expiry = min(expiry, at + first_delay)
+        except (OSError, ValueError):
+            expiry = min(expiry, at + first_delay)
         report_release_error(identity, f"kept release: {identity}: {error}")
     if retries is not None:
         delay = min(previous * 2 if previous else first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)

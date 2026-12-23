@@ -3102,6 +3102,67 @@ class SendTests(SendFixture):
                 send.release_kept(director, retries, ready=True)
         self.assertEqual(retries[director], at.timestamp() + 60)
 
+        with mock.patch.object(send, "now", return_value=at + timedelta(seconds=60)) as clock:
+            with self.subTest(case="another failure"):
+                with mock.patch.object(send, "send_kept", return_value=send.Result("retry", "offline")):
+                    send.release_kept(director, retries)
+                self.assertLessEqual(retries[director], at.timestamp() + 120)
+            clock.return_value = at + timedelta(seconds=120)
+            send.release_kept(director, retries)
+            send.release_kept(director, retries)
+            self.assertEqual([copy.text for copy in self.relayed], ["Detached run: slow"])
+
+    def test_result_retry_checks_the_director_receipt(self) -> None:
+        director = self.result_mailboxes()
+        at = send.now()
+        retries: dict[staff.StaffId, float] = {}
+        with mock.patch.object(send, "now", return_value=at) as clock:
+            for case, received in (("lost", False), ("late", True), ("interrupted", False), ("confirmed", True)):
+                with self.subTest(case=case):
+                    body = f"Detached run: {case}"
+                    send.queue_run_result(director, case, body)
+                    self.outcome = send.UncertainRelayDelivery("failed", "no receipt")
+                    with ExitStack() as stack:
+                        if case in ("interrupted", "confirmed"):
+                            stack.enter_context(mock.patch.object(send, "relay_recovery_receipt", return_value=None))
+                        send.release_kept(director, retries, ready=True)
+                    self.assertEqual([item["text"] for item in send.read_queue(send.queue_path("staff:director"))], [body])
+                    original, = self.relayed
+                    expected = send.relay_body_receipt(original, "director", at.isoformat())
+
+                    def scan(receipt: send.RelayTranscriptReceipt) -> bool:
+                        self.assertEqual(receipt["body_sha256"], expected["body_sha256"])
+                        return received
+
+                    at += timedelta(seconds=45)
+                    clock.return_value = at
+                    self.outcome = send.Result("sent", "accepted")
+                    with mock.patch.object(send, "relay_transcript_received", side_effect=scan):
+                        send.release_kept(director, retries)
+                    self.assertFalse(send.read_queue(send.queue_path("staff:director")))
+                    self.assertEqual([copy.text for copy in self.relayed], [body] if received else [body, body])
+                    self.relayed.clear()
+
+    def test_missing_pass_keeps_the_result_due(self) -> None:
+        director = self.result_mailboxes()
+        worker = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(director))
+        self.staff_rows["recipient"] = worker
+        body = "Detached run: missing-pass"
+        send.queue_run_result(worker.id, "missing-pass", body, result_pass=send.LinkedResultPass("missing"))
+        retries: dict[staff.StaffId, float] = {}
+        at = send.now()
+        with (mock.patch.object(send, "now", return_value=at) as clock,
+              mock.patch.object(send, "_send", return_value=send.Result("failed", "offline")),
+              redirect_stderr(io.StringIO())):
+            send.release_kept(worker.id, retries)
+            start = retries[worker.id]
+            clock.return_value = datetime.fromtimestamp(start, timezone.utc)
+            send.release_kept(worker.id, retries)
+            row, = send.read_queue(send.queue_path("staff:recipient"))
+            self.assertEqual(row["text"], body)
+            self.assertIn("no recorded dispatch", row.get("resume_failure", ""))
+            self.assertLessEqual(retries[worker.id] - start, 60)
+
     def test_worker_consumption_keeps_the_director_deadline(self) -> None:
         director = self.result_mailboxes()
         worker = replace(self.staff_rows["recipient"], kind="worker", parent=staff.ReportsTo(director))
@@ -3177,6 +3238,21 @@ class SendTests(SendFixture):
             send.deliver_kept(director)
         send.deliver_kept(director)
         self.assertTrue(any("Detached run: later" in copy.text for copy in self.relayed))
+
+        with self.subTest(case="timer after a lost wake"):
+            at = send.now()
+            retries: dict[staff.StaffId, float] = {}
+            send.enqueue(send.Message(address, "fixture", "Wait", "Older", "older"), "busy", at,
+                         recipient=send.StableRecipient(address), kept_after_busy=True)
+            with mock.patch.object(send, "now", return_value=at) as clock:
+                with mock.patch.object(send, "send_kept", return_value=send.Result("retry", "offline")):
+                    send.release_kept(director, retries)
+                    clock.return_value = at + timedelta(seconds=60)
+                    send.release_kept(director, retries)
+                send.queue_run_result(director, "wake", "Detached run: wake")
+                clock.return_value = at + timedelta(seconds=75)
+                send.release_kept(director, retries)
+                self.assertEqual([copy.text for copy in self.relayed].count("Detached run: wake"), 1)
 
     def test_uncertain_relay_before_record_copy_triggers_full_duty_delivery(self) -> None:
         self.check_uncertain_results(1, attempted=False)

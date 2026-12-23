@@ -746,7 +746,12 @@ The owner checks the inbox again after it releases the lock.
 If the retry request fails, the sender restores it or uses the existing timer.
 A repeated finish checks the unread result under the worker lock before it restores a parked pass.
 The finisher combines duplicate wake requests only in the current process.
-A new process checks the queue again. A claimed result keeps its retry deadline.
+A new process checks the queue again.
+Send schedules each source retry within `director_batch_retry_seconds` (30 seconds by default), with a limit of 60 seconds.
+Send schedules each director handoff retry within 60 seconds.
+Both intervals start when the attempt starts. A longer mailbox delay cannot postpone the retry.
+Send does not interrupt a worker during a turn.
+The worker receives the result when the turn ends or at the next hook.
 
 The sender records the worker, the result key and the director ID.
 If staff data lacks the parent, the sender checks the original run owner.
@@ -760,6 +765,7 @@ A queue entry, a worker read or a duty notice cannot confirm director delivery.
 After worker delivery, the worker queue keeps the consumed source until the director accepts it.
 A consumed result cannot open a pane or extend an interrupted reply.
 Before a retry, the sender checks the director transcript for the previous delivery ID and message body.
+If the relay stops before it saves the receipt, Send rebuilds the receipt from the claim and the saved result.
 It checks even when the key records queue acceptance or the old repeat guard held the result.
 Only the director queue retries a copy that it holds. A crash can cause a duplicate.
 The sender matches the source ID and the director staff ID, even for an older Codex queue.
