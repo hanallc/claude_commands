@@ -471,7 +471,7 @@ class HandMadeTests(AttemptCase):
                    shift_log: str(self.root / "excluded-shift.log")}
         wrappers = {"RUSTC_WRAPPER": "sccache", "CARGO_BUILD_RUSTC_WRAPPER": "sccache"}
         shown = {"PKG_CONFIG_PATH": "/nonexistent/pkgconfig"}
-        with (mock.patch.dict(os.environ, removed | wrappers | shown),
+        with (mock.patch.dict(os.environ, removed | wrappers | shown | {"MOLD_JOBS": "4"}),
               mock.patch.object(self.line.place, "popen", wraps=self.line.place.popen) as launch):
             status, _ = self.attempt((sys.executable, "-c", "import json, os; print(json.dumps(dict(os.environ)))"))
         self.assertEqual(status, 0)
@@ -484,7 +484,8 @@ class HandMadeTests(AttemptCase):
             self.assertEqual(program[shift_log], active_log)
             del program[shift_log]
         self.assertLessEqual(set(program), PROGRAM_VARIABLES | hand_made.SHOWN_VARIABLES
-                             | wrappers.keys() | {"CARGO_NET_OFFLINE", "PWD"})
+                             | wrappers.keys() | {"CARGO_NET_OFFLINE", "MOLD_JOBS", "PWD"})
+        self.assertEqual(program["MOLD_JOBS"], "1")
         self.assertEqual((program["HOME"], program["PATH"], program["TMPDIR"]),
                          (os.environ["HOME"], os.environ["PATH"], "/tmp"))
         self.assertFalse(removed.keys() & program.keys())
@@ -496,6 +497,7 @@ class HandMadeTests(AttemptCase):
         self.assertEqual(len(lines), 1)
         shown_to_model = cast(dict[str, str], json.loads(lines[0][len(prefix):]))
         self.assertLessEqual(shown.items(), shown_to_model.items())
+        self.assertNotIn("MOLD_JOBS", shown_to_model)
         self.assertFalse((removed.keys() | wrappers.keys()) & shown_to_model.keys())
 
     def test_the_run_starts_the_first_path_match_and_no_later_one(self) -> None:
