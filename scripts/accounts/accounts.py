@@ -2173,7 +2173,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             environment = {key: value for key, value in environment.items() if key not in ACCOUNT_LAUNCH_VARIABLES}
             environment.update(configured_env)
             _ = environment.pop("STAFF_ID", None)
-            if tool == "codex" and isinstance(row, staff.StaffRow):
+            # The Codex hooks find a producer, showrunner or unit by these variables. A worker keeps its environment.
+            if tool == "codex" and isinstance(row, staff.StaffRow) and base_kind(row.kind) != "worker":
                 environment["STAFF_ID"] = row.id
                 environment["HERDR_AGENT_PANE"] = "1"
             if isinstance(source, BackgroundClaudeWorker):

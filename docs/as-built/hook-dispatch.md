@@ -18,7 +18,7 @@ A live Codex home adds the argument `directors` to each of these commands.
 With it, the dispatcher acts only when the staff row of the session is a live unit or a live showrunner.
 A worker, a test member and a session with no staff row get no output and no state change.
 The shell command starts Python only when `HERDR_AGENT_PANE` is `1` and `UNIT_TEAM_ROLE` is empty.
-Each pane that our tools open has `HERDR_AGENT_PANE`, and each start of a staff member on Codex sets it for the process.
+Each pane that our tools open has `HERDR_AGENT_PANE`, and each start of a producer, a showrunner or a unit on Codex sets it for the process.
 A worker start also sets `UNIT_TEAM_ROLE`.
 Only the first session after `agents cast --attach` has no mark, if the user started it in their own tab. The next start of the member sets it.
 The shell command does not test `STAFF_ID`, because a director has no `STAFF_ID` in its first process.
