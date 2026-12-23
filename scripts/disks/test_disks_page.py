@@ -324,6 +324,7 @@ window.fetch = async (url, options) => {
     updateSessions({root: "/session", sessions: [
       {name: "cargo-liner-tonnage-berth-answer", state: "running", size: sample.bytes,
        measured_at: sample.measured_at, held: [{name: "scratch/phase-review/long-folder-name"}, {name: "run"}]},
+      {name: "active", state: "running", size: sample.bytes, measured_at: Date.now() / 1000, held: []},
     ]});
     for (const [width, font] of [[390, 16], [390, 32], [500, 16], [700, 16], [1400, 16]]) {
       document.documentElement.style.fontSize = font + "px";
@@ -332,9 +333,13 @@ window.fetch = async (url, options) => {
       const table = document.querySelector("#drives .tree");
       const names = [...table.querySelectorAll(".folder-name")];
       const expected = ["/build", "/build/a", long, ...children];
-      if (width <= 560) {
-        names.push(...document.querySelectorAll(".sessions td.path, .sessions .names"));
+      const sessionRow = document.querySelector(".sessions tbody tr");
+      const sessionBlock = width <= 700;
+      if (sessionBlock) {
+        names.push(...sessionRow.querySelectorAll("td.path, .names"));
         expected.push("cargo-liner-tonnage-berth-answer", "scratch/phase-review/long-folder-name, run");
+      }
+      if (width <= 560) {
         check(table.rows[1].cells[0].clientWidth > table.rows[1].cells[1].clientWidth,
               "The name has more room than the size and age.");
         const deep = table.querySelector(`td[title="${path}"] .folder-name`);
@@ -344,12 +349,30 @@ window.fetch = async (url, options) => {
         check(names.some(name => name.textContent === value && name.clientWidth > 0 && name.clientHeight > 0),
               width + "/" + font + " shows " + value);
       }
-      for (const row of [table.rows[1], document.querySelector(".sessions tbody tr")]) {
+      for (const [row, block] of [[table.rows[1], width <= 560], [sessionRow, sessionBlock]]) {
         const mobile = row.querySelector(".mobile-age");
         const age = row.querySelector(".sample-age");
         check(mobile.textContent === "1 minute ago" && mobile.textContent === age.textContent &&
-              (width <= 560 ? mobile.clientHeight > 0 && !age.clientHeight : !mobile.clientHeight && age.clientHeight > 0),
+              (block ? mobile.clientHeight > 0 && !age.clientHeight : !mobile.clientHeight && age.clientHeight > 0),
               width + "/" + font + " shows one age for " + row.cells[0].textContent);
+      }
+      const active = sessionRow.nextElementSibling;
+      const age = active.querySelector(sessionBlock ? ".mobile-age" : ".sample-age");
+      check(age.textContent === "less than a minute ago", "The active session shows the longest age.");
+      const parts = {name: active.querySelector(".path"), size: active.querySelector(".n").firstChild,
+                     age, state: active.lastElementChild.firstChild};
+      const boxes = [];
+      for (const [label, node] of Object.entries(parts)) {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const box = range.getBoundingClientRect();
+        check(box.width > 0 && box.height > 0, width + "/" + font + " shows " + label);
+        for (const other of boxes) {
+          check(box.right <= other.box.left || box.left >= other.box.right ||
+                box.bottom <= other.box.top || box.top >= other.box.bottom,
+                width + "/" + font + " " + label + " overlaps " + other.label);
+        }
+        boxes.push({label, box});
       }
       for (const name of names) {
         const label = width + " " + name.textContent;
@@ -954,7 +977,8 @@ fetch('/results',{method:'POST',body:JSON.stringify(failures)});
              "task": "phase:disksdesign/1", "ended": index % 2 == 0} for index in range(40)]
         reading = json.dumps({"version": 2, "updated_at": NOW, "render_seconds": .01, "roots": [],
                               "sessions": {"root": "/session", "sessions": [
-                                  session("report", 28 * GIB, "running", held), session("other", 9 * GIB, "ended")]}}).encode()
+                                  session("report", 28 * GIB, "running", held),
+                                  {**session("x" * 40, 9 * GIB, "ended"), "measured_at": NOW - 600}]}}).encode()
         probe = """
 async function checkSessionLayout() {
   const failures = [];
@@ -977,6 +1001,23 @@ async function checkSessionLayout() {
             'The count is at the right edge of the cell.');
       check(getComputedStyle(names).textOverflow === 'ellipsis',
             'The cell shortens the list with an ellipsis.');
+    }
+    if (innerWidth === 390) {
+      const row = rows[1];
+      const name = row.querySelector('.path');
+      const size = row.querySelector('.n');
+      const age = row.querySelector('.mobile-age');
+      const lines = node => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return range.getClientRects().length;
+      };
+      check(name.scrollWidth <= name.clientWidth && name.scrollHeight <= name.clientHeight
+            && bounds(name).right <= bounds(size).left, 'The full name fits beside the size.');
+      check(lines(size.firstChild) === 1 && lines(age.firstChild) === 1 && size.scrollWidth <= size.clientWidth,
+            'The size and age each fit on one line.');
+      check(!row.querySelector('.held').clientHeight && close(bounds(row).bottom, bounds(row.lastElementChild).bottom),
+            'The row ends after the state when no folder is held.');
     }
     rows[0].scrollIntoView({block: 'center'});
     rows[0].dispatchEvent(new PointerEvent('pointermove', {

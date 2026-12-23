@@ -605,28 +605,43 @@ def build_plan(scope: Scope = PRODUCTION_SCOPE) -> RankingPlan:
             raise PlanningError(f"duplicate issue filename for wikilinks: {name}")
         issues_by_name[name] = issue
 
-    for issue in issues:
-        if not issue.is_valid_open:
-            continue
-        open_dependencies: list[Issue] = []
-        for dependency_name in issue.dependency_names:
-            dependency = issues_by_name.get(dependency_name)
-            if dependency is None:
-                issue.problems.append(
-                    f"depends_on issue not found: [[{dependency_name}]]"
-                )
+    # Each round uses only the problems that earlier rounds found.
+    while True:
+        new_problems: list[tuple[Issue, list[str]]] = []
+        resolved: list[tuple[Issue, tuple[Issue, ...]]] = []
+        for issue in issues:
+            if not issue.is_valid_open:
                 continue
-            if dependency is issue:
-                issue.problems.append("depends_on cannot refer to itself")
-                continue
-            if dependency.is_open and not dependency.is_valid_open:
-                issue.problems.append(
-                    f"depends_on open issue needs prioritization: [[{dependency.source.path.stem}]]"
-                )
-                continue
-            if dependency.is_valid_open:
-                open_dependencies.append(dependency)
-        issue.open_dependencies = tuple(open_dependencies)
+            problems: list[str] = []
+            open_dependencies: list[Issue] = []
+            for dependency_name in issue.dependency_names:
+                dependency = issues_by_name.get(dependency_name)
+                if dependency is None:
+                    problems.append(
+                        f"depends_on issue not found: [[{dependency_name}]]"
+                    )
+                    continue
+                if dependency is issue:
+                    problems.append("depends_on cannot refer to itself")
+                    continue
+                if dependency.is_open and not dependency.is_valid_open:
+                    problems.append(
+                        f"depends_on open issue needs prioritization: [[{dependency.source.path.stem}]]"
+                    )
+                    continue
+                if dependency.is_valid_open:
+                    open_dependencies.append(dependency)
+            if problems:
+                new_problems.append((issue, problems))
+            else:
+                resolved.append((issue, tuple(open_dependencies)))
+        if not new_problems:
+            break
+        for issue, problems in new_problems:
+            issue.problems.extend(problems)
+
+    for issue, dependencies in resolved:
+        issue.open_dependencies = dependencies
 
     def sort_key(issue: Issue) -> tuple[int, str]:
         """Order by score, then by filename, and by nothing else.
