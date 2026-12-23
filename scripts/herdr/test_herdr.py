@@ -4540,7 +4540,7 @@ class LaunchDestinationTests(StaffTestCase):
             self.assertEqual(result.outcome, herdr.AgentNotStarted("fixture"))
             configured.assert_called_once_with(member.id, worker_family=family, resume_family=expected)
 
-    def test_each_later_codex_start_of_a_member_sets_its_staff_id_in_the_pane(self) -> None:
+    def test_each_later_codex_start_of_a_member_sets_its_staff_id_and_launch_mark_in_the_pane(self) -> None:
         member = fixture_member("showrunner", name="codex-start")
         destinations: tuple[tuple[str, herdr.ExistingPane, list[str]], ...] = (
             ("resume and account move", herdr.ExistingPane("target", "terminal"), ["resume", member.current_session]),
@@ -4571,10 +4571,10 @@ class LaunchDestinationTests(StaffTestCase):
                 result = herdr.launch_prepared_agent("agents", destination, prepared, "codex", arguments,
                     herdr.NoOpeningPrompt(), 5000, agent=member.id, configured=configured, client=client)
                 self.assertIsInstance(result.outcome, herdr.PromptSubmissionNotRequired)
-                shell = subprocess.run(["/bin/sh", "-c", f'{sourced[0]}\nprintf %s "$STAFF_ID"'],
+                shell = subprocess.run(["/bin/sh", "-c", f'{sourced[0]}\nprintf "%s %s" "$STAFF_ID" "$HERDR_AGENT_PANE"'],
                                        env={"PATH": os.environ["PATH"], "STAFF_ID": "old"},
                                        capture_output=True, text=True, check=True)
-                self.assertEqual(shell.stdout, member.id)
+                self.assertEqual(shell.stdout, f"{member.id} 1")
 
     def test_worker_launch_refuses_before_creating_a_pane_during_reboot(self) -> None:
         from scripts.herdr import test_worker_panes, worker_panes
