@@ -1417,6 +1417,15 @@ class ConversationPauseTests(ConversationPauseFixture):
                 self.assertEqual([call[:2] for call in calls], [["--to", f"codex:{owner.current_session}"]] * sent)
                 read.assert_called_with(owner.current_session, "codex")
 
+    def test_tick_keeps_a_pause_when_the_staff_record_cannot_be_read(self) -> None:
+        path = self.write_record({"kind": "quiet", "user_wrote_at": 10, "reply_ended_at": 100}, instances=("unit-abc",))
+        with patch.object(staff, "local_by_current_session", side_effect=staff.StaffUnreadable("fixture read failed")):
+            result = self.run_cli("tick", now=1_000, extra_env={"SESSION_RUNNING": "0"})
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("fixture read failed", result.stderr)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.calls(self.send_log), [])
+
     def test_tick_waits_thirty_minutes_for_a_reply_that_never_ends(self) -> None:
         _ = self.write_record(
             {"kind": "replying", "user_wrote_at": 10},

@@ -694,7 +694,14 @@ def _codex_lookup(session_id: str) -> SessionLookup:
 def _session_lookup(session_id: str) -> SessionLookup:
     from scripts.lib import models_registry
 
-    row = session_staff(session_id).by_current_session(session_id)
+    try:
+        row = staff.local_by_current_session(session_id)
+    except staff.StaffAbsent:
+        row = None
+    except (OSError, UnicodeError) as error:
+        # Without the row, a member on Codex looks the same as a stopped Claude session.
+        print(f"conversation-pause: session lookup: {first_error_line(str(error))}", file=sys.stderr)
+        return NotRunning.UNKNOWN
     if row is not None and models_registry.conversation_family(row) == "codex":
         return _codex_lookup(session_id)
     try:
