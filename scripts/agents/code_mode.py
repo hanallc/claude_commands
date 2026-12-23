@@ -119,8 +119,9 @@ def _saved_transcript(session: str, homes: Sequence[Path]) -> Path | None:
 
 def switch_for(row: staff.StaffRow, home: staff.SessionHome | staff.HomeUnknown
                ) -> CodeModeSwitch | ResumeConversation | TranscriptUnavailable:
-    """Convert only a marked director with a proved ordinary transcript."""
-    if not isinstance(row.code_mode, staff.CodeMode) or base_kind(row.kind) not in ("unit", "showrunner"):
+    """Convert only a marked director on Claude with a proved ordinary transcript."""
+    if (not isinstance(row.code_mode, staff.CodeMode) or base_kind(row.kind) not in ("unit", "showrunner")
+            or models_registry.member_family(row) == "codex"):
         return ResumeConversation.CURRENT
     try:
         path = _saved_transcript(row.current_session, (home.path,) if isinstance(home, staff.SessionHome) else ())
