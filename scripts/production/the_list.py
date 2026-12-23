@@ -44,7 +44,7 @@ from scripts.list_stop import admission
 from scripts.list_stop.admission import admitted
 from scripts.production import list_design, list_questions, list_settings, list_workflows, step_events
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, new_records
 from scripts.production.list_records import (
     AllItems, Ask, AskDetails, AskGiven, AskKind, AskOpen, AskOpened, AskStatus, AskWithdrawn, AskWithdrawnState,
     AwaitingConfirmation, AwaitingInstruction, ChangeVerdict, CheckCondition, ChoiceAnswered, ChoiceDetails,
@@ -1266,6 +1266,8 @@ def _item_text(item: ListItem) -> record_store.RecordText:
         fields["questions"] = json.dumps([question_record.stored(question) for question in questions], ensure_ascii=False)
     if item.question_history:
         fields["question_history"] = item.question_history
+    if item.record_details:
+        fields["record_details"] = new_records.encode(item.record_details)
     if item.question_registration:
         fields["question_registration"] = item.question_registration
     if item.conversation is not None:
