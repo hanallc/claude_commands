@@ -854,7 +854,7 @@ class NewItemTests(ServerFixture):
         local.assert_called_once_with(session)
         authority.assert_not_called()
         self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
-            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "env", f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID=",
             "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
 
     def test_mac_forwards_an_unnamed_live_caller_without_an_extra_process(self) -> None:
@@ -879,7 +879,7 @@ class NewItemTests(ServerFixture):
         authority.assert_not_called()
         self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("Remote output.\n", "Remote diagnostic.\n"))
         self.assertEqual(shlex.split(cast(str, ssh.call_args.args[0])), [
-            "env", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={session}",
+            "env", f"CODEX_THREAD_ID={session}", "CLAUDE_CODE_SESSION_ID=",
             "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/review_links/new_item.py", *arguments])
 
     def test_mac_codex_caller_without_pane_metadata_forwards_the_recorded_owner(self) -> None:
