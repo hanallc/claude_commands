@@ -417,7 +417,8 @@ def _run_target(mode: str, target: str, options: list[str]) -> None:
 
         if not sys.flags.safe_path:
             sys.path[0] = os.getcwd()
-        runpy._run_module_as_main(target)
+        run_module_as_main: Callable[[str], object] = vars(runpy)["_run_module_as_main"]
+        _ = run_module_as_main(target)
         return
     if mode == "file":
         filename = os.path.abspath(target)
@@ -665,6 +666,6 @@ def _activate(roots: tuple[str, ...]) -> None:
         os.supports_dir_fd.add(_open_at)
     if __name__ in sys.modules:
         sys.modules["_devtools_active_guard"] = sys.modules[__name__]
-    vars(sys)["_devtools_guard_entry"] = _adopt
-    vars(sys)["_devtools_guard_target"] = _run_target
+    sys.__dict__["_devtools_guard_entry"] = _adopt
+    sys.__dict__["_devtools_guard_target"] = _run_target
     _startup = Startup.TestReady

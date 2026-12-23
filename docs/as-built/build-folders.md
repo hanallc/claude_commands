@@ -642,6 +642,9 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    The first line of the tag must be exactly `Signature: 8a477f597d28d172789f06886806bc55`.
    A cache exemption stops at a repository root. Only the metadata list applies inside Git directories.
    An invalid tag is loose. A Git ignored file is loose outside a valid cache.
+8. No repository outside the folder uses its Git objects. The sweep runs the borrow check of `copies.md` when it lists the
+   folder and again before the removal. A check that cannot read each candidate keeps the folder.
+   The temporary sweep runs the same check before it removes a scratch or run folder.
 
 Rule B: in each other folder, only an old Cargo target of a clone goes, by the finished-build-folder rule.
 A clone is a folder one to three levels below `<session root>/<folder>` that holds `.git` and `Cargo.toml`.
@@ -696,7 +699,8 @@ Git source setup takes the shared lock for the folders that hold the source's ob
 Shared clone and worktree creation also hold the busy marks of Git directories that contain those paths.
 The SSH source holds the shared lock through its fetch.
 The claim checks lease locks, lease owners, busy marks, mounts, and current borrowers under the exclusive lock.
-The borrower scan checks Git directories, Git directory links, and alternates for scratch and numbered copies.
+The borrower scan checks Git directories, Git directory links, and alternates for scratch and numbered copies,
+and for each repository in the session and scratch roots.
 The scan records the absolute path of a missing alternate when it can verify the existing parent folders.
 An object store inside the removal tree keeps the folder even if the store is absent.
 The borrower check verifies that a missing alternate is still absent before it approves removal.

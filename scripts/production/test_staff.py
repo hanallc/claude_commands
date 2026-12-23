@@ -157,11 +157,11 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 """
         for operation in ("exec", "keywords", "spawn"):
             with self.subTest(operation=operation):
-                result = None
+                results: list[subprocess.CompletedProcess[str]] = []
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(target)):
-                    result = subprocess.run([sys.executable, "-c", program, operation, str(target)],
-                                            env={}, capture_output=True, text=True)
-                assert result is not None
+                    results.append(subprocess.run([sys.executable, "-c", program, operation, str(target)],
+                                                  env={}, capture_output=True, text=True))
+                result, = results
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(target.read_text(), "original")
 
@@ -169,12 +169,13 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
         _ = self.outside.write_text("original")
         for flags, container in ((["-I"], list), (["-S"], list), (["-I", "-S"], list), (["-I", "-S"], deque)):
             with self.subTest(flags=flags, container=container):
-                words = [sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()", str(self.outside)]
-                command = deque(words) if container is deque else words
-                result = None
+                command = container([sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()",
+                                     str(self.outside)])
+                results: list[subprocess.CompletedProcess[str]] = []
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.outside)):
-                    result = subprocess.run(command, cwd=self.private if container is deque else None, capture_output=True, text=True)
-                assert result is not None
+                    results.append(subprocess.run(command, cwd=self.private if container is deque else None,
+                                                  capture_output=True, text=True))
+                result, = results
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.outside.read_text(), "original")
 

@@ -165,6 +165,8 @@ Each upkeep run uses this order:
 3. Refresh the detection rules.
 4. Close each launched pane whose agent ended and that nothing keeps, through `pane_end.sweep`.
 5. Check each selected producer. Call `stop_resume.resume_for_upkeep(row.id)` for recovery.
+   A stopped producer waits while its start account has 0% of its weekly usage left and no paid credits.
+   One phone message names the account and the reset time. The first run after the reset starts the producer.
 6. Check unassigned nightly and main red results.
 
 If a Herdr step raises an exception, upkeep still checks those results and the job fails.
