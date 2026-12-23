@@ -36,6 +36,29 @@ def stop(request: BaseException) -> None:
 
 
 @contextmanager
+def exit_on_signal() -> Generator[None]:
+    """Raise the first stop only. Let cleanup finish if another signal arrives."""
+    stopping = False
+
+    def request_exit(signum: int, _frame: object) -> None:
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            stop(SystemExit(128 + signum))
+
+    handlers = {sig: signal.getsignal(sig) for sig in CANCELLATION_SIGNALS}
+    try:
+        with defer_cleanup_signals():
+            for sig in handlers:
+                _ = signal.signal(sig, request_exit)
+        yield
+    finally:
+        with defer_cleanup_signals():
+            for sig, handler in handlers.items():
+                _ = signal.signal(sig, handler)
+
+
+@contextmanager
 def deferred_stops() -> Generator[None]:
     """Defer stops so a loop can run its cleanup. Do not yield from the loop."""
     token = _STOP_MODE.set(_StopMode.DEFERRED)

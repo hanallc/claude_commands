@@ -227,6 +227,15 @@ class SessionTempMoveTests(unittest.TestCase):
             (process / "fd/3").symlink_to(opened)
             with self.assertRaisesRegex(ValueError, re.escape(str(opened)) + f": pid {pid} holds a file open"):
                 worktree_links.transcript_moves(self.old, self.new).apply()
+            (process / "fd/3").unlink()
+            for folder in (self.proc / "self", process):
+                (folder / "ns").mkdir(parents=True)
+                (folder / "ns/mnt").symlink_to(f"mnt:[{folder.name}]")
+            _ = (self.proc / "self/mountinfo").write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+            _ = (process / "mountinfo").write_text(f"2 1 8:1 {cwd} /box rw - ext4 disk rw\n")
+            reason = re.escape(str(cwd)) + f": pid {pid} has it mounted in a sealed program"
+            with self.assertRaisesRegex(ValueError, reason):
+                worktree_links.transcript_moves(self.old, self.new).apply()
         rename.assert_not_called()
 
         for field, path in (("cwd", cwd), ("3", opened)):

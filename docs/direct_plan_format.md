@@ -202,14 +202,18 @@ Use this form for each result.
 ### Save
 
 A new result has no number until you run the save command.
-Do not link the document or request approval before the command finishes.
+Request approval only after the last save succeeds.
 
 1. Edit the document in place.
 2. Run `~/.claude/scripts/lib/py ~/.claude/scripts/direct/plan_tool.py save --plan <document>`.
-3. Link a new document to its item after the command finishes.
+   Once the Plan item exists, include `--item L<number>` on every save.
+   Add `--run <design run>` only on the last save before approval.
 
+The command numbers the results before it links the document to the Plan.
+Without `--run`, the design stays unchanged. The current design run makes the design ready.
+If the link fails, correct the cause and repeat the command. The results keep their numbers.
 The command prints the revision and the results, then reports problems to the producer.
-It leaves malformed lines in place. It skips the write when no result needs a number.
+It leaves malformed lines in place. It skips the document write when no result needs a number.
 If the document changes before replacement, the command reads it again and uses the reserved numbers first.
 A reserved number that no result uses stays unused.
 Approval creates the items for the revision that nate approved.

@@ -933,6 +933,7 @@ The child checks the names in `/build` before and after the scan. It refuses the
 The child checks those names again before it starts Git or calls the removal guard.
 The parent reads the process table. It compares mapped paths and link targets as bytes.
 It checks the descriptors, working directory, and root of each live task.
+The Linux sweeps also keep a folder if a sealed program mounts it or a subfolder at another path.
 For a single folder, it stops checking a process when it finds a use of that folder.
 An unreadable task makes the process scan incomplete. The scan skips tasks and descriptors that disappear before the read.
 It checks each path as printed and without a trailing ` (deleted)`.
