@@ -3688,6 +3688,99 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         self.assertIsInstance(progress_history.active_dispatch(self.worker_id, self.session), progress_history.ActiveDispatch)
         self.assertEqual(len(self.sent), 1)
 
+    def test_committed_run_stop_survives_finish(self) -> None:
+        for source in ("record", "staged", "confirmed"):
+            with self.subTest(source=source):
+                path = self.record(["true"], run_id=source)
+                fields = {"run_id": source, "run_stop_committed": True, "stop_reason": "Check replaced"}
+                if source == "record":
+                    self.update_record(path, **fields)
+                else:
+                    suffix = (detached_runs.STAGED_STOP_SUFFIX if source == "staged"
+                              else detached_run_record.CONFIRMED_STOP_SUFFIX)
+                    write_text_atomic(path.with_suffix(suffix), json.dumps(fields))
+                path.with_suffix(detached_runs.PENDING_STOP_SUFFIX).touch()
+                if source != "staged":
+                    self.assertTrue(detached_run_record.read_detached_record(path).get("run_stop_committed"))
+                    self.check_second_stop(path)
+                self.assertEqual(finish(path, 143), 0)
+                saved = worker_lifecycle.read_json_object(path)
+                self.assertEqual(saved["status"], "finished")
+                self.assertIs(saved["run_stop_committed"], True)
+                self.assertNotIn("stop_pass_requested", saved)
+                self.assertFalse(path.with_suffix(detached_runs.PENDING_STOP_SUFFIX).exists())
+                self.assertFalse(path.with_suffix(detached_runs.STAGED_STOP_SUFFIX).exists())
+                self.check_second_stop(path)
+                text = self.sent.pop()
+                self.assertIn("Result: STOPPED (exit 143)", text)
+                self.assertIn("Stop reason: Check replaced", text)
+
+    def test_finish_merges_the_stop_names_from_disk(self) -> None:
+        path = self.record(["true"])
+        self.update_record(path, stop_reason="Check replaced", stop_pass_requested=True)
+        saved = worker_lifecycle.read_json_object(path)
+        del saved["stop_pass_requested"]
+        saved["run_stop_committed"] = True
+
+        def save_new_name(*_args: object, **_kwargs: object) -> None:
+            # Give the writer an older copy than the record on disk.
+            write_text_atomic(path, json.dumps(saved))
+
+        with (patch.object(send, "queue_run_result", side_effect=save_new_name),
+              patch.object(review_hold, "request_kept_delivery")):
+            self.assertEqual(finish(path, 143), 0)
+        merged = worker_lifecycle.read_json_object(path)
+        self.assertIs(merged["run_stop_committed"], True)
+        self.assertNotIn("stop_pass_requested", merged)
+        self.assertEqual(merged["status"], "finished")
+
+    def check_second_stop(self, path: Path) -> None:
+        verify = MagicMock(return_value=detached_runs.CommandGroup(42, "fixture"))
+        signal_group = MagicMock()
+        self.assertFalse(detached_runs.stop_with_reason(path, "Second stop", verify_group=verify,
+                                                       signal_group=signal_group))
+        verify.assert_not_called()
+        signal_group.assert_not_called()
+
+    def test_stop_fields_require_true_and_ignore_retired_fields(self) -> None:
+        path = self.finished_run("old", worker_park_confirmed=False, self_stop=True)
+        original = path.read_bytes()
+        self.assertEqual(finish(path, 0), 0)
+        self.assertEqual(path.read_bytes(), original)
+        for value in (False, 1, "true", None):
+            with self.subTest(value=value):
+                self.update_record(path, run_stop_committed=value, stop_reason="fixture", stop_pass_requested=True)
+                with self.assertRaises(SystemExit):
+                    _ = detached_run_record.read_detached_record(path)
+                with self.assertRaises(worker_lifecycle.WorkerStateUnreadable):
+                    _ = detached_run_record.read_detached_stop_fields(path, path.stem)
+
+    def test_builds_refusal_clears_both_stop_names(self) -> None:
+        scope: process_stop.RunSliceIdentity = {"unit": "fixture.slice", "path": "/fixture.slice",
+                                                "device": 4, "inode": 9}
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                path = self.record(["true"])
+                self.update_record(path, command_slice=scope, run_stop_committed=True, stop_notice_id="notice",
+                                   stop_reason="fixture", completion_after_slice_cleanup=True)
+                if pending:
+                    self.update_record(path, pending_hold_stop_requests=["a" * 32])
+                _ = detached_run_record.read_detached_record(path)
+                self.update_record(path, stop_pass_requested=True)
+                with (patch.object(process_stop, "supported", return_value=True),
+                      patch.object(process_stop, "slice_has_ended", return_value=False),
+                      patch.object(detached_runs, "stop_builds_slice", side_effect=detached_runs.BuildsSliceStopRefused),
+                      self.assertRaises(detached_runs.BuildsSliceStopRefused)):
+                    _ = detached_runs.stop_command(path, "fixture", stop_notice_id="notice")
+                if pending:
+                    with (patch.object(process_stop, "slice_has_ended", return_value=True),
+                          patch.object(process_stop, "release_slice")):
+                        self.assertEqual(finish(path, 143), 0)
+                    self.assertTrue(detached_run_record.confirms_hold_stop(path, path.stem, "a" * 32))
+                saved = worker_lifecycle.read_json_object(path)
+                self.assertNotIn("stop_pass_requested", saved)
+                self.assertNotIn("run_stop_committed", saved)
+
     def test_finish_records_the_stop_when_the_result_send_raises(self) -> None:
         path = self.record(["true"], run_id="stopped")
         self.update_record(path, stop_reason="canceled", stop_pass_requested=True)
@@ -4782,7 +4875,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker("impl", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
         record = self.record(row, "moved")
-        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch, worker_park_confirmed=True)
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
         with patch.object(review_hold, "request_kept_delivery"):
@@ -4822,7 +4915,7 @@ class PaneRunDeliveryTests(unittest.TestCase):
         row = self.fixture.worker("impl", family="codex")
         dispatch, _ = self.begin_pane_pass(row)
         record = self.record(row, "old")
-        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch, worker_park_confirmed=True)
+        record.update(pid=DEAD_PID, pane_dispatch_id=dispatch)
         path = Path(record["log"]).with_suffix(".json")
         write_text_atomic(path, json.dumps(record))
         with patch.object(review_hold, "request_kept_delivery"):
@@ -5170,8 +5263,6 @@ with (root / "release").open() as command:
                 record = self.record(row, name)
                 record.update(pid=DEAD_PID, command_group=DEAD_PID, command_started="private-start",
                               pane_dispatch_id=dispatch)
-                if parked:
-                    record["worker_park_confirmed"] = True
                 path = Path(record["log"]).with_suffix(".json")
                 write_text_atomic(path, json.dumps(record))
                 if family == "claude":
