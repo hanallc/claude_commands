@@ -5667,6 +5667,45 @@ the_list.fire_scheduled(timedelta(minutes=2))
         self.assertIn(empty, found)
         self.assertIn(the_list.folder(MORTY.id) / f"{row.id}.md", found)
 
+    def test_a_new_item_keeps_the_handoff_index_current(self) -> None:
+        _ = self.add("First item")
+        _ = the_list.handoff_list_records({"runner/C11"})
+        report = list_records.ListReport(list_records.ReportKind.BUG, "investigation/runner/I1", "Repair the margin.", "runner/draft-1")
+        with patch.object(the_list, "_rebuilt_handoff_index", side_effect=AssertionError("read every List row")):
+            _ = self.add("Second item")
+            self.assertEqual(the_list.handoff_list_records({"runner/C11"}), [])
+            destination = the_list.file_report(MORTY.id, report, "Repair the margin", owner=RUNNER.id,
+                                               producer=MORTY.id, unit="", source="nate")
+            row, = the_list.handoff_list_records({report.evidence_key})
+        self.assertEqual(row.item.number, destination.number)
+
+    def test_a_report_filing_decodes_only_the_rows_that_name_the_report(self) -> None:
+        others = [self.add(f"Other item {number}").id for number in range(3)]
+        key, scope = "investigation/runner/I1", "runner/draft-1"
+        report = list_records.ListReport(list_records.ReportKind.BUG, key, "Repair the margin.", scope)
+        with patch.object(list_records, "load", wraps=list_records.load) as load:
+            destination = the_list.file_report(MORTY.id, report, "Repair the margin", owner=RUNNER.id,
+                                               producer=MORTY.id, unit="", source="nate")
+            the_list.verify_report_destination(destination, report)
+            same = the_list.file_report(MORTY.id, replace(report, evidence_key="investigation/runner/I2"), "Repair the margin",
+                                        owner=RUNNER.id, producer=MORTY.id, unit="", source="nate")
+        self.assertEqual(same, destination)
+        self.assertTrue({call.args[1] for call in load.call_args_list}.isdisjoint(others))
+        self.assertIn(f"L{destination.number}", {call.args[1] for call in load.call_args_list})
+
+    def test_a_scan_for_a_key_refuses_a_row_with_no_header(self) -> None:
+        item = self.add()
+        _ = (the_list.folder(MORTY.id) / f"{item.id}.md").write_text("Unreadable List row.")
+        with self.assertRaisesRegex(list_records.IncompleteListScan, "missing frontmatter"):
+            _ = list_records.scan_list_records(naming=("investigation/runner/I1",))
+
+    def test_a_scan_for_a_key_with_an_escaped_character_reads_every_row(self) -> None:
+        key = 'runner "quoted"/C1'
+        item = self.add()
+        _ = the_list.link(MORTY.id, item.id, (key,), source="test")
+        rows = list_records.scan_list_records(naming=(key,))
+        self.assertEqual([row.item.reviews for row in rows if key in row.item.reviews], [(key,)])
+
     def test_unreadable_handoff_row_matches_the_index_that_selected_it(self) -> None:
         item = self.add("Report item")
         key = "runner/C11"
