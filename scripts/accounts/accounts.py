@@ -2523,8 +2523,12 @@ def _run_due_profile_moves(identities: tuple[str, ...]) -> list[str]:
     return lines
 
 
-def check_profile_switch_account(family: member_launch.Family, label: str) -> AccountSelection:
-    """Check the frozen account on the launch host without repairing its files."""
+def check_profile_switch_account(family: member_launch.Family, label: str, *, completed: bool = False) -> AccountSelection:
+    """Read the destination home. Check capacity only before a move."""
+    if completed:
+        if family == "codex":
+            return CodexWorkersAccount(label, _codex_account_home(label))
+        return NamedAccount(label, claude_account_dir(label))
     now = datetime.now(timezone.utc)
     if family == "codex":
         _ = numbered_account_label(label, "codex")
@@ -4829,7 +4833,7 @@ def move_profile_account(row: staff.StaffRow, record: staff.StaffSnapshot, targe
             if isinstance(previous, note_file.NumberedAccountLabel):
                 prior, action = previous.label, moves.MemberPinAction.ROLLBACK
             else:
-                prior, action = read_authoritative_role_map().workers, moves.MemberPinAction.MOVE
+                prior, action = target, moves.MemberPinAction.UNPIN
             _ = moves.pin_member(row.id, "workers", prior, test_member=False, expected_revision=revision, action=action)
     if isinstance(result, stop_results.SessionNotFound):
         return SessionMoveRefused(row.id, "no saved session was found")
@@ -11668,7 +11672,8 @@ def _member_pin_command(arguments: list[str]) -> int:
             print(moves.admit_authority_member_move(member, moves.AccountSelectionAdmission(
                 group, test_member=development_roles.is_test_kind(row.kind)), requested, source))
         case ["member-pin-write", identity, "units" | "showrunners" | "producers" | "workers" as group, label,
-              "test-role", "move" | "rollback" | "profile" as action, revision] if (row := moves.move_member(identity)) is not None:
+              "test-role", "move" | "rollback" | "profile" | "unpin" as action, revision] if (
+                  row := moves.move_member(identity)) is not None:
             if not moves.pin_member(staff.StaffId(identity), group, label, action=moves.MemberPinAction(action),
                                     expected_revision=revision, test_member=development_roles.is_test_kind(row.kind)):
                 print("changed")

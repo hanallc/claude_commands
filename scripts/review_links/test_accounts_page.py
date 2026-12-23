@@ -7031,7 +7031,8 @@ window.fetch=async(path,options)=>{
   delaySubmit=false;field('[data-move-submit]').click();await flush();await flush();
   check(visible(row().querySelector('[data-move-profile-entry=remove]')),'Offer Remove for the saved profile.');
   find('[data-role-toggle=impl]').click();
-  const worker=find('[data-profile-member=worker-1]'), move=worker.querySelector('button');
+  const workerRow=()=>find('[data-profile-member=worker-1]');
+  const worker=workerRow(), move=worker.querySelector('button');
   const oneLine=(node,text)=>{
    const range=document.createRange();range.selectNodeContents(node.firstChild);
    return node.firstChild.textContent===text && range.getClientRects().length===1 &&
@@ -7043,26 +7044,52 @@ window.fetch=async(path,options)=>{
   check(oneLine(field('#move-title'),'Move gomez/impl') &&
    oneLine(field('[data-move-member-id=worker-1]'),'gomez/impl'),'Keep the full name in the title and preview.');
   const targets=()=>[...dialog.querySelectorAll('[name=target]')].map(input=>input.value);
-  check(JSON.stringify(targets())==='["codex1"]' && field('[name=target][value=codex1]').checked &&
-   !visible(field('[data-move-capacity-note]')),'Offer only the workers account when the current account differs.');
+  check(targets().join()==='codex1,' && field('[name=target][value=codex1]').checked &&
+   !visible(field('[data-move-capacity-note]')),'Offer both accounts when each has capacity.');
   field('[data-move-cancel]').click();
   const current=members.find(member=>member.id==='worker-1');
+  const openWorker=()=>workerRow().querySelector('[data-move-profile-entry=change]')?.click();
+  const [pool,home]=codexCapacity;
+  codexCapacity.pop();await refresh(false);openWorker();
+  check(JSON.stringify(targets())==='["codex1"]' && field('[name=target][value=codex1]').checked &&
+   !visible(field('[data-move-capacity-note]')),'Offer only the workers account when the current account is full.');
+  field('[data-move-cancel]').click();
+  codexCapacity[0]=home;
+  for(const currentModelFull of [false,true]){
+   capacity['codex:sol']=currentModelFull ? [] : codexCapacity;
+   await refresh(false);openWorker();
+   const onlyKeep=()=>dialog.open && JSON.stringify(targets())==='[""]' &&
+    field('[name=target]').checked && !field('[name=target]').matches(':disabled') &&
+    !visible(field('[data-move-capacity-note]'));
+   check(currentModelFull ? dialog.open && !targets().length : onlyKeep(),'Offer Keep according to model capacity.');
+   if(!dialog.open) continue;
+   model.value='astra';model.dispatchEvent(new Event('input',{bubbles:true}));
+   model.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));await flush();
+   check(onlyKeep() && requests.at(-1).target.account==='codex2' && requests.at(-1).target.profile==='codex:astra:xhigh',
+    'Preview a model change on the current account when the workers account is full.');
+   field('[data-move-cancel]').click();
+  }
+  capacity['codex:sol']=codexCapacity;
+  codexCapacity.unshift(pool);
   current.account='codex1';current.override=true;
   await refresh(false);
-  const workerRow=()=>find('[data-profile-member=worker-1]');
   workerRow().querySelector('[data-move-profile-entry=change]').click();
   check(JSON.stringify(targets())==='["codex1",""]' && !field('[name=target][value=""]').disabled,
    'Offer Keep current account when the worker uses the workers account.');
   field('[data-move-cancel]').click();
-  const original=fresh, workersChoice=codexCapacity[0];
+  const original=fresh;
+  codexCapacity.shift();
   for(const unavailable of ['full','unknown']){
-   if(unavailable==='full') codexCapacity.shift();
-   else fresh=original.replace('data-workers-account="codex1"','data-workers-account=""');
+   if(unavailable==='unknown') fresh=original.replace('data-workers-account="codex1"','data-workers-account=""');
    await refresh(false);
    check(workerRow().innerText.includes('Remove') && !workerRow().querySelector('[data-move-profile-entry=change]'),
     'Keep only Remove when the workers account is '+unavailable+'.');
-   if(unavailable==='full') codexCapacity.unshift(workersChoice);
   }
+  codexCapacity.unshift(pool);
+  await refresh(false);openWorker();
+  check(dialog.open && JSON.stringify(targets())==='[""]' && field('[name=target]').checked,
+   'Keep the current account when the workers account is unknown and capacity returns.');
+  field('[data-move-cancel]').click();
   fresh=original;
   Object.assign(current,{account:'claude1',family:'claude',profile:'claude:opus:high'});
   await refresh(false);

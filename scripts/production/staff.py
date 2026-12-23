@@ -6999,21 +6999,26 @@ def hand_over_retirement_duties(record: StaffSnapshot, row: StaffRow, to: str | 
 
 
 def retire(staff_id: StaffId) -> StaffRow | None:
-    if not is_owner():
+    owner = is_owner()
+    if not owner:
         value = _remote(["retire", staff_id])
         removed = None if value is None else StaffRow.from_json(value)
     else:
         require_stopped(staff_id)
         removed = _retirement_transaction(lambda rows: _retire_row(rows, staff_id))
-        if removed is not None and removed.kind == "worker":
-            cleanup = cast(Callable[[Sequence[StaffRow]], None],
-                           import_module("scripts.agents.shutdown").cleanup_retired_test_state)
-            cleanup((removed,))
     if removed is not None:
         _forget_restart([staff_id])
         # A caller with the row lock removes this state after local cleanup.
         if base_kind(removed.kind) == "producer" and not _joined_operation(*_row_lock(staff_id)):
             forget_retired_producer_state(removed)
+        if owner and removed.kind == "worker":
+            cleanup = cast(Callable[[Sequence[StaffRow]], None],
+                           import_module("scripts.agents.shutdown").cleanup_retired_test_state)
+            try:
+                cleanup((removed,))
+            except (StaffRefused, OSError, ValueError) as error:
+                reason = " ".join(str(error.__cause__ or error).splitlines())
+                print(f"staff: retired {removed.name} ({removed.id}). The model row stays. {reason}", file=sys.stderr)
     return removed
 
 

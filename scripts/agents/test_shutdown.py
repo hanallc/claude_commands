@@ -924,6 +924,9 @@ class ProfileResumeTests(StaffTestCase):
     def test_live_worker_publishes_before_forward_to_mac(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, route="mac")
 
+    def test_live_worker_publishes_on_the_mac_after_forward(self) -> None:
+        self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, route="mac", remote_receipt=True)
+
     def test_live_worker_resume_keeps_the_published_profile(self) -> None:
         self.assert_resume_publishes_the_staged_profile(legacy_group=False, live=True, pending=False)
 
@@ -958,7 +961,7 @@ class ProfileResumeTests(StaffTestCase):
                                                   pending: bool = True, route: str = "local") -> None:
         from datetime import datetime, timezone
 
-        from scripts.accounts import accounts, moves, role_map
+        from scripts.accounts import accounts, moves, next_moves, role_map
         from scripts.accounts.test_moves import ProfileWorkerGroupTests
         from scripts.agents.test_set_model import set_fixture_test_route
         from scripts.agents import member_launch
@@ -1024,9 +1027,9 @@ class ProfileResumeTests(StaffTestCase):
             groups = fixture_groups_file(fixture.root / "home")
             data = cast(dict[str, object], json.loads(groups.read_text()))
             pins = cast(dict[str, dict[str, object]], data["paused_profile_pins"])
-            pins[member.id]["registry_host"] = "registry-fixture"
+            pins[member.id]["registry_host"] = "mac"
             _ = groups.write_text(json.dumps(data))
-            marker = replace(marker, registry_host="registry-fixture")
+            marker = replace(marker, registry_host="mac")
 
         def start(_identity: str, **_options: object) -> stop_resume.ClaudeUp:
             self.assertEqual(moves.paused_profile_operation(member.id, "showrunners"), "")
@@ -1049,6 +1052,11 @@ class ProfileResumeTests(StaffTestCase):
               redirect_stderr(io.StringIO()) as errors):
             if route != "local":
                 def launch(*_args: object, **_kwargs: object) -> int:
+                    if remote_receipt:
+                        self.assertEqual(registry.read_bytes(), before)
+                        with (patch.object(next_moves, "profile_registry_host", return_value="mac"),
+                              patch.object(shutdown, "unit_machine_is_local", return_value=True)):
+                            return shutdown.main(["resume", "--here", member.id])
                     _ = start(member.current_session)
                     return worker.ExitCode.OK
 
@@ -1063,6 +1071,8 @@ class ProfileResumeTests(StaffTestCase):
                 forwarded = stack.enter_context(patch.object(*endpoint, side_effect=launch))
                 self.assertEqual(shutdown.main(["resume", member.name]), 0, errors.getvalue())
                 forwarded.assert_called_once()
+                if remote_receipt:
+                    resume.assert_called_once()
                 return
             if alternate_registry:
                 _ = cast(object, stack.enter_context(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(other_registry)})))

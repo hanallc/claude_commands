@@ -858,12 +858,22 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with (patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": "",
                                       "MODELS_CONFIG_TIER_ONLY": "1"}),
               patch.object(accounts, "profile_account_capacity", return_value=accounts.ProfileAccountCapacity("", ()))):
-            for size in (2, 400):
-                record = staff.StaffSnapshot((*parents, *workers[:size]))
+            productions = tuple(fixture_member("showrunner", name=name) for name in ("west", "east"))
+            desks = tuple(staff.StaffRow(staff.StaffId(f"desk-{i}"), "unit", "desk", staff.ReportsTo(parent.id),
+                                        current_session=staff.StaffId(f"desk-session-{i}"))
+                          for i, parent in enumerate(productions))
+            writers = tuple(replace(workers[3 * i], name="writer", parent=staff.ReportsTo(desk.id))
+                            for i, desk in enumerate(desks))
+            nested = (*productions, *desks, *writers, workers[1], workers[2])
+            for size, roster in ((2, workers[:2]), (400, workers), (4, nested)):
+                record = staff.StaffSnapshot((*parents, *roster))
                 with (staff.supplied_snapshot(record), patch.object(subprocess, "run", wraps=subprocess.run) as run):
                     data = console.accounts_move_data()
                 shells = [cast(list[str], call.args[0]) for call in run.call_args_list if "launch-settings" in call.args[0]]
                 entries = [item for item in cast(list[dict[str, object]], data["members"]) if item["group"] == "workers"]
+                if size == 4:
+                    self.assertEqual([(item["id"], item["name"]) for item in entries[1:-1]],
+                                     [(writers[1].id, "east/desk/writer"), (writers[0].id, "west/desk/writer")])
                 self.assertEqual(len(entries), size)
                 self.assertEqual((entries[0]["id"], entries[0]["name"], entries[-1]["name"]),
                                  (workers[1].id, "alpha/review-000", f"zulu/review-{size // 2 - 1:03}"))

@@ -651,18 +651,34 @@ class RetiredTestStateTests(StaffTestCase):
         from scripts.accounts import moves
         from scripts.lib import registry_rows
 
-        _, _, worker = self.tree()
-
-        key = f"worker.{worker.id}"
-        registry = write_registry(self.root / "retire.conf", {"roles": {key: "claude:sonnet:high"}})
-        with (mock.patch.object(staff, "require_stopped"),
-              mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
-              mock.patch.object(role_map, "is_role_map_host", return_value=True)):
-            _ = moves.pin_member(worker.id, "showrunners", "claude3", test_member=False)
-            self.assertEqual(staff.retire(worker.id), worker)
-            self.assertNotIn(("roles", key), registry_rows.values(registry.read_text()))
-            groups = cast(dict[str, dict[str, object]], json.loads(role_map.groups_file().read_text()))
-            self.assertNotIn(worker.id, groups[role_map.LIVE_MEMBER_PINS])
+        _, unit, first = self.tree()
+        second = fixture_member("worker", name="offline", parent=unit.id)
+        for worker, available in ((first, True), (second, False)):
+            key = f"worker.{worker.id}"
+            registry = write_registry(self.root / "retire.conf", {"roles": {key: "claude:sonnet:high"}})
+            with (self.subTest(available=available), mock.patch.object(staff, "require_stopped"),
+                  mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry), "MODELS_CONFIG_PUBLISH": "0"}),
+                  mock.patch.object(role_map, "is_role_map_host", return_value=True),
+                  mock.patch.object(shutdown_record, "record_path", return_value=self.root / "restart.json")):
+                _ = moves.pin_member(worker.id, "showrunners", "claude3", test_member=False)
+                shutdown_record.save([unit.id, worker.id])
+                with (mock.patch.object(role_map, "is_role_map_host", return_value=available),
+                      mock.patch.object(shutdown, "other_machine", return_value="mac"),
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(staff.retire(worker.id), worker)
+                self.assertIsNone(staff.by_id(worker.id))
+                self.assertEqual(shutdown_record.read(), [unit.id])
+                saved = registry_rows.values(registry.read_text())
+                if available:
+                    self.assertNotIn(("roles", key), saved)
+                    groups = cast(dict[str, dict[str, object]], json.loads(role_map.groups_file().read_text()))
+                    self.assertNotIn(worker.id, groups[role_map.LIVE_MEMBER_PINS])
+                else:
+                    self.assertEqual(saved["roles", key], "claude:sonnet:high")
+                    line, = errors.getvalue().splitlines()
+                    self.assertIn(worker.name, line)
+                    self.assertIn("authority is unavailable", line)
+                    self.assertIn("model row stays", line)
 
     def test_prune_reports_the_recovery_command_once(self) -> None:
         from scripts.accounts import moves

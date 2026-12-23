@@ -876,8 +876,12 @@ class GroupMoveLockTests(unittest.TestCase):
         at = datetime.now(timezone.utc).isoformat()
         with (patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(stop_resume, "move_sessions", return_value=[stop_results.ClaudeUp(identity, "w1:p1", "codex3")])):
-            role_map.write_role_map(role_map.RoleMapChange("workers", "codex2", "Fixture pool.", at))
-            for prior in (moves.FollowMemberGroup(), note_file.NumberedAccountLabel("codex", 4)):
+            for pool, prior in (("", moves.FollowMemberGroup()), ("codex2", moves.FollowMemberGroup()),
+                                ("codex2", note_file.NumberedAccountLabel("codex", 4))):
+                if pool:
+                    role_map.write_role_map(role_map.RoleMapChange("workers", pool, "Fixture pool.", at))
+                else:
+                    self.assertEqual(role_map.read_role_map().workers, "")
                 with self.subTest(prior=prior), patch.object(stop_resume, "move_sessions",
                         return_value=[stop_results.SessionNotFound(identity)]):
                     if isinstance(prior, note_file.NumberedAccountLabel):

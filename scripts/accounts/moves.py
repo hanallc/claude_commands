@@ -41,6 +41,7 @@ class FollowMemberGroup:
 class MemberPinAction(Enum):
     MOVE = "move"
     ROLLBACK = "rollback"
+    UNPIN = "unpin"
     PROFILE = "profile"
 
 
@@ -384,7 +385,7 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         try:
             return role_map.ssh_role_map((*arguments, "test-role", action.value, expected_revision)).strip() != "changed"
         except role_map.RemoteCommandRefused as error:
-            if test_member or not development_pin_command_unsupported(error):
+            if test_member or action is MemberPinAction.UNPIN or not development_pin_command_unsupported(error):
                 raise
             write_base_member_pin(staff_id, group, label, action=action)
             return True
@@ -417,7 +418,7 @@ def pin_member(staff_id: staff.StaffId, group: role_map.Role, target: str, *, te
         else:
             family_pins = role_map.member_family_pins(live_pins.get(staff_id))
             family = _pin_family(group)
-            if clear:
+            if clear or (group == "workers" and action is MemberPinAction.UNPIN):
                 legacy = _member_pins(path, group_map, role_map.TEST_MEMBER_PINS)
                 profiles = role_map.member_family_pins(legacy.get(staff_id))
                 old = profiles.get(family)

@@ -1,6 +1,7 @@
 """Render one navigation shell for the administrative pages."""
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -449,7 +450,14 @@ def accounts_move_data() -> dict[str, object]:
         return row.name
 
     cache: models_registry.ProfileSettingsCache = {}
-    ordered = sorted(record.rows, key=display_name)
+    by_role = {role: [row for row in record.rows if moves.is_profile_member(row, role)]
+               for role, group, _, _ in moves.PROFILE_ROLES if group}
+    member_names = {row.id: display_name(row) for rows in by_role.values() for row in rows}
+    counts = Counter(member_names.values())
+    for rows in by_role.values():
+        for row in rows:
+            if counts[member_names[row.id]] > 1:
+                member_names[row.id] = record.qualified_name(row)
     needs_capacity = False
     for role, group, member_role, title in moves.PROFILE_ROLES:
         owner = models_registry.resolve_profile_owner(role, "", record)
@@ -459,9 +467,7 @@ def accounts_move_data() -> dict[str, object]:
             value = ""
         else:
             value = profile.triple.value()
-        for row in ordered:
-            if not group or not moves.is_profile_member(row, role):
-                continue
+        for row in sorted(by_role.get(role, ()), key=lambda row: member_names[row.id]):
             member_owner = models_registry.resolve_profile_owner(role, row.id, record)
             family = models_registry.member_family(row)
             try:
@@ -471,7 +477,7 @@ def accounts_move_data() -> dict[str, object]:
             home = row.home
             account = Path(home.path).name.lstrip(".") if isinstance(home, staff.SessionHome) else ""
             override = profile is not None and models_registry.is_named_profile_key(profile.key, "worker" if group == "workers" else role)
-            members.append(dict(id=row.id, name=display_name(row), group=group, live=not is_test_kind(row.kind),
+            members.append(dict(id=row.id, name=member_names[row.id], group=group, live=not is_test_kind(row.kind),
                                 account=account, profile=profile.triple.value() if profile else "",
                                 role=role, role_label=member_role, source=profile.key if profile else "", override=override, revision=revision,
                                 family=profile.settings.kind if profile else family))

@@ -1829,6 +1829,7 @@ The tab keeps open roles across refreshes.
 If the read fails, the card shows a warning and keeps any previous rows.
 The next successful read clears the warning.
 Each live worker name includes the parent name, for example `gomez/impl`.
+If two members have the same display name, the page shows their full staff paths.
 Document jobs keep their saved profiles.
 
 1. Select **Move** beside a member.
@@ -1836,10 +1837,10 @@ Document jobs keep their saved profiles.
 3. Select an account with capacity or **Keep current account**.
 4. Select **Save** to move the live member immediately.
 
-A live Codex worker can use only the workers account.
-The page hides **Move** for that worker if the account is unknown or has no capacity.
+A live Codex worker can move to the workers account or keep its current account for a profile change.
+The window shows each choice only if that account has capacity for the selected model.
+The page shows **Move** if any Codex model has at least one choice.
 **Remove** stays available for a worker with its own profile.
-The window offers **Keep current account** for a live Codex worker only if it uses the workers account.
 The row shows the move status while the request runs.
 A failed save keeps the choices in the dialog.
 Select **Remove** to restore the role default.

@@ -4012,12 +4012,15 @@ try{
 function liveCodexWorker(member){
  return member?.live && member.group==='workers' && member.family==='codex';
 }
-function workersTarget(targets,ready){
+function workerChoices(member,targets,ready){
  const account=view.querySelector('[data-workers-account]').dataset.workersAccount;
- if(ready.some(choice=>choice.label===account)) return targets.find(([label])=>label===account);
+ const choices=ready.some(choice=>choice.label===account) ? targets.filter(([label])=>label===account) : [];
+ if(ready.some(choice=>choice.label===member.account)) choices.push(['','','','default']);
+ return choices;
 }
 function renderPilotProfiles(card,history){
  const targets=pilotMoveTargets();
+ const codexCapacity=Object.entries(moveEndpoint.capacity).filter(([key])=>key.startsWith('codex:'));
  const section=card.querySelector('[data-pilot-profiles]');
  const members=moveEndpoint.members.filter(member=>!member.profile_key);
  card.querySelector('[data-next-job-profiles]').hidden=!moveEndpoint.members.some(member=>member.profile_key && member.editable);
@@ -4066,8 +4069,7 @@ function renderPilotProfiles(card,history){
    const saved=history.get(member.id), retry=pendingRemoval(saved);
    const row=addRow(member.name,member.profile,member.live,member.override), actions=row.insertCell();
    children.push(row);row.dataset.profileMember=member.id;
-   const model=member.profile.split(':').slice(0,2).join(':');
-   if(!liveCodexWorker(member) || workersTarget(targets,moveEndpoint.capacity[model] ?? [])){
+   if(!liveCodexWorker(member) || codexCapacity.some(([,ready])=>workerChoices(member,targets,ready).length)){
     const move=profileEntry('Move',member.group,'change',member.id);
     move.setAttribute('aria-label','Move '+member.name);
     actions.append(move);
@@ -4402,25 +4404,23 @@ function refreshPilotMove(){
  const compatible=new Set(ready.map(choice=>choice.label));
  const scheduled=pilotEntry.timing!=='now';
  const worker=liveCodexWorker(member);
- if(worker){
-  const destination=workersTarget(moveTargets,ready);
-  moveTargets=destination ? [destination] : [];
- }
- const canRun=label=>member?.live ? compatible.has(label) && (!worker || label===moveTargets[0]?.[0]) :
+ if(worker) moveTargets=workerChoices(member,moveTargets,ready);
+ const canRun=label=>member?.live ? compatible.has(label || member.account) :
   !profile || pilotEntry.retry?.target.account===label ||
   (scheduled ? pilotAccountFamily(label)===targetFamily : compatible.has(label));
  const choices=entry==='remove' || scope.profile_key ? [] : moveTargets;
  const preferred=profile ? undefined : ready.find(choice=>choice.picked)?.label;
- const selected=account ?? (worker ? choices[0]?.[0] : preferred) ?? '';
+ const selected=worker && !choices.some(([label])=>label===account) ? choices[0]?.[0] : account ?? preferred ?? '';
  const field=moveChoices.closest('fieldset');
  const fable=choices.some(choice=>choice[4]);
  moveDialog.toggleAttribute('data-profile-fable',fable);
  field.hidden=entry==='remove' || Boolean(scope.profile_key);field.disabled=field.hidden;
- moveChoices.replaceChildren(...choices.map(choice=>moveChoice(choice,selected,!canRun(choice[0]))));
- if(member && !field.hidden && (!worker || canRun(member.account))){
-  const keep=moveChoice(['','','','default'],selected,!canRun(member.account));
-  keep.lastChild.textContent='Keep current account';moveChoices.append(keep);
- }
+ const options=member && !worker && !field.hidden ? [...choices,['','','','default']] : choices;
+ moveChoices.replaceChildren(...options.map(choice=>{
+  const label=choice[0], option=moveChoice(choice,selected,!canRun(label || member.account));
+  if(!label) option.lastChild.textContent='Keep current account';
+  return option;
+ }));
  showPilotReset();
  if(profile && !moveChoices.querySelector(':checked')) pilotEntry.account=undefined;
  showMoveCapacityNote(field.hidden ? '' : !choices.length ? 'No target account is available.' :

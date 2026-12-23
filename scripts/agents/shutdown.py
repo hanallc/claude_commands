@@ -784,6 +784,13 @@ def _finish_paused_profile_publication(row: staff.StaffRow) -> None:
     if pending is None:
         return
     if pending.registry_host and pending.registry_host != next_moves.profile_registry_host():
+        machine = stop_resume.member_machine(row)
+        if not machine and base_kind(row.kind) == "worker" and isinstance(row.parent, staff.ReportsTo):
+            parent = staff.initial_snapshot().by_id(row.parent.id)
+            if parent is not None:
+                machine = stop_resume.member_machine(parent)
+        if machine and not unit_machine_is_local(machine):
+            return
         raise ValueError(moves.PAUSED_PROFILE_PUBLICATION_PENDING)
     accounts.replay_paused_profile(row.id, group, pending)
 

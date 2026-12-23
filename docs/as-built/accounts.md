@@ -1751,15 +1751,20 @@ Select **Move** beside a member to change its account, model or effort.
 A live member stays in its current family and moves immediately.
 The move does not wait for the running step.
 You can select any account in that family with capacity for the model.
-A live Codex worker must use the configured workers account.
+A live Codex worker can move only to the configured workers account.
+**Keep current account** allows a model change if the current account has capacity for that model.
+This also applies when the workers account has no capacity.
+Keep saves no account pin. A paused worker saves only the profile.
 Use `accounts.py move workers <label>` to move all live workers.
 The table shows each live worker as `parent/worker`.
 Accounts uses the recorded family, then the account home, then the profile.
 The preview checks capacity for the current model on an account-only move.
 The machine that runs a unit moves it and checks its new account and model.
 A refused move keeps the previous account pin.
-A later group selection also replaces a pending pin for a paused member.
-With **Keep current account**, an idle worker with a closed pane uses the new profile at its next start.
+If the group changes before resume, resume publishes the profile and discards the pending pin.
+The member then follows the group.
+For a worker with a closed pane, **Keep current account** leaves the launch selection unchanged.
+The scheduled result shows the account that the next launch would use.
 A test member must use the test account for its family.
 
 An account move keeps the profile. A later group move replaces the account pin.

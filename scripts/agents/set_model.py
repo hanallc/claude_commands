@@ -710,7 +710,8 @@ def _profile_preview(request: ModelRequest, role: Role, owner: models_registry.P
                     _ = _pilot_profile_account(selected, destination, configuration)
                 account = selected
             elif isinstance(owner, models_registry.EnrolledProfileOwner) and request.account:
-                _check_worker_account(role, routes, desired.kind, request.account)
+                if request.account != actual_account:
+                    _check_worker_account(role, routes, desired.kind, request.account)
                 account = _pilot_profile_account(request.account, destination, configuration)
             elif scheduled:
                 account = accounts.scheduled_profile_destination(request.account, destination.kind)
@@ -1224,8 +1225,11 @@ def _move_peer_account(row: staff.StaffRow, record: staff.StaffSnapshot, owner: 
     from scripts.agents import stop_results
 
     proof = _prove_profile_pane(row, owner, settings)
-    if proof.state is SessionState.CONFIRMED and proof.account == destination:
+    if (proof.state is SessionState.CONFIRMED and proof.account == destination
+            or _recorded_account_move(row, operation, destination)):
         return proof
+    if not is_test_kind(row.kind):
+        _ = _pilot_profile_account(destination, settings, models_registry.preview_snapshot())
     outcome = accounts.move_profile_account(row, record, destination, operation, source)
     if not isinstance(outcome, stop_results.ClaudeUp):
         return SessionResult(SessionState.FAILED, accounts.move_result_line(outcome))
@@ -1290,10 +1294,10 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         progress[row.id] = result
                         submission = moves.record_profile_submission_progress(submission, json.dumps(progress, sort_keys=True))
                         continue
-                destination = accounts.check_profile_switch_account(family, target.account)
+                applied = previous is not None or (saved is not None and _recorded_account_move(row, operation, target.account))
+                destination = accounts.check_profile_switch_account(family, target.account, completed=applied)
                 home = destination.home if isinstance(destination, accounts.CodexWorkersAccount) else destination.dir
                 client = herdr.Herdr(herdr.shared_session())
-                applied = previous is not None or (saved is not None and _recorded_account_move(row, operation, target.account))
                 pane = previous["applied_pane"] if previous is not None else ""
                 if saved is not None and previous is None:
                     candidates = [entry["pane_id"] for entry in client.panes() if entry["session_id"] == applied_id]
@@ -1308,6 +1312,9 @@ def _apply_account_move(preview_id: str, request_id: str, scope: ProfileMoveScop
                         row.id, target.account, operation=operation):
                     raise ValueError("move completion unconfirmed")
                 if not applied:
+                    if saved is not None and not is_test_kind(row.kind):
+                        _ = _pilot_profile_account(target.account, _settings_from_profile(item["profile"]),
+                                                   models_registry.preview_snapshot())
                     outcome = accounts.move_profile_account(row, record, target.account, operation, item.get("actual_account", ""))
                     if isinstance(outcome, stop_results.ClaudeUp) and outcome.account == target.account:
                         pane = outcome.pane_id
@@ -1657,6 +1664,8 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
             return result
         result.update(status="confirmed", reason="", observed_account=proof.account, observed_profile=expected["profile"])
         return result
+    keep_worker_account = (row.kind == "worker" and bool(target.account)
+                           and target.account == expected.get("actual_account"))
     paused = isinstance(row.paused, staff.Paused)
     test_switch = before.kind != settings.kind and is_test_kind(row.kind)
     if paused and test_switch:
@@ -1673,7 +1682,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
                                     if claim.request.operation in (operation.id, operation.previous)
                                     else "the member has an admitted move")
                 return result
-        if target.account and before.kind == settings.kind:
+        if target.account and before.kind == settings.kind and not keep_worker_account:
             reason = _publish_paused_profile(member, expected, operation.id, pilot=prepared.pilot)
             if reason:
                 result["status"], result["reason"] = "pending", reason
@@ -1710,12 +1719,19 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
             proof = _profile_account_proof(row, settings)
             if (proof.state is SessionState.ABSENT and expected.get("actual_account") == expected["account"]
                     and base_kind(row.kind) == "worker"):
+                if keep_worker_account:
+                    from scripts.agents import member_launch
+
+                    assert isinstance(row.role, staff.KnownWorkerRole)
+                    launch = member_launch.worker_launch(row.role.value, settings.kind, member=row,
+                        configuration=models_registry.proposed_profile_configuration(member.edit.rows))
+                    result["account"] = launch.account.label
                 _ = _publish_named_edit(member.edit, member.profile_role)
                 result["status"], result["reason"] = "scheduled", ""
                 return result
-            if proof.account != expected["account"]:
+            if not keep_worker_account and proof.account != expected["account"]:
                 proof = _profile_account_proof(row, before)
-            if proof.account != expected["account"]:
+            if not keep_worker_account and proof.account != expected["account"]:
                 if prepared.pilot and settings.kind == "codex" and is_test_kind(row.kind):
                     selection = moves.member_move_revision("workers", member=row.id, test_member=True)
                     if not selection or not moves.pin_member(row.id, "workers", expected["account"], test_member=True,
@@ -1752,7 +1768,7 @@ def _apply_profile_member(member: PreparedProfileMember, expected: ProfileMember
         if proof.state is not SessionState.CONFIRMED or proof.account != expected["account"]:
             result["status"], result["reason"] = "pending", proof.reason or "the native account is unconfirmed"
             return result
-        if target.account and base_kind(row.kind) == "worker" and not pane_moves.finish_worker_authority_claim(
+        if target.account and not keep_worker_account and base_kind(row.kind) == "worker" and not pane_moves.finish_worker_authority_claim(
                 row.id, expected["account"], operation=operation.id):
             result["status"], result["reason"] = "pending", "move completion unconfirmed"
             return result
@@ -1967,8 +1983,13 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
         for item in prepared.members:
             expected = expected_members[item.row.id]
             operation = operations.get(item.row.id, default_operation)
-            if ((item.result["profile"], item.result["account"]) != (expected["profile"], expected["account"])
-                    and not stop_resume.profile_switch_is_fenced(item.row, operation.id, previous_operation=operation.previous)):
+            if item.result["profile"] == expected["profile"]:
+                if item.result["account"] == expected["account"]:
+                    continue
+                if (isinstance(item.row.paused, staff.Paused) and target.account
+                        and moves.paused_profile_operation(item.row.id, moves.member_group(item.row)) == operation.id):
+                    continue
+            if not stop_resume.profile_switch_is_fenced(item.row, operation.id, previous_operation=operation.previous):
                 raise ValueError("the profile move target has changed")
     frozen = json.dumps(preview, sort_keys=True)
     with moves.claim_profile_submission(request_id, inputs, preview_id, frozen, operation_id=published_operation,
@@ -1989,6 +2010,8 @@ def apply_move(preview_id: str, request_id: str, *, scope: ProfileMoveScope, tar
             if len(outcomes) == 1:
                 only = outcomes[0]
                 report["status"], report["reason"] = only["status"], only["reason"]
+                if only["status"] == "scheduled":
+                    report["account"] = only["account"]
                 observed = only.get("observed_profile")
                 if observed is not None:
                     report["observed_profile"] = observed
