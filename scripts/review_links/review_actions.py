@@ -575,10 +575,15 @@ class StudioNoticeDelivery(ListFeedbackDelivery):
     alert_status: change_page.DeliveryStatus = field(compare=False, repr=False)
 
 
+@dataclass(frozen=True)
+class UnappliedDelivery(ListFeedbackDelivery):
+    """Tell the producer about an action that was not applied. The server repeats it until the producer has it."""
+
+
 def sent_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
                          scope: update_registration.QuestionScope, action: change_page.QuestionOutcome, words: str,
-                         status: change_page.DeliveryStatus, *,
-                         verify_revision: Callable[[], object] | None = None) -> tuple[change_page.MessageDelivery, str]:
+                         status: change_page.DeliveryStatus, *, verify_revision: Callable[[], object] | None = None,
+                         request: str = '') -> tuple[change_page.MessageDelivery, str]:
     from scripts.review_links.change_browser import question_message
 
     if action not in ('answer', 'feedback', 'question'):
@@ -596,6 +601,8 @@ def sent_question_action(item: review_items.ReviewItem, record: update_registrat
     saved: change_page.StoredUserAnswer = {'saved':False,'source':str(record.path),'production':str(document),
         'owner':record.owner,'question':item.title,'answer':words if action == 'answer' else '',
         'message':message,'kind':action}
+    if request:
+        saved['request'] = request
     if isinstance(scoped, ScopedWait):
         command = scoped.command()
         saved['question_id'] = change_page.scoped_reply_exchange(command)
@@ -786,27 +793,45 @@ def save_action_feedback(item: review_items.ReviewItem, action: str, label: str,
     words = new_item_dialog.optional_feedback(words)
     if not words or not item.owner:
         return change_page.NoMessageDelivery(), save(NoReviewActionWordsDelivery())
-    page = action_feedback_page(status, item.key, action, words, revision, until)
-    message = new_item_dialog.append_feedback(f'Review: {label}\n{item.title}', words)
     feedback: change_page.ReviewActionFeedback = {'answer': '', 'delivered': False}
     source = item.source
     if action == 'read' and isinstance(source, review_items.InvestigationSource):
         feedback['answer'] = 'marked read'
         feedback['mark_read'] = {'path': str(source.path)}
+    return _save_words(item.key, item.owner, item.title, action, label, words, save, status, feedback,
+                       revision=revision, until=until)
+
+
+def save_unapplied_words(key: str, producer: staff.StaffId, title: str, label: str, words: str,
+                         save: Callable[[ReviewActionWordsDelivery | NoReviewActionWordsDelivery], str],
+                         status: change_page.DeliveryStatus, *, revision: str) -> ActionFeedbackResult:
+    """Save the message of an action that was not applied. The server sends it again until the producer has it."""
+    if not producer:
+        return change_page.NoMessageDelivery(), save(NoReviewActionWordsDelivery())
+    return _save_words(key, producer, title, 'feedback', label, words.strip(), save, status,
+                       {'answer': '', 'delivered': False, 'not_applied': True}, revision=revision, until='')
+
+
+def _save_words(key: str, owner: staff.StaffId, title: str, action: str, label: str, words: str,
+                save: Callable[[ReviewActionWordsDelivery | NoReviewActionWordsDelivery], str],
+                status: change_page.DeliveryStatus, feedback: change_page.ReviewActionFeedback, *,
+                revision: str, until: str) -> ActionFeedbackResult:
+    page = action_feedback_page(status, key, action, words, revision, until)
+    message = new_item_dialog.append_feedback(f'Review: {label}\n{title}', words)
     record: change_page.StoredReviewMessage = {
-        'saved': False, 'source': str(page.review_list), 'owner': item.owner, 'message': message,
+        'saved': False, 'source': str(page.review_list), 'owner': owner, 'message': message,
         'row': page.rows[0], 'action_feedback': feedback,
     }
-    def save_answer(key: str) -> None:
-        feedback['answer'] = save(ReviewActionWordsDelivery(key))
+    def save_answer(delivery_key: str) -> None:
+        feedback['answer'] = save(ReviewActionWordsDelivery(delivery_key))
 
     with status.locked():
-        previous = retry_action_feedback(status, item.key, action, words, revision, until)
+        previous = retry_action_feedback(status, key, action, words, revision, until)
         if not isinstance(previous, NoActionFeedbackReceipt):
             return previous
         delivery = save_delivery(change_page.ReviewMessagePage(page.review_list, page.production, page.rows,
                                                                page.token, record),
-                                 item.owner, save_answer, status, change_page.NoQuestion())
+                                 owner, save_answer, status, change_page.NoQuestion())
     return delivery, feedback['answer']
 
 

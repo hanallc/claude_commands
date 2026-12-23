@@ -240,7 +240,7 @@ class MergeGatePromotionTests(MergeGateFixture):
         self.assertNotEqual(review.read_bytes(), before)
         old, entry = change_review.pending(review)
         self.assertEqual(old["Change"], "old")
-        self.assertTrue(change_review.record_entry(entry[change_review.CHECK]), entry)
+        self.assertEqual(entry["Change"], "Published", "List 6034: the unit's own line is on the entry before main moves")
         self.assertEqual(entry["Merged"].split(" · ")[1], published[:8])
 
     def test_promotion_retries_its_recorded_fast_forward_after_push_failure(self) -> None:

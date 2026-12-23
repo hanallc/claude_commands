@@ -38,6 +38,8 @@ class RuleComparisons(unittest.TestCase):
         return expected
 
     def test_real_global_catalog(self) -> None:
+        if not style_rules.NATE_STYLE_DIR.is_dir():
+            self.skipTest(f"Missing rule folder {style_rules.NATE_STYLE_DIR}")
         self.assertTrue(self.catalog(None))
 
     def test_catalog_with_member_glob(self) -> None:

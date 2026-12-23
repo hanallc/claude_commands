@@ -569,6 +569,12 @@ A Studio Go or No reads staff once from its authority, and every step of that sa
 These routes clear the snapshot when the action ends.
 Accounts preferences, News polls, and Disks polls keep the snapshot.
 Builds revalidates `memory.json` at its feed interval.
+Each GET of `memory.json` marks the Builds folder with the empty file `viewed` (`memory_files.mark_view`). HEAD makes no mark.
+The feed calculates the page only while this mark is younger than `status.builds.age_limit_seconds`.
+The feed and the server watch the folder for file changes, so a page read ends the pause at once.
+The first GET after a pause waits for a new reading, up to the same limit, so the page shows no old numbers.
+The feed checks the Mac builds and sends the Mac alerts at all times.
+Without an open page it reads no queue view, report or AWS cost.
 The server uses only `If-None-Match` to decide whether to return HTTP 304 for a static file.
 The server sends HTML responses, Review versions and Review indexes with gzip when the client accepts gzip.
 Static HTML, CSS, JavaScript, JSON, SVG and TXT files also support gzip.
@@ -5407,6 +5413,8 @@ The server answers 202 with `X-Send-Hold: pending` until the send ends.
 It then gives the saved response, so each page shows its normal result.
 A read that loses its connection tries again each second. After 30 failed reads, the page shows the error.
 The server checks the address, page token and size before it stores a held request.
+If the server cannot read the signature key, it stores the List request and retries until it can check the signature.
+The server applies the action only if the signature is correct.
 It syncs the file and its folder before it answers 202.
 If the request write fails, the server answers 503 with the code `console_down`.
 The server keeps the first request if another request uses the same ID with different words.
@@ -5441,6 +5449,10 @@ The server records the UTC time, request ID, item, action, state and delay in se
 When the item or question changes, the server keeps the words and the button name in a `not-applied` message.
 The message uses the request ID. It goes to the producer and leaves the item state and the current ask unchanged.
 The server keeps one note per request in `<root>/.review-link-unapplied/`. The item shows the newest note.
+The page gets its reply when the item has the words. An unconfirmed producer message goes again and does not delay a later save of the item.
+The server start puts each pending producer message into the same retry worker, so the message needs no second restart.
+When the Review record is gone, the message keeps the key of its first send. Without a first send, the server saves a delivery record that the start can repeat.
+Only a confirmed message or a message that the sender keeps durably is complete. An unknown result stays pending.
 The next answer to the changed ask removes its note. The words stay in the item.
 A `producer-assignment`, `owner-assignment`, `scheduled-assignment` or `start-assignment` message stays in the item until its delivery.
 The List shows no log entry for it. The server start sends it again with its own words.

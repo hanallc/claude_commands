@@ -2101,11 +2101,13 @@ def stop_on_signal() -> Generator[SweepStop]:
         stop.requested = True
 
     token = SWEEP_STOP.set(stop)
+    walks = removal_guard.WALK_STOP.set(stop_requested)
     earlier = signal.signal(signal.SIGTERM, request)
     try:
         yield stop
     finally:
         _ = signal.signal(signal.SIGTERM, earlier)
+        removal_guard.WALK_STOP.reset(walks)
         SWEEP_STOP.reset(token)
 
 
@@ -6216,6 +6218,10 @@ class SweepNotices:
     def publish(self) -> None:
         folder = Path.home() / removal_guard.LIST_DIRECTORY / "sweep-keeps"
         for path in sorted(self.observed):
+            if stop_requested():
+                # Each notice starts a program and can take seconds; the next sweep judges the folders again.
+                print("sweep notices stopped: a stop signal")
+                return
             marker = folder / hashlib.sha256(os.fsencode(path)).hexdigest()
             try:
                 failure = self.failures.get(path)
@@ -6508,8 +6514,8 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
         try:
             with stop_on_signal():
                 status = assess_unused_folders(dry_run, now, scope, notices)
-            if not dry_run:
-                notices.publish()
+                if not dry_run:
+                    notices.publish()
             return status
         finally:
             SWEEP_NOTICES.reset(token)
@@ -6645,6 +6651,8 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     _ = plan.publish()
     if not removing or not remove_copies:
         for copy in finished.numbered_copies:
+            if stop_requested():
+                break
             finished_output.assess_finished_numbered_copy(copy, notices.record_failure)
     print(steps.line())
     return status if removing else 0

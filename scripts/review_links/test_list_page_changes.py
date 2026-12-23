@@ -377,27 +377,35 @@ class ListPageTests(ListPageFixture):
 """)
             _ = the_list.update(MORTY.id, target.id, {'title': 'Read the new title'}, source='morty')
             self.check_studio_linked_changes(r"""
- const item=dialog.querySelector('[data-list-item]');
- const title=()=>item.querySelector('[data-label="Item"] strong').textContent;
- const form=item.querySelector('[data-title-editor]');
+ const item=()=>dialog.querySelector('[data-list-item]');
+ const title=()=>item().querySelector('[data-label="Item"] strong').textContent;
+ const form=()=>item().querySelector('[data-title-editor]');
+ const kept=()=>item().querySelector('.unapplied-save')?.textContent ?? '';
  let reads=0;
  const fetchItem=window.fetch.bind(window);
  window.fetch=(url,options)=>{
   if(new URL(url,location.href).searchParams.has('item-state')) reads++;
   return fetchItem(url,options);
  };
- const save=()=>form.querySelector('button[type="submit"]').click();
- const notice=item.querySelector('[data-title-error]');
+ const save=()=>form().querySelector('button[type="submit"]').click();
  save();
- await ready(()=>!notice.hidden && !form.elements.title.disabled,'the refused title save');
- check(notice.textContent.includes('The title changed.'),'The editor shows the refusal.');
- check(dialog.open && !form.hidden,'The dialog and editor stay open.');
+ await ready(()=>kept() && form().hidden,'the kept title edit');
+ check(kept().includes('Your Edit title at') && kept().includes('The title changed.'),
+       'The item says that the title edit was not applied, and why.');
+ check(kept().includes('Keep my title draft'),'The item keeps the words of the title edit.');
+ check(dialog.open,'The dialog stays open after the editor closes.');
  check(reads===1 && title()==='Read the new title' && dialog.querySelector('h2').textContent.endsWith(title()),
        'One refresh applies the current title to the row and dialog.');
- check(form.elements.title.value==='Keep my title draft','The title editor keeps the draft.');
- check(document.activeElement===form.elements.title,'Focus returns to the title editor.');
- save();
- await ready(()=>form.hidden && title()==='Keep my title draft','the saved title');
+""")
+            self.assertEqual(list_records.load(MORTY.id, target.id).title, 'Read the new title')
+            self.check_studio_linked_changes(r"""
+ const item=()=>dialog.querySelector('[data-list-item]');
+ const form=()=>item().querySelector('[data-title-editor]');
+ item().querySelector('[data-edit-title]').click();
+ form().elements.title.value='Keep my title draft';
+ form().querySelector('button[type="submit"]').click();
+ await ready(()=>form().hidden && item().querySelector('[data-label="Item"] strong').textContent==='Keep my title draft',
+             'the saved title');
 """)
         self.assertEqual(list_records.load(MORTY.id, target.id).title, 'Keep my title draft')
 
@@ -430,14 +438,14 @@ class ListPageTests(ListPageFixture):
             self.check_studio_linked_changes(r"""
  const overlay=()=>dialog.querySelector('[data-list-item]');
  const read=()=>overlay()?.querySelector('[data-feedback-form] [value="read"]');
- const notice=()=>overlay()?.querySelector('[data-feedback-form] [data-send-status]');
+ const kept=()=>overlay()?.querySelector('.unapplied-save')?.textContent ?? '';
  read().focus();read().click();
- await ready(()=>notice()?.textContent.includes('A new answer arrived'),'the stale read refusal');
+ await ready(()=>kept().includes('A new answer arrived'),'the reason of the kept read');
  check(dialog.open && overlay().dataset.state==='Answered','The first press leaves the Question open.');
  await ready(()=>overlay()?.querySelector('[data-change-exchange]')?.textContent.includes('The window stays open.'),
              'the new answer in the same dialog');
- check(notice().textContent.includes('A new answer arrived'),
-       'The refreshed dialog keeps the refusal message.');
+ check(kept().includes('Your Mark read at') && kept().includes('A new answer arrived'),
+       'The refreshed dialog keeps the reason.');
  check(document.activeElement===read(),'Focus returns to Mark read.');
  read().click();
  await ready(()=>!dialog.open,'the closed Question');
@@ -467,15 +475,14 @@ class ListPageTests(ListPageFixture):
  form().elements.feedback.value='The desktop layout fits.';
  form().elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  works().focus();works().click();
- await ready(()=>card().querySelector('[data-change-notice]').textContent.includes('This change changed'),
-             'the refusal');
+ const kept=()=>dialog.querySelector('[data-list-item] .unapplied-save')?.textContent ?? '';
+ await ready(()=>kept().includes('This change changed'),'the kept verdict');
  await ready(()=>card().querySelector('[data-change-exchange]')?.textContent.includes('The window stays open.'),
              'the refreshed answer');
  check(dialog.open && card().querySelector('details').open,'The dialog and change stay open.');
- check(form().elements.feedback.value==='The desktop layout fits.','The draft stays in Your words.');
- check(card().querySelector('[data-change-notice]').textContent.includes('This change changed'),
-       'The refreshed change keeps the refusal message.');
- check(document.activeElement===works(),'Focus returns to Works.');
+ check(kept().includes('Your Works at') && kept().includes('The desktop layout fits.'),
+       'The item names the verdict that was not applied and keeps its words.');
+ check(works().getAttribute('aria-pressed')!=='true','The verdict of the old form is not applied.');
  works().click();
  await ready(()=>works().getAttribute('aria-pressed')==='true','the saved verdict');
 """)
@@ -2886,13 +2893,13 @@ class ListPageTests(ListPageFixture):
                 self.studio_review_check(r"""
  const detail=()=>recordDetails(row(ITEM_NUMBER));
  const read=()=>detail().querySelector('[value="read"]');
- const notice=()=>detail().querySelector('[data-send-status]');
  const show=()=>detail().querySelector('[data-studio-question-update] button');
  read().click();
- await until(()=>notice()?.textContent.includes('The question changed. Read it, then press Mark read again.'));
- await until(show);
- show().click();
- check(!read()?.disabled && !show(),'Show enables the refreshed Mark read button.');
+ await until(()=>detail().querySelector('.unapplied-save')?.textContent.includes(
+  'The question changed. Read it, then press Mark read again.'));
+ await until(()=>row(ITEM_NUMBER).textContent.includes('Check the narrow layout'));
+ check(row(ITEM_NUMBER).dataset.state==='Answered','The refused read keeps the Question open.');
+ check(!read()?.disabled && !show(),'The item shows the update and enables Mark read.');
 """.replace("ITEM_NUMBER", str(item.number)))
                 _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source=MORTY.name)
                 self.studio_review_check(r"""
@@ -2959,10 +2966,10 @@ class ListPageTests(ListPageFixture):
  const read=()=>detail().querySelector('[value="read"]');
  const show=()=>detail().querySelector('[data-studio-question-update] button');
  read().click();
- await until(show);
+ await until(()=>detail()?.querySelector('.unapplied-save')?.textContent.includes('A new answer arrived'));
  check(item().dataset.state==='Closed','The refused read keeps the Closed state.');
- show().click();
- check(detail().textContent.includes('It fits a tablet.') && !read()?.disabled,'Show refreshes the Closed read form.');
+ check(detail().textContent.includes('It fits a tablet.') && !read()?.disabled && !show(),
+  'The item shows the new answer and enables Mark read.');
  read().click();
  await until(()=>item()?.dataset.unreadAnswer==='false');
 """.replace("ITEM_NUMBER", str(row.number)))

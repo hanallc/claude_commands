@@ -594,7 +594,14 @@ class ChangeMoveTests(ListPageFixture):
                 move.verify(KEY, self.path, saved, item, staff.snapshot())
                 self.assertIs(move.missing(saved, self.history(saved)), move.HistoryPresent.MATCH)
                 list_settings.write_routes(folder, {list_settings.Family.CHANGES: list_settings.Route.MOVED})
-                self.assertEqual(chip(r.load(MORTY.id, item.id)), before)
+                moved = r.load(MORTY.id, item.id)
+                self.assertEqual(chip(moved), before)
+                # A later answer with equal words is a new answer.
+                later = [replace(entry, time=entry.time + timedelta(hours=1), feedback_request_id=identity)
+                         for entry, identity in ((ASK, "later-ask"), (REPLY, "answer:later-ask"))]
+                the_list.save_item(r.item_store(MORTY.id), replace(moved, log=(
+                    *moved.log, *(move.event(KEY, entry) for entry in later))))
+                self.assertEqual(chip(r.load(MORTY.id, item.id)), "answered")
 
     def test_slot_answer_takes_its_author_and_time_from_the_log(self) -> None:
         feedback = review_events.ReviewLog(ASKED, "nate", "feedback: " + QUESTION)

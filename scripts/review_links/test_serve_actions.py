@@ -401,11 +401,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                                                   list_page.form_secret(self.server.root))
             stale_body = urlencode({"keeper": keeper.id, "id": working.id, "request": old_request,
                                     "token": old_token, "action": "read", "words": words, "until": ""})
-            status, response = self.post(studio_page.PAGE_PATH, stale_body)
-            self.assertEqual(status, 400)
-            self.assertEqual(json.loads(response)["reason"],
-                             "A new answer arrived. Read it, then press Mark read again.")
+            note = self.post_kept(studio_page.PAGE_PATH, stale_body, "Mark read", words)
+            self.assertEqual(note.reason, "A new answer arrived. Read it, then press Mark read again.")
             send.assert_not_called()
+            answered = list_records.load(keeper.id, answered.id)
+            self.assertIs(answered.state, list_records.ItemState.ANSWERED)
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
             _ = self.enterContext(patch.object(self.server, "verified_tailscale_address", self.server.bound_address))
             attempt = uuid4().hex
@@ -1600,7 +1600,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                                         'reply':'The compact layout works.'}])
         self.assertEqual(current.item.get('review_id'), 'Q1')
 
-    def test_review_stale_waiting_question_refuses_after_owner_reply(self) -> None:
+    def test_review_stale_waiting_question_keeps_the_words_after_owner_reply(self) -> None:
         case = self.review_fixture()
         key = case.question()
         path = case.question_path(key)
@@ -1613,8 +1613,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         before = path.read_bytes()
         with patch.object(self.server, 'review_cache', cache), patch.object(
                 serve, 'tailscale_ip', return_value='127.0.0.1'):
-            status, reply = self.post(review_page.PAGE_PATH, stale)
-            self.assertEqual(status, 409, reply)
+            _ = self.post_kept(review_page.PAGE_PATH, stale, 'Answer', 'Use that case.')
         self.assertEqual(path.read_bytes(), before)
 
     def test_review_rejects_an_unavailable_assignee_before_saving(self) -> None:
@@ -1724,11 +1723,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         with patch.object(self.server, 'review_cache', cache), patch.object(
                 serve, 'tailscale_ip', return_value='127.0.0.1'), patch.object(
                 review_actions, 'decision_action', return_value=(change_page.NoMessageDelivery(), 'approved')) as action:
-            status, reply = self.post(review_page.PAGE_PATH, request)
-            self.assertEqual(status, 409, reply)
+            note = self.post_kept(review_page.PAGE_PATH, request, 'Approve', '')
             action.assert_not_called()
-            reason = cast(dict[str, str], json.loads(reply))['reason']
-            self.assertIn('changed', reason)
+            self.assertIn('changed', note.reason)
 
     def test_review_rejects_a_form_for_changed_text_in_the_same_state(self) -> None:
         case = self.review_fixture()
@@ -1744,8 +1741,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             first = self.request(studio)
             self.assertEqual(first.status, 200)
             _ = path.write_text(path.read_text().replace('Run fewer checks.', 'Run a different check.'))
-            status, reply = self.post(review_page.PAGE_PATH, request)
-            self.assertEqual(status, 409, reply)
+            _ = self.post_kept(review_page.PAGE_PATH, request, 'Approve', '')
             action.assert_not_called()
             fresh = cache.get()
             self.assertEqual(fresh.records[proposal].state, previous.records[proposal].state)
@@ -1864,7 +1860,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertFalse(case.status.request_attempts)
             self.assertNotIn(proposal, cache.get().records)
 
-    def test_review_conflicts_when_proposal_rank_or_state_changes_or_the_asset_disappears(self) -> None:
+    def test_review_keeps_the_words_when_proposal_rank_or_state_changes_or_the_asset_disappears(self) -> None:
         case = self.review_fixture()
         key, _ = case.decisions()
         path = Path(key.removeprefix('proposal/'))
@@ -1886,30 +1882,31 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 target.unlink(missing_ok=True)
             return read(target)
 
-        with patch.object(self.server, 'delivery_status', case.status), patch.object(change_page, 'send_to_staff') as sent:
+        with patch.object(self.server, 'delivery_status', case.status):
             for finding in ('F037', 'F040', 'F038'):
                 with self.subTest(finding=finding):
-                    sent.reset_mock()
-                    case.fixture.delivery_done.clear()
                     _ = path.write_text(original)
                     cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
                     self.addCleanup(cache.close)
                     snapshot = cache.get()
-                    request = case.card_body(snapshot, key, 'decline')
+                    owner = snapshot.records[key].owner
+                    words = 'Keep the old rank.'
+                    request = case.card_body(snapshot, key, 'decline', words)
                     if finding == 'F037':
                         _ = path.write_text(original.replace('stage: backlog', 'stage: backlog\nbacklog_risk: ★★★'))
                     with patch.object(self.server, 'review_cache', cache), patch.object(proposal_issue, 'issue_lock',
                         side_effect=activate_before_lock if finding == 'F040' else lock), patch.object(
                             proposal_issue, 'read_issue', side_effect=delete_before_asset_read if finding == 'F038' else read):
-                        status, reply = self.post(review_page.PAGE_PATH, request)
-                    if status == 200:
-                        self.assertTrue(case.fixture.delivery_done.wait(TEST_HANG_GUARD_SECS))
-                    self.assertEqual(status, 409, reply)
-                    sent.assert_not_called()
+                        note = self.post_kept(review_page.PAGE_PATH, request, 'Decline', words)
+                    # A deleted record names no owner, so the List producer gets the words.
+                    self.assertEqual(note.producer, staff.list_keeper_id() if finding == 'F038' else owner)
+                    if finding == 'F038':
+                        self.assertFalse(path.exists())
+                    else:
+                        self.assertNotIn('style_answer:', path.read_text())
                     if finding == 'F040':
                         self.assertTrue(entered.is_set())
                         self.assertIn('stage: active', path.read_text())
-                        self.assertNotIn('style_answer:', path.read_text())
 
     def test_review_rechecks_each_record_after_the_first_read(self) -> None:
         case = self.review_fixture(changes=1)
@@ -2092,8 +2089,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             status, body = self.post(studio_page.PAGE_PATH, urlencode({**fields, 'token': 'bad'}))
             self.assertEqual(status, 400, body)
             self.assertIn(b'the List token does not match this page', body)
-            status, body = self.post(studio_page.PAGE_PATH, urlencode({**fields, 'words': other['id']}))
-            self.assertEqual(status, 400, body)
+            _ = self.post_kept(studio_page.PAGE_PATH, urlencode({**fields, 'words': other['id']}), 'Delete picture', '')
+            item = list_records.load(keeper.id, item.id)
+            self.assertEqual(item.evidence, link)
             self.assertFalse(image_store.is_removed(directory / other['id']))
             self.assertFalse(image_store.is_removed(directory / picture['id']))
             status, body = self.post(studio_page.PAGE_PATH, urlencode(fields))
@@ -2211,12 +2209,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(self.hold_states(), ["pending"])
         _ = the_list.refresh_evidence(staff.StaffId(first["keeper"]), first["id"], "No picture.")
         route = studio_page.PAGE_PATH
-        status, reason = self.post(route, urlencode(first))
-        self.assertEqual(status, 400, reason)
-        self.assertIn(b"no longer in this item", reason)
+        _ = self.post_kept(route, urlencode(first), "Delete picture", "")
         supplied_source = {**first, list_page.PICTURE_DELETE_SOURCE: f'{second["keeper"]}/{second["id"]}'}
         status, _ = self.post(route, urlencode(supplied_source))
         self.assertEqual(status, 400)
+        self.assertFalse(image_store.is_removed(picture))
         held = f"{send_hold.HOLD_PATH}/{original['hold']}"
         self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
         status, _, result = self.held_http("GET", held)
@@ -4252,8 +4249,7 @@ const until=async(test,message)=>{
             self.assertEqual(fields['list_item'], address)
             fields.update(outcome='read', feedback='')
             before = archive.read_bytes()
-            refused, _ = self.post(review_page.PAGE_PATH, urlencode(fields | {'list_item': f'{keeper}/{item.id}'}))
-            self.assertEqual(refused, 409)
+            _ = self.post_kept(review_page.PAGE_PATH, urlencode(fields | {'list_item': f'{keeper}/{item.id}'}), 'Mark read', '')
             self.assertEqual(investigation.read_review_record(saved.path).state, investigation.InvestigationState.OPEN)
             status, body = self.post(review_page.PAGE_PATH, urlencode(fields))
             self.assertEqual(status, 200, body)
@@ -5103,6 +5099,7 @@ const until=async(test,message)=>{
                     code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
                     self.assertEqual(code, 200)
                     self.assertTrue(completed.wait(TEST_HANG_GUARD_SECS))
+                    self.assertTrue(self.list_posts.wait_until_none_run())
                     self.assertEqual(json.loads(body)["state"], "read" if action == "read" else "sent")
                     response = cast(dict[str, str], json.loads(body))
                     self.assertNotIn("request", response)
@@ -5239,25 +5236,23 @@ const until=async(test,message)=>{
                 if isinstance(assigned_owner, list_records.UnassignedOwner):
                     send.assert_called_once()
 
-    def test_list_refuses_both_verdicts_on_a_closed_bug(self) -> None:
+    def test_closed_bug_keeps_the_words_and_no_verdict(self) -> None:
         keeper = self.configure_list_keeper()
         owner = fixture_member("showrunner", name="sdlc")
         item = the_list.add(keeper.id, "Fix the closed menu", owner=owner.id, source="nate",
                             changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.DELIVERED})
         closed = the_list.close(keeper.id, item.id, "The menu works.", source="nate")
-        with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
-              patch.object(change_page, "send_to_staff") as send):
+        with patch.object(serve, "tailscale_ip", return_value="127.0.0.1"):
             for signed in (item, closed):
-                for action in ("works", "not works"):
+                for action, label in (("works", "Works"), ("not works", "Not fixed")):
                     with self.subTest(action=action, signed_state=signed.state):
                         request, token = list_page.signed_item_request(
                             list_page.ListRecord(keeper.id, signed), list_page.form_secret(self.root))
                         fields = urlencode({"keeper": keeper.id, "id": item.id, "request": request, "token": token,
                                             "action": action, "words": "Check this choice.", "until": ""})
-                        code, reply = self.post(list_page.PAGE_PATH, fields, headers={send_hold.REPLAY_HEADER: "1"})
-                        self.assertEqual(code, 400, reply)
-                        self.assertEqual(list_records.load(keeper.id, item.id), closed)
-                        send.assert_not_called()
+                        _ = self.post_kept(list_page.PAGE_PATH, fields, label, "Check this choice.")
+                        kept = list_records.load(keeper.id, item.id)
+                        self.assertEqual(replace(kept, log=closed.log, updated=closed.updated), closed)
 
     def test_list_not_fixed_sends_words_or_the_notice(self) -> None:
         keeper = self.configure_list_keeper()

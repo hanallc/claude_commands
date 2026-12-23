@@ -83,7 +83,9 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
             except FileNotFoundError:
                 return NotDone()
             due = pending["due"]
-        return _browser(root, fields, due)
+        header = review_page.SAVE_ATTEMPT_HEADER.lower()
+        attempt = next((value for name, value in headers.items() if name.lower() == header), send_hold.action_id(request_id))
+        return browser_receipt(root, fields, due, attempt)
     if route.path in serve.LIST_ACTION_PATHS:
         return _list_action(root, fields, send_hold.action_id(request_id))
     if route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
@@ -168,8 +170,8 @@ def decide(root: Path, path: str, fields: dict[str, str], key: str, request: str
             prior = change_receipt(root, row.item, change_path, key, request, fields)
             if path in serve.CARD_SAVE_PATHS and isinstance(prior, Done):
                 prior = Done({"outcome": "saved", "words_saved": bool(fields.get("feedback", "").strip())})
-        elif since and not change and path not in serve.CARD_SAVE_PATHS:
-            prior = _browser(root, fields, since)
+        elif (since or key.startswith(("question/", "submission/question/"))) and not change and path not in serve.CARD_SAVE_PATHS:
+            prior = browser_receipt(root, fields, since, attempt)
         if (key.startswith(("question/", "submission/question/"))
                 and isinstance(row, list_records.ScannedListRow) and row.item.question_registration):
             registration = update_registration.read_question_metadata(row.item.id, row.item.question_registration)
@@ -245,8 +247,11 @@ def change_receipt(root: Path, item: list_records.ListItem, path: Path, key: str
     return Done({"answer": answer})
 
 
-def _browser(root: Path, fields: dict[str, str], due: float) -> Receipt:
-    """Delivery recovery owns a pending message after the browser saves the action."""
+def browser_receipt(root: Path, fields: dict[str, str], due: float, request: str) -> Receipt:
+    """Delivery recovery owns a pending message after the browser saves the action.
+
+    Only the same request proves the save of a question. Equal words can be a new decision.
+    """
     key, outcome, words = fields["row"], fields["outcome"], fields["feedback"]
     status = change_page.DeliveryStatus(root)
     if key.startswith(("question/", "submission/")):
@@ -269,18 +274,10 @@ def _browser(root: Path, fields: dict[str, str], due: float) -> Receipt:
         if not isinstance(page, change_page.UserQuestionPage):
             return NotDone()
         saved = page.saved
-        if saved.get("saved_at", 0.0) < due:
+        if not request or saved.get("request") != request:
             return NotDone()
         slots = status.slots(page, path.stem)
         if not (saved["saved"] or status.has_review_save_receipt(page, path.stem, slots.verdict)):
-            return NotDone()
-        if saved.get("kind", "answer") != outcome:
-            return NotDone()
-        if outcome == "answer" and saved["answer"] != words:
-            return NotDone()
-        if outcome == "question" and saved.get("question_text") != words:
-            return NotDone()
-        if outcome in ("feedback", "followup") and ("\n" + words.strip()) not in saved["message"]:
             return NotDone()
         return Done({"answer": saved["answer"]})
     source, _, row = key.partition("/")

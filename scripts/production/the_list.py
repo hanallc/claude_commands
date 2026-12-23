@@ -717,6 +717,7 @@ class ProducerListRead:
 
 
 class ItemChanges(ItemFieldChanges, total=False):
+    part_of: int | list_records.NoPlan
     eta: Eta
     state: ItemState
     tags: tuple[Tag, ...]
@@ -3071,6 +3072,22 @@ def record_step(keeper: staff.StaffId, identity: str, event: list_records.StepSt
         return changed
 
 
+@admitted
+def record_plan_approval(keeper: staff.StaffId, identity: str, event: list_records.PlanApproved) -> ListItem:
+    """Record the approval once. Keep the Plan state and unread mark."""
+    store = item_store(keeper)
+    with store.locked():
+        item = list_records.load(keeper, identity)
+        for entry in reversed(item.log):
+            if isinstance(entry.what, list_records.PlanApproved):
+                if entry.what == event:
+                    return item
+                break
+        changed = replace(item, log=(*item.log, ItemChange(now(), event, PAGE_SOURCE)))
+        _save(store, changed)
+        return changed
+
+
 def _require_proposal_request(item: ListItem) -> None:
     if item_type(item) is ItemType.PROPOSAL and item.requested_by is not RequestedBy.NATE:
         raise ListError("Only nate can request a Proposal.")
@@ -3081,7 +3098,7 @@ _WAIT_TIME = "Remove the start time or the open dependencies before scheduling t
 
 
 def _task_start(keeper: staff.StaffId, kind: ItemType, owner: ItemOwner, changes: ItemChanges,
-                *, reopening: bool = False) -> ItemChanges:
+                *, reopening: bool = False, from_unit_queue: bool = False) -> ItemChanges:
     if isinstance(owner, UnassignedOwner):
         raise ListError(f"A {kind.value} item needs an owner.")
     if changes.get("state") is ItemState.NEW:
@@ -3097,6 +3114,8 @@ def _task_start(keeper: staff.StaffId, kind: ItemType, owner: ItemOwner, changes
         return {**changes, "state": ItemState.SCHEDULED}
     if changes.get("state") is ItemState.SCHEDULED:
         raise ListError("Give the Scheduled item a start time and instructions.")
+    if from_unit_queue and kind is ItemType.TASK and changes.get("state") is ItemState.QUEUED:
+        return changes
     return _start_fields(changes, reset_eta="eta" not in changes)
 
 
@@ -3143,6 +3162,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
         before_save: Callable[[int], None] | None = None,
         state_rules: StateRules = StateRules.FREE,
         mark_edit: MarkEdit = NO_MARK_EDIT,
+        from_unit_queue: bool = False,
         ) -> ListItem:
     """Create an item. Call before_save with its reserved number under the allocation lock."""
     store = item_store(keeper)
@@ -3180,7 +3200,7 @@ def add(keeper: staff.StaffId, title: str, *, owner: ItemOwner, source: str,
             raise ListError(f"{identity}: the next available number is L{next_number}")
         changes = {**changes, "item_type": kind}
         if task:
-            changes = _task_start(keeper, kind, actual_owner, changes)
+            changes = _task_start(keeper, kind, actual_owner, changes, from_unit_queue=from_unit_queue)
         item = _new_item(chosen, title, owner, keeper, source, changes, requested_by=requested_by,
                          new_item_draft_id=new_item_draft_id)
         if model is list_settings.Model.NEW:
@@ -7908,6 +7928,14 @@ class SequenceLink:
         return SequenceLink(fields[0], fields[1], LinkOrder(fields[2]))
 
 
+def _step_height(member: int, path: frozenset[int], followers: Mapping[int, Sequence[int]],
+                 heights: dict[int, int]) -> int:
+    if member not in heights:
+        later = [after for after in followers.get(member, ()) if after not in path]
+        heights[member] = 1 + max((_step_height(after, path | {member}, followers, heights) for after in later), default=-1)
+    return heights[member]
+
+
 class SequenceLinkIndex:
     """Index direct links and share each After group among its members."""
 
@@ -7955,14 +7983,7 @@ class SequenceLinkIndex:
             followers.setdefault(link.target, []).append(link.item)
         members = {member for link in group for member in (link.item, link.target)}
         heights: dict[int, int] = {}
-
-        def height(current: int, path: frozenset[int]) -> int:
-            if current not in heights:
-                later = [after for after in followers.get(current, ()) if after not in path]
-                heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
-            return heights[current]
-
-        top = max(height(member, frozenset()) for member in sorted(members))
+        top = max(_step_height(member, frozenset(), followers, heights) for member in sorted(members))
         return tuple(tuple(sorted(member for member in members if heights[member] == level))
                      for level in range(top, -1, -1))
 
@@ -8047,6 +8068,13 @@ def _wait_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
     return replace(item, blocked_by=blocked, marks=marks)
 
 
+def wait_for_words(words: str, next_step: str = "", marks: frozenset[ItemMark] = NO_ITEM_MARKS) -> ItemChanges:
+    """Record work without an item once in the next step and mark the item Blocked."""
+    if not words or f"\n{words}\n" in f"\n{next_step}\n":
+        return {}
+    return {"next_step": f"{next_step}\n{words}" if next_step else words, "marks": marks | {ItemMark.BLOCKED}}
+
+
 def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str) -> ListItem:
     """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing."""
     def edit(item: ListItem) -> ListItem:
@@ -8058,26 +8086,32 @@ def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], w
             linked = _wait_after(keeper, item, number)
             # The end of the last link starts a Blocked item. A Queued item stays in its queue until its owner starts it.
             item = replace(linked, marks=item.marks) if item.state is ItemState.QUEUED else linked
-        if words and f"\n{words}\n" not in f"\n{item.next_step}\n":
-            next_step = f"{item.next_step}\n{words}" if item.next_step else words
-            item = replace(item, next_step=next_step, marks=item.marks | {ItemMark.BLOCKED})
-        return item
+        return replace(item, **wait_for_words(words, item.next_step, item.marks))
 
     change, event = _link_edit(edit)
     return _change(keeper, identity, change, event, source, unread=False).item
 
 
-def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
-    """Remove an After link. An item that waited on it starts when nothing else holds it."""
-    blocked = tuple(link for link in item.blocked_by if (link.number, link.condition) != (number, AFTER_CONDITION))
-    if item_type(item) is ItemType.TASK and _new_model(keeper):
-        return _settle_task(keeper, item, replace(item, blocked_by=blocked), now(), requested={})
+def _remaining_links(item: ListItem, number: int) -> tuple[ItemDependency, ...]:
+    return tuple(link for link in item.blocked_by if (link.number, link.condition) != (number, AFTER_CONDITION))
+
+
+def _without_after(keeper: staff.StaffId, item: ListItem, number: int) -> tuple[ListItem, bool]:
+    """Remove the link and report whether it was the last cause of the Blocked mark."""
+    blocked = _remaining_links(item, number)
     held = ItemMark.BLOCKED in item.marks and not _done_before(keeper, number)
     befores = tuple(link.number for link in blocked if link.condition == AFTER_CONDITION)
-    starts = held and len(befores) == len(blocked) and all(_done_before(keeper, link) for link in befores)
-    # The start delay belongs to the After links: it goes with the last one.
-    item = replace(item, blocked_by=blocked, start_delay_hours=item.start_delay_hours if befores else 0)
-    return follow_start(item, now()) if starts else item
+    released = held and len(befores) == len(blocked) and all(_done_before(keeper, link) for link in befores)
+    return replace(item, blocked_by=blocked, start_delay_hours=item.start_delay_hours if befores else 0), released
+
+
+def _drop_after(keeper: staff.StaffId, item: ListItem, number: int) -> ListItem:
+    """Remove an After link. An item that waited on it starts when nothing else holds it."""
+    if item_type(item) is ItemType.TASK and _new_model(keeper):
+        changed = replace(item, blocked_by=_remaining_links(item, number))
+        return _settle_task(keeper, item, changed, now(), requested={})
+    changed, released = _without_after(keeper, item, number)
+    return follow_start(changed, now()) if released else changed
 
 
 def _link_edit(edit: Callable[[ListItem], ListItem]) -> tuple[Callable[[ListItem, datetime], ListItem],
@@ -9610,6 +9644,36 @@ def turn_into(keeper: staff.StaffId, identity: str, target: ItemType, request: s
     return item
 
 
+@admitted
+def make_plan(keeper: staff.StaffId, identity: str, items: tuple[int, ...], request: str) -> ListItem:
+    """Record completion with the request after all items name the Plan."""
+    plan = turn_into(keeper, identity, ItemType.PLAN, request)
+    if not items:
+        return plan
+    store = item_store(keeper)
+    with store.locked():
+        plan = list_records.load(keeper, identity)
+        source = f"plan conversion {plan.number}, request {request}"
+        if (item_type(plan) is not ItemType.PLAN or plan.state is ItemState.CLOSED
+                or any(entry.source == source for entry in plan.log)):
+            return plan
+        for number in items:
+            item = list_records.load(keeper, f"L{number}")
+            if plan.number in after_numbers(item):
+                item, released = _without_after(keeper, item, plan.number)
+                if released:
+                    item = with_marks(item, item.marks - {ItemMark.BLOCKED})
+                note = f'Removed "After item {plan.number}" because this item is now part of that Plan.'
+                item = replace(item, log=(*item.log, ItemChange(now(), note, source)))
+            elif item.part_of == plan.number:
+                continue
+            _save(store, replace(item, part_of=plan.number))
+        queued = ItemChange(now(), FieldChange("Updated", {"state": ItemState.QUEUED}), source)
+        plan = replace(plan, state=ItemState.QUEUED, log=(*plan.log, queued))
+        _save(store, plan)
+        return plan
+
+
 def _convert_item(keeper: staff.StaffId, identity: str, item_type: ItemType, kind: WorkItemKind | PageRequest,
                   source: str, assignment: TaskAssignment | WorkItemAssignment) -> ListItem:
     if (item_type is ItemType.TASK) != isinstance(assignment, TaskAssignment):
@@ -10733,9 +10797,10 @@ def has_priority_start(item: ListItem, request: str) -> bool:
     return isinstance(action_words_notice(item, priority_start_key(request)), PageFeedback)
 
 
-def work_on_now(keeper: staff.StaffId, identity: str, request: str) -> ListItem:
+def work_on_now(keeper: staff.StaffId, identity: str, request: str, *,
+                check: Callable[[ListItem], None] = lambda _: None) -> ListItem:
     page = PageRequest(request_id(request), "work-on-now", "Work on now")
-    return start_item(keeper, identity, {}, source=PAGE_SOURCE, page=page)
+    return start_item(keeper, identity, {}, source=PAGE_SOURCE, page=page, check=check)
 
 
 def queue_item(keeper: staff.StaffId, identity: str, *, top: bool, source: str,
@@ -10857,11 +10922,13 @@ def _start_item(keeper: staff.StaffId, item: ListItem, fields: ItemChanges, mome
 
 
 def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, source: str,
-               page: PageRequest | NoPageRequest = NoPageRequest.ABSENT) -> ListItem:
-    """Start a New or Queued item: it goes to Working, with its ETA and work group."""
+               page: PageRequest | NoPageRequest = NoPageRequest.ABSENT,
+               check: Callable[[ListItem], None] = lambda _: None) -> ListItem:
+    """Check the item under the write lock before the start changes its state, ETA or work group."""
     fields: ItemChanges = {}
 
     def edit(item: ListItem, moment: datetime) -> ListItem:
+        check(item)
         _open(item)
         if isinstance(page, PageRequest):
             _require_work_buttons(keeper, item)
@@ -10940,7 +11007,8 @@ def owner_queue[QueueEntry: (ListItem, ListSummary)](
         mark = next((mark for mark in ItemMark if mark in item.marks), None)
         return QueueRow(item, item.state, place, mark, top(item))
 
-    queued = sorted(rows(ItemState.QUEUED), key=lambda item: (order.get(item.id, len(order)), item.number))
+    work = (item for item in rows(ItemState.QUEUED) if item_type(item) is not ItemType.PLAN)
+    queued = sorted(work, key=lambda item: (order.get(item.id, len(order)), item.number))
     return (*(row(item) for item in rows(ItemState.WORKING)),
             *(row(item, place) for place, item in enumerate(queued, start=1)),
             *(row(item) for item in rows(ItemState.NEW)))

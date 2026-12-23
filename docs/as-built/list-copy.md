@@ -56,8 +56,9 @@ The proof stops before the first operation if either role is unavailable.
 Each role runs the agent tools with its own session and no model.
 
 `inside.PageServer` runs the real page server. It can stop and start again.
+The page server sends a pending message again only when it starts. A proof of a retry stops and starts the server.
 `inside.box_browser` opens a headless browser that reaches only the box.
-The workflow page loads one library from the internet. The copy gets that file before the box starts, and the browser answers the address from it.
+The copy gets one library file, `library_address` in `config/list_copy.conf`, before the box starts. The browser answers that address from the file. The Workflows page loads no library.
 
 `list_copy.py run -- <program>` runs one program on a fresh copy and gives its output and exit code. Use the paths in the box.
 
@@ -74,3 +75,51 @@ The folder gets `report.json`, the outbox, the server log and the pictures.
 
 A failed check of parts 2 to 4 is a leak. Stop each use of the copy until the cause is repaired.
 Run the proof again after a change to `scripts/list_copy/` or to the stores of the List.
+
+## Validate the List
+
+1. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py validate --report <folder>`.
+2. Read `<folder>/report.json`.
+3. Run `~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py compare <approved-folder> <new-folder>`.
+
+Validation removes the previous `report.json` before it starts. It keeps other files in the report folder.
+It uses a fresh sealed copy and the actions in `validation_list.py`.
+It adds one producer and two units to the staff of the copy.
+It adds each type that the List command offers.
+It queues two items, changes their order, starts a task, delivers it and closes it.
+
+The report gives the Git revision, operation count, failures and each missing part.
+Each operation records four parts.
+
+1. The changed fields of each List record, including queues and the next number
+2. The new outbox lines
+3. All test items of each role, including items without a queue place
+4. The visible state, marks, step and action buttons on each affected item page
+
+The report uses names for test items and roles. Other items keep their numbers.
+The driver compares file stamps before and after each operation. It reads only changed files for the comparison.
+A projection repeats the item, so the report gives its name and a change marker.
+A failed notice can follow a successful save. The driver finds the new item in the store in either case.
+A read failure names its part. The other parts and later operations continue.
+
+The driver uses one tab per operation. It starts a new browser after a page failure.
+It waits for the current card and the saved log entry before it reads the badges.
+The report uses the fixed names in `workflow.conf`. It keeps other visible action labels as `shown: <word>`.
+For a button press, it records the immediate and later results.
+
+The report uses the validation clock.
+It gives the operation name for a time that the operation sets.
+It gives planned times in seconds from the start.
+A missing feature has the value `not built` and the plan step that supplies it.
+Validation returns 1 for an operation failure. A missing feature alone does not fail the run.
+The comparison ignores the revision. It prints each changed operation and part and returns 1 for a difference.
+
+### Validation clock
+
+Only the validation command adds `stand_ins/clock` to `PYTHONPATH`.
+Python loads `usercustomize.py` at startup.
+The run starts at noon UTC on January 1, 2030. Each operation starts one hour after the previous start.
+The driver replaces `/sealed/work/clock-offset` with the difference in seconds from the system clock.
+Each Python process uses that offset for `time.time()` and `datetime.now()`.
+Firefox applies the same offset to each new document before its page scripts run.
+Monotonic time stays unchanged for time limits.

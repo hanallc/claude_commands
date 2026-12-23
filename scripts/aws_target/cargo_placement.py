@@ -1,4 +1,4 @@
-"""Admit cargo-liner merge tests and send one test to one CPU box."""
+"""Admit cargo-liner tests and send one test to one CPU box."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -19,13 +19,11 @@ def cargo_slots(registry: conf.ConfigRead) -> int:
     return target_config.lane_count(target_config.enabled_lane_limit(registry, 'cargo-aws', 'cargo-liner'))
 
 
-def cargo_policy(repository: eligibility.RepositoryIdentity, kind: str, command: tuple[str, ...], *,
-                 merge_test: bool) -> placement.AllowedHost | placement.FixedExclusion:
+def cargo_policy(repository: eligibility.RepositoryIdentity, kind: str, command: tuple[str, ...]
+                 ) -> placement.AllowedHost | placement.FixedExclusion:
     if (not isinstance(repository, eligibility.KnownRepository)
             or target_config.lane_repository_name(repository.policy_name) != 'cargo-liner'):
         return placement.FixedExclusion('Only cargo-liner can use this target')
-    if not merge_test:
-        return placement.FixedExclusion('This target requires a merge test')
     if kind != 'test' or command[:3] != ('cargo', 'nextest', 'run'):
         return placement.FixedExclusion('This target requires a direct cargo nextest run test')
     try:

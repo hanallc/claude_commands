@@ -3210,21 +3210,24 @@ def unread_linked_change_answers(item: ReviewItem) -> Iterator[review_events.Rev
     source = item.source
     assert isinstance(source, review_items.ChangeSource)
     log = review_items.dated_review_log(source.row.get('Review log', ''), user_zone())
-    read = read_change_answers(source) if source.row.get('Verdict') and item_changes.moved() else frozenset[str]()
+    read = read_change_answers(source) if source.row.get('Verdict') and item_changes.moved() else frozenset[tuple[str, datetime]]()
     yield from (answer for answer in linked_change_answers(source, log)
-                if answer.words.removeprefix('Answer: ') not in read
+                if (answer.words.removeprefix('Answer: '), answer.time) not in read
                 and question_path.has_unread_answer(change_page.linked_reply_time(answer), log))
 
 
-def read_change_answers(source: review_items.ChangeSource) -> frozenset[str]:
-    """Give the answers that the List item keeps as read. A change can get a verdict with no read event."""
+def read_change_answers(source: review_items.ChangeSource) -> frozenset[tuple[str, datetime]]:
+    """Give the answers that the List item keeps as read. A change can get a verdict with no read event.
+
+    The time separates a later answer with equal words.
+    """
     key = item_changes.row_key(source.path, source.row['#'])
     index = item_changes.index()
     if key not in index.holders:
         return frozenset()
-    return frozenset(pair.answer.text for pair in index.items[index.holders[key]].item.filed_exchanges
+    return frozenset((pair.answer.text, pair.answer.time) for pair in index.items[index.holders[key]].item.filed_exchanges
                      if pair.source_key == key and isinstance(pair.answer, list_exchange.ExchangeAnswer)
-                     and pair.answer.read is list_exchange.AnswerRead.READ)
+                     and pair.answer.read is list_exchange.AnswerRead.READ and isinstance(pair.answer.time, datetime))
 
 
 def linked_change_answer(item: ReviewItem) -> review_events.ReviewLog | None:
