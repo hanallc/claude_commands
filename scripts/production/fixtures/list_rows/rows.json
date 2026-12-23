@@ -1,6 +1,6 @@
 {
  "L101": {
-  "version": 10,
+  "version": 11,
   "zone": "America/New_York",
   "fields": {
    "number": "101",
@@ -26,7 +26,9 @@
    "step": null,
    "part_of": null,
    "delivered_in_plan": false,
-   "plan_approved": false
+   "plan_approved": false,
+   "not_before": "",
+   "is_question": false
   },
   "has_unread_reply": false,
   "news_time": "2026-11-16T18:00:00+00:00",
@@ -80,7 +82,7 @@
   }
  },
  "L102": {
-  "version": 10,
+  "version": 11,
   "zone": "America/New_York",
   "fields": {
    "number": "102",
@@ -106,7 +108,9 @@
    "step": null,
    "part_of": null,
    "delivered_in_plan": false,
-   "plan_approved": false
+   "plan_approved": false,
+   "not_before": "",
+   "is_question": false
   },
   "has_unread_reply": false,
   "news_time": "2026-11-16T18:00:00+00:00",
@@ -160,7 +164,7 @@
   }
  },
  "L103": {
-  "version": 10,
+  "version": 11,
   "zone": "America/New_York",
   "fields": {
    "number": "103",
@@ -186,7 +190,9 @@
    "step": null,
    "part_of": null,
    "delivered_in_plan": false,
-   "plan_approved": false
+   "plan_approved": false,
+   "not_before": "",
+   "is_question": true
   },
   "has_unread_reply": false,
   "news_time": "",

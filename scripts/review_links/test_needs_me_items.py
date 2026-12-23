@@ -1156,6 +1156,10 @@ window.reloadRetries=async row=>{
  show('all');await flush();
  check(!failuresAbove().length,'Move the failure back to the visible row.');
  check(document.body.innerText.includes('Choice expired.'),'Show the refusal after All.');
+ last.click();
+ finishPost({status:200,state:'saved',kept:true,applied:false,action:'Approved',reason:'This ask is no longer open.'});await flush();
+ check(row.innerText.includes('Your Approved was not applied. This ask is no longer open.') && !visible(last),
+  'The row says that the approval was not applied.');
  show('needs-me');
  const oldest=document.querySelector('[data-number="3"] .wait-item button[type=submit]');
  oldest.focus();oldest.click();

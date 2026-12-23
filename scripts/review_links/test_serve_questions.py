@@ -71,8 +71,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(saved.log[-1].what, list_records.GoGiven(closed))
         self.assertNotIsInstance(saved.unread_since, datetime)
         self.assertEqual(the_list.answerable_asks(saved, staff.snapshot()), ())
-        again, reply = self.post(go_ledger.GO_PATH, body)
-        self.assertEqual((again, json.loads(reply)["reason"]), (400, "This ask is no longer open."))
+        note = self.post_kept(go_ledger.GO_PATH, body, "Go", "")
+        self.assertEqual((note.keeper, note.identity, note.producer), (morty.id, item.id, saved.producer))
+        self.assertEqual(list_records.load(morty.id, item.id).asks, saved.asks)
         self.assertEqual(len(self.go_ledger_records()), 1)
 
     def test_list_go_reads_remote_staff_once_before_the_reply(self) -> None:
@@ -86,10 +87,10 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             reads.append("read")
             return members
 
-        def counted_save(root: Path, ledger: Path, body: str, client: str, *,
+        def counted_save(root: Path, ledger: Path, body: str, client: str, *, go_id: str = "",
                          review_records: list_page.ImmediateReviewRecords
                          ) -> tuple[str, list_page.SavedActionState | None]:
-            saved = save(root, ledger, body, client, review_records=review_records)
+            saved = save(root, ledger, body, client, go_id=go_id, review_records=review_records)
             at_reply.append(len(reads))
             return saved
 
@@ -787,6 +788,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(list_records, "load", side_effect=load_fails_after_the_click_read)):
             code, reply, _delivery = self.post_go(body)
         self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]), (503, "The Go could not be saved. Try again."))
+        # The server stops before it repeats the failed Go, so only the next start reads the record.
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         kept, = self.go_ledger_records()
         self.assertTrue(load(morty.id, item.id).asks[0].is_open)
         self.assertEqual(go_ledger.check(self.root, kept.stem, unit.id),
@@ -1032,8 +1035,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(list_records.load(keeper.id, target.id), target)
             self.assertEqual(action(request, "unlink-item", words)[0], 200)
             self.assertEqual(list_records.load(keeper.id, item.id), removed)
-            self.assertEqual(action(uuid4().hex, "unlink-item", json.dumps([target.number, before]))[0], 400)
-            self.assertEqual(list_records.load(keeper.id, item.id), removed)
+            stale = uuid4().hex
+            old_links = json.dumps([target.number, before])
+            form = urlencode({"keeper": keeper.id, "id": item.id, "request": stale, "until": "",
+                              "token": list_page.request_token(self.root, keeper.id, item.id, stale),
+                              "action": "unlink-item", "words": old_links})
+            _ = self.post_kept(studio_page.PAGE_PATH, form, "Unlink item", old_links)
+            current = list_records.load(keeper.id, item.id)
+            self.assertEqual(replace(current, log=removed.log, updated=removed.updated), removed)
 
             undo = uuid4().hex
             status, saved = action(undo, "undo-unlink-item", request)
@@ -1058,23 +1067,34 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertEqual(list_records.load(keeper.id, source.id).related_to, (target.number,))
 
     def test_sequence_unlink_joins_the_same_hold_from_each_member(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds.remove=60\n")
         keeper, source = self.list_keeper_item("Check the links")
         _, target = self.list_keeper_item("Keep the other item")
         _ = the_list.update(keeper.id, source.id, {"related_to": (target.number,)}, source="morty")
         with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((keeper,)))):
-            self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number)[0], 400)
+            # The server stores this request and refuses its empty Sequence when the hold ends.
+            status, state, empty = self.post_sequence_hold(keeper.id, target, target.number)
+            self.assertEqual((status, state), (202, "held"), empty)
             after = list_records.ItemDependency(target.number, the_list.AFTER_CONDITION)
             _ = the_list.update(keeper.id, source.id, {"related_to": (), "blocked_by": (after,)}, source="morty")
             status, state, first = self.post_sequence_hold(keeper.id, source, target.number)
             self.assertEqual((status, state), (202, "held"), first)
+            self.assertNotEqual(first["hold"], empty["hold"])
             self.assertEqual(self.post_sequence_hold(keeper.id, target, target.number, token_override="bad")[0], 400)
             status, state, second = self.post_sequence_hold(keeper.id, target, target.number)
             self.assertEqual((status, state, second.get("hold")), (202, "held", first.get("hold")), second)
+            before = [list_records.load(keeper.id, item.id) for item in (source, target)]
+            endpoint = f"{send_hold.HOLD_PATH}/{empty['hold']}"
+            self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
+            status, _, refused = self.held_http("GET", endpoint)
+            self.assertEqual((status, refused.get("reason")), (400, "Use the Sequence shown on this page."), refused)
+            self.assertEqual([list_records.load(keeper.id, item.id) for item in (source, target)], before)
             endpoint = f"{send_hold.HOLD_PATH}/{first['hold']}"
+            self.assertCountEqual(self.hold_states(), ["joined", "pending", "released"])
             self.assertEqual(self.held_http("POST", endpoint + "/undo")[0], 200)
             self.assertEqual(self.held_http("GET", endpoint)[2].get("hold_state"), "undone")
-            self.assertCountEqual(self.hold_states(), ["joined", "undone"])
+            self.assertCountEqual(self.hold_states(), ["joined", "released", "undone"])
         self.assertEqual(the_list.after_numbers(list_records.load(keeper.id, source.id)), (target.number,))
 
     def test_sequence_unlink_retry_returns_the_undone_join_after_restart(self) -> None:
@@ -1261,6 +1281,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(json.loads(response)["parked"], "false")
                 self.assertEqual(json.loads(response)["unpark_outcome"], "expired")
                 self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(self.list_posts.wait_until_none_run())
                 saved = list_records.load(morty.id, item.id)
                 self.assertEqual(saved.parked_until, expiry)
                 self.assertEqual(saved.log[:-1], parked.log)
@@ -1275,6 +1296,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(json.loads(response)["parked"], "true")
                 self.assertEqual(json.loads(response)["unpark_outcome"], "expired")
                 self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(self.list_posts.wait_until_none_run())
                 self.assertEqual(list_records.load(morty.id, item.id), reparked)
                 expired = list_page.ListUnparkSubmission(list_page.UnparkOutcome.EXPIRED,
                                                          change_page.NoMessageDelivery())
@@ -1287,6 +1309,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(json.loads(response)["parked"], "false")
                 self.assertEqual(json.loads(response)["unpark_outcome"], "cleared")
                 self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(self.list_posts.wait_until_none_run())
                 deliver.assert_called_with(list_page.ListUnparkSubmission(list_page.UnparkOutcome.CLEARED,
                     list_page.ListFeedbackDelivery(morty.id, item.id, fresh)))
                 delivered.clear()
@@ -1295,6 +1318,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(json.loads(response)["parked"], "false")
                 self.assertEqual(json.loads(response)["unpark_outcome"], "no_active_parking")
                 self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(self.list_posts.wait_until_none_run())
                 deliver.assert_called_with(list_page.ListUnparkSubmission(list_page.UnparkOutcome.NO_ACTIVE_PARKING,
                     change_page.NoMessageDelivery()))
                 newer = the_list.park(morty.id, item.id, new_time + timedelta(hours=1), source="morty")
@@ -1304,6 +1328,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 self.assertEqual(json.loads(response)["parked"], "true")
                 self.assertEqual(json.loads(response)["unpark_outcome"], "cleared_newer_parking_active")
                 self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+                self.assertTrue(self.list_posts.wait_until_none_run())
                 self.assertEqual(list_records.load(morty.id, item.id), newer)
 
                 park_request = uuid4().hex
@@ -1506,9 +1531,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 release.set()
                 if started.is_set():
                     self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
-            finished.clear()
+            # The server gives the saved reply again and starts no delivery.
             self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
-            self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(deliveries[0][0], morty.id)
             self.assertEqual(len(deliveries), 1)
             self.assertEqual(list_records.load(morty.id, item.id), opened)
@@ -1536,12 +1560,13 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             closed = the_list.close(morty.id, item.id, "This report is retired.", source="nate")
             code, body = self.post(list_page.PAGE_PATH, urlencode(fields))
             self.assertEqual((code, json.loads(body)["state"]), (200, "saved"))
-            self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(
-                {**fields, "request": f"{request}.{uuid4().hex}"}))[0], 400)
+            _ = self.post_kept(list_page.PAGE_PATH, urlencode(
+                {**fields, "request": f"{request}.{uuid4().hex}"}), "Ask question", words)
             current = self.request(list_page.PAGE_PATH + "?" + urlencode({"item-state": item.id, "keeper": morty.id}))
             self.assertEqual(current.status, 200)
             self.assertEqual(json.loads(current.body)["item_state"], "Closed")
-            self.assertEqual(list_records.load(morty.id, item.id), closed)
+            kept = list_records.load(morty.id, item.id)
+            self.assertEqual(replace(kept, log=closed.log, updated=closed.updated), closed)
             self.assertEqual(len(deliveries), 2)
 
             with self.subTest(recovery="live retry takes the claim"):
@@ -1834,10 +1859,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(list_page, "deliver_with_outcome", side_effect=deliver),
               patch.object(change_page, "send_question", return_value=question_outcome()) as send):
-            for _ in range(2):
-                finished.clear()
-                self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
-                self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS), "List question delivery did not finish.")
+            self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
+            self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS), "List question delivery did not finish.")
+            self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
             send.assert_called_once()
         self.assertEqual([(question.question_id, question.words) for question in list_records.load(morty.id, item.id).questions],
                          [("Q1", words)])

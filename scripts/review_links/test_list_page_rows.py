@@ -218,6 +218,49 @@ class ListPageTests(ListPageFixture):
 """, reduced_motion=True)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_a_title_save_waits_for_an_earlier_save_of_the_item(self) -> None:
+        self.browser_action_sequence(r"""
+ const original=window.fetch,hold='a'.repeat(24);
+ let release;
+ window.fetch=(url,options)=>{
+  if(options?.body?.get?.('action')==='edit-title')
+   return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
+  if(url==='/send-hold/'+hold) return new Promise(resolve=>{
+   release=()=>resolve(Response.json({title:'Second title',title_sort:'second title'}));
+  });
+  return original(url,options);
+ };
+ const title=()=>row.querySelector('[data-label="Item"] strong').textContent;
+ row.querySelector('[data-edit-title]').click();
+ const editor=row.querySelector('[data-title-editor]');
+ editor.elements.title.value='Second title';
+ editor.requestSubmit();
+ const settled=async test=>{while(!test()) await new Promise(resolve=>setTimeout(resolve,5));};
+ await settled(()=>release);
+ check(title()==='Second title' && row.querySelector('[data-title-error]').hidden,'The new title shows during the wait.');
+ release();
+ await settled(()=>editor.hidden);
+ check(title()==='Second title' && row.querySelector('[data-title-error]').hidden,'The title stays after the save.');
+""", reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_an_action_that_was_not_applied_restores_the_row_and_clears_the_sent_words(self) -> None:
+        self.browser_action_sequence(r"""
+ for(const action of ['top','remove']){
+  form=recordDetails(row).querySelector('[data-feedback-form]');
+  const state=row.dataset.state,words=form.elements.words;
+  words.value='Check the new title.';
+  words.dispatchEvent(new Event('input',{bubbles:true}));
+  submit(action);
+  finishPost({state:'saved',kept:true,applied:false,words_saved:true});
+  while(form.dataset.sending) await new Promise(resolve=>setTimeout(resolve,5));
+  check(row.dataset.state===state && !row.querySelector('.list-top-mark'),action+' leaves the item as it was.');
+  check(form.elements.words.value==='',action+' does not offer the saved words again.');
+  check(!row.textContent.includes('Not saved') && !row.textContent.includes('not confirmed'),action+' shows no save failure.');
+ }
+""", reduced_motion=True)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_refused_schedule_actions_keep_the_instruction(self) -> None:
         start = list_records.ScheduledRun(datetime(2099, 11, 27, 21, tzinfo=UTC), "Check the time.")
         _ = the_list.add(MORTY.id, "Check the time", owner=OWNER.id, source="nate",
@@ -1794,10 +1837,10 @@ class ListPageTests(ListPageFixture):
             _ = self.studio_evaluate(refresh)
             self.studio_wait("document.querySelector('[data-for-you-sources]').textContent.includes('List:')")
             _ = self.studio_evaluate("document.querySelector('[data-go-box-form=go] button').click()")
-            self.studio_wait("document.querySelector('[data-go-failure]')?.textContent.includes('Not sent: This ask is no longer open.')")
+            self.studio_wait("document.querySelector('[data-for-you-notice]').textContent.includes('Your Go was not applied. This ask is no longer open.')")
             _ = path.write_bytes(original)
-            _ = self.studio_evaluate(refresh)
-            self.studio_wait("!document.querySelector('[data-go-box-form=go]')")
+            # The read after the answer can still run and take in this event, so send it again.
+            self.studio_wait(f"({refresh},!document.querySelector('[data-go-box-form=go]'))")
 
     def test_go_requests_show_as_needs_me_rows_and_no_closes_one(self) -> None:
         # List 3193: open Go requests show oldest first in the rows that stop work now.

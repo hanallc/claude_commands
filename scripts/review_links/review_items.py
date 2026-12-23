@@ -2237,10 +2237,33 @@ def read_reply_target(root: Path, key: str, members: staff.StaffSnapshot) -> Rev
     """Resolve a reply key without reading unrelated record bodies or queue state."""
     zone = user_zone()
     kind, _, value = key.partition('/')
-    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QI][1-9][0-9]*)', key)
+    if key.startswith("submission/question/"):
+        try:
+            if key.count("/") == 2:
+                request = new_item_dialog.read_request_id(key.rsplit("/", 1)[1])
+                question = new_item_dialog.SubmissionKind.QUESTION
+                recipient = new_item_dialog.request_recipient(question, request)
+                address = review_submissions.SubmissionAddress(question, recipient, request)
+                with review_submissions.submission_for_delivery(address) as native:
+                    if isinstance(native, review_submissions.LocatedSubmission):
+                        return submission_item(native.saved(), members)
+            else:
+                scoped = new_item_dialog.read_submission_key(key)
+                with review_submissions.scoped_submission(scoped, members=members) as located:
+                    return submission_item(located.saved(), members)
+        except record_store.SubmissionError as error:
+            raise ReviewRecordMissing(str(error)) from error
+        raise ReviewRecordMissing("The sent question does not exist.")
+    shown_id = re.fullmatch(r'([A-Za-z0-9][A-Za-z0-9_.-]*)/([QIL][1-9][0-9]*)', key)
     if shown_id is not None:
         shown_owner, number = shown_id.groups()
         owner_id = next((row.id for row in members.rows if row.name == shown_owner), staff.StaffId(shown_owner))
+        if number.startswith('L'):
+            for path in update_registration.list_question_paths(owner_id):
+                if path.stem == number and update_registration.question_number_at(path) == number:
+                    question = update_registration.read_question_record(path, owner_id)
+                    return question_item(question, members, zone=zone)
+            raise ReviewRecordMissing('The Review item does not exist.')
         kind = 'question' if number.startswith('Q') else 'investigation'
         value = f'{owner_id}/{number}'
     selected: list[ReviewItem] = []

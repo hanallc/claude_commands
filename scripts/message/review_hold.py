@@ -2522,6 +2522,8 @@ def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime |
 
 
 def _scheduled_release_time(state: RecipientBatchState) -> ProducerReleaseTime | NoReservedMessageBatch:
+    if state.ready and state.wait is not BatchWait.DIRECTOR and isinstance(state.timer, ScheduledProducerTimer):
+        return state.timer.release
     release = _release_time(state)
     timer = state.open_timer if isinstance(state.open_timer, ScheduledProducerTimer) else state.timer
     if (state.wait is BatchWait.DIRECTOR and isinstance(release, ProducerReleaseTime)
@@ -2568,6 +2570,8 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
         else:
             if urgent or state.reservations:
                 retry = ProducerReleaseTime(message.sent + batch_retry_seconds())
+                if urgent and isinstance(state.timer, ScheduledProducerTimer) and message.sent < state.timer.release.epoch < retry.epoch:
+                    retry = state.timer.release
             elif updated.ready:
                 retry = ProducerReleaseTime(message.sent)
             else:

@@ -309,8 +309,7 @@ class DenyRuleReachTests(TestCase):
                 *console_sender,
             ),
             "Review answer": (
-                (SERVE, "review_post", "self.read_review_save"),
-                (SERVE, "read_review_save", "self.save_review"),
+                (SERVE, "review_post", "self.save_review"),
                 (SERVE, "save_review", "self.deliver_review"),
                 (SERVE, "browser_answer", "change_browser.submit"),
                 (SERVE, "browser_answer", "change_page.deliver"),

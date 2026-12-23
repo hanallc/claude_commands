@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from importlib import import_module
 from pathlib import Path
 import select
 import subprocess
@@ -51,6 +52,8 @@ CHANGED = 75
 
 def accept_request(started_ns: int) -> bool:
     """Read one request and refuse code that changed during or after import."""
+    # Include the move retry modules in the source check before the request.
+    _ = import_module("scripts.agents.shutdown_record")
     checkout = Path(__file__).resolve().parents[2]
     stamps = loaded_module_stamps(checkout)
     _ = sys.stdout.buffer.write(READY)
