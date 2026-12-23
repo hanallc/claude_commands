@@ -41,7 +41,9 @@ def phase_directory(session_dir: Path, phase: str) -> Path:
 
 
 def run_directory(directory: Path) -> Path:
-    """Return the run folder that holds a phase folder."""
+    """Return the run folder that holds a phase folder. The run folder of a unit with no run level gives itself."""
+    if session_folder.is_unit_folder(directory):
+        return directory
     root = session_folder.session_root()
     if root is not None and directory.is_relative_to(root):
         match directory.relative_to(root).parts:
