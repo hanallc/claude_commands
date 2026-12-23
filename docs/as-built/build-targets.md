@@ -16,7 +16,7 @@ A held target admits only work that its hold rules permit.
 
 - `scripts/lib/conf.py` reads the config as `key=value` lines.
   No job selects `cargo-aws` until Nate adds it to `targets` and sets `enabled.cargo-aws=on`.
-  The target accepts only direct `cargo nextest run` tests for cargo-liner with the merge test mark.
+  The target accepts direct `cargo nextest run` commands only for cargo-liner. Both unit and merge tests qualify.
   Local steps, tree writes and macOS tests cannot use it.
   The hourly Spot cap is 0.157 USD. The queue tries the next target if the box cannot run the test.
   natedev uses `kind.natedev=local` and `platform.natedev=linux`.
