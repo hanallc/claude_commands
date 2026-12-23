@@ -1033,17 +1033,26 @@ class GateStartupUnmeasured:
     """No saved run measures the time from a launch reply to the tests."""
 
 
+def _gate_history() -> sqlite3.Connection:
+    """Open the newest complete index with the gate tables.
+
+    A schema change starts a rebuild of about one hour. The older complete index keeps the times in that hour.
+    """
+    path = buildlog_index.complete_gate_index_in(store.root())
+    if not isinstance(path, Path):
+        raise sqlite3.OperationalError('No complete build log index has the gate tables')
+    return sqlite3.connect(buildlog_index.read_only_path_uri(path), uri=True)
+
+
 def gate_startup_seconds(directory: Path, now: float, window_seconds: int) -> float | GateStartupUnmeasured:
     """Measure the median time from a launch reply to the start of tests."""
-    from scripts.buildlog import index
-
     try:
         launched: dict[str, float] = {}
         for at, attempt in ledger.GateSpendingReader(directory).startup_launches(now - window_seconds, now):
             _ = launched.setdefault('gate-' + attempt, at)
         if not launched:
             return GateStartupUnmeasured()
-        with closing(sqlite3.connect(index.read_only_path_uri(index.index_path()), uri=True)) as connection:
+        with closing(_gate_history()) as connection:
             starts = cast(list[tuple[str, object]], connection.execute(
                 'SELECT id, started_at FROM gate_runs WHERE id IN (SELECT value FROM json_each(?))',
                 (json.dumps(list(launched)),)).fetchall())
@@ -1068,7 +1077,7 @@ def recorded_module_seconds(modules: Sequence[str]) -> dict[str, float]:
     No readable record gives an empty map, and the box then starts the modules in name order.
     """
     try:
-        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+        with closing(_gate_history()) as connection:
             return gate_record.module_seconds(connection, modules, store.CLOUD_GATE_PLACE)
     except (OSError, sqlite3.Error):
         return {}
@@ -1094,7 +1103,7 @@ def slow_module_seconds(modules: Sequence[str], vcpus: int) -> dict[str, float]:
     count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
     keys = [module.removeprefix('scripts/').split('/', 1) for module in modules]
     try:
-        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+        with closing(_gate_history()) as connection:
             rows = cast(list[tuple[float | None]], connection.execute(_SLOW_MODULE_SECONDS_SQL,
                 {'keys': json.dumps(keys), 'vcpus': vcpus, 'count': count}).fetchall())
     except (OSError, sqlite3.Error):
@@ -1107,7 +1116,7 @@ def _full_gate_seconds(vcpus: int, affected: dict[str, float]) -> float:
     jobs = whole_machine_jobs(conf.read('gate').number('whole_machine_jobs_per_cpu'), vcpus)
     count = conf.read_or_repository('test_times').whole('slowest.claude_commands.runs')
     try:
-        with closing(sqlite3.connect(buildlog_index.read_only_path_uri(buildlog_index.index_path()), uri=True)) as connection:
+        with closing(_gate_history()) as connection:
             rows = cast(list[tuple[str, float]], connection.execute("""
                 SELECT r.id, r.wall_s FROM gate_runs AS r
                 WHERE r.vcpus = ? AND r.max_jobs = ? AND r.status = 0 AND r.aborted = 0

@@ -2215,7 +2215,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             self.assertEqual((status, hold), (202, "held"))
             # The operator check ran when the hold started. The replay from this server does not repeat it.
             operator.return_value = False
-            status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer), (200, "", {"result": result}))
             stop.assert_called_once_with(reference, handle, "Use the next slot.", 0, stored=True)
             # A replay without a valid proof is refused.
@@ -3716,9 +3716,8 @@ class ServerAddressHealthTests(unittest.TestCase):
         close = serve.ReviewLinksServer.server_close
 
         def hold_repair(index: refusal_answer_index.RefusalAnswerIndexMaintenance, *,
-                        stopping: Callable[[], bool] = lambda: False) -> None:
-            if release.wait(TEST_HANG_GUARD_SECS):
-                maintain(index, stopping=stopping)
+                        stopping: Callable[[], bool] = lambda: False) -> bool:
+            return release.wait(TEST_HANG_GUARD_SECS) and maintain(index, stopping=stopping)
 
         def close_with_pending_repair(server: serve.ReviewLinksServer) -> None:
             worker = server.refusal_index_recovery

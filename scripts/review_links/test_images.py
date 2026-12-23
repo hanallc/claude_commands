@@ -5690,7 +5690,7 @@ async function pasteImage(id, png, scenario) {
                                     (35, 5, 75), (75, 6, 155), (155, 7, 315),
                                     (315, 8, 615), (614, 8, 615), (615, 9, 915)):
                 clock.return_value = now
-                images.recover_answers(self.root, retries, maintenance)
+                self.assertFalse(images.recover_answers(self.root, retries, maintenance))
                 self.assertEqual(send.call_count, calls)
                 self.assertEqual(retries[address].due, due)
         self.assertFalse(first_index.exists())

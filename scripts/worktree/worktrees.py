@@ -2111,6 +2111,8 @@ def _check_land_queue(path: Path, tip: str, main: str, items: object) -> None:
         if not isinstance(item, dict):
             raise ValueError("invalid land queue row")
         row = cast(dict[str, object], item)
+        if row.get("kept_for"):
+            continue
         label, commits, batch = row.get("label"), row.get("commits"), row.get("batch", "")
         if (not isinstance(label, str) or not label or not isinstance(commits, list)
                 or not isinstance(batch, str) or not (commits or batch)):

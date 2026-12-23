@@ -6466,9 +6466,22 @@ class QueueExplanationTests(MemoryQueueFixture):
                 placed = replace(inputs, reservations=(local,), running=(inputs.running[0], remote))
                 self.assertEqual(gate.admission_pass(placed, inputs.now, policy).rows[0].decision.state, "admit")
 
+        direct = replace(inputs, reservations=(local, {**other, "step": "nextest"}))
+        self.assertEqual(gate.admission_pass(direct, inputs.now, policy).rows[0].decision.state, "hold")
+        # A Verify run of the exempt unit holds no slot, so its reservation counts.
+        exempt_verify: admission_records.Reservation = {**other, "step": "nextest", "queue_waiter": {
+            **inputs.ordered[0][1], "verify": admission_records.VerifyCall("test", "verify test sample", 1, 1)}}
+        verified = replace(inputs, reservations=(local, exempt_verify))
+        self.assertEqual(gate.admission_pass(verified, inputs.now, policy).rows[0].decision.state, "hold")
+        user = replace(inputs, user_command_owners=frozenset({rows[0].owner}))
+        self.assertEqual(gate.admission_pass(user, inputs.now, policy).rows[0].decision.state, "admit")
+
         shared_run = LiveBuildRun(90, "90", inputs.now - 35)
+        waiting_row = inputs.ordered[0][1]
         scenarios: tuple[tuple[admission_records.Reservation, ...], ...] = (
-            (local, {**other, "step": "nextest"}),
+            (local, {**other, "step": "run"}),
+            (local, {**other, "step": "nextest", "uses_verify_slot": True}),
+            (local, {**other, "step": "nextest", "queue_waiter": {**waiting_row, "ci_runner": "runner-a"}}),
             ({**local, "build_run": shared_run}, {**other, "build_run": shared_run}),
         )
         for reservations in scenarios:
@@ -6492,16 +6505,16 @@ class QueueExplanationTests(MemoryQueueFixture):
         _ = self.running(200, 2, age=30, fields={"repo": repo, "step": "test-affected"})
         _ = self.waiting(300, 2 * GIB, 20, repository_name=repo, step="gate")
         _ = self.waiting(400, 2 * GIB, 10, repository_name=repo, step="test-affected")
-        self.processes[500] = "nextest"
-        _ = self.waiting(500, 2 * GIB, 5, repository_name=repo, step="nextest")
+        self.processes[500] = "app"
+        _ = self.waiting(500, 2 * GIB, 5, repository_name=repo, step="run")
         inputs = replace(self.snapshot_inputs(), host=admission_records.HostMemory(60 * GIB, 60 * GIB))
         policy = replace(admission_policy_fixture(),
             repository_runs=admission_records.RepositoryRunLimits({f"natedev.{repo}": 2}))
-        head, follower, nextest = gate.admission_pass(inputs, inputs.now, policy).rows
+        head, follower, app = gate.admission_pass(inputs, inputs.now, policy).rows
         self.assertEqual(cast(admission_records.HeadAdmissionStatus, head.reason).cause,
                          admission_records.RunLimitWait(2, 2, repo, "natedev"))
         self.assertEqual(follower.reason, admission_records.BehindHead("worker-300", NOW_EPOCH - 1200, "session-300"))
-        self.assertIsInstance(nextest.admission, gate.ProposedAdmission)
+        self.assertIsInstance(app.admission, gate.ProposedAdmission)
 
         # A head that waits for its repository limit holds back no other step also when it does not fit (rule 8).
         path, waiter = inputs.ordered[0]
@@ -6543,6 +6556,13 @@ class QueueExplanationTests(MemoryQueueFixture):
         self.assertEqual(follower.reason, admission_records.BehindHead("worker-300", NOW_EPOCH - 1200, "session-300"))
         self.assertEqual(self.passed_by_started_owner(inputs, result),
                          {other.owner: gate.PassedRows(2, 0, 0, 0, 0, 0)})
+
+        # The other repository also starts while the Cargo folder of both Hana steps is in use.
+        busy = placement.CargoFolder(self.root / "busy")
+        in_use = replace(inputs, cargo_folders={head.owner: busy, follower.owner: busy},
+                         occupied_cargo_folders=frozenset({busy}))
+        self.assertEqual([row.decision.state for row in gate.admission_pass(in_use, inputs.now, policy).rows],
+                         ["hold", "hold", "admit"])
 
         # A step with a free run place that waits only for the GPU slot also holds back only its repository.
         room_for_run = replace(policy, repository_runs=admission_records.RepositoryRunLimits(
@@ -7021,17 +7041,23 @@ class ConfiguredAdmissionPolicyTests(MemoryQueueFixture):
                 f"lanes.natedev.claude_commands={limit}\nlanes.natedev.hana=99\n{EXEMPT_LINE}")
             with exempt_staff():
                 runs = admission_records.read_memory_config().policy.repository_runs
-            self.assertEqual(runs.for_step("natedev", "claude_commands", "gate"),
+            self.assertEqual(runs.for_step("natedev", "claude_commands", "gate", ci_job=False),
                              admission_records.RepositoryRunLimit(limit))
             self.assertEqual(runs.for_repository("natedev", "claude_commands"),
                              admission_records.RepositoryRunLimit(limit))
             self.assertEqual(runs.for_repository("natedev", "hana"), admission_records.RepositoryRunLimit(99))
             # A repository with no lane row counts as 0, never as unlimited: each step waits.
             for step in ("gate", "check", "build"):
-                self.assertEqual(runs.for_step("natedev", "no-row", step), admission_records.RepositoryRunLimit(0))
+                self.assertEqual(runs.for_step("natedev", "no-row", step, ci_job=False),
+                                 admission_records.RepositoryRunLimit(0))
             self.assertTrue(runs.missing_local_lane("no-row"))
-            self.assertEqual(runs.for_step("natedev", "claude_commands", "check"),
-                             admission_records.RepositoryRunLimit(0) if limit == 0 else admission_records.NoRepositoryRunLimit())
+            # List 6096: each Cargo build command counts. A start of the app, a format check and a CI job do not count.
+            for step in ("check", "clippy", "nextest", "build", "doc", "bench", "miri", "mend"):
+                self.assertEqual(runs.for_step("natedev", "claude_commands", step, ci_job=False),
+                                 admission_records.RepositoryRunLimit(limit), step)
+            uncounted = admission_records.RepositoryRunLimit(0) if limit == 0 else admission_records.NoRepositoryRunLimit()
+            for step, ci_job in (("run", False), ("fmt", False), ("nextest", True), ("build", True)):
+                self.assertEqual(runs.for_step("natedev", "claude_commands", step, ci_job=ci_job), uncounted, step)
             self.assertEqual(runs.exempt_unit, EXEMPT_NAME)
 
     def test_missing_or_invalid_test_margin_uses_the_fallback_and_valid_margin_freezes(self) -> None:

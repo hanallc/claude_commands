@@ -8473,7 +8473,7 @@ window.fetch=async(path,options)=>{
         def render_page() -> accounts_page.AccountsRender:
             return accounts_page.AccountsRender(accounts_page.page(), .1, time.time())
 
-        def read_model(home: Path, identity: str, _family: str, **_native: object) -> accounts.ObservedSessionModel:
+        def read_model(home: Path, identity: str, _family: str, **_native: object) -> accounts.CountedSessionModel:
             return observed.models[home, identity]
 
         def read_status(**_options: object) -> accounts.StatusReading:

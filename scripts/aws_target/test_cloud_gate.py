@@ -6599,6 +6599,32 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                          ['test_new.py', 'test_slow.py', 'test_fast.py'])
         self.assertEqual(outcome['status'], 'complete', outcome)
 
+    def test_gate_times_come_from_the_older_complete_index_during_a_rebuild(self) -> None:
+        override_fixture_settings(self.root / 'test_times.conf', 'slowest.claude_commands.runs=5')
+        module = 'scripts/fixture/test_slow.py'
+        self.record_gate_startup()
+        with closing(sqlite3.connect(index.index_path())) as connection, connection:
+            connection.execute("""INSERT INTO gate_runs (id, vcpus, status, aborted, selection)
+                VALUES ('full', 16, 0, 0, 'full')""").close()
+            connection.execute("""INSERT INTO gate_modules
+                (run_id, src, started_at, suite, module, attempt, restart, wall_s, status)
+                VALUES ('full', 'aws/2026-01.jsonl', '2026-01-15', 'fixture', 'test_slow.py', 1, '', 300, 0)""").close()
+
+        def times() -> tuple[object, ...]:
+            return (cloud_gate.gate_startup_seconds(self.state, self.now, 1200), cloud_gate.recorded_module_seconds([module]),
+                    cloud_gate.slow_module_seconds([module], 16))
+
+        complete = index.index_path()
+        expected = (60, {module.removeprefix('scripts/'): 300}, {module: 300})
+        self.assertEqual(times(), expected)
+        rebuild = 'CREATE INDEX IF NOT EXISTS fixture_index ON steps (status)'
+        with mock.patch.object(index, 'COST_INDEXES', (*index.COST_INDEXES, rebuild)):
+            self.assertNotEqual(index.index_path(), complete)
+            self.assertFalse(index.index_path().exists())
+            self.assertEqual(times(), expected)
+            index.open_for_update(index.index_path()).close()
+            self.assertEqual(times(), expected)
+
     def test_aws_outage_before_launch_allows_fallback(self) -> None:
         self.fake.upload_error = 'EndpointConnectionError'
         self.assertEqual(self.execute()['status'], 'fallback')

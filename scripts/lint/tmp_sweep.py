@@ -121,7 +121,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import Enum
@@ -1961,7 +1961,7 @@ class SocketAudit(Protocol):
 
 
 class SessionGitCheck(Protocol):
-    def ended_folder_contents(self, folder: Path, *, bare_only: bool) -> str | int: ...
+    def ended_folder_contents(self, folder: Path, held: ExitStack, *, bare_only: bool) -> str | int: ...
 
 
 class ScratchRemovalLog(Protocol):
@@ -2001,7 +2001,7 @@ def ended_scratch(path: Path, newest: float, size: int, panes: PaneRunUse | Pane
     if git is not GitWork.SAVED:
         return KeptEntry(str(path), git.value)
     session_sweep = cast(SessionGitCheck, cast(object, import_module("scripts.lint.session_sweep")))
-    bare = session_sweep.ended_folder_contents(path, bare_only=True)
+    bare = session_sweep.ended_folder_contents(path, ExitStack(), bare_only=True)
     if isinstance(bare, str):
         return KeptEntry(str(path), bare)
     return EndedScratch(str(path), str(path.parent), newest, size, ENDED_SCRATCH_REASON,
