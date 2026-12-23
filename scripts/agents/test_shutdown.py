@@ -30,14 +30,14 @@ from scripts.agents import (
 from scripts.herdr import pane_reader, herdr, herdr_types, pane_launch
 from scripts.herdr.test_herdr import codex_foreground_cases
 from scripts.herdr.test_worker_panes import PaneWorld
-from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, module_budget, waiting_rows, waits
+from scripts.lib import atomic_file, build_folders, conf, finished_output, git_exclude, main_publish, module_budget, waiting_rows, waits
 from scripts.lib.git_test_support import commit_repository, fixture_git_environment
 from scripts.lib.groups_file_test_support import checked_groups_file, fixture_groups_file
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold, roster, send as message_send, send_budget, sessions
 from scripts.production import (
-    change_review, production_admission, production_doc, producer_map, record_store, retired_units, showrunners, staff,
+    change_review, demote_showrunner, production_admission, production_doc, producer_map, record_store, retired_units, showrunners, staff,
     the_list, unit_move, unit_queue, worker,
 )
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id
@@ -451,6 +451,15 @@ with build_folders.hold_publication_names((name,)):
         self.assertNotIn("fixture-old", notice.read_text())
         self.assertEqual([found.args[1] for found in command.call_args_list],
                          [["_rename-unit-records", unit.id, "fixture-old", "fixture-new"]] * 2)
+
+    def test_mac_demote_runs_on_natedev_also_as_a_dry_run(self) -> None:
+        for arguments in (["demote", "fixture-show"], ["demote", "fixture-show", "--dry-run"]):
+            with (self.subTest(arguments=arguments), patch.object(staff, "is_owner", return_value=False),
+                  patch.object(main_publish, "forward", return_value=0) as forward,
+                  patch.object(demote_showrunner, "main") as local):
+                self.assertEqual(shutdown.main(arguments), 0)
+                local.assert_not_called()
+                self.assertEqual(forward.call_args.args, ("agents/shutdown.py", arguments))
 
     def test_unit_rename_handler_changes_the_list_and_the_queues(self) -> None:
         unit = local_unit("fixture-new", self.owner.id)

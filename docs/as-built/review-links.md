@@ -5,10 +5,10 @@ Review links let a session on natedev or on the Mac show files to the user in a 
 ## Record pages on the Mac
 
 The Mac redirects a document request to the same path and query on natedev.
-This applies to the default console, Studio, List, Review, For you, Delivered, Mockups, Questions, Changes and Investigations.
+This applies to the default console, Studio, List, Review, For you, Delivered, Mockups, Questions, Changes, Investigations and Settings.
 These pages include proposals and efficiency records.
 A Changes snapshot also opens natedev, because its form can save an answer.
-Accounts, Disks, Builds, AWS, Alerts, Settings, Branches, local files and file links stay on the Mac.
+Accounts, Disks, Builds, AWS, Alerts, Branches, local files and file links stay on the Mac.
 The Mac also serves the local badges.
 
 The Mac checks the address and origin of a request from an open form or frame.
@@ -18,9 +18,10 @@ Only natedev stores new record presses.
 The Mac sends a stored press with its original request ID.
 It removes the two fields that the store adds to a List form, because natedev accepts only the form of the page.
 It sends the press again at the usual interval when natedev gives no answer.
-When natedev refuses the press, the Mac keeps the file and sends it again at its next start.
+When natedev refuses the press, the Mac keeps the words beside the file and does not send the press again.
 The Mac leaves all other pending records on its disk.
-If natedev does not answer, the Mac returns HTTP 503.
+If the Mac cannot connect to natedev, it returns HTTP 503.
+If the answer of natedev is lost, the Mac closes the connection with no reply.
 The form keeps the words.
 A lost answer does not confirm a save.
 

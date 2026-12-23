@@ -7804,7 +7804,13 @@ class MacSendHolds(StudioSendHolds):
         """Return the answer of natedev, and whether natedev still works on the press."""
         status, received, body = self.forward.send(method, route, headers, form)
         fields = {name.lower(): value for name, value in received}
-        result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""))
+        try:
+            answer = cast(object, json.loads(body))
+        except ValueError:
+            answer = None
+        # The hold address answers without the X-Save-Kept header.
+        kept = isinstance(answer, dict) and cast(dict[str, object], answer).get("kept") is True
+        result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""), kept)
         return result, status == 202 and fields.get("x-send-hold") in ("held", "pending")
 
     @staticmethod

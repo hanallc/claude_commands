@@ -51,7 +51,7 @@ from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXT
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     change_browser, for_you, for_you_page, new_item_dialog, review_submissions, console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, send_hold, serve, settings_page, studio_page,
+    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_log, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -275,6 +275,21 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         folder = mac.root / send_hold.HOLD_FOLDER
         self.assertEqual(json.loads((folder / f"{key}.json").read_bytes())["state"], "released")
         self.assertEqual([path for path in folder.rglob(f"{key}.json") if path.parent != folder], [])
+
+    def test_mac_save_log_names_a_press_that_natedev_kept(self) -> None:
+        mac = self.mac_server(self.root.parent / "mac")
+        assert mac.forward is not None
+        holds = mac.send_holds
+        states: list[object] = []
+        for fields in ({"kept": True}, {"kept": False}):
+            key = holds.hold(for_you_page.CLEAR_PATH, {}, b"card=action", 60)["hold"]
+            reply = (200, [("Content-Type", "application/json")], json.dumps(fields).encode())
+            with patch.object(mac.forward, "send", return_value=reply):
+                self.assertTrue(holds.send_now(key))
+                self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{key}")[0], 200)
+            entries = [cast(dict[str, object], json.loads(line)) for line in (mac.root / save_log.FILE).read_text().splitlines()]
+            states.append([entry["state"] for entry in entries if entry["request_id"] == key][-1])
+        self.assertEqual(states, ["kept by rule 3", "applied"])
 
     def test_mac_stored_press_keeps_its_alert_fields(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")

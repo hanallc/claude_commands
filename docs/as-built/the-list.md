@@ -19,6 +19,8 @@ A process with its own `STAFF_FILE` runs these commands locally on either machin
 The Mac keeps `fire-scheduled`, `plan_tool.py save` without `--item`, the reply to a New item that the Mac sent, local Git and document checks, pane checks, and the registration, timer, log and question migration commands.
 `plan_tool.py save` without `--item` takes its numbers from the List of the Mac, so natedev can give the same number to a different item.
 A production with its document on the Mac cannot ask a question, because natedev reads the document path on its own disk.
+natedev also cannot demote a showrunner with its document, checkout and pane on the Mac.
+An open press on the Mac sends no alert, because the alert writes records. The Mac sends the press again, and its log shows the first failure.
 The console of the Mac shows the Studio, the questions, the pictures and Settings of natedev, and saves there.
 The Mac also keeps a copy of the theme and the Undo time for its own pages, for example Accounts and Builds.
 If natedev does not answer, the command prints the error and exits with a nonzero code.

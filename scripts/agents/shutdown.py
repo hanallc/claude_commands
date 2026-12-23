@@ -1516,8 +1516,6 @@ def main(argv: list[str] | None = None) -> int:
                 return promote_showrunner.main(arguments[1:])
             from scripts.production import demote_showrunner
 
-            if "--dry-run" in arguments:
-                return demote_showrunner.main(arguments[1:])
             return staff.record_command(__file__, arguments, lambda values: demote_showrunner.main(values[1:]))
         except herdr.RebootLockBusy as error:
             print(error, file=sys.stderr)
