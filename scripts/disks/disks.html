@@ -145,6 +145,26 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
   .tree col.walk { width: 6%; }
   .tree :is(td, th) { white-space: normal; }
   .tree td.unread { font-size: 0.78rem; }
+  .sessions, .sessions :is(thead, tbody) { display: block; }
+  .sessions colgroup, .sessions th:nth-child(n+3), .sessions td.share, .sessions td.sample-age,
+  .sessions td:empty, .sessions .held:not(:has(.line)) { display: none; }
+  .sessions tr[role="row"] {
+    display: grid; grid-template-columns: minmax(min-content, 1fr) auto; gap: 2px 8px;
+    padding: 5px 0; border-bottom: 1px solid var(--line);
+  }
+  .sessions tbody tr:last-child { padding-bottom: 0; border-bottom: 0; }
+  .sessions tr[role="row"] > :is(th, td) {
+    padding: 0; border: 0; overflow: visible; white-space: normal; overflow-wrap: anywhere;
+  }
+  .sessions .path ~ td:last-child {
+    grid-area: 2 / 1 / auto / -1; display: flex; flex-wrap: wrap; align-items: start; gap: 2px 8px;
+  }
+  .sessions .mobile-age { display: block; margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; }
+  .sessions .mobile-age:empty { display: none; }
+  .sessions .tag { line-height: max(18px, 1.2em); }
+  .sessions .held { grid-column: 1 / -1; }
+  .sessions .held .names::before { content: "Held folders "; color: var(--ink-3); }
+  .sessions .held .names { overflow: visible; }
 }
 @media (width > 560px) { .folder-name wbr { display: none; } }
 @media (max-width: 560px) {
@@ -156,16 +176,8 @@ tr[aria-expanded="true"] .twist svg { transform: rotate(90deg); }
   .tree col.size { width: min(7.5rem, 38cqi); }
   .tree td.n { overflow-wrap: anywhere; }
   .twist { position: absolute; margin-left: -14px; top: 0; height: 1.5em; align-items: center; }
-  .sessions :is(th, td) { white-space: normal; overflow-wrap: anywhere; }
-  col.age, .sample-age { display: none; }
-  .mobile-age { display: block; }
-  .sessions col.who { width: 24%; }
-  .sessions col.size { width: 64px; } .sessions col.share { width: 0; } .sessions col.state { width: 72px; }
-  .sessions .held .count { white-space: normal; }
-  .sessions .held .line { flex-direction: column; gap: 2px; }
-  .sessions .held .names { flex: none; }
-  .sessions .share { display: none; }
-  .sessions :is(th, td):not(:first-child) { padding-left: 6px; }
+  .tree col.age, .tree .sample-age { display: none; }
+  .tree .mobile-age { display: block; }
 }
 </style>
 </head>
@@ -415,11 +427,14 @@ function sessionRows(report, {shown, smaller}) {
   };
   const state = row => row.state === "ended" ? '<span class="tag go">ended</span>'
     : `<span class="dim">${row.state === "running" ? "running" : "—"}</span>`;
-  const sessionRow = row => `<tr data-tip="session:${esc(row.name)}"><td class="path">${stepTip.staffName(row.name)}</td>`
-    + sizeAndAge(sessionSize(row), row.measured_at)
-    + `<td class="share">${row.size && largest ? `<i style="width:${(100 * row.size / largest).toFixed(1)}%"></i>` : ""}</td>`
-    + `<td class="held">${held(row)}</td><td>${state(row)}</td></tr>`;
-  const rest = smaller.length ? `<tr data-tip="smaller:sessions"><td class="dim">${smaller.length} smaller</td>`
+  const sessionRow = row => {
+    const age = sampleAge(row.measured_at);
+    return `<tr role="row" data-tip="session:${esc(row.name)}"><td class="path">${stepTip.staffName(row.name)}</td>`
+      + `<td class="n">${sessionSize(row)}</td><td class="dim sample-age">${age}</td>`
+      + `<td class="share">${row.size && largest ? `<i style="width:${(100 * row.size / largest).toFixed(1)}%"></i>` : ""}</td>`
+      + `<td class="held">${held(row)}</td><td>${state(row)}<span class="dim mobile-age">${age}</span></td></tr>`;
+  };
+  const rest = smaller.length ? `<tr role="row" data-tip="smaller:sessions"><td class="dim">${smaller.length} smaller</td>`
     + `<td class="n dim">${smallSessionSize(smaller)}</td><td class="sample-age"></td><td class="share"></td><td></td><td></td></tr>` : "";
   return shown.map(sessionRow).join("") + rest;
 }
@@ -589,8 +604,8 @@ function driveView(card) {
   };
   const build = () => {
     // A div, not a label: a label around the slider can take the press that starts a drag.
-    card.innerHTML = `<div class="top"></div><div class="limit">Name top folders of at least<span class="range">`
-      + `<span class="end low">any</span><input type="range" min="0" max="${SLIDER_STEPS}" aria-label="Name top folders of at least">`
+    card.innerHTML = `<div class="top"></div><div class="limit">Show folders of at least<span class="range">`
+      + `<span class="end low">any</span><input type="range" min="0" max="${SLIDER_STEPS}" aria-label="Show folders of at least">`
       + `<span class="end high"></span><output></output></span></div>`
       + `<table class="tree"><colgroup><col class="place"><col class="size"><col class="age"><col class="pct"><col class="walk"></colgroup>`
       + `<thead><tr><th>Place</th><th class="n">Size</th><th class="sample-age">Sample age</th><th class="n pct">Of parent</th><th class="map" aria-label="Place in the drive"></th></tr></thead>`
@@ -649,9 +664,9 @@ function sessionsView(card) {
     card.innerHTML = `<div class="top"></div><div class="limit">Show sessions of at least<span class="range">`
       + `<span class="end low">any</span><input type="range" min="0" max="${SLIDER_STEPS}" value="0" aria-label="Show sessions of at least">`
       + `<span class="end high"></span><output></output></span></div>`
-      + `<table class="sessions"><colgroup><col class="who"><col class="size"><col class="age"><col class="share"><col><col class="state"></colgroup>`
-      + `<thead><tr><th>Session</th><th class="n">Size</th><th class="sample-age">Sample age</th><th class="share" aria-label="Share of the largest session"></th>`
-      + `<th>Held folders</th><th>State</th></tr></thead><tbody></tbody></table>`;
+      + `<table class="sessions" role="table"><colgroup><col class="who"><col class="size"><col class="age"><col class="share"><col><col class="state"></colgroup>`
+      + `<thead role="rowgroup"><tr role="row"><th>Session</th><th class="n">Size</th><th class="sample-age">Sample age</th><th class="share" aria-label="Share of the largest session"></th>`
+      + `<th>Held folders</th><th>State</th></tr></thead><tbody role="rowgroup"></tbody></table>`;
     slider = card.querySelector("input");
     slider.addEventListener("input", () => {
       sessionLimit = sizeLimitAt(Number(slider.value), range);

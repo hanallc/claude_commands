@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -13,9 +14,9 @@ from glob import escape
 from pathlib import Path
 from typing import cast
 
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_destination, list_records, staff, the_list
+from scripts.production import list_destination, list_records, record_store, staff, the_list
 from scripts.review_links import change_page, go_ledger, review_actions, review_items, review_link
 
 FOLDER = ".review-link-unapplied"
@@ -211,11 +212,23 @@ def keep(root: Path, fields: Mapping[str, list[str]], request: str, action: str,
     request = fields.get("request", [hold])[0]
     row = fields.get("row", [""])[0]
     words = fields.get("feedback", [""])[0] or fields.get("schedule_words", [""])[0] or fields.get("words", [""])[0]
-    if fields.get("action", [""])[0] in ("edit-title", "edit-description"):
-        words = cast(list[str], json.loads(words))[1]
+    match fields.get("action", [""])[0]:
+        case "edit-title" | "edit-description":
+            words = cast(list[str], json.loads(words))[1]
+        case "delete-picture" | "choose-mockup":
+            words = ""  # The form sends the picture ID or the choice here. nate wrote no words.
+        case _:
+            pass
     ask = fields.get("ask", fields.get("question_id", [""]))[0]
-    target = _destination(root, fields)
-    if isinstance(target, review_items.ReviewItem):
+    try:
+        target = _destination(root, fields)
+    except review_items.ReviewRecordMissing:
+        # The record names no owner after its removal. The List producer gets the words.
+        target = record_store.list_keeper_row(conf.read("console"), staff.snapshot())
+    if isinstance(target, staff.StaffRow):
+        keeper, identity = staff.StaffId(""), row
+        producer, changed, replacement = target.id, time, ""
+    elif isinstance(target, review_items.ReviewItem):
         keeper, identity = staff.StaffId(""), row
         producer, changed, replacement = target.owner, target.times.updated, ""
     else:
@@ -232,11 +245,18 @@ def keep(root: Path, fields: Mapping[str, list[str]], request: str, action: str,
     return note
 
 
-def _review_comment(note: Note) -> None:
+def _review_comment(note: Note) -> bool:
     root = review_link.review_root()
     status = change_page.DeliveryStatus(root)
-    item = review_items.read_reply_target(root, note.row, staff.snapshot())
     words = note.feedback().words
+    try:
+        item = review_items.read_reply_target(root, note.row, staff.snapshot())
+    except review_items.ReviewRecordMissing:
+        outcome = change_page.send_to_staff(note.producer, change_page.SENDER, f"{words}\n{note.reason}", key=note.hold)
+        if isinstance(outcome, change_page.DeliveryConfirmed) or isinstance(outcome, change_page.DeliveryUnconfirmed) and outcome.held:
+            return True
+        # No record can keep this message. The error makes the saved request repeat, also after a restart.
+        raise OSError("The producer message is not sent.") from None
 
     def comment(delivery: review_actions.ReviewActionWordsDelivery | review_actions.NoReviewActionWordsDelivery) -> str:
         del delivery
@@ -245,20 +265,21 @@ def _review_comment(note: Note) -> None:
 
     delivery, _ = review_actions.save_action_feedback(replace(item, owner=note.producer), "feedback", note.action,
                                                        words, comment, status, revision=note.hold)
-    if isinstance(delivery, change_page.MessageDelivery):
-        if not isinstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryConfirmed):
-            raise OSError("The producer message is pending.")
+    return (not isinstance(delivery, change_page.MessageDelivery)
+            or isinstance(change_page.deliver_with_outcome(delivery, status), change_page.DeliveryConfirmed))
 
 
-def finish(note: Note, deliver: Callable[[review_actions.ListFeedbackDelivery], None]) -> dict[str, object]:
-    """Reuse the saved feedback key if a stop interrupted delivery."""
+def finish(note: Note, deliver: Callable[[review_actions.ListFeedbackDelivery], None]) -> bool:
+    """Save the words on the item. Return whether the producer has the message. A repeat uses the same key."""
     if not note.keeper:
-        _review_comment(note)
-        return note.reply()
+        return _review_comment(note)
     feedback = the_list.save_feedback(note.keeper, note.identity, note.feedback())
     if feedback.state != "sent":
-        deliver(review_actions.ListFeedbackDelivery(note.keeper, note.identity, note.request))
+        try:
+            deliver(review_actions.ListFeedbackDelivery(note.keeper, note.identity, note.request))
+        except OSError as error:
+            print(f"review-links producer message {note.request}: {error}", file=sys.stderr)
+            return False
         item = list_records.load(note.keeper, note.identity)
-        if the_list.feedback_requests(item)[note.request].state != "sent":
-            raise OSError("The producer message is pending.")
-    return note.reply()
+        return the_list.feedback_requests(item)[note.request].state == "sent"
+    return True
