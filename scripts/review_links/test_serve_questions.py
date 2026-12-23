@@ -457,6 +457,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(list_records, "load", side_effect=load_fails_after_the_click_read)):
             code, reply, _delivery = self.post_go(body)
         self.assertEqual((code, cast(dict[str, str], json.loads(reply))["reason"]), (503, "The Go could not be saved. Try again."))
+        # The server stops before it repeats the failed Go, so only the next start reads the record.
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
         kept, = self.go_ledger_records()
         self.assertTrue(load(morty.id, item.id).asks[0].is_open)
         self.assertEqual(go_ledger.check(self.root, kept.stem, unit.id),
