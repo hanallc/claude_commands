@@ -9945,10 +9945,9 @@ function bindLinkedChange(card,view){
     refresh=true;
     // A fresh card shows the saved verdict and accepts a new one.
     pendingChangeVerdicts.delete(key);undoAll();
-    return view===tableView ? undefined : refreshListOverlay(item,view);
+    return view===tableView ? undefined : refreshListOverlay(item,view,{focusButton:focus,changeKey:key});
    },
-   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view,
-    !saved && focus?.dataset.changeVerdict==='works' ? {focusButton:focus,changeKey:key} : undefined),
+   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),

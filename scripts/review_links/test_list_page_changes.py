@@ -197,12 +197,16 @@ class ListPageTests(ListPageFixture):
 """)
             self.reply_to_work_question(target, 'C1', 'The window stays open.')
             self.check_studio_linked_changes(r"""
+ const card=dialog.querySelector('[data-studio-change="sdlc/C1"]');
+ const words=card.querySelector('[data-review-form]').elements.feedback;
+ words.value='The desktop layout fits.';
+ words.dispatchEvent(new Event('input',{bubbles:true}));
+ card.querySelector('[data-change-verdict="works"]').focus();
+""")
+            self.title_key(self.chrome(), "Enter")
+            self.check_studio_linked_changes(r"""
  const card=()=>dialog.querySelector('[data-studio-change="sdlc/C1"]');
  const works=()=>card().querySelector('[data-change-verdict="works"]');
- const form=()=>card().querySelector('[data-review-form]');
- form().elements.feedback.value='The desktop layout fits.';
- form().elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
- works().focus();works().click();
  const kept=()=>dialog.querySelector('[data-list-item] .unapplied-save')?.textContent ?? '';
  await ready(()=>kept().includes('This change changed'),'the kept verdict');
  await ready(()=>card().querySelector('[data-change-exchange]')?.textContent.includes('The window stays open.'),
