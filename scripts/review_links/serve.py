@@ -7486,9 +7486,9 @@ class StudioSendHolds(send_hold.Holds):
                     raise OSError("The stored note is unavailable.")
                 try:
                     if not unapplied_saves.finish(note, list_page.deliver):
-                        raise OSError("The producer message is pending.")
+                        raise send_hold.MessagePending("The producer message is pending.")
                 except ValueError as error:
-                    raise OSError("The producer message is pending.") from error
+                    raise send_hold.MessagePending("The producer message is pending.") from error
                 receipt = send_hold.Done(note.reply(), kept=True)
             if not isinstance(receipt, send_hold.Done):
                 return receipt
