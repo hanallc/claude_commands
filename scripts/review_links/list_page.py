@@ -24,8 +24,7 @@ from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsp
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
-from scripts.message import send as message_send
-from scripts.message.send_result import HandoffWait
+from scripts.message import review_hold, send as message_send
 from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, unrouted_alert, workflow
 from scripts.review_links import console_paths
@@ -5431,6 +5430,9 @@ def feedback_key(source: Path, item: list_records.ListItem, feedback: list_recor
     return change_page.review_delivery_key(source, item.id, feedback.request)
 
 
+NOTICE_LOCK_SECONDS = 2
+
+
 def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: staff.StaffSnapshot,
                   key: str, recipients: tuple[staff.StaffId, ...], failures: list[change_page.DeliveryFailure],
                   message: str, *, title: str = "List feedback needs attention", no: bool = False,
@@ -5455,37 +5457,41 @@ def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: s
     reached = ""
     no_new_name: set[staff.StaffId] = set()
     stopped = {failure.recipient for failure in failures
-               if isinstance(failure, change_page.UnconfirmedDelivery) and failure.stopped}
-    states: message_send.KeyStates | None = {}
-    rows: list[message_send.QueuedMessage] | None = []
+               if isinstance(failure, change_page.UnconfirmedDelivery) and failure.stopped
+               and isinstance(failure.recipient, str)}
+    states: message_send.KeyStates = {}
+    rows: list[message_send.QueuedMessage] = []
+    deadline = time.monotonic() + NOTICE_LOCK_SECONDS
+    skip_stops = False
     if stopped:
         try:
-            with message_send.locked():
+            with review_hold.limit_message_wait(deadline), message_send.locked():
                 states = message_send.read_key_states(require_readable=True)
                 rows = notice_alerts.active_rows()
+        except review_hold.MessageStateBusy:
+            no_new_name.update(stopped)
+            skip_stops = True
         except (OSError, ValueError) as error:
             print(f"List notice {key}: {error}", file=sys.stderr)
-            states = None
+            skip_stops = True
     for person in recipients:
         try:
-            wait = None
-            reserved = False
+            evidence = notice_alerts.NO_STOP
             if person in stopped:
-                if states is None:
-                    continue
-                if rows is None:
-                    no_new_name.add(person)
+                if skip_stops:
                     continue
                 row = members.by_id(person)
                 session = str(row.current_session) if row else ""
-                wait = notice_alerts.sender_has_words(key, person, session, states, rows)
-                if wait is None:
-                    reserved = any(message_send.review_copies(key, slot, states=states)
-                                   for slot in (person, f"staff:{person}"))
-                elif wait is not HandoffWait.RESUME:
+                try:
+                    with review_hold.limit_message_wait(deadline):
+                        evidence = notice_alerts.stop_evidence(key, person, session, states, rows)
+                except review_hold.DirectorReleaseLockBusy:
                     no_new_name.add(person)
-            accepted, stops = notice_alerts.apply(key, person, members, missed.get(person), alert, held=wait is not None)
-            if reserved and stops < message_send.delivery_copy_limit():
+                    continue
+                if not evidence.sender_alerted and evidence.path in (notice_alerts.DeliveryPath.QUEUE, notice_alerts.DeliveryPath.GROUP):
+                    no_new_name.add(person)
+            accepted, stops = notice_alerts.apply(key, person, members, missed.get(person), alert, evidence=evidence)
+            if evidence.reserved and not evidence.sender_alerted and stops < message_send.delivery_copy_limit():
                 no_new_name.add(person)
             if accepted:
                 reached = missing_names(targets, members)

@@ -67,45 +67,71 @@ def former_owner_received(key: str, person: staff.StaffId) -> bool:
 _reported: set[Path] = set()
 
 
-def active_rows() -> list[send.QueuedMessage] | None:
+def report_unreadable(path: Path) -> None:
+    if path not in _reported:
+        _reported.add(path)
+        print(f"List receipt check could not use {path}", file=sys.stderr)
+
+
+def active_rows() -> list[send.QueuedMessage]:
     """Read each queue once while the caller holds the message lock."""
     folder = send.STATE / "queue"
     rows: list[send.QueuedMessage] = []
-    damaged = False
     for path in folder.iterdir() if folder.exists() else ():
         if path.suffix != ".jsonl":
             continue
         try:
-            rows.extend(entry for entry in send.review_queue_entries(path) if send.active_kept(entry))
+            for row in send.queue_rows_without_claims(path):
+                if not isinstance(row, send.ReadableQueueRow):
+                    report_unreadable(path)
+                elif send.active_kept(row.message):
+                    rows.append(row.message)
         except (OSError, ValueError):
-            damaged = True
-            if path not in _reported:
-                _reported.add(path)
-                print(f"List receipt check could not use {path}", file=sys.stderr)
-    return None if damaged else rows
+            report_unreadable(path)
+    return rows
 
 
-def sender_has_words(key: str, person: staff.StaffId, session: str, states: send.KeyStates,
-                     rows: list[send.QueuedMessage]) -> HandoffWait | None:
+class DeliveryPath(StrEnum):
+    NONE = "none"
+    PAUSE = "pause"
+    QUEUE = "queue"
+    GROUP = "group"
+
+
+@dataclass(frozen=True)
+class StopEvidence:
+    path: DeliveryPath = DeliveryPath.NONE
+    sender_alerted: bool = False
+    reserved: bool = False
+
+
+NO_STOP = StopEvidence()
+
+
+def stop_evidence(key: str, person: staff.StaffId, session: str, states: send.KeyStates,
+                  rows: list[send.QueuedMessage]) -> StopEvidence:
     state = states.get(key, {"last": {}})
     slots = (person, f"staff:{person}", f"session:{session}")
+    notices = state.get("review_notices", {})
+    alerted = any(send.accepted_in_state(states, "kept-handoff:" + notices[slot])
+                  for slot in slots if notices.get(slot))
     for slot in slots:
         stamp = state["last"].get(slot)
         if stamp and send.accepted_wait(state, slot, stamp) is HandoffWait.RESUME:
-            return HandoffWait.RESUME
-    notices = state.get("review_notices", {})
+            return StopEvidence(DeliveryPath.PAUSE, alerted)
     if any(send.review_row_matches(entry, key, slot, slots[2], notices.get(slot, ""))
            for entry in rows for slot in slots):
-        return HandoffWait.QUEUED
+        return StopEvidence(DeliveryPath.QUEUE, alerted)
     batches = (review_hold.BatchRecipientKey(person), review_hold.BatchRecipientKey.director(session))
     if any(review_hold.producer_key_is_saved(batch, key) for batch in batches):
-        return HandoffWait.BATCH
-    return None
+        return StopEvidence(DeliveryPath.GROUP, alerted)
+    reserved = any(send.review_copies(key, slot, states=states) for slot in slots[:2])
+    return StopEvidence(DeliveryPath.NONE, alerted, reserved)
 
 
 def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
           failure: change_page.DeliveryFailure | None,
-          alert: Callable[[change_page.DeliveryFailure, int, str], bool], *, held: bool = False) -> tuple[bool, int]:
+          alert: Callable[[change_page.DeliveryFailure, int, str], bool], *, evidence: StopEvidence = NO_STOP) -> tuple[bool, int]:
     """Save the group before the send. A retry uses the same alert key."""
     path = review_link.review_root() / FOLDER / filename(key, person)
     if failure is None:
@@ -121,11 +147,11 @@ def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
     if isinstance(failure, change_page.UnconfirmedDelivery):
         stops = group.stops
         if failure.stopped:
-            stops = 0 if held else stops + 1
+            stops = stops + 1 if evidence.path is DeliveryPath.NONE else 0
         elif failure.held or failure.not_arrived:
             stops = 0
         group = replace(group, stops=stops)
-        if not stops or stops < send.delivery_copy_limit() or group.accepted != Accepted.NONE:
+        if evidence.sender_alerted or not stops or stops < send.delivery_copy_limit() or group.accepted != Accepted.NONE:
             if group != current and (path.exists() or stops):
                 group.save(path)
             return False, stops

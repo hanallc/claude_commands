@@ -3031,7 +3031,11 @@ def once_accepted(key: str) -> bool:
 
 
 def _once_accepted_locked(key: str) -> bool:
-    state = read_key_states().get(key, {"last": {}})
+    return accepted_in_state(read_key_states(), key)
+
+
+def accepted_in_state(states: KeyStates, key: str) -> bool:
+    state = states.get(key, {"last": {}})
     return bool(state.get("once_accepted") or state.get("once_confirmed"))
 
 
@@ -3335,6 +3339,11 @@ class StoppedReview:
 class UnreadableReviewQueue:
     notice: str
     copies: int
+
+
+def queue_rows_without_claims(path: Path) -> list[QueueRow]:
+    """Read the rows without loading their delivery claims."""
+    return _read_queue_rows(path, claims_needed=False)
 
 
 def review_queue_entries(path: Path) -> Iterable[QueuedMessage]:

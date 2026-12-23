@@ -13,7 +13,7 @@ import time
 import unittest
 import unittest.mock as mock
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -28,7 +28,7 @@ from scripts.lib import conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib.user_zone import shown_time, user_zone
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.message import send_result, sessions
+from scripts.message import review_hold, send as message_send, send_result, sessions
 from scripts.review_links.test_page_question import FakeQuestionTransport, question_outcome
 from scripts.production import (
     change_routing, delivery_state, investigation, list_exchange, repeat_rule, session_pane, staff, the_list,
@@ -2313,15 +2313,15 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         from scripts.message import send
 
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")
-        for unreadable in (False, True):
+        item = self.add("Check two recipients")
+        for unreadable in ("", "row", "file"):
             with self.subTest(unreadable=unreadable), patch.object(send, "STATE", self.root / uuid4().hex):
                 paths = (send.queue_path("one"), send.queue_path("two"))
                 paths[0].parent.mkdir(parents=True)
                 for path in paths:
                     _ = path.write_text("")
                 if unreadable:
-                    _ = paths[0].write_text("broken row\n")
-                item = self.add("Check two recipients")
+                    _ = paths[0].write_bytes(b"broken row\n" if unreadable == "row" else b"\xff")
                 request = uuid4().hex
                 note = list_records.PageFeedback(request, "Check both.", recipient=MORTY.id,
                     additional_recipients=(DWIGHT.id,), failed_recipients=(MORTY.id,), typed_words=True)
@@ -2344,10 +2344,105 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     list_page.deliver(list_page.ListFeedbackDelivery(MORTY.id, item.id, request))
                 saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request]
                 if unreadable:
-                    self.assertEqual(saved.failed_recipients, (MORTY.id,))
+                    self.assertEqual(saved.failed_recipients, (MORTY.id, DWIGHT.id))
                     self.assertEqual(errors.getvalue().splitlines(), [f"List receipt check could not use {paths[0]}"])
                 self.assertCountEqual(reads, paths)
-                self.assertEqual([notice_alerts.read(record).stops for record in records], [1 if unreadable else 2] * 2)
+                self.assertEqual([notice_alerts.read(record).stops for record in records], [2, 2])
+
+    def test_stops_during_and_after_queue_delivery(self) -> None:
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")
+        item = self.add("Check the queue")
+        members = staff.snapshot()
+        people = (MORTY.id, DWIGHT.id)
+        failures: list[change_page.DeliveryFailure] = [change_page.UnconfirmedDelivery(person, "", stopped=True)
+                                                       for person in people]
+        for case in ("active", "damaged", "accepted", "deadline"):
+            with (self.subTest(case=case), patch.object(message_send, "STATE", self.root / uuid4().hex),
+                  patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
+                  redirect_stderr(io.StringIO()) as errors):
+                key = uuid4().hex
+                notice = uuid4().hex
+                folder = self.root / "reviews" / notice_alerts.FOLDER
+                records = [folder / notice_alerts.filename(key, person) for person in people]
+                path = message_send.queue_path(message_send.staff_queue_key(DWIGHT.id))
+                path.parent.mkdir(parents=True)
+                row = {"time": NOW.isoformat(), "from": "fixture", "to": MORTY.id, "summary": "", "text": "Check.",
+                       "reason": "busy", "key": key, "kept_after_busy": True, "review_notice": notice}
+                first = json.dumps(dict(row, key="other", review_notice="other"))
+                bad = "broken row\n" if case == "damaged" else ""
+                _ = path.write_text(first + "\n" + bad + json.dumps(row) + "\n")
+                with message_send.key_states() as states:
+                    states[key] = {"last": {}, "review_notices": {MORTY.id: notice}}
+                    if case in ("accepted", "deadline"):
+                        states["group-delay:" + notice] = {"last": {}, "delay_notice_attempted": True}
+                        states["kept-attempt:" + notice] = {"last": {}, "delivery_copies": {MORTY.id: 1}}
+                    if case == "accepted":
+                        states["kept-handoff:" + notice] = {"last": {}, "once_accepted": True}
+                for turn in range(1, 7):
+                    if turn == 4:
+                        path.unlink()
+                    _, unchanged = list_page.apply_notices(MORTY.id, item, members, key, people, failures, "Check.")
+                    missing = list_page.missing_recipients(people, (), failures, unchanged)
+                    show = case == "accepted" or turn > 3 and (case != "deadline" or turn == 6)
+                    self.assertEqual(missing, people if show else (DWIGHT.id,))
+                    self.assertEqual([notice_alerts.read(record).stops for record in records], [max(0, turn - 3), turn])
+                    self.assertEqual(alert.call_count, int(turn >= 3) + int(turn == 6 and case != "accepted"))
+                if bad:
+                    self.assertEqual(errors.getvalue().splitlines(), [f"List receipt check could not use {path}"])
+                if case == "accepted":
+                    _ = list_page.apply_notices(MORTY.id, item, members, key, people,
+                                                [change_page.DeliveryFailure(MORTY.id, "offline")], "Check.")
+                    self.assertEqual(alert.call_count, 2)
+                    self.assertFalse(records[1].exists())
+
+    def test_busy_notice_locks_preserve_the_previous_result(self) -> None:
+        import fcntl
+
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")
+        item = self.add("Check the lock")
+        people = (MORTY.id, DWIGHT.id, OWNER.id, OTHER.id)
+        members = staff.snapshot()
+        failures: list[change_page.DeliveryFailure] = [change_page.UnconfirmedDelivery(person, "", stopped=True)
+                                                       for person in people[:2]]
+        failures.append(change_page.DeliveryFailure(OTHER.id, "offline"))
+        for lock in ("message", "group"):
+            for previous in ((), (MORTY.id,)):
+                with (self.subTest(lock=lock, previous=previous), patch.object(message_send, "STATE", self.root / uuid4().hex),
+                      patch.object(list_page, "NOTICE_LOCK_SECONDS", 0),
+                      patch.object(review_hold, "_batch_directory", return_value=message_send.STATE / "batches"),
+                      patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+                    key = uuid4().hex
+                    folder = self.root / "reviews" / notice_alerts.FOLDER
+                    records = [folder / notice_alerts.filename(key, person.id) for person in (MORTY, DWIGHT, OWNER)]
+                    for record, person in zip(records, (MORTY, DWIGHT, OWNER), strict=True):
+                        notice_alerts.Group(uuid4().hex, person.current_session, 1).save(record)
+                    before = records[0].read_bytes()
+                    path = message_send.STATE / ".lock"
+                    if lock == "group":
+                        batch = review_hold.BatchRecipientKey(MORTY.id).state_path
+                        batch.parent.mkdir(parents=True, exist_ok=True)
+                        _ = batch.write_text("{}")
+                        path = batch.with_suffix(".lock")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    flock = fcntl.flock
+
+                    def bounded(fd: int, mode: int) -> None:
+                        if mode == fcntl.LOCK_EX:
+                            self.fail("The List tried a blocking lock.")
+                        flock(fd, mode)
+
+                    with ThreadPoolExecutor(1) as pool, ExitStack() as held:
+                        self.assertEqual(pool.submit(held.enter_context, file_lock.exclusive(path)).result(), file_lock.LockResult.ACQUIRED)
+                        with patch.object(fcntl, "flock", bounded):
+                            _, unchanged = list_page.apply_notices(MORTY.id, item, members, key, people, failures, "Check.")
+                    missing = list_page.missing_recipients(people, previous, failures, unchanged)
+                    self.assertEqual(missing, previous + (() if lock == "message" else (DWIGHT.id,)) + (OTHER.id,))
+                    self.assertEqual(records[0].read_bytes(), before)
+                    self.assertEqual(notice_alerts.read(records[1]).stops, 1 if lock == "message" else 2)
+                    self.assertFalse(records[2].exists())
+                    self.assertEqual(alert.call_count, 1)
+                    _ = list_page.apply_notices(MORTY.id, item, members, key, people, failures, "Check.")
+                    self.assertEqual(notice_alerts.read(records[0]).stops, 2)
 
     def test_alert_faults_keep_the_name_and_retry_the_same_alert(self) -> None:
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")

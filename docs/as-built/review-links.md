@@ -3283,9 +3283,9 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | List timer, fewer than three stops | Try / 0 / – / sent, queued or kept | No row | Only an older copy can arrive / 0 / – / – | Name / 0 / Showrunner once / failed | Name / 0 / Showrunner at stop three / – | Start a new group and try | Same / 0 / – / – | Three stops come first |
 | List timer, three or more stops | Try / 0 / retry an unaccepted alert / result | No row | Clear on an older receipt / 0 / – / – | Name / 0 / Showrunner once more after a stop alert / failed | Name / 0 / – / – | Start a new group and try | Same / 0 / – / – | Stop three triggers the alert |
-| Missing queue row | Send or queue again with the same ID and count | No row | Clear without another copy | Keep the name | Count the stop. Name now without a reservation, otherwise at the stop limit | Keep the copy limit | Keep the first deadline | Name and one parent alert if the queue stays unreadable |
+| Missing queue row | Send or queue again with the same ID and count | No row | Clear without another copy | Keep the name | Count the stop. Name now without a reservation, otherwise at the stop limit | Keep the copy limit | Keep the first deadline | If each send stops, the List alerts at the stop limit. No row can trigger a deadline alert. |
 | Queue, zero to two copies | Same / n / – / – | Same / n or n+1 / – / kept | Clear / 0 / – / sent | Name / n / Showrunner once / failed | Same / n / – / – | Keep waiting copies | Same / n / – / – | Check receipts, then Name / n / Parent once / – |
-| Queue, three copies | Name / 3 / – / – | End row / 3 / Parent unless already accepted / kept | Clear / 0 / – / sent | Name / 3 / Showrunner once / failed | Same / 3 / – / – | Start at zero and keep old receipts valid | Same / 3 / – / – | The copy limit uses the same alert key |
+| Queue, three copies | Name / 3 / – / – | End row / 3 / Parent unless already accepted / kept | Clear / 0 / – / sent | Name / 3 / Showrunner once / failed | Same while the row stays active. After it ends, count stops as for a missing row. | Start at zero and keep old receipts valid | Same / 3 / – / – | The copy limit uses the same alert key |
 | Producer group | Same / 0 / – / – | Release moves words to the queue | Clear / 0 / – / sent | No send before release | Same / 0 / – / – | Keep the words in the group | Same / 0 / – / – | Name / 0 / Parent once / – |
 | Pause | Name / 0 / – / kept | Resume releases the words | Clear after resume / 0 / – / sent | No send before resume | Name / 0 / – / – | Keep the words | Name / 0 / – / – | Name / 0 / – / – |
 | Arrived | No open notice | No row | Clear / – / – / – | No send | No send | No button | Clear / – / – / – | No deadline |
@@ -3297,7 +3297,8 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 | Owner left the staff | A receipt clears the name. Without a receipt, the page shows the saved name and the timer alerts the showrunner once. |
 | New session | The sender checks receipts first. The next group starts with zero stops and can send a new alert. |
 
-The user or a showrunner sets a pause. A pause gives no alert because the resume delivers the words.
+The user or a showrunner sets a pause. The sender saves a RESUME mark when it accepts the words for delivery after the pause.
+The pause file alone does not prove acceptance. An active queue row without a RESUME mark adds no name for a paused person.
 The producer group alerts 15 minutes after its release time, at most about 30 minutes after the send.
 The sender reports a missing recipient with `SEND_NOT_ARRIVED`.
 After a copy limit, each new copy has a new limit each `session_batch_minutes`. A live reader that gives no receipt can get copies without end.
@@ -3311,13 +3312,21 @@ A reserved copy can still arrive. The List shows a new name at `delivery_copy_li
 A receipt clears the name and the count.
 After a stop, the List reads the keys and each queue file once for all stopped recipients.
 If the List cannot read the keys, it shows the name and keeps the count.
-If it cannot read a queue file, it keeps the previous names and counts. It reports each unreadable path once.
+The List skips unreadable rows and keeps readable rows in the same file.
+If the List cannot read or decode a file, it uses no rows from that file. It reports each unreadable path once.
+An unreadable row gives no proof of delivery. The List counts the stop if it finds no delivery path.
+The message and group locks share a two-second limit for each delivery check.
+A busy message lock preserves the names, counts and alert records of all stopped recipients until the next check.
+A busy group lock has this effect only for its recipient. The timer tries again the next minute.
 A fault in one alert file keeps the notice open. The timer continues with the other recipients.
 The timer reports the fault on stderr and tries again with the same saved alert key.
 For each review notice that a peer keeps or queues, the log says `kept` until a receipt arrives.
 If a worker misses a Builds Kill or Go notice, the parent can accept the alert.
 The worker's name stays until a receipt arrives.
-At `delivery_copy_limit` consecutive stops, the timer alerts the showrunner.
+At `delivery_copy_limit` consecutive stops, the List alerts the showrunner unless the sender already has an accepted alert for this notice.
+An accepted sender alert shows the name immediately. A deadline mark alone does not prove acceptance.
+A later hard failure can still cause a separate List alert.
+If the List alerts first, the sender can still alert the parent at the deadline.
 The timer saves the group, session, stop count and accepted alert in `notice-alerts` beside the Go ledger.
 A digest of the notice key and staff ID names each file.
 The timer retries each unaccepted alert with the same key for that person and fact.
