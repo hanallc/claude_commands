@@ -167,7 +167,7 @@ async function pauseAction(fields,receive=()=>{}){
   if(!response.ok) throw new Error(data.reason || 'The agents command failed.');
   return data;
  };
- const response=await heldFetch.setting(path,{slot:'pause/'+fields.target,method:'POST',headers:{'Content-Type':'application/json'},
+ const response=await heldFetch.setting(path,{slot:'pause',method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify(fields),buttonName:fields.verb==='pause' ? 'Pause' : 'Resume',
   itemName:person?.textContent.trim() || document.title,hasWords:false,
   onPending:result=>{if(result.progress) receive(result);return false;}});
