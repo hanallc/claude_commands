@@ -2993,6 +2993,7 @@ def _producer_records(keeper: staff.StaffId, producer: staff.StaffId, *, include
 
 
 _LINK_CYCLE = "dependencies must not form a cycle"
+UNSTARTED_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.SCHEDULED})
 
 
 def _check_links(number: int, changes: ItemChanges, *, require_related: Callable[[int], None],
@@ -8410,19 +8411,18 @@ def wait_for_words(words: str, next_step: str = "", marks: frozenset[ItemMark] =
 
 
 def wait_after(keeper: staff.StaffId, identity: str, befores: tuple[int, ...], words: str, *, source: str,
-               hold: str = "") -> ListItem:
+               hold: str = "", unstarted_only: bool = False) -> ListItem:
     """Let an item wait for other items, or for work with no item, which the words name. A repeat changes nothing.
 
     The links replace `hold`: the next step, and the Blocked mark, that held the item before this write.
-    A different next step can name a different wait, so the item then does not change.
+    A different next step can name a different wait, so it stays with the mark.
     The mark stays when the item also waits for a different condition.
+    With `unstarted_only`, an item that started does not change.
     """
     def edit(item: ListItem) -> ListItem:
-        if before_done(item):
+        if before_done(item) or unstarted_only and item.state not in UNSTARTED_STATES:
             return item
-        if hold:
-            if item.next_step != hold:
-                return item
+        if hold and item.next_step == hold:
             other = len(item.blocked_by) > len(after_numbers(item))
             item = replace(item, next_step="", marks=item.marks if other else item.marks - {ItemMark.BLOCKED})
         for number in befores:

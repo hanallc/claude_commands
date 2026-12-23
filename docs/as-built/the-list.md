@@ -973,7 +973,10 @@ The Plan row shows no ETA or late reason.
 An unapproved New Plan shows New without a count. A Closed Plan keeps its saved state.
 The published page uses the member summaries from its scan.
 The open Plan lists each member by number with its title and state.
-The row version includes the local date, member revisions and file stamps for the Plan document and the latest press.
+The row version includes the local date and the file stamps of the Plan document and the latest press.
+It also includes the revision and the Parked state of each member and of each item of the latest press.
+So an open Plan panel follows each item that it lists, and a park time that ends also refreshes it.
+Each List read therefore reads the press file of each open Plan. A damaged press file adds no items to the version.
 The first refresh with a new local date updates the heading in an open Plan.
 The page reads the document path from the Plan header and checks the file metadata.
 A member change or a document edit updates the page without a write to the Plan.
@@ -990,11 +993,16 @@ The SHA-256 of the document text identifies the revision.
 2. Save the open press before the first item changes.
 3. Create each missing item at its reserved number with the state **Queued** and a link to the Plan.
    An item with After entries also gets the Blocked mark and the After words in its next step.
-4. Write the After links. The same write removes the Blocked mark and the After words.
-   The mark stays when the item also waits for a different condition.
-   When the next step is not the After words, the item stays Blocked and gets no link.
-   The producer of the Plan then gets one line to set the link on the item.
-   A new press also writes a link that an earlier press left open.
+4. Write the missing After links of each line whose item is New, Queued or Scheduled, no matter who made the item.
+   The other links, the next step and the marks of the item stay.
+   For an item that this Plan made, the write also removes the After words of step 3 and their Blocked mark.
+   That mark stays when the item also waits for a different condition.
+   When the next step of such an item is no longer the After words, the next step and the mark stay.
+   The producer of the Plan then gets one line to remove Blocked if the item waits for nothing else.
+   One revision writes a link one time. A link that a person removes after the press does not come back at the next press of that revision.
+   A new revision can write it again.
+   When a link is not possible, the producer gets one line and the item does not start. Examples are an item that does not exist and a circle of links.
+   When a title in After has no item, an item that step 3 made keeps its place in the queue and stays Blocked. Each other item does not start.
 5. Apply the button in document order.
 6. Save each successful result after the item or queue change.
 7. Record the revision and button in the Plan log when all items have results.
@@ -1004,6 +1012,7 @@ The SHA-256 of the document text identifies the revision.
 The List checks the state, owner and readiness again under the write lock.
 The press and the owner's queue use one readiness rule, `work_read.prepare`.
 An approved Plan before the item counts by the state of its members.
+If a member cannot be read, the item gets its place in the queue and does not start. The press does not try it again.
 A Task waits for each of its links, whatever the condition of the link.
 The current owner receives the start notice.
 Items that must wait go first in each owner's queue, in document order.
@@ -1021,9 +1030,11 @@ Both buttons leave items without an owner or outside **Queued** in place.
 The result heading shows the button, local completion time and time zone.
 For an earlier day, the heading also shows the month and day.
 The result lists each item and its outcome.
+In a window of 620 pixels or less, each result is below its item.
 
 - **Started** identifies an item that the press started.
-- **Rank** shows the queue position at completion and any unfinished After items.
+- **Rank** shows the queue position at completion and any unfinished After items, as in **Rank 1. After #531 Draft the plan**.
+  A title has at most 40 characters. A longer title ends at a word with "…".
   If the queue has no rank for the item, the result uses the configured word for its present state.
 - **No change** identifies an item already Working or an existing Queued item that **Add to queue** leaves in place.
 - **Did not start:** or **Not added:** gives the state as the page shows it or says the item has no owner.

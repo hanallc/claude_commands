@@ -1,10 +1,21 @@
 """Say the result of each Plan item, and complete the Plan press with these words."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 from scripts.production import list_records, plan_press, staff, the_list, work_read, workflow
 from scripts.production.list_records import ItemState, ListSummary
-from scripts.production.readiness import item_names
+from scripts.review_links import review_submissions
+
+
+# The result column is narrow on a phone.
+_TITLE_CHARS = 40
+
+
+def _titled(numbers: Sequence[int], items: Mapping[int, ListSummary]) -> str:
+    """Name items in the form that the page uses: "#5 Draft the plan and #6 Read the proof"."""
+    names = [f"#{number} {review_submissions.submission_title(items[number].title, limit=_TITLE_CHARS)}"
+             if number in items else f"#{number}" for number in numbers]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + f" and {names[-1]}"
 
 
 def _prefix(button: plan_press.ApprovalButton) -> str:
@@ -73,7 +84,7 @@ def finish(keeper: staff.StaffId, identity: str, press: plan_press.OpenPress,
     def after(item: ListSummary) -> str:
         numbers = tuple(number for number in work.after[item.number]
                         if work.states.get(number) not in (ItemState.DELIVERED, ItemState.CLOSED))
-        return ". After " + item_names(numbers) if numbers else ""
+        return ". After " + _titled(numbers, items) if numbers else ""
 
     texts = results(approval, items, members, after, complete=not (scan.unindexed or scan.unreadable),
                     definition=workflow.read(), button=press.button,

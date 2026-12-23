@@ -3976,8 +3976,7 @@ def unread_reply_block(entry: ListRecord, replies: UnreadItemReplies, cards: lis
 def plan_item_cells(row: the_list.ListProjection, today: datetime, members: staff.StaffSnapshot,
                     definition: workflow.Definition) -> str:
     item = row.studio.display
-    parked = the_list.parking_active(item.parked_until, today) and not row.studio.facts["asked_after_park"]
-    reply = item_reply(item, parked=parked, unread_reply=row.summary.has_unread_reply,
+    reply = item_reply(item, parked=plan_panel.parked(item, row.studio.facts, today), unread_reply=row.summary.has_unread_reply,
                        open_question=item.state is not list_records.ItemState.CLOSED and the_list.has_open_question(item),
                        open_ask=bool(the_list.needs_me_asks(item, members)),
                        agent_question=the_list.has_open_question_to_nate(item), open_followup=row.studio.facts["followup"])
@@ -4487,7 +4486,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                     linked_review_versions, replies.read_data(), change_versions,
                     closed_picture_versions(pictures, facts["picture_urls"]), prose_version)
     if isinstance(plan, plan_panel.PlanView):
-        version_data += (plan.revisions, document_version, today.date())
+        version_data += (plan.items, document_version, today.date())
     if model is list_settings.Model.NEW:
         cells = (*cells[:2], str(rank) if rank is not None else "", *cells[2:])
         version_data = (*version_data, rank, waits)
@@ -7157,6 +7156,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
     """Render the Studio page."""
     definition = workflow.read()
     started, read_at = time.perf_counter(), time.time()
+    zone = user_zone()
+    today = datetime.fromtimestamp(read_at, zone)
     pictures = PictureLinkStore(root)
     members = staff.snapshot()
     names = staff_names.StaffNames(members)
@@ -7183,8 +7184,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
             for keeper, identities in imports.items():
                 closed_imports.setdefault(folder_identity(keeper), set()).update(int(identity[1:]) for identity in identities)
             steps = {row.summary.key: row.summary.step for row in scan.rows}
-            plans = plan_panel.page_views(((row.summary.key, row.summary.keeper, row.summary, row.studio.facts["revision"])
-                                           for row in scan.rows), folder_identity)
+            plans = plan_panel.page_views(((row.summary.key, row.summary.keeper, row.summary, row.studio.facts)
+                                           for row in scan.rows), folder_identity, today)
         requested = set(fields.get("item", []) + fields.get("key", []))
         for keeper, identities in imports.items():
             aliases_for_folder = folder_aliases.get(folder_identity(keeper), [keeper])
@@ -7211,8 +7212,8 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                  for entry in snapshot}
         if work:
             steps = {entry.key: list_records.shown_step(entry.item) for entry in snapshot}
-            plans = plan_panel.page_views(((entry.key, entry.keeper, entry.item, facts[entry.key]["revision"])
-                                           for entry in snapshot), folder_identity)
+            plans = plan_panel.page_views(((entry.key, entry.keeper, entry.item, facts[entry.key])
+                                           for entry in snapshot), folder_identity, today)
         folder_links = ListLinks.of_records(snapshot, held_unlinks)
         request_text = row_search_words(snapshot)
         search_url = ""
@@ -7224,7 +7225,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                       for keeper in keepers}
     aliases = {f"{alias}/{entry.item.id}": entry.key for entry in snapshot
                for alias in shared_folders.get(entry.keeper, ()) if alias != entry.keeper}
-    zone = user_zone()
     changes = list_changes(root, snapshot, members, zone)
     closed = [entry for entry in snapshot if entry.item.state is list_records.ItemState.CLOSED
               and not projected_replies(facts[entry.key], item_changes(entry, changes))]
@@ -7249,7 +7249,6 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         except (OSError, ValueError, change_review.ChangeReviewError):
             review_links_unavailable = True
             defer_reviews = True
-    today = datetime.fromtimestamp(read_at, zone)
     ordered_items = [(entry, the_list.parking_active(entry.item.parked_until, today),
                       schedule_display(entry.item)) for entry in items]
     def row_order(row: tuple[ListRecord, bool, DisplayedSchedule]) -> tuple[int, float]:

@@ -18,7 +18,8 @@ from scripts.production.list_records import ItemMark, ItemState, ItemType, ListI
 class PlanView:
     count: plan_state.PlanCount
     approved: bool
-    revisions: tuple[tuple[int, str], ...]
+    # The number, record revision and Parked state of each item that the panel lists.
+    items: tuple[tuple[int, str, bool], ...]
 
     @property
     def text(self) -> str:
@@ -69,20 +70,38 @@ def active(item: ListItem | ListSummary) -> bool:
     return list_records.item_type(item) is ItemType.PLAN and item.state is not ItemState.CLOSED
 
 
-def page_views(rows: Iterable[tuple[str, staff.StaffId, ListItem | ListSummary, str]],
-               folder: Callable[[staff.StaffId], Path]) -> dict[str, PlanView]:
-    plans: dict[str, tuple[Path, ListItem | ListSummary]] = {}
-    groups: dict[tuple[Path, int], list[tuple[ListItem | ListSummary, str]]] = {}
-    for key, keeper, item, revision in rows:
+def parked(item: ListItem | ListSummary, facts: the_list.StudioRowFacts, now: datetime) -> bool:
+    return the_list.parking_active(item.parked_until, now) and not facts["asked_after_park"]
+
+
+def _press_numbers(keeper: staff.StaffId, plan: ListItem | ListSummary) -> set[int]:
+    """Give the items of the last press. A damaged press file must not stop the page."""
+    try:
+        press = plan_press.read(keeper, plan.id)
+    except (OSError, ValueError, LookupError, TypeError):
+        return set()
+    return set() if isinstance(press, plan_press.NoPress) else {line.number for line in press.lines}
+
+
+def page_views(rows: Iterable[tuple[str, staff.StaffId, ListItem | ListSummary, the_list.StudioRowFacts]],
+               folder: Callable[[staff.StaffId], Path], now: datetime) -> dict[str, PlanView]:
+    plans: dict[str, tuple[Path, staff.StaffId, ListItem | ListSummary]] = {}
+    found: dict[tuple[Path, int], tuple[ListItem | ListSummary, the_list.StudioRowFacts]] = {}
+    groups: dict[tuple[Path, int], list[ListItem | ListSummary]] = {}
+    for key, keeper, item, facts in rows:
+        path = folder(keeper)
+        found[path, item.number] = item, facts
         if isinstance(item.part_of, int):
-            groups.setdefault((folder(keeper), item.part_of), []).append((item, revision))
+            groups.setdefault((path, item.part_of), []).append(item)
         if active(item):
-            plans[key] = folder(keeper), item
+            plans[key] = path, keeper, item
     views: dict[str, PlanView] = {}
-    for key, (path, plan) in plans.items():
+    for key, (path, keeper, plan) in plans.items():
         members = groups.get((path, plan.number), [])
-        views[key] = PlanView(plan_state.counted(plan, (item for item, _ in members)), plan_state.approved(plan),
-                              tuple(sorted((item.number, revision) for item, revision in members)))
+        numbers = {item.number for item in members} | _press_numbers(keeper, plan)
+        shown = tuple((number, facts["revision"], parked(item, facts, now)) for number in sorted(numbers)
+                      if (row := found.get((path, number))) is not None for item, facts in (row,))
+        views[key] = PlanView(plan_state.counted(plan, members), plan_state.approved(plan), shown)
     return views
 
 
@@ -195,6 +214,12 @@ white-space:normal;vertical-align:middle;line-height:1.5;border:0;color:var(--in
 .list-item-fields .plan-items table td a{color:var(--accent);font-size:inherit;font-weight:600;text-decoration:none}
 .list-item-fields .plan-items table td a:is(:hover,:focus-visible){text-decoration:underline}
 .plan-items .list-state{font-size:11px;height:20px;padding:0 8px}
+@media(max-width:620px){
+ .plan-items table :is(thead,tbody) tr:has(>:nth-child(3)){display:grid;grid-template-columns:minmax(0,1fr) 92px;align-items:center}
+ .plan-items table tbody tr:has(>:nth-child(3)){border-top:1px solid var(--line)}
+ .plan-items table tr:has(>:nth-child(3))>:is(th,td){width:auto;border-top:0}
+ .plan-items table tr>:is(th,td):nth-child(3){grid-column:1/-1;padding-top:0}
+}
 </style>"""
 
 

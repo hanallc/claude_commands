@@ -10,7 +10,7 @@ from scripts.lib import atomic_file, file_lock
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_records, list_settings, list_workflows, queue_order, readiness, record_store, staff, the_list, work_read
 from scripts.production.list_records import (
-    PAGE_SOURCE, FieldChange, ItemMark, ItemState, ItemType, ListError, ListItem, PlanApproved, UnassignedOwner,
+    FieldChange, ItemMark, ItemState, ItemType, ListError, ListItem, PlanApproved, UnassignedOwner,
 )
 from scripts.production import plan_press, plan_results
 from scripts.production.plan_press import (
@@ -80,23 +80,47 @@ def _after_words(line: plan_sequence.PlanLine) -> str:
     return "\n".join(f"After item {entry}" if isinstance(entry, int) else f'After "{entry.title}"' for entry in line.after)
 
 
-_LINK_NOT_WRITTEN = "The next step changed, so the After link was not written. Set the link on the item."
+_STAYS_BLOCKED = ("The next step changed, so the item stays Blocked. "
+                  "Remove Blocked from the item if it waits for nothing else.")
 
 
 def _blocked_from_plan(plan: ListItem, item: ListItem) -> bool:
     return ItemMark.BLOCKED in item.marks and bool(item.log) and item.log[0].source.startswith(_maker(plan.number, ""))
 
 
-def _hold(plan: ListItem, item: ListItem) -> str:
-    """Give the After words that hold an item of this Plan until the press writes its links.
-
-    A changed next step can name a different wait, so it gives no hold.
-    """
-    if not _blocked_from_plan(plan, item):
-        return ""
+def _first_words(item: ListItem) -> str:
+    """Give the After words that the press put in the next step of a new item."""
     added = item.log[0].what
-    words = added.fields.get("next_step", "") if isinstance(added, FieldChange) else ""
-    return words if item.next_step == words else ""
+    return added.fields.get("next_step", "") if isinstance(added, FieldChange) else ""
+
+
+def _keeps_first_wait(plan: ListItem, item: ListItem) -> bool:
+    """Find an item that is Blocked for After words that a different next step replaced."""
+    if not _blocked_from_plan(plan, item):
+        return False
+    words = _first_words(item)
+    # A press that emptied the next step ended the first wait. A later mark has a different cause.
+    ended = any(entry.source.startswith(_maker(plan.number, "")) and isinstance(entry.what, FieldChange)
+                and entry.what.fields.get("next_step") == "" for entry in item.log[1:])
+    return bool(words) and item.next_step != words and not ended
+
+
+def _removed_links(plan: ListItem, item: ListItem, revision: str) -> set[int]:
+    """Give the After links that a person removed after this revision acted. The revision does not write them again."""
+    approved = next((entry.time for entry in plan.log
+                     if isinstance(entry.what, PlanApproved) and entry.what.revision == revision), None)
+    links: set[int] = set()
+    removed: set[int] = set()
+    acted = False
+    for entry in item.log:
+        acted = acted or entry.source == _maker(plan.number, revision) or approved is not None and entry.time > approved
+        if isinstance(entry.what, FieldChange) and "blocked_by" in entry.what.fields:
+            present = {link.number for link in entry.what.fields["blocked_by"]
+                       if link.condition == list_records.AFTER_CONDITION}
+            if acted:
+                removed |= links - present
+            links = present
+    return removed
 
 
 def _make(keeper: staff.StaffId, plan: ListItem, number: int, line: plan_sequence.PlanLine, source: str,
@@ -378,15 +402,25 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
 
     for number, line in lines.items():
         befores = _links(line, titles, problems)
-        if number in results or len(befores) != len(line.after):
+        if number in results:
             continue
         try:
-            # An earlier press can leave a link open too. The item stays Blocked until this write.
             item = list_records.load(keeper, f"L{number}")
-            if hold := _hold(plan, item):
-                item = the_list.wait_after(keeper, f"L{number}", befores, "", source=PAGE_SOURCE, hold=hold)
-            if _blocked_from_plan(plan, item) and not set(befores) <= set(the_list.after_numbers(item)):
-                problems.append(ProducerLine(line.title, _LINK_NOT_WRITTEN))
+            if item.state not in the_list.UNSTARTED_STATES:
+                continue
+            if len(befores) != len(line.after):
+                # The producer already has a line for the title. A new item keeps its place and stays Blocked.
+                if not _blocked_from_plan(plan, item):
+                    results[number] = Refused()
+                continue
+            # An earlier press can leave a link open too. A new item stays Blocked until this write.
+            hold = _first_words(item) if _blocked_from_plan(plan, item) else ""
+            missing = set(befores) - set(the_list.after_numbers(item)) - _removed_links(plan, item, revision)
+            if hold or missing:
+                item = the_list.wait_after(keeper, item.id, tuple(before for before in befores if before in missing), "",
+                                           source=source, hold=hold, unstarted_only=True)
+            if _keeps_first_wait(plan, item):
+                problems.append(ProducerLine(line.title, _STAYS_BLOCKED))
         except _LINE_FAULTS as error:
             # The next repeat can still make the item that the link needs.
             waits = any(isinstance(results.get(before), Failed) for before in befores)

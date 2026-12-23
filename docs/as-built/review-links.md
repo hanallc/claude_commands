@@ -2950,7 +2950,7 @@ The browser then releases the save count once so that the List can refresh.
 The status, disabled Plan buttons and draft survive a refresh. Tell and Undo preserve the status and disabled Plan buttons.
 The final refresh shows the results and clears the status.
 Automatic refreshes keep the Plan open in the current filter until nate closes it or changes the filter.
-The Plan row version includes the file stamps of the document and the latest press.
+The Plan row version includes the file stamps of the document and the latest press, and the revision and Parked state of each item that the panel lists.
 The server reads the press on each detail load, including a reload after a restart.
 
 The Items table follows Description. When the press completes, the Result column names the button and the local completion time with its zone.

@@ -65,7 +65,7 @@ class PlanActionTests(unittest.TestCase):
             assert isinstance(press, plan_press.CompletePress)
             self.assertEqual([(row.number, row.title, row.made) for row in press.lines],
                              [(2, "Draft", True), (3, "Review", True), (4, "Proof", True)])
-            self.assertEqual(press.texts, {2: "Started", 3: "Rank 1. After item 2", 4: "Did not start: it has no owner."})
+            self.assertEqual(press.texts, {2: "Started", 3: "Rank 1. After #2 Draft", 4: "Did not start: it has no owner."})
             self.assertIsInstance(press.lines[0].result, plan_approval.Started)
             self.assertIsInstance(press.lines[1].result, plan_approval.Moved)
             self.assertEqual(press.lines[2].result, plan_approval.Unchanged("No owner"))

@@ -5,10 +5,11 @@ import html
 import json
 import re
 import shutil
+import time
 import unittest
 from contextlib import ExitStack
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
@@ -241,6 +242,58 @@ class PlanPanelTests(ListPageFixture):
         self.assertIn("0 of 1 closed", state_cell(row_html(moved, second)))
         self.assertEqual(store.path(first.id).read_bytes(), before)
 
+    def test_the_row_version_follows_each_item_that_the_panel_lists(self) -> None:
+        plan = self.add("Package", ItemState.NEW, item_type=ItemType.PLAN)
+        member = self.member(plan, ItemState.QUEUED)
+        outside = self.add("Existing work", item_type=ItemType.BUG)
+        other = self.add("Different work", item_type=ItemType.BUG)
+        done = plan_press.CompletePress(
+            "c" * 32, "Work on now", "b" * 64,
+            (plan_press.LineResult(outside.number, outside.title, False, plan_press.Unchanged("Working")),),
+            (), (), {outside.number: "No change"}, NOW)
+        plan_press.write(MORTY.id, plan.id, done)
+        end = NOW + timedelta(minutes=2)
+
+        def version(source: list_page.StudioRows, moment: datetime = NOW) -> str:
+            with patch.object(time, "time", return_value=moment.timestamp()):
+                row = row_html(self.page(source=source), plan)
+            return row.split('data-list-card-version="', 1)[1].split('"', 1)[0]
+
+        sources = tuple(list_page.StudioRows)
+        for item in (outside, member):
+            _ = the_list.park(MORTY.id, item.id, end, source="nate")
+            for source in sources:
+                with self.subTest(item=item.title, source=source):
+                    self.assertEqual(version(source), version(source, NOW + timedelta(minutes=1)))
+                    self.assertNotEqual(version(source), version(source, end))
+            _ = the_list.unpark(MORTY.id, item.id, source="nate")
+        for source in sources:
+            with self.subTest(source=source):
+                before = version(source)
+                _ = the_list.update(MORTY.id, other.id, {"next_step": f"Read the notes for {source}"}, source="morty")
+                self.assertEqual(version(source), before)
+                marks = list_records.load(MORTY.id, outside.id).marks ^ {ItemMark.PAUSED}
+                _ = the_list.update(MORTY.id, outside.id, {"marks": marks}, source="morty")
+                self.assertNotEqual(version(source), before)
+        _ = plan_press.path(MORTY.id, plan.id).write_text("{", encoding="utf-8")
+        for source in sources:
+            self.assertTrue(version(source))
+
+    def test_a_result_gives_the_short_title_with_each_item_number(self) -> None:
+        plan = self.add("Package", ItemState.NEW, item_type=ItemType.PLAN)
+        first = self.add("Draft the plan", item_type=ItemType.BUG)
+        second = self.add("One operation approves a plan and makes its items", item_type=ItemType.BUG)
+        third = self.add("Publish", ItemState.QUEUED, item_type=ItemType.BUG)
+        text = line(third.number, third.title, owner=OWNER.name,
+                    after=f"item {first.number}, item {second.number}")
+        _ = the_list.wait_after(MORTY.id, third.id, (first.number, second.number), "", source="nate")
+        result = plan_approval.approve(MORTY.id, plan.id, text, "Work on now", "a" * 32)
+        self.assertTrue(result.approved)
+        press = plan_press.read(MORTY.id, plan.id)
+        assert isinstance(press, plan_press.CompletePress)
+        self.assertEqual(press.texts, {third.number: f"Rank 1. After #{first.number} Draft the plan and "
+                                       + f"#{second.number} One operation approves a plan and makes…"})
+
     def test_approval_buttons_follow_the_document_revision(self) -> None:
         plan = self.add("Release", ItemState.NEW, item_type=ItemType.PLAN)
         self.assertNotIn('value="approve-plan"', self.detail(plan))
@@ -340,9 +393,21 @@ class PlanPanelTests(ListPageFixture):
  check(panel().querySelector('th:nth-child(3)').textContent==='Result of Work on now, 13:00 EST',
        'The result heading must show the action, local time and zone.');
  const results=()=>[...panel().querySelector('table').tBodies[0].rows].map(tr=>tr.cells[2]?.textContent).join('|');
- check(results()==='Started|Rank 1. After item 3|Did not start: it has no owner.|Started','The four results must match the items.');
+ check(results()==='Started|Rank 1. After #3 Draft|Did not start: it has no owner.|Started','The four results must match the items.');
  check(recordIsOpen(row(1)) && recordDetails(row(1)).querySelector('[data-feedback-form] textarea').value===
        'Keep these notes.','Approval must keep the item open and preserve the words.');
+""")
+            browser = self.chrome()
+            for width in (390, 1440):
+                _ = browser.command("Emulation.setDeviceMetricsOverride",
+                    {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, browser.session)
+                self.studio_review_check(f"await until(()=>innerWidth==={width});" + r"""
+ const panel=recordDetails(row(1)).querySelector('[data-plan-items]');
+ const cells=[...panel.querySelector('table').tBodies[0].rows[1].cells].map(cell=>cell.getBoundingClientRect());
+ const below=cells[2].top>=cells[0].bottom-1;
+ check(below===(innerWidth===390),'Only a phone shows the result below the item.');
+ check(!below || cells[2].width>panel.clientWidth*0.8,'The result must use the full width of the phone.');
+ check(panel.scrollWidth<=panel.clientWidth,'The table must fit the box.');
 """)
             _ = the_list.update(MORTY.id, "L4", {"title": "Review the draft"}, source="morty")
             busy = ExitStack()
@@ -354,7 +419,7 @@ class PlanPanelTests(ListPageFixture):
  document.dispatchEvent(new Event('visibilitychange'));
  await until(()=>panel()?.textContent.includes('Review the draft'));
  check(recordIsOpen(row(1)) && panel().querySelector('table').tBodies[0].rows[1].cells[2]?.textContent===
-       'Rank 1. After item 3','The result must stay after a member changes.');
+       'Rank 1. After #3 Draft','The result must stay after a member changes.');
  await openRow(row(2));
  const current=()=>recordDetails(row(2));
  const buttons=()=>[...current().querySelectorAll('button[value="approve-plan"]')];
@@ -486,7 +551,7 @@ class PlanPanelTests(ListPageFixture):
             self.studio_review_check(r"""
  const detail=await openRow(row(1));
  check(detail.querySelectorAll('[data-plan-items] th').length===3,'The result column must survive a reload.');
- check(detail.querySelector('[data-plan-number="4"] td:nth-child(3)').textContent==='Rank 1. After item 3',
+ check(detail.querySelector('[data-plan-number="4"] td:nth-child(3)').textContent==='Rank 1. After #3 Draft',
        'The page must keep the original rank.');
  const done=await openRow(row(9));
  check(done.querySelector('[data-plan-number="10"] td:nth-child(3)').textContent==='Started',
