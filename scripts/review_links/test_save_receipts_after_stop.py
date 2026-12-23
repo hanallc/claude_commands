@@ -11,6 +11,7 @@ import unittest
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -29,6 +30,19 @@ class Stop(BaseException):
     """Stop before the next step can write."""
 
 
+def record_message(messages: Path, recipient: str, sender: str, message: str, *, key: str, recipient_key: str) -> None:
+    """Keep one message for each key and recipient, as send.py does.
+
+    The server saves "sent" after the send. A stop between them makes the next server send the same key again.
+    """
+    del recipient, sender, message
+    line = f"{key} {recipient_key}"
+    with messages.open("a+") as stream:
+        _ = stream.seek(0)
+        if line not in stream.read().splitlines():
+            print(line, file=stream)
+
+
 # The child uses the List fixture from the parent. Only the child receives SIGKILL.
 INTERRUPT_SERVER = """
 import os, signal, sys, threading, time
@@ -37,6 +51,7 @@ from http.client import HTTPConnection
 from scripts.production import the_list, queue_order
 from scripts.review_links import change_page, serve, send_hold, studio_page, settings_page
 from scripts.review_links.list_page_test_support import NOW
+from scripts.review_links.test_save_receipts_after_stop import record_message
 
 root, step, request, body, second = sys.argv[1:]
 root = Path(root)
@@ -57,8 +72,9 @@ def interrupt_after(module, name):
 def send(recipient, sender, message, **kwargs):
     if step == "message":
         stop()
-    with (root / "messages").open("a") as stream:
-        print(request, file=stream)
+    record_message(root / "messages", recipient, sender, message, **kwargs)
+    if step == "sent":
+        stop()
 
 change_page.send_message = send
 with serve.ReviewLinksServer(("127.0.0.1", 0), root) as server:
@@ -99,7 +115,7 @@ with serve.ReviewLinksServer(("127.0.0.1", 0), root) as server:
 class ListStopTests(ListPageFixture):
     def test_server_recovers_after_sigkill(self) -> None:
         root = self.root / "reviews"
-        for step in ("stored", "applying", "list", "message", "result", "start", "move"):
+        for step in ("stored", "applying", "list", "message", "sent", "result", "start", "move"):
             with self.subTest(step=step):
                 item = self.add(step, list_records.ItemState.NEW if step in ("start", "move")
                                 else list_records.ItemState.WORKING)
@@ -116,17 +132,14 @@ class ListStopTests(ListPageFixture):
                     fields = self.fields(item, "queue-start")
                 else:
                     fields = self.fields(item, "tell", words=words)
+                messages = root / "messages"
+                messages.unlink(missing_ok=True)
                 run = subprocess.run([sys.executable, "-c", INTERRUPT_SERVER, str(root), step, request,
                                       urlencode(fields), second], input=later, text=True, timeout=TEST_HANG_GUARD_SECS)
                 self.assertEqual(run.returncode, -signal.SIGKILL)
                 port = int((root / "port").read_text())
 
-                def send(*args: object, **options: object) -> None:
-                    del args, options
-                    with (root / "messages").open("a") as stream:
-                        print(request, file=stream)
-
-                with (patch.object(change_page, "send_message", send),
+                with (patch.object(change_page, "send_message", partial(record_message, messages)),
                       serve.ReviewLinksServer(("127.0.0.1", port), root) as server):
                     server.verified_tailscale_address = server.bound_address
                     worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -155,7 +168,7 @@ class ListStopTests(ListPageFixture):
                         self.assertEqual(saved.state, list_records.ItemState.WORKING)
                     else:
                         self.assertEqual(notice.words, words)
-                    self.assertEqual((root / "messages").read_text().splitlines().count(request), 1)
+                    self.assertEqual(len(messages.read_text().splitlines()), 1)
 
     def test_sequence_receipt_owners(self) -> None:
         first = self.add("First")

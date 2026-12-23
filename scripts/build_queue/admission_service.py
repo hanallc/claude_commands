@@ -4506,6 +4506,57 @@ class AdmissionServer:
                 or not owner_may_be_live(self.proc.owner_start(slot.owner.pid), slot.owner.start_time)):
             del self.verify_run_slots[slot.key]
 
+    def _placement_can_use_natedev(self, request: wire.PlacementRequest) -> bool:
+        """A fixed exclusion closes natedev to the step. A busy target or a full lane does not."""
+        from scripts.aws_target.hana_placement_adapter import gpu_local_lint
+
+        candidates = self.placement_eligibility.get(request.episode, request.constraints.candidates)
+        if any(candidate.destination.provider == "local" and not isinstance(candidate.eligibility, placement.FixedExclusion)
+               for candidate in candidates):
+            return True
+        # Hana GPU mend and Clippy repair run on natedev after their AWS claim.
+        kind = request.constraints.command_kind
+        return (any(is_hana_gpu_destination(candidate.destination) for candidate in candidates)
+                and gpu_local_lint(kind if isinstance(kind, str) else "", request.constraints.command) is not None)
+
+    def _release_natedev_of_remote_waits(self) -> None:
+        """Take natedev back from a run whose waiting steps can all run only on another machine (List 5996).
+
+        The run gives back its verify run slot and its planned memory hold. A later natedev step of the run takes
+        both again with its local grant, in the usual order.
+        """
+        if not self.verify_run_slots and not self.slots:
+            return
+        remote: list[tuple[wire.PlacementRequest | wire.AdmitRequest, str]] = []
+        local: list[tuple[wire.PlacementRequest | wire.AdmitRequest, str]] = [
+            (waiting.request, waiting.row.get("repository_name", "")) for episode, waiting in self.waiters.items()
+            if episode not in self.placement_requests and isinstance(waiting.request, wire.AdmitRequest)
+            and isinstance(waiting.request.place, wire.LocalPlace)]
+        for request in self.placement_requests.values():
+            # A speculative copy repeats a step of the run, so it is not a step of its own.
+            if (request.owner.host == self.host and not isinstance(request.purpose, placement.SpeculativeCopy)
+                    and self._placement_waiting(request)):
+                step = (request, profile_repository_name(request.profile))
+                (local if self._placement_can_use_natedev(request) else remote).append(step)
+        if not remote:
+            return
+
+        def slot_key(request: wire.PlacementRequest | wire.AdmitRequest, repository: str) -> str:
+            owner = wire.Owner(request.owner.pid, request.owner.start_time)
+            first, = self._verify_slot_owners(owner, request.run, repository)
+            return VerifyRunSlot(repository, first).key
+
+        local_runs = {request.run for request, _ in local}
+        for request, _ in remote:
+            if request.run not in local_runs:
+                self._end_plan_slots(request.run, request.plan)
+        released = {slot_key(request, repository) for request, repository in remote} & self.verify_run_slots.keys()
+        if released:
+            released -= {slot_key(request, repository) for request, repository in local}
+        for key in released:
+            if not self._verify_slot_in_use(self.verify_run_slots[key]):
+                del self.verify_run_slots[key]
+
     def _verify_slot_requests(self, inputs: records.QueueInputs, limits: records.RepositoryRunLimits
                               ) -> dict[str, VerifyRunSlot]:
         slots: dict[str, VerifyRunSlot] = {}
@@ -5632,6 +5683,7 @@ class AdmissionServer:
         mac_busy_refusals = self._prepare_placements(evidence_keys, remote_start_hold_seconds, slots_used)
         self._refresh_direct_landing_tests()
         self._mark_gpu_claims()
+        self._release_natedev_of_remote_waits()
         self.local_holds = self._local_hold_reasons()
         held_owners = self._held_owners()
         captured = self._inputs(config, self.configuration.progress_profile_rank, self.configuration.peak_history_share_percent,

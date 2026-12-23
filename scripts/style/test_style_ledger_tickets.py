@@ -47,16 +47,9 @@ from scripts.style.ledger_test_support import (remove_finding_anchor_schema, rem
 
 
 _NO_LIVE_CALLER = frozenset("""
-decide-finding-anchor/candidates
-decide-finding-links
-decide-finding-open-build
 decide-rule-pin
 decide-rule-state
 decide-rule-survivors
-decide-rule-tree-ignored
-decide-search-references
-save-ancestor
-save-removal
 """.split())
 
 
@@ -80,8 +73,6 @@ def _writer_actions() -> set[str]:
     """Read the tags at the call sites that supply the SQL arguments."""
     root = Path(__file__).parent
     actions: set[str] = set()
-    # Rust returns one of these names to the ancestor callback in style_ledger.
-    actions.update(("save-ancestor", "save-removal"))
     # The Rust proof supplies these effect tags in the batch that Python sends to the writer.
     actions.update(("build-change/built", "build-change/unbuilt", "build-change/refile", "build-change/confirm"))
     selectors = {
@@ -255,12 +246,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             _ = style_reader.TicketWriter(db)
 
     def test_ticket_writer_old_extension(self) -> None:
-        for protocol in (0, 1):
+        for protocol in (0, style_reader.TICKET_PROTOCOL - 1):
             db = cast(sqlite3.Connection, mock.create_autospec(sqlite3.Connection, instance=True))
             execute = cast(mock.Mock, db.execute)
             execute.return_value = mock.Mock(fetchone=mock.Mock(return_value=(protocol, "a" * 64)))
             with (mock.patch.object(style_reader, "reader_binary", return_value=self.root / "cargo-style"),
-                  self.assertRaisesRegex(style_reader.ReaderError, "does not support ticket protocol 2")):
+                  self.assertRaisesRegex(style_reader.ReaderError,
+                                         f"does not support ticket protocol {style_reader.TICKET_PROTOCOL}$")):
                 _ = style_reader.TicketWriter(db, migrate=True)
             execute.assert_called_once()
 
@@ -279,7 +271,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         with self.assertRaises(style_reader.ReaderError) as error:
             with style_reader.TicketWriter.command_reader():
                 self.fail("the old program started")
-        self.assertEqual(str(error.exception), f"{binary.resolve()} does not support ticket protocol 2")
+        self.assertEqual(str(error.exception), f"{binary.resolve()} does not support ticket protocol {style_reader.TICKET_PROTOCOL}")
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_different_builds(self) -> None:
@@ -291,7 +283,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                      ("ticket", 0, "protocol mismatch"), ("protocol", 0, "protocol mismatch"),
                                      ("minimum", [999, 0, 0], "older than")):
             with self.subTest(field=field):
-                requirements: dict[str, object] = {"protocol": 1, "ticket": 2, "minimum": [0, 0, 0], "build": "a" * 64}
+                requirements: dict[str, object] = {"protocol": 1, "ticket": style_reader.TICKET_PROTOCOL,
+                                                   "minimum": [0, 0, 0], "build": "a" * 64}
                 requirements[field] = value
                 request = json.dumps({"operation": "checked_read", "requirements": requirements, "request": {"operation": "invalid"}})
                 result = subprocess.run([program, "ticket", "checkpoint", "--repo", self.repo, "--ledger", self.root / "absent"],
@@ -306,7 +299,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
         with closing(sqlite3.connect(":memory:")) as db:
             _ = style_reader.TicketWriter(db)
             build, = cast(tuple[str], db.execute("SELECT style_ticket_protocol('version')").fetchone())
-        checked: dict[str, object] = {"protocol": 1, "ticket": 2, "minimum": [0, 0, 0], "build": build}
+        checked: dict[str, object] = {"protocol": 1, "ticket": style_reader.TICKET_PROTOCOL,
+                                      "minimum": [0, 0, 0], "build": build}
 
         def catalog() -> dict[str, object]:
             return _rule_request.read("rule_catalog", global_root=str(self.rule_dir), names=["missing"])
@@ -318,7 +312,7 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                     self.assertEqual(catalog(), expected)
                 self.assertEqual(catalog(), expected)
 
-        binary = self._ticket_program(2)
+        binary = self._ticket_program(style_reader.TICKET_PROTOCOL)
         binary.with_name(extension.name).symlink_to(extension)
         with closing(sqlite3.connect(":memory:")) as db, mock.patch.object(subprocess, "run") as start:
             _ = style_reader.TicketWriter(db)
@@ -1646,8 +1640,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_coverage_cli(self) -> None:
         rule = self.rule("cli-coverage")
+        complete = self.rule("done")
+        empty = self.rule("process", "tier: E\n")
         self.set_tip(self.initial_tip)
         self.record(rule, self.sources[0], self.initial_tip)
+        for path in self.sources:
+            self.record(complete, path, self.initial_tip)
         seed = self.ledger()
         replies: list[list[tuple[int, str, str]]] = []
 
@@ -1663,6 +1661,14 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             self.assertEqual(replies[-1][:3], replies[-1][3:])
             self.assertIn("unknown rule", replies[-1][-1][2])
             self.assertEqual(copy.rule_counts(style_ledger.WholeRepository())[0].current, 1)
+            for locked in (False, True):
+                with copy.selection_write() if locked else nullcontext():
+                    rows = {row.rule_id: row for row in copy.rule_counts(style_ledger.WholeRepository())}
+                    self.assertFalse(rows[rule].complete)
+                    self.assertTrue(rows[complete].complete)
+                    self.assertEqual((rows[empty].total, rows[empty].complete), (0, True))
+                    self.assertIn("| yes |", coverage_report.table_row("done", rows[complete], rows[complete]))
+                    self.assertEqual(copy.summary_of(tuple(rows.values())).rules_done, 1)
             return replies[-1]
 
         self.compare_ticket_writers(seed, ("tip-done",), exercise, coverage=True,
@@ -1702,6 +1708,8 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                         with self.assertRaisesRegex(style_ledger.LedgerError, "unknown rule"):
                             _ = tuple(copy.cells(rule + "#uncovered"))
                         parent = self.cli("status", "--rule", component)
+                        self.assertIn(partial + "\t", parent.stdout)
+                        self.assertTrue(parent.stdout.endswith("\tfalse\n"))
                         replies[-1].append((parent.returncode, parent.stdout, parent.stderr))
                         result = self.cli("status", "--json")
                         replies[-1].append((result.returncode, result.stdout, result.stderr))
@@ -3831,11 +3839,13 @@ class StyleLedgerTicketsTests(LedgerTestCase):
             missing = approved_renames.RenameNotApplied(path)
             hint = f"built, but not in the code at {self.initial_tip[:7]}: run style_proposals.py reopen --all (issue decision.md)\n"
             failure = style_ledger.GitReadFailed(("git", "show"), 1, "missing")
+            hints: list[tuple[int, str, str, int]] = []
             for row, proof, calls, code, error in (
                 (first, missing, 0, 0, ""),
                 (read, missing, 0, 0, ""),
                 (built, missing, 1, 0, hint),
                 (built, approved_renames.AppliedInCode(), 1, 0, ""),
+                (built, approved_renames.NoAppliedCheck("rename"), 1, 0, ""),
                 (built, style_ledger.LedgerError("no tip"), 1, 0, ""),
                 (built, failure, 1, 2, f"style_ledger: {failure}\n"),
             ):
@@ -3847,10 +3857,12 @@ class StyleLedgerTicketsTests(LedgerTestCase):
                                       "--rule-blob", first.rule_blob, "--ticket", "outside", success=False)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (code, first.finding_id + "\n", error))
                 self.assertEqual(checked.call_count, calls)
-            return first, built
+                hints.append((result.returncode, result.stdout, result.stderr, checked.call_count))
+            return first, built, hints
 
         self.compare_ticket_writers(ledger, ("hold", "hold", "finding-need", "hold"), exercise,
-                                    proves=("hold", "finding-need"))
+                                    proves=("hold", "finding-need", "decide-finding-reopen-check",
+                                            "decide-finding-reopen-hint"))
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_hold_collision(self) -> None:
@@ -4028,6 +4040,22 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 replies.append(self._held_output(copy))
                 self.assertEqual(replies[-1][0], 0)
 
+            outputs: list[tuple[int, str, str]] = []
+            with (mock.patch.object(style_ledger, "open_ledger", return_value=nullcontext(copy)),
+                  mock.patch.object(copy, "ticket_merge", return_value=()),
+                  mock.patch.object(copy, "release_merged_reservations", return_value=()),
+                  mock.patch.object(style_ledger, "_wake_sync_waiters") as idle):
+                result = self.cli("ticket", "merge", "--id", "1")
+                outputs.append((result.returncode, result.stdout, result.stderr))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                idle.assert_not_called()
+                with mock.patch.object(copy, "ticket_merge",
+                                       return_value=style_ledger.MergedWithPendingHolderRelease((), "waiting")):
+                    result = self.cli("ticket", "merge", "--id", "1")
+                    outputs.append((result.returncode, result.stdout, result.stderr))
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", "style_ledger: waiting\n"))
+                idle.assert_not_called()
+
             with closing(sqlite3.connect(copy.database)) as db, db:
                 _ = db.execute("INSERT INTO sync_waits VALUES ('unit','now','token')")
             events: list[str] = []
@@ -4047,6 +4075,7 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                   mock.patch.object(style_ledger, "_wake_sync_waiters", side_effect=wake)):
                 for _ in range(2):
                     result = self.cli("ticket", "merge", "--id", "1", success=False)
+                    outputs.append((result.returncode, result.stdout, result.stderr))
                     self.assertEqual((result.returncode, result.stdout, result.stderr), (
                         2, "done\n", "style_ledger: pending\nstyle_ledger: busy; rerun ticket merge\nlocked; rerun ticket merge\n"))
                     self.assertEqual(copy.ticket_get("1")["state"], "merged")
@@ -4059,13 +4088,14 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     events.clear()
                     with mock.patch.object(copy, "ticket_merge", return_value=outcome):
                         result = self.cli("ticket", "merge", "--id", "1", success=False)
+                        outputs.append((result.returncode, result.stdout, result.stderr))
                     self.assertEqual((result.returncode, result.stderr), (code, errors))
                     self.assertEqual(events, [] if isinstance(outcome, style_ledger.HeldReservationRelease)
                                      else ["release 1", "wake 1"])
-            return replies[-2:]
+            return replies[-2:], outputs, events
 
         self.compare_ticket_writers(ledger, ("merge", "merge"), exercise,
-                                    proves=("merge",))
+                                    proves=("merge", "decide-pipeline-merge-output"))
         self.assertEqual(replies[:2], replies[2:])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
@@ -4556,13 +4586,13 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                 self.assertEqual(self.ledger_contents(copy), before)
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
-    # Rust reports ticket-work for a missing commit until the installed program contains the ticket switch repairs.
-    @unittest.expectedFailure
     def test_ticket_writer_missing_history(self) -> None:
         seed, _ = self.successor_after_style_fast_forward(import_docs=False, merge_predecessor=False)
         rule = seed.ticket_get("1001")["rules"][0]
         seed.ticket_add("1003", ticket_owner_id("read"), "read", "names", ".", [self.sources[0]], [rule])
         missing = "f" * 40
+
+        replies: list[tuple[str, str]] = []
 
         def exercise(copy: style_ledger.Ledger) -> object:
             with closing(sqlite3.connect(copy.database)) as db:
@@ -4580,10 +4610,19 @@ with (patch.object(style_config, "ticket_source", return_value=style_config.Read
                     _ = copy.ticket_merge("1001")
                 self.assertEqual(self.ledger_contents(copy), before)
             copy.tip_done(self.initial_tip)
-            return str(failure.exception), str(pipeline.exception)
+            replies.append((str(failure.exception), str(pipeline.exception)))
+            for error in (failure.exception, pipeline.exception):
+                self.assertEqual(error.status, 128)
+                self.assertIn(missing, error.command)
+                self.assertTrue(error.stderr)
+            return replies[-1]
 
-        self.compare_ticket_writers(seed, ("tip-done",), exercise,
-                                    proves=("decide-pipeline-snapshots",))
+        # Git includes both dates in the temporary commit ID that appears in the error.
+        stamp = "2026-01-01T00:00:00+00:00"
+        with mock.patch.dict(os.environ, GIT_AUTHOR_DATE=stamp, GIT_COMMITTER_DATE=stamp):
+            self.compare_ticket_writers(seed, ("tip-done",), exercise,
+                                        proves=("decide-pipeline-snapshots",))
+        self.assertEqual(replies[0], replies[1])
 
     @unittest.skipUnless(_has_ticket_extension(), "requires the ticket extension beside the reader")
     def test_ticket_writer_pipeline_gate(self) -> None:
