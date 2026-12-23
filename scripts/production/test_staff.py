@@ -41,7 +41,7 @@ from scripts.agents.inventory import Inventory
 from scripts.agents.stop_results import ClaudeStartState
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
-from scripts.herdr import pane_reader, launch_records, worker_panes
+from scripts.herdr import herdr, pane_reader, launch_records, worker_panes
 from scripts.lib import atomic_file, build_folder_lock, build_folders, transcripts, unit_runs, folder_publication
 from scripts.lib.build_copies_test_support import write_private_build_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
@@ -4991,16 +4991,16 @@ class StaffTests(StaffCommandTestCase):
         runner, unit, _ = self.tree()
         _ = fixture_member("showrunner", name="x-unit", parent=runner.id)
         cases = (
-            (promote_showrunner, promote_showrunner.main,
-             [unit.name, "--production", "x-unit", "--model", "opus", "--effort", "high"]),
-            (demote_showrunner, demote_showrunner.main, ["x-unit"]),
+            (promote_showrunner, promote_showrunner.main, [unit.name, "y-unit"], "y-unit"),
+            (demote_showrunner, demote_showrunner.main, ["x-unit"], "x-unit"),
         )
         before = self.staff_state()
-        for command, main, arguments in cases:
-            with self.subTest(command=command.__name__):
+        for command, main, arguments, name in cases:
+            with (self.subTest(command=command.__name__),
+                  mock.patch.object(herdr, "reboot_lock_path", return_value=self.root / "reboot.lock")):
                 result = invoke_cli(command, lambda: main(arguments), arguments, dict(os.environ), CHECKOUT)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
-                                 (2, "", "StaffRefused: unit name 'x-unit' must not end in -unit\n"))
+                                 (2, "", f"StaffRefused: unit name '{name}' must not end in -unit\n"))
                 self.assertEqual(self.staff_state(), before)
 
     def test_promoted_showrunner_and_original_unit_have_distinct_paths(self) -> None:
