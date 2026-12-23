@@ -124,6 +124,7 @@ sys.exit({"FAILED": 3, "QUEUED": 1}.get(result, 0))
         read(210, 503)
         failed, retry, queued, second = [cast(list[str], json.loads(line)) for line in attempts.read_text().splitlines()]
         self.assertEqual([failed, failed], [retry, queued])
+        _ = write_config_fixture(self.root / "send.conf", "delivery_timeout=40\n")
         options = send.parse(retry)
         self.assertTrue(options.urgent)
         self.assertEqual(options.repeat_minutes, 52560000)
