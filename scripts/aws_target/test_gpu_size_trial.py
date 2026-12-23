@@ -3021,7 +3021,7 @@ gpu_size_trial_lifetime_minutes=60
         self.fake.manifest['sha256'] = {name: checksum for name, checksum in
             gpu_trial_records.mapping(self.fake.manifest['sha256']).items() if name not in
             ('hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json')}
-        def prepared(repo: Path, commit: str, folder: Path, request: trial.HanaGpuRequest) -> None:
+        def prepared(repo: Path, commit: str, folder: Path, request: trial.HanaGpuRequest, _fallback: ExitStack) -> None:
             self.fake.manifest['trial'] = folder.name
             self.assertEqual(repo, self.root)
             self.assertEqual(commit, 'a' * 40)
@@ -3744,7 +3744,7 @@ print('\n200', end='')
         book = ledger.CostLedger(target_config.ssh_target_state_directory('aws'))
         book.record_inventory(ledger.ResourceInventory(int(self.fake.now) - 1, (), 'fixture', builder_removed=True))
 
-        def prepare(_repo: Path, _commit: str, folder: Path, _request: trial.HanaGpuRequest) -> None:
+        def prepare(_repo: Path, _commit: str, folder: Path, _request: trial.HanaGpuRequest, _fallback: ExitStack) -> None:
             self.fake.manifest['trial'] = claim
             for name in gpu_trial_records.mapping(self.fake.manifest['sha256']):
                 _ = shutil.copyfile(self.folder / name, folder / name)
@@ -3946,7 +3946,8 @@ print('\n200', end='')
 
             free = replace(request, region=Pinned('us-east-2'))
 
-            def prepare_in_free_region(_repo: Path, _commit: str, _folder: Path, _request: trial.HanaGpuRequest) -> None:
+            def prepare_in_free_region(_repo: Path, _commit: str, _folder: Path, _request: trial.HanaGpuRequest,
+                                       _fallback: ExitStack) -> None:
                 with exclusive(root / 'controller.lock', wait=False) as lock:
                     self.assertIs(lock, LockResult.ACQUIRED)
                 raise ValueError('fixture prepared')
@@ -3954,7 +3955,7 @@ print('\n200', end='')
             prepare.side_effect = prepare_in_free_region
             with self.assertRaisesRegex(ValueError, 'fixture prepared'):
                 _ = trial.run_nextest(self.root, 'a' * 40, free, launch=launch)
-            prepare.assert_called_once_with(self.root, 'a' * 40, folder, free)
+            prepare.assert_called_once_with(self.root, 'a' * 40, folder, free, mock.ANY)
 
     def test_dead_prebooking_claim_releases_only_after_the_worker_ends(self) -> None:
         claim, booked = self.prepare_regional_trials()
@@ -4776,6 +4777,7 @@ print('\n200', end='')
             ('saved offers with a legacy allowance', True, False, 0, True, False, ''),
             ('collector stopped before download', True, True, 0, False, False, 'missing'),
             ('collector left a partial result', True, True, 0, False, False, 'partial'),
+            ('stop after archive upload', True, True, 0, False, False, 'partial'),
             ('standard box with a saved result and changed GPU groups', True, True, 0, False, True, ''),
             ('downloaded result with step times', True, True, 0, False, False, ''),
             ('saved offers with an old guest', True, False, 0, False, False, ''),
@@ -4980,6 +4982,8 @@ print('\n200', end='')
                         override_fixture_settings(conf.path('build_targets'), 'gpu_test_filter=group(=new-gpu-group)')
                     event_start = len(self.fake.events)
                     put_start = len(self.fake.put_keys)
+                    if name == 'stop after archive upload':
+                        (folder / 'stop-requested').touch()
                     resumed.execute(folder, deployment)
                     retry_events = self.fake.events[event_start:]
                     if old_guest:
@@ -7070,25 +7074,33 @@ sys.exit(status)
 import json, os, signal, sys
 from pathlib import Path
 root = Path(__file__).parent
-if '--remove-unstarted-inputs' in sys.argv:
+folder = Path(os.environ['TRIAL_FOLDER'])
+if '--cleanup' in sys.argv or '--remove-unstarted-inputs' in sys.argv:
     with (root / 'commands').open('a') as log:
         print(json.dumps(sys.argv[1:]), file=log)
-    assert (Path(sys.argv[-1]) / 'stop-requested').is_file()
-    if os.environ['CASE'] in ('worker', 'twice', 'preparing'):
+    assert (folder / 'stop-requested').is_file()
+    if '--cleanup' in sys.argv:
+        sys.exit(0)
+    assert Path(sys.argv[-1]) == folder
+    if os.environ['CASE'] in ('worker', 'twice', 'preparing', 'worker-refused'):
         assert not (root / 'ended').exists()
     if os.environ['CASE'] == 'twice':
         os.kill(os.getppid(), signal.SIGHUP)
-    sys.exit(int(os.environ['CASE'] in ('refused', 'absent-refused')))
+    sys.exit(int(os.environ['CASE'] in ('refused', 'absent-refused', 'worker-refused')))
+if os.environ['CASE'] == 'recorded':
+    (folder / 'stop-requested').touch()
+if os.environ['CASE'] == 'online':
+    (folder / 'online.json').write_text(json.dumps({'trial': folder.name}))
 (root / 'service').touch()
 os.kill(os.getppid(), signal.SIGTERM)
 """)
         write_stdlib_tool(self.root / 'systemctl', r"""
 import json, os, sys
 from pathlib import Path
-assert (Path(os.environ['TRIAL_FOLDER']) / 'stop-requested').is_file()
+assert (Path(os.environ['TRIAL_FOLDER']) / 'stop-requested').is_file() == (os.environ['CASE'] != 'unwritable')
 with Path(__file__).with_name('stops').open('a') as log:
     print(json.dumps(sys.argv[1:]), file=log)
-sys.exit(5 if os.environ['CASE'] in ('absent', 'absent-refused') else 0)
+sys.exit(5 if os.environ['CASE'] in ('absent', 'absent-refused', 'online') else 0)
 """)
         write_stdlib_tool(self.root / 'prepare', """
 import hashlib, json, os, signal, sys
@@ -7111,7 +7123,7 @@ signal.alarm(30)
 if sys.argv[4] == 'preparing':
     (folder / 'manifest.json').write_text(json.dumps({
         'schema': 3, 'toolchain_source': 'nix', 'state': 'preparing', 'trial': folder.name}))
-if sys.argv[4] in ('worker', 'twice', 'preparing'):
+if sys.argv[4] in ('worker', 'twice', 'preparing', 'worker-refused'):
     os.kill(os.getppid(), signal.SIGTERM)
     signal.pause()
 request = json.loads((folder / 'request.json').read_text())
@@ -7131,9 +7143,16 @@ from scripts.lint.memory_test_support import admission_configuration_fixture
 
 root, folder, inputs = map(Path, sys.argv[1:4])
 case, launch = sys.argv[4:6]
+if case == 'unwritable':
+    touch = Path.touch
+    def refuse_request(path, *args, **kwargs):
+        if path == folder / 'stop-requested':
+            raise PermissionError('fixture write failure')
+        return touch(path, *args, **kwargs)
+    Path.touch = refuse_request
 run = trial.subprocess.run
 def check_timeout(argv, **kwargs):
-    if argv[0] == 'systemctl' or '--remove-unstarted-inputs' in argv:
+    if argv[0] == 'systemctl' or '--remove-unstarted-inputs' in argv or '--cleanup' in argv:
         assert 0 < 2 * kwargs['timeout'] < trial.conf.read_or_repository('shutdown').whole('stop_grace_seconds')
     return run(argv, **kwargs)
 trial.subprocess.run = check_timeout
@@ -7158,8 +7177,9 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
         with patch.object(trial, 'uuid4', return_value=UUID(hex=folder.name)), patch.object(trial, 'require_hana_gpu_setup'):
             trial.main(['archive', '--repo', str(root), '--commit', 'a' * 40, '--instance-types', 'c7a.4xlarge'])
 """
-        cases = [('assigned', case) for case in ('worker', 'twice', 'before', 'refused', 'service')]
-        cases.extend(('direct', case) for case in ('worker', 'twice', 'preparing', 'service', 'absent', 'absent-refused'))
+        cases = [('assigned', case) for case in ('worker', 'twice', 'worker-refused', 'before', 'refused', 'service')]
+        cases.extend(('direct', case) for case in ('worker', 'twice', 'worker-refused', 'preparing', 'service',
+                                                   'recorded', 'unwritable', 'online', 'absent', 'absent-refused'))
         for index, (launch, case) in enumerate(cases, 1):
             with self.subTest(launch=launch, case=case):
                 folder = aws_config.gpu_trial_root() / f'{index:032x}'
@@ -7171,10 +7191,14 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
                     env={**os.environ, 'BUILDLOG_SCOPE': '0', 'CASE': case, 'TRIAL_FOLDER': str(folder),
                          'PATH': str(self.root) + os.pathsep + os.environ['PATH']})
                 self.assertEqual(result.returncode, 71 if launch == 'assigned' and case == 'service' else 143, result.stderr)
-                self.assertEqual((folder / 'stop-requested').is_file(), launch == 'direct' or case != 'service')
-                if case in ('worker', 'twice', 'preparing'):
+                if case == 'unwritable':
+                    self.assertIn('fixture write failure', result.stderr)
+                    self.assertFalse((folder / 'stop-requested').exists())
+                else:
+                    self.assertEqual((folder / 'stop-requested').is_file(), launch == 'direct' or case != 'service')
+                if case in ('worker', 'twice', 'preparing', 'worker-refused'):
                     self.assertTrue((self.root / 'ended').exists())
-                submitted = case in ('service', 'absent', 'absent-refused')
+                submitted = case in ('service', 'recorded', 'unwritable', 'online', 'absent', 'absent-refused')
                 self.assertEqual((self.root / 'service').exists(), submitted)
                 stops = self.root / 'stops'
                 if launch == 'direct' and submitted:
@@ -7185,7 +7209,7 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
                     self.assertFalse(stops.exists())
                 self.assertTrue((folder / 'prepare.log').is_file())
                 commands = self.root / 'commands'
-                if case == 'service':
+                if case in ('service', 'recorded', 'unwritable'):
                     self.assertFalse(commands.exists())
                     self.assertTrue(inputs.exists())
                     (inputs / 'read-only').chmod(0o755)
@@ -7193,14 +7217,35 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
                 self.assertTrue(commands.is_file(), result.stderr)
                 only, = commands.read_text().splitlines()
                 args = cast(list[str], json.loads(only))
+                if case == 'online':
+                    self.assertIn('--no-block', args)
+                    self.assertNotIn('--remove-unstarted-inputs', args)
+                    cleanup = args[args.index('--cleanup'):]
+                    self.assertEqual(cleanup[:3], ['--cleanup', str(folder), '--directory'])
+                    cleanup[3] = str(self.state)
+                    self.assertEqual(cleanup[4], '--settings')
+                    cleanup[5] = str(self.settings)
+                    self.assertTrue(inputs.exists())
+                    with (mock.patch.object(trial, 'AwsCli', return_value=self.worker.gates.api),
+                          mock.patch.object(trial.GpuTrialWorker, 'cleanup', side_effect=[False, True]) as confirm):
+                        self.assertEqual(trial.online_main(cleanup), 1)
+                        self.assertTrue(inputs.exists())
+                        self.assertEqual(trial.online_main(cleanup), 0)
+                        self.assertEqual(confirm.call_args_list, [mock.call(folder)] * 2)
+                    self.assertFalse(inputs.exists())
+                    continue
                 self.assertEqual(args[:4], ['--user', '--collect', '--no-block', '--quiet'])
                 self.assertIn('--working-directory=' + str(Path.home() / '.claude'), args)
                 self.assertEqual(args[args.index('--') + 1:], [sys.executable, '-m', 'scripts.aws_target.gpu_size_trial',
                                                               '--remove-unstarted-inputs', str(folder)])
                 removal = args[-2:]
                 if case in ('absent', 'absent-refused'):
-                    with mock.patch.object(self.worker, 'run_trial') as run:
-                        self.worker.execute(folder, self.deployment)
+                    with (mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
+                          mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
+                          mock.patch.object(trial.GpuTrialWorker, 'run_trial') as run, redirect_stderr(StringIO()) as errors):
+                        self.assertEqual(trial.online_main(['--worker', str(folder), '--directory', str(self.state),
+                                                            '--settings', str(self.settings)]), 1)
+                        self.assertIn('requested a stop before the trial started', errors.getvalue())
                         run.assert_not_called()
                     self.assertNotIn('run-instances', self.fake.events)
                     self.assertFalse((folder / 'online.json').exists())
@@ -7213,7 +7258,7 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
                         trial.remove_unstarted_inputs(folder)
                     self.assertTrue(inputs.exists())
                     trial.write_json(folder / 'manifest.json', manifest)
-                if case in ('refused', 'absent-refused'):
+                if case in ('refused', 'absent-refused', 'worker-refused'):
                     self.assertIn('Removing inputs here', result.stderr)
                 else:
                     self.assertEqual((inputs / 'read-only/entry').read_bytes(), b'cargo')
@@ -7233,6 +7278,24 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
                     'before', 'refused', 'absent', 'absent-refused', 'preparing'))
                 self.assertEqual((cache / 'closure.export').read_bytes(), b'cached')
                 self.assertEqual((other / 'source.tar').read_bytes(), b'other')
+
+        with self.subTest(case='stop after booking before launch'):
+            _ = self.prepare_assigned_trial()
+            self.fake.live_prices = {(self.fake.region, 'g6.2xlarge'): Decimal('.44')}
+            sign = self.worker.signed_links
+
+            def stop_before_launch(folder: Path, online: dict[str, object], request: dict[str, object]) -> dict[str, str]:
+                links = sign(folder, online, request)
+                (folder / 'stop-requested').touch()
+                return links
+
+            with (mock.patch.object(self.worker, 'signed_links', new=stop_before_launch),
+                  self.assertRaises(trial.GpuTrialStopReached)):
+                self.worker.execute(self.folder, self.deployment)
+            self.assertTrue((self.folder / 'stop-requested').is_file())
+            self.assertEqual(self.fake.launch_requests, [])
+            booking, = self.book.read_snapshot().gate_reservations
+            self.assertIsInstance(booking.state, ledger.GateAbsent)
 
     def check_removal_waits(self, folder: Path, inputs: Path, removal: list[str]) -> None:
         blocked = Event()
@@ -7262,7 +7325,7 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
         cached.parent.mkdir(parents=True)
         cached.hardlink_to(self.folder / 'closure.export')
         original = self.folder
-        for launch, digit in (('assigned', 'a'), ('direct', 'c'), ('complete', 'd')):
+        for launch, digit in (('assigned', 'a'), ('direct', 'c'), ('complete', 'd'), ('budget stop', 'e')):
             with self.subTest(launch=launch):
                 self.folder = shutil.copytree(original, original.with_name(digit * 32))
                 self.check_stop_during_upload(other, cached, launch)
@@ -7308,8 +7371,8 @@ with (patch.object(trial, 'checked', return_value='a' * 40),
             receipt.unlink()
             _ = payload.write_bytes(b'partial upload')
             (self.folder / 'stop-requested').touch()
-        elif launch == 'complete':
-            trial.write_json(self.folder / 'online-result.json', {'trial': claim, 'status': 'complete'})
+        elif launch in ('complete', 'budget stop'):
+            trial.write_json(self.folder / 'online-result.json', {'trial': claim, 'status': launch})
         instance = 'i-' + claim[:8]
         now = int(self.fake.now)
         with self.book.transaction() as evidence:
@@ -8630,7 +8693,6 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
 
     def test_assigned_hana_caller_reports_the_saved_booking_refusal(self) -> None:
         _ = self.prepare_assigned_trial()
-        claim = 'a' * 32
         request = trial.HanaGpuRequest(('--test', 'shader_variants'), ('g6.2xlarge',))
         now = int(self.fake.clock())
         earlier = ledger.GateReservation('earlier-attempt', now, now + 600, Decimal('.2'), Decimal(0),
@@ -8638,7 +8700,7 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
             trial=ledger.GateTrialBudget('earlier-trial', Decimal('6')))
         self.assertIsInstance(self.book.reserve_gate(self.settings, earlier), ledger.GateReserved)
 
-        def prepare(_repo: Path, _commit: str, folder: Path, _request: trial.HanaGpuRequest) -> None:
+        def prepare(_repo: Path, _commit: str, folder: Path, _request: trial.HanaGpuRequest, _fallback: ExitStack) -> None:
             _ = shutil.copytree(self.folder, folder, dirs_exist_ok=True)
             trial.write_json(folder / 'manifest.json', {**self.fake.manifest, 'trial': claim})
 
@@ -8656,13 +8718,19 @@ with CostLedger(Path(state)).gpu_input_uploads(region, key, trial=Path(folder).n
               mock.patch.object(trial, 'start_service', new=service),
               mock.patch.object(trial, 'gate_deployment', return_value=self.deployment),
               mock.patch.object(cloud_gate, 'GateWorker', return_value=self.worker.gates),
-              redirect_stdout(StringIO()), redirect_stderr(StringIO()),
-              self.assertRaises(ValueError) as refusal):
-            _ = trial.run_nextest(self.root, 'a' * 40, request, launch=trial.AssignedHanaGpuLaunch(claim, lambda: None))
-        self.assertEqual(str(refusal.exception), trial.EARLIER_GPU_BOOKING_OPEN)
-        error = gpu_trial_records.read_json(aws_config.gpu_trial_root() / claim / 'run-error.json')
-        self.assertEqual(error['reason'], trial.EARLIER_GPU_BOOKING_OPEN)
-        self.assertEqual(self.fake.events, [])
+              redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            for claim, failure in (('a' * 32, None), ('b' * 32, OSError('fixture removal failed'))):
+                removal = (nullcontext() if failure is None else
+                           mock.patch.object(trial, 'remove_unstarted_inputs', side_effect=failure))
+                with self.subTest(claim=claim), removal:
+                    launch = trial.AssignedHanaGpuLaunch(claim, lambda: None)
+                    with self.assertRaises(ValueError) as refusal:
+                        _ = trial.run_nextest(self.root, 'a' * 40, request, launch=launch)
+                    self.assertEqual(str(refusal.exception), trial.EARLIER_GPU_BOOKING_OPEN)
+                    self.assertIs(refusal.exception.__cause__, failure)
+                    error = gpu_trial_records.read_json(aws_config.gpu_trial_root() / claim / 'run-error.json')
+                    self.assertEqual(error['reason'], trial.EARLIER_GPU_BOOKING_OPEN)
+                    self.assertEqual(self.fake.events, [])
 
     def test_gpu_booking_wait_allows_stop_cleanup_before_the_controller_lock(self) -> None:
         running = shutil.copytree(self.folder, self.folder.with_name('a' * 32))

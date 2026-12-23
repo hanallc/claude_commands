@@ -40,7 +40,7 @@ import time
 import tokenize
 import tomllib
 from types import CodeType, FrameType, FunctionType
-from typing import BinaryIO, cast, final, Literal, Protocol, TypedDict, Unpack
+from typing import BinaryIO, cast, final, Literal, Never, Protocol, TypedDict, Unpack
 from urllib.parse import quote
 from uuid import uuid4
 from xml.etree import ElementTree
@@ -904,10 +904,12 @@ def has_terminal_trial_receipt(folder: Path, mode: HanaGpuRequest | GpuSizeCompa
     return status != 'cleanup pending'
 
 
-def keep_run_inputs(folder: Path, manifest: dict[str, object]) -> bool:
+def keep_run_inputs(folder: Path, manifest: dict[str, object], *, assigned: bool = False) -> bool:
     mode = nextest_request(manifest)
     if has_terminal_trial_receipt(folder, mode):
         return False
+    if isinstance(mode, HanaGpuRequest) and not assigned and manifest.get('schema') == 3:
+        return True
     error = folder / 'run-error.json'
     online_path = folder / 'online.json'
     if not online_path.exists():
@@ -1062,17 +1064,8 @@ def remove_run_inputs(folder: Path, at: float, identity: ValidatedManifestIdenti
     authorization.unlink(missing_ok=True)
 
 
-def hana_run_complete(folder: Path) -> bool:
-    result = folder / 'online-result.json'
-    if not result.is_file():
-        return False
-    receipt = read_json(result)
-    return receipt.get('trial') == folder.name and receipt.get('status') == 'complete'
-
-
 def cleanup_worker_inputs(folder: Path, at: float, prepared: ValidatedTrialManifest, *, assigned: bool = False) -> None:
-    direct_hana = not assigned and prepared.identity.inputs != folder and 'hana_nextest' in prepared.fields
-    if (direct_hana and not hana_run_complete(folder)) or keep_run_inputs(folder, prepared.fields):
+    if keep_run_inputs(folder, prepared.fields, assigned=assigned):
         validate_run_input_removal(folder, prepared.identity)
     else:
         remove_run_inputs(folder, at, prepared.identity)
@@ -1108,7 +1101,8 @@ def preparation_place(repo: Path, source: Path, hold: gate.BuildHoldWait) -> Gen
 
 
 def prepare_locked(repo: Path, commit: str, folder: Path,
-                   mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON) -> None:
+                   mode: GpuSizeComparison | HanaGpuRequest = GPU_SIZE_COMPARISON,
+                   fallback: ExitStack | Literal['no runner'] = 'no runner') -> None:
     """Check external tools, then admit the local preparation worker."""
     folder = host_trial_folder(folder)
     log = folder / 'prepare.log'
@@ -1133,8 +1127,7 @@ def prepare_locked(repo: Path, commit: str, folder: Path,
             write_json(folder / 'request.json', request)
             hold = gate.BuildHoldWait()
             hold.wait_until_free()
-            with (ExitStack() as fallback, preparation_place(repo, source, hold) as place,
-                  stop_preparation_worker(folder, mode, place, fallback)):
+            with preparation_place(repo, source, hold) as place, stop_preparation_worker(folder, place, fallback):
                 hold.wait_until_free()
                 command = [sys.executable, '-m', 'scripts.aws_target.gpu_size_trial', '--prepare-worker', str(folder)]
                 with log.open('wb') as output:
@@ -4987,8 +4980,8 @@ class GpuTrialWorker:
     def execute(self, folder: Path, deployment: dict[str, object], *, assigned: bool = False) -> None:
         folder = host_trial_folder(folder)
         with held_trial(folder), ExitStack() as controller:
-            if (folder / HANA_STOP_REQUEST).is_file():
-                return
+            if (folder / HANA_STOP_REQUEST).is_file() and not (folder / 'online.json').exists():
+                raise ValueError('The runner requested a stop before the trial started')
             prepared = validate_prepared(folder)
             trial_id = prepared.identity.trial_id
             require_trial_folder_name(folder, trial_id)
@@ -5748,7 +5741,7 @@ def online_main(arguments: Sequence[str]) -> int:
                     raise ValueError(reason)
                 mode = nextest_request(prepared.fields)
                 if isinstance(mode, HanaGpuRequest) and prepared.identity.inputs != folder:
-                    if assigned or (folder / HANA_STOP_REQUEST).is_file() or hana_run_complete(folder):
+                    if assigned or (folder / HANA_STOP_REQUEST).is_file() or has_terminal_trial_receipt(folder, mode):
                         remove_run_inputs(folder, worker.gates.clock(), prepared.identity, removal='Hana service cleanup')
                     else:
                         validate_run_input_removal(folder, prepared.identity)
@@ -5814,18 +5807,23 @@ def remove_unstarted_inputs(folder: Path, *, require_manifest: bool = False) -> 
             raise OSError(f'Could not remove GPU trial inputs at {inputs}')
         return
     manifest, identity = read_trial_manifest(folder)
+    if manifest.get('schema') != 3 or manifest.get('state') != 'preparing':
+        identity = validate_prepared(folder, allow_removed_before_upload=True).identity
     require_trial_folder_name(folder, identity.trial_id)
-    if manifest.get('schema') != 3 or manifest.get('state') not in ('preparing', 'prepared'):
-        raise ValueError('Expected a trial input folder from this preparation')
     remove_run_inputs(folder, datetime.now(UTC).timestamp(), identity)
 
 
-def remove_after_stop(folder: Path, *, submitted: bool) -> None:
+def fail_unstarted_run(folder: Path, reason: str) -> Never:
     try:
-        if submitted:
-            with trial_lock(folder, exclusive=True):
-                remove_unstarted_inputs(folder)
-        else:
+        remove_unstarted_inputs(folder, require_manifest=True)
+    except Exception as failure:
+        raise ValueError(reason) from failure
+    raise ValueError(reason)
+
+
+def remove_after_stop(folder: Path) -> None:
+    try:
+        with trial_lock(folder, exclusive=True):
             remove_unstarted_inputs(folder)
     except (OSError, ValueError, KeyError, GateRefused) as failure:
         print(f'GPU trial cleanup failed: {failure}', file=sys.stderr)
@@ -5836,7 +5834,16 @@ def stop_command_timeout() -> float:
     return conf.read_or_repository('shutdown', missing_keys_from_repository=True).whole('stop_grace_seconds') / 3
 
 
-def start_input_removal(folder: Path, fallback: ExitStack, *, submitted: bool = False) -> None:
+def start_input_removal(folder: Path, fallback: ExitStack) -> None:
+    if (folder / 'online.json').exists():
+        arguments = ['--cleanup', str(folder), '--directory', str(target_config.ssh_target_state_directory('aws')),
+                     '--settings', str(conf.path('aws_target'))]
+        command = cloud_gate.controller_service_command('scripts.aws_target.gpu_size_trial', arguments,
+            gpu_service_name(folder.name) + '-cleanup', stop_timeout=cloud_gate.controller_stop_timeout(cloud_gate.settings()),
+            start_only=True)
+        _ = subprocess.run(command, check=True, stdin=subprocess.DEVNULL,
+                           env=process_stop.user_systemd_environment(), timeout=stop_command_timeout())
+        return
     checkout = Path.home() / '.claude'
     arguments = ['--remove-unstarted-inputs', str(folder)]
     command = ['systemd-run', '--user', '--collect', '--no-block', '--quiet',
@@ -5850,19 +5857,28 @@ def start_input_removal(folder: Path, fallback: ExitStack, *, submitted: bool = 
     except (OSError, subprocess.SubprocessError) as error:
         with suppress(OSError, ValueError):
             print(f'Could not start GPU input removal ({error}). Removing inputs here.', file=sys.stderr)
-        _ = fallback.callback(remove_after_stop, folder, submitted=submitted)
+        _ = fallback.callback(remove_after_stop, folder)
+
+
+def record_stop_request(folder: Path) -> None:
+    try:
+        (folder / HANA_STOP_REQUEST).touch(exist_ok=False)
+    except FileExistsError:
+        pass
+    except OSError as error:
+        with suppress(OSError, ValueError):
+            print(f'Cannot record the stop request: {error}', file=sys.stderr)
 
 
 @contextmanager
-def stop_preparation_worker(folder: Path, mode: HanaGpuRequest | GpuSizeComparison, place: QueuePlace,
-                            fallback: ExitStack) -> Generator[None]:
+def stop_preparation_worker(folder: Path, place: QueuePlace, fallback: ExitStack | Literal['no runner']) -> Generator[None]:
     try:
         yield
     except SystemExit:
         # QueuePlace waits for the program on exit. Submit removal before that wait.
-        if isinstance(mode, HanaGpuRequest):
+        if isinstance(fallback, ExitStack):
             try:
-                (folder / HANA_STOP_REQUEST).touch(exist_ok=False)
+                record_stop_request(folder)
                 start_input_removal(folder, fallback)
                 config = place.configuration
                 grace = min(config.program_stop_seconds, stop_command_timeout())
@@ -5893,13 +5909,13 @@ def stop_hana_run(folder: Path, fallback: ExitStack) -> Generator[Callable[[Sequ
         except SystemExit:
             try:
                 if submitted:
-                    request.touch(exist_ok=False)
+                    record_stop_request(folder)
                     unit = gpu_service_name(folder.name)
-                    on_absent = partial(start_input_removal, folder, fallback, submitted=True)
+                    on_absent = partial(start_input_removal, folder, fallback)
                     if gpu_trial_records.stop_box_unit(unit, timeout=stop_command_timeout(), on_absent=on_absent):
                         print(f'Cannot stop {unit}', file=sys.stderr)
                 elif not request.exists():
-                    request.touch(exist_ok=False)
+                    record_stop_request(folder)
                     start_input_removal(folder, fallback)
             except (OSError, ValueError, KeyError, GateRefused, subprocess.SubprocessError) as failure:
                 with suppress(OSError, ValueError):
@@ -5927,7 +5943,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
         with ExitStack() as preparation:
             direct_service = preparation.enter_context(stop_hana_run(folder, fallback))
             with redirect_stdout(sys.stderr):
-                prepare_locked(repo, commit, folder, request)
+                prepare_locked(repo, commit, folder, request, fallback)
             directory = target_config.ssh_target_state_directory('aws')
             settings = conf.path('aws_target')
             error = folder / 'run-error.json'
@@ -5940,10 +5956,9 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
             if not gpu_trial_records.assigned_gpu_cleanup_confirmed(launch.trial):
                 cleanup_pending = assigned_gpu_cleanup_pending(launch.trial)
                 if not cleanup_pending:
-                    remove_unstarted_inputs(folder, require_manifest=True)
-                    if error.is_file():
-                        raise ValueError(ledger.text(read_json(error), 'reason'))
-                    raise ValueError(f'The Hana GPU service did not start (status {status})')
+                    reason = (ledger.text(read_json(error), 'reason') if error.is_file()
+                              else f'The Hana GPU service did not start (status {status})')
+                    fail_unstarted_run(folder, reason)
         receipt = folder / 'online-result.json'
         outcome = read_json(receipt) if receipt.is_file() else None
         if outcome is not None and outcome.get('status') == 'complete':
@@ -5967,8 +5982,7 @@ def run_nextest(repo: Path, commit: str, request: HanaGpuRequest, *,
             raise ValueError(ledger.text(read_json(error), 'reason'))
         if cleanup_pending:
             raise ValueError('The Hana GPU service has no cleanup confirmation')
-        remove_unstarted_inputs(folder, require_manifest=True)
-        raise ValueError(f'The Hana GPU worker exited with status {status} and has no result')
+        fail_unstarted_run(folder, f'The Hana GPU worker exited with status {status} and has no result')
 
 
 def main(arguments: Sequence[str]) -> int:
