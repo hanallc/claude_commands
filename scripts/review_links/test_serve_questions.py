@@ -11,6 +11,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import time
 import unittest
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -294,10 +295,33 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 if name != "No":
                     self.assertTrue(page_shows_failure())
                 if name == "Go":
+                    during: list[bool] = []
+
+                    def refuse(*_args: object, **_options: object) -> None:
+                        for entry in self.go_ledger_records():
+                            entry.touch()
+                        during.append(page_shows_failure())
+                        raise ValueError("The Go has other words.")
+
+                    # A press that the save refuses also ends with the text on the page.
+                    with patch.object(list_page, "save_go", side_effect=refuse):
+                        self.assertEqual(self.post(path, body)[0], 400)
+                    self.assertEqual((during, page_shows_failure()), ([False], True))
                     continue  # Retry needs a Go without a confirmation.
                 for entry in self.go_ledger_records():
                     go_ledger.mark_sent(self.root, entry.stem, map(staff.StaffId, go_ledger.read(self.root, entry.stem)["sent"]), set())
                 self.assertFalse(page_shows_failure())
+
+    def test_a_send_result_of_a_closed_page_does_not_stay(self) -> None:
+        old, new = change_page.DeliveryUnconfirmed(), change_page.DeliveryConfirmed()
+        self.server.keep_send_result("closed page", old)
+        self.server.keep_send_result("open page", new)
+        self.assertIs(self.server.take_send_result({"delivery": ["open page"]}), new)
+        later = time.monotonic() + 3600
+        with patch.object(serve, "time", Mock(wraps=time, monotonic=Mock(return_value=later))):
+            self.server.keep_send_result("open page", new)
+        self.assertIsNone(self.server.take_send_result({"delivery": ["closed page"]}))
+        self.assertIs(self.server.take_send_result({"delivery": ["open page"]}), new)
 
     def test_list_answer_waits_for_a_send_that_the_timer_started(self) -> None:
         morty, _unit, item, forms = self.list_answer_forms()

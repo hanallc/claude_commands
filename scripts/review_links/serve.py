@@ -6330,7 +6330,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if mode == "retry":
                 with server.list_store_access():
                     saved_go = list_page.saved_go(server.root, server.store_folder, body)
-                sending.saved(saved_go)
                 sending.draw_again()
 
                 def send_again() -> change_page.DeliveryOutcome:
@@ -6356,7 +6355,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             with server.list_store_access(), server.staff_save_scope():
                 go_id, current = list_page.save_go(server.root, server.store_folder, body, client, go_id=self.replay_action_id(),
                                                    review_records=server.list_review_records())
-            sending.saved(go_id)
         except the_list.ActionChanged as error:
             self.keep_action(fields, str(error))
             return
@@ -7599,7 +7597,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
             refusal_answer_index.RefusalAnswerIndexMaintenance(self.root))
         self.refusal_index_check: RepairCheck = RepairCheck(self.refusal_index.folder_stamps)
         self._item_deliveries: dict[str, threading.Event] = {}
-        self._send_results: dict[str, change_page.DeliveryOutcome] = {}
+        self._send_results: dict[str, tuple[float, change_page.DeliveryOutcome]] = {}
         self._repair_deliveries: dict[list_page.RepairFeedbackDelivery, Future[change_page.DeliveryOutcome]] = {}
         self._saved_repairs: dict[str, dict[str, object]] = {}
         self._item_delivery_lock: threading.Lock = threading.Lock()
@@ -7983,13 +7981,18 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 del self._repair_deliveries[delivery]
 
     def keep_send_result(self, check: str, outcome: change_page.DeliveryOutcome) -> None:
+        """Keep a result for its page. A page that closed never asks, so remove each result older than the time limit of a page."""
+        now = time.monotonic()
+        oldest = now - conf.read("review_links").whole("page_request_timeout_seconds")
         with self._item_delivery_lock:
-            self._send_results[check] = outcome
+            self._send_results = {key: kept for key, kept in self._send_results.items() if kept[0] >= oldest}
+            self._send_results[check] = (now, outcome)
 
     def take_send_result(self, fields: dict[str, list[str]]) -> change_page.DeliveryOutcome | None:
         """Give the page the result of its send one time. After that, the page reads the saved record."""
         with self._item_delivery_lock:
-            return self._send_results.pop(fields.get("delivery", [""])[0], None)
+            kept = self._send_results.pop(fields.get("delivery", [""])[0], None)
+        return None if kept is None else kept[1]
 
     def item_delivery_pending(self, check: str) -> bool:
         with self._item_delivery_lock:

@@ -3799,7 +3799,7 @@ A page that loads during the send shows the saved action and does not offer it a
 `go_ledger.GoSend` marks a Go or an answer to a choice from its save to the end of its send, also for a Retry.
 While the mark exists, the row does not show “The sender has not confirmed delivery.”, and the card does not offer **Retry Go delivery** or **Retry answer delivery**.
 The mark is in the memory of the server, so after a server stop the row shows that text until the next send ends.
-A send that ends without a confirmation changes the stamp of the ledger record, so the kept pages draw the row again.
+A send that ends without a confirmation changes the stamp of the ledger record, so the kept pages draw the row again. A press that the save refuses does the same.
 The first read of the result gives the error of the sender. A later read uses the saved record.
 If the page closes, the send continues. A failed send shows on the row at the next load and gives its alert.
 The List projection keeps What and Why of an open Go request, so the rows need no full read of the record.

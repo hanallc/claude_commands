@@ -201,7 +201,6 @@ class GoSend:
     def __init__(self, root: Path) -> None:
         self._root: Path = root
         self._ask: tuple[str, str] | None = None
-        self._go_id: str = ""
 
     def __enter__(self) -> GoSend:
         return self
@@ -211,14 +210,16 @@ class GoSend:
         with _sends_lock:
             _sends[self._ask] += 1
 
-    def saved(self, go_id: str) -> None:
-        self._go_id = go_id
-
     def draw_again(self) -> None:
         """Change the stamp of an unconfirmed record. The pages keep a row while the stamp of its record stays the same."""
+        if self._ask is None:
+            return
+        item, ask_id = self._ask
+        keeper, _, identity = item.partition("/")
         with suppress(OSError, ValueError):
-            if self._go_id and is_unsent(read(self._root, self._go_id)):
-                os.utime(_path(self._root, self._go_id))
+            for ask in list_records.load(staff.StaffId(keeper), identity).asks:
+                if ask.ask_id == ask_id and ask.go_id and is_unsent(read(self._root, ask.go_id)):
+                    os.utime(_path(self._root, ask.go_id))
 
     def end(self) -> None:
         if self._ask is None:
@@ -227,8 +228,8 @@ class GoSend:
             _sends[self._ask] -= 1
             if not _sends[self._ask]:
                 del _sends[self._ask]
-        self._ask = None
         self.draw_again()
+        self._ask = None
 
     def __exit__(self, *_error: object) -> None:
         self.end()
