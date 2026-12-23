@@ -1061,7 +1061,7 @@ def resolve_owned_profile(owner: ProfileOwner, snapshot: LaunchModelConfiguratio
 
 def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
                     snapshot: LaunchModelConfiguration | RegistryEditBase, *,
-                    kind: staff.Kind | None = None,
+                    kind: staff.Kind | None = None, profile_operation: str = "",
                     requested_family: Literal["claude", "codex", "assigned"] = "assigned") -> ResolvedProfile:
     """Resolve the selected role row against one snapshot."""
     role, task = _role_task(role, task)
@@ -1075,7 +1075,8 @@ def resolve_profile(role: str, name: str, parent: str, staff_id: str, task: str,
         member = record.by_id(staff.StaffId(staff_id))
         if member is not None and member.kind == kind:
             keys = (*showrunner_profile_read_keys(member.id, member_profile_keys(record, member)[0]), keys[-1])
-    _require_available_profile(keys, staff_id, test_member=is_test_kind(kind) if kind is not None else None)
+    _require_available_profile(keys, staff_id, test_member=is_test_kind(kind) if kind is not None else None,
+                               operation=profile_operation)
     return _resolve_profile_keys(keys, snapshot, requested_family=requested_family)
 
 
@@ -1525,12 +1526,18 @@ def apply_group_profile_edit(edit: ConditionalGroupProfileEdit) -> SavedRegistry
 
 
 def prepare_cast_profile(snapshot: LaunchModelConfiguration, row: registry_rows.RowChange) -> ConditionalProfileRows:
-    """Validate the observed producer profile against the launch catalog."""
+    """Validate the observed cast profile against the launch catalog."""
     address = registry_rows.parse_role_address(row.key)
     key = address.encoded()
-    scope = ProfileEditScope((key,), (ROLE_READ_TASKS["producer.model"],), ())
+    if address.role not in ("unit", "producer") or not address.components:
+        raise ValueError("A cast requires a named unit or producer.")
+    default = f"{address.role}.model"
+    scope = ProfileEditScope((key,), (ROLE_READ_TASKS[default],), ())
     edit = ConditionalProfileRows(RegistryEditBase(*snapshot), scope, (row,))
-    _ = producer_launch_settings(name=address.components[0], configuration=proposed_profile_configuration(edit))
+    if address.role == "unit":
+        _ = _profile_after_edit(edit, (key, default))
+    else:
+        _ = producer_launch_settings(name=address.components[0], configuration=proposed_profile_configuration(edit))
     return edit
 
 

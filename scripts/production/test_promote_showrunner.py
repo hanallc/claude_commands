@@ -3,9 +3,10 @@
 lookups and add_showrunner's start: nothing real stops or starts. Git runs in temporary repositories."""
 from __future__ import annotations
 
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, use_test_tree
+from scripts.production.staff_test_support import ClaudeBackendFixture, fixture_member, fixture_runtime_id, use_test_tree
 from scripts.herdr import herdr_types
 from scripts.lib import models_registry
+from scripts.lib.test_models_registry import write_registry
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.git_test_support import fixture_git_environment
 
@@ -24,11 +25,11 @@ from typing import Callable, cast, final, override
 from unittest import mock
 
 
-from scripts.production import add_showrunner, add_unit
+from scripts.production import add_showrunner, add_unit, completion_receipt, demote_showrunner, update_registration
 from scripts.production import promote_showrunner
 from scripts.production import showrunners, worker
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.agents import stop_resume
+from scripts.agents import shutdown, stop_resume
 from scripts.production import showrunner_tree
 from scripts.production import unit_effort
 from scripts.production import unit_lookup
@@ -456,6 +457,209 @@ class PromoteShowrunnerTests(unittest.TestCase):
                           staff.WORKTREE_UNFILLED))
         self.assertEqual([row for row in staff.snapshot().rows if row.id == unit.id], [retained])
         self.assertEqual([row for row in staff.find(kind="showrunner") if row.name == "child"], [retained])
+
+    def agents(self, *words: str) -> tuple[int, str, str]:
+        with (mock.patch.object(showrunners, "own_name", return_value=""),
+              mock.patch.object(herdr, "reboot_lock_path", return_value=self.root / "reboot.lock"),
+              redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
+            code = shutdown.main(list(words))
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_agents_promote_uses_the_named_profile_and_finishes_one_start(self) -> None:
+        unit = self.staff_unit()
+        registry = write_registry(self.root / "models.conf", {"roles": {"showrunner.child": "claude:sonnet:medium"}})
+        backend = ClaudeBackendFixture(SESSION, self.unit_account.dir)
+        pending = promote_showrunner.promotion_record(read_production("parent"), "demo")
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              mock.patch.object(add_showrunner, "main", START_SHOWRUNNER),
+              mock.patch.object(herdr, "start_server"), mock.patch.object(herdr, "launch_agent", side_effect=backend.launch) as launch,
+              mock.patch.object(add_unit, "prove_claude_director"),
+              mock.patch.object(add_showrunner, "showrunner_appeared", return_value=True),
+              mock.patch.object(showrunners, "current_name", return_value="child"),
+              mock.patch.object(showrunners, "main", return_value=0) as attach,
+              mock.patch.object(worker, "restore", side_effect=[1, 0])):
+            code, out, err = self.agents("promote", "demo", "child")
+            self.assertEqual(code, 1, out + err)
+            self.assertTrue(pending.exists())
+            self.assert_native_promotion(unit)
+            self.assertEqual(backend.arguments[:4], ["--model", "sonnet", "--effort", "medium"])
+            self.assertEqual(backend.arguments[backend.arguments.index("--resume") + 1], SESSION)
+            receipt = showrunners.SHOWRUNNER_STATE_DIR / unit.id / "add_showrunner.json"
+            self.assertEqual(json.loads(receipt.read_text())["caller"], "parent")
+            completion_receipt.write_receipt(pending.with_suffix(".done.json"), unit.id, {"child_doc": "old.md"})
+            other = fixture_member("showrunner", name="second")
+            _ = fixture_member("unit", name="demo", parent=other.id)
+            code, _, err = self.agents("promote", "second/demo", "child", "--dry-run")
+            self.assertEqual(code, 2, err)
+            self.assertTrue(pending.exists())
+            code, out, err = self.agents("promote", "demo", "child")
+            self.assertEqual(code, 0, out + err)
+            self.assertFalse(pending.exists())
+            self.assert_native_promotion(unit)
+            self.assertEqual(self.events.count(f"stop member {SESSION}"), 1)
+            launch.assert_called_once()
+            attach.assert_called_with(["attach", "child", "parent"])
+
+    def test_agents_promotion_delivers_the_notice_before_demotion(self) -> None:
+        unit = self.staff_unit()
+        backend = ClaudeBackendFixture(SESSION, self.unit_account.dir)
+        notice = showrunners.SHOWRUNNER_STATE_DIR / unit.id / "parent_notice.json"
+        with (mock.patch.object(add_showrunner, "main", START_SHOWRUNNER),
+              mock.patch.object(herdr, "start_server"), mock.patch.object(herdr, "launch_agent", side_effect=backend.launch),
+              mock.patch.object(add_unit, "prove_claude_director"),
+              mock.patch.object(add_showrunner, "showrunner_appeared", return_value=True),
+              mock.patch.object(showrunners, "timer_names", return_value={"parent", "child"}),
+              mock.patch.object(showrunners, "registered_showrunners", return_value=[]),
+              mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery(("sent child", "sent parent")))):
+            code, out, err = self.agents("promote", "demo", "child")
+            self.assertEqual(code, 0, out + err)
+            self.assertIn("sent child", out)
+            self.assertFalse(notice.exists())
+            self.assertEqual(showrunner_tree.parent_of("child"), "parent")
+            with (mock.patch.object(demote_showrunner, "live_session", return_value=unit_lookup.ProvedLiveUnit(self.marked["demo"])),
+                  mock.patch.object(promote_showrunner, "check_director"),
+                  mock.patch.object(update_registration, "notifier", side_effect=OSError("after detach"))):
+                code, out, err = self.agents("demote", "child", "--plan", "plan.md")
+            self.assertEqual(code, 1, out + err)
+            self.assertIn("after detach", err)
+            self.assertEqual(showrunner_tree.parent_of("child"), "")
+            self.assertFalse(notice.exists())
+
+    def test_agents_promotion_uses_the_test_profile_and_prints_the_terminal_retry(self) -> None:
+        self.check_interrupted_promotion(ready=False)
+
+    def test_agents_promotion_finishes_after_the_profile_write(self) -> None:
+        self.check_interrupted_promotion(ready=True)
+
+    def check_interrupted_promotion(self, *, ready: bool) -> None:
+        from scripts.accounts.test_role_map import set_fixture_test_route
+
+        unit = use_test_tree(self.staff_unit())
+        pending = promote_showrunner.promotion_record(read_production("parent"), "demo")
+        target = self.ready_showrunner_account()
+        set_fixture_test_route(self.root, claude=target.label)
+        backend = ClaudeBackendFixture(SESSION, target.dir)
+        words = ("promote", "parent/demo", "child", "--doc", str(self.child_doc))
+        registry = self.root / "models.conf"
+        runners = [showrunners.Showrunner(name=name, session="", socket="", zone="", doc="") for name in ("parent", "child")]
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              mock.patch.object(add_showrunner, "main", START_SHOWRUNNER),
+              mock.patch.object(herdr, "start_server"), mock.patch.object(herdr, "launch_agent", side_effect=backend.launch) as launch,
+              mock.patch.object(add_unit, "prove_claude_director"), mock.patch.object(add_showrunner, "checked"),
+              mock.patch.object(add_showrunner, "showrunner_appeared", return_value=ready),
+              mock.patch.object(showrunners, "registered_showrunners", return_value=runners),
+              mock.patch.object(showrunners, "tell_others", return_value=showrunners.NoticeDelivery(("sent child", "sent parent")))):
+            for conflict in (True, False):
+                roles = {"unit.parent/demo": "claude:sonnet:medium", "showrunner": "claude:opus:high"}
+                if conflict:
+                    roles["showrunner.child"] = "claude:opus:high"
+                _ = write_registry(registry, {"roles": roles})
+                before = registry.read_bytes()
+                code, out, err = self.agents(*words, "--dry-run")
+                self.assertEqual(registry.read_bytes(), before)
+                if conflict:
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn("destination profile", err)
+                    self.assertEqual(self.agents(*words)[0], 2)
+                else:
+                    self.assertEqual(code, 0, out + err)
+                    self.assertIn("model sonnet, effort medium", out)
+                self.assert_nothing_stopped()
+            with mock.patch.object(staff, "_apply_profile_staff", side_effect=staff.StaffRefused("interrupted conversion")):
+                code, out, err = self.agents(*words)
+            self.assertNotEqual(code, 0, out + err)
+            self.assertIn("interrupted conversion", err)
+            self.assertIn("showrunner.child=claude:sonnet:medium", registry.read_text())
+            self.assertEqual(backend.arguments, [])
+            self.assertIn(f"stop member {SESSION}", self.events)
+            self.assertTrue(staff.pending_profile_owner((), unit.id))
+            self.assertTrue(pending.exists())
+            code, out, err = self.agents(*words)
+            if ready:
+                self.assertEqual(code, 0, out + err)
+                launch.assert_called_once()
+                self.assertEqual(backend.arguments[backend.arguments.index("--resume") + 1], SESSION)
+                child = staff.by_id(unit.id)
+                assert child is not None
+                self.assertEqual((child.kind, child.name, child.current_session), ("test_showrunner", "child", SESSION))
+                self.assertIn("showrunner.child=claude:sonnet:medium", registry.read_text())
+                self.assertFalse(staff.pending_profile_owner((), unit.id))
+                self.assertFalse(pending.exists())
+            else:
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(f"agents promote parent/demo child --doc {self.child_doc}", out)
+                self.assertNotIn("showrunners.py attach", out)
+            self.assertEqual(backend.arguments[:4], ["--model", "sonnet", "--effort", "medium"])
+
+    def test_promotion_refuses_an_ambiguous_bare_profile_before_stop(self) -> None:
+        from scripts.accounts.test_role_map import set_fixture_test_route
+
+        _ = use_test_tree(self.staff_unit())
+        other = fixture_member("test_showrunner", name="other")
+        _ = fixture_member("test_unit", name="demo", parent=other.id, runtime_id=fixture_runtime_id("other-demo"))
+        target = self.ready_showrunner_account()
+        set_fixture_test_route(self.root, claude=target.label)
+        registry = write_registry(self.root / "models.conf", {"roles": {"unit.demo": "claude:sonnet:medium"}})
+        with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+              mock.patch.object(add_showrunner, "checked") as check):
+            for options in (("--dry-run",), ()):
+                code, out, err = self.agents("promote", "parent/demo", "child", "--doc", str(self.child_doc), *options)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("ambiguous profile unit.demo.model", err)
+                self.assertEqual(check.call_args.kwargs["config_dir"], target.dir)
+                self.assert_nothing_stopped()
+
+    def test_agents_promotion_refuses_a_different_backend_before_stop(self) -> None:
+        promotion = promote_showrunner.checked("demo", "child", self.child_doc)
+        codex = promote_showrunner.BoundCodexDirector("demo", SESSION, PID, self.root / "workers")
+        for native, profile, reason in (
+            (codex, "claude:opus:high", "A Codex unit cannot resume with a Claude showrunner profile."),
+            (promotion.native, "codex:gpt-test:medium", "A Claude unit cannot resume with a Codex showrunner profile."),
+        ):
+            registry = write_registry(self.root / "models.conf", {"roles": {"showrunner.child": profile}})
+            with (mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
+                  mock.patch.object(promote_showrunner, "checked", return_value=promotion._replace(native=native))):
+                for flags in (["--dry-run"], []):
+                    code, out, err = self.agents("promote", "demo", "child", *flags)
+                    self.assertEqual(code, 2, out + err)
+                    self.assertIn(reason, err)
+                    self.assert_nothing_stopped()
+
+    def test_agents_role_refusals_keep_the_session_staff_and_git(self) -> None:
+        other = fixture_member("showrunner", name="second")
+        _ = fixture_member("unit", name="demo", parent=other.id)
+        registry = write_registry(self.root / "models.conf", {"roles": {"showrunner.child": "claude:opus:invalid"}})
+        before = self.staff.staff_state(), (self.worktree / ".git/index").read_bytes(), self.parent_doc.read_bytes()
+        for words, reason in (
+            (("promote", "missing"), "No unit named missing exists in staff. Run agents status."),
+            (("demote", "demo"), "No showrunner named demo exists in staff. Run agents status."),
+            (("demote", "parent"), "parent has no parent showrunner."),
+            (("promote", "demo"), "Choose one of parent/demo, second/demo."),
+            (("promote", "parent/demo", "child"), "invalid"),
+        ):
+            with self.subTest(words=words), mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+                code, out, err = self.agents(*words)
+                self.assertEqual(code, 2, out + err)
+                self.assertIn(reason, err)
+                self.assert_nothing_stopped()
+                self.assertEqual((self.staff.staff_state(), (self.worktree / ".git/index").read_bytes(),
+                                  self.parent_doc.read_bytes()), before)
+                self.assertFalse(promote_showrunner.promotion_record(read_production("parent"), "demo").exists())
+
+    def test_agents_promotion_preview_uses_the_staff_path(self) -> None:
+        registry = write_registry(self.root / "models.conf", {"roles": {"showrunner.child": "claude:opus:medium"}})
+        index = self.worktree / ".git/index"
+        before = self.staff.staff_state(), index.read_bytes(), registry.read_bytes()
+        with mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}):
+            code, out, err = self.agents("promote", "parent/demo", "child", "--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "Unit demo, showrunner child, parent parent\n"
+                         + f"Document {self.child_doc}, folder {self.worktree}\n"
+                         + "Account claude2, model opus, effort medium\n")
+        self.assertEqual((self.staff.staff_state(), index.read_bytes(), registry.read_bytes()), before)
+        self.assertFalse((self.root / "reboot.lock").exists())
+        self.assertFalse(promote_showrunner.promotion_record(read_production("parent"), "demo").exists())
+        self.assert_nothing_stopped()
 
     def test_promote_keeps_worker_rows_after_restore(self) -> None:
         unit = self.staff_unit()

@@ -277,11 +277,10 @@ When you have no text for nate, end the turn with `—` alone.
     yours do not (user, 2026-10-27). When its owner clears it, nothing changes
     for you. If a child sends you an item for the user, tell the child to keep
     it in its own list.
-  - **Turn a unit into a lower showrunner only with
-    `/showrunner:promote_showrunner <unit> <production doc>`**, once the unit
-    has committed the new production's doc. The unit keeps its conversation,
-    restarts on the showrunner account and reports to you, and its staff row
-    becomes a showrunner row.
+  - Use `agents promote UNIT` to make a unit a lower showrunner. Git must ignore its untracked production document and its untracked log.
+    The same conversation resumes on the showrunner account and reports to you.
+  - Use `agents demote SHOWRUNNER` to make a lower showrunner a unit.
+  - Use `agents cast SESSION unit NAME --showrunner <this showrunner>` to give a plain Claude or Codex session a unit role.
   - **Start a lower showrunner only with `/showrunner:add_showrunner
     <production doc>`**, never in your own pane and never as a unit. It gets
     its own herdr session on the selected account and is attached to you
