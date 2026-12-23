@@ -765,7 +765,7 @@ class PlanApprovalTests(unittest.TestCase):
                 self.assertTrue(result.approved)
                 self.assertEqual([(issue.title, issue.reason) for issue in result.for_producer],
                                  [("Review", "The next step changed, so the item stays Blocked. "
-                                   "Remove Blocked from the item if it waits for nothing else.")])
+                                   + "Remove Blocked from the item if it waits for nothing else.")])
             item = load(2)
             self.assertEqual((item.next_step, item.state), ("Wait for the reply of the vendor", ItemState.QUEUED))
             self.assertIn(ItemMark.BLOCKED, item.marks)
