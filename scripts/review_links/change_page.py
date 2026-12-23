@@ -606,7 +606,8 @@ def list_question_target(path: Path, item: str, number: int, title: str,
                          alert_owner: staff.StaffId | None = None) -> QuestionDeliveryTarget:
     # The command names the record's folder, so a recipient never answers a same-number record in its own folder.
     command = _LIST_ANSWER_PREFIX + f"{{item}} --keeper {shlex.quote(keeper)}" + _LIST_ANSWER_SUFFIX
-    return QuestionDeliveryTarget(path, item, recipient, f"List item {number}", title, command, alert_owner, keeper=keeper)
+    return QuestionDeliveryTarget(record_store.live_list_folder(path), item, recipient, f"List item {number}",
+                                  title, command, alert_owner, keeper=keeper)
 
 
 def image_question_target(path: Path, image: image_store.ImageRecord) -> QuestionDeliveryTarget:

@@ -28,7 +28,22 @@ class NoticeStates(ReviewLinksServerFixture):
         C and D have no drain or transport failure before release or resume.
         E has no open notice, send, drain, failure, stop, deadline or retry button.
         """
-        self.places(("C", "D", "B", "A", "lost", "B3"))
+        self.places(("A",))
+
+    def test_queue_deadline(self) -> None:
+        self.places(("B",))
+
+    def test_queue_copy_limit(self) -> None:
+        self.places(("B3",))
+
+    def test_missing_queue_row(self) -> None:
+        self.places(("lost",))
+
+    def test_producer_deadline(self) -> None:
+        self.places(("C",))
+
+    def test_pause_and_resume(self) -> None:
+        self.places(("D",))
 
     def test_retry_and_stop(self) -> None:
         self.places(("B-stop", "C-stop", "D-stop", "B3-stop"))

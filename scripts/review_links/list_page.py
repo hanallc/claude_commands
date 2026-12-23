@@ -906,7 +906,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 body += f'<dt>{label}</dt><dd>{text}</dd>'
             body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
-        if not content.can_deliver():
+        if content.assignment_notice or not content.can_deliver():
             return ""
         label = ("Words for" if content.studio_save_notice else
                  {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
@@ -1385,6 +1385,8 @@ def feedback_recipient(item: list_records.ListItem) -> staff.StaffId:
 def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, list_records.PageFeedback]]:
     """Find each action request and its words that still need confirmation."""
     for notice in the_list.feedback_requests(item).values():
+        if notice.assignment_notice:
+            continue
         if isinstance(notice.priority, list_records.PriorityWordsRequest) and notice.priority.save is list_records.PriorityWordsSave.NOT_SAVED:
             continue
         if notice.state == "sent" and not notice.action_words_unconfirmed:
@@ -2438,7 +2440,7 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
 def log_link_text(content: list_records.LogContent) -> Iterable[tuple[str, str]]:
     if isinstance(content, list_records.FieldChange):
         yield from field_link_text(content.fields)
-    elif isinstance(content, list_records.PageFeedback) and content.can_deliver():
+    elif isinstance(content, list_records.PageFeedback) and content.can_deliver() and not content.assignment_notice:
         yield "Feedback", content.words
     elif isinstance(content, list_records.QuestionClosed):
         yield "Question", content.question.words
@@ -2701,7 +2703,7 @@ class ListLinks:
             sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
-                    () if held_unlinks is None else held_unlinks.get(folder, ()),
+                    () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ()),
                     frozenset(tag.text for item in items.values() for tag in item.tags))
                 for folder, items in folders.items()}
 
@@ -2786,8 +2788,8 @@ def sequence_unlink_target(body: str) -> SequenceUnlinkTarget | None:
     fields = list_action_fields(body)
     keeper, identity, _, _ = _list_request(fields)
     number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
-    return SequenceUnlinkTarget(list_records.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
-                                number, links)
+    folder = record_store.live_list_folder(list_records.list_folder_identity(keeper))
+    return SequenceUnlinkTarget(folder, keeper, int(identity.removeprefix("L")), number, links)
 
 
 @dataclass(frozen=True)
@@ -3454,10 +3456,11 @@ class LinkedReviewProjection:
     stamps: Mapping[Path, record_store.FileStamp]
     records: tuple[review_items.ReviewItem, ...]
     completed_questions: frozenset[str] = frozenset()
+    view: record_store.ListView = field(default_factory=record_store.list_view)
 
     def current(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo, keys: frozenset[str] | None) -> bool:
         return (self.root == root and self.members == members and self.zone == zone and self.keys == keys
-                and review_sources_current(self.stamps))
+                and self.view == record_store.list_view() and review_sources_current(self.stamps))
 
 
 class LinkedReviewCache:
@@ -3529,7 +3532,7 @@ class LinkedReviewCache:
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
                    sources: review_items.LinkedReviewSourceStamps, keys: frozenset[str] | None
                    ) -> tuple[tuple[review_items.ReviewItem, ...], Mapping[Path, record_store.FileStamp] | None]:
-        sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
+        sources.extend((root, record_store.list_root(), conf.path('change_review'), conf.path('production')))
         items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope, keys=keys)
         stamps = dict(sources.before_read) if not sources.notices and review_sources_current(sources.before_read) else None
         return tuple(items), stamps
@@ -3978,7 +3981,8 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     parked = the_list.parking_active(item.parked_until, today)
     routing = list_routing(names.members, conf.read("review_links"))
     secret = form_secret(root)
-    held = () if held_unlinks is None else held_unlinks.get(list_records.list_folder_identity(entry.keeper), ())
+    folder = record_store.live_list_folder(list_records.list_folder_identity(entry.keeper))
+    held = () if held_unlinks is None else held_unlinks.get(folder, ())
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
     model = list_settings.read_model(list_records.folder(entry.keeper))
     body = details(entry, today, secret, reviews, names, visibility, replies,
@@ -5340,7 +5344,7 @@ def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request
                      status: change_page.DeliveryStatus) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
     """Send the notice that an item action saved, if it is still pending."""
     notice = the_list.feedback_requests(item).get(request)
-    if notice is None or not notice.can_deliver() or notice.state == "sent":
+    if notice is None or notice.assignment_notice or not notice.can_deliver() or notice.state == "sent":
         return change_page.NoMessageDelivery()
     if notice.action is list_records.ReportVerdict.NOT_FIXED:
         return RepairFeedbackDelivery(keeper, item.id, request)
@@ -5608,7 +5612,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         if feedback is not None and feedback.typed_words:
             return words_delivery_status(delivery)
         if feedback is not None and (
-                feedback.action in ("go-no", "action-words", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
+                feedback.action in ("go-no", "action-words", "not-applied", "moved-form", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
                 or feedback.studio_save_notice
                 or feedback.carries_action_words):
             if feedback.state == "sent" and not feedback.action_words_unconfirmed:
@@ -5925,8 +5929,9 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
 
 
 def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
-    return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
-                                       or feedback.state == "alerted" and feedback.retry_after_alert)
+    return (not feedback.assignment_notice and feedback.can_deliver()
+            and (feedback.state == "pending" or feedback.action_words_unconfirmed
+                 or feedback.state == "alerted" and feedback.retry_after_alert))
 
 
 def _feedback_needs_preparation(feedback: list_records.PageFeedback) -> bool:
@@ -6048,6 +6053,8 @@ def _repeat_notices(ledger: Path, entry: ListRecord, status: change_page.Deliver
     for feedback in the_list.feedback_requests(entry.item).values():
         if stopping():
             return
+        if feedback.assignment_notice:
+            continue
         try:
             if feedback.action == "follower-start":
                 with unrouted_alert.saved_list_status((feedback.recipient_id(entry.keeper),),
@@ -6375,7 +6382,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
     missing = notice_failures(notices)
     feedback = ("", "", "")
     if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        latest = next(notice for notice in reversed(notices) if notice.can_deliver())
+        latest = next(notice for notice in reversed(notices) if notice.can_deliver() and not notice.assignment_notice)
         if latest.state == "alerted" and not latest.retry_after_alert:
             feedback = (sent.isoformat(), latest.recipient_id(keeper), latest.alerted_to)
     if not feedback[0]:
@@ -6637,7 +6644,7 @@ def projected_folder_links(scan: the_list.ListProjectionScan,
         index = the_list.projection_links(tuple(grouped))
         if folder in versions:
             published[folder] = versions[folder], index
-        held = () if held_unlinks is None else held_unlinks.get(folder, ())
+        held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
         links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
     with _link_lock:
         _published_links.clear()

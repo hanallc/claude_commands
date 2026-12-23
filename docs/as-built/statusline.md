@@ -17,7 +17,8 @@ The SessionStart hook then moves the staff row to that id, and the first draw ca
 For this case, `statusline.sh` keeps the last session id of each Herdr pane in `panes/<Herdr session>-<pane>`, beside the shared rows.
 A Claude session waits only when it has no row and the last session of its pane still has one.
 It draws again each second, for `staff_wait_seconds` (5 seconds) at most. The shell writes the new id before the wait, so a session waits one time only.
-Each other session with no row draws at once: a session that nate starts by hand, a damaged `staff.json`, or a pane file that the shell cannot read or write.
+A plain session that nate starts in the pane of a staff member also waits one time.
+Each other session with no row draws at once: a plain session in another pane, a damaged `staff.json`, or a pane file that the shell cannot read or write.
 The read of the shared rows removes a pane file that is more than one day old. The next draw in a live pane writes the file again.
 
 The status line shows no For you row.
@@ -45,6 +46,7 @@ The rows hold `comparison_due`, the time of the next comparison refresh. It is 0
 A Codex footer never shows the label of the Claude config home.
 A Codex home with an unreadable `auth.json` keeps its last label.
 A home outside `~/.codex*` gets its label from the read of its own footer. Later reads keep that home while its folder exists.
+A home whose label cannot be read has an empty label in the rows. Its footer shows no label and uses the periods of the table.
 
 No service runs. `assignment.py` starts only when a session draws its line, and it ends after one read.
 A file `claim-<period>` beside the rows lets only one session start the background read. A period has 30 seconds.
