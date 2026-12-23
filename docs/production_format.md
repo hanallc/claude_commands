@@ -25,7 +25,7 @@ The staff row stores each unit's type: `direct`, `merge`, or `style`.
 
 An absent type reads as `direct`; invalid values make the row unreadable.
 Readers discard the field on other staff kinds; the next write removes it.
-Promotion removes the type; demotion selects an explicit type with `--unit-type`, default `direct`.
+`agents promote UNIT` removes the type. `agents demote SHOWRUNNER` uses `--unit-type` or defaults to `direct`.
 Pending admission and demotion records keep the selected type until the operation completes.
 Launch, resume, account move, rename, and compaction select the command from this type.
 

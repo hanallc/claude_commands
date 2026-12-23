@@ -1180,6 +1180,16 @@ class RetireUnitTests(RetireUnitFixture):
                 self.assertEqual(git(self.checkout, "log", "-1", "--format=%s", "origin/main"),
                                  "config(models): remove retired model rows")
 
+    def test_retire_of_a_cast_unit_removes_its_model_row(self) -> None:
+        # A cast saves the live model of the session as unit.<name>.
+        path = self.shared_retirement_registry("unit.alpha", "unit.other")
+        code, output = self.retire(reference=self.unit_staff_id)
+        self.assertEqual(code, 0, output)
+        for text in (path.read_text(), git(self.checkout, "show", "origin/main:config/models.conf")):
+            roles = models_registry.parse_registry(text)["roles"]
+            self.assertNotIn("unit.alpha", roles)
+            self.assertIn("unit.other", roles)
+
     def test_retire_during_a_merge_removes_the_test_profile_on_main(self) -> None:
         document = self.checkout / "merging.md"
         _ = document.write_bytes(self.doc.read_bytes())

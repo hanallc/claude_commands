@@ -10,24 +10,25 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    widened into, or claimed for, the worker's reservation by cargo-berth itself.
 2. The payload names the worker's berth identity (`CARGO_BERTH_SESSION_ID`, set by the pane launch) in
    place of the Codex session id, so the change goes to the worker's reservation.
-3. When cargo-berth sets `berth.stop` (an incursion into a path of another unit, for example), the hook
-   stops the worker's turn at once, with cargo-berth's reason. Any other answer goes to the worker as
-   context, and the turn continues.
+3. When cargo-berth sets `berth.stop`, the hook stops the worker's turn at once, with cargo-berth's reason.
+   A stop only for an overlap with another holder is a notice, as in step 4 (nate, 2026-12-23, List 6006).
+   Any other answer goes to the worker as context, and the turn continues.
 4. When cargo-berth exits 0 and has nothing to report, the hook claims nothing for a read. An older cargo-berth prints
    nothing. A newer one answers `berth.stop` false with no message. The hook gives the new changed paths to the
    earlier check, which keeps each refusal that needs no claim (a path in no files list, a lost record, a bound role).
-   It reads the board, which claims no path. Two kinds of path go to `cargo-berth check`: a path that a reservation
-   of another worktree blocks, whose refusal stops the worker's turn, and a path that this worktree released
-   and then wrote again, which the check claims. A released path with no later write is not claimed.
+   It reads the board, which claims no path. A path that only another worktree holds is an overlap: the worker
+   continues, both changes stay in the file, and the hook records no claim and no order. Its notice names the paths and
+   the other unit, and the director decides. The next shell command checks these paths again. This is the same in each
+   repository, with or without a `default_answer` in its berth.toml.
+   Two kinds of path go to `cargo-berth check`: a path that this worktree and another one hold, and a path that this
+   worktree released and then wrote again, which the check claims. A released path with no later write is not claimed.
    The release can be a plain, a kept (`--keep-work`) or an abandoned one. For the last two, a cargo-berth that
    does not state the release time states the last claim, so a write between that claim and the release also counts.
    With no readable board, the hook gives all new changed paths to the earlier check, as in step 5.
-   When a claim of this step needs an order with another holder, the hook records no claim and no order. It does not stop
-   the worker. It gives a notice that names the paths and the holders, and the director decides. The next shell command
-   checks these paths again.
 5. When the answer does not state `berth.stop` (an older cargo-berth, a failed call or output that is not
    readable), the hook keeps the earlier check: `git status` gives the changed paths, `berth_edit_check.check_edit`
    checks the paths that this Codex session did not check before, and a refusal stops the worker's turn.
+   An overlap with another holder is a notice here too.
    The checked paths are recorded in a file in the worktree's git directory. A released path is recorded with its
    change time and its content, so a later write makes the hook check it again. A `touch`, a `chmod` that Git does
    not record, or a change of another file in the folder of a deleted path does not.
@@ -59,8 +60,8 @@ if TYPE_CHECKING:
 
     # The recorded change time and content key of a released path.
     type Released = tuple[int, str]
-    # The asked, the released and the unknown paths of a check after a silent answer.
-    type BoardPaths = tuple[list[str], dict[str, Released], set[str]]
+    # The asked, the released and the unknown paths of a check after a silent answer, and its overlaps.
+    type BoardPaths = tuple[list[str], dict[str, Released], set[str], tuple[Overlap, ...]]
     type Answer = dict[str, object]
 
 # The record of a path that needs no second check in this Codex session.
@@ -70,6 +71,10 @@ ANSWER_SECONDS = 5
 BERTH_HOOK = ("cargo-berth", "hook", "post-tool-use")
 CHECKED_PREFIX = "berth-shell-checked-"
 EVENT = "PostToolUse"
+# The words of cargo-berth for a stop that has an overlap with another holder as its cause, and for each other cause.
+# Its answer has no field for the cause. With other words, the stop stays.
+OVERLAP_CAUSES = ("INCURSION: ", "acquired an edit-blocking overlap")
+OTHER_CAUSES = ("DRIFT ATTRIBUTION REQUIRED: ", "SCOPE ACQUISITION REFUSED: ")
 
 
 class OutOfTime(BaseException):
@@ -218,9 +223,10 @@ def _notice(summary: str, text: str) -> Answer:
 
 def _overlap_notice(overlaps: tuple[Overlap, ...]) -> Answer:
     """Name the paths and the holders. The worker continues, and the director decides."""
-    found = " ".join(f"{', '.join(overlap.paths)}: {overlap.holders}" for overlap in overlaps)
-    text = (f"Another reservation overlaps files that this worktree changed. {found} No claim and no order was recorded. "
-            + "Tell your unit director, who decides the order. The next shell command checks these files again.")
+    found = " ".join(f"{', '.join(overlap.paths)}: {overlap.holders.rstrip('.')}." for overlap in overlaps)
+    text = (f"Another unit holds files that this worktree changed. {found} Continue your work. Both changes stay in the "
+            + "files. No claim and no order was recorded. Send your unit director these file names and the name of the "
+            + "other unit. The director decides the order. The next shell command checks these files again.")
     return _notice(text, text)
 
 
@@ -233,14 +239,16 @@ def _legacy_stop(reason: str) -> Answer:
 def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPaths | None:
     """Read the board, which claims no path, and find the paths that cargo-berth must check.
 
-    `asked` has the paths that a reservation of another worktree blocks, and the paths that this worktree
-    released and then wrote again. `rewritten` has the paths whose content changed after this hook recorded them
-    as released. For any other path, a change time after the release shows the write.
+    The overlaps have the paths that another worktree blocks and that no active reservation of this worktree covers.
+    `asked` has the paths that both cover, and the paths that this worktree released and then wrote again.
+    `rewritten` has the paths whose content changed after this hook recorded them as released. For any other path,
+    a change time after the release shows the write.
     `released` has the state of each released path with no known later write. `unknown` has each released path
     whose change time is not readable. None without a board.
     """
     from pathlib import Path
 
+    from scripts.hooks import berth_edit_check
     from scripts.lib import berth_board
 
     board = berth_board.read_board(Path(root))
@@ -254,12 +262,17 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPa
     asked: list[str] = []
     released: dict[str, Released] = {}
     unknown: set[str] = set()
+    held: dict[tuple[berth_board.Reservation, ...], list[str]] = {}
     for path in paths:
-        if any(entry.blocks_foreign(path) for entry in foreign):
-            asked.append(path)
-            continue
         holders = [entry for entry in own if entry.covers(path)]
-        if not holders or any(entry.lifecycle == "active" for entry in holders):
+        active = any(entry.lifecycle == "active" for entry in holders)
+        if others := tuple(entry for entry in foreign if entry.blocks_foreign(path)):
+            if active:
+                asked.append(path)
+            else:
+                held.setdefault(others, []).append(path)
+            continue
+        if not holders or active:
             continue
         state = released_state(root, path)
         if state is None:
@@ -270,15 +283,17 @@ def _paths_to_check(root: str, paths: list[str], rewritten: set[str]) -> BoardPa
             asked.append(path)
         else:
             released[path] = state
-    return asked, released, unknown
+    overlaps = tuple(berth_edit_check.Overlap(tuple(found), "held by " + " and ".join(map(berth_edit_check.holder_name, others)))
+                     for others, found in held.items())
+    return asked, released, unknown, overlaps
 
 
-def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) -> Answer | None:
+def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False, again: bool = False) -> Answer | None:
     """The earlier check, for an answer that states no `berth.stop`: refuse new changed paths by `check_edit`.
 
     `check_edit` claims a path that no reservation has. With `silent` and a readable board, only the paths of
-    `_paths_to_check` go to cargo-berth, and every path gets the other refusals. With `silent`, a claim that
-    needs an order with another holder records nothing and gives a notice.
+    `_paths_to_check` go to cargo-berth, and every path gets the other refusals. An overlap with another holder
+    records nothing and gives a notice. `again` also checks the paths that need no second check.
     """
     import json
     from pathlib import Path
@@ -293,7 +308,8 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) 
     changed = changed_paths(root)
     record = checked_record(git_dir, session)
     recorded = {path: state for path, state in read_checked(record).items() if path in changed}
-    checked = {path: state for path, state in recorded.items() if _is_unchanged(root, path, state)}
+    checked = {path: state for path, state in recorded.items()
+               if not (again and state == CHECKED) and _is_unchanged(root, path, state)}
     new = sorted(changed - checked.keys())
     if not new:
         return None
@@ -303,19 +319,24 @@ def _legacy_check(fields: dict[str, object], cwd: str, *, silent: bool = False) 
     def absolute(paths: list[str]) -> list[str]:
         return [str(Path(root) / path) for path in paths]
 
-    found = _paths_to_check(root, new, recorded.keys() - checked.keys()) if silent else None
-    asked, released, unknown = found or (None, dict[str, "Released"](), set[str]())
+    found = _paths_to_check(root, new, {path for path in recorded.keys() - checked.keys() if recorded[path] != CHECKED})
+    asked, released, unknown, overlaps = found or (None, dict[str, "Released"](), set[str](), ())
+    if found is not None and not silent:
+        # cargo-berth gave no verdict, so each path that no other worktree holds goes to it.
+        held = {path for overlap in overlaps for path in overlap.paths}
+        asked, released, unknown = [path for path in new if path not in held], {}, set[str]()
     answer = berth_edit_check.check_edit(fields, root, absolute(new),
-                                         asked=None if asked is None else absolute(asked), may_order=not silent)
+                                         asked=None if asked is None else absolute(asked), may_order=False)
     if answer.reason:
         return _legacy_stop(answer.reason)
-    notice = _overlap_notice(answer.overlaps) if answer.overlaps else None
+    overlaps += answer.overlaps
+    notice = _overlap_notice(overlaps) if overlaps else None
     if answer.ledger_unread:
         return notice
     # The next command checks these paths again. An earlier record stays, because it shows the later write.
-    again = {path for overlap in answer.overlaps for path in overlap.paths} | unknown
-    kept = {path: state for path, state in recorded.items() if path in again}
-    done = dict.fromkeys((path for path in new if path not in again), CHECKED)
+    later = {path for overlap in overlaps for path in overlap.paths} | unknown
+    kept = {path: state for path, state in recorded.items() if path in later and state != CHECKED}
+    done = dict.fromkeys((path for path in new if path not in later), CHECKED)
     try:
         write_text_atomic(record, json.dumps({**checked, **kept, **done, **released}, sort_keys=True))
     except OSError:
@@ -366,8 +387,16 @@ def _stated_stop(answer: Answer | None) -> bool | None:
     return stop if isinstance(stop, bool) else None
 
 
-def _response(answer: Answer, stop: bool) -> Answer | None:
-    """Stop the worker's turn when cargo-berth says stop; else give its notice to the worker."""
+def _is_overlap_only(text: str) -> bool:
+    """Tell if the stop of cargo-berth has an overlap with another holder as its only cause."""
+    return any(cause in text for cause in OVERLAP_CAUSES) and not any(cause in text for cause in OTHER_CAUSES)
+
+
+def _response(answer: Answer, stop: bool, fields: dict[str, object], cwd: str) -> Answer | None:
+    """Stop the worker's turn when cargo-berth says stop; else give its notice to the worker.
+
+    A stop only for an overlap gives a notice, and the turn continues.
+    """
     from typing import cast
 
     message = answer.get("systemMessage")
@@ -378,6 +407,13 @@ def _response(answer: Answer, stop: bool) -> Answer | None:
     text = context if isinstance(context, str) and context else summary
     if not text:
         return None
+    if stop and _is_overlap_only(text):
+        if (notice := _legacy_check(fields, cwd, silent=True, again=True)) is not None:
+            return notice
+        # The board names no holder now. The report of cargo-berth is the one record of the overlap.
+        told = ("Another unit holds files that this worktree changed. Continue your work, also where this report says STOP. "
+                + f"Send the report to your unit director, who decides the order: {text}")
+        return _notice(told, told)
     if stop:
         reason = (f"cargo-berth stopped this shell command's change: {text} Do not retry around it; "
                   + "tell your unit director, who answers berth overlaps.")
@@ -394,7 +430,7 @@ def _check_command(fields: dict[str, object], cwd: str) -> Answer | None:
     answer = _berth_answer(result)
     stop = _stated_stop(answer)
     if answer is not None and stop is not None:
-        response = _response(answer, stop)
+        response = _response(answer, stop, fields, cwd)
         if response is None and not stop:
             return _legacy_check(fields, cwd, silent=True)
         return response

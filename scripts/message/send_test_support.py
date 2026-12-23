@@ -632,8 +632,11 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
               mock.patch.object(escalate, "typed"),
               mock.patch.object(conversation_pause, "is_showrunner_or_unit_director", return_value=False),
               mock.patch.object(review_hold, "_start_release") as launch,
+              # The real activity program outlives the hook and writes in the folder that the test removes.
+              mock.patch.object(os, "posix_spawnp") as activity,
               redirect_stdout(output)):
             main()
+            self.assertEqual(activity.call_count, 1 if trigger == "typed-prompt" else 0)
             launch.assert_called_once()
             command = cast(list[str], launch.call_args.args[0])
             self.assertEqual(command[-2:], ["release-legacy-review", session])

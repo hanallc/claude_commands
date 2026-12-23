@@ -8,6 +8,8 @@ except FileNotFoundError:
 
 import sys
 
+CAST_PRODUCER = "agents cast SESSION producer [NAME] [--job TEXT] [--dry-run]"
+CAST_UNIT = "agents cast SESSION unit [NAME] --showrunner SHOWRUNNER [--plan PATH] [--unit-type direct|merge|style] [--dry-run]"
 SET_MODEL_EXAMPLE = "agents {command} producers fable high"
 
 
@@ -38,7 +40,10 @@ def _usage() -> str:
   agents remove-stray NAME SESSION
   agents transfer NAME
   agents add-producer NAME [--job TEXT]
-  agents cast SESSION producer [NAME] [--job TEXT] [--dry-run]
+  {CAST_PRODUCER}
+  {CAST_UNIT}
+  agents promote UNIT [NEW_NAME] [--doc PATH] [--log PATH] [--dry-run]
+  agents demote SHOWRUNNER [--plan PATH] [--port N] [--unit-type direct|merge|style] [--dry-run]
   agents {set_model.COMMAND} {set_model.ARGUMENTS} [OPTIONS]   (example: {example})
 """
 
@@ -187,6 +192,10 @@ from scripts.whoami.account import (
 
 class CommandLine(argparse.Namespace):
     role: str = ""
+    showrunner: str | None = None
+    plan: str | None = None
+    unit_type: staff.UnitType | None = None
+    cast_job: str | None = None
     command: str = ""
     session: str = ""
     batch: str = ""
@@ -1094,11 +1103,15 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("session", metavar="SESSION")
     command = commands.add_parser("transfer")
     _ = command.add_argument("producer", metavar="NAME")
-    command = commands.add_parser("cast", description="Make a live session a producer. Resume its conversation on the role account.")
+    command = cast_parser = commands.add_parser("cast", usage=f"{CAST_PRODUCER}\n       {CAST_UNIT}",
+        description="Make a live session a producer or a unit. Resume its conversation on the role account.")
     _ = command.add_argument("session", metavar="SESSION", help="Herdr tab name or native session ID")
-    _ = command.add_argument("role", choices=("producer",))
+    _ = command.add_argument("role", choices=("producer", "unit"))
     _ = command.add_argument("producer", metavar="NAME", nargs="?", default="", help="The tab name is the default. An ID needs NAME.")
-    _ = command.add_argument("--job", default="", help="Job for the producer README")
+    _ = command.add_argument("--job", dest="cast_job", metavar="TEXT", help="Job for the producer README")
+    _ = command.add_argument("--showrunner")
+    _ = command.add_argument("--plan", metavar="PATH")
+    _ = command.add_argument("--unit-type", choices=staff.UNIT_TYPES)
     _ = command.add_argument("--dry-run", action="store_true", help="Show the request without changes")
     command = commands.add_parser("add-producer")
     _ = command.add_argument("producer", metavar="NAME")
@@ -1189,6 +1202,12 @@ def _parse_command(arguments: list[str]) -> CommandLine:
     _ = command.add_argument("--who", required=True)
     _ = command.add_argument("--session", dest="account", required=True)
     options = parser.parse_args(arguments, namespace=CommandLine())
+    if options.command == "cast":
+        if options.role == "producer":
+            if any(value is not None for value in (options.showrunner, options.plan, options.unit_type)):
+                cast_parser.error("--showrunner, --plan and --unit-type require the unit role. Use " + CAST_PRODUCER)
+        elif options.cast_job is not None or not options.showrunner:
+            cast_parser.error("A unit needs --showrunner and cannot take --job. Use " + CAST_UNIT)
     if options.command == set_model.COMMAND:
         extended_account = False
         if options.account and options.member and (not options.model or not options.dry_run):
@@ -1475,6 +1494,18 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError, staff.StaffRefused, herdr_types.HerdrFailure) as error:
             print(error)
             return 2
+    if arguments[0] in ("promote", "demote"):
+        try:
+            if arguments[0] == "promote":
+                from scripts.production import promote_showrunner
+
+                return promote_showrunner.main(arguments[1:], agents=True)
+            from scripts.production import demote_showrunner
+
+            return demote_showrunner.main(arguments[1:], agents=True)
+        except herdr.RebootLockBusy as error:
+            print(error, file=sys.stderr)
+            return 1
     options = _parse_command(arguments)
     if options.command == set_model.COMMAND:
         try:
@@ -1486,6 +1517,12 @@ def main(argv: list[str] | None = None) -> int:
             return set_model.report_error(error)
     locks = ExitStack()
     try:
+        if options.command == "cast" and options.role == "unit":
+            from scripts.agents import cast as cast_command
+
+            assert options.showrunner
+            return cast_command.unit(options.session, options.producer, options.showrunner, options.plan,
+                                     options.unit_type, dry_run=options.dry_run)
         if options.command in ("resume", "restart", "add-producer", "cast", "transfer", "move", "clone") and not options.dry_run:
             locks.enter_context(herdr.reboot_lock())
         if options.command == "clone":
@@ -1503,7 +1540,7 @@ def main(argv: list[str] | None = None) -> int:
         if options.command == "cast":
             from scripts.agents import cast as cast_command
 
-            return cast_command.run(options.session, options.producer, job=options.job, dry_run=options.dry_run)
+            return cast_command.run(options.session, options.producer, job=options.cast_job or "", dry_run=options.dry_run)
         if options.command == "add-producer":
             return producer_lifecycle.add(options.producer, job=options.job)
         if options.command == "reboot":

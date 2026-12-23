@@ -965,7 +965,14 @@ The hook records an unreadable archived reply in `turn-end-ignored.jsonl` and co
 A run without a pane pass uses the ordinary result delivery.
 A repeated request to stop a finished run sends no additional signal or result.
 If the supervisor dies, the orphan reaper finishes the record and delivers the result.
-The next start, worker restore, or explicit `detached_runs.py reap` invokes this recovery.
+The next start, worker restore, notifier tick, or explicit `detached_runs.py reap` invokes this recovery.
+The tick job `recover-run-ends` calls `recover_lost_runs` for each open run folder and each staff run folder.
+It reads each run with a `.command-active` marker and a dead waiter.
+If the command ended, it delivers the result through the orphan reaper.
+If the command still runs, it sends one message: the run program died and the result is late.
+The session that owns the run gets this message. For a run of a worker, its director gets it.
+`late_notice` in the run record keeps the message single. A run with a committed stop gets no such message.
+A run with a saved exit status waits `DETACHED_RUN_START_GRACE_SECS`, because its finish step can still run.
 The result carries `Detached run: <run_id>` as its stable marker.
 Before Herdr sends keys to Codex, `foreground_pane_owner` checks which descendants can hold the terminal.
 The function reads the kernel process state and skips each confirmed exited child.
