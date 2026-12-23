@@ -449,6 +449,7 @@ class ExecLaunchShellTests(unittest.TestCase):
             # The resume command removes the inherited id before it starts the agent in its own pane.
             environment = staff.child_environment({**os.environ, "STAFF_ID": "inherited"})
             self.assertNotIn("STAFF_ID", environment)
+            _ = environment.pop("HERDR_AGENT_PANE", None)
             with (self.subTest(tool=tool), patch.object(member_launch, "launch_member", return_value=unit),
                   patch.object(member_launch, "configured_launch", return_value=configured),
                   patch.object(accounts, "prepare_claude_launch", return_value=accounts.PreparedAccount({}, frozenset())),
@@ -456,7 +457,9 @@ class ExecLaunchShellTests(unittest.TestCase):
                   redirect_stderr(io.StringIO()), patch.object(os, "execvpe") as launch):
                 arguments = ["resume", identity] if tool == "codex" else ["--resume", identity]
                 _ = accounts.exec_prepared_agent(tool, f"/fixture/{tool}", arguments, environment)
-                self.assertEqual(cast(dict[str, str], launch.call_args.args[2]).get("STAFF_ID"), expected)
+                started = cast(dict[str, str], launch.call_args.args[2])
+                self.assertEqual((started.get("STAFF_ID"), started.get("HERDR_AGENT_PANE")),
+                                 (expected, "1" if expected else None))
 
     def test_plain_and_prepared_codex_starts_disable_the_daemon_only_for_local_interactive_sessions(self) -> None:
         interactive: tuple[list[str], ...] = ([], ["--model", "fixture"], ["resume", str(self.launch_id)],

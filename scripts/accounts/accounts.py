@@ -2175,6 +2175,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             _ = environment.pop("STAFF_ID", None)
             if tool == "codex" and isinstance(row, staff.StaffRow):
                 environment["STAFF_ID"] = row.id
+                environment["HERDR_AGENT_PANE"] = "1"
             if isinstance(source, BackgroundClaudeWorker):
                 separator = kept.index("--") if "--" in kept else len(kept)
                 catalog = configuration.environment(environment) if isinstance(
