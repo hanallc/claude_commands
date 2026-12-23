@@ -2162,6 +2162,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                       subprocess.CompletedProcess([], 0, "SENT: ok", "")])
         with (patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
               patch("scripts.message.send.read_key_states", return_value={}) as reads,
+              patch("scripts.message.send.set_list_alert") as mark,
               patch("scripts.message.send.review_copies", side_effect=[1, 2, 3] + [0] * 10) as copies,
               patch.object(change_page, "alert_delivery_failures", side_effect=[False, True]) as alert,
               unrouted_alert.list_timer_sends()):
@@ -2171,6 +2172,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[key]
                 self.assertEqual((saved.state, saved.failed_recipients), ("pending", () if turn < 2 else (MORTY.id,)))
                 self.assertEqual(reads.call_count, int(turn != 3))
+                self.assertEqual(mark.called, turn >= 6)
                 path = self.root / "reviews" / notice_alerts.FOLDER / notice_alerts.filename(key, MORTY.id)
                 self.assertEqual(notice_alerts.read(path).stops, count)
                 self.assertEqual(alert.call_count, alerts)
@@ -2535,6 +2537,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     with (patch.object(change_page, "send_to_staff", side_effect=(
                             [change_page.DeliveryUnconfirmed(stopped=True)] * 20 if stopped else OSError("offline"))),
                           patch.object(change_page, "alert_delivery_failures", side_effect=alert),
+                          patch("scripts.message.send.set_list_alert"),
                           patch("scripts.message.send.read_key_states", return_value={}) as reads):
                         if stopped and fault != "first stop":
                             deliver()
