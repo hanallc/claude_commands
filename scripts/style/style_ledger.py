@@ -3192,7 +3192,7 @@ class Ledger:
         status = objects.stat()
         store = input_identity((str(common), status.st_dev, status.st_ino))
         writes = self._refill_write_batches[-1] if self._refill_write_batches else ImmediateRefillWrites()
-        return RefillFacts(self._connection, store, "", rust=True,
+        return RefillFacts(self._connection, store, "",
                            on_derived_write=self._note_refill_changes, writes=writes)
 
     def _note_refill_changes(self, changes: int) -> None:
@@ -3251,7 +3251,6 @@ class Ledger:
     def _search_edges(self, sources: Sequence[dict[str, object]] = ()) -> tuple[tuple[str, str, str], ...]:
         """One reference to each search domain that the current finding read."""
         request = self._finding_results().facts.rust
-        assert request is not None
         rows = cast(list[tuple[str, str, str]], request("lookup-footprint-edges", sources, tuple(self._finding_searches)))
         return tuple((kind, key, version) for kind, key, version in rows)
 
@@ -3312,7 +3311,6 @@ class Ledger:
                 objects = tuple(sorted(self._finding_objects))
                 searches = self._search_edges()
             _ = self._judgment_objects_available(objects)
-            assert results.facts.rust is not None
             dependencies = cast(list[str] | None, results.facts.rust(
                 "lookup-footprint-dependencies", [(name, self._judgment_objects[name]) for name in objects]))
             if dependencies is None:
@@ -3847,7 +3845,6 @@ class Ledger:
         """Return paths the finding needs for selection and yield, or the paths it holds for edits."""
         if not acquired_only and self._maintaining_findings:
             request = self._finding_results().facts.rust
-            assert request is not None
             return tuple(cast(list[str], request("lookup-footprint-paths", finding_id, _computed)))
         return tuple(cast(list[str], _decision(self._ticket_writer, "reservation-finding-paths",
                                                 finding_id, acquired_only, _computed)))
@@ -7633,10 +7630,9 @@ class Ledger:
         """Enumerate every listing rule's sites at `tip` in Python; the fact cache it fills is committed."""
         # Pre-filter rules share the Rust and generator path universe.
         sites: set[ListedSite] = set()
-        facts = RefillFacts(self._connection, str(self.git_common_directory(self.repo)), catalog,
-                            rust=True)
+        facts = RefillFacts(self._connection, str(self.git_common_directory(self.repo)), catalog)
         with self._connection:
-            inputs = RefillInputs(self.repo, tip.tree, facts, reader_source=style_config.ReaderSource.RUST)
+            inputs = RefillInputs(self.repo, tip.tree, facts)
             ignored: list[str] = []
             for config in (".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"):
                 if config in tip.blobs:
@@ -7656,7 +7652,6 @@ class Ledger:
                 for candidate, (_, path), owner in zip(enumeration.candidates, rows, owners, strict=True):
                     if owner is not None:
                         sites.add(ListedSite(definition.rule_id, path, text(owner), candidate.line, candidate.text))
-                continue
             universe = set(tip.rust_files) | {site.path for site in sites}
             for definition in definitions:
                 if definition.candidates is not None or definition.pre_filter is None:
@@ -7690,8 +7685,7 @@ class Ledger:
             def rows(sites: set[ListedSite]) -> list[tuple[str, str, str, int, str]]:
                 return [(site.rule, site.path, site.crate, site.line, site.text) for site in sites]
 
-            request = RefillFacts(self._connection, "", catalog, rust=True).rust
-            assert request is not None
+            request = RefillFacts(self._connection, "", catalog).rust
             left, right = cast(list[list[tuple[str, str, str, int, str]]],
                                request("lookup-membership", rows(python), rows(listed)))
             python_only = {ListedSite(*row) for row in left}
@@ -8064,7 +8058,6 @@ class Ledger:
             publications.append({"cell": asdict(cell), "ids": row["ids"], "verdict": verdict or "",
                                  "scope": scope, "blob": tip.blobs.get(path), "pin": component.blob,
                                  "judgment": component.judgment_identity})
-        assert cells.facts.rust is not None
         _ = cells.facts.rust("save-history", cells.facts.object_store, history["tip"], result["ancestors"],
                              cells.facts.catalog, JUDGMENT_READER_VERSION, publications)
         return answers
@@ -8113,7 +8106,6 @@ class Ledger:
             facts = cells.facts
             request = facts.rust
             if self._maintain_judgments and publications:
-                assert request is not None
                 misses = request("lookup-lint", facts.catalog, facts.object_store, JUDGMENT_READER_VERSION, publications)
                 if misses:
                     versions = facts.source_versions()
