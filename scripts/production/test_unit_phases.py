@@ -1586,7 +1586,7 @@ class UnitPhasesTests(unittest.TestCase):
                               worktree=staff.PresentWorktree(remote.local_machine(), idle_tree))
         with land_queue.edited() as items:
             items.clear()
-        land_queue.add("cargo-liner pending", batch="", commits=[pending], first=False, before=None)
+        land_queue.add("cargo-liner pending", batch="", commits=[pending])
         idle_units = [unit(member.name, live(member.name)) for member in (*members, idle)]
         with (land_runs.landing([carrier], ["cargo-liner carrier"]),
               patch.object(subprocess, "run", wraps=subprocess.run) as processes):
@@ -1652,7 +1652,7 @@ class UnitPhasesTests(unittest.TestCase):
                 with land_queue.edited() as items:
                     items.clear()
                 if not running:
-                    land_queue.add("cargo-liner carrier", batch="", commits=[carrier], first=False, before=None)
+                    land_queue.add("cargo-liner carrier", batch="", commits=[carrier])
                 output = io.StringIO()
                 with (land_runs.landing([carrier] if running else [], ["handler carrier"] if running else []),
                       patch.object(live_units, "read_units", return_value=listing),
@@ -1724,7 +1724,7 @@ class UnitPhasesTests(unittest.TestCase):
                     with land_runs.landing([retry_carrier], ["aws-owner retry"]):
                         rendered = table_of(retry_units, {}, repository)
                 else:
-                    land_queue.add("aws-owner retry", batch="", commits=[retry_carrier], first=False, before=None)
+                    land_queue.add("aws-owner retry", batch="", commits=[retry_carrier])
                     rendered = table_of(retry_units, {}, repository)
                 self.assertIn(("Now", "Spend tool (spendtool)", merge_state), detail_rows(rendered, remote_member.name))
                 self.assertTrue(any(row.work == "Review other (other)" and row.state.endswith(dependency_state)
@@ -2568,7 +2568,7 @@ class UnitPhasesTests(unittest.TestCase):
                     {**hold, "target_work": "delivery"}])
                 _ = self.queue(member)
                 if merge_state == "in line":
-                    land_queue.add("reasons delivery", batch="", commits=[commit], first=False, before=None)
+                    land_queue.add("reasons delivery", batch="", commits=[commit])
                 if merge_state in ("failed", "merged"):
                     land_runs.record_result(commit=commit, production="sdlc", unit="reasons", phase="delivery",
                         landed=merge_state == "merged", step="tests", state="failed", detail="release test failed")
@@ -2597,11 +2597,11 @@ class UnitPhasesTests(unittest.TestCase):
                 with land_queue.edited() as items:
                     items.clear()
                 if name in ("carried line", "direct line"):
-                    land_queue.add("other first", batch="", commits=[base], first=False, before=None)
+                    land_queue.add("other first", batch="", commits=[base])
                     land_queue.add("merge c", batch=str(batch) if name == "direct line" else "",
-                        commits=[] if name == "direct line" else [carrier], first=False, before=None)
+                        commits=[] if name == "direct line" else [carrier])
                 elif name == "single":
-                    land_queue.add("merge a", batch="", commits=[first], first=False, before=None)
+                    land_queue.add("merge a", batch="", commits=[first])
                 elif name == "unused":
                     land_queue.line_path().unlink(missing_ok=True)
                 running = [carrier] if name == "carried running" else [first, second] if name == "direct running" else []

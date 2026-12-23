@@ -132,7 +132,7 @@ from scripts.copies import copies
 from scripts.direct import progress_history, recorder_state
 from scripts.herdr import pane_reader, herdr, pane_launch, worker_panes
 from scripts.lib import (
-    process_group, process_start, conf, berth_board, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
+    process_group, process_start, conf, berth_board, berth_release, git_exclude, git_files, git_merge_tree, unit_runs, build_folders,
     waiting_rows, models_registry, registry_rows,
 )
 from scripts.lib import names as display_names
@@ -2663,7 +2663,8 @@ def require_retirement_branch_tips(unit: RetiringUnit, tips: merged_branch.Branc
 def retirement_release_reservations(unit: RetiringUnit, *, settings: conf.ConfigRead) -> None:
     for key in retirement_reservations(unit.worktree):
         result = retirement_run(["cargo-berth", "release", key, "--json"], cwd=unit.worktree, settings=settings)
-        if result.returncode and not (result.returncode == 5 and "already has a final disposition" in result.stdout + result.stderr):
+        if (result.returncode not in (0, berth_release.RELEASE_OPEN, berth_release.RELEASE_BLOCKED)
+                and not berth_release.ended_before(result.returncode, result.stdout, result.stderr)):
             print(f"anomaly: {retirement_failure(result)}")
 
 class LocalUnitOutcome(TypedDict):

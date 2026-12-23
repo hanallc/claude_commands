@@ -16296,6 +16296,104 @@ class VerifyRunSlotTests(unittest.TestCase):
                              [admission_state.VerifyRunSlot("fixture", wire.Owner(peer.owner.pid, peer.owner.start_time),
                                 admission_state.PendingVerifyGrants(frozenset({granted.grant.reservation})))])
 
+    def direct_run_wait(self, fixture: AdmissionFixture, peer: SocketPeer) -> records.RunLimitWait:
+        """Read the run limit wait of a direct Cargo step."""
+        _ = fixture.server.run_pass()
+        waits = [reply for reply in peer.replies() if isinstance(reply, wire.Wait)]
+        self.assertTrue(waits)
+        reason = waits[-1].reason
+        cause = reason.cause if isinstance(reason, records.HeadAdmissionStatus) else reason
+        assert isinstance(cause, records.RunLimitWait), cause
+        return cause
+
+    def start_direct(self, fixture: AdmissionFixture, request: wire.AdmitRequest) -> wire.Admitted:
+        fixture.allow_next_start()
+        return only_admitted(fixture.server.handle_request(request))
+
+    def test_a_direct_cargo_run_and_a_verify_run_share_the_run_limit(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 1)
+            verify = self.verify_step(fixture)
+            fixture.release(self.grant(fixture, verify).grant)
+            direct = fixture.request(need=GIB)
+            fixture.allow_next_start()
+            peer = fixture.connect(direct)
+            self.assertEqual(self.direct_run_wait(fixture, peer),
+                             records.RunLimitWait(1, 1, "fixture", fixture.server.host))
+            fixture.end_owner(wire.Owner(verify.owner.pid, verify.owner.start_time))
+            fixture.allow_next_start()
+            _ = fixture.server.run_pass()
+            self.assertIn(direct.episode, fixture.server.reservations)
+            # The direct run holds the place by its memory, also after a restart. It gets no Verify slot.
+            self.assertFalse(fixture.server.verify_run_slots)
+            fixture.restart()
+            fixture.allow_next_start()
+            second = self.verify_step(fixture)
+            reply, = fixture.connect(second).replies()
+            assert isinstance(reply, wire.PlacementWait) and isinstance(reply.wait, wire.Wait)
+            self.assertIn(f"1 of 1 fixture runs on {fixture.server.host}", reply.wait.text)
+
+            # A stopped command frees the place.
+            fixture.end_owner(direct.owner)
+            _ = self.grant(fixture, second)
+
+    def test_a_direct_run_that_waits_holds_back_only_its_repository(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.configure(fixture, 1)
+            _ = write_config_fixture(fixture.root / "build_targets.conf",
+                                     "lanes.natedev.fixture=1\nlanes.natedev.other=1\n")
+            _ = self.start_direct(fixture, fixture.request(need=GIB))
+            waiting = fixture.request(need=GIB, step="build")
+            peer = fixture.connect(waiting)
+            fixture.clock.advance(1)
+            other = fixture.request(need=GIB)
+            _ = self.start_direct(fixture, replace(other, profile=replace(other.profile, repo="other")))
+            _ = self.direct_run_wait(fixture, peer)
+            # A start of the app builds nothing new that the limit must hold (cargo run), and a CI job has its own limit.
+            _ = self.start_direct(fixture, fixture.request(need=GIB, step="run"))
+            self.assertNotIn(waiting.episode, fixture.server.reservations)
+
+    def test_a_cargo_command_below_a_verify_run_uses_the_place_of_that_run(self) -> None:
+        from scripts.build_queue.placement_test_support import PlacementFixture
+
+        with PlacementFixture() as fixture:
+            self.configure(fixture, 2)
+            verify = self.verify_step(fixture)
+            owner = wire.Owner(verify.owner.pid, verify.owner.start_time)
+            fixture.release(self.grant(fixture, verify).grant)
+            other = self.start_direct(fixture, fixture.request(need=GIB))
+
+            def owner_process(pid: int) -> service.OwnerProcessReading:
+                parent = owner.pid if pid == child.owner.pid else 0
+                return gate.ProcessIdentity(parent, fixture.proc.starts[pid])
+
+            # The two places are taken, but the run above this command holds one of them.
+            child = replace(fixture.request(need=GIB, step="mend"), run=wire.RunIdentity(owner.pid, owner.start_time))
+            with mock.patch.object(fixture.proc, "owner_process", side_effect=owner_process):
+                granted = self.start_direct(fixture, child)
+                self.assertEqual(len(fixture.server.verify_run_slots), 1)
+                peer = fixture.connect(fixture.request(need=GIB))
+                fixture.allow_next_start()
+                self.assertEqual(self.direct_run_wait(fixture, peer).used, 2)
+                fixture.release(granted)
+                fixture.release(other)
+                fixture.end_owner(owner)
+
+    def test_a_command_of_the_user_counts_and_does_not_wait(self) -> None:
+        with AdmissionFixture() as fixture:
+            self.configure(fixture, 1)
+            _ = self.start_direct(fixture, fixture.request(need=GIB))
+            agent = fixture.request(need=GIB)
+            peer = fixture.connect(agent)
+            user = fixture.request(need=GIB)
+            fixture.server.user_command = lambda owner: owner == user.owner
+            fixture.clock.advance(1)
+            _ = self.start_direct(fixture, user)
+            fixture.allow_next_start()
+            self.assertEqual(self.direct_run_wait(fixture, peer).used, 2)
+
     def test_verify_grants_share_one_run_slot_until_exit_including_after_restart(self) -> None:
         from scripts.build_queue.placement_test_support import PlacementFixture
 
