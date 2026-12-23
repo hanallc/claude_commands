@@ -67,6 +67,53 @@ Use an ISO 8601 time with an offset, such as `2026-12-01T12:00:00-05:00`.
 The registry stores its entries in `$XDG_STATE_HOME/holds.json`.
 The default location is `~/.local/state/holds.json`.
 The start refusal shows Nate's words and the end time.
+The worker start check, prompt hooks, and watch use `hold_registry.read_in_force`.
+If the registry is unreadable, the reader prints one warning on stderr.
+The worker start check treats the result as an empty list.
+
+## Director prompts
+
+Claude and Codex prompts include a `Holds in force` line for unit directors and showrunners.
+The line shows each active hold's scope, end time in the user zone, and quote.
+When no hold is active, the line reads `Holds in force: none. A limit on workers in a message is not valid.`
+If the registry is unreadable, the hook omits the line.
+
+## Self-edit watch
+
+The watch works only in Claude sessions because Codex homes lack the hook and installation requires Nate's approval.
+The watch counts code edits by unit directors and showrunners.
+The watch skips plans, as-built docs, memory files, and files in pending fast-track records.
+The watch saves edit times, the clock start, and message status in `$XDG_STATE_HOME/holds-watch/<session>.json`.
+One `watch.lock` file protects all session state in the folder.
+At the start of each episode, the watch deletes state files whose last write was more than `watch_minutes` minutes ago.
+The watch releases the lock before it sends a message.
+The watch checks the local staff record on the first counted edit of each episode.
+It checks the role again at the edit limit and before delivery.
+The watch saves a mark only when the staff row confirms a role other than unit director or showrunner.
+The mark records the time of the role check.
+A session without a staff row keeps its edits below the limit.
+The same rule applies to a unit or showrunner without an open run or a timer.
+At the limit, the watch deletes the state if it still cannot confirm the role and activity.
+For `watch_minutes` minutes, each code edit reads this mark and skips the lock, fast-track records, staff checks, and state writes.
+Edits do not extend the mark.
+After expiry, the next counted edit checks the role again.
+The same cleanup removes expired marks and old watch records.
+
+`config/holds.conf` sets the edit limit in `watch_edit_count` and the time window in `watch_minutes`.
+The clock starts when the edit count reaches the limit within the time window.
+Workers must have capacity and no hold can apply.
+An unreadable registry clears the clock if the watch has sent no message.
+The first eligible edit after `watch_minutes` minutes sends one message to the producer.
+Before delivery, it reads the authoritative staff record and finds the producer with `producer_map.producer_for`.
+It sends the message to the producer's fixed staff ID through `send.py`.
+The watch saves the edits and clock before delivery.
+It sets `message_sent` only after acceptance and keeps edits that occurred during delivery.
+A failed staff lookup, a missing producer, or a failed send produces one line on stderr.
+The next eligible edit retries with the same key if the clock still applies.
+Each edit checks capacity and holds until acceptance.
+If those checks fail, the next eligible edit starts a new clock.
+An episode ends after `watch_minutes` minutes without a counted edit.
+The watch never blocks a tool call.
 
 ## Build holds
 
