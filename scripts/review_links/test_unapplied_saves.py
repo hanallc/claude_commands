@@ -77,7 +77,7 @@ class UnappliedTests(ReviewLinksServerFixture):
         saved = list_records.load(keeper.id, item.id)
         self.assertEqual(the_list.open_asks(saved), (current,))
         self.assertEqual(self.go_ledger_records(), [])
-        self.assertEqual(list(the_list.feedback_requests(saved)), [request])
+        self.assertEqual(list(the_list.feedback_requests(saved)), [f"{other.ask_id}-no", request])
         shown = unapplied_saves.note_html(keeper.id, item.id)
         note = unapplied_saves.find(self.root, request)
         assert isinstance(note, unapplied_saves.Note)

@@ -2030,7 +2030,9 @@ class ReviewLinksServerFixture(unittest.TestCase):
             return
         self.assertEqual(log, source[1])
         current = list_records.load(note.keeper, note.identity)
-        self.assertEqual(current.log[-1].what, replace(note.feedback(), state='sent'))
+        sent = note.feedback()
+        self.assertEqual(current.log[-1].what, replace(
+            sent, state='sent', confirmed_recipients=(sent.recipient_id(note.keeper),)))
         if isinstance(listed, list_records.ListItem):
             self.assertEqual(replace(current, updated=listed.updated, log=current.log[:-1]), listed)
 

@@ -7615,7 +7615,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         self.question_resend: threading.Thread | None = None
         self.next_question_resend: float = 0.0
         self.list_words_resend: threading.Thread | None = None
-        self.next_list_words_resend: float = time.monotonic() + settings.number("unrouted_alert_retry_seconds")
+        self.next_list_words_resend: float = time.monotonic() + review_save_bug.retry_seconds()
         self.refusal_index_recovery: threading.Thread | None = None
         self.next_code_check: float = time.monotonic() + settings.number("code_check_seconds")
         self.module_stamps: dict[Path, ModuleStamp] = loaded_module_stamps()
@@ -8518,7 +8518,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 self.question_resend = self.recovery_thread("Question resend", self.resend_questions)
             if (now >= self.next_list_words_resend
                     and (self.list_words_resend is None or not self.list_words_resend.is_alive())):
-                self.next_list_words_resend = now + settings.number("unrouted_alert_retry_seconds")
+                self.next_list_words_resend = now + review_save_bug.retry_seconds()
                 self.list_words_resend = self.start_recovery_thread("List words resend", self.resend_list_words)
             retry_faults = now >= self.next_fault_retry and review_save_bug.has_saved_faults()
             if ((retry_faults or self.delivery_status.has_deferred_alerts())

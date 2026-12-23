@@ -71,7 +71,8 @@ class NoticeStates(ReviewLinksServerFixture):
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         _ = write_send_config(fixture.root / "config/send.conf", "director_batch_retry_seconds=1")
-        state = Path(os.environ["XDG_STATE_HOME"]) / "message"
+        state_home = fixture.root / "state"
+        state = state_home / "message"
         address = staff.StaffId("session:" + uuid4().hex)
         proof = uuid4().hex
         with patch.object(send, "STATE", state), patch.object(review_hold, "message_state_directory", return_value=state):
@@ -88,7 +89,7 @@ class NoticeStates(ReviewLinksServerFixture):
             command = cast(list[str], json.loads((fixture.root / "producer-timers").read_text().splitlines()[-1]))
             start = next(i for i, arg in enumerate(command[1:], 1) if not arg.startswith("--"))
             self.assertEqual(command[start:], review_hold.timer_gate([*review_hold.kept_command(address), "timer"]))
-            env = dict(os.environ, XDG_RUNTIME_DIR=str(fixture.root), DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null",
+            env = dict(os.environ, XDG_STATE_HOME=str(state_home), XDG_RUNTIME_DIR=str(fixture.root), DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null",
                        STAFF_FILE=str(fixture.root / "staff.json"))
             _ = Path(env["STAFF_FILE"]).write_text('{"schema":2,"rows":[]}')
             result = subprocess.run(command[start:], env=env, capture_output=True, text=True, timeout=25)
@@ -405,7 +406,7 @@ class NoticeStates(ReviewLinksServerFixture):
                     if place == "C":
                         send.report_overdue_messages(group)
                         alerts = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
-                        self.assertEqual(len(alerts), int(minute >= 30), minute)
+                        self.assertEqual(len(alerts), int(minute >= 16), minute)
                     else:
                         _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
                         self.assertEqual(len(fixture.relayed), int(place == "B") + int(minute >= 15), minute)
