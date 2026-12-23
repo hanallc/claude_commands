@@ -387,7 +387,8 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         shots.mkdir()
         for name in ("A.png", "a.png"):
             _ = (shots / name).write_text(name)
-        with named_paths.hold((("HANA_SHOTS", str(shots)),), self.repository, self.root / "held", 1) as named:
+        with named_paths.hold((("HANA_SHOTS", str(shots)),), self.repository, self.root / "held",
+                              eligibility.read_config(self.config_path)) as named:
             self.assertEqual(list((named.stage / named_paths.FOLDER / "0/shots").iterdir()), [])
             self.assertEqual(named.sent_mib, 0)
 
@@ -400,7 +401,8 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
             raise OSError("disk full")
 
         with (mock.patch("shutil.copyfile", side_effect=full),
-              named_paths.hold((("HANA_SCENE", str(scene)),), self.repository, self.root / "held", 1) as named):
+              named_paths.hold((("HANA_SCENE", str(scene)),), self.repository, self.root / "held",
+                                eligibility.read_config(self.config_path)) as named):
             self.assertEqual(list((named.stage / named_paths.FOLDER / "0").iterdir()), [])
 
     def test_old_files_do_not_use_the_limit_of_the_new_files(self) -> None:
@@ -421,7 +423,7 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
                                        str(self.root), "/absent-folder", "/dev/null", "/dev/stdout",
                                        f"{shots}:{shots}", "1")))
         with named_paths.hold(tuple((str(name), value) for name, value in environment), self.repository,
-                              self.root / "held", 1) as named:
+                              self.root / "held", eligibility.read_config(self.config_path)) as named:
             self.assertEqual([path.local for path in named.paths], [shots])
             self.assertEqual(dict(named.values), {str(shots): f"{named_paths.FOLDER}/0/shots",
                                                   str(shots / "one.png"): f"{named_paths.FOLDER}/0/shots/one.png"})

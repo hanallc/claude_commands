@@ -5078,7 +5078,7 @@ def run_offload(
                 # Before the claim: a stop during this copy leaves nothing on the Mac.
                 request = replace(request, named=admission_leases.enter_context(named_paths.hold(
                     request.environment, request.repo_root, eligibility.state_directory(request.target) / "fetched",
-                    config.fetch_limit_mib)))
+                    config)))
             result = leased_offload(controller, config, request, repository, started, admission_leases,
                                     mac_repository=mac_repository, retire_wait=retire_wait,
                                     cleanup_takeover=cleanup_takeover)

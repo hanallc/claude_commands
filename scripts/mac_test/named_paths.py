@@ -16,6 +16,8 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.mac_test import eligibility
+
 # Not below target: the Mac trim must not read it. The next source copy removes it.
 FOLDER = ".mac-named-paths"
 MIB = 1024 * 1024
@@ -48,7 +50,7 @@ NO_NAMED_PATHS = NamedPaths(Path(), (), ())
 
 
 def system_path(path: Path) -> bool:
-    """A device, process or kernel path. /dev/shm holds normal files."""
+    """A device, process or kernel path. The shared memory folder holds normal files."""
     return any(path.is_relative_to(root) for root in ("/dev", "/proc", "/sys")) and not path.is_relative_to("/dev/shm")
 
 
@@ -152,7 +154,7 @@ def prepare(stage: Path, roots: list[Path], found: dict[str, Path], limit_mib: f
 
 @contextmanager
 def hold(environment: tuple[tuple[str, str], ...], checkout: Path, parent: Path,
-         limit_mib: float) -> Generator[NamedPaths]:
+         config: eligibility.OffloadConfig) -> Generator[NamedPaths]:
     """Keep the sent content of the outside paths until the changed files are back."""
     checkout = checkout.resolve()
     found = {value: path for _, value in environment if (path := outside_path(value, checkout)) is not None}
@@ -164,7 +166,7 @@ def hold(environment: tuple[tuple[str, str], ...], checkout: Path, parent: Path,
         try:
             parent.mkdir(parents=True, exist_ok=True)
             stage = held.enter_context(tempfile.TemporaryDirectory(prefix="named-", dir=parent, ignore_cleanup_errors=True))
-            named = prepare(Path(stage), roots, found, limit_mib)
+            named = prepare(Path(stage), roots, found, config.fetch_limit_mib)
         except OSError as error:
             print(f"mac_test: the Mac test gets no copy of {', '.join(map(str, roots))}: {error}", flush=True)
             named = NO_NAMED_PATHS
