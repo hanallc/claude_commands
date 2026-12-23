@@ -317,6 +317,7 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 self.assertIsInstance(result, send_hold.HeldResponse)
                 self.assertEqual(failures, 2)
                 self.assertEqual([call.args[3] for call in failed.call_args_list], [send_hold.action_id(request)] * 2)
+                self.assertTrue(self.review_posts.wait_until_none_run())
                 succeeded.assert_called_once_with(review_save_bug.SavePage.REVIEW)
                 status, _, reply = self.held_http("GET", f"{send_hold.HOLD_PATH}/{request}")
                 self.assertEqual(status, 200, reply)

@@ -172,6 +172,115 @@ class ReceiptTests(ListPageFixture):
         self.assertEqual(save_receipts.check(list_page.PAGE_PATH, {}, urlencode(fields).encode(), ""), result)
         return result
 
+    def test_recovery_requires_the_saved_typed_words_flag_after_an_alert(self) -> None:
+        root = self.root / "reviews"
+        server = self.server
+        old = list_records.PageFeedback("a" * 32, "Old words", state="alerted", alerted_to=OWNER.name,
+                                        recipient=MORTY.id, origin=list_records.PageNoticeOrigin.STUDIO)
+        repair = replace(old, request="b" * 32, action=list_records.ReportVerdict.NOT_FIXED)
+        typed = replace(old, request="c" * 32, words="New words", typed_words=True, failed_recipients=(MORTY.id,))
+        item = self.add("Check the report")
+        entries = tuple(list_records.ItemChange(NOW, notice, list_records.PAGE_SOURCE) for notice in (old, repair, typed))
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(item, log=(*item.log, *entries)))
+        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
+            list_page.recover_pending(root, send_notice=server.deliver_list_notice)
+            server.retry_studio_notices()
+            sent.assert_called_once()
+            self.assertIn(typed.words, cast(str, sent.call_args.args[2]))
+            saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))
+            self.assertEqual((saved[old.request], saved[repair.request], saved[typed.request].state), (old, repair, "sent"))
+            _ = server.deliver_list_notice(list_page.ListFeedbackDelivery(MORTY.id, item.id, old.request))
+            sent.assert_called_once()
+            outcome = server.deliver_repair(list_page.RepairFeedbackDelivery(MORTY.id, item.id, repair.request))
+            self.assertIsInstance(outcome, change_page.DeliveryConfirmed)
+            self.assertEqual(sent.call_count, 2)
+            self.assertIn(repair.words, cast(str, sent.call_args.args[2]))
+
+    def post_studio_action(self, fields: dict[str, str], replay: bool) -> None:
+        server = self.server
+        headers = {"Origin": f"http://127.0.0.1:{server.server_port}", "Connection": "close",
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        if replay:
+            headers[send_hold.REPLAY_HEADER] = "1"
+        client, peer = socket.socketpair()
+        with client, peer:
+            client.settimeout(TEST_HANG_GUARD_SECS)
+            peer.settimeout(TEST_HANG_GUARD_SECS)
+            connection = HTTPConnection("127.0.0.1", server.server_port)
+            connection.sock = client
+            connection.request("POST", studio_page.PAGE_PATH, urlencode(fields), headers)
+            server.finish_request(peer, ("127.0.0.1", 12345))
+            with connection.getresponse() as response:
+                self.assertEqual(response.status, 200, response.read()[:500])
+
+    def test_mark_read_clears_the_fault_only_after_separate_words_arrive(self) -> None:
+        server = self.server
+        cases: tuple[tuple[str, change_page.DeliveryOutcome | OSError], ...] = (
+            ("confirmed", change_page.DeliveryConfirmed()),
+            ("refused", change_page.FailedDelivery("attempt", self.root, "row", "Offline")),
+            ("unconfirmed", change_page.DeliveryUnconfirmed()),
+            ("error", OSError("Offline")),
+            ("absent", change_page.DeliveryConfirmed()),
+        )
+        for replay in (False, True):
+            for result, outcome in cases:
+                with self.subTest(replay=replay, result=result):
+                    item = self.add("Check totals")
+                    fields = self.fields(item, "read", words="" if result == "absent" else "Check totals.")
+                    with (patch.object(server, "verified_tailscale_address", server.bound_address),
+                          patch.object(server, "deliver_list_notice", side_effect=[outcome]) as send,
+                          patch.object(serve.ReviewLinksHandler, "clear_review_save_fault") as clear):
+                        self.post_studio_action(fields, replay)
+                    self.assertEqual(send.call_count, int(result != "absent"))
+                    self.assertEqual(clear.call_count, int(result in ("confirmed", "absent")))
+
+    def test_studio_words_retry_only_the_missing_recipient(self) -> None:
+        server = self.server
+        for action, replay, result in (("read", False, "failed"), ("read", True, "sent"),
+                                       ("unpause", True, "pending"),
+                                       ("park", False, "sent"), ("park", True, "failed")):
+            with self.subTest(action=action, replay=replay):
+                mark = list_records.ItemMark.PAUSED if action == "unpause" else list_records.ItemMark.NEEDS_ME
+                item = self.add("Check totals", marks=frozenset({mark}))
+                choice = action != "read" or replay
+                if choice:
+                    _ = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id,
+                        what="Which date?", why="We need a date.", config=False, requester=MORTY.id, source=MORTY.name,
+                        details=list_records.ChoiceDetails(("Today", "Tomorrow"), "We set the date."))
+                    item = list_records.load(MORTY.id, item.id)
+                fields = self.fields(item, action, words="Check the totals.", until="delivered" if action == "park" else "")
+                attempts: list[str] = []
+
+                def send(person: staff.StaffId, _sender: str, words: str, *, key: str) -> change_page.DeliveryOutcome:
+                    self.assertIn("Check the totals.", words)
+                    if person == MORTY.id:
+                        attempts.append(key)
+                        if len(attempts) == 1 or len(attempts) == 2 and result == "failed":
+                            raise OSError("Offline")
+                        if len(attempts) == 2 and result == "pending":
+                            return change_page.DeliveryUnconfirmed()
+                    return change_page.DeliveryConfirmed()
+
+                with (patch.object(server, "verified_tailscale_address", server.bound_address),
+                      patch.object(change_page, "send_to_staff", side_effect=send) as messages,
+                      patch.object(change_page, "alert_delivery_failures", return_value=True) as alert):
+                    self.post_studio_action(fields, replay)
+                    self.assertEqual(len(attempts), 1)
+                    server.retry_studio_notices()
+                    self.assertEqual(attempts, [attempts[0]] * 2)
+                    saved = list_records.load(MORTY.id, item.id)
+                    notice = the_list.action_words_notice(saved, fields["request"])
+                    assert isinstance(notice, list_records.PageFeedback)
+                    self.assertEqual(notice.failed_recipients, () if result == "sent" else (MORTY.id,))
+                    self.assertEqual(bool(list(list_page.unconfirmed_list_words(saved))), result != "sent")
+                    server.retry_studio_notices()
+                    self.assertEqual(len(attempts), 2 if result == "sent" else 3)
+                    self.assertEqual(sum(call.args[0] == OWNER.id for call in messages.call_args_list), int(choice))
+                    alert.assert_called_once()
+                    self.assertFalse(list(list_page.unconfirmed_list_words(list_records.load(MORTY.id, item.id))))
+
     def test_list_saves_and_owner_messages(self) -> None:
         for action, words, count in (("tell", "Please check.", 1), ("edit-title", '["First","Second"]', 0),
                                      ("edit-description", "A description", 0), ("add-tag", "work", 0),
@@ -240,13 +349,15 @@ class ReceiptTests(ListPageFixture):
         item = self.add("Choose the view")
         ask = the_list.add_ask(MORTY.id, item.id, kind=list_records.AskKind.CHOICE, target=OWNER.id,
                                what="Which view?", details=list_records.ChoiceDetails(("Wide", "Narrow"), "Build it."),
-                               why="Two views fit.", config=False, requester=MORTY.id, source="morty")
+                               why="Two views fit.", config=False, requester=MORTY.id, source="morty").ask
         token = list_page.signed_token(list_page.form_secret(self.server.root), MORTY.id, item.id,
                                        go_ledger.token_prefix(ask.ask_id))
         fields = dict(id=item.id, keeper=str(MORTY.id), ask=ask.ask_id, token=token,
                       page=list_page.PAGE_PATH, words="", answer="Wide")
         result = repeat(self, self.server, go_ledger.GO_PATH, urlencode(fields),
-                        lambda: list_records.load(MORTY.id, item.id).asks, messages=1)
+                        lambda: list_records.load(MORTY.id, item.id).asks, messages=2)
+        answered, = list_records.load(MORTY.id, item.id).asks
+        self.assertEqual(go_ledger.read(self.server.root, answered.go_id)["sent"], {OWNER.id: True, MORTY.id: True})
         self.assertEqual(result.response["saved_answer"], "Wide")
         other = urlencode({**fields, "answer": "Narrow"}).encode()
         self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, other, ""), NotDone())
@@ -633,10 +744,6 @@ class ServerReceiptTests(ReviewLinksServerFixture):
         proposal, efficiency = case.decisions()
         question = case.question()
         later = case.question("Which page?")
-        store = ActionStore()
-        action = store.add(title="Restore access", command="login", machine="natedev", cwd="/fixture",
-                           requested_by=case.fixture.unit.id, reason="The login needs your browser.",
-                           waits="The release check", concerns="console", dedupe_key="access")
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
         self.addCleanup(cache.close)
         with (patch.object(self.server, "review_cache", cache),
@@ -645,8 +752,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
             read, _, _ = self.answered_review_submission(case, cache)
             rows = (("answer", question, 1), ("question", "page-owner/C1", 1),
                     ("approve", proposal, 1), ("decline", efficiency, 1),
-                    ("read", read, 1), ("later", later, 1),
-                    ("done", action.key, 0))
+                    ("read", read, 1), ("later", later, 1))
             paths = sorted(serve.CARD_SAVE_PATHS)
             for index, (outcome, key, count) in enumerate(rows):
                 with self.subTest(outcome=outcome):
@@ -654,7 +760,7 @@ class ServerReceiptTests(ReviewLinksServerFixture):
                     if outcome == "later":
                         body += "&later=2099-12-02T18%3A30"
                     result = repeat(self, self.server, paths[index % len(paths)], body,
-                                    lambda: (cache.get().records.get(key), store.get(action.key)), messages=count,
+                                    lambda: cache.get().records.get(key), messages=count,
                                     pending=outcome in ("read", "approve", "decline", "question"))
                     self.assertEqual(result.response["outcome"], "saved")
 

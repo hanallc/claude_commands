@@ -69,11 +69,14 @@ The Delivered page keeps drafts until the first complete scan.
 The fixture server repairs the index before it serves pages.
 
 The time zone and any allowance stamp must match.
-A version 9 entry with the current record stamp needs no record read.
-For versions 6 to 8 or a different stamp, the reader checks the record against the saved SHA-256 revision.
-The reader reuses an older entry only if the record rules out a design, a `not_before` time and a Question.
+The reader skips the record for a version 10 entry with the current record stamp.
+For versions 6 through 9 or a different stamp, the reader compares the record's SHA-256 with the saved revision.
+The first scan reads each older record once.
+It rebuilds rows with asks, feedback or possible escaped fields.
+It can reuse a matching version 8 or older entry only if the record rules out a design, a `not_before` time and a Question.
 Versions 6 and 7 also require an item outside a Plan, with no step or Plan approval. The item cannot be a Plan.
 Version 6 also requires a header without `later_reports`.
+The row stores delivery IDs for answers. Studio checks the Go ledger for their current status when it displays an open item.
 The reader caches the result until the record or the entry changes.
 For a stale row, the reader builds the display from the record.
 The worker updates each entry under a separate lock and reuses data with a matching revision when the header permits it.
@@ -465,7 +468,43 @@ It keeps the other live words.
 
 ## Workflow scan
 
-No command or page uses the scan.
+The daily scan stays off until the cutover.
+Only the cutover runs `scripts/lib/py scripts/production/workflow_scan_job.py start` on the real List.
+The old model leaves the scan due and sends no start notice.
+With the new model, the first start creates one Scheduled item.
+It runs first at the start time and repeats daily in nate's time zone.
+Another start returns the same item.
+
+The List folder holds `.workflow-scan.json`.
+It records the Scheduled item number, first date, daily counts, affected items, Bug numbers, question, removal Task and end status.
+The scheduler identifies the scan item by the source and title of its first log entry and by its repeat.
+It loads the scan code only for this item, after all other Scheduled items and reminders, and holds no List lock.
+A fault of the scan code or of the file goes to standard error. The scan stays due, and other Scheduled items still run.
+If nate removes the repeat, the item becomes an ordinary Scheduled item and starts one time for its owner.
+The job takes its own lock and sends no start notice.
+`workflow_scan.limit_seconds` in `config/the_list.conf` allows 15 seconds for the whole job, including writes.
+An earlier scheduler deadline takes priority.
+If a lock is busy or time expires, the run stays due.
+The job checks the time before each record and each write. It uses no signal.
+An interrupted scan saves no result.
+
+The job saves the scan result before it files items.
+It saves each reserved List number before the item write.
+After an interruption, the job reuses the reserved number for a Bug or Task.
+If the question is missing, the job reserves a new number to avoid the previous exchange key.
+The job resumes a saved result only for the same run number and day.
+It settles all due dates through the scan date without counting missed days as clean.
+It restores one run to the series allowance for each run it settles.
+
+`workflow_scan.owner` in `config/the_list.conf` holds the staff ID of the owner of the scan, its Bugs and the removal Task.
+Each cause gets one Bug with the affected item numbers.
+The job adds new numbers to the Bug log.
+If the cause returns after closure, the job reopens the same Bug.
+The job records each completed cause so a retry skips it.
+If a Bug read or write fails, the job reports the error and continues with other causes.
+The run stays due, without an end decision, until each cause has its Bug.
+A new day or a new run keeps the item numbers of each cause that has no Bug yet.
+
 `scripts/production/workflow_scan.py` reads the numbered List records of one keeper.
 `scan(keeper)` takes no List lock and writes no files.
 It continues after a damaged record.
@@ -508,7 +547,10 @@ The caller supplies the dates and the limits from `config/the_list.conf`.
 2. Return `ASK` after `workflow_scan.question_after_days` (30) days from the start if nobody has asked nate.
 3. Return `CONTINUE` otherwise.
 
-After the question, the scan continues until the count reaches the clean day limit.
+On `ASK`, the job files one question for nate through the staff question process.
+The scan continues after the question.
+On `REMOVE`, the job creates one Task to remove only the scan and report the result to nate.
+It closes the Scheduled item with the Task number.
 
 ## Owner report
 
@@ -1172,14 +1214,44 @@ Only `done` and `refused` store `result` and `result_at`.
 
 - `the_list.py ask L5 --kind choice --target <staff id> --what "Which view?" --why "The report has two views." --then "The team updates the report." --answer "Keep" --answer "Undo"`
   The owner, the item producer and the List producer can open a choice.
+  The List checks open choices on the item while it holds the write lock.
+  A repeat question ignores extra spaces and returns the open ask ID with exit code 0.
+  The command prints `L5 A1, already open` and leaves the item and log unchanged.
+  If the target differs, the command names the original target, as in `L5 A1, already open to Sam, Keep / Undo`.
+  If the target, answers or next step differ, the line also shows the original answers.
+  An answer or withdrawal lets you ask the same question again.
   `ChoiceDetails` stores 2 to 4 different labels in `answers` and the next action in `then`.
   Give each label and the next action on one line.
   The first label names the primary button.
   `ChoiceAnswered` stores the selected label in `answer`, the close time and the delivery ID.
   The current owner can withdraw any choice on the item.
   The State column shows each open choice with its answers. The item log keeps the selected answer.
-  An open or answered choice covers a matching Needs me sentence. A withdrawn choice does not cover it.
-  A different sentence keeps the Needs me mark after a choice.
+  Only a choice that nate can answer covers a matching Needs me sentence. The comparison ignores extra spaces.
+  If no open choice covers the sentence, use the same words in `--what`.
+  Only the item producer or List keeper can change the sentence with `update`.
+  Other callers can ask the named item producer to change it.
+  The List refuses a different question until the sentence changes.
+  If the owner changes the sentence after the choice opens, both questions appear.
+  An answer or withdrawal clears only the matching sentence. A different sentence keeps the Needs me mark.
+  On an unparked item, the mark clears when no sentence, question or answerable ask remains.
+  A parked item keeps its mark after Go, a choice answer, No or withdrawal.
+  When parking ends, the mark appears again. The List sends no next-step notice for this change.
+  The List checks the order of the log entries.
+  A sentence that matches a choice stays hidden after an answer or withdrawal.
+  If the owner sets the sentence again, the same words start a new question.
+  Feedback in words leaves the choice open unless nate closes the item.
+  With **Close item** or **Works**, the message includes the typed words and says that nate closed the item.
+  It gives no withdrawal instruction.
+  The usual recipient, the item owner and each open choice target receive one message per staff member.
+  The List saves the recipients with the words. A later choice or withdrawal does not change the recipients.
+  Without a choice, Studio sends the words to the usual recipients only. It adds no withdrawal instruction.
+  Each failure stays on the row and open card through later updates.
+  **Retry words** and server startup retry only recipients who still need the words.
+  A closed card also offers **Retry answer delivery** for words that an answer recipient still needs.
+  The Tell note uses the time of delivery confirmation when the record includes it.
+  The owner, item producer or List keeper can withdraw the choice if the words answer it.
+  Other recipients must ask the item producer to withdraw it.
+  For example, use `the_list.py withdraw-ask L5 --ask A1 --reason "nate answered in words."`.
   A choice grants no permission.
 - `the_list.py ask <item> --kind go --target <staff id> --what <step> --why <reason> --team <staff id> --stops <line> [--command <line>]` opens a Go request.
   The List producer, the item producer, or the named team that owns the item can open it.

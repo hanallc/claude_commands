@@ -51,6 +51,9 @@ def member_family_pins(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
         return {}
     fields = cast(dict[str, object], value)
+    families = fields.get("families")
+    if isinstance(families, dict):
+        return cast(dict[str, object], families).copy()
     label = fields.get("label")
     if isinstance(label, str) and isinstance(account := parse_account_label(label), NumberedAccountLabel):
         return {account.tool: fields}

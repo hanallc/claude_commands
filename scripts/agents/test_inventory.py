@@ -22,7 +22,7 @@ from typing import ClassVar, IO, cast, final, override
 from unittest.mock import call, patch
 
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production.staff_test_support import fixture_member, unit_membership, recorded_showrunner, StaffTestCase, fixture_worker
 from scripts.production import staff, worker_admission
 from scripts.lib.atomic_file import write_text_atomic
@@ -572,7 +572,7 @@ class InventoryTests(ShutdownTestCase):
         )
 
         self.director_pid = os.getpid()
-        socket_path = Path(self.enterContext(short_socket_directory())) / "director.sock"
+        socket_path = Path(self.enterContext(shared_socket_directory())) / "director.sock"
         self.live_socket.close()
         self.live_socket = socket.socket(socket.AF_UNIX)
         self.live_socket.bind(str(socket_path))

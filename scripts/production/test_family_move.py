@@ -177,7 +177,7 @@ class FamilyMoveTests(ListPageFixture):
                     exchange, = before.filed_exchanges
                     self.assertIsInstance(exchange.answer, list_exchange.ExchangeAnswer)
                     state = list_page.action_state(keeper, before)
-                    tabs = tuple(row.tab for row in for_you.read(read_only=True, include_running_revision=False).open_rows
+                    tabs = tuple(row.tab for row in for_you.read(members=staff.local_snapshot()).open_rows
                                  if row.item == ActionListItem(before.number))
                     self.assertEqual(state["reply_chip"], "answered")
                     self.assertEqual(state["unread_answer"], "true")
