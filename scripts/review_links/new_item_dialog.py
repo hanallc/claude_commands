@@ -657,8 +657,8 @@ class QuestionId(str):
         return cls(value) if isinstance(value, str) and re.fullmatch(cls.pattern, value) else None
 
 
-NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "P",
-                    SubmissionKind.INVESTIGATION: "I", SubmissionKind.BUG: "I"}
+NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "[PL]",
+                    SubmissionKind.INVESTIGATION: "[IL]", SubmissionKind.BUG: "[IL]"}
 
 
 def submission_key(kind: SubmissionKind, owner: staff.StaffId, identity: str, request_id: str) -> str:

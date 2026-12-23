@@ -108,10 +108,15 @@ Read the canonical project from `~/rust/hanadocs/home-base/issues - <short>.base
 
    For a proposal, write the completed record to a private scratch file.
    Run `"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/production/proposal_issue.py" number --draft-file "<draft>" "<issue path>"`.
-   The command checks the draft once and publishes it with its P number.
+   The command checks the draft.
+   The `source` route publishes a proposal file with a P number.
+   The `moved` route publishes only a List item with an L number.
+   Keep the List path for subsequent commands. Use the original path for a proposal that has a stored file.
+   Send ranking edits to `proposal_issue.py stars`. Leave the stored file unchanged.
    If it fails, report the reason and stop.
 
-9. Show the user the created file path and a summary of what was created.
+9. Show the user the List number or the file path and a summary.
+   For a List proposal, stop here.
 
 10. Report the ranking. The vault's background watcher computes `backlog_score` and `backlog_rank` from the survey inputs — it does NOT finish within a tool-call round trip. Even a full re-rank measures about 3-4 seconds end to end (0.5s poll detection, debounce, snapshot, apply, validate, settle). Repeatedly re-reading the file in a tight loop just returns nothing several times and invites a false "the watcher isn't running" report.
 

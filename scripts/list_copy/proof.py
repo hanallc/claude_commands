@@ -27,6 +27,7 @@ from scripts.lib import conf, live_settings
 from scripts.list_copy import manifest
 from scripts.list_copy.box import HOME, INSTALLED, LIBRARY, REPORT
 from scripts.list_copy.inside import PageServer, ScriptedRole, answer_sends, box_browser, outbox, proof_roles
+from scripts.list_copy.wait import Failed, wait_for
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import image_store, page_frame, send_hold, workflow_page
 from scripts.review_links.browser_test_support import MarionetteFirefox
@@ -67,21 +68,9 @@ class Report(TypedDict):
     writable: list[str]
 
 
-class Failed(Exception):
-    """An operation did not have its result."""
-
-
 def need(condition: bool, reason: str) -> None:
     if not condition:
         raise Failed(reason)
-
-
-def wait_for(reason: str, condition: Callable[[], bool]) -> None:
-    deadline = time.monotonic() + manifest.read_proof().wait_seconds
-    while not condition():
-        if time.monotonic() >= deadline:
-            raise Failed(reason)
-        time.sleep(0.1)
 
 
 @dataclass

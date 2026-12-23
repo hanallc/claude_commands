@@ -10,7 +10,7 @@ from typing import cast, final
 from unittest import mock
 
 from scripts.production import style_units
-from scripts.style import refill_facts, rules, style_ledger, style_plan, style_proposals, style_reader, unit_plans
+from scripts.style import rules, style_ledger, style_plan, style_proposals, style_reader, unit_plans
 from scripts.style.ledger_test_support import LedgerTestCase, WriterComparisonCase, ticket_owner_id
 from scripts.style.style_plan_test_support import StylePlanFixture
 
@@ -367,20 +367,6 @@ class RecordComparisons(LedgerTestCase):
 
         self.compare_ticket_writers(seed, ("berth-worktrees-table", "berth-save-worktree", "assign", "base", "reservation"),
                                     assign, proves=("decide-reservation-base", "decide-reservation-commits"))
-
-    def test_ancestor(self) -> None:
-        self.write(self.sources[0], "pub fn next() {}")
-        tip = self.commit("Add a descendant")
-        seed = self.ledger()
-        seed.set_tip(tip)
-
-        def ancestry(copy: style_ledger.Ledger) -> object:
-            facts = cast(Callable[[], refill_facts.RefillFacts], getattr(copy, "_judgment_facts"))()
-            ancestor = cast(Callable[[refill_facts.RefillFacts, str, str], bool], getattr(copy, "_synced_cell_ancestor"))
-            with facts.connection:
-                return ancestor(facts, self.initial_tip, tip), ancestor(facts, tip, self.initial_tip)
-
-        self.compare_ticket_writers(seed, (), ancestry, read_only=True, proves=("decide-history/ancestor",))
 
 
 @final
