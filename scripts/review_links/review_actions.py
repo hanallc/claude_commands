@@ -789,6 +789,8 @@ def save_action_feedback(item: review_items.ReviewItem, action: str, label: str,
         return change_page.NoMessageDelivery(), save(NoReviewActionWordsDelivery())
     feedback: change_page.ReviewActionFeedback = {'answer': '', 'delivered': False}
     source = item.source
+    if isinstance(source, review_items.ChangeSource):
+        feedback["linked_item"] = source.row.get(change_review.ITEM, "")
     if action == 'read' and isinstance(source, review_items.InvestigationSource):
         feedback['answer'] = 'marked read'
         feedback['mark_read'] = {'path': str(source.path)}
@@ -910,8 +912,12 @@ def prepare_submission_deliveries(saved: review_submissions.SavedSubmission, wor
     """Save both messages and claim the first message for a native request."""
     with (nullcontext(claims) if claims is not None else ExitStack()) as cleanup:
         with staff.supplied_snapshot(members) if isinstance(members, staff.StaffSnapshot) else nullcontext():
-            deliveries = _claim_submission_delivery(saved.address, status, cleanup, words=words,
-                                                    evidence_page=evidence_page)
+            try:
+                deliveries = _claim_submission_delivery(saved.address, status, cleanup, words=words,
+                                                        evidence_page=evidence_page)
+            except Exception:
+                status.keep_first_message(review_submissions.initial_marker(saved.address))
+                raise
         if claims is None:
             _ = cleanup.pop_all()
         return deliveries
@@ -1435,7 +1441,35 @@ def recover_submission_deliveries(status: change_page.DeliveryStatus, review_pat
             the_list.allocate_saved_question(record, members)
         except (OSError, ValueError, RuntimeError, staff.StaffRefused, update_registration.RegistrationFailure) as error:
             print(f"List question recovery {path}: {error}", file=sys.stderr)
-    for pending in review_submissions.pending_initial_deliveries(status.root, stopping=stopping):
+    retry_submission_deliveries(status, review_path, stopping=stopping, startup=True)
+
+
+def retry_submission_deliveries(status: change_page.DeliveryStatus, review_path: str, *,
+                                stopping: Callable[[], bool] = lambda: False, startup: bool = False) -> None:
+    with status.deferred_delivery_lock:
+        claimed = tuple(status.claimed_messages)
+    if claimed:
+        change_page.recover_review_messages(status, paths=claimed, stopping=stopping)
+    with status.deferred_delivery_lock:
+        paths, status.first_messages = status.first_messages, set()
+        scan = startup or status.retry_first_scan
+        status.retry_first_scan = False
+    if not scan and not paths:
+        return
+
+    def keep_error(path: Path, error: Exception) -> None:
+        status.keep_first_message(path)
+        status.report_delivery_error(path, error)
+
+    try:
+        messages = tuple(review_submissions.pending_initial_deliveries(
+            status.root, stopping=stopping, paths=None if scan else paths, failed=keep_error))
+    except (OSError, ValueError, RuntimeError) as error:
+        with status.deferred_delivery_lock:
+            status.retry_first_scan = True
+        status.report_delivery_error(status.root, error)
+        return
+    for pending in messages:
         if stopping():
             return
         try:
@@ -1448,7 +1482,7 @@ def recover_submission_deliveries(status: change_page.DeliveryStatus, review_pat
                     copy = claim_saved_assignee_copy(deliveries.assignee, status, claims=claims)
                     change_page.deliver(copy, status)
         except Exception as error:
-            print(f"Review first message {pending.address.request_id}: {error}", file=sys.stderr)
+            keep_error(review_submissions.initial_marker(pending.address), error)
 
 
 def save_delivery(page: change_page.ReviewMessagePage | change_page.UserQuestionPage, owner: staff.StaffId,

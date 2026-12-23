@@ -140,6 +140,74 @@ class HoldsTests(unittest.TestCase):
         _ = holds.hold("/review", {}, b"words", 0, request_id=request)
         self.assertEqual(holds.result(request, wait=5), OK)
 
+    def test_fixture_request_can_read_holds_during_a_write(self) -> None:
+        for operation in ("replay", "approval"):
+            fixture = threading.Lock()
+            writing = threading.Event()
+            timeout = threading.Event()
+
+            class FixtureWrite(Holds):
+                @override
+                def _write(self, hold_id: str, saved: send_hold.HoldFile) -> None:
+                    if saved["state"] == "applying" or "approval_since" in saved:
+                        writing.set()
+                        if not fixture.acquire(timeout=5):
+                            timeout.set()
+                            raise OSError("The direct request still owns the fixture lock.")
+                        fixture.release()
+                    super()._write(hold_id, saved)
+
+            with self.subTest(operation=operation):
+                holds = FixtureWrite(self.folder / operation, Replays())
+                self.addCleanup(holds.stop_if_idle)
+                key = holds.hold(page_frame.LIST_PAGE_PATH, {}, b"action=approve-plan", 600)["hold"]
+                saved = holds.open_saves()[key]
+                saved["approval_since"] = time.time()
+                thread = threading.Thread(target=holds.update_approval, args=(key, saved), daemon=True)
+                with fixture:
+                    if operation == "approval":
+                        thread.start()
+                    else:
+                        self.assertTrue(holds.send_now(key))
+                    self.assertTrue(writing.wait(5))
+                    self.assertIn(key, holds.open_saves())
+                self.assertFalse(timeout.is_set())
+                if operation == "approval":
+                    thread.join(5)
+                    self.assertEqual(holds.open_saves()[key].get("approval_since"), saved["approval_since"])
+                else:
+                    self.assertEqual(holds.result(key, wait=5), OK)
+
+    def test_finished_direct_approval_leaves_the_open_saves_before_the_reply(self) -> None:
+        holds = Holds(self.folder, Replays())
+        key = send_hold.new_hold_id()
+        with holds.direct(page_frame.LIST_PAGE_PATH, {}, b"action=approve-plan", key) as action:
+            assert isinstance(action, send_hold.DirectSave)
+            self.assertIn(key, holds.open_saves())
+            _ = action.defer_reply(OK)
+            self.assertNotIn(key, holds.open_saves())
+
+    def test_a_failed_direct_claim_leaves_the_timer_active(self) -> None:
+        class FailedClaim(Holds):
+            failed: bool = False
+
+            @override
+            def _write(self, hold_id: str, saved: send_hold.HoldFile) -> None:
+                if saved["state"] == "applying" and not self.failed:
+                    self.failed = True
+                    raise OSError("The claim failed.")
+                super()._write(hold_id, saved)
+
+        replays = Replays()
+        holds = FailedClaim(self.folder, replays)
+        key = send_hold.new_hold_id()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            with holds.direct("/review", {}, b"words", key) as result:
+                self.assertEqual(result, {"hold": key, "seconds": 0})
+        self.assertIn("The claim failed.", errors.getvalue())
+        self.assertEqual(holds.result(key, wait=5), OK)
+        self.assertEqual(replays.sent, [("/review", {}, b"words")])
+
     def test_a_failed_result_write_keeps_the_result_in_memory_and_the_request_on_disk(self) -> None:
         class FullDisk(Holds):
             @override

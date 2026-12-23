@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 from scripts.accounts import account_colors
 from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, workflow
-from scripts.review_links import unapplied_saves
+from scripts.review_links import receipt_alert, unapplied_saves
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
@@ -5547,7 +5547,10 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         attempted = True
         separate_words = feedback.action in ("action-words", "not-applied", "moved-form", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
-        failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
+        failures = receipt_alert.send_list(delivery.keeper, item.id, feedback.request, recipients, message, key=key,
+                                         root=review_link.review_root(),
+                                         kind=(receipt_alert.ListSendKind.NEXT_STEP if list_records.next_step_go_id(feedback.request)
+                                               else receipt_alert.ListSendKind.FEEDBACK),
                                          confirm=repair or separate_words or feedback.studio_save_notice
                                          or feedback.action == "unpause",
                                          pending_recipients=pending_recipients if feedback.carries_action_words else None)
@@ -5817,7 +5820,9 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     copy_fallback = entry.get("copy_fallback")
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        failures = change_page.send_once(change_page.SENDER, targets, text, key=key,
+        failures = receipt_alert.send_list(keeper, item.id, go_id, targets, text, key=key, root=ledger,
+                                         kind=(receipt_alert.ListSendKind.ANSWER if ask.kind is list_records.AskKind.CHOICE
+                                               else receipt_alert.ListSendKind.GO),
                                          pending_recipients=pending_words if entry.get("feedback") else None)
         unconfirmed.update(failure.recipient for failure in failures
                            if isinstance(failure, change_page.UnconfirmedDelivery)
@@ -7924,7 +7929,7 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  });
  return queue.tail;
 }
-async function readTagResult(response){
+async function readTagResult(response,receipt=false){
  let result=await response.json();
  if(response.status===202 && result.reason) return {held:result.reason};
  if(response.headers?.get('X-Send-Hold')==='held'){
@@ -7932,6 +7937,7 @@ async function readTagResult(response){
   result=await response.json();
  }
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+ if(receipt && result.state==='saved' && result.tags===undefined) return result;
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
   throw new Error('The response has no saved tags.');
  return result;
@@ -7940,33 +7946,35 @@ async function saveListTag(key,edit,draft,undo){
  const [keeper,id]=key.split('/');
  const {action,words,query}=edit;
  const fields=tagRequest(key,keeper,id);
- let request='',result,saved=false;
+ let request='',result,saved=false,message;
  try{
   const signed=fields instanceof Promise ? await fields : fields;
   const {token}=signed;
   request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   const headers={'X-Undo-Request':heldFetch.newId()};
-  result=await readTagResult(await fetch(location.pathname,{method:'POST',body,headers,signal:listRequestSignal()}));
+  result=await readTagResult(await fetch(location.pathname,{method:'POST',body,headers,signal:listRequestSignal()}),true);
   if(result.held){
    if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
    return true;
   }
   saved=true;
  }catch(error){
-  let message=error.message;
-  if(request){
-   const query=new URLSearchParams({'item-state':id,keeper});
-   if(action==='remove-tag'){
-    query.set('tag-removal-request',request);
-    query.set('tag-removal',words);
-   }
-   try{
-    result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
-   }catch{
-    message+=' The current tags could not be read.';
-   }
+  message=error.message;
+ }
+ if(request && !result?.tags){
+  const query=new URLSearchParams({'item-state':id,keeper});
+  if(action==='remove-tag'){
+   query.set('tag-removal-request',request);
+   query.set('tag-removal',words);
   }
+  try{
+   result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
+  }catch{
+   if(!saved) message+=' The current tags could not be read.';
+  }
+ }
+ if(!saved){
   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
   if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
    tagDrafts.set(key,{text:query});
@@ -9216,7 +9224,8 @@ function bindLinkedChange(card,view){
     if(!saved){pendingChangeVerdicts.delete(key);undoAll();}
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
-   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
+   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view,
+    !saved && focus?.dataset.changeVerdict==='works' ? {focusButton:focus,changeKey:key} : undefined),
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),

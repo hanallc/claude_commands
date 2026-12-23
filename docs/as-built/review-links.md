@@ -715,6 +715,7 @@ The POST requires a same-origin Origin header and the current request token.
 A Builds request uses the send hold: the console holds it, returns HTTP 202 and shows Undo on the page.
 The console saves a held request when the hold ends. Undo cancels it before the save.
 The console refuses a held request from any other page with HTTP 400.
+The server checks the token before it stores a request that waits for an earlier save. Clear in For you and Kill use the same check.
 A replay of a held request needs the hold replay proof in place of the request token.
 `console_tune.SETTINGS` registers allowed page and key pairs with the target document, range and step.
 The server validates exact decimal steps from the minimum.
@@ -1931,6 +1932,13 @@ The child has three states.
 2. **Ready.** The child signals readiness and waits for one request. It then reads the current data, writes one page and exits.
 3. **Gone.** The request starts a new child on demand.
 
+Before the ready signal, the child also imports `shutdown_record` for move retries.
+This import loads the staff, unit, build log, build path, Git exclusion and lock modules.
+After the request, the child runs Bash once for each distinct model command, input text and environment.
+The child uses the same result for repeated calls on that page.
+After a complete write, the child flushes stdout and stderr and calls `os._exit(0)` to skip Python cleanup.
+A render or output error follows the normal Python exit path.
+
 The child compares the modification times and sizes of its loaded source files before it reads the page data.
 A changed or unreadable file makes the server use a fresh child within the same deadline.
 The render time excludes the work that the child completed before the request.
@@ -2504,6 +2512,7 @@ Select Undo before the notice fades to add the tag again.
 The same signed List action path uses `the_list.add_tag` and `the_list.remove_tag` to save the record header.
 The List sends tag edits for one item in order and shows the pending count.
 Backspace uses the tag order after the pending edits.
+If a receipt confirms the save but omits the tags, the List reads the current tags without a save error.
 If a save fails, the List reads the item's current tags.
 If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
@@ -3895,7 +3904,7 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - A showrunner shows under its own producer. It also shows under the producer of each of its shown units, with only the units of that producer.
 - A unit shows only when it owns an open item. A unit with no active showrunner stands at the showrunner level.
 - A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
-- The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
+- The chart counts the rows in each person's queue. It sorts people by count, then by name.
 
 Each producer, showrunner, and unit has a Run switch. A press starts `agents pause` or `agents resume` in the background.
 The switch changes at the press. No press disables another switch.
@@ -3907,17 +3916,23 @@ A paused member appears grey. A member paused with its parent has a disabled swi
 
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
 The old queue closes at the press. A failed read opens the old queue again and shows the reason above the chart.
-The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
-It has three parts in this order: Working, Queued and New. An empty part does not show.
+The old model uses `the_list.owner_queue` and `the_list.queue_json` for Working, Queued and New, in that order.
+The new model uses `owner_work.read_many` for the counts and the open queue.
+It counts a Plan by the state of its members across all owners. It excludes Delivered work.
+The new model shows and counts Scheduled rows between Queued and New.
+The right end of each Scheduled row shows the start time or the repeat rule and the next start time.
+The chart hides empty parts. An unreadable order file stops only that owner's queue from opening.
+
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
 - A blue bar runs along the left side of the whole open queue.
 - A Working row shows its ETA. Marks show with the row in its saved queue part.
-- A Queued row shows a grip and its place. Drag the grip, or press Arrow Up or Arrow Down on it, to move the row.
+- In the new model, a Queued Plan follows the other Queued rows. It has no grip or place.
+- Drag a grip or press Arrow Up or Arrow Down on it to move a row among rows with grips.
 - A New row has three buttons: **Bottom of queue**, **Top of queue** and **Start now**.
 - The item number switches to the List view and opens the item.
 
 Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
-`queue-move` puts the item before the item named in the words, or at the end when the words are empty.
+`queue-move` puts the item before the row that the words name. Empty words put it after the last row with a grip.
 With the new model, nate can drag a Queued item to any place in the owner's queue, across List folders.
 Before a drag or **Bottom of queue**, the server appends missing Queued items to the saved order by item number.
 This keeps the order that the page shows until the move.
@@ -5268,6 +5283,7 @@ The page sets the countdown start time to the time it shows the toast. A busy pa
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 The result reads and retry delays share the request timeout from the page or dialog settings.
 A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
+If the server cannot read the page timeout, it waits up to 0.25 s for the result.
 Each pending answer gives the next read a new timeout.
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 The server stores the request immediately. It waits for the Undo time to end before it applies the action.
@@ -5761,6 +5777,48 @@ The admission service commits the move on its loop and replays the reply for a r
 The console returns HTTP 409 with the current order when it detects a conflict.
 
 ## Receipts for held saves
+
+The server stores each save before it runs the handler.
+If a temporary fault interrupts a stored save, these routes return HTTP 202 with `X-Send-Hold: held`.
+
+- The List, Studio List actions and Go
+- Mockups and both New item paths
+- Kill and queue moves on Builds
+- Settings at `/console/tune`
+
+The server supplies an ID when the browser omits it.
+The page follows the hold until it gets the result.
+The server checks the receipt before each retry and completes only the missing steps.
+Review cards keep their direct replies.
+A queue refusal returns HTTP 400. A stale move returns HTTP 409.
+Kill checks the original handle against the current run before it stops the process.
+
+The server scans for interrupted New item messages at startup.
+It keeps each marker path in memory until the claim saves.
+It then keeps the claim path until delivery ends.
+A retry uses the saved claim if the marker has gone.
+The server reports each error for a file once and continues to retry the file.
+
+All senders share the receipt watch for a server root.
+A tracked Review stores its held recipients and time in `review_dispatch`.
+Each other held Review or change message has a separate file for its attempt.
+The watch checks staff receipts without sending the message again.
+A hold leaves the page result and the immediate alerts for failed recipients unchanged.
+Each List send records its successful recipients across retries.
+One Go alert covers all recipients and the next step.
+Recovery saves the next step receipt before it marks the Go as sent.
+
+After `save.receipt_alert_minutes` (60 minutes), the server alerts the item producer once.
+Linked change feedback uses the producer of the linked List item.
+If the producer has no route, the server uses the holder of `unrouted_alert_recipient`.
+The server never sends this alert to nate.
+Before the first try, the server saves the alert key and recipient.
+It uses both for each retry until the sender confirms the alert or the staff receipt arrives.
+
+An open `approve-plan` press uses the same time limit and route.
+The timer starts at the first check while the List accepts work.
+After a List stop, the first such check starts a new hour.
+The hold keeps the alert key across a restart. The server continues to retry the press.
 
 `scripts/review_links/save_receipts.check(path, headers, body, request_id)` reads the stored request and the published records.
 Pass the decoded body bytes and the Undo ID.

@@ -47,7 +47,8 @@ from scripts.production.staff_test_support import fixture_member, production_sta
 from scripts.rebuild import need
 from scripts.review_links import (
     go_ledger, list_question_delivery, for_you_page, new_item_dialog, page_frame, question_record, reply_proofs,
-    record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console, for_you,
+    record_table, review_submissions, studio_cache, answer_sources, change_browser, change_page, console,
+    console_tune, for_you,
     image_store, images, list_page, refusal_answer_index, review_actions, review_events,
     review_later, review_page, review_items, review_save_bug, send_hold, serve, settings_page, studio_page,
     test_review_page,
@@ -2956,6 +2957,38 @@ const until=async(test,message)=>{
             self.assertEqual(store.get(action.key).status, "open")
             self.assertEqual(self.post(for_you_page.CLEAR_PATH, form, origin=origin)[0], 200)
         self.assertEqual(store.get(action.key).status, "done")
+
+    def test_a_waiting_form_with_a_wrong_token_changes_nothing(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
+        origin = f"http://127.0.0.1:{self.port}"
+        action = ActionStore().add(title="Release waits for your Go", command="Go", machine="natedev",
+                                   cwd="/fixture", requested_by="fixture", reason="Only you can give the Go.",
+                                   waits="Release", concerns="console", dedupe_key="release-go")
+        forms = ((for_you_page.CLEAR_PATH, {"card": action.key}, for_you, "clear_card"),
+                 (console_tune.PAGE_PATH, {"page": "aws", "key": "daily_limit", "value": "20"}, console_tune, "save"))
+        for path, fields, module, save in forms:
+            with self.subTest(path=path):
+                entered, finish = threading.Event(), threading.Event()
+
+                def wait_in_save(*_arguments: object, started: threading.Event = entered,
+                                 release: threading.Event = finish) -> None:
+                    started.set()
+                    _ = release.wait(TEST_HANG_GUARD_SECS)
+                    raise ValueError("The first save ended.")
+
+                with (patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
+                      patch.object(module, save, side_effect=wait_in_save) as saved,
+                      ThreadPoolExecutor(max_workers=2) as pool):
+                    try:
+                        first = pool.submit(self.post, path, urlencode({**fields, "token": self.server.new_item_token}),
+                                            origin=origin)
+                        self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
+                        wrong = pool.submit(self.post, path, urlencode({**fields, "token": "invalid"}), origin=origin)
+                        self.assertEqual(wrong.result(timeout=TEST_HANG_GUARD_SECS)[0], 403)
+                    finally:
+                        finish.set()
+                    self.assertEqual(first.result(timeout=TEST_HANG_GUARD_SECS)[0], 400)
+                    saved.assert_called_once()
 
     def test_for_you_review_index_updates_after_a_list_handoff(self) -> None:
         case = self.review_fixture(changes=1)

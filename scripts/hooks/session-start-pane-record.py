@@ -150,6 +150,23 @@ def main() -> None:
     if not codex and isinstance(session_id, str) and session_id:
         staff_start.record_hook_start(session_id, "claude")
     payload = cast(HookInput, cast(object, fields))
+    try:
+        _record_pane(payload, environment, codex)
+    finally:
+        if isinstance(session_id, str) and session_id:
+            try:
+                from scripts.production import session_work
+                context = session_work.text(staff.local_by_current_session(session_id))
+                if context:
+                    print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                             "additionalContext": context}}))
+            except Exception:
+                # A session without a readable staff row has no work context.
+                pass
+
+
+def _record_pane(payload: HookInput, environment: dict[str, str], codex: bool) -> None:
+    session_id = payload.get("session_id")
     pane_id = environment.get("HERDR_PANE_ID", "")
     if environment.get("HERDR_ENV") != "1" or not pane_id:
         return

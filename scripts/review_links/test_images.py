@@ -299,6 +299,46 @@ class ChangeImageTests(ImagesFixture):
                 self.assertTrue(image_store.change_image(self.root, identity))
 
 
+UNKNOWN_IMAGE_REPLY = r"""
+async function checkUnknownReply(form, action, check, resume=false) {
+ const original=window.fetch, field=form.elements.feedback, words=field.value;
+ const copy=document.documentElement.cloneNode(true);
+ let checked=false, request='';
+ try {
+  window.fetch=async(url, options={})=>{
+   if (url===location.pathname && options.method==='POST') {
+    request=new Headers(options.headers).get('X-Undo-Request');
+    return Response.json({reason:'Unknown outcome.'},{status:503});
+   }
+   if (String(url).startsWith(location.pathname) && options.method!=='POST') {
+    const reads=new URL(url,location.href).searchParams.getAll('after-answer');
+    if (action==='question') {
+     check(form.querySelector('[data-image-status]').textContent.startsWith('Not saved: Unknown outcome.'),
+           'The question shows the error.');
+     check(!field.readOnly,'The question allows edits.');
+    } else {
+     check(request && reads.some(value=>value.startsWith(request+'@')), 'The refresh checks the answer ID.');
+     check(field.readOnly && !form.getClientRects().length,'The answer stays hidden and blocks a second send.');
+     check(!form.querySelector('[data-image-status]').textContent.startsWith('Not saved:'),
+           'The page waits for the answer status.');
+    }
+    check(field.value===words, 'The form keeps the draft.');
+    checked=true;
+    if (!resume) return new Promise(()=>{});
+    copy.querySelector('[data-images]').dataset.handledAnswers=request;
+    return new Response('<!doctype html>'+copy.outerHTML+DETAIL_END);
+   }
+   return original(url,options);
+  };
+  form.requestSubmit(form.querySelector('button[value="'+action+'"]'));
+  for(let step=0;step<80 && (!checked || (resume && form.isConnected));step++)
+   await new Promise(resolve=>setTimeout(resolve,25));
+  check(checked && (!resume || !form.isConnected),'The page checks the unknown 503 for '+action+'.');
+ } finally {window.fetch=original;}
+}
+""".replace("DETAIL_END", json.dumps(page_frame.STUDIO_DETAIL_END))
+
+
 class ImagesTests(ImagesFixture):
     def routes_for(self, *recipients: staff.StaffId) -> tuple[list[staff.StaffId], list[str]]:
         """Route an answer for recipients with no staff row; give the routed recipients and the saved recipients."""
@@ -583,7 +623,7 @@ class ImagesTests(ImagesFixture):
         current = images.render(self.status).decode()
         marker = f'data-script-version="{images.SCRIPT_VERSION}"'
         self.assertEqual(current.count(marker), 1)
-        probe = """<script>
+        probe = """<script>""" + UNKNOWN_IMAGE_REPLY + r"""
 (async () => {
  const wait = ms => new Promise(done => setTimeout(done, ms));
  const report = failures => fetch('/results', {method: 'POST', body: JSON.stringify(failures)});
@@ -642,6 +682,8 @@ class ImagesTests(ImagesFixture):
  check(!zoom.open, 'a backdrop click closes the zoom');
  link.click();zoom.dispatchEvent(new Event('cancel', {cancelable:true}));
  check(!zoom.open, 'the native cancel event closes the zoom');
+ list().querySelector('form').elements.feedback.value='Check the outcome.';
+ await checkUnknownReply(list().querySelector('form'),'feedback',check,true);
  const actions = [['approved', ''], ['feedback', 'Too dark.'],
                   ['question', 'Which check passed?'], ['feedback', 'Please retry.']];
  for (const [action, words] of actions) {
@@ -1929,7 +1971,7 @@ window.fetch = async (url, options) => {
   return realFetch(url, options);
 };
 </script>""".replace("FRESH", fresh)
-        probe = r"""<script>
+        probe = r"""<script>""" + UNKNOWN_IMAGE_REPLY + r"""
 (async () => {
  const failures = [], check = (result, text) => { if (!result) failures.push(text); };
  const form = () => document.querySelector('[data-image-form]');
@@ -1944,6 +1986,8 @@ window.fetch = async (url, options) => {
  const words = 'Keep the width.\nUse a darker border.';
  try {
    form().elements.feedback.value = words;
+   await checkUnknownReply(form(),'feedback',check,true);
+   check(form().elements.feedback.value===words,'The status check keeps the words.');
    form().querySelector('[value=feedback]').click();
    await until('The first send starts.', () => release);
    check(!form()?.getClientRects().length, 'The card leaves at the press, before the send is confirmed.');
@@ -2042,7 +2086,7 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
                 + "if (!sessionStorage.getItem('draft-probe')) {"
                 + "sessionStorage.setItem('images.answer-drafts:'+location.pathname, "
                 + json.dumps(json.dumps(drafts)) + ");}</script>").encode()
-        probe = r"""<script>
+        probe = r"""<script>""" + UNKNOWN_IMAGE_REPLY + r"""
 (async () => {
  const [stale,saved] = IDS;
  const failures = [], check = (ok, message) => {if (!ok) failures.push(message);};
@@ -2077,6 +2121,7 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
    location.reload();
  } else {
    check(error()?.startsWith('Not saved: The owner is offline.'), 'The reload restores the error from the failed submission.');
+   await checkUnknownReply(card.querySelector('[value=feedback]').form,'feedback',check);
    await fetch('/results', {method:'POST',body:JSON.stringify([...JSON.parse(phase), ...failures])});
  }
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
@@ -2143,7 +2188,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
         first = self.register("First picture")["id"]
         second = self.register("Second picture")["id"]
         page = images.render(self.status).decode()
-        probe = r"""<script>
+        probe = r"""<script>""" + UNKNOWN_IMAGE_REPLY + r"""
 (async () => {
  const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
  const realFetch = window.fetch.bind(window), posts = [];
@@ -2176,6 +2221,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  check(form('SECOND').querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure 1'),
        'The second card keeps its error.');
  check(form('FIRST').elements.feedback.value === 'Keep the title.', 'The first card keeps its draft.');
+ await checkUnknownReply(form('FIRST'),'feedback',check);
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
 </script>""".replace("FIRST", first).replace("SECOND", second).replace("FRESH", json.dumps(page).replace("<", r"\u003c"))
@@ -2186,7 +2232,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
         # List 3134: each console page action is async (docs/console_pages.md).
         identities = [self.register(f"Picture {action}")["id"] for action in ("approved", "feedback", "question")]
         page = images.render(self.status).decode()
-        probe = r"""<script>
+        probe = r"""<script>""" + UNKNOWN_IMAGE_REPLY + r"""
 (async () => {
  const failures = [], check = (ok, message) => { if (!ok) failures.push(message); };
  const realFetch = window.fetch.bind(window), posts = [];
@@ -2214,6 +2260,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    check(form(id).querySelector('[data-image-status]').textContent.startsWith('Not saved: Fixture failure'),
          'The ' + action + ' card shows the failure.');
  }
+ for (const [action,id] of Object.entries(IDS)) await checkUnknownReply(form(id),action,check);
  await realFetch('/results', {method:'POST',body:JSON.stringify(failures)});
 })().catch(error => fetch('/results', {method:'POST',body:JSON.stringify([String(error)])}));
 </script>""".replace("IDS", json.dumps(dict(zip(("approved", "feedback", "question"), identities)))).replace(
@@ -6473,16 +6520,37 @@ async function pasteImage(id, png, scenario) {
         self.assertNotIn(b'value="retry"', self.http("GET", images.PAGE_PATH)[2])
 
     def test_image_answer_refuses_a_failed_list_save(self) -> None:
-        _, _, item = self.list_item()
+        keeper, _, item = self.list_item()
         record = images.register(self.shot, "Check", self.owner_id(), "Phase check", list_item=item.id)
         token = images.request_token(images.console_token(self.root), record["id"])
         body = urlencode({"image": record["id"], "token": token, "feedback": "Too dark.", "action": "feedback"})
-        with patch.object(the_list, "save_image_answer", side_effect=OSError("disk unavailable")):
+        wait_for_delivery = self.watch_deliveries(record["id"])
+        failures: list[tuple[int, str]] = []
+        report = serve.ReviewLinksHandler.browser_failure
+
+        def capture(handler: serve.ReviewLinksHandler, status: int, reason: str, error: Exception) -> None:
+            failures.append((status, reason))
+            report(handler, status, reason, error)
+
+        with (patch.object(serve.ReviewLinksHandler, "browser_failure", capture),
+              patch.object(send_hold, "result_wait", return_value=0),
+              patch.object(the_list, "save_image_answer", side_effect=OSError("disk unavailable"))):
             status, _, answer = self.http("POST", images.PAGE_PATH, body)
-        self.assertEqual(status, 503)
-        self.assertIn(f"Could not save the answer on {item.id}", answer.decode())
-        self.assertNotIn("the owner did not get", answer.decode())
-        self.assertEqual(self.sent, [])
+            self.assertEqual(status, 202, answer)
+            self.assertEqual(self.sent, [])
+        code, reason = failures[0]
+        self.assertEqual(code, 503)
+        self.assertIn(f"Could not save the answer on {item.id}", reason)
+        self.assertNotIn("the owner did not get", reason)
+        key = cast(dict[str, str], json.loads(answer))["hold"]
+        assert self.holds is not None
+        result = self.holds.result(key, wait=TEST_HANG_GUARD_SECS)
+        assert isinstance(result, send_hold.HeldResponse), result
+        self.assertEqual(result.status, 200, result.body)
+        wait_for_delivery(record["id"])
+        saved = list_records.load(keeper.id, item.id)
+        self.assertEqual(sum(isinstance(entry.what, str) and "Too dark." in entry.what for entry in saved.log), 1)
+        self.assertEqual(len(self.sent), 2)
 
     def test_a_removed_legacy_picture_sends_owner_feedback_without_a_list_write(self) -> None:
         keeper, _producer, item = self.list_item()

@@ -878,6 +878,12 @@ class AwaitingInstruction(StrEnum):
 
 
 @dataclass(frozen=True)
+class AwaitingArrival:
+    """The sender holds the instruction. The producer hears of it at the report time."""
+    report_at: datetime
+
+
+@dataclass(frozen=True)
 class AwaitingConfirmation:
     deadline: datetime
 
@@ -888,18 +894,24 @@ class RunResult(StrEnum):
     MANUALLY_SETTLED = "manually settled"
 
 
-RunConfirmation = AwaitingInstruction | AwaitingConfirmation | RunResult
+RunConfirmation = AwaitingInstruction | AwaitingArrival | AwaitingConfirmation | RunResult
 
 
 class RunNotice(StrEnum):
     OWNER_START = "owner start"
     PRODUCER_START = "producer start"
+    PRODUCER_HELD = "producer held"
     PRODUCER_TIMEOUT = "producer timeout"
     # Only older records hold this phone push; the List never sends it.
     USER_TIMEOUT = "user timeout"
 
 
 START_NOTICES = (RunNotice.OWNER_START, RunNotice.PRODUCER_START)
+
+
+def run_start_notices(owner: staff.StaffId, producer: staff.StaffId) -> tuple[RunNotice, ...]:
+    """One person who is the owner and the producer gets the instruction only."""
+    return (RunNotice.OWNER_START,) if owner == producer else START_NOTICES
 
 
 TIMEOUT_NOTICES = (RunNotice.PRODUCER_TIMEOUT,)
@@ -911,6 +923,7 @@ _OLDER_TIMEOUT_NOTICES = (RunNotice.USER_TIMEOUT, RunNotice.PRODUCER_TIMEOUT)
 class NoticeState(StrEnum):
     READY = "ready"
     SENDING = "sending"
+    HELD = "held"
     ACCEPTED = "accepted"
     UNCERTAIN = "uncertain"
 
@@ -921,7 +934,7 @@ class ScheduledNotice:
     state: NoticeState = NoticeState.READY
 
     def needs_check(self) -> bool:
-        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING)
+        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING, NoticeState.HELD)
 
 
 @dataclass(frozen=True)
@@ -935,6 +948,12 @@ class RunDelivery:
     confirmation: RunConfirmation
     notices: tuple[ScheduledNotice, ...]
 
+    def end_hold(self, state: NoticeState = NoticeState.ACCEPTED) -> RunDelivery:
+        """Settle the held instruction and drop a held message that the producer did not get yet."""
+        return replace(self, notices=tuple(
+            replace(notice, state=state) if notice.kind is RunNotice.OWNER_START else notice for notice in self.notices
+            if notice != ScheduledNotice(RunNotice.PRODUCER_HELD)))
+
     def log_text(self) -> str:
         due = schedule_time_text(self.run.start)
         match self.confirmation:
@@ -946,6 +965,8 @@ class RunDelivery:
                 status = "Settled by a manual state change."
             case AwaitingInstruction.OWNER:
                 status = "Sending the instruction."
+            case AwaitingArrival():
+                status = "Instruction held. Not delivered yet."
             case AwaitingConfirmation():
                 owner = next(notice for notice in self.notices if notice.kind is RunNotice.OWNER_START)
                 status = ("Instruction sent. Waiting for confirmation." if owner.state is NoticeState.ACCEPTED
@@ -1646,6 +1667,8 @@ def read_run_delivery(raw: object) -> RunDelivery:
         name = field_text(fields["confirmation"], "confirmation")
         if name == "waiting for confirmation":
             confirmation: RunConfirmation = AwaitingConfirmation(required_time(confirm_by))
+        elif name == "waiting for arrival":
+            confirmation = AwaitingArrival(required_time(confirm_by))
         else:
             if confirm_by:
                 raise ListError("unexpected scheduled run confirmation deadline")
@@ -2249,9 +2272,14 @@ def validate_item(item: ListItem) -> None:
         confirmation = delivery.confirmation
         if isinstance(confirmation, AwaitingConfirmation):
             validate_time(confirmation.deadline)
+        if isinstance(confirmation, AwaitingArrival):
+            validate_time(confirmation.report_at)
         timeouts = (TIMEOUT_NOTICES, _OLDER_TIMEOUT_NOTICES) if confirmation is RunResult.NOT_CONFIRMED else ((),)
         kinds = {notice.kind for notice in delivery.notices}
-        if (len(delivery.notices) != len(kinds) or kinds not in [{*START_NOTICES, *timeout} for timeout in timeouts]
+        # An older run of one person has both start notices.
+        starts = (START_NOTICES, run_start_notices(delivery.owner, delivery.producer))
+        if (len(delivery.notices) != len(kinds)
+                or kinds - {RunNotice.PRODUCER_HELD} not in [{*start, *timeout} for start in starts for timeout in timeouts]
                 or not re.fullmatch("[a-f0-9]{32}", delivery.key)
                 or delivery.key in seen_runs or delivery.log_index in seen_logs
                 or not 0 <= delivery.log_index < len(item.log)
@@ -2259,7 +2287,9 @@ def validate_item(item: ListItem) -> None:
             raise ListError("invalid scheduled run delivery or log reference")
         owner = next(notice for notice in delivery.notices if notice.kind is RunNotice.OWNER_START)
         if (confirmation is AwaitingInstruction.OWNER and not owner.needs_check()
-                or isinstance(confirmation, AwaitingConfirmation) and owner.needs_check()):
+                or isinstance(confirmation, AwaitingConfirmation) and owner.needs_check()
+                or isinstance(confirmation, AwaitingArrival) != (owner.state is NoticeState.HELD)
+                or confirmation is AwaitingInstruction.OWNER and RunNotice.PRODUCER_HELD in kinds):
             raise ListError("invalid owner instruction state for confirmation")
         seen_runs.add(delivery.key)
         seen_logs.add(delivery.log_index)
@@ -2362,7 +2392,9 @@ def item_type(item: ListItem | ListSummary) -> ItemType | NoItemType:
     return kind
 
 
-def is_question_type(item: ListItem) -> bool:
+def is_question_type(item: ListItem | ListSummary) -> bool:
+    if isinstance(item, ListSummary):
+        return item.is_question
     return (item_type(item) is ItemType.QUESTION
             or not work_type(item) and item.keyless_question_kind is not NoQuestionItem.ORDINARY)
 
@@ -3450,6 +3482,10 @@ class ListSummary:
     # True only if the item names a Plan and reached Delivered at least once.
     delivered_in_plan: bool
     plan_approved: bool
+    design: Design | NoDesign
+    not_before: Timestamp
+    is_question: bool
+    tags: tuple[Tag, ...]
 
     @property
     def id(self) -> str:

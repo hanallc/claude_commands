@@ -285,14 +285,15 @@ def row_html(row: Row, configs: registry.Configs, record: staff.StaffSnapshot | 
     program = html.escape(alert.program).replace("/", "/<wbr>")
     starts = registry.row_text(alert.starts, configs)
     goes_to, receiver = _receivers_html(alert, configs, record)
+    clears = registry.row_text(alert.clears, configs)
     sort = {"num": str(alert.number), "name": alert.name, "start": starts,
-            "value": row.threshold, "to": goes_to, "rep": row.repeats, "clear": alert.clears, "prog": alert.program}
+            "value": row.threshold, "to": goes_to, "rep": row.repeats, "clear": clears, "prog": alert.program}
     keys = "".join(f' data-sort-{key}="{html.escape(value.casefold(), quote=True)}"' for key, value in sort.items())
     return ((f'<tr id="alert-{alert.number}" data-state="{row.state.value}"{keys}>'
             f'<td class="dotcell"><i class="dot {row.state.value}"></i></td><td class="num">{alert.number}</td>'
             f'<td class="name">{opener}</td><td>{html.escape(starts)}</td>'
             f'<td class="value">{_value(row)}</td><td>{receiver}</td>'
-            f'<td>{html.escape(row.repeats)}</td><td>{html.escape(alert.clears)}</td>'
+            f'<td>{html.escape(row.repeats)}</td><td>{html.escape(clears)}</td>'
              f'<td class="program">{program}</td><td class="toggle">{_switch(row)}</td></tr>') + detail(row))
 
 
