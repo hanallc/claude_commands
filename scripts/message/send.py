@@ -1288,6 +1288,14 @@ class DirectorBatchLockBusy(Result):
     """The saved group needs another release attempt."""
 
 
+class DirectorReceiptBusy(review_hold.MessageStateBusy):
+    """The relay accepted the group before the message lock became busy."""
+
+    def __init__(self, key: str, error: review_hold.MessageStateBusy) -> None:
+        super().__init__(str(error))
+        self.key = key
+
+
 class BatchMessageStateBusy(DirectorBatchLockBusy):
     """The worker can retry after it takes the shared message lock."""
 
@@ -7609,7 +7617,12 @@ def relay(message: Message, timeout: float) -> Result:
     if isinstance(result, CheckedRelayAcceptance):
         _save_transport_proof(message.acceptance, "accepted")
     if isinstance(result, CheckedRelayAcceptance) and isinstance(message.direct_relay_claim, DirectRelayClaim):
-        record_once(message.direct_relay_claim.key)
+        try:
+            record_once(message.direct_relay_claim.key)
+        except review_hold.MessageStateBusy as error:
+            if attempt.director_group:
+                raise DirectorReceiptBusy(message.direct_relay_claim.key, error) from error
+            raise
     if not mac_token_relay:
         try:
             raw = STATE / "relay" / f"{file_name(message.to)}.jsonl"
@@ -11618,6 +11631,11 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
     except (staff.StaffUnreadable, DirectorBatchQueueUnreadable, review_hold.DirectorBatchScanIncomplete) as error:
         return Result("retry", str(error))
     except review_hold.DirectorReleaseLockBusy as error:
+        if isinstance(error, DirectorReceiptBusy):
+            # The conversation locks are free. Save acceptance before the next reservation check.
+            with review_hold.try_director_release_locks(wait_for_message_state=wait_for_message_state and not stopped):
+                with suppress(review_hold.MessageStateBusy):
+                    record_once(error.key)
         with review_hold.try_director_release_locks():
             report_overdue_messages(review_hold.BatchRecipientKey.director(session))
         return busy_release(error)
@@ -15277,7 +15295,12 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
                     review_hold.batch_event(STATE, batch_key, "relay", delivered_message.to, entry_id=entry_id)
                 _finish_urgent_delivery(urgent_producer, conversation_lock)
                 receipt = relay_recovery_receipt(delivered_message, options, relayed, relay_started)
-                completed = complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed, receipt=receipt)
+                try:
+                    completed = complete_postmaster_fallback(postmaster_identity, stable, entry_id, started, relayed, receipt=receipt)
+                except review_hold.MessageStateBusy as error:
+                    if options.director_release and relayed.outcome == "sent" and postmaster_identity.key:
+                        raise DirectorReceiptBusy(postmaster_identity.key, error) from error
+                    raise
                 if isinstance(completed, RelayTriesExhausted):
                     claim_result = completed
                     return ExhaustedRelayDelivery("failed", completed.reason)
