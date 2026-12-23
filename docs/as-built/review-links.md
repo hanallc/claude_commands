@@ -4590,7 +4590,7 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   A refresh keeps the video, its size and its playback state for the same card and file.
   A failed request pauses the video and keeps its place. **Play** loads the video again.
   If the first load fails or the file is missing, the next refresh loads the video again.
-  The error text shows for a missing file or a file that the browser cannot play. A refresh does not load this file again.
+  The error text shows for a missing file or a file that the browser cannot play. A refresh does not load a file again that the browser cannot play.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
 - A sequence shows a workflow as two or more images in order. Give one `--name` for each `--image`, in the same order.

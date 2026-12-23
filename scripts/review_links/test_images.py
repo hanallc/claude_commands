@@ -4118,10 +4118,13 @@ class ImagesServerTests(ImagesFixture):
    probe.answer = () => { window.fetch = original; resolve(new Response(null, {status:206})); };
  });
  button.click();
+ button.click();
+ const stopped = video.paused && !video.starting;
+ button.click();
  await failed;
  await refresh();
- return document.querySelector('video') === video;
-})()"""), True)
+ return [stopped, document.querySelector('video') === video];
+})()"""), [True, True])
         block()
         self.assertEqual(run("""(async () => {
  const {video, once, answer} = probe;

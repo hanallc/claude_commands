@@ -2300,7 +2300,7 @@ function bindVideo(player) {
   if (video.error) videoFailed(video);
   update();
   button.onclick = () => {
-    if (!video.paused) return video.pause();
+    if (!video.paused) return stopVideo(video);
     if (video.ended) video.currentTime = 0;
     video.reloadedAt = undefined;
     // A failed load pauses the video. This keeps the Play press until the video plays or stops.
@@ -2435,7 +2435,8 @@ async function submit(event) {
   saveDrafts();
   const card = form.closest('article');
   const hold = holdCard(card, hidden => {
-    if (hidden) card.querySelector('video')?.pause();
+    const video = card.querySelector('video');
+    if (hidden && video) stopVideo(video);
     apply();
   });
   const submitted = form.closest('[data-image-draft]');
