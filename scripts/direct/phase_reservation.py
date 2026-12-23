@@ -609,6 +609,12 @@ def read_state(phase_dir: Path) -> dict[str, object]:
         return {}
 
 
+def recorded_reservation(phase_dir: Path) -> str:
+    """The reservation that the phase record names. The text is empty when no record can be read."""
+    nested = (_object(value) for value in read_state(phase_dir).values())
+    return next((name for fields in nested if (name := _string(fields.get("reservation_id")))), "")
+
+
 def _state_phase(state: dict[str, object]) -> str:
     """The phase a state of any kind names."""
     nested = (_object(value) for value in state.values())
