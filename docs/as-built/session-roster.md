@@ -396,9 +396,11 @@ It keeps the sender stamp, shown sender, message order and newest keyed copy.
 
 `scripts/hooks/codex-queue-drain.py` calls the same reader for Codex `SessionStart` and every `PostToolUse` event.
 The adapter uses the payload's `session_id`, so an inherited parent thread id cannot select the parent's queue.
-It prints `hookSpecificOutput.additionalContext` and flushes stdout while it holds the queue lock.
-It removes the selected rows only after that flush succeeds. A write or flush error leaves the rows for a retry.
-An unreadable queue stays in place. This rule also applies to Claude `pending`.
+The reader releases the queue and pause locks before the hook prints `hookSpecificOutput.additionalContext` and flushes stdout.
+After a successful flush, the reader takes the queue lock again and confirms each director result.
+It removes the delivered copies and preserves new arrivals and unread worker results.
+A write or flush error leaves the rows for a retry. An unreadable queue stays in place.
+Claude `pending` uses the same rules. A direct Python call without output confirms the results before it returns the text.
 Concurrent hook calls consume the selected rows once. An empty queue produces no hook output.
 A process exit after the flush and before removal can cause repeated output on retry.
 
@@ -987,7 +989,9 @@ Release recalculates the priority of a kept decision.
 - A director notice leaves the worker copy in the queue. A resume checks the staff ID, run ID and pass ID before delivery.
 - When the pass ends or changes, cleanup requires director acceptance. A failed handoff or unknown ownership keeps the result.
 - After a resume, the timer retries the retained result for one more period. Cancellation before submission does not confirm delivery.
-- At the deadline, the sender retries the handoff with the same receipt unless the director already accepted the result.
+- Before a retry, the sender checks the director transcript for the earlier handoff. A matching receipt confirms delivery.
+- The director queue owns the retry while it holds the result. Director acceptance cancels a pending duty notice.
+- A new Codex handoff uses the director staff queue. The sender also checks older thread queues for the same source and director.
 - At the deadline, the log records an accepted director handoff as `kept`. Only worker delivery confirms the result for the worker.
 - `pushover.py` exit 2 also means usage or missing keys; only the `refused before sending:` stderr marker marks a refusal. A caller with no keys and no action flag gets the action refusal, not `keys missing`.
 - Every roster problem on stderr carries `could not read: `, so a machine not reached reads `could not read: <host>: not reached: <why>` (exit 1). In a sandbox this usually means rerun outside it, or use `--here`.
