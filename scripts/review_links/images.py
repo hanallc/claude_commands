@@ -1747,15 +1747,17 @@ class FeedbackRetry:
 
 def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
                     maintenance: image_store.AnswerMaintenance | None = None, *,
-                    stopping: Callable[[], bool] = lambda: False) -> None:
-    """Send saved feedback through the same delivery path as a form."""
+                    stopping: Callable[[], bool] = lambda: False) -> bool:
+    """Send saved feedback through the same delivery path as a form. Return False while work is left."""
     directory = images_root(root)
-    if stopping() or not directory.is_dir():
-        return
+    if stopping():
+        return False
+    if not directory.is_dir():
+        return True
     scan = (maintenance if maintenance is not None else image_store.AnswerMaintenance()).refresh(
         directory, stopping=stopping)
     if stopping():
-        return
+        return False
     attempts = {(identity, key) for identity, keys in scan.retry_keys.items() for key in keys}
     alerts = {(path.name, "alert"): path for path in directory.glob(".review-link-image-receipt-*.alert")}
     attempts.update(alerts)
@@ -1764,7 +1766,7 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
             del retries[address]
     for identity, key in sorted(attempts):
         if stopping():
-            return
+            return False
         address = (identity, key)
         previous = retries.get(address)
         if previous is not None and monotonic() < previous.due:
@@ -1785,6 +1787,7 @@ def recover_answers(root: Path, retries: dict[tuple[str, str], FeedbackRetry],
         delay = (MOCKUPS_RECOVERY_INITIAL_SECONDS if previous is None
                  else min(MOCKUPS_RECOVERY_MAX_SECONDS, previous.delay * 2))
         retries[address] = FeedbackRetry(monotonic() + delay, delay)
+    return scan.complete and not retries
 
 
 # The group index is as wide as its cells need above 900px, so no name or time wraps.
