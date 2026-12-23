@@ -3229,6 +3229,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 fields.get("token", [""])[0].encode(), change_browser.row_token(browser, key).encode())
             if moved and self.moved_action(key, fields, self.moved_request(body)):
                 return
+            token = change_page.studio_request.set(self.moved_request(body) if review_items.moved_change(key) else "")
             try:
                 with change_page.file_change_actions(review_actions.file_change_work):
                     delivery, answer = change_browser.submit(browser, body, server.delivery_status,
@@ -3240,6 +3241,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     raise
                 _ = self.moved_action(key, fields, self.moved_request(body), message_only=True)
                 return
+            finally:
+                change_page.studio_request.reset(token)
         except review_items.ReviewRecordChanged as error:
             self.browser_failure(409, str(error), error)
             return

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import redirect_stdout
 from contextvars import Context
 from dataclasses import replace
 from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from typing import cast, override
 from unittest.mock import patch
@@ -670,8 +672,11 @@ class ItemWrites(ListPageFixture):
     def test_aliases(self) -> None:
         native = self.native()
         before = self.saved()
-        _ = review.join_lists("sdlc", "builds")
-        _ = review.rename_list("sdlc", "builds", lambda: None)
+        self.assertEqual(review.join_lists("sdlc", "builds"), ["Changes are on the List now, so join-lists wrote nothing."])
+        self.assertEqual(run("backfill-items"), (0, "Changes are on the List now, so backfill-items wrote nothing.\n", ""))
+        with redirect_stdout(StringIO()) as output:
+            _ = review.rename_list("sdlc", "builds", lambda: None)
+        self.assertEqual(output.getvalue(), "Changes are on the List now, so the rename changed no change list.\n")
         self.assertEqual(self.saved(), before)
         for key in (KEY, native):
             self.assertEqual(item_changes.path_for(self.path.parent, key), self.path)

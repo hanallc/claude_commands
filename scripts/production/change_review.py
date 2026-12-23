@@ -1806,12 +1806,16 @@ def _join_paths(folder: Path, old: str, new: str) -> tuple[Path, Path]:
     return folder / f"{PREFIX}{old}.md", folder / f"{PREFIX}{new}.md"
 
 
+CHANGES_ON_LIST = "Changes are on the List now"
+
+
 @admitted
 @item_changes.session
 def rename_list(old: str, new: str, rename: Callable[[], Result]) -> Result:
     """Carry a showrunner's list in the same operation as its staff rename."""
     if item_changes.moved():
         # The original list name identifies the delivery files for retries.
+        print(f"{CHANGES_ON_LIST}, so the rename changed no change list.")
         return rename()
     folder = change_routing.lists_directory_if_configured()
     if folder is None or not folder.is_dir():
@@ -1830,7 +1834,7 @@ def rename_list(old: str, new: str, rename: Callable[[], Result]) -> Result:
 def join_lists(old: str, new: str, *, dry_run: bool = False) -> list[str]:
     source, destination = _join_paths(lists_directory(), old, new)
     if item_changes.moved():
-        return [f"keep {key} -> {key}" for key in item_changes.index().entries.get(source.name, {})]
+        return [f"{CHANGES_ON_LIST}, so join-lists wrote nothing."]
     root = change_routing.review_root()
     if dry_run:
         joined, updates, report = _join_list_changes(source, destination, root, backup=True)
@@ -8134,6 +8138,7 @@ def _rank_option(options: CommandLine, destination: Path) -> str:
 
 def _run_backfill_items(options: CommandLine) -> None:
     if item_changes.moved():
+        print(f"{CHANGES_ON_LIST}, so backfill-items wrote nothing.")
         return
     selected = [Path(options.list).expanduser().absolute()] if options.list else []
     folder = selected[0].parent if selected and not (options.backup or options.restore) else lists_directory()

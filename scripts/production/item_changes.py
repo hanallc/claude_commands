@@ -260,6 +260,18 @@ def session[**P, R](function: Callable[P, R]) -> Callable[P, R]:
     return run
 
 
+@contextmanager
+def stored_rows() -> Generator[None]:
+    """Read the change tables as they were at the move."""
+    request = _Request()
+    request.moved = False
+    token = _current.set(request)
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
 def moved() -> bool:
     return (_current.get() or _Request()).moved
 

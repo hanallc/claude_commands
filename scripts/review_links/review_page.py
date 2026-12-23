@@ -6,7 +6,7 @@ import hashlib
 import gzip
 import threading
 import logging
-from contextlib import AbstractContextManager, ExitStack, nullcontext, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 import json
 import re
@@ -14,7 +14,7 @@ import secrets
 import time
 from datetime import datetime
 from enum import Enum
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from functools import cache, cached_property, partial
 from importlib import import_module
 from itertools import chain
@@ -32,7 +32,7 @@ from scripts.production import list_records
 from scripts.lib import conf
 from scripts.for_you.action import ActionStore, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_review, change_routing, item_changes, investigation, proposal_issue, proposals_table
+from scripts.production import change_move, change_review, change_routing, item_changes, investigation, proposal_issue, proposals_table
 from scripts.production import delivery_state, list_exchange, producer_map, record_store, staff, the_list, update_registration
 from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
@@ -3933,6 +3933,27 @@ def saved_change_feedback(status: change_page.DeliveryStatus, key: str, words: s
     return confirmed
 
 
+@contextmanager
+def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.StaffSnapshot, *,
+                  include_filed: bool = False) -> Generator[ReviewItem]:
+    """Check a form from before the move against its old row. The item must still hold only what the move wrote."""
+    if not review_items.moved_change(item.key) or revision.startswith(MOVED_CHANGE_REVISION):
+        yield item
+        return
+    index = item_changes.index()
+    holder = index.items[index.holders[item.key]].item
+    with item_changes.stored_rows():
+        old = read_linked_changes(root, {item.key}, members, zone=user_zone()).get(item.key)
+        try:
+            same = old is not None and change_move.missing(holder, change_move.read(
+                item.key, review_items.source_path(old), holder, members)) is change_move.HistoryPresent.MATCH
+        except list_records.ListError:
+            same = False
+        if old is None or not same:
+            raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED)
+        yield review_items.read_current(root, old, members, include_filed=include_filed)
+
+
 @item_changes.session
 def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields: dict[str, list[str]],
                          status: change_page.DeliveryStatus) -> ReviewActionSave:
@@ -3947,18 +3968,19 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
     def validate() -> ReviewItem:
         current_members = staff.snapshot()
         item = review_items.read_current(root, retained, current_members, include_filed=True)
-        current_target = review_actions.read_linked_change_target(address, item)
-        if revision != linked_change_revision(item, current_target):
-            raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
-        if outcome not in linked_change_actions(item):
-            raise question_record.AnswerRefused('Choose an action on this change.')
-        if outcome == 'not works':
-            review_actions.require_linked_fault_target(current_target)
-        if 'receiver' in fields:
-            receivers = linked_change_receivers(item, current_members, current_target)
-            receiver = change_browser.action_receiver(receivers, outcome, words)
-            if fields['receiver'][0] != change_browser.receiver_field(receiver):
-                raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
+        with opened_change(root, item, revision, current_members, include_filed=True) as shown:
+            current_target = review_actions.read_linked_change_target(address, shown)
+            if revision != linked_change_revision(shown, current_target):
+                raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
+            if outcome not in linked_change_actions(shown):
+                raise question_record.AnswerRefused('Choose an action on this change.')
+            if outcome == 'not works':
+                review_actions.require_linked_fault_target(current_target)
+            if 'receiver' in fields:
+                receivers = linked_change_receivers(shown, current_members, current_target)
+                receiver = change_browser.action_receiver(receivers, outcome, words)
+                if fields['receiver'][0] != change_browser.receiver_field(receiver):
+                    raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
         return item
 
     if outcome == 'feedback':
@@ -4077,7 +4099,8 @@ def save_snapshot_action(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
     def validate() -> ReviewItem:
         members = staff.snapshot()
         current = review_items.read_current(root, retained, members)
-        _ = validate_revision(current, members)
+        with opened_change(root, current, revision, members) as shown:
+            _ = validate_revision(shown, members)
         return current
 
     if (isinstance(retained.source, review_items.QuestionSource) and retained.type == ReviewType.QUESTION

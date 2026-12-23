@@ -140,8 +140,7 @@ def decide(root: Path, path: str, fields: dict[str, str], key: str, request: str
         row = index.items[index.holders[key]]
     else:
         row = moved_saves.destination(key)
-    ordinary = bool(change_path and path in serve.CARD_SAVE_PATHS
-                    and fields.get("revision", "").startswith(review_page.MOVED_CHANGE_REVISION))
+    ordinary = change_path is not None
     prior: Receipt = NotDone()
     if path == for_you_page.CLEAR_PATH:
         owner, filename, episode = for_you.refusal_close_parts(fields["card"])
