@@ -361,9 +361,9 @@ def shown_in_running_table(row: Mapping[str, object]) -> bool:
     )
 
 
-def page_document(interval_seconds: float) -> str:
+def page_document(interval_seconds: float, *, template: str | None = None) -> str:
     """Fill the Builds page template: the frame, the section buttons and dialogs, and the refresh interval."""
-    source = console_theme.with_theme(PAGE_SOURCE.read_text(encoding="utf-8"))
+    source = console_theme.with_theme(PAGE_SOURCE.read_text(encoding="utf-8") if template is None else template)
     actions = "".join(_page_action_button(section.action, section.icon, section.label, section.dialog_id)
                       for section in _PAGE_SECTIONS)
     # console_dialog adds the shared dialog style and script to each dialog; the page needs them once.
