@@ -1687,6 +1687,30 @@ class LaunchSettingsTests(unittest.TestCase):
                         _ = write_registry(self.path, {"roles": {role: profile}, "service_tiers": tiers})
                         self.assertEqual(tuple(self.settings(section, task)), self.shell_settings(section, task))
 
+    def test_resolver_shares_only_identical_inputs_for_one_scope(self) -> None:
+        from scripts.lib import models_registry
+
+        calls = self.root / "calls"
+        startup = self.root / "startup"
+        _ = startup.write_text('if [[ $0 == launch-settings ]]; then echo run >> "$CONF_DIR/calls"; fi\n')
+        _ = write_registry(self.path, {"roles": {"worker.implement": "codex:gpt-test:high",
+                                                 "worker.review": "claude:opus:high"}})
+        with patch.dict(os.environ, {"BASH_ENV": str(startup), "MODELS_CONFIG_FILE": str(self.path)}):
+            with models_registry.share_resolver_results():
+                first = self.settings("direct", "impl")
+                self.assertEqual(self.settings("direct", "impl"), first)
+                self.assertEqual(calls.read_text().splitlines(), ["run"])
+                self.assertNotEqual(self.settings("direct", "review"), first)
+                self.assertEqual(len(calls.read_text().splitlines()), 2)
+                for _attempt in range(2):
+                    with self.assertRaises(ValueError):
+                        models_registry.check_agent_value(self.path, "test", "codex", "unknown:bad")
+                self.assertEqual(len(calls.read_text().splitlines()), 3)
+            self.assertEqual(self.settings("direct", "impl"), first)
+            _ = write_registry(self.path, {"roles": {"worker.implement": "claude:sonnet:max"}})
+            self.assertEqual(self.settings("direct", "impl").model, "sonnet")
+            self.assertEqual(len(calls.read_text().splitlines()), 5)
+
     def test_registry_changes_affect_the_next_launch(self) -> None:
         from scripts.lib import models_registry
 
