@@ -458,6 +458,8 @@ class CodexHookInstallerTests(unittest.TestCase):
             "FN_LENGTH_HOOK_STATE": str(self.root / "fn-state"),
             "STUB_STATE": str(self.state_file),
             "PATH": str(bin_dir),
+            # The prompt steps start this command detached. A test home has no reader of its activity.
+            "AUTO_SILENCE_COMMAND": "true",
         }
         copies_config = self.root / "fixture-config/copies.conf"
         copies_config.parent.mkdir()

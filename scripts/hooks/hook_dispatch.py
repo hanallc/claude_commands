@@ -642,6 +642,7 @@ def live_director(payload: str) -> bool:
 
 def codex_role_prompt(fields: dict[str, object]) -> None:
     from scripts.hooks import conversation_pause as pause
+    from scripts.hooks import prompt_steps
     from scripts.production import staff
 
     session, prompt = fields.get("session_id"), fields.get("prompt")
@@ -651,30 +652,27 @@ def codex_role_prompt(fields: dict[str, object]) -> None:
     row = director_row(session)
     if row is None:
         return
-    if isinstance(row.paused, staff.Paused):
-        reply = pause.ContextOnly(pause.DIRECTOR_HOLD_CONTEXT)
-    else:
-        source = pause.prompt_source(prompt, pause.scheduled_senders, lambda: pause.read_scheduled_prompts(session))
-        if source is pause.PromptSource.TYPED and prompt.partition("\n")[2].startswith("Sender native id: "):
-            source = pause.PromptSource.PEER
-        if isinstance(row.run, staff.OpenRun):
-            from scripts.direct.progress_history import finish_turn_wait
+    source = pause.prompt_source(prompt, pause.scheduled_senders, lambda: pause.read_scheduled_prompts(session))
+    if source is pause.PromptSource.TYPED and prompt.partition("\n")[2].startswith("Sender native id: "):
+        source = pause.PromptSource.PEER
+    transcript = fields.get("transcript_path")
+    submitted = prompt_steps.SubmittedPrompt(session, prompt, source, transcript if isinstance(transcript, str) else "")
+    prompt_steps.record_arrival(submitted)
+    record, now = staff.StaffSnapshot((row,)), pause.now_epoch()
+    paused = isinstance(row.paused, staff.Paused)
+    if not paused and isinstance(row.run, staff.OpenRun):
+        from scripts.direct.progress_history import finish_turn_wait
 
-            finish_turn_wait(row.run.path, session, source=source.name, prompt=prompt)
-        reply = pause.message_arrived(session, source, prompt, pause.now_epoch(), record=staff.StaffSnapshot((row,)))
-        if source is pause.PromptSource.SCHEDULED:
-            pause.consume_scheduled_prompt(session, prompt)
-    if reply is pause.NoReply.NOTHING:
-        return
-    context = reply.context
+        finish_turn_wait(row.run.path, session, source=source.name, prompt=prompt)
+    prompt_steps.record_user(submitted, record, now)
+    reply = pause.message_arrived(session, source, prompt, now, record=record)
+    if not paused and source is pause.PromptSource.SCHEDULED:
+        pause.consume_scheduled_prompt(session, prompt)
+    context = prompt_steps.reply_context(reply)
     for command in (pause.RESUME_COMMAND, pause.KEEP_COMMAND):
         context = context.replace(command, 'CLAUDE_CODE_SESSION_ID="$CODEX_THREAD_ID" ' + command)
-    result: dict[str, object] = {"hookSpecificOutput": {
-        "hookEventName": "UserPromptSubmit", "additionalContext": context,
-    }}
-    if isinstance(reply, pause.ShownToUser):
-        result["systemMessage"] = reply.system_message
-    print(json.dumps(result))
+    # The shared Codex prompt hook (goal_card.py) gives the goal and the holds.
+    prompt_steps.print_context("\n\n".join(filter(None, (context, prompt_steps.mac_context(submitted)))), reply)
 
 
 def codex_stop_receipts() -> Path:
