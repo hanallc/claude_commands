@@ -484,6 +484,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
         ("test_test_chrome_writes_no_shared_memory_file_to_dev_shm",
          'for entry in Path("/proc").iterdir():'),
     )),
+    KeptPlace("scripts/review_links/test_page_pictures.py", "test_term_stops_the_scope_and_removes_the_private_folder",
+              Access.SERVICE, "Read only the uniquely named scope that this test started.", Effect.READ,
+              'status = subprocess.run(["systemctl", "--user", "is-active", unit], capture_output=True, text=True)'),
     *kept_sites("scripts/test_times/test_module_cost.py", Access.PROCESS, Effect.READ,
                 "Check the state of a child that the module cost fixture starts.", (
         ("test_command_leftover_limit_names_and_stops_a_live_orphan",

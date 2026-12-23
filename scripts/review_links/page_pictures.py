@@ -22,6 +22,8 @@ from typing import Literal, cast, override
 from urllib.parse import parse_qs, urlsplit
 import uuid
 
+from scripts.lib.process_group import send_process_group
+
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = "scripts/build_queue/memory_live.html"
 SIDES = ("before", "after")
@@ -313,7 +315,7 @@ def run_scope(work: Path, repo: Path, args: Options) -> int:
             _ = subprocess.run(["systemctl", "--user", "stop", unit], capture_output=True, check=False, timeout=30)
         finally:
             try:
-                os.killpg(process.pid, signal.SIGKILL)
+                send_process_group(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
             _ = process.wait()
