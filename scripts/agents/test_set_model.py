@@ -3209,6 +3209,23 @@ unit.director=flex
                 self.assertIn("units and showrunners start only on Claude until the pilot ends", error)
                 self.assertEqual((self.registry.read_text(), FakeHerdr.calls), (before, []))
 
+    def test_a_role_move_cannot_put_live_units_or_showrunners_on_codex(self) -> None:
+        for kind in ("unit", "showrunner"):
+            home = self.root / ".claude1"
+            self.write_catalog(home, OPUS_ID)
+            member = replace(self.member(kind, kind), home=staff.SessionHome(home))
+            row = self.row(kind, FakePane("claude", "Fixture history", account_home=home), member=member)
+            before = self.registry.read_text()
+            for options in ((), ("--dry-run",)):
+                with (self.subTest(kind=kind, options=options), self.live_role(row),
+                      patch.object(accounts, "swap", side_effect=AssertionError("The account changed.")),
+                      patch.object(stop_resume, "switch_profile", side_effect=AssertionError("The program changed.")),
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as error):
+                    code = shutdown.main(["set-model", kind + "s", "gpt-6.1-sol", "high", "--account", "codex1", *options])
+                    self.assertEqual(code, 2)
+                    self.assertIn("units and showrunners start only on Claude until the pilot ends", error.getvalue())
+                    self.assertEqual((self.registry.read_text(), tuple(moves.profile_submissions())), (before, ()))
+
     def test_f007_update_live_codex_showrunners(self) -> None:
         with patch.object(state_backup_peer, "restore_for_switch", side_effect=AssertionError("Restored a live role.")):
             before = self.registry.read_text()
