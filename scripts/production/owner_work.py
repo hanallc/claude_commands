@@ -7,7 +7,7 @@ from enum import Enum, auto
 
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_records, queue_order, record_store, staff, the_list, work_read
-from scripts.production.list_records import AllItems, ItemMark, ListItem
+from scripts.production.list_records import AllItems, ItemMark, ListItem, ListSummary
 from scripts.production.work_read import WorkAction, WorkRow
 from scripts.style.style_item import style_item_numbers
 
@@ -23,57 +23,65 @@ class NoWork(Enum):
 
 @dataclass(frozen=True)
 class NotTaken:
-    row: WorkRow | NoWork
+    row: WorkRow[ListSummary] | NoWork
 
 
 @dataclass(frozen=True)
 class UnreadableOrder:
     error: OSError | ValueError
+    rows: tuple[WorkRow[ListSummary], ...]
 
 
-def read(owner: staff.StaffId, *, keeper: staff.StaffId | AllItems = AllItems.INCLUDED) -> tuple[WorkRow, ...]:
-    result = read_many((owner,), keeper=keeper)[owner]
+@dataclass(frozen=True)
+class OwnerWork:
+    by_owner: dict[staff.StaffId, tuple[WorkRow[ListSummary], ...] | UnreadableOrder]
+    open_owners: frozenset[str]
+
+
+def read(owner: staff.StaffId, *, keeper: staff.StaffId | AllItems = AllItems.INCLUDED) -> tuple[WorkRow[ListSummary], ...]:
+    result = read_many((owner,), keeper=keeper).by_owner[owner]
     if isinstance(result, UnreadableOrder):
         raise result.error
     return result
 
 
-def read_many(owners: Collection[staff.StaffId], *, keeper: staff.StaffId | AllItems = AllItems.INCLUDED,
-              ) -> dict[staff.StaffId, tuple[WorkRow, ...] | UnreadableOrder]:
+def read_many(owners: Collection[staff.StaffId], *, keeper: staff.StaffId | AllItems = AllItems.INCLUDED) -> OwnerWork:
     """Use one List and one time for all owners in the table."""
-    if not owners:
-        return {}
     with record_store.shared_record_folders():
-        records = list_records.scan_list_records(skip_unreadable=lambda source, identity: True)
-        if not isinstance(keeper, AllItems):
-            folder = list_records.list_folder_identity(keeper)
-            records = tuple(row for row in records if list_records.list_folder_identity(row.keeper) == folder)
-    items = tuple(record.item for record in records)
+        items: list[ListSummary] = the_list.display_projected_list_records(
+            lambda row: row.summary, lambda source, item, _: the_list.list_summary(source, item),
+            only_keeper=keeper, require_current=True)
+    work = work_read.prepare(items)
     style_items = style_item_numbers(items)
     now, zone = the_list.now(), user_zone()
-    results: dict[staff.StaffId, tuple[WorkRow, ...] | UnreadableOrder] = {}
+    results: dict[staff.StaffId, tuple[WorkRow[ListSummary], ...] | UnreadableOrder] = {}
     for owner in owners:
+        style = style_items.get(owner, frozenset[int]())
         try:
             order = queue_order.read(owner)
         except (OSError, ValueError) as error:
-            results[owner] = UnreadableOrder(error)
+            rows = work_read.owner_rows(owner, work, order=(), now=now, zone=zone, style_items=style)
+            results[owner] = UnreadableOrder(error, rows)
         else:
-            results[owner] = work_read.work_read(owner, items, order=order, now=now, zone=zone,
-                                                 style_items=style_items.get(owner, frozenset[int]()))
-    return results
+            results[owner] = work_read.owner_rows(owner, work, order=order, now=now, zone=zone, style_items=style)
+    return OwnerWork(results, work.open_owners)
 
 
 def take(keeper: staff.StaffId, identity: str, owner: staff.StaffId, *, source: str) -> Taken | NotTaken:
     """Read outside the lock. Read again if the item changed or a dependency opened."""
-    def selected() -> WorkRow | NoWork:
+    def selected() -> WorkRow[ListSummary] | NoWork:
         return next((row for row in read(owner, keeper=keeper) if row.item.id == identity), NoWork.NOT_IN_WORK)
 
     while True:
+        try:
+            expected = list_records.load(keeper, identity)
+        except (OSError, list_records.ListError, RecursionError):
+            return NotTaken(NoWork.NOT_IN_WORK)
         row = selected()
         if isinstance(row, NoWork) or row.action is not WorkAction.TAKE:
             return NotTaken(row)
         try:
-            return Taken(the_list.start_item(keeper, identity, {}, source=source, expected=row.item))
+            return Taken(the_list.start_item(keeper, identity, {}, source=source, expected=expected))
         except the_list.StartItemChanged:
             continue
         except the_list.TaskWaiting:
@@ -84,15 +92,15 @@ def take(keeper: staff.StaffId, identity: str, owner: staff.StaffId, *, source: 
             return NotTaken(current)
 
 
-def step_text(row: WorkRow) -> str:
+def step_text[T: ListItem | ListSummary](row: WorkRow[T]) -> str:
     return row.step.value if isinstance(row.step, list_records.WorkStep) else ""
 
 
-def action_text(row: WorkRow) -> str:
+def action_text[T: ListItem | ListSummary](row: WorkRow[T]) -> str:
     return row.action.name.lower().replace("_", "-")
 
 
-def reason_text(row: WorkRow) -> str:
+def reason_text[T: ListItem | ListSummary](row: WorkRow[T]) -> str:
     return ", ".join(reason.text for reason in row.reasons)
 
 

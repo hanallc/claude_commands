@@ -3847,7 +3847,7 @@ It reads the chart again at each Studio refresh, but not while a drag or a save 
 - A showrunner shows under its own producer. It also shows under the producer of each of its shown units, with only the units of that producer.
 - A unit shows only when it owns an open item. A unit with no active showrunner stands at the showrunner level.
 - A member with no producer shows in one last column, **No producer**. The column shows only when it has a member.
-- The count of a person is the count of its queue: Working, Queued and New. People go by count, then by name.
+- The chart counts the rows in each person's queue. It sorts people by count, then by name.
 
 Each producer, showrunner, and unit has a Run switch. A press starts `agents pause` or `agents resume` in the background.
 The switch changes at the press. No press disables another switch.
@@ -3859,17 +3859,23 @@ A paused member appears grey. A member paused with its parent has a disabled swi
 
 A click on a person opens its queue under the chart. A second click or the fold button closes it.
 The old queue closes at the press. A failed read opens the old queue again and shows the reason above the chart.
-The queue reads `the_list.owner_queue` in the Phase 1 format (`the_list.queue_json`).
-It has three parts in this order: Working, Queued and New. An empty part does not show.
+The old model uses `the_list.owner_queue` and `the_list.queue_json` for Working, Queued and New, in that order.
+The new model uses `owner_work.read_many` for the counts and the open queue.
+It counts a Plan by the state of its members across all owners. It excludes Delivered work.
+The new model shows and counts Scheduled rows between Queued and New.
+The right end of each Scheduled row shows the start time or the repeat rule and the next start time.
+The chart hides empty parts. An unreadable order file stops only that owner's queue from opening.
+
 - Each row shows the item number, the producer, the top priority flag, the type icon (`the_list.item_type`), the title and pills for the state mark, New answer and Parked.
 - A blue bar runs along the left side of the whole open queue.
 - A Working row shows its ETA. Marks show with the row in its saved queue part.
-- A Queued row shows a grip and its place. Drag the grip, or press Arrow Up or Arrow Down on it, to move the row.
+- In the new model, a Queued Plan follows the other Queued rows. It has no grip or place.
+- Drag a grip or press Arrow Up or Arrow Down on it to move a row among rows with grips.
 - A New row has three buttons: **Bottom of queue**, **Top of queue** and **Start now**.
 - The item number switches to the List view and opens the item.
 
 Each action posts the signed List action body with one of the actions `queue-bottom`, `queue-top`, `queue-move` and `queue-start`.
-`queue-move` puts the item before the item named in the words, or at the end when the words are empty.
+`queue-move` puts the item before the row that the words name. Empty words put it after the last row with a grip.
 With the new model, nate can drag a Queued item to any place in the owner's queue, across List folders.
 Before a drag or **Bottom of queue**, the server appends missing Queued items to the saved order by item number.
 This keeps the order that the page shows until the move.

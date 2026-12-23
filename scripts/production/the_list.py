@@ -1696,7 +1696,7 @@ class _SavedListProjection(TypedDict):
     studio_facts: StudioRowFacts
 
 
-_LIST_PROJECTION_VERSION = 8
+_LIST_PROJECTION_VERSION = 9
 _projection_rejections: dict[Path, tuple[record_store.FileStamp, record_store.FileStamp, str]] = {}
 
 
@@ -1749,7 +1749,7 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
             with entry.open("rb") as stream:
                 index_stamp = record_store.stat_stamp(os.fstat(stream.fileno()))
                 data = cast(_SavedListProjection, json.loads(zlib.decompress(stream.read())))
-            if data["version"] not in (6, 7, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
+            if data["version"] not in (6, 7, 8, _LIST_PROJECTION_VERSION) or data["zone"] != zone:
                 return UnindexedListRevision.MISSING, True
             publication: ProjectionPublication | _SavedListProjection = ProjectionPublication.CURRENT
             pending = False
@@ -1765,10 +1765,13 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
                 if (allowed and revision == data["studio_facts"]["revision"]
                         and (not unread or unread == data["studio_facts"]["unread_at"])
                         and (data["version"] != 6 or _compatible_version_six(content))
-                        and (not older or _no_work_facts(data["fields"]["kind"], content))):
-                    if older:
+                        and (not older or _no_work_facts(data["version"], data["fields"]["kind"], content))):
+                    if data["version"] < 8:
                         data["work"] = plan_state.SavedWorkFacts(
-                            step=None, part_of=None, delivered_in_plan=False, plan_approved=False)
+                            step=None, part_of=None, delivered_in_plan=False, plan_approved=False,
+                            not_before="", is_question=False)
+                    elif older:
+                        data["work"].update(not_before="", is_question=False)
                     data["version"] = _LIST_PROJECTION_VERSION
                     data["stamp"] = stamp
                 else:
@@ -1790,9 +1793,13 @@ def _read_list_projection(store: record_store.NumberedRecords, path: Path, allow
     return saved.row, saved.pending
 
 
-def _no_work_facts(kind: str, content: bytes) -> bool:
-    """A match in the item text can cause an extra decode. The log of a Plan can prove approval by a saved state."""
-    return kind != ItemType.PLAN.value and b"part_of:" not in content and b"Step started" not in content and b"Plan approved" not in content
+def _no_work_facts(version: int, kind: str, content: bytes) -> bool:
+    """Reuse a row only when the record rules out each fact missing from that version."""
+    if kind == ItemType.QUESTION.value or any(key in content for key in (b"question_kind:", b"design:", b"not_before:")):
+        return False
+    # Version 8 already has the Plan and step facts. A saved state can prove Plan approval.
+    return version == 8 or (kind != ItemType.PLAN.value and b"part_of:" not in content
+                            and b"Step started" not in content and b"Plan approved" not in content)
 
 
 def _compatible_version_six(content: bytes) -> bool:
@@ -1845,6 +1852,8 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
     fields = data["fields"]
     work = data["work"]
     owner = fields["owner"]
+    projected = _studio_display_item(store, data)
+    tags = read_tags(cast(object, json.loads(fields["tags"])))
     summary = ListSummary(
         keeper, int(fields["number"]), fields["title"],
         UnassignedOwner(owner) if owner in UnassignedOwner else staff_id(owner, "owner"),
@@ -1858,18 +1867,17 @@ def _load_list_projection(store: record_store.NumberedRecords, data: _SavedListP
         read_dependencies(cast(object, json.loads(fields["blocked_by"]))), int(fields["start_delay_hours"]),
         list_records.WorkStep(work["step"]) if work["step"] is not None else list_records.NoStep.ABSENT,
         work["part_of"] if work["part_of"] is not None else list_records.NoPlan.ABSENT,
-        work["delivered_in_plan"], work["plan_approved"])
+        work["delivered_in_plan"], work["plan_approved"], projected.design, time_value(work["not_before"]),
+        work["is_question"], tags)
     sources = tuple((target, NewItemSource(
         number, question,
         list_exchange.RecordedAnswerer(answerer) if recorded else staff.StaffId(answerer),
         datetime.fromisoformat(answered) if answered else list_exchange.TimeNotRecorded.ABSENT))
         for target, number, question, answerer, recorded, answered in data["sources"])
-    tags = tuple(tag.text for tag in read_tags(cast(object, json.loads(fields["tags"]))))
     related = read_related_items(cast(object, json.loads(fields["related_to"])))
     closed = data["closed"]
-    projected = _studio_display_item(store, data)
-    return ListProjection(summary, related, sources, tags, closed if closed is not None else NoClosedRow.OPEN,
-                          StudioRow(projected, data["studio_facts"]))
+    return ListProjection(summary, related, sources, tuple(tag.text for tag in tags),
+                          closed if closed is not None else NoClosedRow.OPEN, StudioRow(projected, data["studio_facts"]))
 
 
 def _cache_projection(path: Path, index_stamp: record_store.FileStamp,
@@ -1909,6 +1917,18 @@ def _projection_news(item: ListItem, replies: Mapping[UnreadAnswerId, datetime])
             and (item.parked_until is not ParkUntilDelivered.DELIVERED or replies or question_read_kept_updates(item))):
         return item.unread_since
     return NoTimestamp.UNSET
+
+
+def list_summary(keeper: staff.StaffId, item: ListItem) -> ListSummary:
+    """Give the same summary for a full record as for its saved row."""
+    replies = unread_reply_times(item)
+    work = plan_state.saved_work_facts(item)
+    return ListSummary(
+        keeper, item.number, item.title, item.owner, item.producer, item.state, item.next_check, item.eta,
+        item.unread_since, item.parked_until, item.marks, item.reviews, item_type(item), item.work_group,
+        bool(replies), _projection_news(item, replies), item.blocked_by, item.start_delay_hours,
+        list_records.shown_step(item), item.part_of, work["delivered_in_plan"], work["plan_approved"],
+        item.design, item.not_before, work["is_question"], item.tags)
 
 
 def _projection_allowance_stamp() -> record_store.FileStamp:
@@ -2301,6 +2321,8 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
                                       full: Callable[[staff.StaffId, ListItem, ListProjection | None], T], *,
                                       sources: list[Path] | None = None,
                                       aliases: dict[Path, list[staff.StaffId]] | None = None,
+                                      only_keeper: staff.StaffId | AllItems = AllItems.INCLUDED,
+                                      require_current: bool = False,
                                       on_read_error: Callable[[Path, Exception], None] | None = None) -> list[T]:
     """Use current projections and decode only rows that need a full read."""
     zone = kept_zone()
@@ -2320,8 +2342,8 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
             current: ListProjection | None = None
             try:
                 if zone is not None:
-                    row, _ = _read_list_projection(store, path, allowance, zone.key, limit, None)
-                    if isinstance(row, ListProjection):
+                    row, pending = _read_list_projection(store, path, allowance, zone.key, limit, None)
+                    if isinstance(row, ListProjection) and not (require_current and pending):
                         if (value := projected(row)) is not None:
                             return value
                         current = row
@@ -2338,7 +2360,19 @@ def display_projected_list_records[T](projected: Callable[[ListProjection], T | 
 
         return [row for row in store.records(read, sources=sources) if row is not None]
 
-    return _display_list_folders(read_folder, sources=sources, aliases=aliases, on_read_error=on_read_error)
+    def folder_error(path: Path, error: Exception) -> None:
+        raise IncompleteListScan(f"{path}: {error}") from error
+
+    # A source collector makes source_paths report folder errors that glob skips.
+    if require_current and sources is None:
+        sources = []
+    if not isinstance(only_keeper, AllItems):
+        try:
+            return read_folder(only_keeper)
+        except (OSError, ValueError) as error:
+            raise IncompleteListScan(f"{folder(only_keeper)}: {error}") from error
+    return _display_list_folders(read_folder, sources=sources, aliases=aliases,
+                                 on_read_error=folder_error if require_current else on_read_error)
 
 
 @dataclass(frozen=True)
@@ -12975,9 +13009,12 @@ def _parser(prog: str, argv: list[str]) -> argparse.ArgumentParser:
         _ = options.add_argument("--keeper", type=staff.StaffId)
         selected, _ = options.parse_known_args(argv[1:])
         chosen = cast(staff.StaffId | None, selected.keeper)
-        if chosen:
-            return _model_parser(prog, list_settings.read_model(folder(chosen)))
-    keepers = _list_keeper_if_set()
+        return _parser_for_keeper(prog, chosen)
+    return _parser_for_keeper(prog, None)
+
+
+def _parser_for_keeper(prog: str, chosen: staff.StaffId | None) -> argparse.ArgumentParser:
+    keepers = (chosen,) if chosen else _list_keeper_if_set()
     model = list_settings.read_model(folder(keepers[0])) if keepers else list_settings.Model.OLD
     return _model_parser(prog, model)
 
@@ -13391,7 +13428,15 @@ def main(argv: list[str] | None = None) -> int:
             if entered is admission.Admission.STOPPED:
                 return 0
             return _run_command(parser, argv, args)
-    return admitted(_run_command)(parser, argv, args)
+    return _after_admission(parser, argv, args)
+
+
+@admitted
+def _after_admission(parser: argparse.ArgumentParser, argv: list[str], args: argparse.Namespace) -> int:
+    chosen = cast(staff.StaffId | None, args.keeper) if cast(str, args.command) == "update" else None
+    current = _parser_for_keeper(parser.prog, chosen)
+    # The cache gives the same parser until the model changes.
+    return _run_command(current, argv, args if current is parser else current.parse_args(argv))
 
 
 def _run_command(parser: argparse.ArgumentParser, argv: list[str], args: argparse.Namespace) -> int:

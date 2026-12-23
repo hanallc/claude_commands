@@ -11,16 +11,16 @@ from typing import TYPE_CHECKING, cast
 from scripts.production import staff, unit_queue_map
 
 if TYPE_CHECKING:
-    from scripts.production.list_records import ItemOwner, ListItem
+    from scripts.production.list_records import ItemOwner, ListItem, ListSummary
 
 _TAG = "style team"
 
 
-def _style_item(item: ListItem) -> bool:
+def _style_item(item: ListItem | ListSummary) -> bool:
     return item.state != "Closed" and any(tag.text == _TAG for tag in item.tags)
 
 
-def style_item_numbers(items: Iterable[ListItem]) -> dict[ItemOwner, frozenset[int]]:
+def style_item_numbers(items: Iterable[ListItem | ListSummary]) -> dict[ItemOwner, frozenset[int]]:
     numbers: dict[ItemOwner, set[int]] = {}
     for item in items:
         if _style_item(item):

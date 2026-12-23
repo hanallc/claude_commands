@@ -2370,7 +2370,9 @@ def item_type(item: ListItem | ListSummary) -> ItemType | NoItemType:
     return kind
 
 
-def is_question_type(item: ListItem) -> bool:
+def is_question_type(item: ListItem | ListSummary) -> bool:
+    if isinstance(item, ListSummary):
+        return item.is_question
     return (item_type(item) is ItemType.QUESTION
             or not work_type(item) and item.keyless_question_kind is not NoQuestionItem.ORDINARY)
 
@@ -3458,6 +3460,10 @@ class ListSummary:
     # True only if the item names a Plan and reached Delivered at least once.
     delivered_in_plan: bool
     plan_approved: bool
+    design: Design | NoDesign
+    not_before: Timestamp
+    is_question: bool
+    tags: tuple[Tag, ...]
 
     @property
     def id(self) -> str:

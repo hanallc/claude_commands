@@ -59,6 +59,7 @@ from scripts.worktree.worktree_records import resolve_saved_path
 
 
 if TYPE_CHECKING:
+    from scripts.production.list_records import ListSummary
     from scripts.production.work_read import WorkRow
 
 
@@ -853,7 +854,7 @@ class UnreadableWorkQueue(NamedTuple):
 
 
 class UnitListWork(NamedTuple):
-    rows: tuple[WorkRow, ...]
+    rows: tuple[WorkRow[ListSummary], ...]
     open_items: frozenset[str] = frozenset()
 
 
@@ -866,7 +867,7 @@ def _list_queues(owners: set[staff.StaffId]) -> dict[staff.StaffId, UnitWork]:
     try:
         from scripts.production import owner_work
         queues: dict[staff.StaffId, UnitWork] = {}
-        for owner, rows in owner_work.read_many(owners).items():
+        for owner, rows in owner_work.read_many(owners).by_owner.items():
             if isinstance(rows, owner_work.UnreadableOrder):
                 print(f"unit_phases: {owner}: {single_spaced(str(rows.error))}", file=sys.stderr)
                 queues[owner] = UnreadableWorkQueue()

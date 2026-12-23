@@ -2432,7 +2432,7 @@ class UnitPhasesTests(unittest.TestCase):
         build.assert_not_called()
         records: dict[str, object] = {member.name: {"phases": [
             {"phase": "old", "title": "Old plan entry", "status": "todo"}]}}
-        with patch.object(list_records, "scan_list_records", wraps=list_records.scan_list_records) as scan:
+        with patch.object(the_list, "display_projected_list_records", wraps=the_list.display_projected_list_records) as scan:
             rendered = self.blocks([member, other], records)
         self.assertEqual(scan.call_count, 1)
         rows = detail_rows(rendered, member.name)
@@ -2452,7 +2452,7 @@ class UnitPhasesTests(unittest.TestCase):
         _ = order.write_text("{}")
         errors = io.StringIO()
         with (contextlib.redirect_stderr(errors),
-              patch.object(list_records, "scan_list_records", wraps=list_records.scan_list_records) as scan):
+              patch.object(the_list, "display_projected_list_records", wraps=the_list.display_projected_list_records) as scan):
             partial = self.blocks([member, other], current)
         self.assertEqual(scan.call_count, 1)
         self.assertEqual(detail_rows(partial, member.name), rows)

@@ -1966,6 +1966,80 @@ window.fetch=(path,options)=>{
 </script>'''.replace('OWNER_ID', json.dumps(OWNER.id))
         self.browser_actions(markup, setup, probe)
 
+    def check_queue_moves(self, actions: str) -> None:
+        root = self.root / "reviews"
+        markup = self.render_card_fixture(root, include_counts=False).decode()
+        fragment = page_frame.complete_detail(org_chart.fragment(root, OWNER.id).encode()).decode()
+        setup = r'''<script>
+localStorage.setItem('studio-view','org-chart');
+localStorage.setItem('studio-org-person',OWNER_ID);
+const studioFetch=window.fetch.bind(window),moves=[];
+window.fetch=async(path,options)=>{
+ if(new URL(path,location.href).searchParams.has('org-chart')) return {ok:true,text:async()=>ORG_MARKUP};
+ if(options?.method==='POST'){
+  moves.push(Object.fromEntries(options.body));
+  return {ok:true,json:async()=>({})};
+ }
+ return studioFetch(path,options);
+};
+</script>'''.replace('ORG_MARKUP', json.dumps(fragment).replace('<', r'\u003c')).replace('OWNER_ID', json.dumps(OWNER.id))
+        probe = r'''<script>
+(async()=>{
+ const failures=[],chart=document.querySelector('[data-org-view]');
+ const check=(ok,message)=>{if(!ok) failures.push(message);};
+ try{
+  for(let i=0;i<300 && !chart.querySelector('.org-queue');i++) await new Promise(resolve=>setTimeout(resolve,10));
+  ACTIONS
+ }catch(error){failures.push(String(error));}
+ const result=parent.document.createElement('p');result.id='probe-results';
+ result.textContent=JSON.stringify(failures);parent.document.body.append(result);
+})();
+</script>'''.replace('ACTIONS', actions)
+        self.browser_actions(markup, setup, probe)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to move queue rows.")
+    def test_browser_queue_moves_stop_before_a_plan(self) -> None:
+        _ = self.add("First", list_records.ItemState.QUEUED, number=51)
+        _ = self.add("Second", list_records.ItemState.QUEUED, number=52)
+        plan = self.add("Prepare the release", list_records.ItemState.QUEUED, number=53)
+        _ = self.add("New task", list_records.ItemState.NEW, number=54)
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, replace(plan, item_type=list_records.ItemType.PLAN))
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        self.check_queue_moves(r'''
+  const list=chart.querySelector('[data-org-part="Queued"] ol');
+  const order=()=>[...list.children].map(node=>node.dataset.orgRow).join(',');
+  const [first,last]=list.querySelectorAll('[data-org-grip]');
+  const down=grip=>grip.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+  down(last);
+  check(order()==='L51,L52,L53' && !moves.length,'The last item must stay in place without a save.');
+  down(first);
+  check(order()==='L52,L51,L53' && moves.length===1 && moves[0].words==='','Arrow Down must send an empty target.');
+  // A synthetic pointer has no capture in the browser.
+  last.setPointerCapture=()=>{};
+  const pointer=(type,y)=>last.dispatchEvent(new PointerEvent(type,{bubbles:true,clientY:y,pointerId:1}));
+  pointer('pointerdown',last.getBoundingClientRect().top);
+  pointer('pointermove',list.lastElementChild.getBoundingClientRect().bottom+10);
+  pointer('pointerup',0);
+  check(order()==='L51,L52,L53' && moves.length===2 && moves[1].words==='','The drop must end before the Plan.');
+  chart.querySelector('[data-org-action="queue-bottom"]').click();
+  check(order()==='L51,L52,L54,L53','Bottom of queue must keep the Plan last.');
+''')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check queue sections.")
+    def test_browser_queue_opens_before_scheduled(self) -> None:
+        _ = self.add("New task", list_records.ItemState.NEW)
+        list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.NEW)
+        _ = the_list.add(MORTY.id, "Check the page", owner=OWNER.id, source="nate", changes={
+            "item_type": list_records.ItemType.SCHEDULED, "state": list_records.ItemState.SCHEDULED,
+            "schedule": list_records.ScheduledRun(NOW + timedelta(days=1), "Check the page")})
+        self.check_queue_moves(r'''
+  chart.querySelector('[data-org-action="queue-bottom"]').click();
+  const parts=[...chart.querySelectorAll('[data-org-part]')].map(node=>node.dataset.orgPart);
+  check(parts.join(',')==='Queued,Scheduled,New','Queued must open before Scheduled.');
+''')
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required to check refresh position.")
     def test_browser_studio_refresh_keeps_open_row_below_the_grown_header(self) -> None:
         root = self.root / "reviews"
