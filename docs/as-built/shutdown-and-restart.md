@@ -653,13 +653,18 @@ A confirmed close removes the saved pane launch record.
 Retirement removes folders only for a test unit when it keeps no work.
 The journal saves the verified build output path before checkout removal.
 After retirement clears the staff receipt, it checks the path again.
-It removes the empty output folder and then its empty parent.
+Retirement takes the build folder lock without a wait if the lock file has the build lock mark.
+Before each removal, retirement checks the parent, the lock file, its link count, and its mark.
+If another process holds the lock or the first check fails, retirement keeps both folders and reports the reason.
+Otherwise, retirement removes the empty output folder.
+If the second check fails, retirement keeps the parent and reports the reason.
+It removes the parent if the parent is empty or contains only the free, marked lock file with one link.
 If retirement cannot verify the output, it reports the reason and keeps the output.
 
 Retirement also checks the checkout parent, even without a verified output.
 It removes the empty parent only if it matches the workspace folder for the production repository and unit name.
 If retirement cannot read the repository name, it reports the reason and keeps the folder.
-Retirement keeps and reports folders with files, active staff homes, or unresolved publications or unit moves.
+Retirement keeps and reports folders with other files, active staff homes, or unresolved publications or unit moves.
 If removal fails, the journal stays.
 Run `agents retire STAFF_ID` again to finish the removal.
 Live units keep their build and workspace folders.
