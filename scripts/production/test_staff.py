@@ -157,9 +157,11 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
 """
         for operation in ("exec", "keywords", "spawn"):
             with self.subTest(operation=operation):
+                result = None
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(target)):
                     result = subprocess.run([sys.executable, "-c", program, operation, str(target)],
                                             env={}, capture_output=True, text=True)
+                assert result is not None
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(target.read_text(), "original")
 
@@ -167,10 +169,12 @@ sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
         _ = self.outside.write_text("original")
         for flags, container in ((["-I"], list), (["-S"], list), (["-I", "-S"], list), (["-I", "-S"], deque)):
             with self.subTest(flags=flags, container=container):
-                command = container([sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()",
-                                     str(self.outside)])
+                words = [sys.executable, *flags, "-c", "import sys; open(sys.argv[1], 'w').close()", str(self.outside)]
+                command = deque(words) if container is deque else words
+                result = None
                 with self.assertRaisesRegex(AssertionError, "Unsafe message write"), protect_fixture(str(self.outside)):
                     result = subprocess.run(command, cwd=self.private if container is deque else None, capture_output=True, text=True)
+                assert result is not None
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.outside.read_text(), "original")
 
@@ -628,6 +632,16 @@ class StaffKindTests(StaffTestCase):
                              worktree=staff.PresentWorktree(remote.local_machine(), self.root / "unit"),
                              runtime_id=fixture_runtime_id("process-test-unit"), unit_process=process)
         self.assertTrue(synced)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
+    def test_production_unit_refuses_a_changed_process_generation(self) -> None:
+        runner = fixture_member("showrunner", name="process-parent")
+        before = self.staff_file.read_bytes()
+        process = staff.UnitProcess(199101, 123, local_probe=lambda: False)
+        with self.assertRaisesRegex(staff.StaffRefused, "generation changed"):
+            _ = staff.ensure("unit", name="process-director", parent=staff.ReportsTo(runner.id),
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root / "unit"),
+                             runtime_id=fixture_runtime_id("process-director"), unit_process=process)
         self.assertEqual(self.staff_file.read_bytes(), before)
 
     def test_peer_unit_admission_proves_the_process_before_the_owner_lock(self) -> None:

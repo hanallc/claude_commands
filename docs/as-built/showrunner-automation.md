@@ -158,7 +158,7 @@ The command skips completed steps.
   Unreadable records retain their error for the caller.
   The stall watch uses the current director's held runs, as described under Calibration and gotchas.
 
-- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> [remit]`. A waiting unit gets no remit. Promotion uses the same staff name with the plan path, `--attach`, and `--cwd`. add_unit stops the old session, then runs the launch.
+- **Callers.** `produce.md` calls `add_unit.py --production <showrunner name> <staff name> [remit]`. A waiting unit gets no remit. `agents cast SESSION unit NAME --showrunner SHOWRUNNER` passes the native ID and live folder to `add_unit` with `--attach` and `--cwd`.
 
 ### Shared runtime configuration
 
@@ -1470,9 +1470,12 @@ Saved progress state uses the fixed staff reference instead of a copied session 
   A replaced session therefore keeps its peer-wait classification.
   Registry display names do not select these peers.
 
-`/showrunner:promote_unit` selects an existing member through its staff row.
-It joins the row's `current_session` to native pane or process evidence.
-An unstaffed session requires an explicit native id and an explicit unit name.
+`agents cast` selects a live Claude or Codex session by tab title or native ID. An ID requires a unit name.
+`agents promote UNIT [NEW_NAME]` and `agents demote SHOWRUNNER` read the parent from staff.
+Promotion records the parent name in the child launch receipt, including when a terminal starts the command.
+A retry uses the original unit name for the promotion journal and the new showrunner name for the staff row.
+Demotion saves the source row before it detaches the child. The saved parent identifies the journal during detachment.
+After conversion, the unit row identifies the parent. A retry continues at the first incomplete step.
 
 - **Unit phases (`unit_phases.py [--production <showrunner name>]`, `/showrunner:units`, user 2026-10-28).**
   The phase board prints the count line, the status table, then one Markdown block per production staff unit.
@@ -2016,7 +2019,7 @@ Copied pane marks do not select rows.
 
 - Git and the unit records supply merged state. Unit renames do not require a commit subject reader. The checkpoint command still writes merge subjects for people.
 
-- Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session. The director resolves in `preflight`, so promotion never stops a session it cannot relaunch.
+- Every refusal comes before any write: `add_unit.py` refuses in `launch_request`, the shutdown-state check (before `preflight`), `preflight` or the live herdr session name check before the stub, row or commit, and a shutdown refusal ends no session. The attach path checks the director profile in `preflight` before it stops the source.
 
 - On red, `merge_checkpoint.py` restores the tip before the checkpoint merge when origin still has its old tip.
   After the Mac-only base check accepts the red, the merge uses the original tested tip.
