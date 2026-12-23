@@ -1,11 +1,13 @@
-"""Keep one active restart failure per session and account."""
+"""Keep one active restart failure per session."""
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
@@ -16,7 +18,8 @@ from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 
 _KEY_PREFIX = "resume-ended:"
-_PAIR = re.compile(r"[a-f0-9]{64}")
+# An older version kept one record per session and account under a hash. Its records are not read.
+_ACCOUNT_RECORD = re.compile(r"[a-f0-9]{64}")
 _FAILURE_ID = re.compile(r"(?:[a-f0-9]{32}|[a-f0-9]{64})")
 
 
@@ -34,15 +37,13 @@ class RestartFailureNotice(TypedDict):
 class ActiveRestartFailure:
     id: str
     accepted: bool
+    # The failure ends at this time at the latest. A session that runs without quota sets it to the reset of its account.
+    latest_end: float = math.inf
 
 
 @dataclass(frozen=True)
 class NoActiveRestartFailure:
     """There is no failure for this launch to close."""
-
-
-def _pair(identity: str, account: str) -> str:
-    return sha256(f"{identity}\0{account}".encode()).hexdigest()
 
 
 def _path() -> Path:
@@ -67,13 +68,19 @@ def _read(path: Path) -> dict[str, ActiveRestartFailure]:
         return {}
     if not isinstance(raw, dict):
         raise ValueError("invalid restart failures")
+    now = datetime.now(timezone.utc).timestamp()
     failures: dict[str, ActiveRestartFailure] = {}
-    for pair, entry in cast(dict[str, object], raw).items():
-        if _PAIR.fullmatch(pair) and isinstance(entry, dict):
+    for session, entry in cast(dict[str, object], raw).items():
+        if _ACCOUNT_RECORD.fullmatch(session):
+            continue
+        if isinstance(entry, dict):
             fields = cast(dict[str, object], entry)
-            identity, accepted = fields.get("id"), fields.get("accepted")
-            if isinstance(identity, str) and _FAILURE_ID.fullmatch(identity) and isinstance(accepted, bool):
-                failures[pair] = ActiveRestartFailure(identity, accepted)
+            failure_id, accepted = fields.get("id"), fields.get("accepted")
+            latest_end = fields.get("latest_end", math.inf)
+            if (isinstance(failure_id, str) and _FAILURE_ID.fullmatch(failure_id) and isinstance(accepted, bool)
+                    and isinstance(latest_end, (int, float))):
+                if now < latest_end:
+                    failures[session] = ActiveRestartFailure(failure_id, accepted, latest_end)
                 continue
         raise ValueError("invalid active restart failure")
     return failures
@@ -88,47 +95,45 @@ def _edit() -> Generator[dict[str, ActiveRestartFailure]]:
         before = dict(failures)
         yield failures
         if failures != before:
-            write_text_atomic(path, json.dumps({pair: asdict(failure) for pair, failure in failures.items()}),
+            write_text_atomic(path, json.dumps({session: asdict(failure) for session, failure in failures.items()}),
                               new_file_mode=0o600)
 
 
-def active(identity: str, account: str) -> ActiveRestartFailure | NoActiveRestartFailure:
-    return _read(_path()).get(_pair(identity, account), NoActiveRestartFailure())
+def active(identity: str) -> ActiveRestartFailure | NoActiveRestartFailure:
+    return _read(_path()).get(identity, NoActiveRestartFailure())
 
 
 def any_active() -> bool:
     return bool(_read(_path()))
 
 
-def _reserve_failure(identity: str, account: str) -> ActiveRestartFailure:
-    pair = _pair(identity, account)
+def _reserve_failure(identity: str) -> ActiveRestartFailure:
     with _edit() as failures:
-        failure = failures.get(pair)
+        failure = failures.get(identity)
         if failure is None:
             failure = ActiveRestartFailure(uuid4().hex, False)
-            failures[pair] = failure
+            failures[identity] = failure
     return failure
 
 
 def prepare(identity: str, notice: RestartFailureNotice) -> RestartFailureNotice:
     if "failure_id" in notice:
         return notice
-    return {**notice, "failure_id": _reserve_failure(identity, notice["account"]).id}
+    return {**notice, "failure_id": _reserve_failure(identity).id}
 
 
-def reserve_notice_key(identity: str, account: str) -> str:
+def reserve_notice_key(identity: str) -> str:
     """Use the same key space as the restart failure notice."""
-    return _KEY_PREFIX + _reserve_failure(identity, account).id
+    return _KEY_PREFIX + _reserve_failure(identity).id
 
 
 def deliver(identity: str, notice: RestartFailureNotice, send: Callable[[str], bool]) -> bool:
-    """Serialize delivery for this pair without holding the state lock during transport."""
-    pair = _pair(identity, notice["account"])
+    """Serialize delivery for this session without holding the state lock during transport."""
     folder = _path().parent / "restart-notice-locks"
     folder.mkdir(parents=True, exist_ok=True)
-    with file_lock.exclusive(folder / pair):
+    with file_lock.exclusive(folder / sha256(identity.encode()).hexdigest()):
         prepared = prepare(identity, notice)
-        failure = active(identity, notice["account"])
+        failure = active(identity)
         if not isinstance(failure, ActiveRestartFailure) or failure.id != prepared.get("failure_id"):
             return True
         if failure.accepted:
@@ -137,15 +142,23 @@ def deliver(identity: str, notice: RestartFailureNotice, send: Callable[[str], b
         if not _sender_accepted(key) and not send(key):
             return False
         with _edit() as failures:
-            if failures.get(pair) == failure:
-                failures[pair] = ActiveRestartFailure(failure.id, True)
+            current = failures.get(identity)
+            if current is not None and current.id == failure.id:
+                failures[identity] = replace(current, accepted=True)
         return True
 
 
-def close(identity: str, account: str, failure_id: str) -> None:
+def close(identity: str, failure_id: str) -> None:
     """Close only the failure associated with the observed launch."""
-    pair = _pair(identity, account)
     with _edit() as failures:
-        failure = failures.get(pair)
+        failure = failures.get(identity)
         if failure is not None and failure.id == failure_id:
-            del failures[pair]
+            del failures[identity]
+
+
+def end_at(identity: str, failure_id: str, at: datetime) -> None:
+    """Keep the failure of a session that runs without quota until the quota returns."""
+    with _edit() as failures:
+        failure = failures.get(identity)
+        if failure is not None and failure.id == failure_id:
+            failures[identity] = replace(failure, latest_end=at.timestamp())

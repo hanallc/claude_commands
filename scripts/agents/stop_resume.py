@@ -4235,7 +4235,7 @@ def _watch_resume(identity: str, pane: str, account: str,
                       and isinstance(started.started, str) else sessions.process_start(pid))
         if generation:
             kind = "codex" if isinstance(started, herdr.AgentLaunched) else "claude"
-            stay = _failure_stay_deadline(identity, account, pid, generation, kind, observed_at=monotonic())
+            stay = _failure_stay_deadline(identity, pid, generation, kind, observed_at=monotonic())
             _ = _detach(["stay", "--session", identity, "--pane", pane,
                      "--account", account, "--pid", str(pid), "--generation", generation, "--why", why,
                      *_failure_stay_arguments(stay),
@@ -4482,11 +4482,11 @@ class FailureStaySource(Enum):
     CAPTURE = "capture"
 
 
-def _failure_stay_deadline(identity: str, account: str, pid: int, generation: str,
+def _failure_stay_deadline(identity: str, pid: int, generation: str,
                            kind: Literal["claude", "codex"], *, observed_at: float
                            ) -> FailureStayDeadline | shutdown_failures.NoActiveRestartFailure:
     try:
-        failure = shutdown_failures.active(identity, account)
+        failure = shutdown_failures.active(identity)
         if isinstance(failure, shutdown_failures.ActiveRestartFailure):
             stay = conf.read("shutdown").number("stay_seconds")
             began = accounts.session_started_at(pid, generation)
@@ -4515,7 +4515,12 @@ def _confirm_failure_stay(identity: str, account: str, pid: int, generation: str
             native = pane_reader.native_process(pid, stay.kind)
             if native.current_identity != identity or native.started != generation:
                 return False
-        shutdown_failures.close(identity, account, stay.failure_id)
+        exhausted = accounts.exhausted_account(account, datetime.now(timezone.utc))
+        if isinstance(exhausted, accounts.ExhaustedAccount):
+            # The quota check stops this session again, so the outage continues until the reset.
+            shutdown_failures.end_at(identity, stay.failure_id, exhausted.reset)
+            return False
+        shutdown_failures.close(identity, stay.failure_id)
         return True
     except Exception as error:
         print(f"{identity}: could not close the restart failure: {' '.join(str(error).splitlines())}", file=sys.stderr)
@@ -4542,7 +4547,10 @@ def _check_stay(identity: str, pane: str, account: str, pid: int, generation: st
         deadline = worker_lifecycle.effective_deadline(turn.submitted_at + settings.number("opening_prompt_seconds"))
     if failure_stay is FailureStaySource.CAPTURE:
         kind = "codex" if account.startswith("codex") else "claude"
-        failure_stay = _failure_stay_deadline(identity, account, pid, generation, kind, observed_at=began)
+        failure_stay = _failure_stay_deadline(identity, pid, generation, kind, observed_at=began)
+    if turn is None and isinstance(failure_stay, FailureStayDeadline):
+        # An exit in this window is an early exit of the same outage, so the failure stays open until the window ends.
+        failure_stay = replace(failure_stay, at=max(failure_stay.at, deadline))
     checked_failure_stay = False
     while _same_process(pid, generation):
         now = monotonic()
@@ -4598,9 +4606,9 @@ def _send_move_push(push: RenderedPush, key: str, *, require_sent: bool = False)
 RESTART_FAILED_ALERT = 40
 
 
-def restart_failure_recorded(identity: str, account: str) -> bool:
+def restart_failure_recorded(identity: str) -> bool:
     try:
-        return isinstance(shutdown_failures.active(identity, account), shutdown_failures.ActiveRestartFailure)
+        return isinstance(shutdown_failures.active(identity), shutdown_failures.ActiveRestartFailure)
     except (OSError, ValueError) as error:
         print(f"{identity}: could not read the restart failure: {error}", file=sys.stderr)
         return False
@@ -4621,7 +4629,7 @@ def observe_restart_stay(identity: str, pane: str, kind: Literal["claude", "code
         if not isinstance(live, LiveMoveSource) or live.session.account in ("", "unknown account"):
             return
         account = live.session.account
-        stay = _failure_stay_deadline(identity, account, live.pid, live.started, kind, observed_at=monotonic())
+        stay = _failure_stay_deadline(identity, live.pid, live.started, kind, observed_at=monotonic())
         if not isinstance(stay, FailureStayDeadline):
             return
         if monotonic() >= stay.at:
@@ -7683,7 +7691,8 @@ def main(argv: list[str] | None = None) -> int:
             if lock is file_lock.LockResult.BUSY:
                 _ = output.write(f"{identity}: a stay check already holds this session\n")
                 if isinstance(failure_stay, FailureStayDeadline):
-                    _await_failure_stay(identity, account, pid, generation, failure_stay)
+                    _await_failure_stay(identity, account, pid, generation, replace(
+                        failure_stay, at=max(failure_stay.at, monotonic() + conf.read("shutdown").number("stay_seconds"))))
                 return 0
             cause = _check_stay(identity, cast(str, args.pane), account, pid, generation,
                                 cast(str, args.requester), cast(str, args.why), failure_stay=failure_stay)

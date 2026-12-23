@@ -604,12 +604,15 @@ The producer upkeep, the unit watchdog and the start of a parked worker for a ru
 An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
 A standalone resume failure uses a keyed `accounts.restart_failed` push.
 If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
-Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
+Standalone failures, watchdog recovery, and manual retries share one active failure ID per session, on each account.
+One outage of a session sends one phone message, whatever the number of starts.
 The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
 The watchdog keeps the ID when it removes the outage.
 The watchdog keeps one notice per failure ID while the outage stays open.
 If recovery finishes and the unit stays down, the watchdog attempts each pending notice and keeps any failed delivery pending.
 The launch observer checks the same process at its `shutdown.stay_seconds` deadline and closes only the ID it captured.
+A standalone start keeps the ID until its early-exit window ends.
+If the account has 0% left at that deadline, the ID stays active until the reset of the account.
 The move check observes the process for `stay_seconds` from the start of the move check.
 If the process exits early, the ID stays active. If the process start time is unavailable, the check measures the stay from observation.
 A failure after a confirmed stay gets a new ID and can send within the previous alert's repeat window.

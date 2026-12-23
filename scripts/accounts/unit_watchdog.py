@@ -672,7 +672,7 @@ def _run_pass(now: datetime, *, dry_run: bool, exited: ExitRecovery | None = Non
 def _retain_exit(exited: ExitRecovery, outage: DownOutage, state: dict[str, DownOutage]) -> None:
     if exited.notice is not None:
         notice = shutdown_failures.prepare(exited.identity, exited.notice)
-        active = shutdown_failures.active(exited.identity, notice["account"])
+        active = shutdown_failures.active(exited.identity)
         if isinstance(active, shutdown_failures.ActiveRestartFailure) and active.id == notice.get("failure_id"):
             notices = outage.setdefault("restart_notices", {})
             if active.id not in notices:

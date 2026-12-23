@@ -8376,7 +8376,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertIn("stopped 0.6 s", log)
         self.assertLess(self.clock.elapsed, conf.read("shutdown").number("stay_seconds"))
         push.assert_called_once()
-        failure = shutdown_failures.active(self.entry["session_id"], "claude3")
+        failure = shutdown_failures.active(self.entry["session_id"])
         self.assertIsInstance(failure, shutdown_failures.ActiveRestartFailure)
         assert isinstance(failure, shutdown_failures.ActiveRestartFailure)
         text, actual_key = cast(tuple[RenderedPush, str], push.call_args.args)
@@ -8385,7 +8385,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(text.message, "Action: In the natedev session, run: /agents resume alpha --to claude3")
         self.start.assert_not_called()
 
-    def test_restart_failure_reuses_the_send_key_for_the_same_session_and_account(self) -> None:
+    def test_restart_failure_reuses_the_send_key_for_the_same_session(self) -> None:
         from scripts.accounts import unit_watchdog
 
         keys: list[str] = []
@@ -8403,8 +8403,8 @@ class StopResumeTests(unittest.TestCase):
                 self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": generation}))
             self.assertTrue(stop_resume.send_restart_failure("other-session", notice))
             self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "account": "claude4"}))
-        self.assertEqual(len(keys), 3)
-        self.assertEqual(len(set(keys)), 3)
+        self.assertEqual(len(keys), 2)
+        self.assertEqual(len(set(keys)), 2)
 
     def test_failed_restart_can_send_again_after_a_confirmed_stay(self) -> None:
         from scripts.accounts import unit_watchdog
@@ -8458,7 +8458,6 @@ class StopResumeTests(unittest.TestCase):
         def process(_pid: int, _started: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
             if self.clock.elapsed < exit_at:
                 return live
-            self.assertEqual(shutdown_failures.active(identity, account_label), shutdown_failures.NoActiveRestartFailure())
             return sessions.SessionNotLive()
 
         self.process.side_effect = process
@@ -8472,8 +8471,9 @@ class StopResumeTests(unittest.TestCase):
                 identity, account_label, "", "account move", self.clock.elapsed, self.client, math.inf)
         self.assertIsInstance(result, stop_resume.ResumeFailed)
         self.assertGreaterEqual(self.clock.elapsed, exit_at)
+        self.assertIsInstance(shutdown_failures.active(identity), shutdown_failures.ActiveRestartFailure)
 
-    def test_standalone_resume_sends_a_new_notice_after_its_failure_stay_deadline(self) -> None:
+    def test_an_exit_in_the_stay_window_sends_no_second_notice(self) -> None:
         identity = self.entry["session_id"]
         notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="previous",
                                                         session="alpha", reference="alpha")
@@ -8491,13 +8491,52 @@ class StopResumeTests(unittest.TestCase):
 
             self.process.side_effect = process
             self.assertEqual(stop_resume.main([*args, "--log", str(self.root / "stay.log")]), 1)
-        self.assertEqual(push.call_count, 2)
-        first = cast(tuple[RenderedPush, str], push.call_args_list[0].args)
-        second = cast(tuple[RenderedPush, str], push.call_args_list[1].args)
-        self.assertNotEqual(first[1], second[1])
-        active = shutdown_failures.active(identity, "claude3")
+        push.assert_called_once()
+        _, key = cast(tuple[RenderedPush, str], push.call_args.args)
+        active = shutdown_failures.active(identity)
         assert isinstance(active, shutdown_failures.ActiveRestartFailure)
-        self.assertEqual(second[1], f"resume-ended:{active.id}")
+        self.assertEqual(key, f"resume-ended:{active.id}")
+
+    def test_one_outage_sends_one_message_until_a_start_stays_with_quota(self) -> None:
+        identity = self.entry["session_id"]
+        required = conf.read(self.root / "configuration" / "shutdown.conf").number("stay_seconds")
+        empty = accounts.ExhaustedAccount("claude3", datetime.now(timezone.utc) + timedelta(days=2))
+        notice = shutdown_failures.RestartFailureNotice(account="claude3", generation="first",
+                                                        session="alpha", reference="alpha")
+
+        def start(account_label: str, lifetime: float) -> str:
+            exit_at = self.clock.elapsed + lifetime
+
+            def process(pid: int, started: str) -> sessions.LiveSessionProcess | sessions.SessionNotLive:
+                return sessions.LiveSessionProcess(pid, started) if self.clock.elapsed < exit_at else sessions.SessionNotLive()
+
+            self.process.side_effect = process
+            return _REAL_CHECK_STAY(identity, "w1:p2", account_label, 456, f"generation-{exit_at}")
+
+        with (patch.object(stop_resume, "_send_move_push", return_value=True) as push,
+              patch.object(accounts, "exhausted_account", return_value=empty) as quota):
+            self.assertTrue(stop_resume.send_restart_failure(identity, notice))
+            for lifetime in (required / 3, required * 1.2, required * 0.8, required * 2.5):
+                early = lifetime < required
+                self.assertEqual(bool(start("claude3", lifetime)), early)
+                self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "generation": str(lifetime)}))
+            self.assertTrue(stop_resume.send_restart_failure(identity, {**notice, "account": "claude4"}))
+            push.assert_called_once()
+            failure = shutdown_failures.active(identity)
+            assert isinstance(failure, shutdown_failures.ActiveRestartFailure)
+            self.assertEqual(failure.latest_end, empty.reset.timestamp())
+
+            quota.return_value = accounts.AccountHasQuota()
+            self.assertEqual(start("claude3", required * 2), "")
+            self.assertEqual(shutdown_failures.active(identity), shutdown_failures.NoActiveRestartFailure())
+            self.assertTrue(stop_resume.send_restart_failure(identity, notice))
+            self.assertEqual(push.call_count, 2)
+
+            # The reset of the account ends an outage with no quota.
+            failure = shutdown_failures.active(identity)
+            assert isinstance(failure, shutdown_failures.ActiveRestartFailure)
+            shutdown_failures.end_at(identity, failure.id, datetime.now(timezone.utc) - timedelta(seconds=1))
+            self.assertEqual(shutdown_failures.active(identity), shutdown_failures.NoActiveRestartFailure())
 
     def test_upgrade_starts_without_failures_from_legacy_sender_receipts(self) -> None:
         identity = self.entry["session_id"]
