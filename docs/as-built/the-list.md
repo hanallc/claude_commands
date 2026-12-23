@@ -1224,12 +1224,12 @@ Only `done` and `refused` store `result` and `result_at`.
 - Run `go_check.py` directly before the action.
 - `the_list.py go-result <item> <ask> --state not-started --result <reason>` returns a Go when no part of its action ran.
   If a part ran, send `done` or `refused`.
-  The team or the target can return it. The request goes from `running` to `given` with the same go id.
+  Only the target can return it, because the target ran the check. The request goes from `running` to `given` with the same go id.
   The next `go_check.py` of that id prints `go ok` again. The item log keeps the reason.
   An older Go without team details stays `given`. Its ledger record decides whether it was used.
   The command asks the server, so it works from the Mac and from a session that cannot write the ledger.
   Repeat the command when it reports that the server is not available.
-  Do not repeat it after a later `go_check.py` printed `go ok`. A return then frees the new start.
+  A repeat after a later `go ok` of the target is a false report, because it frees the new start.
 - `the_list.py go-close-in-tab <item> <ask>` records the Go that nate gave in the team tab.
   The team or the target can close an open request.
 - `close_go_no` records a No on an open request.

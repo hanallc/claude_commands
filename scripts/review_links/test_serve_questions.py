@@ -1254,7 +1254,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         accepted = (0, "go ok: Merge needsme to main.\n")
         self.assertEqual(run(go_check.main, entry.stem), accepted)
         self.assertEqual(run(the_list.main, *give_back, session=morty.current_session),
-                         (1, "the_list: only the Go team or target can change this request\n"))
+                         (1, f"the_list: only {unit.name}, the target of this Go, can return it\n"))
         address.return_value = ("127.0.0.1", 1)
         result, output = run(the_list.main, *give_back)
         self.assertEqual(result, 1)

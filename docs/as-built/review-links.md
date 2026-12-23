@@ -3915,8 +3915,9 @@ When that write cannot confirm folder durability, the mark is on disk, and the s
 A second use, another caller and an unknown id get one refusal line and exit 1.
 
 The target runs the check directly before the action.
-When no part of the action ran, the team or the target sends `the_list.py go-result <item> <ask> --state not-started --result "<reason>"`.
-When a part ran, it sends `done` or `refused`.
+When no part of the action ran, the target sends `the_list.py go-result <item> <ask> --state not-started --result "<reason>"`.
+When a part ran, the team or the target sends `done` or `refused`.
+Another session, the team included, gets a refusal that names the target.
 `go_ledger.give_back` holds the ledger lock, then the List lock, in the order of the check.
 It marks the ledger record not used first. Then the List returns the running request to given, with the same go id.
 After a stop between the two writes, the List still has the request as running, so a check refuses the Go.

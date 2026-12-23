@@ -6382,18 +6382,18 @@ the_list.fire_scheduled(timedelta(minutes=2))
     def test_a_go_that_did_not_start_returns_for_one_more_check(self) -> None:
         ledger = self.root / "reviews"
         _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
-        for details, caller in ((list_records.GoRequestDetails(RUNNER.id, "The merge waits."), RUNNER),
-                                (list_records.GoRequestDetails(RUNNER.id, "The merge waits."), OWNER),
-                                (list_records.NoGoDetails.LEGACY, OWNER)):
-            with self.subTest(details=details, caller=caller.name):
+        for details in (list_records.GoRequestDetails(RUNNER.id, "The merge waits."), list_records.NoGoDetails.LEGACY):
+            with self.subTest(details=details):
                 item, go_id = self.started_go(details, ledger)
                 give_back = partial(go_ledger.give_back, ledger, MORTY.id, item.id, "A1")
-                for reason, person in (("The session stopped.", OTHER), ("two\nlines", caller)):
-                    self.assertFalse(give_back(reason=reason, caller=person)["ok"])
+                for person in (RUNNER, OTHER):  # RUNNER is the team, not the target.
+                    self.assertEqual(give_back(reason="The session stopped.", caller=person),
+                                     {"ok": False, "text": f"only {OWNER.name}, the target of this Go, can return it"})
+                self.assertFalse(give_back(reason="two\nlines", caller=OWNER)["ok"])
                 self.assertTrue(go_ledger.read(ledger, go_id)["used"])
                 self.assertEqual(list_records.load(MORTY.id, item.id), item)
                 for _ in range(2):  # The second command repeats a return whose answer was lost.
-                    self.assertEqual(give_back(reason="The session stopped.", caller=caller), {"ok": True, "text": "given"})
+                    self.assertEqual(give_back(reason="The session stopped.", caller=OWNER), {"ok": True, "text": "given"})
                 saved = list_records.load(MORTY.id, item.id)
                 self.assertEqual((saved.asks[0].status, saved.unread_since),
                                  (list_records.AskGiven(START, go_id), item.unread_since))
@@ -6406,7 +6406,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         ledger = self.root / "reviews"
         _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
         item, go_id = self.started_go(list_records.GoRequestDetails(RUNNER.id, "The merge waits."), ledger)
-        give_back = partial(go_ledger.give_back, ledger, MORTY.id, item.id, "A1", reason="The session stopped.", caller=RUNNER)
+        give_back = partial(go_ledger.give_back, ledger, MORTY.id, item.id, "A1", reason="The session stopped.", caller=OWNER)
         with patch.object(the_list, "return_go", side_effect=OSError("stopped")), self.assertRaisesRegex(OSError, "stopped"):
             _ = give_back()
         self.assertFalse(go_ledger.read(ledger, go_id)["used"])
@@ -6450,7 +6450,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         ledger = self.root / "reviews"
         _ = self.enterContext(patch.object(the_list, "now", return_value=START + timedelta(seconds=10)))
         item, _ = self.started_go(list_records.GoRequestDetails(RUNNER.id, "The merge waits."), ledger)
-        self.assertTrue(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="The session stopped.", caller=RUNNER)["ok"])
+        self.assertTrue(go_ledger.give_back(ledger, MORTY.id, item.id, "A1", reason="The session stopped.", caller=OWNER)["ok"])
         ask = self.open_go_request(item)
         self.assertIsInstance(list_records.load(MORTY.id, item.id).unread_since, datetime)
         given = the_list.give_go(MORTY.id, item.id, ask.ask_id, "e" * 32, source="nate").item
