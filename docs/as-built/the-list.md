@@ -848,7 +848,8 @@ The Plan row shows no ETA or late reason.
 An unapproved New Plan shows New without a count. A Closed Plan keeps its saved state.
 The published page uses the member summaries from its scan.
 The open Plan lists each member by number with its title and state.
-The row version includes member revisions and the file stamps of the Plan document and the latest press.
+The row version includes the local date, member revisions and file stamps for the Plan document and the latest press.
+The first refresh with a new local date updates the heading in an open Plan.
 The page reads the document path from the Plan header and checks the file metadata.
 A member change or a document edit updates the page without a write to the Plan.
 
@@ -869,8 +870,9 @@ The SHA-256 of the document text identifies the revision.
 7. Record the revision and button in the Plan log when all items have results.
 8. Save the final texts and the completion time.
 
-**Work on now** starts each ready Queued item that supports the button.
-The start checks readiness again under the List write lock.
+**Work on now** starts each ready Queued item of any type.
+The List checks the state, owner and readiness again under the write lock.
+The current owner receives the start notice.
 Items that must wait go first in each owner's queue, in document order.
 A retry inserts each missing item after the nearest earlier item that the press placed in the same queue.
 The retry uses that item's current position. Without an earlier item, the missing item goes first.
@@ -878,10 +880,22 @@ The retry uses that item's current position. Without an earlier item, the missin
 **Add to queue** places only the items that this revision created.
 A retry inserts each missing item before the first later line that already has a queue position.
 If no later line has a position, the item goes last.
-Both buttons keep existing marks and leave items without an owner or outside **Queued** in place.
+Both buttons use the current owner when they place an item.
+If the owner changes, the press takes the new owner's queue lock and keeps the Plan order.
+The press saves the result after it writes the queue.
+Both buttons leave items without an owner or outside **Queued** in place.
 
+The result heading shows the button, local completion time and time zone.
+For an earlier day, the heading also shows the month and day.
 The result lists each item and its outcome.
-It reports unreadable lines, missing or repeated numbers, unresolved owners and problems with After entries to the producer.
+
+- **Started** identifies an item that the press started.
+- **Rank** shows the queue position at completion and any unfinished After items.
+  If the queue has no rank for the item, the result uses the configured word for Queued.
+- **No change** identifies an item already Working or an existing Queued item that **Add to queue** leaves in place.
+- **Did not start:** or **Not added:** gives the state as the page shows it or says the item has no owner.
+
+The press reports unreadable lines, missing or repeated numbers, unresolved owners and problems with After entries to the producer.
 The first line with a repeated number controls its item.
 If any After title has no unique match, the approval saves all After entries as text without links.
 The item stays Blocked until the producer corrects the dependency.

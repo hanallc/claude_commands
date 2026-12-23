@@ -3827,10 +3827,16 @@ def details(entry: ListRecord, today: datetime, secret: str, reviews: ReviewDisp
     approval_buttons = approval_status = ""
     panel = ""
     if isinstance(plan, plan_panel.PlanDetail):
+        def result_time(moment: datetime) -> str:
+            local = moment.astimezone(today.tzinfo)
+            if local.date() == today.date():
+                return local.strftime("%H:%M %Z")
+            return short_list_time(local, today.tzinfo)
+
         approval_buttons = plan_panel.buttons(entry.keeper, item, definition, plan.press)
         approval_status = plan_panel.running(plan.press, definition)
         panel = plan_panel.box(plan, lambda row: plan_item_cells(row, today, names.members, definition),
-                               definition, lambda moment: short_list_time(moment, user_zone()))
+                               definition, result_time)
     waiting = isinstance(visibility, list_question_delivery.WaitingForAnswer) and not awaits_check(item)
     sections = review_links(item, reviews, today, change_keys=change_keys) + waiting_note(entry, names, hidden=not waiting)
     failed = visibility.failed if isinstance(visibility, list_question_delivery.QuestionAttention) else NO_FAILED_QUESTIONS
@@ -4273,7 +4279,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
                     linked_review_versions, replies.read_data(), change_versions,
                     closed_picture_versions(pictures, facts["picture_urls"]), prose_version)
     if isinstance(plan, plan_panel.PlanView):
-        version_data += (plan.revisions, document_version)
+        version_data += (plan.revisions, document_version, today.date())
     # A new signing key needs fresh forms even when the item stays the same.
     card_version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     extra = ""

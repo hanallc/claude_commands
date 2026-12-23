@@ -126,29 +126,23 @@ def _button(keeper: staff.StaffId, item: ListItem, made: bool, button: ApprovalB
             return Unchanged(item.state.value)
         if isinstance(item.owner, UnassignedOwner):
             return Unchanged("No owner")
-        if not the_list.allows_work_buttons(keeper, item):
-            return Unchanged(list_records.item_type(item).value)
         if button == "Add to queue" or not _ready(keeper, item):
             queues.setdefault(item.owner, []).append(item.number)
             return Moved()
 
     def check(current: ListItem) -> None:
-        if (current.owner != item.owner or current.state is not ItemState.QUEUED
-                or not the_list.allows_work_buttons(keeper, current) or not _ready(keeper, current)):
+        if (current.state is not ItemState.QUEUED or isinstance(current.owner, UnassignedOwner)
+                or not _ready(keeper, current)):
             raise _NotReady(current)
 
     try:
         started = the_list.work_on_now(keeper, item.id, nonce, check=check)
     except _NotReady as error:
         current = error.item
-        if current.owner != item.owner:
-            return Unchanged("Owner changed")
         if current.state is not ItemState.QUEUED:
             return Unchanged(current.state.value)
         if isinstance(current.owner, UnassignedOwner):
             return Unchanged("No owner")
-        if not the_list.allows_work_buttons(keeper, current):
-            return Unchanged(list_records.item_type(current).value)
         queues.setdefault(current.owner, []).append(current.number)
         return Moved()
     notice = the_list.action_words_notice(started, nonce)
@@ -158,8 +152,10 @@ def _button(keeper: staff.StaffId, item: ListItem, made: bool, button: ApprovalB
 
 
 def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], button: ApprovalButton,
-           results: dict[int, ButtonResult], order_in_plan: tuple[int, ...]) -> None:
+           results: dict[int, ButtonResult], order_in_plan: tuple[int, ...],
+           queues: dict[staff.StaffId, list[int]]) -> list[int]:
     identities: list[str] = []
+    redirected: set[int] = set()
     try:
         with queue_order.locked(owner):
             for number in numbers:
@@ -168,12 +164,18 @@ def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], butt
                 except (ValueError, OSError) as error:
                     results[number] = Failed(str(error))
                     continue
-                if item.state is not ItemState.QUEUED or item.owner != owner:
-                    results[number] = Unchanged(item.state.value if item.owner == owner else "Owner changed")
+                if item.state is not ItemState.QUEUED:
+                    results[number] = Unchanged(item.state.value)
+                elif isinstance(item.owner, UnassignedOwner):
+                    results[number] = Unchanged("No owner")
+                elif item.owner != owner:
+                    # Release this queue before taking the lock for the current owner.
+                    queues.setdefault(item.owner, []).append(number)
+                    redirected.add(number)
                 else:
                     identities.append(item.id)
             if not identities:
-                return
+                return [number for number in numbers if number not in redirected]
             order = queue_order.read(owner)
             if button == "Work on now":
                 # Keep each saved item in place. Insert new items after the nearest earlier item in this queue.
@@ -218,8 +220,9 @@ def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], butt
                 queue_order.write(owner, changed)
     except (ValueError, OSError) as error:
         for number in numbers:
-            if isinstance(results[number], Moved):
+            if number not in redirected and isinstance(results[number], Moved):
                 results[number] = Failed(str(error))
+    return [number for number in numbers if number not in redirected]
 
 
 def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalButton, request: str) -> PlanApprovalResult:
@@ -318,9 +321,12 @@ def _apply(keeper: staff.StaffId, plan: ListItem, press: plan_press.OpenPress,
             results[number] = Failed(str(error))
         if isinstance(results[number], (Started, Unchanged)):
             checkpoint([number])
-    for owner, numbers in queues.items():
-        _place(keeper, owner, numbers, button, results, tuple(lines))
-        checkpoint(numbers)
+    while queues:
+        owner = next(iter(queues))
+        numbers = queues.pop(owner)
+        settled = _place(keeper, owner, numbers, button, results, tuple(lines), queues)
+        if settled:
+            checkpoint(settled)
 
     entries = tuple(LineResult(n, line.title, n in made, results[n]) for n, line in lines.items())
     result = PlanApprovalResult(revision, entries, tuple(problems), len(saved) == len(lines))

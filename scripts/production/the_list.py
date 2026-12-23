@@ -10565,9 +10565,19 @@ def allows_work_buttons(keeper: staff.StaffId, item: ListItem) -> bool:
             and list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.NEW)
 
 
+def _work_button_error(item: ListItem) -> ActionChanged:
+    return ActionChanged(f"Work on now and Add to queue are unavailable for {item.id} with this type or model.")
+
+
 def _require_work_buttons(keeper: staff.StaffId, item: ListItem) -> None:
     if not allows_work_buttons(keeper, item):
-        raise ActionChanged(f"Work on now and Add to queue are unavailable for {item.id} with this type or model.")
+        raise _work_button_error(item)
+
+
+def _require_work_type(item: ListItem) -> None:
+    if item_type(item) not in QUEUE_BUTTON_TYPES:
+        _open(item)
+        raise _work_button_error(item)
 
 
 def start_words(keeper: staff.StaffId, item: ListItem) -> str:
@@ -10587,7 +10597,7 @@ def has_priority_start(item: ListItem, request: str) -> bool:
 
 
 def work_on_now(keeper: staff.StaffId, identity: str, request: str, *,
-                check: Callable[[ListItem], None] = lambda _: None) -> ListItem:
+                check: Callable[[ListItem], None] = _require_work_type) -> ListItem:
     page = PageRequest(request_id(request), "work-on-now", "Work on now")
     return start_item(keeper, identity, {}, source=PAGE_SOURCE, page=page, check=check)
 
@@ -10739,7 +10749,8 @@ def start_item(keeper: staff.StaffId, identity: str, changes: ItemChanges, *, so
         check(item)
         _open(item)
         if isinstance(page, PageRequest):
-            _require_work_buttons(keeper, item)
+            if not _new_model(keeper):
+                raise _work_button_error(item)
             if item.state not in (ItemState.NEW, ItemState.QUEUED):
                 raise ActionChanged(f"Only a New or Queued item can start here. {identity} is {item.state}.")
             if isinstance(item.owner, UnassignedOwner):

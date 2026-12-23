@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from scripts.lib import atomic_file
 from scripts.list_stop import admission
-from scripts.production import list_records, list_settings, plan_approval, plan_press, queue_order, record_store, test_the_list, the_list
+from scripts.production import list_records, list_settings, plan_approval, plan_press, queue_order, record_store, staff, test_the_list, the_list
 from scripts.production.list_records import (
     ItemChange, ItemMark, ItemState, ItemType, ListItem, PageFeedback, PlanApproved, StepStarted, UnassignedOwner,
 )
@@ -104,9 +104,80 @@ class PlanApprovalTests(unittest.TestCase):
                 assert isinstance(press, plan_press.CompletePress)
                 prefix = "Did not start: " if button == "Work on now" else "Not added: "
                 self.assertEqual([press.texts[item.number] for item in items], [
-                    prefix + "it is new.", "No change", prefix + "it is delivered.",
-                    prefix + "it is scheduled.", prefix + "it is answered.", prefix + "it is closed.",
+                    prefix + "it is New.", "No change", prefix + "it is Delivered.",
+                    prefix + "it is Scheduled.", prefix + "it is Answered.", prefix + "it is Closed.",
                 ])
+
+    def test_work_on_now_starts_ready_tasks_questions_and_plans_and_moves_waiting_ones_first(self) -> None:
+        for kind in (ItemType.TASK, ItemType.QUESTION, ItemType.PLAN):
+            with self.subTest(kind=kind), private_plan() as plan:
+                other = queued("Other work")
+                ready = the_list.add(KEEPER, "Draft", owner=OWNER.id, source="nate", from_unit_queue=True,
+                                     changes={"state": ItemState.QUEUED, "item_type": kind})
+                waiting = the_list.add(KEEPER, "Review", owner=OWNER.id, source="nate", from_unit_queue=True,
+                                       changes={"state": ItemState.QUEUED, "item_type": kind,
+                                                "marks": frozenset({ItemMark.PAUSED})})
+                self.assertEqual((ready.state, waiting.state), (ItemState.QUEUED, ItemState.QUEUED))
+                text = line(ready.number, ready.title) + line(waiting.number, waiting.title)
+                result = plan_approval.approve(KEEPER, plan.id, text, "Work on now", REQUEST)
+                self.assertTrue(result.approved)
+                started, moved = result.lines
+                self.assertIsInstance(started.result, Started)
+                self.assertIs(load(ready.number).state, ItemState.WORKING)
+                self.assertEqual(moved.result, Moved())
+                self.assertEqual(load(waiting.number), waiting)
+                self.assertEqual(queue_order.read(OWNER.id), (waiting.id, other.id))
+
+    def test_work_on_now_starts_the_item_and_notifies_the_owner_at_start(self) -> None:
+        with private_plan() as plan:
+            target = queued("Draft")
+            start = the_list.work_on_now
+
+            def reassign(keeper: staff.StaffId, identity: str, request: str, *,
+                         check: Callable[[ListItem], None]) -> ListItem:
+                _ = the_list.update(keeper, identity, {"owner": RUNNER.id}, source="nate")
+                return start(keeper, identity, request, check=check)
+
+            with patch.object(the_list, "work_on_now", reassign):
+                result = plan_approval.approve(KEEPER, plan.id, line(target.number, target.title), "Work on now", REQUEST)
+            self.assertTrue(result.approved)
+            item = load(target.number)
+            self.assertEqual((item.owner, item.state), (RUNNER.id, ItemState.WORKING))
+            notice, = the_list.feedback_requests(item).values()
+            self.assertEqual(result.lines[0].result, Started(notice.request))
+            self.assertEqual(notice.recipient, RUNNER.id)
+
+    def test_a_waiting_item_joins_the_current_owners_queue_in_plan_order(self) -> None:
+        for button in BUTTONS:
+            for placed in (False, True):
+                with self.subTest(button=button, placed=placed), private_plan() as plan:
+                    other = the_list.add(KEEPER, "Other work", owner=RUNNER.id, source="nate",
+                                         changes={"item_type": ItemType.BUG})
+                    _ = the_list.queue_item(KEEPER, other.id, top=False, source="nate")
+                    _ = the_list.reserve_numbers(KEEPER, 3 if placed else 1)
+                    text = line(3, "Review", after="item 2")
+                    if placed:
+                        text = (line(4, "Draft", owner=RUNNER.name, after="item 2") + text
+                                + line(5, "Publish", owner=RUNNER.name, after="item 2"))
+                    locked = queue_order.locked
+
+                    @contextmanager
+                    def reassign_before_lock(owner: staff.StaffId) -> Generator[None]:
+                        if owner == OWNER.id:
+                            _ = the_list.update(KEEPER, "L3", {"owner": RUNNER.id}, source="nate")
+                        with locked(owner):
+                            yield
+
+                    with patch.object(queue_order, "locked", reassign_before_lock):
+                        result = plan_approval.approve(KEEPER, plan.id, text, button, REQUEST)
+                    self.assertTrue(result.approved)
+                    item = load(3)
+                    self.assertEqual((item.owner, item.state), (RUNNER.id, ItemState.QUEUED))
+                    self.assertEqual([row.result for row in result.lines if row.number == 3], [Moved()])
+                    self.assertEqual(queue_order.read(OWNER.id), ())
+                    group = ("L4", "L3", "L5") if placed else ("L3",)
+                    expected = (*group, other.id) if button == "Work on now" else (other.id, *group)
+                    self.assertEqual(queue_order.read(RUNNER.id), expected)
 
     def test_button_order_and_repeated_approval(self) -> None:
         for button in BUTTONS:

@@ -7,6 +7,7 @@ import re
 import shutil
 import unittest
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import override
 from unittest.mock import patch
@@ -136,22 +137,19 @@ class PlanPanelTests(ListPageFixture):
                                    complete=False, definition=workflow.read(), button="Work on now")
         self.assertEqual(words[3], "Waiting")
 
-    def test_completed_press_explains_the_owner_and_type_for_each_button(self) -> None:
+    def test_both_buttons_explain_a_missing_owner_and_use_the_configured_state_word(self) -> None:
         config = conf.path("workflow")
-        original = config.read_text(encoding="utf-8")
-        for task, article in (("Task", "a Task"), ("Errand", "an Errand")):
-            _ = config.write_text(with_words(original, {"types.task": task}), encoding="utf-8")
-            for button in BUTTONS:
-                with self.subTest(button=button, task=task):
-                    cases = [("No owner", "it has no owner."), ("Owner changed", "its owner changed."),
-                             ("Question", "it is a Question."), ("Task", f"it is {article}."), ("Plan", "it is a Plan.")]
-                    lines = tuple(plan_press.LineResult(number, reason, False, plan_press.Unchanged(reason))
-                                  for number, (reason, _) in enumerate(cases, 2))
-                    result = plan_press.PlanApprovalResult("b" * 64, lines, (), True)
-                    words = plan_results.results(result, {}, staff.snapshot(), lambda item: item.title,
-                                               complete=True, definition=workflow.read(), button=button)
-                    prefix = "Did not start: " if button == "Work on now" else "Not added: "
-                    self.assertEqual([words[row.number] for row in lines], [prefix + text for _, text in cases])
+        words = with_words(config.read_text(encoding="utf-8"), {"states.delivered": "Ready for review"})
+        _ = config.write_text(words, encoding="utf-8")
+        lines = (plan_press.LineResult(2, "Draft", True, plan_press.Unchanged("No owner")),
+                 plan_press.LineResult(3, "Publish", False, plan_press.Unchanged("Delivered")))
+        result = plan_press.PlanApprovalResult("b" * 64, lines, (), True)
+        for button in BUTTONS:
+            with self.subTest(button=button):
+                texts = plan_results.results(result, {}, staff.snapshot(), lambda item: item.title,
+                                             complete=True, definition=workflow.read(), button=button)
+                prefix = "Did not start: " if button == "Work on now" else "Not added: "
+                self.assertEqual(texts, {2: prefix + "it has no owner.", 3: prefix + "it is Ready for review."})
 
     def test_only_the_press_changes_the_row_version_and_the_result_column(self) -> None:
         plan = self.add("Package", ItemState.NEW, item_type=ItemType.PLAN)
@@ -178,13 +176,16 @@ class PlanPanelTests(ListPageFixture):
         detail = self.detail(plan)
         self.assertNotIn("Work on now runs.", detail)
         table = detail.split("data-plan-items", 1)[1].split("</table>", 1)[0]
-        self.assertIn("<th>Result of Work on now, Nov 16 13:00 EST</th>", table)
+        self.assertIn("<th>Result of Work on now, 13:00 EST</th>", table)
         existing, missing = [match[1] for match in re.finditer(r"<tr[^>]*>(.*?)</tr>", table)][1:]
         self.assertRegex(existing, rf'<a [^>]*href="[^"]+">#{outside.number}</a>')
         self.assertIn(">Working</span>", existing)
         self.assertIn("<td>No change</td>", existing)
         self.assertIn("<td>Missing work</td><td></td><td>Started</td>", missing)
         self.assertNotIn("<a ", missing)
+        yesterday = replace(done, completed_at=NOW - timedelta(hours=14))
+        plan_press.write(MORTY.id, plan.id, yesterday)
+        self.assertIn("<th>Result of Work on now, Nov 15 23:00 EST</th>", self.detail(plan))
         list_settings.write_model(list_records.folder(MORTY.id), list_settings.Model.OLD)
         self.assertNotIn("Result of Work on now", self.detail(plan))
         plan_press.write(MORTY.id, plan.id, pending)
@@ -314,7 +315,7 @@ class PlanPanelTests(ListPageFixture):
  release();
  const panel=()=>recordDetails(row(1)).querySelector('[data-plan-items]');
  await until(()=>panel()?.querySelector('th:nth-child(3)'));
- check(panel().querySelector('th:nth-child(3)').textContent==='Result of Work on now, Nov 16 13:00 EST',
+ check(panel().querySelector('th:nth-child(3)').textContent==='Result of Work on now, 13:00 EST',
        'The result heading must show the action, local time and zone.');
  const results=()=>[...panel().querySelector('table').tBodies[0].rows].map(tr=>tr.cells[2]?.textContent).join('|');
  check(results()==='Started|Rank 1. After item 3|Did not start: it has no owner.|Started','The four results must match the items.');
@@ -375,7 +376,7 @@ class PlanPanelTests(ListPageFixture):
  await until(()=>current().querySelector('[data-plan-number="8"] td:nth-child(3)')?.textContent==='Rank 2');
  check(!current().innerText.includes('Queue these items runs.'),'The completed status must replace the pending status.');
  check(current().querySelector('[data-plan-items] th:nth-child(3)').textContent===
-       'Result of Queue these items, Nov 16 13:00 EST','The heading must use the new label.');
+       'Result of Queue these items, 13:00 EST','The heading must use the new label.');
  const items=[...current().querySelector('[data-plan-items] table').tBodies[0].rows];
  check(items.some(tr=>tr.textContent.includes('Prepare') && tr.cells[2]?.textContent==='Rank 1'),
        'The first item must keep its place.');

@@ -3,7 +3,7 @@
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts.production import list_records, plan_press, staff, the_list, workflow
-from scripts.production.list_records import ItemState, ItemType, ListSummary
+from scripts.production.list_records import ItemState, ListSummary
 
 
 def _unchanged(reason: str, button: plan_press.ApprovalButton, definition: workflow.Definition) -> str:
@@ -12,13 +12,7 @@ def _unchanged(reason: str, button: plan_press.ApprovalButton, definition: workf
     prefix = "Did not start" if button == "Work on now" else "Not added"
     if reason == "No owner":
         return f"{prefix}: it has no owner."
-    if reason == "Owner changed":
-        return f"{prefix}: its owner changed."
-    if reason in ItemState:
-        return f"{prefix}: it is {reason.lower()}."
-    word = definition.word(ItemType(reason))
-    article = "an" if word[:1].lower() in "aeiou" else "a"
-    return f"{prefix}: it is {article} {word}."
+    return f"{prefix}: it is {definition.word(ItemState(reason))}."
 
 
 def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSummary],
