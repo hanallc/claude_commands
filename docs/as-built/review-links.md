@@ -5601,6 +5601,7 @@ Each held request stays pending until the release, also after a server restart, 
 A page read that stops at the 300 s limit does not cancel the request.
 In a List stop, the New item command reads until the result is final.
 With no List stop, the command does not wait for a held save. It ends after `page_request_timeout_seconds` and says that the server has the item and repeats the save.
+The text also tells the caller to run the same command again later to read the List number.
 The command gives that text only when the server gave a hold for this request.
 If the server gives no answer, the command says that the result is not known and that a second run is safe.
 The command keeps its draft in both cases. A second run sends the same request ID, so it files the item only one time.

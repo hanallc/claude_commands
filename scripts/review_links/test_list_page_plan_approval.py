@@ -340,9 +340,7 @@ class PlanActionTests(unittest.TestCase):
             self.assertIn("- Publish: No item number.", notice.words)
             self.assertEqual(notice.state, "sent")
             self.assertEqual(attempts, [(plan.producer, notice.words)])
-            self.assertEqual([entry.what.request for entry in saved.log
-                              if isinstance(entry.what, list_records.PageFeedback) and entry.what.state == "pending"],
-                             [notice.request])
+            self.assertEqual([entry.what for entry in saved.log if isinstance(entry.what, list_records.PageFeedback)], [notice])
 
     def test_invalid_approval_form(self) -> None:
         with private_plan() as plan:

@@ -379,9 +379,18 @@ class PlanPanelTests(ListPageFixture):
  const form=detail().querySelector('[data-feedback-form]');
  form.elements.words.value='Check the release notes.';
  form.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
+ const post=window.fetch;
+ let delivered=false;
+ window.fetch=async(path,options)=>{
+  const response=await post(path,options);
+  // The server answers this read only after the delivery ends.
+  if(String(path).includes('words-status=1')) delivered=true;
+  return response;
+ };
  form.querySelector('[value="tell"]').click();
  check(form.dataset.sending,'Tell must submit the words.');
  await until(()=>!form.dataset.sending);
+ await until(()=>delivered);
  checkPending();
 """)
             note, = the_list.feedback_requests(list_records.load(MORTY.id, retry.id)).values()

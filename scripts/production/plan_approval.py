@@ -51,7 +51,8 @@ def save_producer_notice(keeper: staff.StaffId, identity: str, lines: tuple[Prod
         words.append(f"- {title}: {line.reason}")
     words.append("Correct the plan or the item. If you change the plan, save it with plan_tool.py save.")
     message = "\n".join(words)
-    notice = list_records.PageFeedback(key, message, action="action-words", form_words=message,
+    # The mark gives the List timer each repeat. Set here, it adds no person and no note about an open choice.
+    notice = list_records.PageFeedback(key, message, action="action-words", form_words=message, typed_words=True,
                                        recipient=plan.producer, origin=list_records.PageNoticeOrigin.STUDIO)
     return the_list.save_feedback(keeper, identity, notice)
 
