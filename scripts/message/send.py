@@ -5710,7 +5710,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             else:
                 unkeyed_or_legacy.append(entry)
         entries = sorted([*unkeyed_or_legacy, *newest.values()], key=lambda entry: entry["time"])
-        paused_results: set[str] = set()
+        confirmed_results: set[str] = set()
         if isinstance(hold, review_hold.DirectorPauseHold):
             held: list[review_hold.PauseHeldMessage] = []
             allowed: list[QueuedMessage] = []
@@ -5729,7 +5729,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             for entry in entries:
                 if result_transport(entry) and entry not in allowed:
                     confirm_result_transport_locked(entry)
-                    paused_results.add(entry["kept_id"])
+                    confirmed_results.add(entry["kept_id"])
             settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME,
                                       resume_key=hold.continuation_key, held=held)
             record_once_locked(entry["key"] for entry in entries
@@ -5744,6 +5744,9 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             print(rendered, flush=True)
             _ = locks.enter_context(locked())
         for entry in entries:
+            if result_transport(entry):
+                confirm_result_transport_locked(entry)
+                confirmed_results.add(entry["kept_id"])
             if (batch_key := entry["key"]) and batch_key.startswith("producer-batch:"):
                 review_hold.batch_event(STATE, batch_key, "queue", entry["to"])
         settle_queue_waits_locked([*entries, *sent_kept], queue_owner)
@@ -5758,7 +5761,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 kept = []
                 for row in consumed_rows:
                     if isinstance(row, ReadableQueueRow) and row.message.get("kept_id") in removed:
-                        if row.message["kept_id"] in paused_results:
+                        if row.message["kept_id"] in confirmed_results:
                             continue
                         if director_pending(row.message) or row.message.get("duty_due"):
                             if worker_result_unread(row.message):
@@ -14182,7 +14185,7 @@ def urgent_state_check() -> Generator[None]:
 
 def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableRecipient,
                        attempt: StableRecipient, started: datetime, window: timedelta | None, *,
-                       urgent: bool, defer: bool = False, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP,
+                       urgent: bool, wait: review_hold.BatchWait = review_hold.BatchWait.GROUP,
                        saved: review_hold.ReviewMessage, conversation: ExitStack | None = None,
                        ) -> Result | repeat_guard.Decision | DirectorBatchFallback | None:
     is_director = wait is review_hold.BatchWait.DIRECTOR
@@ -14195,9 +14198,9 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
     try:
         if is_director:
             _ = release_director_batch(str(row.current_session), wait_for_message_state=False)
-        elif not urgent and not defer:
+        elif not urgent:
             _ = release_producer_batch(batch_key)
-        with urgent_state_check() if urgent or defer else nullcontext():
+        with urgent_state_check() if urgent else nullcontext():
             prior = recorded_delivery(replace(message, to=stable.value), window, started,
                                       aliases=(attempt.value, staff_queue_key(row.id)))
         if isinstance(prior, RepeatAccepted):
@@ -14217,7 +14220,9 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             if message.review_delivery:
                 record_acceptance(replace(message, to=stable.value), started, wait=HandoffWait.HELD)
             return RepeatGuardHeld("held", f"{REPEAT_GUARD_DETAIL}copy {held.copies} held; owner notice queued")
-        reservation = review_hold.reserved_batch(batch_key) if urgent and message.key else review_hold.NoReservedMessageBatch.EMPTY
+        # Only the caller that can release now may check a reserved receipt under the shared lock.
+        reservation = (review_hold.reserved_batch(batch_key) if urgent and conversation is not None and message.key
+                       else review_hold.NoReservedMessageBatch.EMPTY)
         if (isinstance(reservation, review_hold.ReservedMessageBatch)
                 and isinstance(once_relay_status(reservation.receipt), BatchSubmissionUnconfirmed)):
             _ = release_producer_batch(batch_key)
@@ -14270,9 +14275,8 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
                                 else f"key {message.key!r} is already held for {row.name}")
         stored = True
         _save_transport_proof(message.acceptance, "accepted")
-        if urgent:
+        if urgent and conversation is not None:
             # The saved group can now survive a timeout. Release only the conversation lock.
-            assert conversation is not None
             conversation.close()
             result = release_producer_batch(batch_key, urgent_id=saved.message_id)
             confirmed = result.outcome == "sent" or (
@@ -14282,13 +14286,13 @@ def keep_producer_send(message: Message, row: staff.StaffRow, stable: StableReci
             if result.outcome in ("sent", "kept") and not review_hold.producer_message_is_saved(batch_key, saved):
                 return result
         handoff = kept_for_batch(row.name, kept)
-        if not is_director and not urgent and not defer:
+        if not is_director and not urgent:
             return BatchHandoff("kept", handoff.detail + " unless nate types again")
         return handoff
     except review_hold.DirectorReleaseLockBusy as error:
         if not stored and held and held.copies and not held.held:
             repeat_guard.cancel(STATE / "repeats", reservation_attempt)
-        if urgent or defer:
+        if urgent:
             raise UrgentStateBusy(str(error)) from error
         raise
     except (OSError, ValueError, staff.StaffRefused) as error:
@@ -14967,15 +14971,16 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
             and not (isinstance(route, QueuedStaffRecipient) and route.incomplete_name_lookup)
             and (wait is review_hold.BatchWait.GROUP or wait is review_hold.BatchWait.WHILE_TYPING and waits_for_input)):
         urgent = options.urgent or text.startswith(review_hold.URGENT_PREFIX)
-        defer = urgent and urgent_wait.defer
         with urgent_state_check() if urgent else nullcontext():
-            join_group = defer or not urgent or review_hold.has_producer_batch(batch_key) and urgent_joins_group(batch_key)
+            join_group = (not urgent or urgent_wait.defer
+                          or review_hold.has_producer_batch(batch_key) and urgent_joins_group(batch_key))
         if join_group:
             producer_recipient = (stable if isinstance(options.recipient_identity, LogicalRecipientIdentity)
                                   else StableRecipient(staff_queue_key(director.id)))
             urgent_wait.before_delivery = False
             result = keep_producer_send(message, director, producer_recipient, attempt_recipient, started, window,
-                                        urgent=urgent and not defer, defer=defer, wait=wait, conversation=conversation_lock,
+                                        urgent=urgent, wait=wait,
+                                        conversation=None if urgent_wait.defer else conversation_lock,
                                         saved=batch_message(message, producer_recipient, started, membership, urgent=urgent))
             assert isinstance(result, Result)
             address = f"{CODEX_PREFIX if isinstance(route, (CodexPaneRecipient, CodexSessionRecipient))
