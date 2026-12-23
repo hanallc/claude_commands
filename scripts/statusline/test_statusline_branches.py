@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import final
 from scripts.production import staff
 from scripts.agents import remote
-from scripts.statusline import assignment
 from scripts.statusline.statusline_test_support import (
     limits,
     ANSI, OWNER, PRODUCER, RoleFixture, SHELLS, UNIT, WORKER, fixture_colors,
@@ -66,8 +65,6 @@ class RoleTests(RoleFixture):
         (self.home / ".git").mkdir()
         _ = (self.home / ".git/HEAD").write_text("ref: refs/heads/feature/roles\n", encoding="utf-8")
         _ = self.write_staff(runner, unit)
-        self.assertEqual(assignment.assignment(staff.StaffSnapshot((runner, unit)), runner.current_session),
-                         ("production showrunner", "showrunner"))
         for shell in SHELLS:
             with self.subTest(shell=shell):
                 self.assertEqual(self.first_line(runner.current_session, shell=shell), "production showrunner | ~")

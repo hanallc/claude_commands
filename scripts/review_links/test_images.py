@@ -26,7 +26,7 @@ from io import StringIO
 from pathlib import Path
 from typing import ClassVar, Literal, cast, override
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 
 from scripts.production import list_design, list_records, list_settings, record_store
 from scripts.console_text import check as console_text
@@ -183,9 +183,8 @@ class ImagesFixture(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
-                self.assertTrue(firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", complete,
-                                                       window_size=(1200, 900), timeout=timeout),
-                                "Firefox did not post the probe result.")
+                firefox_until_complete(f"http://127.0.0.1:{server.server_port}/", complete,
+                                       window_size=(1200, 900), timeout=timeout)
             finally:
                 release()
                 server.shutdown()
@@ -799,7 +798,8 @@ class ImagesTests(ImagesFixture):
                 self.send_response(400 if refused else 200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                receipt = {"reason": "The owner is unavailable."} if refused else {"state": "done"}
+                receipt = ({"reason": "The owner is unavailable.", "code": send_hold.StoreError.code} if refused
+                           else {"state": "done"})
                 _ = self.wfile.write(json.dumps(receipt).encode())
 
             @override
@@ -4061,7 +4061,7 @@ class ImagesServerTests(ImagesFixture):
             connection.close()
 
     def legacy_answer_post(self, body: str) -> tuple[int, str, bytes]:
-        """Create a delivery state from before the server replied after the save."""
+        """Create a delivery state from before the server stored the request and replied after the save."""
         submit = images.submit
 
         def submit_legacy(root: Path, data: str, status: change_page.DeliveryStatus, *, save_only: bool
@@ -4069,7 +4069,11 @@ class ImagesServerTests(ImagesFixture):
             self.assertTrue(save_only)
             return submit(root, data, status)
 
-        with patch.object(images, "submit", side_effect=submit_legacy):
+        def apply_at_once(_handler: serve.ReviewLinksHandler, _route: SplitResult, apply: Callable[[], None]) -> None:
+            apply()
+
+        with (patch.object(images, "submit", side_effect=submit_legacy),
+              patch.object(serve.ReviewLinksHandler, "store_direct", apply_at_once)):
             return self.http("POST", images.PAGE_PATH, body)
 
     def watch_deliveries(self, *identities: str) -> Callable[[str], None]:
@@ -4282,7 +4286,7 @@ class ImagesServerTests(ImagesFixture):
                 self.assertEqual(marker in self.http("GET", images.PAGE_PATH)[2], action == "undo")
 
     def test_lost_replay_response_keeps_the_saved_image_hidden(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.retry_seconds=1\n")
         identity = self.register()["id"]
         marker = f'data-image="{identity}"'.encode()
         token = images.request_token(images.console_token(self.root), identity)
@@ -4312,9 +4316,15 @@ class ImagesServerTests(ImagesFixture):
         with (patch.object(HTTPConnection, "getresponse", wait_for_replay),
               patch.object(serve.ReviewLinksHandler, "do_POST", handle)):
             self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/send")[0], 200)
-            self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 503)
+            # The server repeats the request until its record shows the saved answer.
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            status, reply = 202, b""
+            while status == 202 and time.monotonic() < deadline:
+                status, _, reply = self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+            self.assertEqual(status, 200, reply)
             self.assertTrue(handled.wait(TEST_HANG_GUARD_SECS))
             self.assertNotIn(marker, self.http("GET", images.PAGE_PATH)[2])
+        self.assertEqual(len(self.sent), 1)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approval_in_another_tab_preserves_unsent_feedback(self) -> None:

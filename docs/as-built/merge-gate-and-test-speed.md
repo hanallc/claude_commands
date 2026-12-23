@@ -85,6 +85,8 @@ The assignment must match the gate's placement episode and submitting process.
 The queue must confirm that the saved attempt is current.
 The gate checks a supplied assignment at startup.
 The assignment source key must match the checkout for `--tests-only`, `--affected`, and `--types-only`.
+A failed read of the checkout key is not a changed source, so the gate reads the key a second time.
+When both reads fail, the refusal gives the two reasons.
 Hand tests and type checks submit their commit through the prepared copy wrapper.
 If a prepared gate lacks an assignment, it requests placement and confirms the grant before it runs.
 A checkpoint gate requests placement after it creates the merge tree.
@@ -315,7 +317,7 @@ The route validates source identity, attempt, modules, host, verdict, and final 
 It imports the explicit `gate_run` record once into the one AWS place, `aws`.
 The record keeps the box host name in `host`.
 The history counts an older file of cloud gate runs under a box name as `aws` too.
-Git's `cloud-gates/<attempt>` directory retains each request, bundle or pack, launch, result, log, and import marker.
+See `builds-aws-target.md` for the files that the caller keeps in `cloud-gates/<attempt>` after import.
 The AWS state folder retains `cloud-gate-launches.jsonl`.
 Each launch call records its time, attempt, instance type, vCPUs, zone, result, error code, and reason.
 The `cost_ledger_locks` field records each measured lock acquisition with `step`, `wait_s`, and `hold_s`.
@@ -475,7 +477,7 @@ The submitted command uses `--repo '{tree}'` for the prepared checkout.
 `./scripts/lib/py -m scripts.production.gate` accepts the same options.
 `build_steps.command_job` reads these command forms for the memory feed and copy lease names.
 It names integration, promotion, type checks, all tests, affected tests, or selected modules from the arguments.
-Targeted tests select modules by direct imports, file tokens, changed test modules, and folders of changed Python source files.
+Targeted tests select modules by direct imports, file tokens, stated modules, changed test modules, and folders of changed Python source files.
 File tokens can occur in a test or its imported test-support modules.
 A changed shell script (a non-Python file under `scripts/` that ends in `.sh` or has an execute bit) also selects the tests that name any script that calls it, directly or through other scripts.
 A script calls another when it names its path by the test rule, by a token that ends in `/` and the full path, or by a token that ends in `/` and the name in the same folder (`"$SCRIPT_DIR/board.sh"`).
@@ -591,6 +593,8 @@ During an account move, Claude's shell cleanup sends SIGTERM to the background p
 A detached gate runs in a separate process session and continues after the move.
 The supervisor uses the caller's staff ID to send the result message to the current session.
 The log is beside the run record in `<run folder>/detached_runs/`.
+When a detached run ends, cleanup restores missing owner permissions on the user’s folders in its private `TMPDIR` before removal.
+Cleanup stops before removal if it finds another mount inside that folder.
 Pass close and the next start in that folder delete each delivered run's record and log.
 The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
 
@@ -798,12 +802,14 @@ A tie keeps the certified base first, then the branch order in the config.
 The selector ignores missing refs and refs without a common ancestor.
 A landing candidate can replace a missing certified base.
 The changed set includes changes from the base to `HEAD`, plus dirty paths.
-A static Python graph selects a test module under four rules:
+A static Python graph selects a test module under five rules:
 
 1. The test module changed.
 2. The test module directly imports a changed Python file.
 3. The test or an imported `*_test_support.py` module names a changed file through tokens.
 4. The test module shares a folder with a changed non-test Python file and names its stem as a whole word.
+5. The test or its test-support module uses `module_budget.loaded_modules`, and a script that it directly imports names a changed Python module by its dotted name.
+   A changed package file counts when the script names a module of the package.
 
 The third rule follows imports only through `*_test_support.py` modules.
 A whole path token matches any changed file, including a repository-root file.
@@ -981,7 +987,17 @@ At or after the deadline, the check sends `nightly.unassigned` only if the assig
 It retries a failed push with the same result ID until the sender accepts it or a unit takes the fix.
 A pending notice to an assigned unit never triggers a push.
 The check skips other branches, manual type checks and old full runs.
-The separate `main-red` alerts use the `nightly_assign_minutes` interval.
+Only the merge programs start test gates that count for `main-red`.
+These include merge groups, bumps, reruns and probes of pinned main.
+The nightly run checks types only.
+A unit or worker run cannot open or close a result or save a candidate.
+A finished test gate counts on a clean commit in the first-parent history of `origin/main`.
+If only the first parent is on main, the gate saves the candidate until main receives that commit.
+The gate sends the team one notice when a module fails. A later pass on a newer main commit closes the result.
+Each `nightly-check` retries an undelivered notice with the same key and text until delivery, assignment or closure.
+The sender accepts a notice when it sends it or saves it for a batch.
+Only after delivery can the check send an alert for an unassigned fix.
+These alerts use the `nightly_assign_minutes` interval.
 
 Use `gate.py nightly-assigned --result ID --unit UNIT` to move a fix to another unit.
 The command accepts a staff ID, a `<production>/<unit>` path or a unit name in the caller's production.
@@ -1507,6 +1523,8 @@ When main moves, the group first runs `git merge-tree` for each pending row on t
 A row that does not merge by itself goes back at once, before any gate.
 A main check has no rows, so it cannot find such a conflict.
 When no run was red and all pending rows were green together, they run whole once on the new main. They split only after a red run.
+That whole run has no test when main moved only by documents, only by settings commits, or with no file change.
+A document that a test names is test input, so its move needs the test.
 Otherwise the planner checks the new main.
 The split parts of the pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
@@ -1541,6 +1559,7 @@ Publish each green part before continuing the bisect:
 3. Validate the exact tip when the production uses `validate_and_push`.
 4. If validation changes the tree, run the full gate on the validated commit before publishing it.
 5. Use `change_review.add_changes` to add each change to its List item before the push.
+   The Change-Review line of the unit fills the entry in this step. A line that waits for a step or for its image fills it after the push.
 6. Record and push the accepted tip. Fast-forward the showrunner checkout when it is safe.
 7. Promote the part. Complete each checkpoint and save its receipts, including any ancestor carried by the part.
 
@@ -1554,6 +1573,8 @@ The group returns it after its current step and tests the other rows again.
 A group with no plan returns it before any test run. During the first test run, the group checks the line
 every `return_poll_seconds` (merge_groups config, default 15), stops that run and returns the row (List 5821).
 That run tests every row, so its result cannot serve the other rows. A later run finishes first.
+The search reads the line before it starts more runs. After a request it starts none, and the group returns the
+checkpoint when the live runs end.
 The push validation of a part stops in the same way when the request names a row of that part.
 The group reads the line one more time before it saves the pushing step. After that step the command refuses the return.
 A group stopped at `adding_entries` also returns it; the run removes the unpublished entries first.

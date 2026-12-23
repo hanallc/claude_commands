@@ -1,6 +1,7 @@
 """Record the progress of Studio saves without the form text or page token."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -64,6 +65,30 @@ class BrowserDelay:
         if re.fullmatch(r"[0-9]{1,16}", pressed) and re.fullmatch(r"[0-9]{1,16}", delay):
             return cls(int(pressed), int(delay))
         return NoBrowserDelay.ABSENT
+
+
+def sends(folder: Path, items: frozenset[str]) -> list[str]:
+    """Return the request IDs of the saves of these items, the latest first. A refused or undone send saved nothing."""
+    requests: dict[str, None] = {}
+    try:
+        lines = (folder / FILE).read_text(encoding="utf-8", errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    for line in lines:
+        try:
+            entry = cast(dict[str, str], json.loads(line))
+            item, action, request, state = (entry[name] for name in ("item", "action", "request_id", "state"))
+        except (ValueError, KeyError, TypeError):
+            # A damaged line can be a save of any item. Its text names it, so a later repeat gets the same answer.
+            _ = requests.setdefault(hashlib.sha256(line.encode()).hexdigest()[:24])
+            continue
+        if item not in items or action == "read":
+            continue
+        if state in ("refused", "undone"):
+            _ = requests.pop(request, None)
+        elif state != "confirmed":
+            _ = requests.setdefault(request)
+    return list(reversed(requests))
 
 
 def end(folder: Path) -> int:

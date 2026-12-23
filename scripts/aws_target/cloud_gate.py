@@ -48,7 +48,7 @@ from scripts.aws_target.launch_watch import (NO_CLOUD_CAPACITY_CHOICE as NO_CLOU
 from scripts.aws_target.ledger import SPOT_INTERRUPTION_CODES as SPOT_INTERRUPTION_CODES
 from scripts.aws_target.run_cost import GateLaunchVariant as GateLaunchVariant
 from scripts.build_queue import cloud_progress, placement, progress_profile, remote_use, snapshot_codec
-from scripts.lib import cancellation, limit_stops, process_stop
+from scripts.lib import cancellation, limit_stops, process_stop, user_zone
 from scripts.build_targets import target_config
 from scripts.buildlog import index as buildlog_index, store
 from scripts.message import send_budget, send_result, session_send
@@ -431,7 +431,7 @@ def append_launch(directory: Path, row: dict[str, object], *, gate_job: StepJob 
 
 def write_launch_row(directory: Path, row: dict[str, object], *, gate_job: StepJob | GateJobNotRecorded) -> bool:
     """Write a launch row. Return False for a duplicate Spot interruption."""
-    journal = 'cpu-gate-trial-launches.jsonl' if row.get('mode') == CPU_TRIAL_MODE else 'cloud-gate-launches.jsonl'
+    journal = ledger.CPU_JOURNAL if row.get('mode') == CPU_TRIAL_MODE else launch_watch.JOURNAL
     path = directory / journal
     directory.mkdir(parents=True, exist_ok=True)
     with ledger_writer(directory), exclusive(directory / ledger.LAUNCH_JOURNAL_LOCK):
@@ -688,10 +688,17 @@ def booking_close_pending_message(cause: str) -> str:
     return f'AWS cleanup is confirmed. The booking close is pending: {cause}.'
 
 
-def cleanup_folder(folder: Path, worker: GateWorker) -> bool:
+def report_empty_launch(expires: int) -> None:
+    with suppress(OSError, ValueError, OverflowError):
+        end = datetime.fromtimestamp(expires, user_zone.user_zone())
+        process_stop.GateCleanupNotice.save(expires, f'No machine was found. The booking stays until {end:%H:%M}.')
+
+
+def cleanup_folder(folder: Path, worker: GateWorker, *,
+                   on_empty: Callable[[int], None] = lambda _: None) -> bool:
     """Clean one gate folder or all module folders in a trial."""
     paths = [folder / 'request.json'] if (folder / 'request.json').exists() else sorted(folder.glob('*/request.json'))
-    complete = cleanup_requests(paths, worker)
+    complete = cleanup_requests(paths, worker, on_empty=on_empty)
     if complete and paths:
         discard_source_archive(folder)
     return complete
@@ -722,7 +729,8 @@ def discard_settled_source_archive(folder: Path, book: ledger.CostLedger, attemp
         print(f'Gate source archive cleanup failed. {error}', file=sys.stderr)
 
 
-def cleanup_requests(paths: Sequence[Path], worker: GateWorker) -> bool:
+def cleanup_requests(paths: Sequence[Path], worker: GateWorker, *,
+                     on_empty: Callable[[int], None] = lambda _: None) -> bool:
     """Clean only the attempts in the selected request files."""
     attempts: list[GateCleanupAttempt] = []
     complete = True
@@ -741,10 +749,13 @@ def cleanup_requests(paths: Sequence[Path], worker: GateWorker) -> bool:
         except (OSError, ValueError, KeyError, TypeError) as error:
             print('gate cleanup: ' + str(error), file=sys.stderr)
             complete = False
+    if len(paths) == 1 and complete:
+        return cleanup_attempts(attempts, worker, on_empty=on_empty)
     return cleanup_attempts(attempts, worker) and complete
 
 
-def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker) -> bool:
+def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker, *,
+                     on_empty: Callable[[int], None] = lambda _: None) -> bool:
     """Request terminations before discovery and retain unconfirmed bookings."""
     complete = True
     deadline = worker.clock() + settings().number('termination_timeout_s')
@@ -808,6 +819,9 @@ def cleanup_attempts(attempts: Sequence[GateCleanupAttempt], worker: GateWorker)
                     booking_pending = booking_pending or progress.booking_pending
                     found = True
                     break
+            else:
+                if launch.regions and not all_lookups_after_expiry:
+                    on_empty(reservation.expires)
             if not found:
                 if not launch.regions or not all_lookups_after_expiry:
                     complete = False
@@ -1545,6 +1559,9 @@ class GateWorker:
             'vcpus': self.size_vcpus, 'result': result,
             'mode': CPU_TRIAL_MODE if self.cpu_trial_type else str(request['mode']), 'region': self.box_region,
             **saved_pin(request).fields()}
+        if request.get('unit'):
+            from scripts.buildlog.aws_costs import recorded_unit
+            row['unit'] = recorded_unit(request['unit'])
         if result != 'finished' and self.price_read_evidence:
             row['spot_price_reads'] = self.price_read_evidence
         if result == 'finished':
@@ -3060,7 +3077,8 @@ def main() -> int:
             return 1
         if cleanup is not None:
             with cancellation.defer_cleanup_signals():
-                if not cleanup_folder(folder, gate_worker()):
+                process_stop.GateCleanupNotice.discard()
+                if not cleanup_folder(folder, gate_worker(), on_empty=report_empty_launch):
                     return 1
                 process_stop.record_gate_controller_cleanup()
                 return 0

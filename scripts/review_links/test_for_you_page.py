@@ -600,8 +600,8 @@ const card=cards.querySelector('[data-stop-refusal]'), fetchPage=window.fetch.bi
 let release,reads=0;
 const answer=new Promise(resolve=>release=resolve);
 window.fetch=async(url,options)=>{
- if(typeof url==='string' && url.includes('view=studio-inline')){
-  if(++reads===1) return Response.json({code:'starting'},{status:503});
+ if(typeof url==='string' && url.startsWith('/console/studio/card?')){
+   if(++reads===1) return Response.json({code:'starting'},{status:503});
   await answer;
   return new Response('',{status:404});
  }
@@ -680,15 +680,20 @@ const rowsPath=document.querySelector('[data-stops-now]').dataset.stopsPath;
 const status=document.querySelector('[data-for-you-answer-sent]');
 const fetchPage=window.fetch.bind(window);
 const partialToken='fixture-partial-read';
-let held=false,partial=false,kept=false,wordsSaved=false,cardBeforePartial;
+let held=false,partial=false,kept=false,wordsSaved=false,cardBeforePartial,itemLink;
+const studio_url='/console/studio.html#item=keeper%2FL37';
 window.fetch=async(url,options)=>{
  const response=await fetchPage(url,options);
  if(options?.method==='POST' && response.headers.get('X-Send-Hold')==='held') held=true;
  if(typeof url==='string' && url.startsWith('/send-hold/') && response.ok &&
     response.headers.get('X-Send-Hold')!=='pending'){
-  wordsSaved=(await response.clone().json()).words_saved===true;
+  const result=await response.clone().json();
+  wordsSaved=result.words_saved===true;
+  return Response.json({...result,studio_url});
  }
  if(wordsSaved && !partial && url===rowsPath && response.ok){
+  const link=document.querySelector('[data-report-receipt] a');
+  if(link) itemLink=[link.textContent,new URL(link.href).searchParams.get('at.studio')];
   const page=await response.clone().text();
   const card=currentCard();
   if(!partial && card?.hasAttribute('data-refusal-delivery') &&
@@ -712,7 +717,7 @@ const observer=new MutationObserver(()=>{
 const timer=setTimeout(finish,19000);
 function finish(){
  clearTimeout(timer);observer.disconnect();
- done({held,partial,kept,wordsSaved,removed:!currentCard(),status:status.hidden ? null : status.textContent});
+ done({held,partial,kept,wordsSaved,itemLink,removed:!currentCard(),status:status.hidden ? null : status.textContent});
 }
 observer.observe(cards,{attributeFilter:['data-clear-token']});
 observer.observe(status,{attributeFilter:['hidden']});
@@ -722,6 +727,7 @@ currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
                                                                 {"args": [], "script": probe}))
                 self.assertEqual(result["value"], {
                     "held": True, "partial": True, "kept": True, "wordsSaved": True, "removed": True,
+                    "itemLink": ["37", "/console/studio.html#item=keeper%2FL37"],
                     "status": "Answer sent.",
                 })
         send.assert_called_once()
@@ -764,8 +770,7 @@ check();
                     "disabled": True, "count": "1",
                 })
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 reloaded = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
                                                                   {"args": [False], "script": probe}))
@@ -836,8 +841,7 @@ return {
                 question = update_registration.file_refusal_question(unit, NOW, draft)
                 self.assertNotIn("studio_filing_error", question.item)
                 # The same address with a hash does not load the page again, so refresh it.
-                _ = browser.command("WebDriver:Refresh", {})
-                browser.wait_for_load(url)
+                browser.refresh(url)
                 wait_for_stop_rows(browser)
                 self.assertEqual(browser.script(probe, []), {
                     "fault": "", "links": [["Ask a question", page_frame.STUDIO_PAGE_PATH],

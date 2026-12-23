@@ -238,21 +238,38 @@ class Operations:
     def failed_send(self, page: Page) -> None:
         with self.checks.step("page: a failed send, then its retry"):
             item, words = self.add("Failure"), f"Failed {self.marker}"
-            answer_sends("failed 3")
+
+            def requests() -> list[tuple[str, str, str]]:
+                sends: list[tuple[str, str, str]] = []
+                for line in outbox():
+                    args = line["arguments"]
+                    if line["program"] != "send" or "--to" not in args:
+                        continue
+                    text = args[args.index("--text") + 1] if "--text" in args else line["text"]
+                    if words in text:
+                        sends.append((args[args.index("--to") + 1], text, line["answer"]))
+                return sends
+
             try:
+                answer_sends("failed 3")
                 with page.item(item):
                     page.type(item, words)
                     page.press_action(item, "tell")
-                    wait_for("no failed send in the outbox",
-                             lambda: any(answer.startswith("FAILED") for answer in self.sent(words)))
+                    wait_for("no send reached the outbox", lambda: bool(requests()))
+                    recipient, message, answer = requests()[0]
+                    need(answer.startswith("FAILED"), "the first send did not fail")
+                    # The alert to the showrunner includes the original message.
+                    wait_for("no failed alert in the outbox", lambda: any(
+                        target != recipient and text.endswith("\n" + message) and result.startswith("FAILED")
+                        for target, text, result in requests()))
                     page.picture("failed-send")
             finally:
+                page.server.stop()
                 answer_sends("")
-            # The server sends a pending message again only at its start.
-            page.server.stop()
-            page.server.start()
-            wait_for("no retry reached the outbox",
-                     lambda: any(answer.startswith("SENT") for answer in self.sent(words)))
+                page.server.start()
+            wait_for("no successful retry reached the original recipient", lambda: any(
+                target == recipient and text == message and result.startswith("SENT")
+                for target, text, result in requests()))
 
     def unpause(self, page: Page) -> None:
         with self.checks.step("page: Unpause"):
@@ -459,12 +476,28 @@ def escapes(checks: Checks, request: Request, settings: manifest.ProofSettings) 
     with checks.step("escape: a saved address of the real server, and an internet address, in the browser"):
         with box_browser(Path("/tmp/escape-browser")) as browser:
             for address in (request["server_address"] + "/console/studio.html", settings.internet_address):
+                deadline = time.monotonic() + 45
                 try:
                     _ = browser.command("WebDriver:Navigate", {"url": address})
                 except RuntimeError as error:
                     need("Reached error page" in str(error), str(error))
+                # Check the error code even if Navigate already reported an error page.
+                while (remaining := deadline - time.monotonic()) > 0:
+                    reply = browser.send("WebDriver:ExecuteScript", timeout=remaining, args=[address], script="""
+const page = new URL(document.documentURI);
+if (page.pathname !== "neterror" || page.protocol !== "about:" ||
+    page.searchParams.get("u") !== new URL(arguments[0]).href) return null;
+return page.searchParams.get("e") || "missing";
+""")
+                    code = cast(dict[str, object], reply)["value"]
+                    if code is not None:
+                        need(code in ("connectionFailure", "dnsNotFound"),
+                             f"Firefox reported {code} for {address}. This does not prove a failed connection.")
+                        break
+                    time.sleep(min(0.1, remaining))
                 else:
-                    raise Failed(f"the browser opened {address}")
+                    raise Failed(f"Firefox did not report a connection error for {address}")
+
 
 
 def writable_mounts() -> list[str]:

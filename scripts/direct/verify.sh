@@ -3716,13 +3716,28 @@ remote_step_kind() {
 }
 
 try_mac_test() {
+    record_remote_wait() {
+        if [[ "$selected_is_mac" == 1 ]]; then
+            step_state waiting_mac
+        elif [[ -z "${PINNED_TARGET:-}" && ( "$selected_target" == hana-gpu || "$selected_target" == cargo-aws ) &&
+                "$LAST_TARGET_REASON" != busy && "$LAST_TARGET_REASON" != blocked ]]; then
+            # The queue does not offer this AWS target again after the refusal.
+            step_state waiting_hold
+        else
+            step_state waiting_ssh "$selected_target"
+        fi
+    }
+
     exec_mac_runner() {
         eval "exec $runner_stdout_fd>&- $runner_stderr_fd>&-"
         if [[ -n "${VERIFY_SESSION_TEMP_FD:-}" ]]; then eval "exec $VERIFY_SESSION_TEMP_FD<&-"; fi
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         if [[ -n "$MAC_SOURCE_ROOT" && "$runner_root" == "$MAC_SOURCE_ROOT" ]]; then
             if [[ "$runner" != /* ]]; then runner=$PWD/$runner; fi
-            cd -- "$runner_root" || exit $?
+            # Keep Cargo's start folder when the runner uses a staged checkout.
+            local prefix
+            prefix=$(git rev-parse --show-prefix) || exit $?
+            cd -- "$runner_root/$prefix" || exit $?
         fi
         if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && "${TOKEN_HELD:-0}" == 1 ]]; then
             export VERIFY_STEP_OWNER_SOURCE="$STEP_OWNER_PY" VERIFY_PROCESS_GROUP_LIB="$VERIFY_LIVE_SCRIPTS/lib"
@@ -4034,10 +4049,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         MAC_LOG_FILE=""
         export BUILDLOG_TARGET=""
         LAST_TARGET_OUTCOME=declined LAST_TARGET_REASON=runner
-        if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else
+        if [[ "$selected_is_mac" == 0 ]]; then
             BUILDLOG_MAC="" BUILDLOG_MAC_REASON="" BUILDLOG_MAC_S="" BUILDLOG_MAC_HOLDER=""
-            step_state waiting_ssh "$selected_target"
         fi
+        record_remote_wait
         return
     fi
 
@@ -4075,7 +4090,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 echo 'verify.sh: Mac cleanup is unconfirmed; stop and submit again' >&2
                 exit 2
             fi
-            if [[ "$selected_is_mac" == 1 ]]; then step_state waiting_mac; else step_state waiting_ssh "$selected_target"; fi
+            record_remote_wait
             return
             ;;
         failed|prelaunch_failed)
@@ -4157,7 +4172,7 @@ check_routing_hold() {
 initialize_step_record() {
     local answer table line name eligibility reason settings platform extra status=0 decision_reason="no eligible SSH target"
     local eligible_names="" mac_names="" mac_disk_exclusions=""
-    local arguments=(constraints --new-step --probe-marks-file "$HOLD_WAIT_DIR/probe-marks" --kind "$CMD" --repo-root "$(git rev-parse --show-toplevel)")
+    local arguments=(constraints --new-step --probe-marks-file "$HOLD_WAIT_DIR/probe-marks" --kind "$CMD" --repo-root "$PWD")
     NATEDEV_FOLLOWUP_FILE=""
     case "$CMD" in
         check|lint)
@@ -4255,7 +4270,7 @@ needs_natedev_followup() {
     [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 && -z "$PINNED_TARGET" ]] || return 1
     local decision
     decision=$(verify_helper "$BUILD_TARGETS_SCRIPT" natedev-coverage --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
-        --settings "$STEP_ASSIGNED_SETTINGS" --repo-root "$(git rev-parse --show-toplevel)" --package "$PKG") || {
+        --settings "$STEP_ASSIGNED_SETTINGS" --repo-root "$PWD" --package "$PKG") || {
         PLACEMENT_FAILED=1
         exit 2
     }

@@ -2161,7 +2161,8 @@ window.fetch=async()=>{reads++;throw new Error('An index filter requested the se
         self.assertFalse(review_items.on_list(card))
         self.assertIn(key, {entry["key"] for entry in fresh.entries})
         self.assertIn(key, {entry["key"] for entry in review_page.build_snapshot(self.root).entries})
-        with self.assertRaisesRegex(review_items.ReviewRecordChanged, "A move to the List is pending"):
+        # An OSError keeps the action in the store, and the server repeats it after the repair.
+        with self.assertRaisesRegex(OSError, "A move to the List is pending"):
             _ = review_page.submit(self.root, request, self.status, snapshot=fresh)
         with self.assertRaisesRegex(list_destination.InvestigationError, "A move to the List is pending"):
             _ = investigation.mark_read(native.owner, native.id)

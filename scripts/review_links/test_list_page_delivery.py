@@ -1884,6 +1884,20 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         item = self.add("Words for the producer", marks=frozenset({list_records.ItemMark.BLOCKED}))
         _ = the_list.update(MORTY.id, item.id, {"producer": DWIGHT.id}, source="morty")
 
+        conversation = list_exchange.Conversation(
+            list_exchange.ConversationOrigin.FROM_NATE, "first", list_exchange.ConversationTurn.NATE,
+            (list_exchange.Message("first", list_exchange.Nate.USER, "Which job?", NOW, recipient=DWIGHT.id),
+             list_exchange.Message("reply", DWIGHT.id, "The build.", NOW, reply_to="first",
+                                   action=list_exchange.ConversationAction.REPLY)))
+
+        def moved_chip() -> the_list.ReplyChip:
+            moved = replace(list_records.load(MORTY.id, item.id), state=list_records.ItemState.ANSWERED,
+                            marks=list_records.NO_ITEM_MARKS, conversation=conversation,
+                            native_question=list_records.NativeQuestionItem(list_records.QuestionItemKind.FROM_NATE,
+                                                                           "submission/question/build"))
+            return list_page.item_reply(moved, parked=False, unread_reply=False, open_question=False,
+                                        open_ask=False, agent_question=False).chip
+
         def row() -> tuple[str, str]:
             body = self.render_card_fixture(self.root / "reviews").decode()
             chip = re.findall(r'data-reply-chip="([^"]*)"', body)
@@ -1894,9 +1908,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         chip, cell = row()
         self.assertNotIn("data-words-note", cell, "Words that wait for delivery show no note.")
         self.assertNotEqual(chip, "answering")
+        self.assertIs(moved_chip(), list_page.ListChip.ANSWERED)
         the_list.deliver_feedback(MORTY.id, item.id, "tell-680", lambda _, feedback: replace(feedback, state="sent"))
         chip, cell = row()
         self.assertEqual(chip, "answering")
+        self.assertIs(moved_chip(), list_page.ListChip.ANSWERING)
         note = ElementTree.fromstring('<small>' + cell.split('<small data-words-note>', 1)[1].split('</small>', 1)[0]
                                       + '</small>')
         self.assertRegex(''.join(note.itertext()), r"^dwight has your words since \S")
@@ -1906,6 +1922,7 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         chip, cell = row()
         self.assertNotIn("data-words-note", cell, "The note ends when the producer writes.")
         self.assertNotEqual(chip, "answering")
+        self.assertIs(moved_chip(), list_page.ListChip.ANSWERED)
 
     def test_list_question_delivery_accepts_a_keeper_folder_symlink(self) -> None:
         status = change_page.DeliveryStatus(self.root / "reviews")
