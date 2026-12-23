@@ -528,6 +528,25 @@ class ProfileHistoryTests(unittest.TestCase):
                 self.assertEqual(len(list(root.glob("*/old.json"))), 3 - passes)
             self.assertEqual(history.matching("second", 90), progress.merge_profiles((profile,)))
 
+    def test_the_sweep_lists_the_key_folders_again_only_after_the_root_changed(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw) / "profiles"
+            history = progress.ProfileHistory(root)
+            history.prune(90, 60)
+            (root / "first").mkdir(parents=True)
+            os.utime(root, ns=(1, 1))
+            with patch.object(progress, "_key_folders", wraps=progress._key_folders) as listed:  # pyright: ignore[reportPrivateUsage]
+                for _ in range(2):
+                    history.prune(90, 60)
+                listed.assert_called_once_with(root)
+                (root / "second").mkdir()
+                expired = root / "second" / "run.json"
+                _ = expired.write_text("{}")
+                os.utime(expired, (1, 1))
+                history.prune(90, 60)
+                self.assertEqual(listed.call_count, 2)
+            self.assertFalse(expired.exists())
+
     def test_the_sweep_removes_each_record_at_its_end_time_and_reads_no_record(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
