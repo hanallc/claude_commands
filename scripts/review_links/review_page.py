@@ -32,7 +32,7 @@ from scripts.production import list_records
 from scripts.lib import conf
 from scripts.for_you.action import ActionStore, REVIEW_PATH
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_move, change_review, change_routing, item_changes, investigation, proposal_issue, proposals_table
+from scripts.production import change_review, change_routing, item_changes, investigation, proposal_issue, proposals_table
 from scripts.production import delivery_state, list_exchange, producer_map, record_store, staff, the_list, update_registration
 from scripts.production.issues import source_paths
 from scripts.production.production_doc import Refusal as ProductionRefusal
@@ -3940,18 +3940,21 @@ def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.St
     if not review_items.moved_change(item.key) or revision.startswith(MOVED_CHANGE_REVISION):
         yield item
         return
+    # change_move imports list_page, which imports this module.
+    from scripts.production import change_move
+
     index = item_changes.index()
     holder = index.items[index.holders[item.key]].item
     with item_changes.stored_rows():
-        old = read_linked_changes(root, {item.key}, members, zone=user_zone()).get(item.key)
         try:
-            same = old is not None and change_move.missing(holder, change_move.read(
+            old = review_items.read_current(root, item, members, include_filed=include_filed)
+            same = change_move.missing(holder, change_move.read(
                 item.key, review_items.source_path(old), holder, members)) is change_move.HistoryPresent.MATCH
-        except list_records.ListError:
-            same = False
-        if old is None or not same:
+        except (review_items.ReviewRecordMissing, list_records.ListError) as error:
+            raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED) from error
+        if not same:
             raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED)
-        yield review_items.read_current(root, old, members, include_filed=include_filed)
+        yield old
 
 
 @item_changes.session
@@ -4176,7 +4179,8 @@ def save_snapshot_action(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
 
     members = staff.snapshot()
     item = review_items.read_current(root, retained, members)
-    studio_target = validate_revision(item, members)
+    with opened_change(root, item, revision, members) as shown:
+        studio_target = validate_revision(shown, members)
     if outcome == 'read' and can_acknowledge_answer(item):
         return acknowledge_answer(root, item, validate, exact_copy=selected is not None)
     if item.type == ReviewType.RESPONSE:

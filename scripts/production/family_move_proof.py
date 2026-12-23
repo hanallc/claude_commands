@@ -37,6 +37,7 @@ from scripts.for_you.action import ActionListItem
 from scripts.lib import urgency
 from scripts.lib.atomic_file import temporary_target
 from scripts.lib.showrunner_state import state_root
+from scripts.lib.user_zone import user_zone
 from scripts.list_copy import manifest
 from scripts.list_copy.box import BOX_ADDRESS, OUTBOX, SEALED
 from scripts.list_stop import admission, backup, list_stop
@@ -50,7 +51,7 @@ from scripts.production import family_move, list_exchange, list_records, list_se
 from scripts.production.item_refs import NoWorkListItem, Visible, WorkListItem
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, list_page, moved_saves, new_item_dialog, page_frame
-from scripts.review_links import decision_items, review_events, review_items, review_link, review_page, save_receipts, send_hold, serve, staff_names, studio_page
+from scripts.review_links import decision_items, review_actions, review_events, review_items, review_link, review_page, save_receipts, send_hold, serve, staff_names, studio_page
 
 CODE = Path(__file__).resolve().parents[2]
 APPROVED = SEALED / "work/approved.json"
@@ -298,13 +299,16 @@ class StoppedVerdict(StoppedFile):
                 and verdict_words(item, self.key) == ("", ()))
 
 
+# Other checks use these changes.
+RESERVED_CHANGES = frozenset({"hana/A1", "hana/D1", "linus/C2045", "linus/C1872", *(f"linus/C{n}" for n in range(4129, 4137))})
+
+
 def stop_verdict(plan: family_move.Plan) -> StoppedVerdict:
     root = review_link.review_root()
     status = change_page.DeliveryStatus(root)
-    reserved = {"hana/A1", "hana/D1", "linus/C2045", "linus/C1872", *(f"linus/C{n}" for n in range(4129, 4137))}
     for row in plan.moved():
         key = row["key"]
-        if not row["open"] or key in reserved:
+        if not row["open"] or key in RESERVED_CHANGES:
             continue
         item = list_records.load(plan.keeper, row["item"])
         if item.state is list_records.ItemState.CLOSED or isinstance(item.owner, list_records.UnassignedOwner):
@@ -847,12 +851,104 @@ def _close_change(plan: family_move.Plan, proof: Proof, server: serve.ReviewLink
                 and file.read_bytes() == before and path.read_bytes() == table, 0)
 
 
+@dataclass(frozen=True)
+class OldForm:
+    """The revision of one open change on the two pages that nate can have open at the move."""
+    item: str
+    card: str
+    studio: str
+
+
+type OldForms = dict[str, OldForm]
+
+
+def _card_revision(change: review_items.ReviewItem, members: staff.StaffSnapshot) -> str:
+    assets: dict[str, str] = {}
+    review_page.retain_asset(change, assets)
+    return review_page.record_revision(change, assets, members)
+
+
+@item_changes.session
+def old_change_forms(plan: family_move.Plan) -> OldForms:
+    root, members, zone = review_link.review_root(), staff.snapshot(), user_zone()
+    changes = review_page.read_linked_changes(root, {row["key"] for row in plan.moved()}, members, zone=zone)
+    forms: OldForms = {}
+    for change in review_items.apply_list_handoffs(list(changes.values()), zone, members=members):
+        source = change.source
+        if change.state is review_items.ReviewState.DONE or not isinstance(source, review_items.ChangeSource):
+            continue
+        identity = source.row.get(change_review.ITEM, "")
+        item = list_records.load(plan.keeper, identity) if identity else None
+        target = (review_actions.linked_change_target(plan.keeper, item, change)
+                  if item and item.state is not list_records.ItemState.CLOSED else None)
+        forms[change.key] = OldForm(identity, _card_revision(change, members),
+                                    review_page.linked_change_revision(change, target) if target else "")
+    return forms
+
+
+@item_changes.session
+def check_old_forms(plan: family_move.Plan, proof: Proof, forms: OldForms) -> None:
+    root, members = review_link.review_root(), staff.snapshot()
+    changes = review_page.read_linked_changes(root, set(forms), members, zone=user_zone())
+    faults: list[str] = []
+    for key, form in forms.items():
+        try:
+            with review_page.opened_change(root, changes[key], form.card, members) as shown:
+                card = _card_revision(shown, members)
+                studio = (review_page.linked_change_revision(shown, review_actions.read_linked_change_target(
+                    f"{plan.keeper}/{form.item}", shown)) if form.studio else "")
+            if (card, studio) != (form.card, form.studio):
+                faults.append(f"{key}: card {card == form.card}, Studio {studio == form.studio}")
+        except (review_items.ReviewRecordChanged, LookupError, OSError) as error:
+            faults.append(f"{key}: {type(error).__name__} {error}")
+    for fault in faults[:40]:
+        print(f"  {fault}")
+    studio_forms = sum(bool(form.studio) for form in forms.values())
+    proof.check(f"the pages from before the move still fit all {len(forms)} open changes, {studio_forms} of them on the Studio",
+                bool(studio_forms) and not faults, len(faults))
+
+
+def _check_old_verdict(plan: family_move.Plan, proof: Proof, server: serve.ReviewLinksServer, key: str, verdict: str,
+                       address: str, fields: dict[str, str], headers: dict[str, str], deliveries: list[str]) -> None:
+    """One press on an old page gives one verdict on the item and no message. A repeat changes nothing."""
+    identity = next(row["item"] for row in plan.moved() if row["key"] == key)
+    file = list_records.item_store(plan.keeper).path(identity)
+
+    def verdicts() -> list[str]:
+        return [entry.what.words for entry in list_records.load(plan.keeper, identity).log
+                if isinstance(entry.what, list_records.ChangeVerdict) and entry.what.evidence_key == key]
+
+    # The first repeat waits for the end of the press.
+    _ = request(server, address, fields, headers)
+    saved, sent = file.read_bytes(), len(deliveries)
+    _ = request(server, address, fields, headers)
+    item = list_records.load(plan.keeper, identity)
+    proof.check(f"an old page sets one verdict on {key} and a repeat changes nothing",
+                verdict_words(item, key)[0] == verdict and verdicts() == [verdict] and file.read_bytes() == saved
+                and len(deliveries) == sent and not any(review_page.card_url(key) in notice.words
+                                                        for notice in the_list.feedback_requests(item).values()), 0)
+
+
+def _pressed_change(plan: family_move.Plan, forms: OldForms, reserved: set[str]) -> str:
+    """Choose an open change with a Studio form that no other check uses."""
+    for row in plan.moved():
+        form = forms.get(row["key"])
+        if form is None or not form.studio or form.item != row["item"] or row["key"] in reserved:
+            continue
+        if not verdict_words(list_records.load(plan.keeper, row["item"]), row["key"])[0]:
+            reserved.add(row["key"])
+            return row["key"]
+    raise RuntimeError("The plan has no open change for a form from before the move.")
+
+
 def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys: set[str], sent_before: int,
-               deliveries: list[str]) -> None:
+               deliveries: list[str], forms: OldForms | None = None, reserved: set[str] | None = None) -> None:
     """Use the page handlers and the Undo store. Stop delivery only at the staff boundary."""
     root = review_link.review_root()
     changes = plan.family is Family.CHANGES
-    linked = (next(row for row in plan.moved() if row["key"] == "linus/C4129") if changes else
+    reserved, forms = reserved or set(), forms or {}
+    chosen = [_pressed_change(plan, forms, reserved) for _ in range(2)] if changes else []
+    linked = (next(row for row in plan.moved() if row["key"] == chosen[0]) if changes else
               next(row for row in plan.moved()[1:] if row["group"] == "history"))
     key = linked["key"]
     browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
@@ -888,20 +984,22 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys:
 
     with (patch.object(change_page, "send_to_staff", new=accept),
           patch.object(list_page, "recover_pending", startup), page_server() as server):
-        button = "feedback" if changes else "answer"
+        button = "not works" if changes else "answer"
+        address = list_page.STUDIO_CARD_PATH if changes else review_page.PAGE_PATH
+        studio = {"revision": forms[key].studio, "studio_item": f"{plan.keeper}/{linked['item']}"} if changes else {}
         cancelled = send_hold.new_hold_id()
         removed = "Undo the change proof layout."
         if changes:
             headers = {review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16),
                        send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: cancelled}
-            fields = {"row": key, "token": token, "outcome": button, "feedback": removed}
-            _ = request(server, review_page.PAGE_PATH, fields, headers, 202)
+            fields = {"row": key, "token": token, "outcome": button, "feedback": removed, **studio}
+            _ = request(server, address, fields, headers, 202)
             held = admission.is_stopped() and server.send_holds.has_hold(cancelled)
             undo = request(server, f"{send_hold.HOLD_PATH}/{cancelled}/undo", {"action": "undo"}, {})
             proof.check("Undo cancels the held change before release", held and undo.get("outcome") == "undone", 0)
         for kind in (("release",) if changes else ("release", "direct", "recover")):
             words = f"Keep the {kind} proof layout."
-            fields = {"row": key, "token": token, "outcome": button, "feedback": words}
+            fields = {"row": key, "token": token, "outcome": button, "feedback": words, **studio}
             headers = {review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16)}
             if kind == "direct":
                 result = request(server, review_page.PAGE_PATH, fields, headers)
@@ -914,7 +1012,7 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys:
                         return
                 hold = send_hold.new_hold_id()
                 headers.update({send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: hold})
-                _ = request(server, review_page.PAGE_PATH, fields, headers, 202)
+                _ = request(server, address, fields, headers, 202)
                 proof.check(f"Undo holds the form before {kind}", admission.is_stopped()
                             and server.send_holds.has_hold(hold) and not notices(words), 0)
                 if not proof.passed:
@@ -936,13 +1034,20 @@ def http_forms(plan: family_move.Plan, proof: Proof, claim: StoppedAnswer, keys:
                     proof.check("release cannot save or send the cancelled change",
                                 not server.send_holds.send_now(cancelled) and not notices(removed)
                                 and not any(removed in message for message in deliveries), 0)
-                    proof.check("replay keeps the change on its original item",
-                                page_frame.list_item_fragment(plan.keeper, int(linked["item"][1:]))
-                                in str(result.get("studio_url")) and [n.request for n in notices(words)] == [hold], 0)
-            saved = notices(words)
-            proof.check(f"the {kind} form saves and sends its words once",
-                        bool(result.get("studio_url")) and len(saved) == 1 and saved[0].state == "sent"
-                        and saved[0].words.count(words) == 1 and sum(words in text for text in deliveries) == 1, 0)
+                    _check_old_verdict(plan, proof, server, key, f"not works: {words}", address, fields,
+                                       {**headers, send_hold.HOLD_HEADER: "0"}, deliveries)
+                    second = chosen[1]
+                    card = {"row": second, "token": change_browser.row_token(browser, second), "outcome": "works",
+                            "feedback": "", "revision": forms[second].card}
+                    direct = {review_page.SAVE_ATTEMPT_HEADER: secrets.token_hex(16),
+                              send_hold.REQUEST_HEADER: send_hold.new_hold_id()}
+                    _ = request(server, review_page.PAGE_PATH, card, direct)
+                    _check_old_verdict(plan, proof, server, second, "works", review_page.PAGE_PATH, card, direct, deliveries)
+            if not changes:
+                saved = notices(words)
+                proof.check(f"the {kind} form saves and sends its words once",
+                            bool(result.get("studio_url")) and len(saved) == 1 and saved[0].state == "sent"
+                            and saved[0].words.count(words) == 1 and sum(words in text for text in deliveries) == 1, 0)
             if kind == "release":
                 proof.timed("server startup completes the answer after release",
                             lambda: recovered.wait(120) and not claim.path.exists())
@@ -2216,6 +2321,7 @@ def main() -> int:
     due = due_orders(plan.keeper, later) if family is Family.CHANGES else []
     verdicts = change_move.source_verdicts() if family is Family.CHANGES else {}
     feedback = _feedback_slots(plan) if family is Family.CHANGES else set[tuple[str, str]]()
+    forms: OldForms = old_change_forms(plan) if family is Family.CHANGES else {}
     pictures = change_move.picture_files() if family is Family.CHANGES else {}
     seen: frozenset[str] = _seen() if family is Family.CHANGES else frozenset()
     outbox = _outbox() if family is Family.CHANGES else b""
@@ -2419,6 +2525,7 @@ def main() -> int:
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
         proof.timed("all named picture files keep their bytes", lambda: change_move.picture_files() == pictures)
         _check_changes(plan, proof, verdicts, seen, feedback, marks, card, later, due)
+        check_old_forms(plan, proof, forms)
         orders = question_orders(plan.keeper, the_list.now(), 3, 4, 48)
         for question in asked:
             proof.check(f"the question on {question.key} gets no second order after the move",
@@ -2480,7 +2587,8 @@ def main() -> int:
         if not proof.passed:
             return 1
         undo_stop(family, f"move of the {family}")
-        http_forms(plan, proof, claim, keys, sent_before, [])
+        assert verdict
+        http_forms(plan, proof, claim, keys, sent_before, [], forms, RESERVED_CHANGES | {verdict.key, *(q.key for q in asked)})
         if not proof.passed:
             return 1
         recover_answer(plan.keeper, moved_parent, claim, proof)

@@ -7,7 +7,7 @@ import threading
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -17,6 +17,7 @@ from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.production import change_move, change_review, item_changes, record_store
+from scripts.production.change_review_test_support import pictured_changes
 from scripts.production import family_move, investigation, list_records, list_settings, staff, the_list, update_registration
 from scripts.production.list_destination import ListDestination
 from scripts.production.list_exchange import ConversationAction, Nate
@@ -48,7 +49,25 @@ class MovedSaveTests(ReviewLinksServerFixture):
         family_move.write_plan(family_move.Plan(Family.CHANGES, row.keeper, planned))
         change_move.save(row.keeper, row.item.id, history, datetime.now(UTC))
         list_settings.write_routes(list_records.folder(row.keeper), {Family.CHANGES: Route.MOVED})
-        self.server.review_cache.invalidate()
+        self.build_snapshot(case)
+
+    def build_snapshot(self, case: ReviewPageFixture) -> None:
+        """Do the build of the snapshot worker, which these tests do not start."""
+        cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
+        self.addCleanup(cache.close)
+        _ = self.enterContext(patch.object(self.server, "review_cache", cache))
+
+    def filed_changes(self, count: int) -> tuple[ReviewPageFixture, list_page.ListRecord, tuple[str, ...]]:
+        case, _, row = self.filed_studio_team_question(changes=1)
+        rows = [change_review.Visible(f"Layout {number}", "Open the page", "The page shows the layout.")
+                for number in range(2, count + 1)]
+        path, production = case.fixture.review_list, case.fixture.production
+        _ = change_review.append_rows(path, pictured_changes(rows), date(2026, 11, 1), "", production,
+                                      producers=[case.fixture.unit.id] * len(rows), record=staff.snapshot())
+        for number in range(2, count + 1):
+            _ = change_review.set_row_kind(path, f"C{number}", "See in action", production)
+        self.build_snapshot(case)
+        return case, row, tuple(f"page-owner/C{number}" for number in range(1, count + 1))
 
     def test_change_links_open_the_item_after_the_move(self) -> None:
         case, _, row = self.filed_studio_team_question(changes=1)
@@ -246,10 +265,9 @@ class MovedSaveTests(ReviewLinksServerFixture):
         """The Studio form serves the desktop and the phone."""
         cases = [(kind, way, outcome) for kind in ("review", "studio", "changes") for way in ("direct", "stop", "undo")
                  for outcome in ("works", "not works")]
-        case, _, row = self.filed_studio_team_question(changes=len(cases))
+        case, row, keys = self.filed_changes(len(cases))
         path = case.fixture.review_list
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=600\n")
-        keys = tuple(f"page-owner/C{number}" for number in range(1, len(cases) + 1))
         row = self.link_changes(case, row, tuple(key for key, (kind, _, _) in zip(keys, cases, strict=True) if kind == "studio"))
         original = path.read_bytes()
         origin = f"http://127.0.0.1:{self.port}"
@@ -296,9 +314,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(path.read_bytes(), original)
 
     def test_old_verdict_on_a_changed_row_is_not_applied(self) -> None:
-        case, _, row = self.filed_studio_team_question(changes=4)
+        case, row, keys = self.filed_changes(4)
         path = case.fixture.review_list
-        keys = tuple(f"page-owner/C{number}" for number in range(1, 5))
         row = self.link_changes(case, row, keys[2:])
         words = "The page is empty."
         forms = {key: self.old_form(case, row, kind, key, "not works", words)
