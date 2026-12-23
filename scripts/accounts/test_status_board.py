@@ -501,6 +501,7 @@ class StatusBoardTests(unittest.TestCase):
         for pid, (member, (_, _, activity, _)) in enumerate(zip(members, cases, strict=True), 101):
             processes[member.current_session] = accounts.CodexRoleProcess(pid, activity)
         processes.duplicates.add(members[1].current_session)
+        processes.unproved_launch_ids.add(members[1].current_session)
         processes[denied.current_session] = accounts.CodexRoleProcess(104, "idle")
         footers: dict[str, tuple[bool, tuple[str, ...]]] = {
             member.current_session: (True, ("  GPT-6.2-Sol high | fixture/worktree",)) for member in members}
@@ -543,16 +544,11 @@ class StatusBoardTests(unittest.TestCase):
                 reading = accounts.StatusReading(rows, (), (), ZONE, NOW, claude_registry_unreadable=unreadable)
                 document = cast(accounts.StatusDocument, json.loads(accounts.render_status_json(reading)))
                 result, = document["accounts"]
-                direct = read(groups, include_models="codex_directors", include_workers=False)
-                direct_rows, _ = project((initial,), direct)
-                self.assertEqual(direct_rows[0].sessions, rows[0].sessions)
                 model = accounts.models_board(reading, {}).rows[0]
                 for member, (_, role, _, state) in zip(members, cases, strict=True):
                     self.assertEqual(result["role_counts"][result["roles"].index(role)],
                                      {"busy": int(state == "busy"), "idle": int(state == "idle"),
                                       "paused": 0, "exited": 0, "total": 1})
-                    self.assertIn({"session": member.current_session, "role": role, "state": state, "name": member.name,
-                                   "model": "gpt-6.2-sol", "effort": "high"}, result["sessions"])
                     self.assertEqual(model["session_names"][role], (member.name,))
                     self.assertEqual(text(model["cells"][role]), "1")
 

@@ -7302,10 +7302,6 @@ class UnknownRoleCountsDocument(TypedDict):
 class AccountSessionDocument(TypedDict):
     session: str
     state: session_state.SessionState
-    role: NotRequired[str]
-    name: NotRequired[str]
-    model: NotRequired[str]
-    effort: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -7431,7 +7427,7 @@ class StatusRow:
     models_by_role: dict[str, Counter[ObservedSessionModel]] = field(default_factory=dict)
     inherited_roles: tuple[ClaudeGroup, ...] = ()
     model_names_by_role: dict[str, dict[SessionModel, ModelSessionNames]] = field(default_factory=dict)
-    # Only local sessions with a requested model provide names.
+    # The read fills this field only for local sessions and only with include_models=True.
     named_sessions_by_role: dict[str, tuple[NamedSession, ...]] = field(default_factory=dict)
     fable_left_percent: float | StatusUnavailable = field(default_factory=StatusUnavailable)
     limit_reset_count: int | StatusUnavailable = field(default_factory=StatusUnavailable)
@@ -9113,10 +9109,7 @@ def _claude_role_directories(groups: GroupAccounts, *,
     return directories
 
 
-type _ModelScope = bool | Literal["codex_directors"]
-
-
-def _read_status(source: UsageSource, *, detail: bool, include_models: _ModelScope = False,
+def _read_status(source: UsageSource, *, detail: bool, include_models: bool = False,
                  account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> StatusReading:
     """One table row per account folder, then one line for each thing wrong in a folder.
 
@@ -9193,7 +9186,7 @@ def _read_status(source: UsageSource, *, detail: bool, include_models: _ModelSco
         for row, status in zip(usage_rows, all_statuses, strict=True)
     )
     local_sessions = saved.sessions if saved is not None else _read_local_role_sessions(
-        groups, include_models=include_models, include_session_starts=include_models is True)
+        groups, include_models=include_models, include_session_starts=include_models)
     rows, session_inputs = _count_role_sessions(rows, local_sessions, include_test=isinstance(source, AccountsPageUsage))
     if "producers" not in groups:
         rows = tuple(replace(row, inherited_roles=("producers",)) if "producers" in row.selected_roles else row
@@ -9761,7 +9754,7 @@ def _retry_launch_warning_reports(path: Path) -> None:
 
 
 @role_map.role_map_command
-def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = False, include_models: _ModelScope = False,
+def read_status(*, source: UsageSource = REFRESH_STALE_USAGE, detail: bool = False, include_models: bool = False,
                 include_upcoming_move_lines: bool = True,
                 account_config: conf.ConfigRead | ReadCurrentAccountSettings = CURRENT_ACCOUNT_SETTINGS) -> StatusReading:
     """Read each account once; retain diagnostics before any later failure."""
@@ -10612,12 +10605,14 @@ class CodexRoleProcesses(dict[str | int, CodexRoleProcess]):
 
     unreadable: set[int]
     duplicates: set[str]
+    unproved_launch_ids: set[str]
     complete: bool
 
     def __init__(self) -> None:
         super().__init__()
         self.unreadable = set()
         self.duplicates = set()
+        self.unproved_launch_ids = set()
         self.complete = True
 
 
@@ -10673,6 +10668,7 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
                     if observed.setdefault(identity, current) != current:
                         observed.duplicates.add(identity)
                     continue
+                observed.unproved_launch_ids.add(native.identity.id)
             except pane_reader.CodexPaneStarting:
                 pass
             except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
@@ -10685,7 +10681,9 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
                     if (launch.reason.endswith(": unsupported subcommand")
                             or arguments[offset:] in (["--help"], ["-h"], ["--version"], ["-V"])):
                         observed.unreadable.remove(pid)
-                if not isinstance(launch, (pane_reader.LaunchArgument, pane_reader.StartingCodexPane)):
+                if isinstance(launch, pane_reader.LaunchArgument):
+                    observed.unproved_launch_ids.add(launch.id)
+                elif not isinstance(launch, pane_reader.StartingCodexPane):
                     continue
             if isinstance(started, process_start.Started):
                 observed[pid] = CodexRoleProcess(pid, "idle", started.start)
@@ -10764,7 +10762,7 @@ def _moving_role_suffix(role: str, label: str, groups: GroupAccounts) -> str:
 
 @settings_report_scope()
 def _read_local_role_sessions(groups: GroupAccounts, *, include_workers: bool = True,
-                              include_models: _ModelScope = False, include_session_starts: bool = False,
+                              include_models: bool = False, include_session_starts: bool = False,
                               include_activity: bool = True,
                               worker_models: WorkerModelRecorder | None = None) -> LocalRoleSessions:
     """Read local membership, processes, and activity for counts and moves."""
@@ -10841,7 +10839,7 @@ def _observe_worker_panes(reader: AccountPaneReader, parents: Sequence[staff.Sta
         return reader.observe_parents(parents, membership)
 
 
-def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: _ModelScope,
+def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, include_models: bool,
                             model_reader: SessionModelReader, include_session_starts: bool = False,
                             include_activity: bool = True) -> LocalRoleSessions:
     from scripts.agents import code_mode
@@ -10851,7 +10849,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
 
     checked_at = datetime.now(timezone.utc)
     inputs = {sessions.sessions_dir(), pane_launch.record_directory()}
-    all_models = include_models is True
     if include_models:
         inputs.add(_worker_models_path())
     counts: dict[tuple[Path, str], dict[str, session_state.SessionState]] = {}
@@ -10895,7 +10892,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         return not isinstance(location, staff.PresentWorktree) or location.machine == machine
 
     def record_claude_model(directory: Path, identity: str) -> None:
-        if not all_models:
+        if not include_models:
             return
         record = live[identity]
         model = model_reader.claude(identity, home=directory, pid=record["pid"], started=record.get("procStart", ""))
@@ -10911,12 +10908,13 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
 
     def record_worker_model(directory: Path, identity: str, kind: Literal["claude", "codex"], *,
                             pid: int | None = None) -> None:
-        if all_models and isinstance(model := model_reader.worker(
+        if include_models and isinstance(model := model_reader.worker(
                 directory, identity, kind, staff_pane=worker_pane_ids.get(identity, ""), pid=pid), ObservedSessionModel):
             models[directory, identity] = model
 
     def record_name(directory: Path, identity: str, name: str) -> None:
-        names[directory, identity] = " ".join(name.splitlines()).strip() or identity[:8]
+        if include_models:
+            names[directory, identity] = " ".join(name.splitlines()).strip() or identity[:8]
 
     def record_worker_activity(member: staff.StaffRow, directory: Path, status: str,
                                family: Literal["claude", "codex"], *, pid: int | None = None) -> None:
@@ -10930,9 +10928,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 document_workers[identity] = job
         counts.setdefault((directory, role), {})[identity] = session_state.classify(
             member, session_state.LiveActivity(status), detached=detached)
-        if all_models:
-            record_name(directory, identity, member.name)
-            record_worker_model(directory, identity, family, pid=pid)
+        record_name(directory, identity, member.name)
+        record_worker_model(directory, identity, family, pid=pid)
 
     def record_start(directory: Path, start: datetime | NoRunningSessionStart) -> None:
         at = start if isinstance(start, datetime) else checked_at
@@ -10942,12 +10939,14 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     running = sessions.running_sessions(registry=registry)
     settings_by_pid = {pid: _session_config_dir(pid) for pid in dict.fromkeys(session["pid"] for session in running)}
     live = {session["sessionId"]: session for session in running}
-    producers = staff.active(membership, "producer")
+    producers = [member for member in staff.active(membership, "producer") if local_member(member)]
 
     @cache
     def legacy_producer_family() -> str:
         settings = producer_settings()
         return settings.kind if isinstance(settings, models_registry.LaunchSettings) else ""
+
+    producer_family = legacy_producer_family() if producers else ""
 
     @cache
     def read_codex_processes() -> dict[str | int, CodexRoleProcess]:
@@ -10994,9 +10993,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 elif owner.kind != "test_worker" and native_owner(owner, "claude"):
                     counts.setdefault((directory, owner.kind), {})[identity] = session_state.classify(
                         owner, session_state.LiveActivity(status), detached=detached)
-                    if all_models:
-                        record_name(directory, identity, owner.name)
-                        record_claude_model(directory, identity)
+                    record_name(directory, identity, owner.name)
+                    record_claude_model(directory, identity)
             continue
         candidates = [launch for reference, launch in launches.items()
                       if owner is not None and reference in (owner.id, owner.current_session)]
@@ -11035,8 +11033,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                     session_state.LiveActivity(session.get("status", "")), detached=detached)
             counts.setdefault((directory, role), {})[identity] = state
             named_staff = owner or member_row
-            if all_models:
-                record_name(directory, identity, (named_staff.name if named_staff else "") or session["name"])
+            record_name(directory, identity, (named_staff.name if named_staff else "") or session["name"])
+            if include_models:
                 try:
                     environment = pane_reader.process_environment(session["pid"])
                 except (OSError, ValueError, herdr_types.HerdrFailure, subprocess.SubprocessError):
@@ -11049,9 +11047,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             else:
                 record_claude_model(directory, identity)
     if not include_activity:
-        # Group moves also report a missing producer profile when all producers have stopped.
-        if any(local_member(member) for member in producers):
-            _ = legacy_producer_family()
         return LocalRoleSessions({}, members, (), tuple(session_lines), (), bool(registry.unreadable), frozenset(live),
                                  live_claude_accounts=live_claude_accounts, staff_unreadable=staff_unreadable)
 
@@ -11116,23 +11111,24 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             continue
         kind = base_kind(member.kind)
         group: ClaudeGroup = "units" if kind == "unit" else "producers" if kind == "producer" else "showrunners"
-        process = read_codex_processes().get(identity)
+        codex_processes = read_codex_processes()
+        process = codex_processes.get(identity)
         if process is not None:
             if test and not codex_process_verified(identity, process):
                 continue
             directory = codex_directory(process)
             if isinstance(directory, account.ProcessEnvironmentUnread):
                 continue
-        elif test:
+        elif test or (isinstance(codex_processes, CodexRoleProcesses) and identity in codex_processes.unproved_launch_ids):
             continue
-        elif member.kind == "producer" and legacy_producer_family() == "codex":
+        elif member.kind == "producer" and producer_family == "codex":
             home = member.home.path if isinstance(member.home, staff.SessionHome) else agent_accounts.observe_workers_home()
             if isinstance(home, agent_accounts.NoWorkersHome):
                 session_lines.append(f"producer {member.name}: {home.reason}")
                 continue
             directory = home
         else:
-            if member.kind == "producer" and legacy_producer_family() != "claude":
+            if member.kind == "producer" and producer_family != "claude":
                 continue
             selected = group_label(groups, group)
             if not isinstance(selected, str):
@@ -11143,17 +11139,15 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
             directory = account_dir(selected)
             state = session_state.classify(member, session_state.NoLiveSession(), detached=detached)
             counts.setdefault((directory, group), {})[identity] = state
-            if all_models:
-                record_name(directory, identity, member.name)
+            record_name(directory, identity, member.name)
             session_lines.append(f"session {identity} ({member.name}): {selected}; {state}")
             continue
         activity = session_state.LiveActivity(process.activity) if process else session_state.NoLiveSession()
         counts.setdefault((directory, member.kind if test else group), {})[identity] = session_state.classify(
             member, activity, detached=detached)
-        if all_models or (include_models == "codex_directors" and process is not None and not test):
-            record_name(directory, identity, member.name)
-            if isinstance(model := model_reader.codex(directory, identity, process=process), ObservedSessionModel):
-                models[directory, identity] = model
+        record_name(directory, identity, member.name)
+        if include_models and isinstance(model := model_reader.codex(directory, identity, process=process), ObservedSessionModel):
+            models[directory, identity] = model
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
                              frozenset(running_claude_folders), live_claude_accounts, running_since,
@@ -11184,7 +11178,7 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
         roles = tuple(dict.fromkeys((*row.roles, *(role for folder, role in counts if folder == directory))))
         if any(role != "spare" and (row.tool != "codex" or role not in TEST_KINDS) for role in roles):
             roles = tuple(role for role in roles if role != "spare")
-        members: dict[str, AccountSessionDocument] = {}
+        members: dict[str, session_state.SessionState] = {}
         models: dict[str, Counter[ObservedSessionModel]] = {}
         model_names: dict[str, dict[SessionModel, ModelSessionNames]] = {}
         named: dict[str, tuple[NamedSession, ...]] = {}
@@ -11192,17 +11186,12 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
             role_models: Counter[ObservedSessionModel] = Counter()
             role_named: list[NamedSession] = []
             for identity, state in counts.get((directory, role), {}).items():
-                entry = AccountSessionDocument(session=identity, state=state)
-                members[identity] = entry
+                members[identity] = state
                 key = (directory, identity)
                 model = observed.models.get(key, SessionModelUnknown())
                 if isinstance(model, ObservedSessionModel):
                     role_models[model] += 1
                 if name := observed.model_session_names.get(key):
-                    if row.tool == "codex" and role in CLAUDE_GROUPS and state != "exited":
-                        entry.update(role=role, name=name)
-                        if isinstance(model, ObservedSessionModel):
-                            entry.update(model=model.model, effort=model.effort)
                     model_names.setdefault(role, {}).setdefault(model, ModelSessionNames()).names.append(name)
                     role_named.append(NamedSession(name, state, in_code_mode=key in observed.live_code_mode_sessions))
             models[role] = role_models
@@ -11218,7 +11207,7 @@ def _count_role_sessions(rows: tuple[StatusRow, ...], observed: LocalRoleSession
         counted.append(replace(row, roles=roles,
             has_running_claude_session=row.tool == "claude" and directory in observed.running_claude_folders,
             running_since=start if start is not None else NoRunningSessionStart(),
-            sessions=tuple(members[identity] for identity in sorted(members)),
+            sessions=tuple(AccountSessionDocument(session=identity, state=state) for identity, state in sorted(members.items())),
             selected_roles=tuple(role for role in row.roles if role != "spare"),
             models_by_role=models,
             model_names_by_role=model_names,
@@ -12143,12 +12132,8 @@ def main(argv: list[str], *, account_config: conf.ConfigRead | ReadCurrentAccoun
             held = DiagnosticStream(sys.stderr)
             try:
                 with redirect_stderr(held):
-                    if options.as_json:
-                        reading = read_status(source=source, detail=options.detail, include_models="codex_directors",
-                                              account_config=account_config)
-                        rendered = render_status_json(reading, account_config=account_config)
-                    else:
-                        rendered = status_report(source=source, detail=options.detail, account_config=account_config)
+                    rendered = (render_status_json(read_status(source=source, detail=options.detail, account_config=account_config), account_config=account_config)
+                                if options.as_json else status_report(source=source, detail=options.detail, account_config=account_config))
                 print(rendered)
             except BaseException as error:
                 diagnostics.retain_raw(held.getvalue(), delivered=tty)

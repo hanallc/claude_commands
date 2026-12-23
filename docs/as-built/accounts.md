@@ -1476,8 +1476,6 @@ Codex producers retain their workers move group.
 The board uses local counts for each assigned role and for the total.
 Only an unreadable local Claude registry makes the Claude roles and the total unknown.
 The JSON field `role_counts_by_machine` uses the local key for each assigned role.
-In `status --json`, each live Codex producer, showrunner and unit has a role and name in `sessions`.
-The entry includes the model and effort when the reader can verify both.
 The spare count cells stay blank.
 
 `status --stored` reads saved usage and role maps.
