@@ -727,10 +727,12 @@ def list_proposals(owner: staff.StaffId | None = None, identity: str = "") -> It
             yield issue, details
 
 
-def proposal_sources(identity: str = "") -> Iterator[tuple[Issue, new_records.ProposalDetails, Path]]:
-    """Return each List proposal with the file that holds its state."""
+def proposal_sources(identity: str = "", *, naming: tuple[str, ...] = ()
+                     ) -> Iterator[tuple[Issue, new_records.ProposalDetails, Path]]:
+    """Return each List proposal with the file that holds its state. With naming, read only the rows that hold a key."""
     members = staff.snapshot()
-    rows = list_records.scan_list_records(only_items=frozenset((identity,))) if identity else list_records.scan_list_records()
+    only_items = frozenset((identity,)) if identity else list_records.AllItems.INCLUDED
+    rows = list_records.scan_list_records(only_items=only_items, naming=naming)
     for row in rows:
         path = list_records.item_store(row.keeper).path(row.item.id)
         for report in list_records.item_reports(row.item):

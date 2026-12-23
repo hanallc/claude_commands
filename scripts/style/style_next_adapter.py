@@ -28,6 +28,7 @@ from scripts.lib import berth_board
 from scripts.production import record_store
 from scripts.production.proposal_issue import read_proposal, Refusal, require_generated_body
 from scripts.style import declarations, rules, style_config, style_ledger, style_proposals, style_stage_times
+from scripts.style.live_proposals import LiveProposals, ProposalFiles
 from scripts.style.refill_findings import encode_proof
 from scripts.style.style_reader import TicketWriter
 from scripts.style.unit_plans import PilotCrates, PilotScope
@@ -108,6 +109,7 @@ class SelectionState:
     proposals_folder: Path | None
     production_id: str
     mechanical_rules: frozenset[str]
+    proposals: LiveProposals = ProposalFiles.LIVE
     wait_registered: bool = False
 
     def value(self) -> dict[str, object]:
@@ -133,6 +135,8 @@ class SelectionState:
             state["pending_sync"] = self.pending_sync
         if self.proposals_folder is not None:
             state["proposals_folder"] = str(self.proposals_folder)
+        if self.proposals is not ProposalFiles.LIVE:
+            state["proposals"] = self.proposals
         return state
 
 

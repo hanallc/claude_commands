@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from scripts.production import family_move, list_records, list_settings, style_units
+from scripts.production import list_records, style_units
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
@@ -50,11 +50,12 @@ from scripts.production.issues import Issue, frontmatter, open_issues
 from scripts.style.ledger_test_support import style_staff_fixture, style_unit_id
 from scripts.style.style_proposals import FilingResult, proposal_command, renumber as renumber_issues
 from scripts.production.staff_test_support import isolated_staff_file, recorded_unit, fixture_member, fixture_runtime_id
-from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lint.memory_test_support import config_environment
 from scripts.production import record_store, staff, the_list, unit_names
 from scripts.review_links import decision_items, review_items
 from scripts.review_links.decision_items import file_proposal
 
+from scripts.style.moved_proposals_test_support import configured_keeper, move_to_list, use_moved_route
 from scripts.style.style_reader_test_support import python_reader
 
 
@@ -917,9 +918,7 @@ class StyleProposalsTests(unittest.TestCase):
     def configure_list_keeper(self) -> staff.StaffRow:
         configuration = self.root / "list-config"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(configuration))))
-        keeper = fixture_member("producer", name="morty")
-        _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper.id}\n")
-        return keeper
+        return configured_keeper()
 
     def test_long_actions_load_modules_before_the_ledger(self) -> None:
         _ = self.configure_list_keeper()
@@ -1233,15 +1232,8 @@ class StyleProposalsTests(unittest.TestCase):
                 + f"production_id: {owner}\nproposed_by: {owner}\nstyle_rule: {finding.rule}\n"
                 + f"style_rule_blob: {finding.rule_blob}\nstyle_crate: alpha\n---\nParent: original\n")
             ledger.file_held(finding.finding_id, path)
-            destination = file_proposal(path, staff.snapshot(), owner)
+            item, = move_to_list((path,), owner, keeper)
             original = path.read_bytes()
-            family = list_settings.Family.PROPOSALS
-            plan = family_move.make_plan(family)
-            family_move.write_plan(plan)
-            for write in family_move.missing_words(plan).values():
-                write.save()
-            list_settings.write_routes(list_records.folder(keeper), {family: list_settings.Route.MOVED})
-            item = list_records.item_store(keeper).path(f"L{destination.number}")
             self.assertEqual(style_proposals.decision_parent(item), "original")
             saved, = style_proposals.issue_findings(ledger, item)
             self.assertEqual(saved.finding_id, finding.finding_id)
@@ -1275,7 +1267,7 @@ class StyleProposalsTests(unittest.TestCase):
     def test_ticket_refusal_keeps_a_finding_of_the_list_decision(self) -> None:
         self.standing_units("names")
         keeper = self.configure_list_keeper()
-        list_settings.write_routes(list_records.folder(keeper.id), {list_settings.Family.PROPOSALS: list_settings.Route.MOVED})
+        use_moved_route(keeper.id)
         with self.ledger() as ledger, redirect_stdout(io.StringIO()):
             first, second = self.hold(ledger), self.hold(ledger, line=2)
             writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
@@ -1287,10 +1279,29 @@ class StyleProposalsTests(unittest.TestCase):
             _ = ledger.ticket_refuse("1", (first.finding_id,), "nate", "Keep the first name")
             self.assertEqual(ledger.ticket_get("1")["finding_ids"], [second.finding_id])
 
+    def test_withdrawal_closes_a_decision_that_only_the_list_holds(self) -> None:
+        self.standing_units("names")
+        keeper = self.configure_list_keeper()
+        use_moved_route(keeper.id)
+        with self.ledger() as ledger:
+            first, second = self.hold(ledger), self.hold(ledger, line=2)
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            key = style_proposals.DecisionKey(first.rule, "alpha", first.rule_blob)
+            with redirect_stdout(io.StringIO()):
+                path = style_proposals.file_decision(writer, key, (first, second)).issue
+            self.assertEqual(list(self.proposals.glob("*.md")), [])
+            blob = self.newer_rule_text()
+            _ = self.newer_verdict(ledger, blob, "exception")
+            self.assertIn("totals: withdraw 2, kept 0, close 1", self.withdraw(ledger))
+            self.assertEqual({finding.state for finding in ledger.proposal_findings(path)},
+                             {style_ledger.Withdrawn(path, style_ledger.RuleBodyChanged(blob))})
+            self.assertEqual(list_records.load(keeper.id, path.stem).state, list_records.ItemState.CLOSED)
+            self.assertIn("totals: withdraw 0, kept 0, close 0", self.withdraw(ledger))
+
     def test_closed_list_decision_waives_a_new_finding_for_the_same_rule_text(self) -> None:
         self.standing_units("names")
         keeper = self.configure_list_keeper()
-        list_settings.write_routes(list_records.folder(keeper.id), {list_settings.Family.PROPOSALS: list_settings.Route.MOVED})
+        use_moved_route(keeper.id)
         with self.ledger() as ledger, redirect_stdout(io.StringIO()):
             first = self.hold(ledger)
             writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
