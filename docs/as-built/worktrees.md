@@ -93,6 +93,17 @@ Before it removes the checkout, it checks these conditions.
 - the process scan of `finished_worktrees.py` finds no process in the checkout;
 - the build output locks are free.
 
+If a process works in the checkout, the command reports `<path> kept: a process works in the checkout: <program> (pid N) in <folder>`.
+If the name is unavailable, it says `a program`.
+It reports your session first as `your own session (<program>, pid N) in <folder>`.
+It adds `, and N more` for other processes.
+
+Only the finish command waits for the move lock. It releases the lock before it repeats all checks.
+The command prints `<path>: waits for another worktree command, at most 600 seconds` once.
+In `lint.conf`, `disk_cleanup.lock_wait_seconds` sets one limit for the command. `disk_cleanup.lock_retry_seconds` sets the retry interval.
+At the limit, the command reports `<path> kept: another worktree command held the move lock for 600 seconds`.
+If only the output removal is blocked, the reason starts with `the checkout is removed; its build output stays: `.
+
 Before removal, `finish` releases the checkout's Berth reservations and checks the phase records of the owners with open runs.
 This includes reservations that only the Berth board lists.
 A release error keeps the checkout and its branches. The refusal names the reservation and gives the Berth message.

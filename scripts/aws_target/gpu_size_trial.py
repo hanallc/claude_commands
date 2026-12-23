@@ -64,6 +64,7 @@ from scripts.aws_target.gpu_command_policy import PACKAGE_UNION, nextest_allows_
 from scripts.aws_target.hana_placement import HanaStepRefused, gpu_setup, read_execution_transport
 from scripts.aws_target.gate_pin import REGION_FLAG, REGION_PIN, UNPINNED, PinValue, Pinned, saved_pin
 from scripts.aws_target.quota_requests import GPU_SPOT_QUOTA, STANDARD_SPOT_QUOTA
+from scripts.build_queue.admission_jobs import StepJob
 from scripts.build_queue import admission_records, admission_wire, progress_profile, remote_use, step_estimator
 from scripts.build_queue.admission_client import AdmissionHoldCheck
 from scripts.build_queue.queue_place import QueuePlace, QueuePlaceRefused, RepositoryProgramRow, queue_place
@@ -1936,6 +1937,8 @@ def start_service(folder: Path, directory: Path, settings_path: Path,
         if assigned:
             arguments.append('--assigned')
         command = cloud_gate_run.service_command('scripts.aws_target.gpu_size_trial', arguments, gpu_service_name(trial))
+        if not os.environ.get('BUILDLOG_UNIT') and (unit := gate.aws_run_unit(admission_records.request_owner(""))):
+            command.insert(1, f'--setenv=BUILDLOG_UNIT={unit}')
         if assigned and 'BUILD_TARGETS_STATE_DIR' in os.environ:
             command.insert(1, f'--setenv=BUILD_TARGETS_STATE_DIR={target_config.build_targets_state_root()}')
         if isinstance(nextest_request(prepared.fields), HanaGpuRequest):
@@ -5227,6 +5230,16 @@ class GpuTrialWorker:
         if online.pop('input_bucket_pending', False):
             save_online_trial(path, online)
 
+    def record_uncertain_launch(self, request: dict[str, object], vcpus: int, region: str, zone: str) -> None:
+        unit = request.get('unit')
+        if isinstance(unit, str) and unit:
+            with suppress(OSError):
+                cloud_gate.append_launch(self.gates.book.directory, {
+                    'result': 'fallback', 'mode': request['mode'], 'time': self.gates.clock(),
+                    'attempt': request['attempt'], 'instance_type': request['instance_type'], 'vcpus': vcpus,
+                    'region': region, 'availability_zone': zone,
+                }, gate_job=StepJob('gpu-size-trial', unit=unit))
+
     def run_boxes(self, folder: Path, deployment: dict[str, object], manifest: dict[str, object],
                   mode: HanaGpuRequest | GpuSizeComparison, online: dict[str, object],
                   allowed_types: tuple[str, ...], *, ranked_offers: Sequence[EligibleHanaGpuOffer],
@@ -5429,6 +5442,7 @@ class GpuTrialWorker:
             poll_seconds = gate_settings.whole('gpu_size_trial_result_poll_s')
             booked_seconds = reservation_expires - now
             request: dict[str, object] = {'attempt': attempt, 'trial': online['trial'], 'mode': 'gpu-size-trial',
+                'unit': gate.aws_run_unit(admission_records.request_owner("")),
                 'commit': manifest['commit'], 'instance_type': size, 'started': now, 'expires': expires, 'stop_at': stop_at}
             poll_window_seconds, keys_per_check = (
                 (stop_at - now, 2) if isinstance(mode, HanaGpuRequest) else (booked_seconds, 4))
@@ -5528,6 +5542,7 @@ class GpuTrialWorker:
                     launch_failed = True
                     if (not isinstance(error, cloud_gate.AwsServiceFailure)
                             or not error.first_attempt or error.code not in RUN_INSTANCES_REFUSALS):
+                        self.record_uncertain_launch(request, vcpus, region, zone)
                         raise
                     if isinstance(mode, HanaGpuRequest) and error.code in HANA_GPU_OFFER_REFUSALS:
                         refusal_key = 'quota_refusal' if error.code in SPOT_QUOTA_REFUSALS else 'capacity_refusal'

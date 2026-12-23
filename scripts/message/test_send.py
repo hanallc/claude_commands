@@ -3722,6 +3722,40 @@ class SendTests(SendFixture):
     def test_reply_without_a_notice_address_archives_the_body_and_tells_the_reader(self) -> None:
         self.check_socket_reply_without_notice(self.relay_record(42, "verify"))
 
+    def test_old_and_new_senders_retry_after_an_acceptance_clears(self) -> None:
+        self.session("id-1", "recipient")
+        base = send.STATE / "keys.json"
+        changes = send.STATE / "keys.changes"
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
+        for old_sends in (True, False):
+            with self.subTest(old_sends=old_sends):
+                key = f"install-{old_sends}"
+                records = {key: {"last": {}, "once_accepted": True}, "padding": {"last": {"p": "x" * 1024}}}
+                review_hold.write_message_keys(send.STATE, records)
+                review_hold.prepare_message_keys(send.STATE)
+                if old_sends:
+                    with send.key_states(require_readable=True) as states:
+                        del states[key]["once_accepted"]
+                else:
+                    with send.key_states(require_readable=True) as states:
+                        states[key]["notice_failures"] = 1
+                self.assertFalse(changes.exists())
+                old = cast(send.KeyStates, json.loads(base.read_bytes()))
+                if not old_sends:
+                    del old[key]["once_accepted"]
+                old["unrelated"] = {"last": {}}
+                write_text_atomic(base, json.dumps(old))
+                with ExitStack() as stack:
+                    if old_sends:
+                        # The previous reader sees only the base. Use the real send decision.
+                        _ = stack.enter_context(mock.patch.object(review_hold, "read_message_keys", return_value=old))
+                    result = send.send(local_options([
+                        "--to", "session:id-1", "--from", "test", "--text", key, "--key", key, "--once-per-key",
+                    ]))
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertIn(key, [message.text for message in self.relayed])
+                self.assertFalse(changes.exists())
+
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
         address = self.relay_record(42, "verify")
         key = "retry-expired-reply"

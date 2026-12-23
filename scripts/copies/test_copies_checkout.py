@@ -31,7 +31,7 @@ from scripts.build_queue import admission_wire as wire
 from scripts.lib.build_steps import shell_function
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lib import (
-    build_folders, copy_record, git_files, process_start, scratch, session_folder, folder_publication,
+    build_copies, build_folders, copy_record, git_files, process_start, scratch, session_folder, folder_publication,
 )
 from scripts.lint.memory_test_support import write_config_fixture, write_private_build_roots
 from textwrap import dedent
@@ -186,6 +186,18 @@ class StandingTests(StandingCopyFixture):
                 environment = {**os.environ, "COPIES_STEP_SOURCE": str(snapshot), "COPIES_STEP_POOL": str(self.source)}
                 result = copies.launch_command(command, cwd=snapshot, pass_fds=(), env=environment, text=True)
                 self.assertEqual(result.returncode, 0)
+
+    def test_scratch_recorder_reuses_head_in_a_held_numbered_copy(self) -> None:
+        with build_copies.take_copy(self.source, self.head, showrunner="builds", unit="queue",
+                                    work="doc", purpose="test", hold_command=True) as copy:
+            tree = self.git(copy.path, "rev-parse", "HEAD^{tree}")
+            command = [sys.executable, str(Path(copies.__file__).resolve()), "hold", "--scratch",
+                       "--repo", str(copy.path), "--tree", tree, "--", "git", "rev-parse", "HEAD"]
+            environment = {key: value for key, value in os.environ.items() if key != "COPIES_STEP_SOURCE"}
+            result = subprocess.run(command, cwd=copy.path, env=environment, capture_output=True,
+                                    text=True, timeout=TEST_HANG_GUARD_SECS)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), self.head)
 
     def test_copy_retries_its_own_busy_name_on_a_case_insensitive_volume(self) -> None:
         _ = staff.rename(staff.StaffId(self.owner_id), "MixedCase")
