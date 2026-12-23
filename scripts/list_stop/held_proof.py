@@ -1,6 +1,6 @@
 """The proof of the actions that wait in a List stop, on the real data of a sealed copy. It runs only in the box:
 
-`list_copy.py run -- /sealed/code/scripts/lib/py /sealed/code/scripts/list_stop/held_proof.py`
+`list_copy.py run --new-base -- /sealed/code/scripts/lib/py /sealed/code/scripts/list_stop/held_proof.py`
 
 In a stop, the proof does a send, an item action and a queue drag on the page, and starts a List tool command.
 Then it restarts the page server, and ends the stop with a release. A second round ends it with a restore.

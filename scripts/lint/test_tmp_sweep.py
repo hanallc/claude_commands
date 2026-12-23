@@ -1797,6 +1797,15 @@ class TempParentTests(TmpSweepCase):
         self.assert_reviewed(run_idle)
         self.assertIn(str(live_root), result.kept[tmp_sweep.SESSION_RUNS])
 
+    def test_an_idle_list_copy_stays_because_no_record_proves_that_its_run_ended(self) -> None:
+        temporary = self.unit / "run-1" / "tmp"
+        copy = write(temporary / "list-copy-ab_12cde" / "root" / "a").parents[1]
+        idle = write(temporary / "tmp.abcdefgh" / "a").parent
+        result = self.sweep()
+        self.assert_reviewed(idle)
+        self.assertNotIn(copy, self.plan.rows)
+        self.assertEqual(result.kept[tmp_sweep.LIST_COPY], [str(copy)])
+
     def test_a_session_temp_folder_lists_idle_entries_and_keeps_held_work_and_the_scratch_tree(self) -> None:
         unit = self.tmp.parent / "session-parent" / "natest" / "unit"
         temporary = unit / "tmp"
@@ -2558,6 +2567,20 @@ class EndedScratchTests(RunDataCase):
                 self.assertEqual(tmp_sweep.remove_run_data(entry, self.now, "/proc", roots), tmp_sweep.IN_USE)
             self.assertEqual(tmp_sweep.remove_run_data(entry, self.now, "/proc", roots), "")
         self.assertFalse(folder.exists())
+
+    def test_borrowed_git_objects_keep_the_folder(self) -> None:
+        folder = self.project / ENDED_SESSION
+        _ = write(folder / "store/objects/aa/object")
+        entry = self.approved_scratch(folder)
+        session = self.tmp.parent / "borrower-session"
+        borrower = session / "unit/clone"
+        _ = write(borrower / ".git/objects/info/alternates", f"{folder / 'store/objects'}\n")
+        roots = self.roots()
+        with (mock.patch.dict(os.environ, {"SESSION_TEMP_ROOT": str(session)}),
+              mock.patch.object(tmp_sweep, "default_roots", return_value=roots)):
+            reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), roots)
+        self.assertEqual(reason, f"borrowed: {borrower} still uses its git objects")
+        self.assertTrue(folder.is_dir())
 
     def test_session_starts_at_rename(self) -> None:
         payload = write(self.project / ENDED_SESSION / "trace", "needed")
@@ -3348,7 +3371,7 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         self.assertIn(str(repo.parent), [entry["path"] for entry in result.review])
 
     def test_only_sources_outside_the_swept_folder_prove_publication(self) -> None:
-        for case in ("pair", "bare", "link", "metadata"):
+        for case in ("pair", "bare", "link", "metadata", "authority", "colon"):
             with self.subTest(case=case):
                 repo = self.clone(case)
                 folder = repo.parent
@@ -3367,7 +3390,15 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
                         alias = self.tmp.parent / "outside-link"
                         alias.symlink_to(source)
                         source = alias
-                self.git(repo, "remote", "set-url", "origin", str(source))
+                url = str(source)
+                if case == "authority":
+                    url = f"file://otherhost{source}"
+                elif case == "colon":
+                    _ = source.rename(repo / "a:b.git")
+                    _ = write(repo / ".git/info/exclude", "/a:b.git\n")
+                    url = "./a:b.git"
+                self.git(repo, "remote", "set-url", "origin", url)
+                self.git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
                 self.assertIs(tmp_sweep.git_work(folder), tmp_sweep.GitWork.UNSAVED)
                 self.assertIn(str(folder), self.sweep().kept[tmp_sweep.UNSAVED_WORK])
                 if case == "pair":

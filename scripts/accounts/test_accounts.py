@@ -2720,6 +2720,29 @@ class AccountsTests(unittest.TestCase):
                         self.assertIsInstance(row.weekly_left_percent, accounts.StatusUnavailable)
                     self.assertEqual(accounts.stored_weekly_quotas(now), expected)
 
+    def test_exhausted_account_needs_a_used_up_week_and_no_paid_credits(self) -> None:
+        login = "empty@example.invalid"
+        self.login_directory("claude1", login, note_label="claude1")
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        reset = now + timedelta(days=1)
+        stored = usage_store.UsageReadings()
+        with (patch.object(usage_store, "load", return_value=stored),
+              patch.object(agent_accounts, "claude_credits_setting", return_value=agent_accounts.CreditsOff()) as credit):
+            self.assertIsInstance(accounts.exhausted_account("claude1", now), accounts.AccountHasQuota)
+            for left, exhausted in ((1, False), (0, True)):
+                stored[login] = usage_store.StoredUsage(
+                    weekly=usage_store.StoredWindow(left=left, resets=reset.isoformat(), at=now.isoformat()))
+                with self.subTest(left=left):
+                    found = accounts.exhausted_account("claude1", now)
+                    if exhausted:
+                        self.assertEqual(found, accounts.ExhaustedAccount("claude1", reset))
+                    else:
+                        self.assertIsInstance(found, accounts.AccountHasQuota)
+            self.assertIsInstance(accounts.exhausted_account("claude1", reset), accounts.AccountHasQuota)
+            credit.return_value = agent_accounts.CreditsOn()
+            self.assertIsInstance(accounts.exhausted_account("claude1", now), accounts.AccountHasQuota)
+        self.assertIsInstance(accounts.exhausted_account("not an account", now), accounts.AccountHasQuota)
+
     def logged_in(self) -> account.Account:
         return account.Account("claude", "owner@example.invalid", "claude2")
 

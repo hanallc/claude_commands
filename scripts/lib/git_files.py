@@ -755,6 +755,14 @@ def object_stores(objects: Path, cache: dict[Path, AlternateEvidence], deadline:
     return stores, files, unreadable
 
 
+def direct_alternates(objects: Path, deadline: float) -> tuple[Path, ...]:
+    """Read the stores that this repository borrows from."""
+    evidence = _read_alternates(objects, deadline, None)
+    if evidence.unreadable:
+        raise ValueError(evidence.unreadable)
+    return evidence.paths
+
+
 def _read_alternates(objects: Path, deadline: float, hold: Callable[[Path], None] | None) -> AlternateEvidence:
     alternates = objects / "info/alternates"
     files: set[Path] = set()

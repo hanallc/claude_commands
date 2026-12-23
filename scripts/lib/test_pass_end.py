@@ -18,7 +18,9 @@ from unittest import mock
 
 from scripts.copies import copies
 from scripts.lib import build_copies, pass_end
+from scripts.lib.file_lock import LockAvailability, probe_existing_exclusive
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.list_copy import box, manifest
 
 
 class PassEndListTests(unittest.TestCase):
@@ -108,6 +110,26 @@ class PassEndListTests(unittest.TestCase):
         self.assertEqual(listed_paths(), {str(active), str(idle)})
         self.assertIn((str(home), "has it mounted in a sealed program"), mounted)
         self.assertEqual(removal_uses(), set())
+
+    def test_a_list_copy_stays_off_the_list_while_its_run_holds_the_lock_with_no_process_in_it(self) -> None:
+        home, run, _ = self.folders()
+        code, repository, shared = home / "code", home / "stores/repository", home / "stores/shared"
+        for folder in (code / box.DOCUMENTS, repository / ".git", shared, run / "tmp", run / "idle/.git"):
+            folder.mkdir(parents=True)
+        stores = manifest.Store("repository", repository), manifest.Store("shared", shared)
+        settings = manifest.CopySettings("", 5, stores, base=manifest.BaseSettings(home / "bases", 1, stores[1:]))
+        with box.fresh_copy(settings, code=code, parent=run / "tmp", with_library=False) as copy:
+            lock, = (home / "bases").glob("base-*.lock")
+            self.assertIs(probe_existing_exclusive(lock), LockAvailability.HELD)
+            self.assertTrue((copy.path(repository) / ".git").is_dir())
+            self.assertEqual([row["path"] for row in self.listed(run)], [str(run / "idle")])
+
+    def test_only_the_folder_name_that_the_list_copy_tool_makes_is_left_out(self) -> None:
+        _, run, _ = self.folders()
+        other = run / "tmp/list-copy-notes"
+        for folder in (run / "tmp/list-copy-ab_12cde/root/repository/.git", other / ".git"):
+            folder.mkdir(parents=True)
+        self.assertEqual([row["path"] for row in self.listed(run)], [str(other)])
 
     def test_no_list_is_written_when_nothing_is_idle(self) -> None:
         home, run, _ = self.folders()
