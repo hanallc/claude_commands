@@ -7,6 +7,53 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+## The cull report and the New list
+
+Run these commands from the repository root. Keep the reports outside the List store.
+
+1. Create the cull report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py cull --next ~/.claude/docs/plans --asked asked.txt --words words.txt --out cull.md
+   ```
+
+2. Read each item or plan line.
+3. Enter `keep as a Proposal` or `close` in each Answer cell.
+4. Enter the reason in the same row.
+5. Check the report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py check cull.md
+   ```
+
+6. Create the New list.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py new --out new.md
+   ```
+
+The cull counts each item outside Closed. It compares the totals with the counts from Dec 5.
+A Proposal with the `efficiency` tag counts in both totals. It has one row under Proposals.
+The report counts Proposals that nate requested but gives them no rows.
+Two moves saved nate as the requester of each Proposal that they made: `moved from Review` and `efficiency ledger`.
+These saved requesters prove nothing, thus each of these Proposals has a row with `requester not known`.
+When the original record shows that nate asked, put the item number and the words of the record on one line of the `--asked` file.
+The report then gives the item no row. It shows the words above the tables.
+When nate only answered questions about the Proposal, put the line in the `--words` file.
+The item keeps its row, and the Requester cell shows the words.
+
+Supply `--next` once for each folder. The tool reads lines that start with `- [ ]` in each `*-next.md` file.
+Git blame supplies the author time for each line. Outside Git, the tool uses the file modification time.
+The reports show the time in nate's zone. Age counts full days since the item opened or the line changed.
+An item without an opening time shows `Unknown`.
+
+Keep the counts and source comments when you edit the report.
+The check names missing rows and incomplete decisions. It returns 1 for errors and 0 for a complete report.
+The New list groups New items by owner and excludes Questions.
+Neither command changes the List. A failed read leaves the previous report intact.
+
+## List pages
+
 Each List page calls `workflow.read()` once per build.
 It uses the words in `config/workflow.conf` for each state, mark and type that it shows.
 Records, `data-` attributes, form values, search keys and script maps keep their fixed values.
