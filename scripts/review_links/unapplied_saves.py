@@ -20,6 +20,7 @@ from scripts.production import list_destination, list_records, record_store, sta
 from scripts.review_links import change_page, go_ledger, review_actions, review_items, review_link
 
 FOLDER = ".review-link-unapplied"
+LOST_GO_REASON = "The server lost its record."
 
 
 class NoNote(Enum):
@@ -114,10 +115,18 @@ def find(root: Path, hold: str) -> Note | NoNote:
     return NoNote.ABSENT
 
 
-def note_html(keeper: str, identity: str) -> str:
+def _item_notes(keeper: str, identity: str) -> list[Note]:
     paths = (review_link.review_root() / FOLDER).glob(f"{_key(keeper, identity)}.*.json")
-    notes = (note for path in paths if isinstance(note := _read(path), Note))
-    note = max(notes, key=lambda entry: datetime.fromisoformat(entry.time), default=NoNote.ABSENT)
+    return [note for path in paths if isinstance(note := _read(path), Note)]
+
+
+def lost_goes(keeper: str, identity: str) -> set[str]:
+    """Return each ask whose Go the server lost."""
+    return {note.ask for note in _item_notes(keeper, identity) if note.reason == LOST_GO_REASON}
+
+
+def note_html(keeper: str, identity: str) -> str:
+    note = max(_item_notes(keeper, identity), key=lambda entry: datetime.fromisoformat(entry.time), default=NoNote.ABSENT)
     if not isinstance(note, Note):
         return ""
     zone = user_zone()
@@ -126,7 +135,8 @@ def note_html(keeper: str, identity: str) -> str:
     reason = html.escape(note.reason)
     if note.replacement:
         reason = f"The request changed at {changed}" + (f": {reason}" if reason else ".")
-    elif note.ask:
+    elif note.ask and note.reason != LOST_GO_REASON:
+        # The time of a lost record is unknown.
         reason = f"{reason} ({changed})"
     words = f'\nYou wrote: “{html.escape(note.words)}”' if note.words else ""
     return ('<div class="unapplied-save" style="border-left:3px solid var(--warning);padding:4px 10px;'

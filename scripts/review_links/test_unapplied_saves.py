@@ -18,7 +18,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records, staff, the_list
 from scripts.review_links import (
     change_page, go_ledger, list_page, new_item, review_actions, review_items, review_link, review_page, save_receipts, send_hold,
-    serve, studio_page, unapplied_saves,
+    serve, staff_names, studio_page, unapplied_saves,
 )
 from scripts.review_links.review_links_test_support import (
     ReviewLinksServerFixture, capture_sender, setUpModule as setUpModule,
@@ -91,6 +91,55 @@ class UnappliedTests(ReviewLinksServerFixture):
                                        go_ledger.token_prefix(current.ask_id))
         _ = list_page.save_go_no(self.root, urlencode({**fields, "ask": current.ask_id, "token": token}))
         self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
+
+    def test_words_of_a_lost_go_reach_the_producer_once(self) -> None:
+        self.prepare_server()
+        keeper, _unit, item, _ask, body = self.go_fixture()
+        words = "Keep the <old> notes."
+        lost = body + "&" + urlencode({"words": words, "delivery-mode": "lost"})
+        code, reply, _ = self.post_go(body + "&" + urlencode({"words": words}))
+        self.assertEqual(code, 200, reply)
+        saved = list_records.load(keeper.id, item.id)
+        before = list(the_list.feedback_requests(saved))
+        record, = self.go_ledger_records()
+        ledger = record.parent
+
+        def refused(form: str, expected: int) -> None:
+            self.assertEqual(self.post(go_ledger.GO_PATH, form)[0], expected)
+            self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
+            self.assertEqual(save_receipts.check(go_ledger.GO_PATH, {}, lost.encode(), ""), save_receipts.NotDone())
+
+        with (capture_sender("send_message") as send,
+              patch.object(the_list, "give_go", side_effect=AssertionError("The words are not a Go."))):
+            refused(lost, 400)
+            moved = ledger.rename(ledger.with_name("moved-ledger"))
+            with self.assertRaises(FileNotFoundError):
+                _ = list_page.keep_lost_go_words(self.root, self.root, lost)
+            _ = moved.rename(ledger)
+            record.unlink()
+            refused(body + "&delivery-mode=lost", 400)
+            send.assert_not_called()
+            for _ in range(2):
+                code, reply = self.post(go_ledger.GO_PATH, lost)
+                self.assertEqual(code, 200, reply)
+                self.assertIs(cast(dict[str, object], json.loads(reply))["applied"], False)
+            send.assert_called_once()
+            self.assertEqual(send.call_args.args[0], f"session:{keeper.current_session}")
+            self.assertIn("The action was not applied.\n" + words, str(cast(object, send.call_args.args[2])))
+        current = list_records.load(keeper.id, item.id)
+        self.assertEqual((current.asks, current.state), (saved.asks, saved.state))
+        self.assertEqual(self.go_ledger_records(), [])
+        added = [notice for request, notice in the_list.feedback_requests(current).items() if request not in before]
+        self.assertEqual([(notice.action, notice.recipient, notice.state) for notice in added],
+                         [("not-applied", keeper.id, "sent")])
+        self.assertRegex(unapplied_saves.note_html(keeper.id, item.id),
+                         r"Your Go at [^<]+ was not applied\.</strong> The server lost its record\.\n"
+                         + "You wrote: “Keep the &lt;old&gt; notes.”")
+        entry, = (entry for entry in list_page.records() if entry.item.id == item.id)
+        self.assertNotIn("Go sent to", list_page.ask_boxes(entry, "secret", staff_names.StaffNames(staff.snapshot())))
+        receipt = save_receipts.check(go_ledger.GO_PATH, {}, lost.encode(), "")
+        assert isinstance(receipt, save_receipts.Done)
+        self.assertTrue(receipt.kept)
 
     def test_closed_ask_and_moved_review_keep_separate_notes(self) -> None:
         self.prepare_server()

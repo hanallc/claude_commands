@@ -88,6 +88,12 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
         return browser_receipt(root, fields, due, attempt)
     if route.path in serve.LIST_ACTION_PATHS:
         return _list_action(root, fields, send_hold.action_id(request_id))
+    if route.path == go_ledger.GO_PATH and fields.get("delivery-mode") == "lost":
+        kept = list_page.lost_go_note(root, root, body.decode())
+        # The List timer repeats the message after the item has it.
+        saved = isinstance(kept, unapplied_saves.Note) and kept.request in the_list.feedback_requests(
+            list_records.load(kept.keeper, kept.identity))
+        return Done(kept.reply(), kept=True) if isinstance(kept, unapplied_saves.Note) and saved else NotDone()
     if route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
         return _go(root, fields, route.path == go_ledger.GO_NO_PATH, request_id)
     if route.path == for_you_page.CLEAR_PATH:

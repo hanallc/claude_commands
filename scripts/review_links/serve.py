@@ -6277,6 +6277,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             body = self.rfile.read(length).decode("utf-8")
             fields = parse_qs(body, keep_blank_values=True)
             mode = fields.get("delivery-mode", [""])[0]
+            if mode == "lost":
+                with server.list_store_access():
+                    note = list_page.keep_lost_go_words(server.root, server.store_folder, body)
+                    server.send_unapplied(note)
+                self.json_response(200, note.reply())
+                return
             if mode in ("status", "retry"):
                 if mode == "status":
                     server.await_item_delivery(fields.get("delivery", [""])[0])

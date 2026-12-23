@@ -3101,6 +3101,7 @@ It counts in its current status chip.
 Close the linked item or change a filter to dismiss the section.
 An open question adds a Producer answering note below the saved state.
 After Tell words reach their recipient, the row shows `<recipient> has your words since <time>` below the saved state.
+When the recipient left the staff, the row names the producer who has the words.
 The item is in the Answering chip, also when it is Blocked or Paused, and the Answering chip counts it.
 The note and the chip end when a writer other than the Studio adds a log entry, or when the item closes.
 The saved recipient, the record keeper, or morty can answer an open question.
@@ -3423,7 +3424,7 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 | --- | --- |
 | Alert accepted | A stop alert permits one later failure alert. A receipt, Retry words or a new session ends the mark. |
 | Parent has the copy | The name stays. The log says `kept` until the recipient confirms delivery. |
-| Owner left the staff | A receipt clears the name. Without a receipt, the page shows the saved name and the timer alerts the showrunner once. |
+| Recipient left the staff | A receipt clears the name. The words of nate go to the producer of the item, and the name stays until the producer has them. For a Go or a start notice, or when the producer left too, the page shows the saved name and the timer alerts the showrunner once. |
 | New session | The sender checks receipts first. The next group starts with zero stops and can send a new alert. |
 
 The user or a showrunner sets a pause. The sender saves a RESUME mark when it accepts the words for delivery after the pause.
@@ -3599,7 +3600,9 @@ If the record holds the request, the server reports that it saved the action.
 The List sender uses the shared `change_page` retry and alert helpers.
 The sender uses the saved recipient's current session on each attempt.
 For older feedback without a saved recipient, the sender uses the record keeper.
-If all missing recipients have left the staff, the failure stays visible. The timer skips the send and the alert.
+If a recipient of nate's words left the staff, the sender sends the words to the producer of the item with the same key.
+The message to the producer names the person who left. A producer who already has the words gets no second copy.
+If the producer left the staff too, the failure stays visible.
 The sender records missing recipients in each saved request.
 The row and the open card show “Not sent to <names>.” for missing recipients.
 A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
@@ -5814,6 +5817,11 @@ The server start puts each pending message of a Review row into the retry worker
 When the Review record is gone, the message keeps the key of its first send. Without a first send, the server saves a delivery record that the start can repeat.
 Only a confirmed message or a message that the sender keeps durably is complete. An unknown result stays pending.
 The next answer to the changed ask removes its note. The words stay in the item.
+When the server has no record of a Go but its folder exists, an open page sends the words of that Go with `delivery-mode=lost`.
+The server keeps them in the same note and sends the same `not-applied` message. The words never count as a Go.
+The note says `The server lost its record.` and replaces the green Go line of that ask. The server refuses the request when the record exists or the Go has no words.
+The same words of one Go make one message. The page sends them again at each refresh until the server has them.
+A page that loads after the loss no longer has these words.
 A `producer-assignment`, `owner-assignment`, `scheduled-assignment` or `start-assignment` message stays in the item until its delivery.
 The List shows no log entry for it. The server start sends it again with its own words.
 

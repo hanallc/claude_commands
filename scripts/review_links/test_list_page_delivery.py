@@ -2095,9 +2095,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
 
     def test_timer_keeps_the_name_when_the_recipient_leaves_the_staff(self) -> None:
         root = self.root / "reviews"
-        members = staff.StaffSnapshot((MORTY,))
         _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3\n")
         for start, after_stop in ((True, False), (False, False), (False, True)):
+            # The words go to the producer, so the name stays only when the producer left too.
+            members = staff.StaffSnapshot((MORTY,) if start else (DWIGHT,))
             with self.subTest(start=start, after_stop=after_stop):
                 item = self.add("Check the notice")
                 key = f"list-follower:{MORTY.id}:{item.id}:{uuid4().hex}" if start else uuid4().hex
@@ -2130,6 +2131,66 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertLessEqual(len(errors.getvalue().splitlines()), 1, errors.getvalue())
                 with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
                     list_page.recover_notices(root)
+
+    def test_words_go_to_the_producer_when_the_recipient_left_the_staff(self) -> None:
+        root = self.root / "reviews"
+        held = change_page.DeliveryUnconfirmed(held=True, not_arrived="No receipt.")
+        arrived = change_page.DeliveryConfirmed()
+
+        class Stopped(BaseException):
+            """The process ends."""
+
+        # Each turn has the producer's result, the people who get a send, whether the name shows, and the alerts so far.
+        cases: dict[str, tuple[tuple[staff.StaffId, ...], list[tuple[
+            change_page.DeliveryOutcome | type[Stopped], list[staff.StaffId], bool, int]]]] = {
+            "producer waits": ((OWNER.id,), [(held, [MORTY.id], True, 0), (arrived, [MORTY.id], False, 0), (arrived, [], False, 0)]),
+            "producer is a recipient": ((OWNER.id, MORTY.id), [(held, [MORTY.id], True, 0), (arrived, [MORTY.id], False, 0)]),
+            "stop between the sends": ((DWIGHT.id, OWNER.id), [(Stopped, [DWIGHT.id, MORTY.id], False, 0),
+                                                              (arrived, [DWIGHT.id, MORTY.id], False, 0), (arrived, [], False, 0)]),
+            "producer stopped": ((DWIGHT.id, OWNER.id), [
+                (change_page.DeliveryUnconfirmed(stopped=True), [DWIGHT.id, MORTY.id], True, 1), (arrived, [MORTY.id], False, 1)]),
+        }
+        for case, (people, turns) in cases.items():
+            with self.subTest(case=case):
+                item = self.add("Check the notice")
+                key = uuid4().hex
+                _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+                    key, "Check this.", action="tell", recipient=people[0], additional_recipients=people[1:],
+                    typed_words=True, recipient_names=((OWNER.id, OWNER.name),)))
+                sent: dict[staff.StaffId, set[str]] = {}
+                with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY, DWIGHT))),
+                      patch.object(change_page, "alert_delivery_failures", return_value=True) as alert,
+                      redirect_stderr(io.StringIO())):
+                    for producer, calls, missing, alerts in turns:
+
+                        def send(person: staff.StaffId, _sender: str, message: str, **options: str) -> change_page.DeliveryOutcome:
+                            sent.setdefault(person, set()).add(options["key"] + message)
+                            if person != MORTY.id:
+                                return arrived
+                            if not isinstance(producer, change_page.DeliveryUnconfirmed | change_page.DeliveryConfirmed):
+                                raise Stopped
+                            return producer
+
+                        with patch.object(change_page, "send_to_staff", side_effect=send) as wire:
+                            if producer is Stopped:
+                                with self.assertRaises(Stopped):
+                                    list_page.recover_notices(root)
+                            else:
+                                list_page.recover_notices(root)
+                        self.assertEqual([call.args[0] for call in wire.call_args_list], calls)
+                        self.assertEqual("Not sent to sdlc" in list_page.render(root).decode(), missing)
+                        self.assertEqual(alert.call_count, alerts)
+                notice = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[key]
+                self.assertEqual((notice.state, notice.failed_recipients), ("sent", ()))
+                self.assertNotIn(OWNER.id, notice.confirmed_recipients)
+                self.assertIn(MORTY.id, notice.confirmed_recipients)
+                self.assertTrue(all(len(messages) == 1 for messages in sent.values()), "A repeat keeps its key and its text.")
+                message, = sent[MORTY.id]
+                self.assertIn("Check this.", message)
+                self.assertEqual("Left the staff: sdlc." in message, MORTY.id not in people)
+                if people[0] == OWNER.id:
+                    self.assertRegex(re.sub("<[^>]+>", "", list_page.render(root).decode()), r"morty has your words since \S")
+                _ = the_list.close(MORTY.id, item.id, "Done.", source="morty")
 
     def test_start_names_the_owner_after_an_unconfirmed_send(self) -> None:
         item = self.add("Check the start", owner=MORTY.id)

@@ -764,8 +764,18 @@ window.reloadRetries=async row=>{
  check(recordDetails(row).querySelectorAll('[data-words-retry]').length===2,'Keep the answer and the action.');
  readback=()=>({complete:true,words_retries:[],lost:[answers[0].fields.ask]});
  await reloadRetries(row);
- check(recordDetails(row).querySelector('[data-words-retry]')?.innerText.includes('Check the date too.'),
-  'Keep the words of a Go whose record is gone.');
+ const lostPosts=()=>requests.filter(request=>request.get('delivery-mode')==='lost');
+ check(lostPosts().length===1 && lostPosts()[0].get('words')==='Check the date too.' && lostPosts()[0].get('answer')==='Undo',
+  'Send the words of a Go whose record is gone.');
+ finishPost({reason:'Try again.'});await flush();
+ const lostRow=recordDetails(row).querySelector('[data-words-retry]');
+ check(lostRow?.innerText.includes('Check the date too.'),'Keep the words after a failed send.');
+ lostRow.querySelector('button').click();await flush();
+ check(lostPosts().length===2,'Send the words again.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();
+ check(!recordDetails(row).querySelector('[data-words-retry]'),'Remove the words that the server has.');
+ readback=()=>({complete:true,words_retries:answers});
+ await reloadRetries(row);
  readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(row);
  check(!recordDetails(row).querySelector('[data-words-retry]'),'Remove both confirmed retries.');
@@ -906,8 +916,13 @@ window.reloadRetries=async row=>{
  reads=0;
  for(let turn=0;turn<2;turn++){await refreshRetries();await flush();}
  check(reads===0,'Read a lost Go record only once.');
+ check(lostPosts().length===3,'One send of the lost words runs at a time.');
+ finishPost({reason:'Try again.'});await flush();
  check(recordDetails(current).querySelector('[data-words-retry]')?.innerText.includes('Check the date too.'),
   'Keep the lost words after a refresh.');
+ await refreshRetries();await flush();
+ check(lostPosts().length===4,'A refresh sends the lost words again.');
+ finishPost({state:'saved',kept:true,applied:false});await flush();
  readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(current);
  const [keeper,id]=current.dataset.key.split('/');
