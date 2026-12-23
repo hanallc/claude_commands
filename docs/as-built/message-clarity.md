@@ -45,8 +45,8 @@ These fields do not change the recipient, reply name, or message key.
 
 A name can have no live session and no current staff row. If exactly one staff row has it as a former name, Send refuses the message.
 The refusal is `<old> is now <new>; send to <new>`, with exit 2. Send saves no text, because the sender still has it.
-This also applies when a machine does not answer or a session list is incomplete.
-At that moment, a session without a staff record on the other machine can have the old name. The staff record decides.
+Send reads only the staff rows and the names of the live sessions on this machine for this refusal. It does not read the other machine.
+A session without a staff record on the other machine can have the old name. The staff record decides.
 The sender can address that session with `--machine` or its session ID.
 A name that is a former name of two rows, or of no row, keeps the usual result of a missing or failed lookup.
 With `--machine`, the named machine does the lookup.
@@ -453,7 +453,12 @@ For the first director copy, Send builds the Sent line from the queue timestamp.
 The receipt uses the relay start time to search the transcript. Each retry has its own start time.
 Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
 After the deadline, Send skips the scan and permits another copy. The copy limit still applies.
-Each delay doubles up to four minutes or the batch interval, whichever is shorter.
+For ordinary messages, each delay doubles up to four minutes or the batch interval, whichever is shorter.
+For detached results, Send limits the retry delay to one minute from the start of the attempt.
+Send retries the source within 30 seconds or `director_batch_retry_seconds`, whichever is shorter.
+A result wake leaves the ordinary delay unchanged until the ordinary deadline.
+The same timer serves both deadlines.
+Send checks the original delivery ID and body even if the relay stopped before it saved the receipt.
 An idle Codex thread needs no new turn for the timer to submit the queued message.
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
 Send forwards a stopped or closed worker's message to its director on the first retry.
