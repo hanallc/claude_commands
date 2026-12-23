@@ -485,33 +485,35 @@ def prepare_message_keys(directory: Path, at: datetime) -> None:
 def read_message_keys(directory: Path, *, require_readable: bool = False) -> object:
     path = directory / "keys.json"
     try:
-        for _attempt in range(3):
-            try:
-                stream = path.open("rb")
-            except FileNotFoundError:
-                records: dict[str, object] = {}
-                _apply_changes(records, _read_changes(directory / "keys.changes"))
-                if not path.exists():
-                    return records
-                continue
-            with stream:
-                source = os.fstat(stream.fileno())
-                data = stream.read()
-                changes = _read_changes(directory / "keys.changes")
+        for attempt in range(4):
+            # The lock stops other writers, so the last read can finish.
+            with nullcontext() if attempt < 3 else lock_message_state(directory):
                 try:
-                    current = path.stat()
+                    stream = path.open("rb")
                 except FileNotFoundError:
+                    records: dict[str, object] = {}
+                    _apply_changes(records, _read_changes(directory / "keys.changes"))
+                    if not path.exists():
+                        return records
                     continue
-                if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
-                    continue
-                if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
-                    return MessageKeyRecords(data, changes)
-                decoded = cast(object, json.loads(data))
-                if changes:
-                    if not isinstance(decoded, dict):
-                        raise ValueError(f"Invalid message keys in {path}")
-                    _apply_changes(cast(dict[str, object], decoded), changes)
-                return decoded
+                with stream:
+                    source = os.fstat(stream.fileno())
+                    data = stream.read()
+                    changes = _read_changes(directory / "keys.changes")
+                    try:
+                        current = path.stat()
+                    except FileNotFoundError:
+                        continue
+                    if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
+                        continue
+                    if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                        return MessageKeyRecords(data, changes)
+                    decoded = cast(object, json.loads(data))
+                    if changes:
+                        if not isinstance(decoded, dict):
+                            raise ValueError(f"Invalid message keys in {path}")
+                        _apply_changes(cast(dict[str, object], decoded), changes)
+                    return decoded
         raise OSError(f"Message keys changed during every read of {path}")
     except (OSError, ValueError):
         if require_readable:
@@ -573,6 +575,15 @@ class KeyChanges[T](MutableMapping[str, T]):
     @override
     def __len__(self) -> int:
         return len(self.records)
+
+
+def scan_records[T](records: MutableMapping[str, T]) -> Generator[tuple[str, T]]:
+    """Read every record without a copy. Get a record by its key before you edit it."""
+    if not isinstance(records, MessageKeyRecords):
+        yield from records.items()
+        return
+    for key in records:
+        yield key, cast(T, records.loaded[key] if key in records.loaded else records.changes[key])
 
 
 class _ReleaseKeyState(TypedDict):

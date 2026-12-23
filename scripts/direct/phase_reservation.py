@@ -3349,7 +3349,7 @@ def _order_arguments(unit: str, phase: str, order: ClaimOrder) -> list[str]:
 def _active_order_help(phase: OpenPhase, reservation: str, order: ClaimOrder) -> str:
     if not reservation:
         return ""
-    unit = _run_unit(phase.directory.parent.parent, staff.snapshot())
+    unit = _run_unit(run_directory(phase.directory), staff.snapshot())
     entries = _phase_files(phase)
     files = _file_arguments([entry for entry in entries if not entry.endswith("/")])
     command = shlex.join(["cargo-berth", "claim", "--reservation", reservation,
