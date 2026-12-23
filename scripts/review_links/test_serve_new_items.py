@@ -1523,10 +1523,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(len(captures), 1, screenshot.call_args_list)
             self.assertIn("<title>Settings</title>", captures[0].document)
 
-    @unittest.skipUnless(
-        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
-        "Chrome, Firefox and ImageMagick are required.")
-    def test_browser_new_item_capture_shows_the_open_for_you_panel(self) -> None:
+    def check_new_item_capture(self, *, width: int = 1440, zoom: bool = False, fallback: str | None = None) -> None:
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
         _ = write_config_fixture(conf.path("review_links"),
@@ -1556,13 +1553,10 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(console, "for_you_payload", return_value={"available": True, "count": 0, "entries": []}),
               patch.object(settings_page, "render", side_effect=settings_with_image),
               patch.object(serve.ReviewLinksHandler, "review_attachment", autospec=True, side_effect=attachment)):
-            for width, zoom, fallback in ((1440, False, None), (4200, False, "viewport"), (1440, True, None),
-                                          (1440, False, "document"), (1440, False, "compressed")):
-                with self.subTest(width=width, zoom=zoom, fallback=fallback):
-                    _ = browser.command("Emulation.setDeviceMetricsOverride",
-                                        {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
-                    browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
-                    expression = r"""
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
+            expression = r"""
     (async (zoom, fallback) => {
      const check = (ok, message) => { if (!ok) throw new Error(message); };
      const frame = document.querySelector('iframe[data-console-page="settings"]');
@@ -1650,10 +1644,40 @@ addEventListener('DOMContentLoaded', async () => {
      dialog.querySelector('[data-cancel]').click();
     })
     """
-                    arguments = json.dumps([zoom, fallback])
-                    result = browser.command("Runtime.evaluate",
-                                             {"awaitPromise": True, "expression": f"{expression}(...{arguments})"}, session)
-                    self.assertNotIn("exceptionDetails", result, result)
+            arguments = json.dumps([zoom, fallback])
+            result = browser.command("Runtime.evaluate",
+                                     {"awaitPromise": True, "expression": f"{expression}(...{arguments})"}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_shows_the_open_for_you_panel(self) -> None:
+        self.check_new_item_capture()
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_of_a_wide_window_uses_the_page_viewport(self) -> None:
+        self.check_new_item_capture(width=4200, fallback="viewport")
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_shows_the_zoom_image(self) -> None:
+        self.check_new_item_capture(zoom=True)
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_of_a_large_document_uses_the_page_viewport(self) -> None:
+        self.check_new_item_capture(fallback="document")
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_of_a_large_compressed_document_uses_the_page_viewport(self) -> None:
+        self.check_new_item_capture(fallback="compressed")
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -2427,9 +2451,13 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the New item browser test.")
     def test_browser_new_item_discards_retry_for_a_question_filed_on_page_close(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
         _ = self.review_fixture()
         keeper = self.configure_list_keeper()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        # The opened form starts a page capture. A real Firefox waits its full limit when the server stops first.
+        _ = self.enterContext(patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)))
         self.server.verified_tailscale_address = self.server.bound_address
         browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}"

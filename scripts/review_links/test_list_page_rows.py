@@ -1080,30 +1080,39 @@ class ListPageTests(ListPageFixture):
                         self.assertIs(self.studio_evaluate(f'{row}.dataset.unread==="false"'), True)
         self.assertEqual(send.call_count, len(items))
 
-    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
-    def test_browser_held_actions_do_not_return_the_row_to_its_chip(self) -> None:
-        """Each held action moves the row out of its chip once; it stays gone while the server delivers (L853/I211)."""
+    def check_held_action(self, item: list_records.ListItem, action: str, show: str, *, words: str = "",
+                          before: str = "") -> None:
+        """The held action moves the row out of its chip once; it stays gone while the server delivers (L853/I211)."""
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+        self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_not_fixed_does_not_return_the_row_to_its_chip(self) -> None:
+        item = self.file_repaired_report("The menu hides choices")
+        self.check_held_action(item, "not works", "delivered", words="Two choices are still missing.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_works_does_not_return_the_row_to_its_chip(self) -> None:
+        self.check_held_action(self.file_repaired_report("The menu hides choices"), "works", "delivered")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_works_on_open_work_does_not_return_the_row_to_its_chip(self) -> None:
+        item = self.add("The menu hides choices", item_type=list_records.ItemType.BUG)
+        self.check_held_action(item, "works", "working", words="The menu works.")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_read_does_not_return_the_row_to_its_chip(self) -> None:
+        self.check_held_action(self.answered_item("The menu hides choices"), "read", "answered")
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_park_does_not_return_the_row_to_its_chip(self) -> None:
         park = "form.querySelector('[data-later-toggle]').click();form.querySelector('[data-later-choose]').click();"
-        for action, words, before, show in (
-            ("not works", "Two choices are still missing.", "", "delivered"),
-            ("works", "", "", "delivered"),
-            ("works", "The menu works.", "", "working"),
-            ("read", "", "", "answered"),
-            ("park", "", park, "delivered"),
-            ("remove", "", "", "delivered"),
-        ):
-            with self.subTest(action=action, show=show):
-                title = f"The menu hides choices for {action}"
-                if action == "read":
-                    item = self.answered_item(title)
-                elif action == "remove":
-                    item = self.file_repaired_report(title, kind=list_records.ReportKind.ENHANCEMENT)
-                elif show == "working":
-                    item = self.add(title, item_type=list_records.ItemType.BUG)
-                else:
-                    item = self.file_repaired_report(title)
-                self.assertEqual(self.held_action_steps(item, action, words, before, show), [])
+        self.check_held_action(self.file_repaired_report("The menu hides choices"), "park", "delivered", before=park)
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_held_remove_does_not_return_the_row_to_its_chip(self) -> None:
+        item = self.file_repaired_report("The menu hides choices", kind=list_records.ReportKind.ENHANCEMENT)
+        self.check_held_action(item, "remove", "delivered")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_list_held_question_keeps_the_item_and_failure_restores_it(self) -> None:
