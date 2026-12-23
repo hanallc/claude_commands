@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, tzinfo
+from enum import Enum
 from importlib import import_module
 from pathlib import Path
 from typing import Literal, cast
@@ -22,7 +23,7 @@ from scripts.review_links import console_paths
 from scripts.lib import atomic_file, conf
 from scripts.lib.user_zone import user_zone
 from scripts.nightly_review import candidates
-from scripts.production import change_review, change_routing, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_review, change_routing, investigation, list_exchange, new_records, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.review_links import list_question_delivery
 from scripts.production.issues import Issue
 from scripts.production.production_doc import Production
@@ -114,6 +115,8 @@ def migrate_report_words(item: review_items.ReviewItem) -> str:
         proof = source.row.get(change_review.CHECK, '').strip()
         return proof or item.title
     if isinstance(source, review_items.ProposalSource):
+        if "body" in source.record.fields and source.record.value("proposal_id").startswith("L"):
+            return source.record.value("body")
         original = proposal_issue.read_issue(source.record.path)
         body = original.partition('\n---\n')[2].strip() if original.startswith('---\n') else original.strip()
         return body or item.title
@@ -559,6 +562,74 @@ def replay_list_question_action(root: Path, key: str, action: str, words: str, r
     return _saved_question_action(row.keeper, row.item, prior, status)
 
 
+def _question_answer(record: update_registration.QuestionRecord, row: list_records.ScannedListRow | None) -> str | None:
+    """Read nate's last saved answer to a closed question."""
+    if row is not None and row.item.conversation is not None:
+        for message in reversed(row.item.conversation.messages):
+            if message.sender is list_exchange.Nate.USER and message.action is list_exchange.ConversationAction.ANSWER:
+                return message.words
+    for event in reversed(review_events.decode(record.item.get('review_log', ''))):
+        if event.who == 'nate' and event.words.startswith('answer: '):
+            return event.words.removeprefix('answer: ')
+    return None
+
+
+def save_later_question_words(root: Path, key: str, action: str, words: str, request: str,
+                              status: change_page.DeliveryStatus
+                              ) -> tuple[ListFeedbackDelivery | change_page.NoMessageDelivery, str] | None:
+    """Accept words for a question that already has nate's answer (List 5988).
+
+    The same answer gives the saved result. Other words stay on the List item and go to the asker.
+    """
+    from scripts.review_links.answer_sources import file_saved_review, filed_question_row
+
+    if not key.startswith('question/') or action not in ('answer', 'feedback', 'question') or not words.strip():
+        return None
+    members = staff.snapshot()
+    try:
+        item = review_items.read_reply_target(root, key, members)
+    except review_items.ReviewRecordMissing:
+        return None
+    if not isinstance(source := item.source, review_items.QuestionSource):
+        return None
+    record = source.record
+    if 'review_submission' in record.item:
+        return None
+
+    def closed_on_list() -> bool:
+        return (row is not None and row.item.conversation is not None
+                and row.item.conversation.membership() is list_exchange.ConversationMembership.CLOSED)
+
+    # A question on the List keeps its answer there. The record of another question closes itself.
+    row = filed_question_row(record)
+    if record.status != 'closed' and not closed_on_list():
+        return None
+    answer = _question_answer(record, row)
+    if answer is None:
+        return None
+    if not closed_on_list():
+        # A server stop or a List fault can leave a saved answer that the List does not show.
+        file_saved_review(item, members, root)
+        row = filed_question_row(record)
+    if action != 'question' and words.strip() == answer.strip():
+        return change_page.NoMessageDelivery(), answer
+    if row is None:
+        raise OSError('The List item of this question is unavailable.')
+    route = change_browser.shown_question_route(record, members)
+    known = isinstance(route, change_browser.QuestionRoute)
+    recipient = change_browser.question_receiver(route.owner, 'answer', route.relay) if known else record.asker
+    unit = route.relay.unit if known else ''
+    lead = (change_page.review_ask_text(item.title, unit, words) if action == 'question' else
+            change_browser.question_message('feedback' if action == 'feedback' else 'answer',
+                                            route.production.name if known else '', item.title, unit, words.strip(), item.key))
+    message = (lead + '\nThese words came after the saved answer: ' + answer.strip())
+    digest = hashlib.sha256('\0'.join((key, action, request or words.strip())).encode()).hexdigest()
+    notice = list_records.PageFeedback(f'later-words-{digest}', message, action='action-words', recipient=recipient,
+                                       origin=list_records.PageNoticeOrigin.CLI, carries_action_words=True)
+    saved = the_list.save_feedback(row.keeper, row.item.id, notice)
+    return StudioNoticeDelivery(row.keeper, row.item.id, saved.request, status), words
+
+
 @dataclass(frozen=True)
 class ListFeedbackDelivery:
     keeper: staff.StaffId
@@ -627,6 +698,8 @@ def resume_efficiency(item: review_items.ReviewItem) -> None:
     """Remove the deferred state when a new action replaces it."""
     source = item.source
     assert isinstance(source, review_items.EfficiencySource)
+    if candidates.moved():
+        return
     identity = decision_store.efficiency_identity(item)
     with efficiency_reviews.ledger_lock(source.path):
         lines = source.path.read_text().splitlines()
@@ -1139,11 +1212,25 @@ def _ensure_studio_question_filing(saved: review_submissions.SavedSubmission,
             record, reservation, file_row, members, skip_unavailable_producer=skip_unavailable_producer)
 
 
+def _complete_item_route(saved: review_submissions.SavedSubmission, destination: list_destination.ListDestination,
+                         unavailable: review_submissions.ListFilingUnavailable) -> None:
+    """Give the saved item its producer after the producer map returns. Keep a producer from a later change."""
+    members = staff.snapshot()
+    route = review_submissions.resolve_filing_route(
+        unavailable, saved.owner, saved.id, saved.details.notice, members)
+    if route["producer"] != destination.keeper:
+        _ = the_list.complete_filing_producer(destination.keeper, f"L{destination.number}", route["producer"],
+                                              source=route["source"])
+    review_submissions.save_filing_route(saved, route)
+
+
 def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
     """Finish a staged List row before claiming its notice."""
     record = saved.record
     if isinstance(record, update_registration.QuestionRecord):
         _ensure_studio_question_filing(saved, record)
+        return
+    if review_submissions.stored_investigation(record):
         return
     reservation = review_submissions.list_filing_reservation(saved)
     route_saved = record_store.saved_path_exists(reservation.with_name("list-filing.json"))
@@ -1156,6 +1243,8 @@ def _ensure_list_filing(saved: review_submissions.SavedSubmission) -> None:
             if isinstance(record.list_destination, list_destination.ListDestination):
                 report = the_list.report_from_investigation(record, kind, review_items.investigation_record_key(record))
                 the_list.verify_report_destination(record.list_destination, report)
+                if new_records.list_path(saved.path) and isinstance(route, review_submissions.ListFilingUnavailable):
+                    _complete_item_route(saved, record.list_destination, route)
             else:
                 members = staff.snapshot()
                 if isinstance(route, review_submissions.ListFilingUnavailable):
@@ -1230,11 +1319,61 @@ def submission_delivery_path(saved: review_submissions.SavedSubmission, status: 
     return path
 
 
+class MovedNotice(Enum):
+    ABSENT = "The item has no notice."
+    PENDING = "The notice needs delivery."
+    SENT = "The recipient has the notice."
+
+
+def moved_first_notice(saved: review_submissions.SavedSubmission) -> MovedNotice:
+    record = saved.record
+    if isinstance(record, investigation.Investigation) and review_submissions.stored_investigation(record):
+        target = record.list_destination
+        if isinstance(target, list_destination.ListDestination):
+            item = list_records.load(target.keeper, f"L{target.number}")
+            notice = the_list.feedback_requests(item).get(saved.request_id)
+            if notice is not None and notice.action == "moved-form":
+                return MovedNotice.SENT if notice.state == "sent" else MovedNotice.PENDING
+    return MovedNotice.ABSENT
+
+
+def recover_moved_submission(root: Path, saved: review_submissions.SavedSubmission) -> None:
+    """Keep both claims across a stop between the two deliveries."""
+    record = saved.record
+    assert isinstance(record, investigation.Investigation)
+    status = change_page.DeliveryStatus(root)
+    with status.locked():
+        if change_routing.delivery_path(root, saved.original_path, saved.request_id).is_file():
+            return
+        notice = moved_first_notice(saved)
+        if notice is MovedNotice.ABSENT and not review_submissions.first_message_pending(saved):
+            return
+        copy = save_submission_assignee_copy(saved, status)
+    if notice is not MovedNotice.SENT:
+        if not review_submissions.send_moved_notice(root, investigation.investigation_record_key(record), saved):
+            return
+    with ExitStack() as claims:
+        delivery = claim_saved_assignee_copy(copy, status, claims=claims)
+        if isinstance(delivery, change_page.MessageDelivery):
+            outcome = change_page.deliver_with_outcome(delivery, status)
+            if not isinstance(outcome, change_page.DeliveryConfirmed):
+                return
+    review_submissions.clear_initial_delivery(saved.address)
+
+
 def _claim_submission_delivery(address: review_submissions.SubmissionAddress, status: change_page.DeliveryStatus,
                                claims: ExitStack, *, words: str = "", evidence_page: str = ""
                                ) -> SubmissionDeliveries:
     if address.kind is not new_item_dialog.SubmissionKind.QUESTION:
-        ensure_submission_list_item(address)
+        with review_submissions.submission_for_delivery(address) as filing:
+            if isinstance(filing, review_submissions.NoNativeSubmission):
+                return SubmissionDeliveries()
+            saved = filing.saved()
+            _ensure_list_filing(saved)
+        if (review_submissions.stored_investigation(saved.record)
+                and not change_routing.delivery_path(status.root, saved.original_path, saved.request_id).is_file()):
+            recover_moved_submission(status.root, saved)
+            return SubmissionDeliveries()
 
     with status.locked(), review_submissions.submission_for_delivery(address) as located:
         if isinstance(located, review_submissions.NoNativeSubmission):

@@ -3597,7 +3597,7 @@ def check_review_question_source(page: ReviewPage, row: str, question: OpenQuest
                     if decode(reviews[row]).mark == review_events.ReviewMark.WAITING:
                         return
             else:
-                issue = Issue(path, record_store.read_header(path, strict=True))
+                issue = proposal_issue.read_proposal(path)
                 if proposal_issue.pending_review_reply(issue):
                     submission = proposal_issue.review_submission(issue)
                     if (not isinstance(submission, new_item_dialog.ReviewSubmission)
@@ -4208,7 +4208,8 @@ def delivery_failure_alert(failure: DeliveryFailure, tries: int, source: Path, r
 def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, source: Path, row: str,
                             message: str, recipients: tuple[AlertTarget, ...],
                             attempt: str, title: str = "Change review delivery needs attention",
-                            errors: tuple[type[Exception], ...] = SEND_ERRORS, question: bool = False) -> bool:
+                            errors: tuple[type[Exception], ...] = SEND_ERRORS, question: bool = False,
+                            allow_failed_recipient: bool = False) -> bool:
     reached = False
     routes: list[duty_alert.Recipient] = []
     for recipient in recipients:
@@ -4222,6 +4223,8 @@ def alert_delivery_failures(failures: list[DeliveryFailure], tries: int, *, sour
     for failure in failures:
         alert = delivery_failure_alert(failure, tries, source, row, message, title)
         targets = tuple(route for route in routes if alert_route_allowed(route, failure.recipient))
+        if allow_failed_recipient and not targets:
+            targets = tuple(routes[:1])
         if question and not targets:
             # The alert has its own key. The only showrunner can receive it.
             targets = tuple(routes) or (duty_alert.configured(conf.read("review_links"), "unrouted_alert_recipient", staff.snapshot()),)
@@ -4687,6 +4690,8 @@ def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
                 continue
             details = review_items.submission_origin(item)
             if isinstance(details, new_item_dialog.ReviewSubmission):
+                if isinstance(item.source, review_items.ProposalSource):
+                    identity = proposal_issue.submission_identity(item.source.record)
                 matches.append(new_item_dialog.submission_key(kinds[item.type], item.owner, identity, details.request_id))
         if not matches:
             raise question_record.AnswerRefused("No sent item has that ID.")
@@ -4702,14 +4707,15 @@ def resend_submission_reply(reference: str) -> str | ReplyCommandPending:
             _ = require_report_list_item(saved.record)
         proof = review_submissions.current_reply_proof(saved.key)
         command = scoped_reply_message(saved.key, proof)
+        shown = saved.record.value(proposal_issue.NUMBER_FIELD) if isinstance(saved.record, Issue) else saved.id
         key = "console:resend-reply:" + secrets.token_hex(16)
         try:
-            outcome = send_to_staff(saved.owner, SENDER, f"Reply command for {saved.id}.\n\n{command.text}", action_key=key)
+            outcome = send_to_staff(saved.owner, SENDER, f"Reply command for {shown}.\n\n{command.text}", action_key=key)
             if isinstance(outcome, DeliveryUnconfirmed):
-                return ReplyCommandPending(saved.id)
+                return ReplyCommandPending(shown)
         except SEND_ERRORS as error:
             raise question_record.AnswerRefused(command.redact(str(error))) from None
-    return scoped.item_id
+    return shown
 
 
 def _change_answer_item(status: DeliveryStatus, page: ReviewPage, row: str,

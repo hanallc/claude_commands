@@ -13,7 +13,7 @@ from scripts.alerts import active, registry, switch
 from scripts.disks import disks_page
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
-from scripts.production import duty_alert, staff
+from scripts.production import duty_alert, producer_map, staff
 from scripts.review_links import change_page, console_theme, console_tune, latest_save, page_frame, page_version, setting_controls
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
@@ -139,7 +139,8 @@ def _receiver_duty(route: registry.DutyRoute | registry.CodeDuty, configs: regis
 def move_receiver(number: str, expected_duty: str, recipient: str) -> staff.DutyMove:
     """Move one current duty of the alert through the staff authority."""
     alert = next((alert for alert in registry.alerts() if str(alert.number) == number), None)
-    routes = [part for part in alert.receivers if not isinstance(part, str)] if alert is not None else []
+    routes = ([part for part in alert.receivers if isinstance(part, (registry.DutyRoute, registry.CodeDuty))]
+              if alert is not None else [])
     if not routes:
         raise staff.StaffRefused("This alert has no receiver duty.")
     configs = registry.Configs()
@@ -147,6 +148,16 @@ def move_receiver(number: str, expected_duty: str, recipient: str) -> staff.Duty
     if duty is None:
         raise staff.StaffRefused("The alert duty changed. Open the receiver control again.")
     return staff.move_duty(duty, recipient)
+
+
+def _duty_producer(duty: staff.Duty, record: staff.StaffSnapshot) -> str:
+    holder = staff.duty_holder(record, duty)
+    if isinstance(holder, staff.NoDutyHolder):
+        raise ValueError(f"No agent holds the duty {duty}.")
+    mapped = producer_map.producer_for(holder.id, record)
+    if not isinstance(mapped, producer_map.MappedProducer):
+        raise ValueError(f"The producer of {holder.name} is unknown.")
+    return record.page_name(mapped.producer.id)
 
 
 def _receiver(
@@ -157,6 +168,8 @@ def _receiver(
     if isinstance(record, ReceiverUnavailable):
         return record
     try:
+        if isinstance(part, registry.DutyProducer):
+            return _duty_producer(part.duty, record)
         duty = _receiver_duty(part, configs)
         try:
             recipient = duty_alert.recipient(duty, record)

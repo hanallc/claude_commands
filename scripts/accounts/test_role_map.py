@@ -816,7 +816,7 @@ class RoleMapTests(unittest.TestCase):
                 unit_id: {"claude": claude_pin}, worker_id: {"codex": codex_pin},
             })
 
-            _ = moves.pin_member(unit_id, "workers", "codex9", action=moves.MemberPinAction.ROLLBACK, test_pin=True)
+            _ = moves.pin_member(unit_id, "workers", "codex9", action=moves.MemberPinAction.ROLLBACK, test_member=True)
             self.assertEqual(member_account.resume_account("codex", unit), codex)
             self.assertEqual(member_account.resume_account("claude", unit), claude)
 
@@ -824,9 +824,9 @@ class RoleMapTests(unittest.TestCase):
             self.assertEqual(member_account.resume_account("claude", unit), claude)
             self.assertEqual(member_account.resume_account("codex", unit), codex)
 
-            _ = moves.pin_member(worker_id, "showrunners", "claude9", test_pin=True)
+            _ = moves.pin_member(worker_id, "showrunners", "claude9", test_member=True)
             with self.assertRaisesRegex(ValueError, "the codex test account is codex9"):
-                _ = moves.pin_member(worker_id, "workers", "codex1", test_pin=True)
+                _ = moves.pin_member(worker_id, "workers", "codex1", test_member=True)
             self.assertEqual(member_account.resume_account("codex", worker), codex)
             self.assertEqual(member_account.resume_account("claude", worker), claude)
             document = cast(dict[str, object], json.loads(groups.read_text()))

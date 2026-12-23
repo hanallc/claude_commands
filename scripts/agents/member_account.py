@@ -36,7 +36,7 @@ def resume_account(kind: Literal["claude", "codex"], row: StaffRow | SessionWith
     if not isinstance(row, SessionWithoutStaffRow) and development_roles.is_test_kind(row.kind):
         group = role_map.member_account_role(moves.member_group(row), kind)
         requested = to if isinstance(to, str) else to.label
-        selected = moves.member_pin(row.id, group, test_pin=True)
+        selected = moves.member_pin(row.id, group, test_member=True)
         if not isinstance(selected, NumberedAccountLabel):
             raise role_map.RoleAccountUnavailable(f"missing {kind} test account")
         if requested and parse_account_label(requested) != selected:

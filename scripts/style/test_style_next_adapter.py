@@ -28,6 +28,7 @@ from scripts.production import record_store, session_staff, staff
 from scripts.style import rules, unit_files
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, style_proposals, style_reader, style_stage_times
 from scripts.style.ledger_test_support import DEFAULT_STYLE_ASSIGNMENTS, LedgerTestCase, PARENT_FILE, ticket_owner_id
+from scripts.style.live_proposals import ProposalFiles
 from scripts.style.style_plan_test_support import StylePlanFixture
 from scripts.style.style_next_adapter import NoLedgerRevision, Observation, PresentLedgerRevision, StaleSelection
 from scripts.style.style_reader_test_support import fixed_reader
@@ -1275,7 +1276,7 @@ class InstalledBinaryTests(StylePlanFixture):
         read.assert_called_once_with(self.repo)
         read_holders.assert_called_once_with(self.repo, self.doc, ledger, str(row.staff_id))
         written.assert_called_once_with(refill, result, Observation(None, None, None, {}, NoLedgerRevision()),
-                                        repeated_refusal=None)
+                                        ProposalFiles.LIVE, repeated_refusal=None)
 
     def test_a_renumber_failure_keeps_the_proposal_and_ledger_in_agreement(self) -> None:
         rule = self.rule("read")

@@ -366,6 +366,26 @@ class ImagesTests(ImagesFixture):
 })();</script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
 
+    def test_only_single_mockups_accept_videos(self) -> None:
+        for suffix in (".webm", ".mp4"):
+            video = self.temporary / ("demo" + suffix)
+            _ = video.write_bytes(b"video")
+            owner = self.owner_id()
+            with redirect_stdout(StringIO()):
+                self.assertEqual(images.main(["register", "--image", str(video), "--title", "Watch the wire",
+                                              "--owner", owner, "--phase", "example"]), 0)
+            self.assertTrue(list(images.images_root(self.root).glob("*/image" + suffix)))
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(self.shot, "Pair", owner, "Example", before=video)
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(video, "Pair", owner, "Example", before=self.shot)
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(self.shot, "Sequence", owner, "Example", sequence=((self.shot, "One"), (video, "Two")))
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(video, "Halves", owner, "Example", two_halves=True)
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = image_store.register_change(video)
+
     def test_register_copies_the_image_into_a_folder_that_the_record_owns(self) -> None:
         record = self.register()
         folder = self.root / image_store.IMAGES_FOLDER / record["id"]
@@ -4036,6 +4056,173 @@ class ImagesServerTests(ImagesFixture):
 
         _ = self.enterContext(patch.object(images, "deliver_saved_answer", side_effect=deliver))
         return wait_for_delivery
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_mockups_video_controls_and_refresh(self) -> None:
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = images.register(video, "Watch the signal", self.owner_id(), "Sample")
+        browser = shared_chrome(self)
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={record['id']}")
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True, "userGesture": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        self.assertEqual(run("""(async () => {
+ const video = document.querySelector('video'), player = video.parentElement;
+ const button = player.querySelector('button'), bar = player.querySelector('input');
+ const once = name => new Promise((resolve, reject) => {
+   const timer = setTimeout(() => reject(Error('No ' + name + ': ' + player.innerText)), 5000);
+   video.addEventListener(name, () => { clearTimeout(timer); resolve(); }, {once:true});
+ });
+ if (video.readyState < 2 && !video.error) await once('loadeddata');
+ const refresh = async () => {
+   const list = document.querySelector('[data-images]');
+   const changed = new Promise(resolve => {
+     const observer = new MutationObserver(() => {
+       if (!list.isConnected) { observer.disconnect(); resolve(); }
+     });
+     observer.observe(list.parentElement, {childList:true});
+   });
+   dispatchEvent(new MessageEvent('message', {source:window, origin:location.origin, data:'console-shown'}));
+   await changed;
+ };
+ window.probe = {video, player, button, bar, once, refresh};
+ return [video.paused, video.currentTime, video.readyState >= 2, button.ariaLabel, bar.ariaLabel,
+         player.querySelector('time:last-child').textContent, !!document.querySelector('a[data-image-zoom]')];
+})()"""), [True, 0, True, "Play", "Video time", "0:02", False])
+        self.assertEqual(run("""(async () => {
+ const {video, player, button, bar, once, refresh} = probe;
+ if (video.preload !== 'metadata') return 'preload';
+ Object.defineProperty(video, 'duration', {value:Infinity, configurable:true});
+ for (const ends of [[], [1], [1, 4]]) {
+   Object.defineProperty(video, 'seekable', {value:{length:ends.length, end:i=>ends[i]}, configurable:true});
+   video.dispatchEvent(new Event('progress'));
+   const last = ends.at(-1) || 0;
+   if (Number(bar.max) !== last || player.querySelector('time:last-child').textContent !== '0:0'+last) return 'length';
+ }
+ delete video.duration;
+ delete video.seekable;
+ video.dispatchEvent(new Event('durationchange'));
+ const seek = once('seeked');
+ bar.value = 0.5;
+ bar.dispatchEvent(new Event('input'));
+ await seek;
+ if (!video.paused || video.currentTime !== 0.5) return 'seek';
+ video.playbackRate = 0.25;
+ const playing = once('playing');
+ button.click();
+ await playing;
+ video.click();
+ const start = video.currentTime;
+ let reset = false;
+ video.addEventListener('emptied', () => reset = true);
+ await refresh();
+ return [document.querySelector('video') === video, !reset, video.currentTime >= start,
+         !video.paused, button.ariaLabel, player.matches(':popover-open')];
+})()"""), [True, True, True, True, "Pause", True])
+        for event in ("keyDown", "keyUp"):
+            _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Escape", "code": "Escape",
+                                "windowsVirtualKeyCode": 27}, browser.session)
+        self.assertEqual(run("""(async () => {
+ const {video, player, button, bar, once, refresh} = probe;
+ if (player.matches(':popover-open') || video.paused) return 'Escape';
+ const paused = once('pause');
+ button.click();
+ await paused;
+ const place = video.currentTime;
+ await refresh();
+ if (!video.paused || video.currentTime !== place || button.ariaLabel !== 'Play') return 'pause';
+ video.click();
+ video.click();
+ const ended = once('ended'), playing = once('playing');
+ button.click();
+ await playing;
+ const moved = once('seeked');
+ bar.value = 1.9;
+ bar.dispatchEvent(new Event('input'));
+ await moved;
+ if (video.currentTime < 1.89 || video.paused || video.ended) return 'seek during play';
+ video.playbackRate = 1;
+ await ended;
+ if (button.ariaLabel !== 'Play') return 'end';
+ const replay = once('playing');
+ button.click();
+ await replay;
+ return [video.currentTime < 1, !player.matches(':popover-open'), button.ariaLabel];
+})()"""), [True, True, "Pause"])
+
+        self.assertEqual(run("""(async () => {
+ const {video} = probe;
+ const card = video.closest('article'), original = window.fetch;
+ const when = check => new Promise(resolve => {
+   const observer = new MutationObserver(() => {
+     if (check()) { observer.disconnect(); resolve(); }
+   });
+   observer.observe(document.body, {subtree:true, childList:true, attributes:true});
+ });
+ window.fetch = async (url, options) => {
+   if (String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
+   if (options?.method === 'POST') return Response.json({hold:'a'.repeat(24), seconds:30},
+       {status:202, headers:{'X-Send-Hold':'held'}});
+   return original(url, options);
+ };
+ const toast = when(() => document.querySelector('[data-send-undo] button'));
+ card.querySelector('button[value="approved"]').click();
+ const place = video.currentTime;
+ await toast;
+ if (!video.paused || card.getClientRects().length) return 'hidden';
+ const restored = when(() => !card.isConnected);
+ document.querySelector('[data-send-undo] button').click();
+ await restored;
+ window.fetch = original;
+ return [video.paused, video.currentTime === place, !!video.getClientRects().length];
+})()"""), [True, True, True])
+        self.assertEqual(run("""(async () => {
+ const {video, button, bar, player, refresh} = probe;
+ delete Element.prototype.moveBefore;
+ for (const key of ['popover','showPopover','hidePopover','togglePopover']) delete HTMLElement.prototype[key];
+ const matches = Element.prototype.matches;
+ Element.prototype.matches = function(selector) {
+   if (selector === ':popover-open') throw new SyntaxError(selector);
+   return matches.call(this, selector);
+ };
+ const errors = [];
+ window.addEventListener('error', event => errors.push(event.message));
+ video.click();
+ if (player.hasAttribute('popover')) return 'popover';
+ for (const field of [button, bar, video]) {
+   field.focus();
+   await refresh();
+   if (document.querySelectorAll('[data-images]').length !== 1) return 'duplicate lists';
+   if (!field.id.includes(field.closest('article').dataset.image) || document.activeElement !== field) return 'focus';
+   if (document.querySelectorAll('#'+field.id).length !== 1) return 'duplicate controls';
+ }
+ return errors;
+})()"""), [])
+        self.assertEqual(run("""(async () => {
+ const {video, player, refresh} = probe;
+ video.dispatchEvent(new Event('error'));
+ if (!video.hidden || player.querySelector('p').hidden) return 'failure';
+ await refresh();
+ const fresh = document.querySelector('video');
+ if (fresh === video) return 'old player';
+ if (fresh.readyState < 2) await new Promise(resolve => fresh.addEventListener('loadeddata', resolve, {once:true}));
+ const feedback = document.querySelector('textarea');
+ feedback.value = 'Keep the signal.';
+ feedback.dispatchEvent(new Event('input', {bubbles:true}));
+ return [fresh.src === video.src, !fresh.hidden, fresh.readyState >= 2];
+})()"""), [True, True, True])
+        images.delete(self.root, record["id"])
+        self.assertEqual(run("""(async () => {
+ const video = document.querySelector('video');
+ await probe.refresh();
+ const draft = document.querySelector('[data-image-draft]');
+ return [document.querySelector('[data-linked-picture] video') === video, !!draft.querySelector('video'),
+         draft.querySelector('textarea').value, document.querySelectorAll('video').length];
+})()"""), [True, False, "Keep the signal.", 1])
 
     def test_held_approval_replies_before_a_slow_recipient_and_deduplicates_replays(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")

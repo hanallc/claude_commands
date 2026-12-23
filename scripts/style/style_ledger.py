@@ -34,13 +34,12 @@ from pathlib import Path, PurePosixPath
 from types import TracebackType
 from typing import Concatenate, Literal, TypedDict, cast, overload
 
-from scripts.production.issues import Issue, frontmatter
 from scripts.lib import berth_board, conf
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import exclusive
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.recorder_snapshot import OldRecorderState
-from scripts.production import staff, session_staff
+from scripts.production import proposal_issue, staff, session_staff
 
 from scripts.style.git_process import (CheckCouldNotRun as CheckCouldNotRun, GitReadFailed as GitReadFailed,
                                        LedgerError as LedgerError, GitExitAnswers, SUCCESS_ONLY, run_git,
@@ -57,6 +56,7 @@ from scripts.style.finding_sites import (FilingEligibleWithoutHistory as FilingE
 from scripts.style import style_item, style_rules
 from scripts.style import style_config, style_finding
 from scripts.style import style_reader
+from scripts.style.live_proposals import supplied
 from scripts.style.style_reader import json_integer as number, json_list, json_object, json_text as text
 from scripts.style import approved_renames
 from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, BindingRename, FileRename, Folder,
@@ -3499,6 +3499,9 @@ class Ledger:
         policy = Path(approved_renames.__file__).with_name("rename_policy.toml")
 
         def release() -> tuple[BulkRefusal, ...]:
+            if proposal_issue.moved():
+                inputs["proposals"] = {str(issue): supplied(proposal_issue.read_proposal(issue))
+                                       for issue in self.ticket_proposals(id)}
             reply = self._proof_read(operation, id=id, policy=str(policy), **inputs)
             with self._proof_write():
                 if reply["revision"] != self.revision():
@@ -3516,7 +3519,7 @@ class Ledger:
                 if rules is not None:
                     for path, rule in style_reader.json_object(rules).items():
                         issue = Path(path)
-                        if Issue(issue, frontmatter(issue)).value("style_rule") != rule:
+                        if proposal_issue.read_proposal(issue).value("style_rule") != rule:
                             raise ChangedBeforeLock(f"{id}: the decision changed before release")
                 self._rust_ticket_edit(ticket, "refuse", _now(), edit)
             return self.bulk_refusals(id)

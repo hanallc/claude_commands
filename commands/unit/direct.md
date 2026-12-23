@@ -282,6 +282,8 @@ The closed list:
   If you have no showrunner and a refusal stops work, file the For you question.
   For a Go, have the item's producer open the ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+  As the owner, open a choice with
+  `the_list.py ask LN --kind choice --target "<staff id>" --what "Which view?" --why "The report has two views." --then "We update the report." --answer "Keep" --answer "Undo"`.
   The ask waits in the Studio. Send no push for it.
   An update to an earlier user push on the same subject reuses that push's `--key`,
   so silence keeps only the newest. A `--need blocked` push with a live earlier one
@@ -619,9 +621,12 @@ With an open run, the script prints the folder of that run. It also
 records the open run in the director's staff row.
 Run `end_session.sh` through <RunSummary/> or single-mode completion for every exit.
 
-When the plan header carries a `> **Issues:**` line, mark each issue it names
-as being built:
-`~/.claude/scripts/lib/py ~/.claude/scripts/production/proposal_issue.py start <issue>`.
+Read each path on the plan’s `> **Issues:**` line.
+Run `~/.claude/scripts/lib/py ~/.claude/scripts/production/proposal_issue.py start <issue>` for each path.
+The command sets the active stage for ordinary issues and proposals on the `source` route.
+For a proposal on the `moved` route, use the original path or the List path.
+The command reports the current List state and keeps it unchanged.
+
 </PrepareSession>
 
 <ComposeWorkOrder>

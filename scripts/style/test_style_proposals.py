@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from scripts.style.test_rules import same_judgment
 from scripts.style.style_reader_test_support import candidates
-from scripts.production import list_records
+from scripts.production import list_records, style_units
 from scripts.agents import remote
 
 from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
@@ -52,11 +52,12 @@ from scripts.production.issues import Issue, frontmatter, open_issues
 from scripts.style.ledger_test_support import style_staff_fixture, style_unit_id
 from scripts.style.style_proposals import FilingResult, proposal_command, renumber as renumber_issues
 from scripts.production.staff_test_support import isolated_staff_file, recorded_unit, fixture_member, fixture_runtime_id
-from scripts.lint.memory_test_support import config_environment, write_config_fixture
+from scripts.lint.memory_test_support import config_environment
 from scripts.production import record_store, staff, the_list, unit_names
 from scripts.review_links import decision_items, review_items
 from scripts.review_links.decision_items import file_proposal
 
+from scripts.style.moved_proposals_test_support import configured_keeper, move_to_list, use_moved_route
 
 # Each crate declares the new name of the fixture rename, so a merge finds it applied, and still declares
 # Size and Rate, so the renames of those variants are not applied.
@@ -905,9 +906,7 @@ class StyleProposalsTests(unittest.TestCase):
     def configure_list_keeper(self) -> staff.StaffRow:
         configuration = self.root / "list-config"
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, config_environment(configuration))))
-        keeper = fixture_member("producer", name="morty")
-        _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper.id}\n")
-        return keeper
+        return configured_keeper()
 
     def test_long_actions_load_modules_before_the_ledger(self) -> None:
         _ = self.configure_list_keeper()
@@ -1209,6 +1208,87 @@ class StyleProposalsTests(unittest.TestCase):
             self.assertEqual(len(tuple(self.proposals.glob("*.md"))), 1)
             with closing(sqlite3.connect(ledger.database)) as connection:
                 self.assertEqual(connection.execute("SELECT verdict_detail FROM judgments").fetchall(), [("Keep these names",)])
+
+    def test_moved_decision_uses_the_item_for_completion_and_the_old_path_for_findings(self) -> None:
+        keeper = self.configure_list_keeper().id
+        owner = proposal_issue.staff_reference("sample-style", "showrunner").id
+        path = self.root / "rust/hanadocs/issues/names.md"
+        path.parent.mkdir(parents=True)
+        with self.ledger() as ledger, redirect_stdout(io.StringIO()):
+            finding = self.hold(ledger)
+            _ = path.write_text("---\ntags: [issue, proposal, style]\nstatus: open\nproposal_id: P51\n"
+                + f"production_id: {owner}\nproposed_by: {owner}\nstyle_rule: {finding.rule}\n"
+                + f"style_rule_blob: {finding.rule_blob}\nstyle_crate: alpha\n---\nParent: original\n")
+            ledger.file_held(finding.finding_id, path)
+            item, = move_to_list((path,), owner, keeper)
+            original = path.read_bytes()
+            self.assertEqual(style_proposals.decision_parent(item), "original")
+            saved, = style_proposals.issue_findings(ledger, item)
+            self.assertEqual(saved.finding_id, finding.finding_id)
+            ledger.waive_held(finding.finding_id, style_ledger.WaiveByPerson("nate"))
+            style_proposals.complete(ledger)
+            self.assertNotEqual(list_records.load(keeper, item.stem).state, list_records.ItemState.CLOSED)
+            _ = proposal_issue.approve(path, {"unit": "names"}, "user", owner, date(2026, 11, 17))
+            decision = style_units.decision_family(path, {})
+            assert isinstance(decision, style_units.DecisionFamily)
+            self.assertTrue(decision.approved)
+            style_proposals.complete(ledger)
+            self.assertEqual(list_records.load(keeper, item.stem).state, list_records.ItemState.CLOSED)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_ticket_refusal_keeps_a_finding_of_the_list_decision(self) -> None:
+        self.standing_units("names")
+        keeper = self.configure_list_keeper()
+        use_moved_route(keeper.id)
+        with self.ledger() as ledger, redirect_stdout(io.StringIO()):
+            first, second = self.hold(ledger), self.hold(ledger, line=2)
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            key = style_proposals.DecisionKey(first.rule, "alpha", first.rule_blob)
+            path = style_proposals.file_decision(writer, key, (first, second)).issue
+            ledger.ticket_add("1", ticket_owner_id("names"), "proposal", "names", "alpha", [first.path], [self.rename],
+                              proposal=str(path), finding_ids=(first.finding_id, second.finding_id))
+            ledger.ticket_assign("1", "main")
+            _ = ledger.ticket_refuse("1", (first.finding_id,), "nate", "Keep the first name")
+            self.assertEqual(ledger.ticket_get("1")["finding_ids"], [second.finding_id])
+
+    def test_withdrawal_closes_a_decision_that_only_the_list_holds(self) -> None:
+        self.standing_units("names")
+        keeper = self.configure_list_keeper()
+        use_moved_route(keeper.id)
+        with self.ledger() as ledger:
+            first, second = self.hold(ledger), self.hold(ledger, line=2)
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            key = style_proposals.DecisionKey(first.rule, "alpha", first.rule_blob)
+            with redirect_stdout(io.StringIO()):
+                path = style_proposals.file_decision(writer, key, (first, second)).issue
+            self.assertEqual(list(self.proposals.glob("*.md")), [])
+            blob = self.newer_rule_text()
+            _ = self.newer_verdict(ledger, blob, "exception")
+            self.assertIn("totals: withdraw 2, kept 0, close 1", self.withdraw(ledger))
+            self.assertEqual({finding.state for finding in ledger.proposal_findings(path)},
+                             {style_ledger.Withdrawn(path, style_ledger.RuleBodyChanged(blob))})
+            self.assertEqual(list_records.load(keeper.id, path.stem).state, list_records.ItemState.CLOSED)
+            self.assertIn("totals: withdraw 0, kept 0, close 0", self.withdraw(ledger))
+
+    def test_closed_list_decision_waives_a_new_finding_for_the_same_rule_text(self) -> None:
+        self.standing_units("names")
+        keeper = self.configure_list_keeper()
+        use_moved_route(keeper.id)
+        with self.ledger() as ledger, redirect_stdout(io.StringIO()):
+            first = self.hold(ledger)
+            writer = style_proposals.decision_writer(ledger, self.proposals, "parent")
+            key = style_proposals.DecisionKey(first.rule, "alpha", first.rule_blob)
+            path = style_proposals.file_decision(writer, key, (first,)).issue
+            style_proposals.decline(ledger, path, "Keep the names")
+            closed = list_records.load(keeper.id, path.stem)
+            self.assertEqual(closed.state, list_records.ItemState.CLOSED)
+            later = self.hold(ledger, line=2)
+            result = style_proposals.file_decision(writer, key, (later,))
+            self.assertEqual(result.issue, path)
+            self.assertEqual(result.action, style_proposals.WaiveWithAnswer("Keep the names"))
+            self.assertEqual(ledger.named_held((later.finding_id,))[0].waive_actor, style_ledger.WaiveByPerson("user"))
+            self.assertEqual(list(the_list.records(keeper.id, include_closed=True)), [closed])
+            self.assertEqual(list(self.proposals.glob("*.md")), [])
 
     def test_decline_and_its_stored_answer_record_the_user_actor(self) -> None:
         with self.ledger() as ledger:

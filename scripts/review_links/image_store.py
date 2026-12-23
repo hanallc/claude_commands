@@ -31,6 +31,8 @@ RECORD = ".review-link-image.json"
 REMOVED = "removed_from_mockups"
 DRAFT_PREFIX = ".review-link-draft-"
 SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".gif", ".webp"))
+VIDEO_SUFFIXES = frozenset((".mp4", ".webm"))
+VIDEO_RULE = "Use a video only as a single Mockups file with --image."
 IDENTITY = re.compile(r"[0-9a-f]{12}")
 _ANSWERS_PREFIX = ".review-link-image-answers-"
 _PAGE_ANSWERS_PREFIX = ".review-link-image-page-answers-"
@@ -919,7 +921,7 @@ class ImageQuestionStore:
 
 def register_file(image: Path, folder: Path, title: str = "", owner: str = "", subject: str = "",
                   *, look_for: tuple[str, ...] = (), before: Path | None = None, identity: str = "",
-                  private: bool = False, list_item: str | None = None, list_keeper: str | None = None,
+                  private: bool = False, allow_video: bool = False, list_item: str | None = None, list_keeper: str | None = None,
                   sequence: tuple[tuple[Path, str], ...] = (),
                   review_brief: ImageReviewBrief | None = None) -> ImageRecord:
     """Publish one image, a pair or a sequence with one record and one atomic folder rename.
@@ -937,7 +939,10 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
     else:
         sources = (("image", image),)
     for _, source in sources:
-        if source.suffix.casefold() not in SUFFIXES:
+        if source.suffix.casefold() in VIDEO_SUFFIXES:
+            if not allow_video or before is not None or sequence:
+                raise ValueError(VIDEO_RULE)
+        elif source.suffix.casefold() not in SUFFIXES:
             raise ValueError(f"{source}: use one of {', '.join(sorted(SUFFIXES))}")
         if not source.is_file():
             raise ValueError(f"{source}: no such image file")

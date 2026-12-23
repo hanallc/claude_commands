@@ -21,7 +21,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production import fake_unit_host
 from scripts.production import showrunners
 from scripts.production import unit_lookup
@@ -522,7 +522,7 @@ print(observed.row.id)
         raw = (self.root / "proc" / str(pid) / "environ").read_bytes().decode().split("\0")
         marks = dict(item.split("=", 1) for item in raw if "=" in item)
         identity = session_id or marks.get("CODEX_THREAD_ID") or fixture_runtime_id("lookup-backend:" + name)
-        path = Path(self.enterContext(short_socket_directory())) / f"{name}-{updated}.sock"
+        path = Path(self.enterContext(shared_socket_directory())) / f"{name}-{updated}.sock"
         held = socket.socket(socket.AF_UNIX)
         held.bind(str(path))
         held.listen(128)
@@ -1044,7 +1044,7 @@ print(observed.row.id)
         record = self.records / "trunk-1.json"
         fields = cast(dict[str, object], json.loads(record.read_text()))
         listening = str(fields["messagingSocketPath"])
-        stale = Path(self.enterContext(short_socket_directory())) / "closed.sock"
+        stale = Path(self.enterContext(shared_socket_directory())) / "closed.sock"
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(stale))
         for path, expected in ((listening, listening), (str(stale), ""), ("", "")):
@@ -1139,7 +1139,7 @@ print(observed.row.id)
                                         workers.UnknownUnitDirector(reason))
 
     def test_claude_address_requires_a_listener_owned_by_the_proved_pid(self) -> None:
-        path = str(Path(self.enterContext(short_socket_directory())) / "listener.sock")
+        path = str(Path(self.enterContext(shared_socket_directory())) / "listener.sock")
         pid = os.getpid()
         started = sessions.process_start(pid)
         assert started is not None
@@ -1169,7 +1169,7 @@ print(observed.row.id)
         self.claude("trunk", "", session_id=row.current_session)
         before = sessions.read_session(self.records / f"{pid}.json")
         assert isinstance(before, dict)
-        stale = str(Path(self.enterContext(short_socket_directory())) / "previous.sock")
+        stale = str(Path(self.enterContext(shared_socket_directory())) / "previous.sock")
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(stale)
             listener.listen()

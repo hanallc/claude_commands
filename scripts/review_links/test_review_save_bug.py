@@ -406,6 +406,14 @@ class SaveFaultTests(unittest.TestCase):
                          + "Stage: read. Error: Read error.\nTime: Jun 03, 2026, 08:02 EDT\n"
                          + "Check the failed operation on the page.\n\nThe load fails again. Do not make a second List item.")
 
+    def test_the_alert_names_the_question_and_the_action(self) -> None:
+        key = "question/01a18dbb-7e8f-7641-b3dd-bb2071ab9d7a/L936.md"
+        _ = faults.save_failed(faults.SavePage.REVIEW, key, "offline", "a", action="answer", now=NOW)
+        self.assertIn(f"Page: Review. Card: {key}. Action: answer.", self.alert(0))
+        _ = faults.save_failed(faults.SavePage.STUDIO, "question/a b/L1.md", "gone", "b", action="Answer <b>", now=NOW)
+        self.assertIn("Card: unavailable.", self.alert(1))
+        self.assertNotIn("Action:", self.alert(1))
+
     def test_save_succeeds_during_the_return_alert(self) -> None:
         _ = self.report_failure("offline", "a")
         faults.save_succeeded(faults.SavePage.REVIEW, now=NOW)
