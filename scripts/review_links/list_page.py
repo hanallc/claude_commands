@@ -54,8 +54,10 @@ STUDIO_CARD_PATH = review_actions.STUDIO_CARD_PATH
 STUDIO_DETAIL_END = page_frame.STUDIO_DETAIL_END
 COUNTS_QUERY = "counts=1"
 REVIEW_UNAVAILABLE = "Linked review status unavailable"
+REVIEWS_DONE = "Reviews done"
 LINKS_QUERY = "linked-reviews=1"
 COUNTS_AND_LINKS_QUERY = COUNTS_QUERY + "&" + LINKS_QUERY
+CLOSED_REVIEWS_QUERY = "closed-reviews=1"
 # The page reads the Closed rows after its first paint.
 CLOSED_ROWS_QUERY = "closed-rows=1"
 DELIVERED_SEEN_QUERY = "delivered-seen=1"
@@ -1755,10 +1757,22 @@ def review_card_link(review: review_items.ReviewItem, label: str) -> str:
     return f'<a href="{url}" data-list-review-card="" aria-haspopup="dialog">{html.escape(label)}</a>'
 
 
+def removed_proposal(key: str) -> bool:
+    """A Proposal whose file is gone waits for nobody."""
+    kind, _, value = key.partition("/")
+    path = Path(value)
+    return kind == "proposal" and path.is_absolute() and path.parent.is_dir() and not path.exists()
+
+
 def review_summary(item: list_records.ListItem, reviews: Mapping[str, review_items.ReviewItem], today: datetime, *,
                    change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     """Describe the current turn for the linked reviews without storing their states."""
     keys = tuple(key for key in linked_review_keys(item) if key not in change_keys)
+    return review_keys_summary(keys, reviews, today, closed=item.state is list_records.ItemState.CLOSED)
+
+
+def review_keys_summary(keys: Sequence[str], reviews: Mapping[str, review_items.ReviewItem], today: datetime, *,
+                        closed: bool) -> str:
     if not keys:
         return ""
     linked = [reviews[identity] for identity in keys if identity in reviews]
@@ -1770,10 +1784,10 @@ def review_summary(item: list_records.ListItem, reviews: Mapping[str, review_ite
         text = footer_counts.plural(len(ready), kind) + " for you"
     elif waiting:
         text = footer_counts.plural(len(waiting), "review") + " waiting on others"
-    elif any(key not in reviews for key in keys):
+    elif any(key not in reviews and not removed_proposal(key) for key in keys):
         text = REVIEW_UNAVAILABLE
     else:
-        text = "Reviews done — decide: close, keep or park"
+        text = REVIEWS_DONE if closed else REVIEWS_DONE + " — decide: close, keep or park"
     destinations = tuple(review for review in linked if review.type in review_page.TYPES)
     return review_card_link(destinations[0], text) if len(destinations) == 1 else text
 
@@ -3459,6 +3473,9 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
             + '</div></div>')
 
 
+CHECKING_REVIEWS = f'<small data-list-review-summary="{REVIEW_UNAVAILABLE}">Checking linked reviews…</small>'
+
+
 class LinkedReviewRead(StrEnum):
     FROM_DISK = "read from disk"
     AFTER_RENDER = "read after the first render"
@@ -3590,6 +3607,17 @@ def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: Immedi
                        sources: review_items.LinkedReviewSourceStamps | None = None,
                        original_questions: Iterable[str] | None = None) -> list[ReviewRecords]:
     """Give each List item the Review copies it links to."""
+    requests = (review_page.ListReviewKeys.for_items((item,)) for item in items) if original_questions is None else (
+        review_page.ListReviewKeys.for_items((item,), original_question=key)
+        for item, key in zip(items, original_questions, strict=True))
+    return requested_review_rows(root, members, records, requests, defer_missing=defer_missing, disk_cache=disk_cache,
+                                 sources=sources)
+
+
+def requested_review_rows(root: Path, members: staff.StaffSnapshot, records: ImmediateReviewRecords,
+                          requests: Iterable[review_page.ListReviewKeys], *, defer_missing: bool = False,
+                          disk_cache: LinkedReviewCache | None = None,
+                          sources: review_items.LinkedReviewSourceStamps | None = None) -> list[ReviewRecords]:
     def read(keys: frozenset[str]) -> Iterable[review_items.ReviewItem]:
         if disk_cache is not None:
             yield from disk_cache.read(root, members, keys=keys, sources=sources)
@@ -3606,9 +3634,6 @@ def linked_review_rows(root: Path, members: staff.StaffSnapshot, records: Immedi
     mode = review_page.ListReviewReadMode.FILL_MISSING
     if defer_missing and records is not LinkedReviewRead.FROM_DISK:
         mode = review_page.ListReviewReadMode.PUBLISHED_ONLY
-    requests = (review_page.ListReviewKeys.for_items((item,)) for item in items) if original_questions is None else (
-        review_page.ListReviewKeys.for_items((item,), original_question=key)
-        for item, key in zip(items, original_questions, strict=True))
     rows = review_page.resolve_list_review_rows(published, requests, read=read, members=members, mode=mode)
     return [{review_page.review_key(key): item for key, item in row.items()} for row in rows]
 
@@ -3710,6 +3735,36 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
     if sources.notices:
         updates.append('<template data-list-review-read-error></template>')
     updates.append(notice)
+    return ''.join(updates)
+
+
+@record_store.shared_record_folders()
+def render_closed_review_updates(root: Path, members: staff.StaffSnapshot, *,
+                                 disk_cache: LinkedReviewCache | None = None) -> str:
+    """Render the linked Review status of the Closed rows from their projections."""
+    rows = [(row.summary, row.closed["review_keys"], row.studio.facts["review_version"])
+            for row in the_list.list_projections().rows
+            if row.closed is not the_list.NoClosedRow.OPEN and row.closed["review_keys"]
+            and not the_list.projected_import(row.summary.keeper, row.summary.id, row.studio.facts)]
+    if not rows:
+        return ''
+    sources = review_items.LinkedReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+    changes = review_page.read_linked_changes(root, {key for summary, _, _ in rows for key in summary.reviews},
+                                             members, zone=user_zone(), sources=sources)
+    shown = [tuple(key for key in keys if key not in _linked_changes(summary.keeper, summary, changes).keys)
+             for summary, keys, _ in rows]
+    reviews_by_row = requested_review_rows(root, members, LinkedReviewRead.FROM_DISK,
+                                          (review_page.ListReviewKeys(frozenset(), frozenset(keys)) for keys in shown),
+                                          disk_cache=disk_cache, sources=sources)
+    today = the_list.now()
+    updates: list[str] = []
+    for (summary, _, version), keys, reviews in zip(rows, shown, reviews_by_row, strict=True):
+        incomplete = bool(sources.notices) and any(key not in reviews for key in keys)
+        flag = ' data-list-review-read-incomplete' if incomplete else ''
+        updates.append(f'<template data-list-review-key="{record_table.identity_attribute(summary.key)}"'
+                       + f' data-list-review-version="{html.escape(version, quote=True)}"{flag}>'
+                       + '<span data-list-review-summary>'
+                       + review_keys_summary(keys, reviews, today, closed=True) + '</span></template>')
     return ''.join(updates)
 
 
@@ -4048,7 +4103,8 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
         facts, _ = project_studio_row(entry.keeper, item, detail_revision(item, body, secret))
         markup = linked_closed_row(entry, 0, model=model, names=names, today=today, secret=secret,
                                    owner_display=owner_displays(names, {entry.key: facts}), links=links,
-                                   pictures=PictureLinkStore(root), facts=facts, definition=definition)
+                                   pictures=PictureLinkStore(root), facts=facts, definition=definition,
+                                   reviews=reviews, change_keys=changes.keys)
         row = f'<template data-linked-row><table>{markup}</table></template>'
     return page_frame.complete_detail(f'<div data-list-card-detail>{body}</div>{row}'.encode())
 
@@ -4131,7 +4187,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
               change_versions: tuple[tuple[review_items.ReviewItem, change_page.LinkedChange], ...] = (),
               inline_targets: tuple[item_links.ItemLinkTarget, ...] = (),
               reply: ListReply, unparked_reply: ListReply, facts: the_list.StudioRowFacts, late_reason: str = "",
-              definition: workflow.Definition) -> str:
+              definition: workflow.Definition, closed_row: bool = False) -> str:
     item = entry.item
     pill = reply.state_pill
     producer = owner_name(names.members, item.producer)
@@ -4203,8 +4259,14 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     if keys:
         attributes["list-review-keys"] = json.dumps(keys, ensure_ascii=False)
     detail_keys = review_detail_keys(item, change_keys=change_keys, original_question=facts["question_review_key"])
-    if reviews is LinkedReviewRead.AFTER_RENDER and detail_keys:
-        attributes["list-review-version"] = facts["review_version"]
+    shows_reviews = (any(identity not in change_keys for identity in keys)
+                     and not (item.state is list_records.ItemState.CLOSED
+                              and the_list.projected_import(entry.keeper, item.id, facts)))
+    if reviews is LinkedReviewRead.AFTER_RENDER:
+        if closed_row and shows_reviews:
+            attributes["closed-review-version"] = facts["review_version"]
+        elif not closed_row and detail_keys:
+            attributes["list-review-version"] = facts["review_version"]
     if item.tags:
         attributes["tags"] = json.dumps([tag.text for tag in item.tags], ensure_ascii=False)
     row_id = key.replace("/", "-")
@@ -4244,9 +4306,9 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         state += '<small data-parked-note>Parked until ' + parking_label + '</small>'
     if item.state is list_records.ItemState.CLOSED and the_list.projected_import(entry.keeper, item.id, facts):
         state += import_verdict(item.reviews)
-    elif any(identity not in change_keys for identity in keys):
+    elif shows_reviews:
         if reviews is LinkedReviewRead.AFTER_RENDER:
-            state += f'<small data-list-review-summary="{REVIEW_UNAVAILABLE}">Checking linked reviews…</small>'
+            state += CHECKING_REVIEWS
         else:
             state += ('<small data-list-review-summary>'
                       + review_summary(item, reviews, today, change_keys=change_keys) + '</small>')
@@ -6664,7 +6726,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
                verdicts: Mapping[str, str],
                names: staff_names.StaffNames, today: datetime, secret: str,
                owner_display: OwnerDisplay, links: ListLinks,
-               pictures: PictureLinkStore, definition: workflow.Definition) -> str:
+               pictures: PictureLinkStore, definition: workflow.Definition, change_keys: frozenset[str]) -> str:
     item = row.summary
     owner_cell, owner_sort, owner_search = owner_display(row)
     producer = owner_name(names.members, item.producer)
@@ -6691,6 +6753,10 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
                            "question-read-updates": json.dumps(display["question_read_updates"])})
     if display["review_keys"]:
         attributes["list-review-keys"] = json.dumps(display["review_keys"], ensure_ascii=False)
+    imported = the_list.projected_import(item.keeper, item.id, row.studio.facts)
+    shows_reviews = not imported and any(key not in change_keys for key in display["review_keys"])
+    if shows_reviews:
+        attributes["closed-review-version"] = row.studio.facts["review_version"]
     if row.tags:
         attributes["tags"] = json.dumps(row.tags, ensure_ascii=False)
     row_id = item.key.replace("/", "-")
@@ -6703,11 +6769,11 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
     state = item_state_badges(item, pill, show_saved_answer=False, definition=definition)
     if display["report"] and display["report_since"]:
         state += '<small data-list-state-time>Since ' + time_html(datetime.fromisoformat(display["report_since"]), today) + '</small>'
-    if the_list.projected_import(item.keeper, item.id, row.studio.facts):
+    if imported:
         if item.reviews:
             state += verdicts.get(item.reviews[0], "")
-    elif display["review_keys"]:
-        state += '<small data-list-review-summary>' + REVIEW_UNAVAILABLE + '</small>'
+    elif shows_reviews:
+        state += CHECKING_REVIEWS
     state += choice_failure_line(display.get("choice_failures", ()), names, display.get("choice_names", {}))
     state += feedback_notice_html(display["feedback"], names, today)
     eta = (f'<span class="list-eta" id="list-eta-{html.escape(row_id)}" tabindex="0" title="—">'
@@ -6725,16 +6791,19 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
 def linked_closed_row(entry: ListRecord, index: int, *, model: list_settings.Model,
                       names: staff_names.StaffNames, today: datetime, secret: str,
                       owner_display: OwnerDisplay, links: ListLinks,
-                      pictures: PictureLinkStore, facts: the_list.StudioRowFacts, definition: workflow.Definition) -> str:
+                      pictures: PictureLinkStore, facts: the_list.StudioRowFacts, definition: workflow.Definition,
+                      reviews: ReviewDisplay = LinkedReviewRead.AFTER_RENDER,
+                      change_keys: frozenset[str] = NO_CHANGE_KEYS) -> str:
     owner_cell, owner_sort, owner_search = owner_display(entry)
     reply = ListReply(ListChip.CLOSED, reply_pill(entry.item, ListChip.CLOSED))
     return item_rows(
-        entry, names, today, CLOSED_ROW_ORDER + index, secret, {}, model=model, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
+        entry, names, today, CLOSED_ROW_ORDER + index, secret, reviews, model=model, pictures=pictures, owner_cell=owner_cell, owner_sort=owner_sort,
         search_text=SearchText(owner_search, normalize_search_text(entry.item.title), ""), parked=False,
         open_question=False, open_followup=False, open_ask=False, needs_me=False,
         visibility=list_question_delivery.QuestionAttention(), replies=UnreadItemReplies(), schedule=list_records.NoSchedule.UNSET,
         mark=TopPriorityMark.HIDDEN, hidden=True,
-        links=links, reply=reply, unparked_reply=reply, facts=facts, definition=definition)
+        links=links, reply=reply, unparked_reply=reply, facts=facts, definition=definition,
+        change_keys=change_keys, closed_row=True)
 
 
 def list_routing(members: staff.StaffSnapshot, settings: conf.ConfigRead) -> the_list.ListQuestionRouting:
@@ -6801,14 +6870,14 @@ def render_closed_rows(root: Path, *, held_unlinks: HeldSequenceUnlinks | None =
     folder_links = projected_folder_links(scan, held_unlinks, folder_identity)
     pictures = PictureLinkStore(root)
     changes, verdicts = closed_reviews(root, closed, members, zone)
-    selected = ((row, row.closed) for row in closed if row.closed is not the_list.NoClosedRow.OPEN
-                and not any(True for change, _ in _linked_changes(row.summary.keeper, row.summary, changes).items
-                            for _ in review_page.unread_linked_change_answers(change)))
+    linked = ((row, _linked_changes(row.summary.keeper, row.summary, changes)) for row in closed)
+    selected = ((row, row.closed, section.keys) for row, section in linked if row.closed is not the_list.NoClosedRow.OPEN
+                and not any(True for change, _ in section.items for _ in review_page.unread_linked_change_answers(change)))
     model = studio_model(members)
     body = ''.join(closed_row(row, display, index, model=model, verdicts=verdicts, names=names, today=today, secret=secret,
                               pictures=pictures, owner_display=owner_display, links=folder_links[folder_identity(row.summary.keeper)],
-                              definition=definition)
-                   for index, (row, display) in enumerate(selected)).encode()
+                              definition=definition, change_keys=change_keys)
+                   for index, (row, display, change_keys) in enumerate(selected)).encode()
     if scan.unindexed:
         body += b"<template data-closed-rows-pending></template>"
     return page_frame.complete_detail(body)
@@ -7129,6 +7198,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                + f' data-row-search-version="{search_version}"'
                + search_url
                + f' data-closed-rows-url="{studio_page.PAGE_PATH}?{CLOSED_ROWS_QUERY}"'
+               + f' data-closed-reviews-url="{studio_page.PAGE_PATH}?{CLOSED_REVIEWS_QUERY}"'
                + f' data-parking="{parking}" style="--list-log-max-height:{log_max_height}rem{producer_property}">'
                + page_frame.title(studio_page.TITLE, "studio", version, frozen_controls=frozen_controls,
                                   status_companion=studio_page.view_switch(), warning=change_record_alert.studio_line())
@@ -8670,6 +8740,7 @@ function loadClosedRows(){
    if(!closedKeys.has(row.dataset.key)) continue;
    const existing=rowIn(list,row.dataset.key);
    row.dataset.closedRow='';
+   keepClosedReview(existing,row);
    // The open row keeps its card; the server rows of linked items are already current.
    if(!existing) table.append(row);
    else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
@@ -8685,6 +8756,7 @@ function loadClosedRows(){
   if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
    tableView.followItemLink({inheritFilters:true});
   else tableView.preserveRecordRowTop(()=>tableView.apply(false));
+  void loadClosedReviews();
  })().finally(()=>{
   closedRowsRead=null;
   if(version!==content.dataset.closedVersion) loadClosedRowsWhenShown();
@@ -8706,6 +8778,7 @@ function closedRowsShown(){
 // A row that closed on this page stays in place until the read replaces it.
 function loadClosedRowsWhenShown(){
  if(closedRowsLoaded || content.querySelector('[data-closed-row=""]') || closedRowsShown()) void loadClosedRows();
+ void loadClosedReviews();
 }
 const closedRowsEnd=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
  if(!entries.some(entry=>entry.isIntersecting)) return;
@@ -12281,9 +12354,9 @@ function loadListCounts(){
  listCounts=refreshListCounts(source);
  return listCounts;
 }
-async function readListCounts(source){
+async function readListAnswer(url){
  try{
-  const answer=await continuedFetch(source.dataset.listCountsUrl,{},()=>!pageRefresh.pageHidden());
+  const answer=await continuedFetch(url,{},()=>!pageRefresh.pageHidden());
   if(answer?.response.ok) return await readCompleteDetail(answer.response,'The counts are unavailable.');
  }catch(_){}
  return undefined;
@@ -12302,7 +12375,7 @@ async function refreshListCounts(source){
    updates.get(key)?.dataset.listReviewVersion===version;
  };
  try{
-  const markup=await readListCounts(source);
+  const markup=await readListAnswer(source.dataset.listCountsUrl);
   await waitForStudioPointerHold();
   // A failed read keeps the rows on Checking; the next page refresh reads them again.
   if(markup===undefined) return;
@@ -12321,16 +12394,64 @@ async function refreshListCounts(source){
   if(source!==listCountsSource() || pendingRows().some(row=>!covers(row))) await loadListCounts();
  }
 }
-function fillListCounts(footer,markup){
- footer.innerHTML=markup;
- for(const retry of footer.querySelectorAll('[data-retry-list-read]'))
-  retry.onclick=()=>void retryListRead(retry,loadListCounts);
+// The Closed rows get their linked Review status from their own read, so the counts never wait for them.
+let closedReviewsRead=null;
+const pendingClosedReviews=()=>[...content.querySelectorAll('[data-closed-review-version]')]
+ .filter(row=>row.dataset.closedReviewRead!==String(reviewSaveVersion));
+// A new copy of a Closed row shows the status of the old copy until the next read.
+function keepClosedReview(existing,row){
+ const shown=existing?.querySelector('[data-list-review-summary=""]');
+ const summary=row.querySelector('[data-list-review-summary]');
+ if(!shown || !summary || existing.dataset.closedReviewVersion!==row.dataset.closedReviewVersion) return;
+ summary.replaceChildren(...shown.cloneNode(true).childNodes);
+ summary.dataset.listReviewSummary='';
+}
+function loadClosedReviews(){
+ if(closedReviewsRead || !content.dataset.closedReviewsUrl || !pendingClosedReviews().length) return closedReviewsRead;
+ closedReviewsRead=refreshClosedReviews(new Set(pendingClosedReviews()),reviewSaveVersion);
+ return closedReviewsRead;
+}
+async function refreshClosedReviews(asked,saveVersion){
+ try{
+  const markup=await readListAnswer(content.dataset.closedReviewsUrl);
+  await waitForStudioPointerHold();
+  // A failed read keeps the rows on Checking; the next page refresh reads them again.
+  if(markup===undefined || saveVersion!==reviewSaveVersion) return;
+  const answer=document.createElement('template');
+  answer.innerHTML=markup;
+  const updates=takeReviewUpdates(answer.content);
+  tableView.preserveRecordRowTop(()=>{
+   for(const row of asked) applyClosedReview(row,updates.get(row.dataset.key),saveVersion);
+  });
+ }catch(_){}finally{
+  closedReviewsRead=null;
+  if(saveVersion!==reviewSaveVersion || pendingClosedReviews().some(row=>!asked.has(row))) void loadClosedReviews();
+ }
+}
+function applyClosedReview(row,update,saveVersion){
+ const summary=row.querySelector('[data-list-review-summary]');
+ if(!summary) return;
+ if(update?.dataset.listReviewVersion!==row.dataset.closedReviewVersion){
+  if(summary.dataset.listReviewSummary) summary.textContent=summary.dataset.listReviewSummary;
+  return;
+ }
+ summary.replaceChildren(...update.content.querySelector('[data-list-review-summary]').cloneNode(true).childNodes);
+ summary.dataset.listReviewSummary='';
+ if(!update.hasAttribute('data-list-review-read-incomplete')) row.dataset.closedReviewRead=String(saveVersion);
+}
+function takeReviewUpdates(answer){
  const updates=new Map();
- for(const update of footer.querySelectorAll('template[data-list-review-key]')){
+ for(const update of answer.querySelectorAll('template[data-list-review-key]')){
   updates.set(decodeURIComponent(update.dataset.listReviewKey),update);
   update.remove();
  }
  return updates;
+}
+function fillListCounts(footer,markup){
+ footer.innerHTML=markup;
+ for(const retry of footer.querySelectorAll('[data-retry-list-read]'))
+  retry.onclick=()=>void retryListRead(retry,loadListCounts);
+ return takeReviewUpdates(footer);
 }
 function updateLinkedRows(rows,updates,latest){
  const overlay=activeListCard()?.item;
@@ -12543,6 +12664,7 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(unchanged){
   if(closedRowsFailed) loadClosedRowsWhenShown();
   if(content.querySelector('[data-list-review-version]')) void loadListCounts();
+  void loadClosedReviews();
   activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
   return {...shown.facts,...requestFacts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
  }

@@ -4271,7 +4271,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def list_document(self, path: str, query: str, request_started: float) -> None:
         """Serve the Studio document and the List read routes."""
         server = cast(ReviewLinksServer, self.server)
-        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY):
+        if query in (list_page.COUNTS_QUERY, list_page.COUNTS_AND_LINKS_QUERY, list_page.LINKS_QUERY,
+                     list_page.CLOSED_REVIEWS_QUERY):
             if query != list_page.COUNTS_QUERY:
                 server.studio_cache.readers.read_studio()
             self.list_counts(query, request_started)
@@ -7594,6 +7595,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
             staff_scope=self.staff_read_scope, report=journal_line if initialize_review and mode is ServerMode.LIVE
             else None)
         self.list_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
+        # The Closed rows link other Review records, so their reads have their own copy.
+        self.closed_review_cache: list_page.LinkedReviewCache = list_page.LinkedReviewCache(self.review_cache.question_queue)
         self.studio_cache: studio_cache.StudioPageCache = studio_cache.StudioPageCache(
             self.studio_build, self.studio_inputs, warm_start=initialize_review and mode is ServerMode.LIVE,
             warm_inputs=self.studio_watch_inputs, normalize_query=list_page.studio_cache_query,
@@ -8032,7 +8035,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         with self.staff_read_scope():
             try:
                 members = staff.snapshot()
-                live_counts = self.mode is ServerMode.LIVE and query != list_page.LINKS_QUERY
+                live_counts = self.mode is ServerMode.LIVE and query in (list_page.COUNTS_QUERY,
+                                                                        list_page.COUNTS_AND_LINKS_QUERY)
                 content = list_page.counts_strip() if live_counts else ""
             except (OSError, ValueError) as error:
                 print(f"review-links List counts: {error}", file=sys.stderr)
@@ -8040,9 +8044,13 @@ class ReviewLinksServer(ThreadingHTTPServer):
             if query != list_page.COUNTS_QUERY:
                 try:
                     with self.list_store_access():
-                        content += list_page.render_review_updates(
-                            self.root, members, self.list_review_records(fresh_for=members),
-                            disk_cache=self.list_review_cache)
+                        if query == list_page.CLOSED_REVIEWS_QUERY:
+                            content = list_page.render_closed_review_updates(
+                                self.root, members, disk_cache=self.closed_review_cache)
+                        else:
+                            content += list_page.render_review_updates(
+                                self.root, members, self.list_review_records(fresh_for=members),
+                                disk_cache=self.list_review_cache)
                 except (OSError, ValueError, change_review.ChangeReviewError) as error:
                     print(f"review-links List links: {error}", file=sys.stderr)
                     content += '<template data-list-review-read-error></template>'

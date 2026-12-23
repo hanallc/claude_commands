@@ -4202,6 +4202,18 @@ const until=async(test,message)=>{
             self.assertEqual(updates.status, 200)
             self.assertIn(b"1 change for you", updates.body)
 
+    def test_closed_rows_read_the_status_of_their_reviews_from_their_own_address(self) -> None:
+        _ = self.review_fixture(changes=1)
+        owner = fixture_member("producer", name="morty").id
+        item = the_list.add(owner, "Closed work", owner=list_records.UnassignedOwner.NATE, source="nate", changes={})
+        _ = the_list.link(owner, item.id, (f"proposal/{self.root / 'removed proposal.md'}",), source="nate")
+        _ = the_list.close(owner, item.id, "The work is complete.", source="nate")
+        with patch.object(list_page, "counts_strip", side_effect=AssertionError("The Closed rows read the counts.")):
+            updates = self.request(f"{studio_page.PAGE_PATH}?{list_page.CLOSED_REVIEWS_QUERY}")
+        self.assertEqual(updates.status, 200)
+        self.assertIn(f'data-list-review-key="{owner}/{item.id}"'.encode(), updates.body)
+        self.assertIn(b"<span data-list-review-summary>Reviews done</span>", updates.body)
+
     def test_studio_reuses_linked_review_projection_until_a_source_changes(self) -> None:
         case = self.review_fixture(changes=1)
         members = staff.snapshot()
