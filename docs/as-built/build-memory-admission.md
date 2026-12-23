@@ -865,12 +865,19 @@ A waiting step's hover puts each field on its own line: the wait time, the reaso
 `Runs on` is one line that names the targets that can take the step now.
 A local step's route shows `natedev or mac` or `natedev only`. The reason can say `Mac state unknown`.
 `MacRoutes.fit()` in `target_availability.py` gives the Mac answer, and `memory_feed.local_runs_on()` makes the line.
-A waiting row with several candidates shows each candidate's reason in its note and hover.
+A waiting row with several candidates shows why each machine must wait.
 The feed reads the published placement evidence and uses the local memory decision only for a candidate with the `local` provider.
 When natedev must wait for an AWS answer, the row shows that wait as the reason for natedev.
-For example, the row shows `natedev: memory pressure · mac: busy` when both conditions apply.
-A wait for free memory on natedev is the row reason, for example `natedev: needs 15.2 GiB of memory; 9.5 GiB is free`. The candidate note then leaves out natedev, so the row says memory one time (List 2603).
-A follower behind that step reads `which waits for memory on natedev`.
+The row and its tooltip show the local memory wait before the other machines, even below the first row.
+The candidate note omits the same memory wait and keeps other restrictions on natedev.
+The hover table shows the reason for each machine, including natedev.
+
+| Row reason | Text for a follower |
+| --- | --- |
+| `natedev: needs 15.2 GiB of memory; 9.5 GiB is free` | `which waits for memory on natedev` |
+| `natedev: memory pressure` | `which waits for memory pressure on natedev` |
+
+A retry after a memory stop has its own reason.
 When a current Mac assignment blocks a candidate with an overlapping scope, the candidate names the run that holds the assignment.
 The reason marks cleanup when the submitting owner has ended or the final report shows pending cleanup.
 The queue sends the same reason to `PlacementWait` and the waiting row, including rows with only a Mac candidate.
