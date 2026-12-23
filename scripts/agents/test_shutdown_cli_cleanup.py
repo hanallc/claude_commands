@@ -1513,6 +1513,21 @@ class RetireUnitTests(RetireUnitFixture):
                 finally:
                     case.doCleanups()
 
+    def test_a_process_that_ended_after_the_list_gives_no_line(self) -> None:
+        self.claude = []
+        unit = shutdown.retirement_find_unit("alpha", "alpha")
+        settings = conf.read("production")
+        child = self.orphan_child(DIRECTOR)
+        child.kill()
+        _ = child.wait()
+        self.assertEqual(shutdown.retirement_stop_orphan(unit, child.pid, DIRECTOR, settings=settings), [])
+        live = self.orphan_child(SEAT)
+        for observed, lines in ((process_start.Zombie("TEST-start"), 0), (process_start.Unreadable("TEST-unreadable"), 1)):
+            with (self.subTest(observed=observed),
+                  mock.patch.object(process_start, "process_start", return_value=observed)):
+                left = shutdown.retirement_stop_orphan(unit, live.pid, DIRECTOR, settings=settings)
+                self.assertEqual(len(left), lines, left)
+
     def test_orphan_start_time_change_before_signal_refuses_without_sending(self) -> None:
         child = self.orphan_child(DIRECTOR)
         self.claude = []

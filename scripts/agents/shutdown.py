@@ -1872,6 +1872,8 @@ def retirement_stop_orphan(unit: RetiringUnit, pid: int, recorded_session_id: st
     except ProcessLookupError:
         return []
     except (OSError, ValueError, RetirementRefused, herdr_types.HerdrFailure, subprocess.SubprocessError) as error:
+        if isinstance(process_start.process_start(pid), (process_start.Gone, process_start.Zombie)):
+            return []
         return [f"{description} works inside {unit.worktree}; stop it first: {error}"]
     deadline = min(time.monotonic() + duration, operation_limit)
     def still_running() -> bool:
