@@ -19,7 +19,7 @@ from unittest import mock
 from scripts.lib import build_folder_lock, build_folders, test_hang_guard
 from scripts.lib.build_copies_test_support import record_legacy_worktree
 from scripts.lib.py_floor_test_support import seed_interpreter_cache
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.worktree import worktree_records, worktrees
 
@@ -122,7 +122,7 @@ class CargoWrapperTest(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(short_socket_directory("cargo-test-")))
+        self.root = Path(self.enterContext(shared_socket_directory()))
         self.wrapper = self.root / "scripts" / "build_hold" / "cargo"
         self.wrapper.parent.mkdir(parents=True)
         _ = shutil.copy2(SCRIPTS / "cargo", self.wrapper)
@@ -279,7 +279,7 @@ class CargoWrapperTest(unittest.TestCase):
     def test_non_building_commands_start_with_no_python_and_no_queue_request(self) -> None:
         _ = (self.hold / "holder").write_text("held")
         for args in (
-            [], ["metadata"], ["fmt"], ["tree"], ["--version"], ["--help"],
+            [], ["metadata"], ["tree"], ["--version"], ["--help"],
             ["custom-command"], ["+nightly", "metadata"],
             ["--config", "test", "metadata"], ["--color", "build", "tree"],
             ["nextest", "--version"], ["clippy", "-V"], ["mend", "--build-info"],
@@ -292,6 +292,26 @@ class CargoWrapperTest(unittest.TestCase):
                 self.assert_cargo(args)
                 self.assertFalse(self.scope_log.exists())
                 self.assertFalse(self.hold_log.exists())
+                self.assertFalse(self.python_log.exists())
+                self.assertFalse(self.queue_log.exists())
+
+    def test_fmt_uses_the_nightly_toolchain_unless_the_caller_selects_one(self) -> None:
+        manifest = str(self.cwd / "Cargo.toml")
+        for args, toolchain, started in (
+            (["fmt"], None, ["+nightly", "fmt"]),
+            (["fmt", "--all", "--check"], None, ["+nightly", "fmt", "--all", "--check"]),
+            (["--manifest-path", manifest, "fmt"], None, ["+nightly", "--manifest-path", manifest, "fmt"]),
+            (["+stable", "fmt"], None, ["+stable", "fmt"]),
+            (["+nightly", "fmt"], None, ["+nightly", "fmt"]),
+            (["fmt"], "stable", ["fmt"]),
+        ):
+            with self.subTest(args=args, toolchain=toolchain):
+                _ = self.env.pop("RUSTUP_TOOLCHAIN", None)
+                if toolchain is not None:
+                    self.env["RUSTUP_TOOLCHAIN"] = toolchain
+                done = self.invoke(*args)
+                self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "cargo stdout\n", "cargo stderr\n"))
+                self.assert_cargo(started)
                 self.assertFalse(self.python_log.exists())
                 self.assertFalse(self.queue_log.exists())
 

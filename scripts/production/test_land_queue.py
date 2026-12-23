@@ -30,7 +30,8 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import LauncherHangGuard
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.production import (
-    land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, production_doc, staff, the_list, unit_phases,
+    gate, land_queue, land_runs, merge_bisect, merge_checkpoint, merge_group_record, production_doc, staff, the_list,
+    unit_phases,
 )
 from scripts.production.land_queue import BlockingCause
 from scripts.production.list_destination import ListDestination
@@ -2227,7 +2228,7 @@ class LandQueueTests(unittest.TestCase):
                 f"g-1 {merge_fd} {code_fd}"), 0)
         self.assertEqual(run.call_args.kwargs["daily_limit_words"], words)
 
-    def test_a_group_run_pins_its_code_under_the_shared_code_lock(self) -> None:
+    def test_a_long_run_pins_its_code_under_the_shared_code_lock(self) -> None:
         pins: list[str] = []
 
         def pin() -> None:
@@ -2239,7 +2240,7 @@ class LandQueueTests(unittest.TestCase):
 
         with (patch.dict(os.environ, {"XDG_STATE_HOME": str(self.root / "state")}),
               patch.object(code_pin, "pin_code", side_effect=pin)):
-            land_queue.pin_group_code()
+            gate.pin_checkout_code()
         self.assertEqual(pins, ["pinned"])
 
     def test_run_group_releases_an_unstarted_claim_after_input_refusal(self) -> None:
