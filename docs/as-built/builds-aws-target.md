@@ -2097,11 +2097,21 @@ Preparation, its worker, the service launcher, and the online worker hold folder
 The locks and cleanup receipts stay in `.locks` under the trial root.
 New trials store inputs in `<build root>/claude/.aws/trial-<id>`.
 The target folder stays available after preparation ends.
-After AWS confirms that no machine remains open, the stop step removes the assigned Hana run's input folder.
-If preparation stops, the runner ends the preparation program and starts a removal service.
-The service waits for the runner to end and removes the input folder for this trial.
-If the service cannot start, the runner removes the folder.
-If SIGKILL stops the runner before it starts the service, the input folder stays.
+On SIGTERM, SIGINT or SIGHUP, a direct Hana runner tries to create `stop-requested` in the trial folder.
+During preparation, the runner requests input removal before it waits for the preparation program to end.
+After submission, the runner requests a stop of its service by name even if the write fails.
+If systemd cannot find the service, the runner requests normal service cleanup for a trial with `online.json`.
+For a trial without `online.json`, it requests input removal under the trial lock.
+If the removal service cannot start, the runner releases its leases before it tries local removal.
+A worker that finds a stop request before the trial starts reports an error.
+An online worker can recover a saved result. It checks for a stop request before each new launch.
+SIGKILL can interrupt the runner before it finishes these steps.
+
+Service cleanup first waits for AWS to confirm that no machine remains open.
+It removes the build folder of an assigned Hana run, including any partial upload.
+For a direct Hana run, it removes the folder after a terminal result or a recorded stop request.
+A direct run without either record keeps its inputs for a retry.
+A manual service stop alone does not record a request.
 Manifest schema 3 uses the trial ID to find the inputs.
 Manifest schema 2 reads the inputs from the state folder.
 
