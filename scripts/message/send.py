@@ -6371,6 +6371,12 @@ def resolve_recipient(
             for workstation in machines.workstations():
                 if workstation.alias != here and _peer_has_live_session(workstation.alias, to):
                     return RemoteDelivery(workstation.alias, to, selected_conversation=True)
+        renamed = [row for row in membership.rows if to in row.former_names]
+        if len(renamed) == 1 and isinstance(member, NoStaffRecipient):
+            # The staff record decides, also when a machine did not answer and a session there can still show the old name.
+            reason = f"{to} is now {renamed[0].name}; send to {renamed[0].name}"
+            print(f"send.py: {reason}", file=sys.stderr)
+            raise RecipientNameMissing(reason)
         if isinstance(result, LocalRosterIncomplete) and not (ordinary_staff and isinstance(member, staff.StaffRow)):
             usage_error(f"absence of {to} here is not proven; use an address or --machine")
         if isinstance(result, RecipientSearchFailed):
@@ -6410,9 +6416,7 @@ def resolve_recipient(
                                         and not to.startswith(STAFF_PREFIX))
         if to.startswith("session:"):
             return ClaudeRecipient(to)
-        renamed = [row for row in membership.rows if to in row.former_names]
-        reason = (f"{to} is now {renamed[0].name}; send to {renamed[0].name}" if len(renamed) == 1
-                  else f"no staff row or live session for {to!r}")
+        reason = f"no staff row or live session for {to!r}"
         print(f"send.py: {reason}", file=sys.stderr)
         raise RecipientNameMissing(reason)
 

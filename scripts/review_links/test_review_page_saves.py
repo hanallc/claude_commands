@@ -11,6 +11,7 @@ import os
 import unittest
 from datetime import datetime, timedelta
 from typing import Literal, cast
+from urllib.parse import parse_qs
 from scripts.lib.user_zone import user_zone
 from dataclasses import replace
 from unittest.mock import patch
@@ -27,6 +28,53 @@ from scripts.review_links.review_links_test_support import (
 
 class ReviewPageTests(ReviewPageFixture):
     maxDiff: int | None
+
+    def test_old_form_keeps_the_displayed_button(self) -> None:
+        response = self.file_response(self.ready_submission_recipient().id)
+        answer = self.change_with_unread_answer()
+        for key, outcome, label in ((response, "read", "Got it"), (answer, "read", "Mark read"),
+                                    ("page-owner/C2", "not works", "Does not work")):
+            with self.subTest(key=key):
+                fields = parse_qs(self.body(key, outcome), keep_blank_values=True)
+                self.assertEqual(review_page.submitted_button(fields), label)
+                fields["button"] = ["Keep it"]
+                self.assertEqual(review_page.submitted_button(fields), "Keep it")
+
+    @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for browser checks")
+    def test_lost_review_reply_shows_the_item_from_the_receipt(self) -> None:
+        _ = self.file_response(self.ready_submission_recipient().id)
+        probe = '<script>' + UNDO_ACTION_SCRIPT + r"""
+(async()=>{
+ const {realFetch,until}=fixtureUndo(),holdFetch=window.fetch,failures=[];
+ const studio_url='/console/studio.html#item=keeper%2FL52&reveal=1';
+ window.fetch=(url,options)=>{
+  if(url===reviewSaveFailurePath) return Promise.resolve(Response.json({outcome:'saved',words_saved:true,studio_url}));
+  if(String(url).endsWith('/'+'a'.repeat(24))) return Promise.resolve(Response.json({hold_state:'missing'},{status:404}));
+  return holdFetch(url,options);
+ };
+ try{
+  const row=document.querySelector('[data-list-item][data-type="response"]');
+  row.querySelector('.list-toggle').click();
+  const form=await readyReviewCard(row);
+  form.elements.feedback.value='Keep the wide layout.';
+  form.requestSubmit(form.querySelector('[value="read"]'));
+  const toast=()=>top.document.querySelector('[data-send-undo]');
+  await until(()=>toast()?.getAnimations().length,'Undo did not start.');
+  const duration=toast().getAnimations()[0].effect.getTiming().duration;
+  toast().getAnimations()[0].finish();
+  const link=()=>top.document.querySelector('[data-report-receipt] a');
+  await until(link,'The receipt has no item link.');
+  const receipt=link().closest('[data-report-receipt]');
+  if(receipt.getAnimations()[0].effect.getTiming().duration!==duration) failures.push('Wrong receipt duration.');
+  if(link().textContent!=='52' || link().parentElement.textContent!=='Saved on List item 52.'
+     || new URL(link().href).searchParams.get('at.studio')!==studio_url)
+   failures.push(link().outerHTML);
+ }catch(error){failures.push(String(error));}
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        page = browser_markup(self.root).replace('</body>', probe+'</body>')
+        self.assertEqual(firefox_probe_results(page.encode()), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_new_items_keep_every_review_filter(self) -> None:
@@ -436,6 +484,7 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
         source = browser_markup(self.root)
         for kind, outcome, state in (
             ('question', 'answer', 'Done'),
+            ('question', 'answer', 'saved'),
             ('change', 'works', 'Done'),
             ('change', 'not works', 'Done'),
             ('change', 'feedback', 'Validating'),
@@ -458,8 +507,12 @@ if(REDUCED) window.matchMedia=()=>({matches:true});
  const staysOpen=['feedback','question'].includes(action.outcome);
  if(!posts.has(row.dataset.key) || (staysOpen ? !recordIsOpen(row) : !motion))
   throw new Error('The save did not start with the expected row state.');
- posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0})});
+ posts.get(row.dataset.key)({headers:new Headers(),ok:true,json:async()=>({answer:'saved',words_saved:Boolean(form.elements.feedback.value.trim()),state:action.state,later:0,applied:action.state!=='saved'})});
  motion?.finish();
+ if(action.state==='saved'){
+  await frameUntil(()=>!form.dataset.sending);
+  check(rows().some(item=>item.dataset.key===row.dataset.key),'A changed question still needs an answer.');
+ }
  await frameUntil(()=>action.state!=='Done' || !rows().some(item=>item.dataset.key===row.dataset.key));
  if(action.state==='Done') check(!rows().some(item=>item.dataset.key===row.dataset.key),
   'The completed item leaves Review.');
@@ -993,8 +1046,9 @@ window.fetch=async(url,options)=>{
  const {realFetch,posts,until}=fixtureUndo(),failures=[];
  const check=(ok,label)=>{if(!ok) failures.push(label);};
  const heldFetch=window.fetch,host=window.top.document;
+ let status;
  window.fetch=(url,options)=>String(url).startsWith('/send-hold/') && options?.method!=='POST'
-  ? Promise.resolve(Response.json({reason:'The Review send failed.'},{status:503})) : heldFetch(url,options);
+  ? Promise.resolve(Response.json({reason:'The Review send failed.'},{status})) : heldFetch(url,options);
  try{
   frameElement.style.width='1280px';frameElement.style.height='820px';
   const key=document.querySelector('[data-list-item][data-type="change"]').dataset.key;
@@ -1003,7 +1057,12 @@ window.fetch=async(url,options)=>{
   const before=rows().map(item=>item.dataset.key).join();
   row().querySelector('.list-toggle').click();
   const words='Keep the Review draft.';
-  for(const outcome of ['question','feedback']){
+  for(const [outcome,resultStatus,message] of [
+   ['question',400,'Undone. Edit and send again.'],
+   ['feedback',400,'Not saved: The Review send failed.'],
+   ['feedback',503,reviewSaveUnknown],
+  ]){
+   status=resultStatus;
    const form=await readyReviewCard(row());
    form.elements.feedback.value=words;
    form.requestSubmit(form.querySelector('[value="'+outcome+'"]'));
@@ -1014,7 +1073,6 @@ window.fetch=async(url,options)=>{
    check(!row() && !motion?.getClientRects().length,'The row and its animation leave when the toast appears.');
    if(outcome==='question') toast().querySelector('button').click();
    else toast().getAnimations()[0].finish();
-   const message=outcome==='question' ? 'Undone. Edit and send again.' : 'Not saved: The Review send failed.';
    const restored=()=>row() && recordDetails(row()).querySelector('[data-review-form]');
    await until(()=>restored()?.querySelector('[data-send-status]').textContent===message,'The card did not report the result.');
    if(outcome==='question')
@@ -1022,7 +1080,7 @@ window.fetch=async(url,options)=>{
    check(recordIsOpen(row()) && restored().elements.feedback.value===words &&
     rows().map(item=>item.dataset.key).join()===before,'Undo and failure restore the open row, its order and its draft.');
   }
-  check(posts.map(post=>post.get('outcome')).join()==='question,feedback','Each Review send creates one hold.');
+  check(posts.map(post=>post.get('outcome')).join()==='question,feedback,feedback','Each Review send creates one hold.');
  }catch(error){failures.push(String(error));}
  await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();
