@@ -5211,6 +5211,16 @@ def step_owner(source: Path) -> str:
     return source_owner(source)
 
 
+def source_for_tree(source: Path, tree: str) -> SourcePolicy:
+    # Print the tree from the same commit object that supplies the commit ID.
+    revisions = git(source, "log", "-1", "--format=%H%n%T", "--no-show-signature", "--no-notes",
+                    "--no-decorate", "--no-color", "--encoding=UTF-8", "HEAD", "--").decode().splitlines()
+    if len(revisions) != 2:
+        raise CopyError(f"{source}: cannot read the HEAD commit and tree")
+    head, head_tree = revisions
+    return CommittedSource(head) if head_tree == tree else StagedSource(tree)
+
+
 def run_copy_step(source: Path, args: CopyArguments) -> int:
     """Run the step under a numbered copy's lease."""
     from scripts.lib import build_folders
@@ -5218,13 +5228,7 @@ def run_copy_step(source: Path, args: CopyArguments) -> int:
     command = command_tail(args.command)
     if not command or not args.tree:
         raise CopyError("a copy step needs a tree and command")
-    # Print the tree from the same commit object that supplies the commit ID.
-    revisions = git(source, "log", "-1", "--format=%H%n%T", "--no-show-signature", "--no-notes",
-                    "--no-decorate", "--no-color", "--encoding=UTF-8", "HEAD", "--").decode().splitlines()
-    if len(revisions) != 2:
-        raise CopyError(f"{source}: cannot read the HEAD commit and tree")
-    head, head_tree = revisions
-    policy = CommittedSource(head) if head_tree == args.tree else StagedSource(args.tree)
+    policy = source_for_tree(source, args.tree)
     with standing(step_owner(source), source, policy, step=args.step, hold_command=True) as checkout:
         if args.step == "doc" and staged_tree(source) != args.tree:
             print("verify.sh: the staged tree changed before doc ran; no doc pass record was written.", file=sys.stderr)
@@ -6111,12 +6115,14 @@ def main(argv: list[str] | None = None) -> int:
                 # A step can run in a systemd scope that did not inherit the run's lease descriptors.
                 with recorder_source_publication(source, when_passed=True):
                     return run_copy_step(source.resolve(), args)
-            with (recorder_source_publication(source),
-                  requested_source(source.resolve(), StagedSource(args.tree), NO_MERGE) as checkout):
-                if command := command_tail(args.command):
-                    return subprocess.run(command, cwd=checkout).returncode
-                print(checkout, flush=True)
-                _ = sys.stdin.read(1)
+            with recorder_source_publication(source):
+                repo = source.resolve()
+                policy = source_for_tree(repo, args.tree)
+                with requested_source(repo, policy, NO_MERGE) as checkout:
+                    if command := command_tail(args.command):
+                        return subprocess.run(command, cwd=checkout).returncode
+                    print(checkout, flush=True)
+                    _ = sys.stdin.read(1)
             return 0
         if args.action == "snapshot-tree":
             source = Path(args.repo or "").expanduser().resolve()
