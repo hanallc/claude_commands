@@ -317,7 +317,7 @@ The route validates source identity, attempt, modules, host, verdict, and final 
 It imports the explicit `gate_run` record once into the one AWS place, `aws`.
 The record keeps the box host name in `host`.
 The history counts an older file of cloud gate runs under a box name as `aws` too.
-Git's `cloud-gates/<attempt>` directory retains each request, bundle or pack, launch, result, log, and import marker.
+See `builds-aws-target.md` for the files that the caller keeps in `cloud-gates/<attempt>` after import.
 The AWS state folder retains `cloud-gate-launches.jsonl`.
 Each launch call records its time, attempt, instance type, vCPUs, zone, result, error code, and reason.
 The `cost_ledger_locks` field records each measured lock acquisition with `step`, `wait_s`, and `hold_s`.
@@ -593,6 +593,8 @@ During an account move, Claude's shell cleanup sends SIGTERM to the background p
 A detached gate runs in a separate process session and continues after the move.
 The supervisor uses the caller's staff ID to send the result message to the current session.
 The log is beside the run record in `<run folder>/detached_runs/`.
+When a detached run ends, cleanup restores missing owner permissions on the user’s folders in its private `TMPDIR` before removal.
+Cleanup stops before removal if it finds another mount inside that folder.
 Pass close and the next start in that folder delete each delivered run's record and log.
 The gate result stays in buildlog `gate_runs`: the commit, tree, status, selection and module count.
 

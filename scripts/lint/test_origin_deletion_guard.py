@@ -134,10 +134,17 @@ def python_tree_mutations(tree: ast.AST) -> Iterator[tuple[int, list[str]]]:
             items = node.elts
         else:
             continue
+        for item in items:
+            if (isinstance(item, ast.Constant) and isinstance(item.value, str)
+                    or isinstance(item, ast.JoinedStr)
+                    or isinstance(item, ast.BinOp) and isinstance(item.op, ast.Add)):
+                break
+        else:
+            continue
         words = list(map(word, items))
         if changes_origin_branch(words):
             yield node.lineno, words
-        if words and Path(words[0]).name in SHELL_LANGUAGES and "-c" in words:
+        if "-c" in words and Path(words[0]).name in SHELL_LANGUAGES:
             script = words[words.index("-c") + 1:]
         elif isinstance(node, ast.Call) and any(
             arg.arg == "shell" and isinstance(arg.value, ast.Constant) and arg.value.value is True
