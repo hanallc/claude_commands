@@ -74,7 +74,7 @@ PLAN_KEY_LOCKED = 'The AWS plan key is locked. Run github-warmup in a terminal o
 PLAN_KEY_GPG_FAILED = 'GPG could not complete the AWS plan credential operation.'
 PLAN_KEY_NOT_DECRYPTED = 'GPG could not decrypt the AWS plan credential.'
 PLAN_KEY_NOT_READABLE = 'Require a private mode 0600 file at ~/.config/aws-build/plan.gpg.'
-PLAN_KEY_NOT_OPENED = frozenset((PLAN_KEY_LOCKED, PLAN_KEY_GPG_FAILED, PLAN_KEY_NOT_DECRYPTED, PLAN_KEY_NOT_READABLE))
+PLAN_KEY_NOT_OPENED = frozenset((PLAN_KEY_GPG_FAILED, PLAN_KEY_NOT_DECRYPTED, PLAN_KEY_NOT_READABLE))
 
 
 class PlanIdentityRefused(ValueError):

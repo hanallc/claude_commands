@@ -718,6 +718,8 @@ def quota_request_age(request: quota_requests.QuotaRequest, now: int) -> str:
 
 
 def quota_request_note(reason: str) -> str:
+    if reason.startswith('The AWS plan key is locked.'):
+        return 'The plan identity is locked. Run github-warmup on natedev.'
     if reason.startswith('The AWS plan key is missing.'):
         return 'The plan identity is missing.'
     if reason == 'The quota request history deadline expired.':

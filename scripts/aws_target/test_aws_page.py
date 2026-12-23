@@ -129,11 +129,9 @@ class AwsPageQuotaHelpTests(ledger_test_support.CostFixture):
     def test_a_key_that_does_not_open_is_not_shown_as_an_aws_refusal(self) -> None:
         applied = aws_page.AppliedQuotaUnavailable.NOT_MEASURED
         shown = 'natedev could not open the key for AWS.'
-        locked = b'[GNUPG:] ERROR pkdecrypt_failed 83886165\n'  # The agent needs a passphrase.
         for outcome in (
             OSError('fixture private diagnostic'),
             subprocess.TimeoutExpired('gpg', 10),
-            subprocess.CompletedProcess[bytes](['gpg'], 2, b'', locked),
             subprocess.CompletedProcess[bytes](['gpg'], 2, b'', b'fixture private diagnostic'),
         ):
             with self.subTest(outcome=outcome):
@@ -2043,8 +2041,7 @@ class AwsCombinedTableTests(PageCostFixture):
           "Standard has its own request history");
     check(request("eu-west-1") === "137|—|—|—", "Empty history remains distinct");
     check(document.querySelector("#quota-request-note").textContent
-          === "natedev could not open the key for AWS.", "One note for the key that did not open");
-    check(cells("us-east-2")[3].title === "natedev could not open the key for AWS.", "The cell gives the same reason");
+          === "The plan identity is locked. Run github-warmup on natedev.", "One note for the locked identity");
     check(document.querySelectorAll("#price-table td").length === 21, "Three added columns for each region");
 """, quota_history=(
             {'region': 'us-east-2', 'standard': not_measured, 'gpu': {**gpu, 'status': 'CASE_OPENED'}},

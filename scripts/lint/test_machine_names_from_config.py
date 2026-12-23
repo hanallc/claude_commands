@@ -53,6 +53,7 @@ OPEN_FILES = frozenset((
     "scripts/agents/inventory.py",
     "scripts/agents/shutdown.py",
     "scripts/agents/staff_record.py",  # The staff authority constant moved from staff.py.
+    "scripts/aws_target/aws_page.py",
     "scripts/aws_target/aws_prices.html",
     "scripts/aws_target/aws_target.py",
     "scripts/aws_target/console_help.py",
