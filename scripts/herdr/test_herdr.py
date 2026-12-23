@@ -1974,7 +1974,7 @@ class PromptSubmissionTests(unittest.TestCase):
                     self.assertEqual(errors.getvalue(), "")
                 else:
                     self.assertEqual(outcome, herdr.PromptNotSubmitted("native session is unavailable; pane retained",
-                                                                     state="not_sent"))
+                                                                     agent_started=True, state="not_sent"))
                     target.assert_not_called()
                     self.assertEqual(self.typed, [])
                     self.assertIn("native session is unavailable", errors.getvalue())
@@ -2832,6 +2832,35 @@ class PromptSubmissionTests(unittest.TestCase):
             restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
                                              owner_kind="test_unit")
         self.assertEqual(reads, 2)
+
+    def test_restart_proves_the_codex_profile_when_the_footer_shows_no_model(self) -> None:
+        home = self.root / ".codex"
+        identity = self.transcript.session_id
+        rollout = home / "sessions" / f"rollout-{identity}.jsonl"
+        rollout.parent.mkdir(parents=True)
+        at = self.launched_at.isoformat()
+        pane, terminal = "destination:p1", "destination-terminal"
+        native = pane_reader.NativeAgentProcess(pane_reader.PaneSessionReport(identity), "codex-start", {"CODEX_HOME": str(home)})
+        launch = herdr.ForegroundLaunch(native, 23456, str(self.root), ["codex"])
+        settings = models_registry.LaunchSettings("codex", "gpt-6-astra", "high", "")
+        for footer, model, proved in (
+            (("  Status line unavailable",), "gpt-6-astra", True),
+            (("  Status line timed out · /statusline",), "gpt-6-astra", True),
+            ((), "gpt-6-astra", True),
+            (("  Status line unavailable",), "gpt-6.2-sol", False),
+            (("  gpt-6.2-sol high",), "gpt-6-astra", False),
+        ):
+            rows = ({"type": "session_meta", "timestamp": at, "payload": {"id": identity}},
+                    {"type": "turn_context", "timestamp": at, "payload": {"model": model, "effort": "high"}})
+            _ = rollout.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            with (self.subTest(footer=footer, model=model),
+                  patch.object(self.client, "command_footer", return_value=footer),
+                  patch.object(self.client, "native_pane_process", return_value=native),
+                  patch.object(self.client, "foreground_launch", return_value=launch),
+                  patch.object(accounts, "session_started_at", return_value=self.launched_at),
+                  nullcontext() if proved else self.assertRaisesRegex(ValueError, "the live profile does not match")):
+                restart.verify_live_pane_profile(self.client, pane, identity, settings, terminal=terminal,
+                                                 owner_kind="test_producer")
 
     def test_restart_retries_a_codex_rollout_with_a_partial_record(self) -> None:
         home = self.root / ".codex"
@@ -5561,6 +5590,51 @@ class ConfirmedPaneCloseTests(unittest.TestCase):
             self.assertEqual(errors.getvalue(), "herdr fixture:w1:p1: closure is pending; record retained\n")
             self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
+
+    def test_empty_shell_close_preserves_work_and_replacement_terminals(self) -> None:
+        for case, screen in (("agent", "shell%"), ("program", "shell%"), ("child", "shell%"),
+                             ("exec", "shell%"), ("replacement", "shell%"), ("typed", "shell% echo $"),
+                             ("arrow", "checkout → echo $"), ("continuation", "more #"),
+                             ("quote", "dquote> final #"), ("here document", "heredoc> cost $"),
+                             ("multiline", "shell% echo\nmore"), ("unreadable", ""), ("blank", "  ")):
+            with self.subTest(case=case), self.retained() as (client, path, entry):
+                listing = self.listing()
+                if case in ("agent", "program"):
+                    listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 123,
+                        "foreground_processes": [{"pid": 123, "name": "claude" if case == "agent" else "vim"}]}
+                if case == "exec":
+                    listing["process_info"] = {"shell_pid": 998042, "foreground_process_group_id": 998042,
+                        "foreground_processes": [{"pid": 998042, "name": "ssh", "argv": ["ssh", "host"]}]}
+                terminal = "old" if case == "replacement" else "term-one"
+                errors = io.StringIO()
+                with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "read", return_value=screen) as read,
+                      patch.object(client, "_close_pane") as close, redirect_stderr(errors)):
+                    if case == "unreadable":
+                        read.side_effect = herdr_types.HerdrFailure("screen unavailable")
+                    if case == "child":
+                        with patch.object(client, "pane_activity", return_value=herdr.PaneRunning(("sleep",))):
+                            self.assertFalse(client.close_empty_shell_pane("w1:p1", terminal=terminal))
+                    else:
+                        self.assertFalse(client.close_empty_shell_pane("w1:p1", terminal=terminal))
+                close.assert_not_called()
+                self.assertEqual(len(errors.getvalue().splitlines()), 1)
+                self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
+
+    def test_empty_prompt_closes_an_idle_shell(self) -> None:
+        for prompt in ("%", "natedev .claude%", "mac .claude%"):
+            with self.subTest(prompt=prompt), self.retained() as (client, path, entry):
+                listing = self.listing()
+                def close(*arguments: str) -> str:
+                    self.assertEqual(arguments, ("pane", "close", "w1:p1"))
+                    listing["panes"] = []
+                    return ""
+
+                with (patch.object(client, "result", return_value=listing),
+                      patch.object(client, "read", return_value=prompt),
+                      patch.object(client, "run", side_effect=close)):
+                    self.assertTrue(client.close_empty_shell_pane("w1:p1", terminal="term-one"))
+                self.assertEqual(pane_launch.read_strict(path)["w1:p1"], entry)
 
     def test_close_refuses_proved_foreground_work_and_keeps_the_launch(self) -> None:
         with self.retained() as (client, path, entry):
@@ -8735,6 +8809,18 @@ class HerdrTests(unittest.TestCase):
             ["--session", "fixture", "agent", "rename", pane, "worker"],
             ["--session", "fixture", "agent", "prompt", pane, script_prompt("continue")],
         ])
+
+        with self.subTest(rename="failed"):
+            self.log.unlink()
+            self.configure_herdr(["agent", "rename", pane, "worker"], code=1,
+                                 stderr=json.dumps({"error": {"code": "rename_failed", "message": "rename refused"}}))
+            with redirect_stderr(io.StringIO()):
+                outcome = herdr.start_agent("fixture", pane, "claude", ["--resume", "conversation"],
+                                            herdr.OpeningPrompt("continue"), 10_000, agent="worker")
+            assert isinstance(outcome, herdr.ClaudeStartupUnconfirmed), outcome
+            self.assertIn("rename refused", outcome.reason)
+            self.assertEqual(outcome.state, "not_sent")
+            self.assertFalse(any(command[2:4] == ["agent", "prompt"] for command in self.commands()))
 
     def test_agent_names_are_valid_for_method_and_module_launches(self) -> None:
         pane = "7pane-1"

@@ -599,13 +599,21 @@ If the names and the phone footer exceed the push limit, the message gives a com
 The group and target identify the phone push for repeat suppression.
 For an automatic group selection, the key also identifies the failed sessions. Long lists use separate alerts.
 `move.alert_repeat_minutes` in `config/accounts.conf` sets the repeat window to 1,440 minutes by default.
-A standalone resume failure uses a keyed `shutdown.restart_failed` push.
-Standalone failures, watchdog recovery, and manual retries share one active failure ID per session and account.
+No automatic start uses an account with 0% of its weekly usage left and no paid credits.
+The producer upkeep, the unit watchdog and the start of a parked worker for a run result read `accounts.exhausted_account`.
+An unreadable usage reading does not stop a start. A resume, move or restore command has no such check.
+A standalone resume failure uses a keyed `accounts.restart_failed` push.
+If the account has 0% left, the push is `accounts.restart_waits_for_quota`. It names the reset time and the move to another account.
+Standalone failures, watchdog recovery, and manual retries share one active failure ID per session, on each account.
+The removal of the session deletes its entry in `restart-failures.json`.
+One outage of a session sends one phone message, whatever the number of starts.
 The alert key uses that ID. Once the sender accepts the alert, retries skip delivery even after the repeat window ends.
 The watchdog keeps the ID when it removes the outage.
 The watchdog keeps one notice per failure ID while the outage stays open.
 If recovery finishes and the unit stays down, the watchdog attempts each pending notice and keeps any failed delivery pending.
 The launch observer checks the same process at its `shutdown.stay_seconds` deadline and closes only the ID it captured.
+A standalone start keeps the ID until its early-exit window ends.
+If the account has 0% left at that deadline, the ID stays active until the reset of the account.
 The move check observes the process for `stay_seconds` from the start of the move check.
 If the process exits early, the ID stays active. If the process start time is unavailable, the check measures the stay from observation.
 A failure after a confirmed stay gets a new ID and can send within the previous alert's repeat window.
@@ -629,6 +637,11 @@ For producer retirement, `--to PRODUCER` selects the recipient of open List item
 Retirement reads process facts on the worktree host.
 Active retirement saves the pane address and terminal ID in a cleanup journal before it removes the staff rows.
 Before active unit retirement removes the staff rows, it moves the unit's List items in every state to its showrunner.
+Retirement removes the account pins and model rows of the selected live members.
+If neither the live registry nor local main has a row for them, retirement skips registry publication.
+If cleanup fails, run `agents retire STAFF_ID` with the ID in the error message.
+For an individual worker or an old unit without a journal, the command reads the saved cleanup rows on the same machine.
+
 When staff removes a test unit, it records the model keys for the unit's current and former names.
 `agents prune-test-state` checks current owners and pilot reservations before it removes those overrides.
 Prune keeps a named unit override when its only test evidence is a name prefix.
@@ -636,8 +649,23 @@ The move keeps each item in its List and adds one `agents retire` log entry.
 Retirement also moves the unit's change-review rows to its showrunner before staff removal.
 It changes the Producer cell in both review tables and makes both moves on natedev.
 A retry uses the journal to finish checkout and pane cleanup.
-Cleanup excludes the proved idle shell from the process check.
-It closes the idle pane as the last step on the pane's machine.
+Retirement checks other local tabs before it removes the staff rows and the checkout. This check closes nothing.
+Cleanup finds the tabs again and closes an empty tab just before it removes the checkout.
+It verifies these facts again at closure.
+
+- The shell works in the checkout or one of its folders.
+- No program runs in the foreground.
+- The shell has no child process, including a stopped job.
+- No agent runs in the tab.
+- The last visible line shows only the prompt.
+
+An empty prompt ends with `%`, `$`, `#` or `❯` alone or directly after the prompt text, as in `natedev .claude%`.
+Retirement keeps the tab if the prompt has another form or a fact is unknown.
+For an unexplained process, the refusal names the tab, gives the reason and shows `agents retire STAFF_ID` for a retry.
+If a program runs in the foreground of the tab, the reason names the program and its process.
+A program that starts between the last check and closure stops with the tab.
+Cleanup excludes the recorded idle shell from the process check.
+It closes the recorded idle pane last on the pane's machine.
 Foreground work inside the worktree prevents checkout removal.
 Foreground work outside the worktree keeps the pane open and produces a cleanup report.
 If a new terminal uses the saved pane ID, cleanup keeps the new terminal and its launch record.
@@ -645,20 +673,41 @@ Cleanup continues when it proves that the saved shell is gone.
 If shell identity is uncertain, the journal stays for retry.
 A confirmed close removes the saved pane launch record.
 
-Retirement removes build folders only for a test unit with a recorded output assignment.
-The journal saves the verified output path before checkout removal.
-If retirement cannot verify the assignment, it reports the reason and keeps the output.
-Retirement keeps any folder that another unit uses.
-If retirement keeps no work, it checks the path again and removes the empty output folder, then the empty unit folder.
-Retirement reports a nonempty folder and keeps it and its parent.
-Retirement clears the staff receipt before it removes the build folders.
-If folder removal fails, the journal stays.
+After staff removes the unit and clears the cleanup receipt, the worktree host saves proof before it removes the journal.
+A forwarding host also saves proof after the worktree host confirms completion.
+Each host writes `retired_units/<staff-id>.json` beside the `retire-worktrees` folder under `SHUTDOWN_STATE_DIR` (default `~/.local/state/shutdown`).
+The file records the staff ID, unit name, former names and retirement time in nanoseconds since the Unix epoch.
+A write failure leaves the journal for retry.
+A retry keeps the record unless it adds a name for the same staff ID.
+If it adds a name, the host records the current name, all other known names and the new retirement time.
+The record proves retirement even when the unit kept work. It cannot prove that a name remains free.
+Test units, showrunners, workers, pauses, exits, restarts and renames produce no record.
+
+Retirement removes folders only for a test unit when it keeps no work.
+The journal saves the verified build output path before checkout removal.
+After retirement clears the staff receipt, it checks the path again.
+Retirement takes the build folder lock without a wait if the lock file has the build lock mark.
+Before each removal, retirement checks the parent, the lock file, its link count, and its mark.
+If another process holds the lock or the first check fails, retirement keeps both folders and reports the reason.
+Otherwise, retirement removes the empty output folder.
+If the second check fails, retirement keeps the parent and reports the reason.
+It removes the parent if the parent is empty or contains only the free, marked lock file with one link.
+If retirement cannot verify the output, it reports the reason and keeps the output.
+
+Retirement also checks the checkout parent, even without a verified output.
+It removes the empty parent only if it matches the workspace folder for the production repository and unit name.
+If retirement cannot read the repository name, it reports the reason and keeps the folder.
+Retirement keeps and reports folders with other files, active staff homes, open retirement claims, or unresolved publications or unit moves.
+If removal fails, the journal stays.
 Run `agents retire STAFF_ID` again to finish the removal.
-A live unit keeps its build output.
+Live units keep their build and workspace folders.
 
 `agents resume NAME` refuses a retired unit before dispatch and gives `agents retire STAFF_ID` to remove its record.
 `agents retire STAFF_ID` removes a retired unit record only when its local and origin branch tips are merged or absent.
 Removal of an old staff record preserves files and Git refs.
+Before removal, the command saves the retired unit's current and former names in its retirement record.
+The staff row and the copy cleanup receipt protect the names during removal.
+An old journal alone contains no unit names. If no proof exists, the command reports this and keeps the build folders.
 If a replacement terminal uses the saved pane address, the command reports an anomaly and keeps that terminal open.
 The staff authority checks checkout absence and compares the origin tip immediately before it publishes the staff change.
 These checks share half the staff operation lock wait limit.
@@ -722,7 +771,21 @@ A completed recovery rerun restores the workers again.
 
 ### Pane closure after a stop
 
-Producer retirement, transfer, and family changes wait for the shell to take the foreground before Herdr checks the close target.
+Before a profile switch stops the source, it saves the Herdr session, pane ID, and terminal ID when it can identify the pane.
+If the native scan cannot identify one pane, the switch checks the member’s launch records, including ended records.
+It saves the terminal if exactly one recorded pane exists in Herdr.
+A retry closes only panes with saved terminal IDs.
+After the continuation succeeds, Herdr sets the tab title to the member name.
+The saved terminal identifies a new pane with a temporary title even when the native ID is unavailable.
+Workers keep their worker pane names.
+A saved terminal ID permits closure even if the switch cannot read the launch record.
+If the source resumes after a failed switch, the switch also closes the failed destination pane.
+Herdr keeps the other panes in a shared tab.
+Closure requires the same terminal, an idle shell without children, and an empty prompt.
+Herdr refuses continuation prompts that contain `>`.
+A retry repeats the title and closure checks without changing the confirmed result.
+
+Producer retirement and transfer wait for the shell to take the foreground before Herdr checks the close target.
 `agents remove-stray` waits for the shell after it checks the saved tab ID.
 Promotion waits for the director's shell in the same way.
 The wait uses `stop_grace_seconds` plus `kill_grace_seconds` from `shutdown.conf`.
@@ -966,6 +1029,21 @@ If the live conversation already holds the name, the command removes any unrelat
 If the journal has no valid stage, use the removal command in the error message. Then repeat the cast.
 After an interrupted write, repeat the cast if the error gives that instruction.
 To remove the matching staff row and journal instead, run `agents retire NAME`.
+If the List notice fails, `agents transfer NAME` leaves the journal with the old conversation. `agents retire NAME` clears it by staff ID.
+
+`agents cast SESSION unit [NAME] --showrunner SHOWRUNNER [--plan PATH] [--unit-type direct|merge|style] [--dry-run]` gives a live Claude or Codex conversation a unit role.
+The tab title supplies the default name. A native session ID requires NAME.
+The command checks the repository and staff role before admission.
+It does not wait for an open turn or form. Finish them first, because the stop ends them.
+The preview shows the source folder, unit worktree, branch, accounts and named row with the live model and effort.
+The cast saves this row before the stop. The default unit profile stays the same.
+The cast saves a record for the showrunner and unit before it writes the profile.
+The terminal prints `agents cast SESSION unit NAME --showrunner SHOWRUNNER` with the conversation ID and options before the stop.
+Repeat that command after an interruption. The cast removes its record after it clears the opening and launch intent.
+Retirement removes this row. For a live or test unit, `agents set-model units --member STAFF_ID --remove-override` also removes it.
+The attach path in `add_unit.py` stops the source and proves that the process ended.
+It resumes the same conversation in its original folder on the units account.
+A new unit waits on standby without a plan.
 
 `agents stop NAME` resolves a producer name to its row's `current_session` before tab label selection.
 Several tabs with the producer label therefore do not select a different conversation.
@@ -1000,7 +1078,8 @@ The command uses this order:
 5. Delete the admission record if its saved content still matches the proved admission record.
 6. Close its proved terminal through `Herdr.close_retained_pane`.
 7. Delete its transcripts across Claude account projects folders through `Path.unlink`.
-8. Delete the cleanup record after every step completes.
+8. Delete the failed start record of the session with `shutdown_failures.forget`.
+9. Delete the cleanup record after every step completes.
 
 The pane and terminal match also applies when no retained launch entry exists.
 The cleanup record path is `<pane record directory>/.producer-cleanup-<name>-<session>`.
@@ -1183,14 +1262,20 @@ A refused row lock preserves the entry.
 A partial liveness read prints an anomaly and prunes nothing.
 Recorded stopped rows remain pending.
 Each stop holder saves its selected rows while it holds their row locks.
-A refused stop removes its provisional entry before the row lock releases.
+After a refused stop, `agents stop` removes the provisional entry for a non-worker before it releases the row lock.
 No command clears the whole record.
 It starts nothing.
 `stop --all --only ID[,ID...]` and `stop --all --account ACCOUNT` merge selected rows into the record.
 These scoped stops preserve other saved rows.
 A live session without a staff row prints one anomaly line. Stop does not save it.
 `agents restart --all` uses the same selection and stop loop, then resumes the selected rows.
-It keeps only the row IDs whose starts failed.
+Restart keeps the saved entry after a failed or unconfirmed stop.
+If restart ends before the start step, a later `agents restart` can resume the session.
+After worker recovery, restart checks the original stop target again before it removes the entry.
+Without a stop target, restart uses the existing live conversation check.
+For a worker selected by ID, the current conversation must also run in the target process.
+If either check fails, restart keeps the entry. Each restored worker leaves the list independently.
+An earlier worker entry stays on the list until worker recovery resolves it.
 Before it stops a worker, restart checks the settings for that worker's assigned role.
 If the settings are invalid or unreadable, restart reports the role error and leaves the worker running.
 Restart checks the worker's current role under its row lock. If the role changed, restart leaves the worker running.
@@ -1205,7 +1290,8 @@ A hosted Codex thread uses its daemon's account home.
 Selected rows restart on ACCOUNT.
 Each worker matches its own account.
 Filtered restarts leave unselected owners and workers unchanged.
-A live worker without account evidence prints `NAME: left alone; account unknown` once.
+Without `--only`, the count omits sessions that do not match ACCOUNT.
+A live worker without account evidence then prints `NAME: left alone; account unknown` once.
 Without `--all`, ACCOUNT filters saved rows by their last session's account.
 An unknown ACCOUNT prints one error and returns status 2 before any stop.
 `--dry-run` lists selected rows and reports missing targets. It changes nothing.
@@ -1221,26 +1307,35 @@ For a remote session, it names the computer. For an unreadable state, it gives t
 The parent resolves session IDs to staff IDs before it waits for upkeep.
 If upkeep changes the session ID, the command still selects the same staff row.
 The child uses the selected IDs and the reasons from the parent.
-The child does not include sessions that ACCOUNT excludes.
-If a named stop refuses to select a target, it sends no signal. Restart checks the conversation once.
+The child does not stop sessions that ACCOUNT excludes.
+With `--only`, the count includes each requested session that ACCOUNT excludes, including workers.
+The report and the dry run say if the session uses another account or if the account is unknown.
+The restart returns 1 for these exclusions.
+
+For every `--all` restart, a stop without a target sends no signal. Restart checks the conversation.
 If Claude or Codex still runs with a process ID, the report keeps the refusal reason.
-The session does not count as back. Its selected workers restart.
+The session does not count as back. Plain `--all` restores the stopped workers of a live director unless the director is paused.
 If the stop selected a target, restart first checks its PID and start time.
 If the process still runs, the report keeps the stop reason. The session does not count as back.
-The selected workers of a live director can restart even if the command cannot read the director's launch details.
-After the target exits, restart checks the conversation once.
-A stopped conversation goes through the normal start.
-After the target exits, a live Claude conversation with a process counts as back.
+If the director runs without a pause hold, its selected workers can restart even when the command cannot read the launch details.
+After the target exits, restart checks the conversation.
+After the target exits, a live Claude director with a process counts as back.
+If the stop state of an active director is unreadable, plain `--all` retries the check once.
+It checks the original target first if one exists.
+If either check proves the conversation stopped, restart starts the director and restores its workers.
+If the start fails, the report gives the start error. The entry stays pending.
+A worker that stops with its director stays pending if restart cannot confirm the worker stopped.
 A new Codex client cannot prove that the thread stopped.
-The report says `Could not confirm the restart` if a Codex thread still runs after the target exits or if evidence is missing.
-The command keeps the saved entry and returns a nonzero status in these cases.
-Plain `--all` counts a session that still runs after a failed stop as back.
+The named report says `Could not confirm the restart` if a Codex thread still runs after the target exits or if evidence is missing.
+The named restart keeps the saved entry and returns a nonzero status in these cases.
+Without `--only`, an unreadable state still uses the normal error and retry rules.
+A failed stop alone does not change the exit status of plain `--all`.
 `--only` without `--all` starts a stopped session and restarts no live one.
 For a session that already ran at the start, except a worker, the report says that the command did not restart it.
 The report then gives the `--all --only` command and does not count that session as back.
 A stopped session that starts before or during the retry counts as back.
 The retry checks the session under the staff row lock before it removes the saved entry.
-The restart process returns 0 when all selected sessions return.
+A named restart returns 0 when all selected sessions return without a start error.
 It returns a nonzero status for an incomplete named restart. A dry run can return 0 with missing IDs.
 An `--only` run observes only the requested rows as restart candidates.
 It judges workers only for selected worker rows and their parents.
@@ -1261,7 +1356,10 @@ If the row becomes live before the retry launches it, the retry prints only `<na
 A second failure prints `<name>: down: <reason>` on stdout and keeps the row pending.
 An error without text uses its type name as the reason.
 A live or unknown conversation gets no retry.
-The report keeps the error unless `--only` confirms that a stopped session now runs.
+When `--only` confirms that a stopped session now runs, the report counts it as back.
+The same line includes start errors after launch, including unconfirmed readiness on either attempt.
+The command returns 1 if a readiness error remains, even when the session runs.
+If another process started the session, the report omits placement and `AgentNotStarted` errors from before launch.
 Trust-write failures and row-lock refusals keep their existing behavior without a retry.
 An unreadable native identity in a retained pane excludes that pane from placement candidates.
 It does not abort another row's launch.
@@ -1362,7 +1460,7 @@ The gate reads the composer first, then checks the terminal and registered foreg
 The gate checks that the agent is idle before record publication and transport.
 Typing requires an empty composer. Herdr types at most once per launch.
 An empty composer ends Enter retries for that launch.
-Add-unit, add-showrunner, and promote-showrunner reruns check the transcript before they send Enter for a matching draft.
+Retries of `add_unit.py`, `add_showrunner.py` and `agents promote UNIT` check the transcript before they send Enter for a matching draft.
 A rerun in the retained pane never types the prompt.
 If the composer is empty at the deadline and the transcript has no matching turn, Herdr reports "sent once, not confirmed".
 The terminal, process, or composer can still change between the last check and the terminal's receipt of input.
@@ -1434,6 +1532,7 @@ The record holds only rows that a restart starts:
 - The report names the removed entry and gives the reason.
 - `restart --dry-run` prints the same line with `would leave the restart record` and changes nothing.
 - Staff removal, `worker_panes.close`, and the Codex worker stop in `worker_capacity.py` remove IDs with `shutdown_record.forget`.
+- Staff removal also deletes the failed start record of each removed session with `shutdown_failures.forget`.
 - An id stays only after a failure that a retry can fix, such as an unreadable dispatch record.
 `shutdown_record.update` holds the record lock for each change.
 If the command time limit ends first, the error names that limit.

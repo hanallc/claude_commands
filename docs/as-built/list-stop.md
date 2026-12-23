@@ -79,7 +79,10 @@ A restore removes a named file that was absent at the backup. It changes no othe
 An `only.<name>` row selects the paths of a store. A restore changes no other path.
 The List caches read the stamp of each file, so a restored file is read again. They are not in the backup.
 A restore first checks the backup. Then it changes only the paths that are different, and checks the result.
-The next stop removes the backup of a released stop.
+After the restore, recovery prints `Temporary file: <full path>` for each remaining temporary file of a selected target.
+The targets include named files and the stop record. A notice does not stop recovery.
+The next normal write of the target removes the temporary file after its writer exits.
+The next stop keeps the backup of a released stop, and prints its path and size. A person removes it later by hand.
 
 ## Page reads during a stop
 
@@ -104,9 +107,11 @@ If the server starts during a stop, it leaves the reply proofs for the next star
 
 ## The proof
 
+Use `--new-base` only for the last sealed proof before a live stop.
+
 This command runs the stop on the full data of a sealed copy. It ends the tool in each state, recovers, and gives the times.
 
 ```sh
-~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py run -- \
+~/.claude/scripts/lib/py ~/.claude/scripts/list_copy/list_copy.py run --new-base -- \
     ~/.claude/scripts/lib/py ~/.claude/scripts/list_stop/proof.py
 ```

@@ -124,6 +124,9 @@ def guard(event, arguments):
         if program == "busctl" and command[-2:] == ["RuntimeMaxUSec", "KillSignal"]:
             queries.append(command)
             return
+    # The write guard reads the session root here: this child has no inherited value.
+    if event == "open" and str(arguments[0]).endswith("/config/build_folders.conf"):
+        return
     if event == "subprocess.Popen" or event == "open" and str(arguments[0]).endswith(".conf"):
         raise AssertionError(f"Unexpected setup: {event} {arguments[0]}")
 
@@ -815,13 +818,12 @@ unittest.TextTestRunner().run(Example("test_long"))
               mock.patch.object(runtime_test_proof, "process_cgroup", return_value="/user.slice/fixture.slice/test.service"),
               mock.patch.object(startup, "_start_transient_unit") as start,
               mock.patch.object(subprocess, "run") as run,
-              mock.patch("secrets.token_hex", return_value="0" * 32),
               mock.patch("select.select", return_value=([], [], [])),
               mock.patch.object(startup, "_settle_direct_test_scope", return_value=True) as settle,
               mock.patch.object(os, "dup", return_value=12),
               mock.patch.object(os, "close"),
               contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors)):
-            startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31)  # pyright: ignore[reportPrivateUsage]
+            startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31, FIXTURE_SCOPE)  # pyright: ignore[reportPrivateUsage]
         start.assert_called_once_with(FIXTURE_SCOPE, (
             ("PIDFDs", "ah", "1", "12"),
             ("Slice", "s", "fixture.slice"),
@@ -833,6 +835,33 @@ unittest.TextTestRunner().run(Example("test_long"))
         settle.assert_called_once_with(FIXTURE_SCOPE)
         self.assertEqual(output.getvalue(), FIXTURE_SCOPE + "\n")
         self.assertEqual(errors.getvalue(), LIMIT_LINE + "\n")
+
+    def test_scope_name_carries_the_agent(self) -> None:
+        token, uuid = "0" * 32, "51505394-82db-43d3-a528-136f4ee38d7a"
+        for environment, agent in (({"CLAUDE_CODE_SESSION_ID": uuid}, f"session:{uuid}"),
+                                   ({"CODEX_THREAD_ID": uuid, "CLAUDE_CODE_SESSION_ID": "1"}, f"codex:{uuid}"),
+                                   ({"CLAUDE_CODE_SESSION_ID": "not/a session"}, ""), ({}, "")):
+            with self.subTest(environment=environment), mock.patch.dict(os.environ, environment, clear=True):
+                scope = runtime_test_proof.direct_test_scope(token, startup._calling_agent())  # pyright: ignore[reportPrivateUsage]
+                self.assertEqual(runtime_test_proof.direct_test_agent(scope), agent)
+                self.assertEqual(runtime_test_proof.direct_test_unit("/user.slice/" + scope), scope)
+
+    def test_clean_up_clears_a_scope_that_fails_at_the_end_of_its_stop(self) -> None:
+        state = "ActiveState=deactivating"
+        actions: list[str] = []
+
+        def systemctl(command: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+            nonlocal state
+            actions.append(command[2])
+            if command[2] == "stop":
+                state = "ActiveState=failed"
+            elif command[2] == "reset-failed":
+                state = "ActiveState=inactive"
+            return subprocess.CompletedProcess(command, 0, f"Result=timeout\n{state}\n")
+
+        with mock.patch.object(subprocess, "run", side_effect=systemctl):
+            self.assertTrue(startup._settle_direct_test_scope(FIXTURE_SCOPE))  # pyright: ignore[reportPrivateUsage]
+        self.assertEqual((actions, state), (["stop", "show", "reset-failed"], "ActiveState=inactive"))
 
     def test_observer_keeps_the_lowest_memory_limits_below_the_slice(self) -> None:
         for caller, inner, expected in (("max", "max", "2147483648"),
@@ -860,13 +889,12 @@ unittest.TextTestRunner().run(Example("test_long"))
                   mock.patch.object(runtime_test_proof, "process_cgroup", return_value=cgroup),
                   mock.patch.object(startup, "_start_transient_unit") as start,
                   mock.patch.object(subprocess, "run"),
-                  mock.patch("secrets.token_hex", return_value="0" * 32),
                   mock.patch("select.select", return_value=([], [], [])),
                   mock.patch.object(startup, "_settle_direct_test_scope", return_value=False),
                   mock.patch.object(os, "dup", return_value=12),
                   mock.patch.object(os, "close"),
                   contextlib.redirect_stdout(io.StringIO())):
-                startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31)  # pyright: ignore[reportPrivateUsage]
+                startup._observe_direct_test(os.getpid(), CASE_LIMIT, 2**31, FIXTURE_SCOPE)  # pyright: ignore[reportPrivateUsage]
         start.assert_called_once_with(FIXTURE_SCOPE, (
             ("PIDFDs", "ah", "1", "12"),
             ("Slice", "s", "fixture.slice"),

@@ -106,9 +106,10 @@ def read(root: Path, go_id: str) -> GoRecord:
     return _read(_path(root, go_id))
 
 
-def delivery_lock(root: Path, go_id: str) -> AbstractContextManager[file_lock.LockResult]:
-    """Protect the send and its confirmation without locking the Go check."""
-    return file_lock.exclusive(_path(root, go_id).with_suffix(".lock"))
+def delivery_lock(root: Path, go_id: str, *, wait_seconds: float | None = None) -> AbstractContextManager[file_lock.LockResult]:
+    """Protect the send and its confirmation without locking the Go check. A limited wait can yield BUSY."""
+    path = _path(root, go_id).with_suffix(".lock")
+    return file_lock.exclusive(path) if wait_seconds is None else file_lock.exclusive_within(path, wait_seconds)
 
 
 def closed_ask(entry: GoRecord, *, for_delivery: bool = False
@@ -129,9 +130,9 @@ def closed_ask(entry: GoRecord, *, for_delivery: bool = False
 
 def record(root: Path, *, ask: list_records.Ask, item: str, recipients: Iterable[staff.StaffId], client: str, page: str,
            moment: datetime, feedback: str = "", target_name: str = "",
-           copy_fallback: staff.StaffId | None = None) -> GoRecord:
+           copy_fallback: staff.StaffId | None = None, go_id: str = "") -> GoRecord:
     """Write the unused, unsent record before the List saves the Go."""
-    entry: GoRecord = {"go_id": secrets.token_hex(16), "ask": ask.ask_id, "item": item, "target": ask.target,
+    entry: GoRecord = {"go_id": go_id or secrets.token_hex(16), "ask": ask.ask_id, "item": item, "target": ask.target,
                        "what": ask.what, "time": moment.isoformat(), "client": client, "page": page, "used": False,
                        "sent": dict.fromkeys(recipients, False), "reported": dict.fromkeys(recipients, False),
                        "origin": "Studio"}
@@ -146,6 +147,11 @@ def record(root: Path, *, ask: list_records.Ask, item: str, recipients: Iterable
     path = _path(root, entry["go_id"])
     with locked(root):
         if not atomic_file.create_text_atomic(path, json.dumps(entry, ensure_ascii=False)):
+            if go_id:
+                saved = read(root, go_id)
+                if (saved["ask"] == ask.ask_id and saved["item"] == item
+                        and saved.get("feedback", "") == feedback):
+                    return saved
             raise OSError("the go id already exists")
     return entry
 

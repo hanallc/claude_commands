@@ -406,6 +406,8 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lib/test_container.py", f'_PRIVATE_TEMP_PATHS = ("/tmp", "/var/tmp", "{memory}")'),
             ("scripts/build_targets/mac_linux.py",
              f"'--proc', '/proc', '--bind', str(tmp), str(TEMP), '--tmpfs', '{memory}',"),
+            ("scripts/direct/closed_copy.py",
+             f'binds = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "{memory}", "--tmpfs", "/tmp",'),
             ("scripts/build_targets/test_mac_linux.py",
              f"'--proc', '/proc', '--bind', os.environ['TMPDIR'], '/tmp', '--tmpfs', '{memory}',"),
             ("scripts/build_targets/test_mac_linux.py",
@@ -450,6 +452,10 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/production/test_gate_default_placement.py", "MEMORY_ROOT = '" + memory + "'"),
             # List 2673: the scratch sweep lists idle hand folders in the memory root.
             ("scripts/lint/tmp_sweep.py", 'MEMORY_ROOT = "' + memory + '"'),
+            # List 6148: a Mac run can return files to the memory root, but not to a device path.
+            ("scripts/mac_test/named_paths.py",
+             'return any(path.is_relative_to(root) for root in ("/dev", "/proc", "/sys")) and not path.is_relative_to("'
+             + memory + '")'),
         }
         # bob, List 542 choice c: the AWS gate box keeps its suites in memory until nate answers.
         aws_box = {

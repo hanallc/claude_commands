@@ -313,6 +313,8 @@ class ActivityCheckFailed:
 
 MacActivity = MacActive | MacIdle | ActivityCheckFailed
 MAC_WORK_OBSERVATIONS = "work-observations.json"
+# The watcher saves here why each lost claim stays, so the queue can show the reason to a waiting run.
+LOST_CLAIM_REASONS = "lost-claim-reasons.json"
 
 
 @dataclass(frozen=True)
@@ -1012,7 +1014,7 @@ def send_message(
 ) -> bool:
     from scripts.message import session_send
 
-    send_script = Path(os.environ.get("MAC_TEST_SEND", str(session_send.SEND_SCRIPT))).expanduser()
+    send_script = Path(os.environ.get("MAC_TEST_SEND", str(session_send.default_send_script()))).expanduser()
     try:
         result = subprocess.run(
             session_send.send_argv("--to", target, "--from", "mac-test", "--summary", summary,
@@ -1758,12 +1760,13 @@ def claim_watch_pass(paths: StatePaths, config: MacTestConfig, holds: KeptFenceH
 def watch_lost_mac_fences(paths: StatePaths, fences: tuple[HeldClaim, ...], holds: KeptFenceHolds) -> bool:
     """Reconcile each saved fence under the lease for its original mirror.
 
-    Print why a saved lost claim stays, once for each change of the reason.
+    Print why a saved lost claim stays, once for each change of the reason, and save the reason for the queue.
     """
     from scripts.copies import copies
     from scripts.mac_test import offload
 
     pending = False
+    reasons: dict[str, str] = {}
     for claim in fences:
         run = claim.record
         assert "remote_host" in run and "mac_watch_origin" in run
@@ -1779,6 +1782,8 @@ def watch_lost_mac_fences(paths: StatePaths, fences: tuple[HeldClaim, ...], hold
                 f"what={json.dumps(mirror_diagnostic_text(run['what'], 64), ensure_ascii=False)}")
         if isinstance(result, ClaimReleaseRefused):
             pending = True
+            reasons[claim_state.pending_start_key(claim_state.claim_identity(run))] = mirror_diagnostic_text(
+                result.plain_reason or result.reason, LOST_CLAIM_REASON_CHARACTERS)
             reason = mirror_diagnostic_text(result.reason, 600)
             if not reason.startswith("claim_id="):
                 reason = f"{name} reason: {reason}"
@@ -1788,7 +1793,65 @@ def watch_lost_mac_fences(paths: StatePaths, fences: tuple[HeldClaim, ...], hold
         else:
             _ = holds.lost_claim_reasons.pop(claim.path, None)
             print(f"Lost Mac claim released: {name}", flush=True)
+    save_lost_claim_reasons(paths, fences, reasons)
     return pending
+
+
+def save_lost_claim_reasons(paths: StatePaths, fences: tuple[HeldClaim, ...], reasons: dict[str, str]) -> None:
+    """Save the unit and the reason of each lost claim that stays; write only a change."""
+    from scripts.lint import memory_admit
+
+    path = paths.directory / LOST_CLAIM_REASONS
+    try:
+        saved = read_json_object(path) or {}
+    except StateReadError:
+        saved = {}
+    entries: dict[str, object] = {}
+    for claim in fences:
+        run = claim.record
+        key = claim_state.pending_start_key(claim_state.claim_identity(run))
+        if key not in reasons:
+            continue
+        previous = saved.get(key)
+        if isinstance(previous, dict) and (unit := cast(dict[str, object], previous).get("unit")):
+            entries[key] = {"unit": unit, "reason": reasons[key]}
+            continue
+        session = run["submitting_session"]
+        unit = memory_admit.queue_unit("", session, memory_admit.session_units([session]) if session else {})
+        # A run without a unit shows its step.
+        entries[key] = {"unit": unit or mirror_diagnostic_text(run["what"], 64), "reason": reasons[key]}
+    if entries == saved:
+        return
+    try:
+        if entries:
+            write_json(path, entries)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError as error:
+        print(f"Lost Mac claim reasons could not be saved: {error}", flush=True)
+
+
+def lost_claim_waits(paths: StatePaths) -> tuple[tuple[HeldClaim, str], ...]:
+    """Give the wait text of each lost claim that the watcher could not release."""
+    from scripts.build_queue import placement
+
+    saved = read_json_object(paths.directory / LOST_CLAIM_REASONS)
+    if not saved:
+        return ()
+    waits: list[tuple[HeldClaim, str]] = []
+    for fence in claim_state.read_lost_mac_fences(paths):
+        entry = saved.get(claim_state.pending_start_key(claim_state.claim_identity(fence.record)))
+        if isinstance(entry, dict):
+            fields = cast(dict[str, object], entry)
+            since = local_time(fence.record["since"], include_zone=False)
+            waits.append((fence, f"{placement.LOST_MAC_CLAIM_PREFIX}{fields.get('unit')} since {since}: {fields.get('reason')}"))
+    return tuple(waits)
+
+
+def lost_claim_wait(paths: StatePaths, waits: tuple[tuple[HeldClaim, str], ...], scope: ClaimScope) -> str:
+    """Give the wait text of the lost claim that holds the Mac lane of a scope, or no text."""
+    return next((text for fence, text in waits if claim_blocks_scope(paths, fence, scope)
+                 and claim_uses_mac_lane(fence, MacClaimKind.MIRROR)), "")
 
 
 def watch_claim(
@@ -2827,6 +2890,8 @@ class ClaimReleaseRefused:
     idle_only: bool = False
     # The processes that held the exact start fence when the watched check found it held.
     fence_holders: tuple[FenceHolder, ...] = ()
+    # A reason with protocol fields also gives the reason in plain words.
+    plain_reason: str = ""
 
 
 def held_fence_holders(identity: claim_state.ClaimIdentity, output: str) -> tuple[FenceHolder, ...]:
@@ -2846,6 +2911,8 @@ def held_fence_holders(identity: claim_state.ClaimIdentity, output: str) -> tupl
 
 
 CLAIM_RELEASE_DEADLINE_EXPIRED = "the claim release deadline expired"
+REMOTE_WORK_NOT_ENDED = "the remote work of the claim has not ended"
+LOST_CLAIM_REASON_CHARACTERS = 120
 
 
 def mirror_diagnostic_text(value: str, limit: int) -> str:
@@ -2883,6 +2950,17 @@ def watched_mirror_refusal(record: RunRecord, identity: claim_state.ClaimIdentit
         fence_reason = offload.start_fence_reason(identity, observation.output) or "the remote start fence settled"
         reason += " fence=" + json.dumps(mirror_diagnostic_text(fence_reason, 120), ensure_ascii=False)
     return reason
+
+
+def plain_mirror_refusal(identity: claim_state.ClaimIdentity, observation: offload.LeftoverObservation) -> str:
+    """Say in plain words why a watched check did not release its claim."""
+    from scripts.mac_test import offload, offload_folder_record
+
+    if isinstance(observation.result, offload_folder_record.LeftoverCheckFailed):
+        return observation.result.reason
+    if isinstance(observation.result, offload_folder_record.LeftoversRemain):
+        return REMOTE_WORK_NOT_ENDED
+    return offload.start_fence_reason(identity, observation.output) or REMOTE_WORK_NOT_ENDED
 
 
 def same_cleanup_claim(current: RunRecord, record: RunRecord) -> bool:
@@ -3051,7 +3129,8 @@ if actual != sys.argv[1]:
                     elif not isinstance(observed.result, offload_folder_record.LeftoversEnded) or lines != [
                             identity_reply + machine_id, f"dispatch_start_settled={key}", *receipt]:
                         return ClaimReleaseRefused(watched_mirror_refusal(record, identity, observed),
-                                                   fence_holders=held_fence_holders(identity, observed.output))
+                                                   fence_holders=held_fence_holders(identity, observed.output),
+                                                   plain_reason=plain_mirror_refusal(identity, observed))
                 elif stop_mac_groups and isinstance(observed.result, offload_folder_record.LeftoverCheckFailed):
                     return ClaimReleaseRefused(observed.result.reason)
                 elif fence_pending and (not stop_mac_groups or isinstance(observed.result, offload_folder_record.LeftoversEnded)):
@@ -3059,7 +3138,7 @@ if actual != sys.argv[1]:
                     if reason is not None:
                         return ClaimReleaseRefused(reason)
                 if not isinstance(observed.result, offload_folder_record.LeftoversEnded):
-                    return ClaimReleaseRefused("the remote work of the claim has not ended")
+                    return ClaimReleaseRefused(REMOTE_WORK_NOT_ENDED)
             with provider_lock():
                 if isinstance(release_deadline, claim_state.ClaimReleaseDeadline) and release_deadline.remaining() <= 0:
                     return ClaimReleaseRefused(CLAIM_RELEASE_DEADLINE_EXPIRED)

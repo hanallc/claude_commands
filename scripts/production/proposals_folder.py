@@ -6,7 +6,7 @@ from pathlib import Path
 
 
 from scripts.agents.remote import local_machine
-from scripts.production import proposal_issue, record_store, staff, unit_lookup
+from scripts.production import list_records, list_settings, proposal_issue, record_store, staff, unit_lookup
 from scripts.production import showrunner_tree
 from scripts.production.issues import ALL_FIELDS, Issue
 # Callers such as rename read the tag here.
@@ -66,9 +66,6 @@ def proposal_issues(doc: Path, *, sources: list[Path] | None = None,
             raise
         row = None
     owner = row.id if row is not None else staff.StaffId("")
-    roots = record_store.known_folders(record_store.RecordKind.PROPOSAL, owner, document=doc,
-                                       strict=sources is not None)
-
     def wanted(issue: Issue) -> bool:
         return (issue.value("status") == "open" and PROPOSAL_TAG in issue.fields.get("tags", [])
                 and issue.value("record_type") != "question"
@@ -76,6 +73,18 @@ def proposal_issues(doc: Path, *, sources: list[Path] | None = None,
                 and (select is None or select(issue)))
 
     found: list[Issue] = []
+    if list_settings.is_moved(list_settings.Family.PROPOSALS, sources=sources):
+        if sources is not None:
+            sources.append(list_records.folder(staff.list_keeper_id()))
+        for issue, _, path in proposal_issue.proposal_sources():
+            if sources is not None:
+                sources.append(path)
+            if wanted(issue):
+                found.append(issue)
+        return found
+    roots = record_store.known_folders(record_store.RecordKind.PROPOSAL, owner, document=doc,
+                                       strict=sources is not None)
+
     for path in sorted(record_store.stored_paths(roots, sources=sources, strict=sources is not None)):
         fields = record_store.read_header(path, sources=sources, keys=keys | {"status", "tags", "record_type", "production_id"}, select=wanted)
         if fields:

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from scripts.lib import atomic_file, file_lock
-from scripts.production import change_review, change_routing, delivery_state, issues
+from scripts.production import change_review, change_routing, delivery_state, issues, record_store
 
 FOLDER = ".refusal-answer-deliveries"
 REPAIRS = ".refusal-answer-index-repairs"
@@ -271,14 +271,20 @@ class RefusalAnswerIndexMaintenance:
         if discovered and repaired and not stopping() and not scanned.is_file():
             _ = atomic_file.create_text_atomic(scanned, "")
 
-    def maintain(self, *, stopping: Callable[[], bool] = lambda: False) -> None:
-        """Compare file metadata and read only new, changed, or damaged records."""
+    def folder_stamps(self) -> tuple[record_store.FileStamp, ...]:
+        """Stamp the folders of the deliveries, the repair receipts and the index."""
+        return tuple(record_store.file_stamp(folder) for folder in (self.root, self.root / REPAIRS, self.root / FOLDER))
+
+    def maintain(self, *, stopping: Callable[[], bool] = lambda: False) -> bool:
+        """Read only new, changed, or damaged records. Return False while work is left."""
         try:
             if not stopping():
                 self._retry_writes(stopping)
                 self._refresh("discovery", stopping)
+            return not stopping() and complete(self.root, [])
         except OSError as error:
             print(f"review-links refusal answer index maintenance: {error}", file=sys.stderr)
+            return False
 
 
 def complete(root: Path, sources: list[Path]) -> bool:

@@ -22,7 +22,8 @@ class FloorClaimReplyTests(unittest.TestCase):
         limit = floor_claims.DIAGNOSTIC_FIELD_CHARS
         claims = (
             SimpleNamespace(scope=SimpleNamespace(name="hana"), record={
-                "remote_host": "mac", "holder_session": "work\nholder\x1b", "submitting_session": "submitter",
+                "worktree": str(root / "one"), "remote_host": "mac",
+                "holder_session": "work\nholder\x1b", "submitting_session": "submitter",
                 "what": "mac-linux\ttest-affected\x00 " + "w" * limit,
             }),
             SimpleNamespace(scope=SimpleNamespace(name="scripts"), record={
@@ -32,11 +33,14 @@ class FloorClaimReplyTests(unittest.TestCase):
                 "pid": 1, "submitting_session": "ended-holder", "what": "ended tests",
             }),
         )
+        fence = SimpleNamespace(scope=SimpleNamespace(name="hana"), record={
+            "pid": 1, "worktree": str(root / "two"), "holder_session": "second", "what": "lost test",
+        })
         output = io.StringIO()
         mirror = floor_claims.HeldMirror(floor_claims.MirrorIdentity("mac", "mirror"), "mirror\nholder\x1b")
         with (mock.patch.object(mac_test, "state_paths", return_value=mac_test.StatePaths(root)),
               mock.patch.object(mac_test, "read_claims", return_value=claims),
-              mock.patch.object(mac_test, "read_lost_mac_fences", return_value=()),
+              mock.patch.object(mac_test, "read_lost_mac_fences", return_value=(fence,)),
               mock.patch.object(remote_copy_records, "held_remote_mirrors", return_value=(mirror,)),
               mock.patch.object(os, "kill", side_effect=(None, ProcessLookupError)),
               redirect_stdout(output)):
@@ -44,6 +48,12 @@ class FloorClaimReplyTests(unittest.TestCase):
         self.assertEqual(cast(object, json.loads(output.getvalue())), {
             "repositories": ["hana", "scripts"],
             "mirrors": [{"host": "mac", "path": "mirror", "session": "mirror holder"}],
+            "worktrees": [
+                {"path": str(root / "one"), "session": "work holder",
+                 "what": ("mac-linux test-affected " + "w" * limit)[:limit]},
+                {"session": "s" * limit, "what": "gate tests"},
+                {"path": str(root / "two"), "session": "second", "what": "lost test"},
+            ],
             "holders": {
                 "hana": {"session": "work holder", "what": ("mac-linux test-affected " + "w" * limit)[:limit]},
                 "scripts": {"session": "s" * limit, "what": "gate tests"},
@@ -73,9 +83,18 @@ class LocalClaimReadTests(unittest.TestCase):
         def reply(command: list[str], deadline: float) -> object:
             del deadline
             commands.append(command)
-            return {"repositories": [], "mirrors": []}
+            host = "remote" if command[0] == "ssh" else "local"
+            folders = [{"path": str(root / host / "work"), "session": host, "what": "tests"}, {}]
+            return {"repositories": ["hana", host], "mirrors": [], "worktrees": folders}
 
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         with (mock.patch.object(store, "host_name", return_value="mac"),
               mock.patch.object(floor_claims, "claim_reader_reply", side_effect=reply)):
-            _ = floor_claims.read_claims(5)
+            snapshot = floor_claims.read_claims(5)
         self.assertEqual([command[0] for command in commands][1:], ["ssh"])
+        for host in ("local", "remote"):
+            with self.subTest(host=host):
+                self.assertEqual(snapshot.clone_claim(root / "original", root / host),
+                                 floor_claims.RepositoryClaimHolder(host, "tests"))
+        self.assertIsInstance(snapshot.clone_claim(root / "other", root / "other"),
+                              floor_claims.UnknownClaimHolder)

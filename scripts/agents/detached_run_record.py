@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict, TypeGuard, cast
 
@@ -20,8 +21,23 @@ class StopFields(TypedDict, total=False):
     stop_reason: str
     scope_error: str
     hold_stop_requests: list[str]
-    # The on-disk key marks a committed run stop. Older supervisors use the same key.
+    # Older supervisors read only stop_pass_requested. The next commit changes
+    # the write to run_stop_committed after those supervisors exit.
     stop_pass_requested: Literal[True]
+    run_stop_committed: Literal[True]
+
+
+def stop_committed(record: Mapping[str, object]) -> bool:
+    return record.get("stop_pass_requested") is True or record.get("run_stop_committed") is True
+
+
+def clear_committed_stop(record: StopFields) -> None:
+    _ = record.pop("stop_pass_requested", None)
+    _ = record.pop("run_stop_committed", None)
+
+
+def _valid_stop_flags(record: Mapping[str, object]) -> bool:
+    return all(key not in record or record[key] is True for key in ("stop_pass_requested", "run_stop_committed"))
 
 
 class RunRecord(StopFields):
@@ -43,6 +59,8 @@ class RunRecord(StopFields):
     # The command leads its own session, so this group is the command's process group.
     command_group: NotRequired[int]
     command_started: NotRequired[str]
+    command_memory_max: NotRequired[int | Literal["off"]]
+    memory_limit_hit: NotRequired[Literal[True]]
     command_slice: NotRequired[process_stop.RunSliceIdentity]
     stop_notice_id: NotRequired[str]
     completion_after_slice_cleanup: NotRequired[Literal[True]]
@@ -69,6 +87,11 @@ def _is_hold_stop_requests(value: object) -> TypeGuard[list[str]]:
 
 
 def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
+    maximum = raw.get("command_memory_max", 0)
+    if maximum != "off" and (type(maximum) is not int or maximum < 0):
+        return False
+    if "memory_limit_hit" in raw and (raw["memory_limit_hit"] is not True or maximum in (0, "off")):
+        return False
     pane_dispatch = raw.get("pane_dispatch_id")
     match raw:
         case {
@@ -87,12 +110,12 @@ def is_detached_run_record(raw: dict[str, object]) -> TypeGuard[RunRecord]:
                                         "delivery", "ended", "stop_reason", "scope_error", "stop_notice_id"))
                     and ("hold_stop_requests" not in raw or _is_hold_stop_requests(raw["hold_stop_requests"]))
                     and ("pending_hold_stop_requests" not in raw or (
-                        raw.get("stop_pass_requested") is True and "command_slice" in raw
+                        stop_committed(raw) and "command_slice" in raw
                         and _is_hold_stop_requests(raw["pending_hold_stop_requests"])))
                     and ("command_slice" not in raw or process_stop.is_slice_identity(raw["command_slice"]))
+                    and _valid_stop_flags(raw)
                     and all(key not in raw or raw[key] is True
-                            for key in ("stop_pass_requested",
-                                        "slice_cleanup_pending", "slice_leftovers",
+                            for key in ("slice_cleanup_pending", "slice_leftovers",
                                         "completion_after_slice_cleanup"))
                     and ("pane_dispatch_id" not in raw or isinstance(pane_dispatch, str)
                          or (isinstance(pane_dispatch, dict)
@@ -109,14 +132,16 @@ def read_detached_stop_fields(path: Path, run_id: object) -> StopFields:
     requests = saved.get("hold_stop_requests", [])
     if (not isinstance(run_id, str) or saved.get("run_id") != run_id or not isinstance(reason, str)
             or not _is_hold_stop_requests(requests)
-            or ("stop_pass_requested" in saved and saved["stop_pass_requested"] is not True)):
+            or not _valid_stop_flags(saved)):
         raise worker_lifecycle.WorkerStateUnreadable(path, "invalid stop fields")
     fields: StopFields = {"stop_reason": reason}
     if isinstance(error := saved.get("scope_error"), str):
         fields["scope_error"] = error
     if requests:
         fields["hold_stop_requests"] = requests
-    if saved.get("stop_pass_requested") is True:
+    if "run_stop_committed" in saved:
+        fields["run_stop_committed"] = True
+    if "stop_pass_requested" in saved:
         fields["stop_pass_requested"] = True
     return fields
 

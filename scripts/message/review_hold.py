@@ -19,13 +19,13 @@ import sys
 import time as system_time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterator, MutableMapping
-from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
-from itertools import chain
+from itertools import batched, chain
 from pathlib import Path
 from threading import get_ident
 from time import monotonic, sleep, time
@@ -207,6 +207,9 @@ KEY_HEADER = b"{\n\t\n"
 KEY_FOOTER = b"\n}\n"
 LARGE_KEY_FILE = 1024 * 1024
 APPEND_KEY_CHANGES = False
+KEY_RETENTION = timedelta(days=7)
+EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:")
+FINISHED_FIELDS = frozenset(("last", "pending", "once_accepted", "once_confirmed"))
 
 
 def _key_line(key: str, value: object) -> bytes:
@@ -381,61 +384,136 @@ def _append_changes(path: Path, updates: dict[str, object]) -> int:
         return end + len(line)
 
 
-def prepare_message_keys(directory: Path) -> None:
-    """Format a large legacy file outside the lock. Publish only over the same snapshot."""
+def _expired_event(value: object, cutoff: datetime) -> bool:
+    if not isinstance(value, dict):
+        return False
+    record = cast(dict[str, object], value)
+    if not FINISHED_FIELDS.issuperset(record) or ("pending" in record and record["pending"] != {}):
+        return False
+    if record.get("once_accepted", True) is not True or record.get("once_confirmed", True) is not True:
+        return False
+    last = record.get("last")
+    if not isinstance(last, dict) or not last:
+        return False
+    try:
+        for stamp in cast(dict[str, object], last).values():
+            if not isinstance(stamp, str) or datetime.fromisoformat(stamp) >= cutoff:
+                return False
+        return True
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
+def _prune_lines(data: bytes, cutoff: datetime) -> bytes:
+    """Check every line in small groups. Keep the original bytes of retained records."""
+    if not data.endswith(KEY_FOOTER):
+        return data
+    rows = data[len(KEY_HEADER):-len(KEY_FOOTER)].split(b",\n")
+    removed = False
+    for group in batched(range(len(rows)), 256):
+        block = b"{" + b",".join(rows[index] for index in group) + b"}"
+        records = cast(dict[str, object], json.loads(block))
+        for index, (key, value) in zip(group, records.items(), strict=True):
+            if key.startswith(EVENT_PREFIXES) and _expired_event(value, cutoff):
+                rows[index] = b""
+                removed = True
+    if not removed:
+        return data
+    return KEY_HEADER + b",\n".join(filter(None, rows)) + KEY_FOOTER
+
+
+def _prepare_legacy_keys(data: bytes, cutoff: datetime, *, due: bool) -> bytes:
+    decoded = cast(object, json.loads(data))
+    if not isinstance(decoded, dict):
+        return data
+    records = cast(dict[str, object], decoded)
+    count = len(records)
+    if due:
+        for key in tuple(records):
+            if key.startswith(EVENT_PREFIXES) and _expired_event(records[key], cutoff):
+                del records[key]
+    if len(records) == count and len(data) < LARGE_KEY_FILE:
+        return data
+    rows = (_key_line(key, value) for key, value in records.items())
+    return KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
+
+
+def prepare_message_keys(directory: Path, at: datetime) -> None:
+    """Prepare the replacement outside the lock. Replace only the snapshot we read."""
     path = directory / "keys.json"
+    checked = directory / "keys.pruned"
+    stamp = at.timestamp()
     try:
         with path.open("rb") as stream:
             source = os.fstat(stream.fileno())
-            if source.st_size < LARGE_KEY_FILE or stream.read(len(KEY_HEADER)) == KEY_HEADER:
+            header = stream.read(len(KEY_HEADER))
+            try:
+                age = stamp - checked.stat().st_mtime
+                due = age < 0 or age >= 86400
+            except FileNotFoundError:
+                due = True
+            if not due and (header == KEY_HEADER or source.st_size < LARGE_KEY_FILE):
                 return
             _ = stream.seek(0)
-            records = cast(object, json.load(stream))
-        if not isinstance(records, dict):
-            return
-        rows = (_key_line(key, value) for key, value in cast(dict[str, object], records).items())
-        text = KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
-        with prepared_replacement(path, text, mode=source.st_mode & 0o777) as staging:
-            with lock_message_state(directory, timeout=0):
-                current = path.stat()
-                if os.path.samestat(current, source) and current.st_ctime_ns == source.st_ctime_ns:
-                    os.replace(staging, path)
-                    sync_folder(directory)
-    except (OSError, ValueError, RecursionError):
-        # A busy or unreadable file still uses the normal reader and its error policy.
+            data = stream.read()
+        cutoff = at.astimezone(timezone.utc) - KEY_RETENTION
+        try:
+            if header == KEY_HEADER:
+                text = _prune_lines(data, cutoff)
+            else:
+                text = _prepare_legacy_keys(data, cutoff, due=due)
+        except (ValueError, RecursionError):
+            # Leave damaged data for the normal reader to report.
+            text = data
+        replacement = (nullcontext(path) if text is data else
+                       prepared_replacement(path, text, mode=source.st_mode & 0o777))
+        with replacement as staging, lock_message_state(directory, timeout=0):
+            current = path.stat()
+            if not os.path.samestat(current, source) or current.st_ctime_ns != source.st_ctime_ns:
+                return
+            if text is not data:
+                os.replace(staging, path)
+                sync_folder(directory)
+            if due:
+                with checked.open("ab"):
+                    os.utime(checked, (stamp, stamp))
+    except OSError:
+        # A busy lock or a failed check must not prevent delivery.
         return
 
 
 def read_message_keys(directory: Path, *, require_readable: bool = False) -> object:
     path = directory / "keys.json"
     try:
-        for _attempt in range(3):
-            try:
-                stream = path.open("rb")
-            except FileNotFoundError:
-                records: dict[str, object] = {}
-                _apply_changes(records, _read_changes(directory / "keys.changes"))
-                if not path.exists():
-                    return records
-                continue
-            with stream:
-                source = os.fstat(stream.fileno())
-                data = stream.read()
-                changes = _read_changes(directory / "keys.changes")
+        for attempt in range(4):
+            # The lock stops other writers, so the last read can finish.
+            with nullcontext() if attempt < 3 else lock_message_state(directory):
                 try:
-                    current = path.stat()
+                    stream = path.open("rb")
                 except FileNotFoundError:
+                    records: dict[str, object] = {}
+                    _apply_changes(records, _read_changes(directory / "keys.changes"))
+                    if not path.exists():
+                        return records
                     continue
-                if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
-                    continue
-                if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
-                    return MessageKeyRecords(data, changes)
-                decoded = cast(object, json.loads(data))
-                if changes:
-                    if not isinstance(decoded, dict):
-                        raise ValueError(f"Invalid message keys in {path}")
-                    _apply_changes(cast(dict[str, object], decoded), changes)
-                return decoded
+                with stream:
+                    source = os.fstat(stream.fileno())
+                    data = stream.read()
+                    changes = _read_changes(directory / "keys.changes")
+                    try:
+                        current = path.stat()
+                    except FileNotFoundError:
+                        continue
+                    if not os.path.samestat(source, current) or source.st_mtime_ns != current.st_mtime_ns or source.st_size != current.st_size:
+                        continue
+                    if source.st_size >= LARGE_KEY_FILE and data.startswith(KEY_HEADER) and data.endswith(KEY_FOOTER):
+                        return MessageKeyRecords(data, changes)
+                    decoded = cast(object, json.loads(data))
+                    if changes:
+                        if not isinstance(decoded, dict):
+                            raise ValueError(f"Invalid message keys in {path}")
+                        _apply_changes(cast(dict[str, object], decoded), changes)
+                    return decoded
         raise OSError(f"Message keys changed during every read of {path}")
     except (OSError, ValueError):
         if require_readable:
@@ -497,6 +575,15 @@ class KeyChanges[T](MutableMapping[str, T]):
     @override
     def __len__(self) -> int:
         return len(self.records)
+
+
+def scan_records[T](records: MutableMapping[str, T]) -> Generator[tuple[str, T]]:
+    """Read every record without a copy. Get a record by its key before you edit it."""
+    if not isinstance(records, MessageKeyRecords):
+        yield from records.items()
+        return
+    for key in records:
+        yield key, cast(T, records.loaded[key] if key in records.loaded else records.changes[key])
 
 
 class _ReleaseKeyState(TypedDict):
@@ -2446,6 +2533,8 @@ def producer_batch_release_time(key: BatchRecipientKey) -> ProducerReleaseTime |
 
 
 def _scheduled_release_time(state: RecipientBatchState) -> ProducerReleaseTime | NoReservedMessageBatch:
+    if state.ready and state.wait is not BatchWait.DIRECTOR and isinstance(state.timer, ScheduledProducerTimer):
+        return state.timer.release
     release = _release_time(state)
     timer = state.open_timer if isinstance(state.open_timer, ScheduledProducerTimer) else state.timer
     if (state.wait is BatchWait.DIRECTOR and isinstance(release, ProducerReleaseTime)
@@ -2492,6 +2581,8 @@ def keep_producer_message(key: BatchRecipientKey, message: ReviewMessage, *,
         else:
             if urgent or state.reservations:
                 retry = ProducerReleaseTime(message.sent + batch_retry_seconds())
+                if urgent and isinstance(state.timer, ScheduledProducerTimer) and message.sent < state.timer.release.epoch < retry.epoch:
+                    retry = state.timer.release
             elif updated.ready:
                 retry = ProducerReleaseTime(message.sent)
             else:

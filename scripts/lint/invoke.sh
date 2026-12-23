@@ -64,6 +64,11 @@ fi
 if [[ -z "${CARGO_MAKEFLAGS:-}" && -c /dev/steve && -r /dev/steve && -w /dev/steve ]]; then
     export CARGO_MAKEFLAGS="--jobserver-auth=fifo:/dev/steve"
 fi
+# The Cargo wrapper sets MOLD_JOBS=1 for builds in a FIFO pool.
+# Export it here so that doc and clippy --fix keep the limit when they leave the pool.
+if [[ "${CARGO_MAKEFLAGS:-}" == *--jobserver-auth=fifo:* ]]; then
+    export MOLD_JOBS=1
+fi
 
 # The build log (~/.claude/scripts/buildlog): every step run() runs leaves one
 # record — what ran, where, for whom, how long, its exit status, and from the

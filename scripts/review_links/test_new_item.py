@@ -30,6 +30,7 @@ from scripts.production.question_test_support import legacy_question_store
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.agents.remote import local_machine
+from scripts.console_text import check as console_text
 from scripts.console_text.test_support import accepting_console_text, real_review_question
 from scripts.lib import conf, file_lock, main_publish, prompt_ledger, transcripts
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -1410,10 +1411,13 @@ class NewItemServerTests(unittest.TestCase):
             before = {item.id for item in the_list.records(keeper.id)}
             errors = io.StringIO()
             with redirect_stdout(io.StringIO()), redirect_stderr(errors):
-                refused = new_item.main(["task", bob.name, "Check the layout ".ljust(201, "x") + body])
+                refused = new_item.main(["task", bob.name, "Check the layout ".ljust(201, "x") + body + " Read /tmp/proof.txt."])
             self.assertEqual(refused, new_item.Outcome.FAILED, errors.getvalue())
             self.assertIn("The limit is 200.", errors.getvalue())
             self.assertIn("Name the screenshot.", errors.getvalue())
+            self.assertIn("omit-file-path: /tmp/proof.txt", errors.getvalue())
+            self.assertIn("Keep the length limits: --title 200 characters.", errors.getvalue())
+            self.assertEqual(errors.getvalue().count(console_text.FIXED_RULES), 1)
             self.assertEqual({item.id for item in the_list.records(keeper.id)}, before)
             errors = io.StringIO()
             with redirect_stdout(io.StringIO()), redirect_stderr(errors):
@@ -1479,7 +1483,7 @@ class NewItemServerTests(unittest.TestCase):
             send.assert_not_called()
             hold_path = f"{send_hold.HOLD_PATH}/{held['hold']}"
             self.assertEqual(server.held_http("POST", hold_path + "/send")[0], 200)
-            status, _, filed = server.held_http("GET", hold_path)
+            status, _, filed = server.held_result(hold_path)
             self.assertEqual(status, 200, filed)
             number = filed["list_number"]
             item = list_records.load(keeper.id, f"L{number}")

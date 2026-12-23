@@ -1,6 +1,7 @@
 """Test refresh and recovery on the For you page."""
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -9,7 +10,7 @@ import shutil
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from contextlib import closing, redirect_stderr
 from dataclasses import replace
 from datetime import datetime, timedelta
 from errno import EACCES, EAGAIN
@@ -34,9 +35,9 @@ from scripts.production import producer_map, record_store, refused_actions, staf
 from scripts.production.staff_test_support import fixture_runtime_id
 from scripts.review_links import (
     answer_sources, change_page, for_you, for_you_page, item_links, list_page, page_frame, review_submissions,
-    send_hold, staff_names,
+    send_hold, staff_names, unapplied_saves,
 )
-from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters
+from scripts.review_links.for_you_rows import AWS_PRICE_CARD, RebuildRequest, Requesters, requester_chain
 from scripts.review_links.browser_test_support import MarionetteFirefox
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OTHER, OWNER
 from scripts.statusline import rebuild_row
@@ -73,9 +74,9 @@ class ForYouPageTests(unittest.TestCase):
         _ = write_config_fixture(settings / "producer_map.conf",
                                  f"{unit.id}={unit_producer.id}\n{lead.id}={lead_producer.id}\n")
         with patch.dict(os.environ, {"CONF_DIR": str(settings)}):
-            self.assertEqual([entry.id for entry in for_you.requester_chain(unit, members)],
+            self.assertEqual([entry.id for entry in requester_chain(unit, members)],
                              [unit.id, lead.id, unit_producer.id])
-            self.assertEqual([entry.id for entry in for_you.requester_chain(lead, members)],
+            self.assertEqual([entry.id for entry in requester_chain(lead, members)],
                              [lead.id, lead_producer.id])
 
     def test_unavailable_colors_keep_cards_and_names(self) -> None:
@@ -85,7 +86,7 @@ class ForYouPageTests(unittest.TestCase):
         unit = staff.StaffRow(staff.StaffId("owner"), "unit", "Console & Studio", staff.StaffRoot(),
                               current_session=staff.StaffId("owner-session"))
         row = for_you.ForYouRow("action/fixture", "action", "Confirm the layout", "Go", "natedev", "",
-                               unit.id, "The card is ready.", "", "", "open", "manual", "")
+                               unit.id, "The card is ready.", "", "", "open", "manual")
         other = replace(row, key="action/other", title="Check the new link")
         snapshot = for_you.ForYouSnapshot((row, other), (), members=staff.StaffSnapshot((unit,)))
         with (patch.dict(os.environ, {"CONF_DIR": str(settings), "USER_ZONE": "America/New_York"}),
@@ -99,11 +100,11 @@ class ForYouPageTests(unittest.TestCase):
         self.assertIn("<h2>Confirm the layout</h2>", markup)
         self.assertIn("Console &amp; Studio", markup)
         self.assertIn('<p data-for-you-sources hidden>', markup)
-        self.assertNotIn('Unavailable sources · staff colors.', markup)
+        self.assertNotIn('staff colors:', markup)
 
     def test_refusal_cards_link_to_their_source(self) -> None:
         row = for_you.ForYouRow("question/fixture", "action", "How should the unit proceed?", "", "", "",
-                               "fixture", "The permission check refused the action.", "", "", "open", "automatic", "")
+                               "fixture", "The permission check refused the action.", "", "", "open", "automatic")
         for key, href, label in (("question/fixture", "/console/studio.html#item=fixture%2FL1", "Open question"),
                                  ("list-go/fixture/L1/A1", "/console/list.html#item=L1", "Open Go ask")):
             with self.subTest(key=key):
@@ -124,7 +125,7 @@ class ForYouPageTests(unittest.TestCase):
                   "- **Approve the move**. The draft moves to the archive.\n"
                   "- **Keep the draft**. The draft stays in its current folder.")
         row = for_you.ForYouRow("question/fixture", "action", "Build validation is stopped", "", "", "",
-                               "fixture", reason, "", "", "open", "automatic", "")
+                               "fixture", reason, "", "", "open", "automatic")
 
         markup = for_you_page.card(row)
 
@@ -151,7 +152,7 @@ class ForYouPageTests(unittest.TestCase):
                           + "Why the unit ran the command\n\nThe example needs an update.\n\nAnswers\n\n"
                           + "- **Approve**. Write the example.\n- **Keep**. Leave the example as it is.")
                 row = for_you.ForYouRow("question/fixture", "action", "Update the example", "", "", "",
-                                       "fixture", reason, "", "", "open", "automatic", "")
+                                       "fixture", reason, "", "", "open", "automatic")
 
                 markup = for_you_page.card(row)
 
@@ -163,7 +164,7 @@ class ForYouPageTests(unittest.TestCase):
     def test_refusal_does_not_open_a_block_at_an_inline_triple_backtick_span(self) -> None:
         reason = "```example``` remains in the text.\n\nAnswers\n\n```\nKeep the draft.\n```"
         row = for_you.ForYouRow("question/fixture", "action", "Check the example", "", "", "",
-                               "fixture", reason, "", "", "open", "automatic", "")
+                               "fixture", reason, "", "", "open", "automatic")
 
         markup = for_you_page.card(row)
 
@@ -173,7 +174,7 @@ class ForYouPageTests(unittest.TestCase):
 
     def test_each_kind_shows_its_close_line_in_the_facts_after_clear(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "Restore GitHub access", "github-warmup", "mac", "",
-                               "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual", "")
+                               "fixture", "GitHub access expired on the Mac.", "", "", "open", "manual")
         zone = ZoneInfo("America/New_York")
         auto = for_you_page.card(replace(row, created_at="2026-11-19T01:00:00+00:00",
                                         card_kind=for_you.GITHUB_ACCESS_CARD), zone=zone)
@@ -198,7 +199,7 @@ class ForYouPageTests(unittest.TestCase):
 
     def test_wait_time_turns_gold_at_24_hours(self) -> None:
         row = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
-                               "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+                               "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual")
         zone = ZoneInfo("America/New_York")
         boundary = datetime.fromisoformat("2026-11-20T01:00:00+00:00")
         recent = for_you_page.card(row, zone=zone, today=boundary - timedelta(minutes=1))
@@ -212,7 +213,7 @@ class ForYouPageTests(unittest.TestCase):
         _ = write_config_fixture(settings / "console.conf")
         _ = write_config_fixture(settings / "user_zone.conf", "zone=America/New_York\n")
         valid = for_you.ForYouRow("action/valid", "action", "Confirm the layout", "Go", "natedev", "",
-                                 "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual", "")
+                                 "Alice", "The card is ready.", "", "2026-11-19T01:00:00+00:00", "open", "manual")
         for key, created_at, wait in (
             ("action/bad", "invalid", "Not recorded"),
             ("question/bad", "2026-02-30T09:00", "Not recorded"),
@@ -234,7 +235,7 @@ class ForYouPageTests(unittest.TestCase):
     def test_word_row_shows_the_decision_and_only_the_words_to_type(self) -> None:
         row = for_you.ForYouRow("action/fixture", "action", "The image <fix> needs your go",
                                "go: finish <image> & run the checks", "natedev", "/fixture/repo",
-                               "fixture", "This old reason must stay hidden.", "", "", "open", "manual", "",
+                               "fixture", "This old reason must stay hidden.", "", "", "open", "manual",
                                decision=WordDecision("The team can replace <image>.",
                                                      "The team runs the checks & publishes the image.",
                                                      "The <image> change waits."),
@@ -286,11 +287,11 @@ class ForYouStudioTests(ListPageFixture):
         item = self.add("Check the report", number=3184)
         href = page_frame.STUDIO_PAGE_PATH + page_frame.list_item_fragment(MORTY.id, item.number, only_item=True)
         question = for_you.ForYouRow("question/fixture/L3184.md", "action", "Check the report?", "", "", "",
-                                     unit.name, "Check the totals.", "", "", "open", "automatic", "", question_href=href)
+                                     unit.name, "Check the totals.", "", "", "open", "automatic", question_href=href)
         refusal = update_registration.RefusalCard("Check the report.", "Permission denied.", "Bash", "cat report", 0, ())
         action = replace(question, key="action/check", question_href="", item=ActionListItem(item.number))
         target = item_links.ItemLinkTarget(MORTY.id, item.number, item.title, closed=False)
-        ask = list_records.Ask("A1", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
+        ask = list_records.Ask("A2", list_records.AskKind.GO, "Check the report", "Check totals.", unit.id, False, NOW)
         go = list_page.go_request_row(list_page.ListRecord(MORTY.id, item), ask, requesters)
         for kind, row in (
             ("manual", action),
@@ -316,8 +317,11 @@ class ForYouStudioTests(ListPageFixture):
                     self.assertIn("<dt>Then</dt><dd>Workshop continues its work</dd>", facts)
                 self.assertIn(href.replace("&", "&amp;"), card)
         with self.subTest(kind="Go controls"):
-            card = for_you_page.card(go, names=names, requesters=requesters, targets={3184: target},
-                                     go_fields='<input type="hidden" name="ask" value="A1">')
+            def go_card() -> str:
+                return for_you_page.card(go, names=names, requesters=requesters, targets={3184: target},
+                                         go_fields='<input type="hidden" name="ask" value="A2">')
+
+            card = go_card()
             self.assertIn('<span class="stop-pill stop-go">Waiting for your Go</span>', card)
             main, facts = card.split('<dl class="stop-facts">')
             item_text, controls = main.split('<div class="stop-controls">')
@@ -325,6 +329,19 @@ class ForYouStudioTests(ListPageFixture):
             self.assertIn('data-go-box-form="go"', controls)
             self.assertIn('data-go-box-form="no"', controls)
             self.assertIn("<p>Check totals.</p>", item_text)
+            self.assertIn("Ask a question", controls)
+            fields = {"keeper": [str(MORTY.id)], "id": [item.id], "ask": ["A1"], "words": ["Check A & B."]}
+            root = self.root / "reviews"
+            _ = unapplied_saves.keep(root, fields, uuid4().hex, "Go", "", NOW)
+            updated = go_card()
+            self.assertEqual(updated.count("Check A &amp; B."), 1)
+            self.assertLess(updated.index("Check totals."), updated.index("Your Go at"))
+            self.assertLess(updated.index("Check A &amp; B."), updated.index('<div class="stop-controls">'))
+            self.assertTrue(updated.endswith(controls + '<dl class="stop-facts">' + facts))
+            self.assertNotEqual(re.findall('data-card-revision="([^"]+)"', updated),
+                                re.findall('data-card-revision="([^"]+)"', card))
+            unapplied_saves.clear(root, MORTY.id, item.id, "A1")
+            self.assertEqual(go_card(), card)
         with self.subTest(kind="no item"):
             service = replace(action, item=NoActionListItem.ABSENT, card_kind=AWS_PRICE_CARD, requested_by="price-service")
             card = for_you_page.card(service, names=names)
@@ -332,10 +349,10 @@ class ForYouStudioTests(ListPageFixture):
             self.assertIn('<dt>Item</dt><dd class="stop-number">No List item</dd>', card)
             self.assertIn("no List item", chain_of(card))
         with self.subTest(kind="rebuild"):
-            request = RebuildRequest("mac", "", unit.name, "", "", "", unit.id)
+            request = RebuildRequest("mac", "", unit.name, "", "", unit.id)
             other = replace(request, requested_by=MORTY.name, requester_reference=MORTY.id)
             rebuild = for_you.ForYouRow("rebuild/mac", "rebuild", "Rebuild", "rebuild", "mac", "", "", "", "",
-                                       "", "open", "automatic", "", requests=(request, request, other))
+                                       "", "open", "automatic", requests=(request, request, other))
             comparison = replace(rebuild, requests=())
             self.assertIn("Found by the system check", chain_of(for_you_page.card(comparison)))
             card = for_you_page.card(rebuild, names=names, requesters=requesters)
@@ -584,7 +601,7 @@ const card=cards.querySelector('[data-stop-refusal]'), fetchPage=window.fetch.bi
 let release;
 const answer=new Promise(resolve=>release=resolve);
 window.fetch=async(url,options)=>{
- if(typeof url==='string' && url.includes('view=studio-inline')){
+ if(typeof url==='string' && url.startsWith('/console/studio/card?')){
   await answer;
   return new Response('',{status:404});
  }
@@ -633,7 +650,9 @@ function finish(){
         unit, draft = self.refusal_draft()
         _ = update_registration.file_refusal_question(unit, NOW, draft)
         # Keep the automatic refresh outside the probe.
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\npage_refresh_seconds=60\n")
+        # The highest page limit keeps the read of the result open while the delivery runs.
+        _ = write_config_fixture(conf.path("review_links"),
+                                 "undo_seconds=10\npage_refresh_seconds=60\npage_request_timeout_seconds=300\n")
         delivered = self.watch_answer_delivery()
         read_hold = send_hold.Holds.result
 
@@ -641,8 +660,8 @@ function finish(){
                                 wait: float) -> send_hold.HeldResponse | send_hold.HoldState:
             result = read_hold(holds, hold_id, wait=wait)
             if isinstance(result, send_hold.HeldResponse) and result.status == 200:
-                # Start the refresh after the delivery completes.
-                self.assertTrue(delivered.wait(5), "The answer delivery did not complete.")
+                # Start the refresh after the delivery completes. The delivery syncs many files, so a busy disk slows it.
+                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), "The answer delivery did not complete.")
             return result
 
         with (patch.dict(os.environ, {"FOR_YOU_ACTIONS_DIR": str(self.root / "actions"),
@@ -657,21 +676,26 @@ function finish(){
                 browser.wait_for_load(url)
                 wait_for_stop_rows(browser)
                 probe = r"""
-const done=arguments[0], cards=document.querySelector('[data-for-you-cards]');
+const cards=document.querySelector('[data-for-you-cards]');
 const currentCard=()=>cards.querySelector('[data-stop-refusal]');
 const rowsPath=document.querySelector('[data-stops-now]').dataset.stopsPath;
 const status=document.querySelector('[data-for-you-answer-sent]');
 const fetchPage=window.fetch.bind(window);
 const partialToken='fixture-partial-read';
-let held=false,partial=false,kept=false,wordsSaved=false,cardBeforePartial;
+let held=false,partial=false,kept=false,wordsSaved=false,cardBeforePartial,itemLink;
+const studio_url='/console/studio.html#item=keeper%2FL37';
 window.fetch=async(url,options)=>{
  const response=await fetchPage(url,options);
  if(options?.method==='POST' && response.headers.get('X-Send-Hold')==='held') held=true;
  if(typeof url==='string' && url.startsWith('/send-hold/') && response.ok &&
     response.headers.get('X-Send-Hold')!=='pending'){
-  wordsSaved=(await response.clone().json()).words_saved===true;
+  const result=await response.clone().json();
+  wordsSaved=result.words_saved===true;
+  return Response.json({...result,studio_url});
  }
  if(wordsSaved && !partial && url===rowsPath && response.ok){
+  const link=document.querySelector('[data-report-receipt] a');
+  if(link) itemLink=[link.textContent,new URL(link.href).searchParams.get('at.studio')];
   const page=await response.clone().text();
   const card=currentCard();
   if(!partial && card?.hasAttribute('data-refusal-delivery') &&
@@ -692,19 +716,25 @@ const observer=new MutationObserver(()=>{
  }
  if(!status.hidden) finish();
 });
-const timer=setTimeout(finish,19000);
+let showResult;
+const shown=new Promise(resolve=>{showResult=resolve;});
 function finish(){
- clearTimeout(timer);observer.disconnect();
- done({held,partial,kept,wordsSaved,removed:!currentCard(),status:status.hidden ? null : status.textContent});
+ observer.disconnect();
+ showResult({held,partial,kept,wordsSaved,itemLink,removed:!currentCard(),status:status.hidden ? null : status.textContent});
 }
+window.answerResult=()=>{setTimeout(finish,19000);return shown;};
 observer.observe(cards,{attributeFilter:['data-clear-token']});
 observer.observe(status,{attributeFilter:['hidden']});
 currentCard().querySelector('[data-refusal-answer="Keep it"]').click();
 """
-                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
-                                                                {"args": [], "script": probe}))
+                _ = browser.script(probe, [])
+                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS), "The answer delivery did not complete.")
+                # The time limit of the page starts after the delivery.
+                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
+                    "args": [], "script": "window.answerResult().then(arguments[0]);"}))
                 self.assertEqual(result["value"], {
                     "held": True, "partial": True, "kept": True, "wordsSaved": True, "removed": True,
+                    "itemLink": ["37", "/console/studio.html#item=keeper%2FL37"],
                     "status": "Answer sent.",
                 })
         send.assert_called_once()
@@ -764,9 +794,14 @@ function finish(){clearTimeout(timer);observer.disconnect();done(removed());}
 observer.observe(cards,{childList:true,subtree:true});
 document.dispatchEvent(new Event('visibilitychange'));
 """
-                result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
-                                                                {"args": [], "script": after_retry}))
-                self.assertIs(result["value"], True)
+                with (patch.object(ActionStore, "list", side_effect=OSError("Action folder unavailable.")),
+                      redirect_stderr(io.StringIO()) as log):
+                    result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript",
+                                                                    {"args": [], "script": after_retry}))
+                    self.assertIs(result["value"], True)
+                    self.assertIn("Action folder unavailable.", log.getvalue())
+                    self.assertIn("At least one record could not be read.", str(browser.script(
+                        "return document.querySelector('[data-for-you-sources]').textContent;", [])))
         closed = update_registration.read_question_record(question.path, question.owner)
         self.assertEqual(closed.status, "closed")
 
@@ -847,12 +882,34 @@ const [go,no]=['go','no'].map(kind=>row.querySelector('[data-go-box-form="'+kind
 return [location.pathname,new URLSearchParams(location.hash.slice(1)).get('show'),getComputedStyle(row).display,Math.abs(go.top-no.top)<2 && go.right<no.left];
 """, []), [page_frame.STUDIO_PAGE_PATH, "needs-me", "grid", True])
 
+                    if path == page_frame.STUDIO_PAGE_PATH + "#show=needs-me":
+                        fields = {"keeper": [str(MORTY.id)], "id": [item.id], "ask": ["A1"], "words": ["Check first."]}
+                        note = unapplied_saves.keep(self.root / "reviews", fields, uuid4().hex, "Go", "", NOW)
+                        result = cast(dict[str, object], browser.command("WebDriver:ExecuteAsyncScript", {
+                            "args": [note.reply()], "script": """
+const [reply,done]=arguments, original=window.fetch;
+const section=document.querySelector('[data-stops-now]');
+const observer=new MutationObserver(()=>{
+ const note=section.querySelector('.unapplied-save');
+ if(!note) return;
+ observer.disconnect();
+ window.fetch=original;
+ done([note.innerText.includes('Check first.'),!!note.getClientRects().length,
+       section.querySelector('[data-stops-count]').textContent]);
+});
+observer.observe(section,{subtree:true,childList:true});
+window.fetch=(url,options)=>options?.method==='POST' ? Promise.resolve(Response.json(reply)) : original(url,options);
+section.querySelector('[data-go-box-form="go"] button').click();
+"""}))
+                        self.assertEqual(result["value"], [True, True, "1"])
+                        unapplied_saves.clear(self.root / "reviews", MORTY.id, item.id, "A1")
+
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the Studio overlay test.")
     def test_escape_returns_from_the_item_to_the_needs_me_row(self) -> None:
         unit, draft = self.refusal_draft()
         question = update_registration.file_refusal_question(unit, NOW, draft)
         _ = write_config_fixture(conf.path("review_links"), "page_refresh_seconds=5\n")
-        snapshot = for_you.read(self.root / "config/statusline.conf", include_running_revision=False)
+        snapshot = for_you.read(self.root / "config/statusline.conf", include_card_details=False)
         row, = [row for row in snapshot.open_rows if row.is_question_card]
         self.assertTrue(row.question_href)
         delivered = self.watch_answer_delivery()

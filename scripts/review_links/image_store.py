@@ -31,6 +31,8 @@ RECORD = ".review-link-image.json"
 REMOVED = "removed_from_mockups"
 DRAFT_PREFIX = ".review-link-draft-"
 SUFFIXES = frozenset((".png", ".jpg", ".jpeg", ".gif", ".webp"))
+VIDEO_SUFFIXES = frozenset((".mp4", ".webm"))
+VIDEO_RULE = "Use a video only as a single Mockups file with --image."
 IDENTITY = re.compile(r"[0-9a-f]{12}")
 _ANSWERS_PREFIX = ".review-link-image-answers-"
 _PAGE_ANSWERS_PREFIX = ".review-link-image-page-answers-"
@@ -717,6 +719,7 @@ class AnswerInspection:
 class AnswerRetryScan:
     saved_ids: frozenset[str]
     retry_keys: dict[str, tuple[str, ...]]
+    complete: bool
 
 
 @lru_cache(maxsize=2048)
@@ -736,11 +739,13 @@ class AnswerMaintenance:
         for identity in self.inspected.keys() - identities:
             del self.inspected[identity]
         retry_keys: dict[str, tuple[str, ...]] = {}
+        complete = True
         for identity in sorted(identities):
             if stopping():
+                complete = False
                 break
             try:
-                self._inspect(directory, identity)
+                complete = self._inspect(directory, identity) and complete
                 inspection = self.inspected[identity]
                 if isinstance(inspection.retry_keys, tuple):
                     retry_keys[identity] = inspection.retry_keys
@@ -748,9 +753,11 @@ class AnswerMaintenance:
                 continue
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links Mockups answer for {identity}: {error}", file=sys.stderr)
-        return AnswerRetryScan(identities, retry_keys)
+                complete = False
+        return AnswerRetryScan(identities, retry_keys, complete)
 
-    def _inspect(self, directory: Path, identity: str) -> None:
+    def _inspect(self, directory: Path, identity: str) -> bool:
+        """Return False when the page files still need a repair."""
         source = _answers_path(directory, identity)
         revision = _answer_file_revision(source)
         previous = self.inspected.get(identity)
@@ -758,12 +765,12 @@ class AnswerMaintenance:
             del self.inspected[identity]
             previous = None
         if previous is not None and previous.retry_keys is InvalidAnswerRevision.INVALID:
-            return
+            return True
 
         repair_index = not _feedback_index_valid(directory, identity)
         repair_replacement = not _replacement_data_valid(directory, identity, revision)
         if previous is not None and not repair_index and not repair_replacement:
-            return
+            return True
         try:
             saved = read_answers(directory, identity)
         except (ValueError, RecursionError) as error:
@@ -780,6 +787,8 @@ class AnswerMaintenance:
                 self._repair(directory, saved, revision, repair_index, repair_replacement)
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links Mockups index for {identity}: {error}", file=sys.stderr)
+                return False
+        return True
 
     @staticmethod
     def _repair(directory: Path, saved: ImageAnswers, revision: AnswerFileRevision,
@@ -919,7 +928,7 @@ class ImageQuestionStore:
 
 def register_file(image: Path, folder: Path, title: str = "", owner: str = "", subject: str = "",
                   *, look_for: tuple[str, ...] = (), before: Path | None = None, identity: str = "",
-                  private: bool = False, list_item: str | None = None, list_keeper: str | None = None,
+                  private: bool = False, allow_video: bool = False, list_item: str | None = None, list_keeper: str | None = None,
                   sequence: tuple[tuple[Path, str], ...] = (),
                   review_brief: ImageReviewBrief | None = None) -> ImageRecord:
     """Publish one image, a pair or a sequence with one record and one atomic folder rename.
@@ -937,7 +946,10 @@ def register_file(image: Path, folder: Path, title: str = "", owner: str = "", s
     else:
         sources = (("image", image),)
     for _, source in sources:
-        if source.suffix.casefold() not in SUFFIXES:
+        if source.suffix.casefold() in VIDEO_SUFFIXES:
+            if not allow_video or before is not None or sequence:
+                raise ValueError(VIDEO_RULE)
+        elif source.suffix.casefold() not in SUFFIXES:
             raise ValueError(f"{source}: use one of {', '.join(sorted(SUFFIXES))}")
         if not source.is_file():
             raise ValueError(f"{source}: no such image file")

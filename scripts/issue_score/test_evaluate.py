@@ -787,6 +787,23 @@ class CompareTests(ConfiguredTestCase):
         self.assertIn("Ordering pairs: 3", group)
         self.assertIn("Spearman correlation: -0.5000", group)
 
+    def test_a_missing_backlog_score_is_calculated_from_the_current_goal_and_stars(self) -> None:
+        paths = [self.issue("Target A", impact=1), self.issue("Target B", impact=5), self.issue("Target C", impact=3)]
+        for path in paths:
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("backlog_score: 25\n", text)
+            _ = path.write_text(text.replace("backlog_score: 25\n", ""), encoding="utf-8")
+        records = [self.record(path) for path in paths]
+        self.score_answer(records[0], "impact", {"0": 1., "1": 0., "2": 0., "3": 0., "4": 0.})
+        self.score_answer(records[1], "impact", {"0": 0., "1": 0., "2": 0., "3": 0., "4": 1.})
+        _ = self.run_file("missing-scores", records)
+        report = self.compare("missing-scores")
+        group = section(report, "## Group: all (N=3)")
+        self.assertIn("Ordering pairs: 3; missing/invalid current backlog_score or goal: 0.", group)
+        self.assertIn("Spearman correlation: 1.0000", group)
+        # The calculated scores are 17, 29 and 23.
+        self.assertIn("## Group: score ≥ 20 (N=2)", report)
+
     def test_disagreement_list_keeps_the_twenty_largest_gaps_in_descending_order(self) -> None:
         paths = [self.issue(f"Disagreement {number:02}", impact=1) for number in range(25)]
         records = [self.record(path) for path in paths]

@@ -699,8 +699,8 @@ The command uses that folder for `TMPDIR`, `TEMP`, and `TMP`.
 If the write to the admission pipe fails, `start` removes the folder under the lock.
 It releases the lock before it stops the command.
 For Verify, `start` also accepts the script pin before the command can run.
-If the scope fails before admission, the waiter starts the unscoped command once.
-The waiter records the unscoped command's exit. This gives the same result as finish outcome 79 for an older waiter.
+If a limited scope fails before admission, the waiter reports exit 125 and skips the command.
+Only a command without this limit can retry once without a scope.
 `start` starts a shell to handle waiter signals.
 A signal makes the waiter write a note beside the run record.
 The shell starts the stop command, which sends TERM to the command group.
@@ -746,7 +746,17 @@ The owner checks the inbox again after it releases the lock.
 If the retry request fails, the sender restores it or uses the existing timer.
 A repeated finish checks the unread result under the worker lock before it restores a parked pass.
 The finisher combines duplicate wake requests only in the current process.
-A new process checks the queue again. A claimed result keeps its retry deadline.
+A new process checks the queue again.
+Send schedules each source retry within 30 seconds or `director_batch_retry_seconds`, whichever is shorter.
+Send schedules each director handoff retry within 60 seconds.
+Both intervals start when the attempt starts.
+The result claim keeps its deadline across restarts.
+In a mixed mailbox, the `.retry` file keeps the deadline and delay for ordinary messages.
+The timer uses the earliest deadline. Only due rows get a turn.
+If the time limit stops a due row before its turn, Send retries it after 1 second and keeps the other deadlines.
+An unlock or a turn end can start an ordinary retry early.
+Send submits the prompt immediately if the worker status is `WORKING`, `IDLE` or `DONE`.
+Submission does not interrupt the worker or prove that it read the prompt.
 
 The sender records the worker, the result key and the director ID.
 If staff data lacks the parent, the sender checks the original run owner.
@@ -759,7 +769,13 @@ The pause file or batch then owns delivery.
 A queue entry, a worker read or a duty notice cannot confirm director delivery.
 After worker delivery, the worker queue keeps the consumed source until the director accepts it.
 A consumed result cannot open a pane or extend an interrupted reply.
-The sender retries uncertain delivery with a new attempt key. A crash can cause a duplicate.
+Before a retry, the sender checks the director transcript for the previous delivery ID and message body.
+If the relay stops before it saves the receipt, Send rebuilds the receipt from the claim and the saved result.
+It checks even when the key records queue acceptance or the old repeat guard held the result.
+Only the director queue retries a copy that it holds. A crash can cause a duplicate.
+The sender matches the source ID and the director staff ID, even for an older Codex queue.
+The sender removes final newlines before it sends the handoff or checks the body hash.
+Each process uses `Sender native id: unavailable` for the handoff from `send.py`.
 The release worker shares one part of the release interval between the initial receipt and the saved attempt receipts.
 It reserves the rest for delivery.
 The sender checks the session and the result body before it accepts an initial receipt.
@@ -776,32 +792,28 @@ The peer accepts the source role for a worker and requires the handoff role for 
 The peer saves a digest of the recipient, receipt and body after delivery or a durable pause or batch save.
 The peer reports the digest and identifies the type of hold.
 The sender checks this digest before it confirms acceptance.
-If the reply is lost, the peer uses the digest to confirm acceptance without another copy.
+If SSH loses the reply, the original sender keeps the result and uses the same peer receipt.
+The peer checks its queue and its delivery proof before it tries another copy.
+The peer uses the result context to skip the repeat guard for a director handoff.
 An older peer receives a separate delivery attempt. The sender keeps the stop policy and retries unless the peer reports delivery.
 The startup scan checks the worker copy count before it converts a result from the old queue format.
 The notifier checks the queue on each tick. It requests delivery for unfinished results even if a wake request failed.
 For an active pass, the duty reader receives the full message if the director cannot receive it.
-A failed duty request stays pending after director delivery. A duty error cannot stop a director retry.
+Director acceptance cancels a pending duty request. A duty error cannot stop a director retry.
 A result after a stop goes only to the director.
 
-Use these steps on each host that shares a queue during an upgrade.
-
-1. Pause the old hooks, finishers, timers and release workers.
-2. Let all readers and writers finish, including readers that print outside the lock.
-3. Verify that all old processes and their children have exited.
-4. Install the new code at all queue entry points.
-5. Start a fresh release worker with the existing inbox owner lock.
-6. Let the startup scan convert each mailbox under the message lock and schedule pending work.
-7. Resume launches with the new code.
-
-The owner lock alone cannot exclude standalone readers.
-Defer the upgrade if old readers remain.
+You can install the new code while hooks, finishers, timers and release workers run.
+An old program preserves each `run_result_v1` row byte for byte.
+A new program converts and delivers results from the old queue format.
+If an old program still processes a claim during the upgrade, the recipient can receive the result twice.
+The result stays available until delivery.
 After an interruption, repeat the scan with the new code.
 The scan preserves converted rows, claims and unknown records.
-Old readers preserve the bytes of the `run_result_v1` wrapper.
-A release successor inherits the lock and checks deadlines only.
 
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
+After a worker leaves the staff, the result timer also removes each parked result that the director accepted.
+It keeps the result if the staff record is incomplete or the retirement of the worker is open.
+`log.jsonl` gets one `removed` row for each removed result.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
 Restore opens a parked pane when the queue contains a matching result for a finished run.
@@ -820,6 +832,16 @@ The memory test samples the waiter and its descendants. It excludes the workload
 Each sample measures the sum of Pss and swap. The limit is `waiter.memory_limit_kb`.
 The command runs in its own session.
 On natedev, the launcher starts the command scope in `builds-detached-<id>.slice`.
+`command.memory_max_gib` in `config/detached_runs.conf` limits the command scope to 8 GiB with no swap.
+At the limit, the kernel first reclaims memory. If that fails, it stops the whole scope.
+The launcher also limits a direct `systemd-run --scope` wrapper. If systemd refuses the limit, the command cannot start.
+A scope behind another program, such as `nice`, `timeout` or a shell, has no such limit.
+A host without a user manager runs the command without a scope or this limit.
+The test switch `BUILDLOG_SCOPE=0` disables the scope.
+Queue steps use separate scopes in the same slice. The queue controls their memory.
+The launcher exempts its own `verify.sh`, `copies.py run` and `production/hand_made.py` entry points.
+The finisher checks the run slice for memory kills before it removes the slice.
+The result gives the saved limit and directs the caller to `/build:hand_made`.
 The slice name uses the run ID without dashes.
 Each run slice is under `builds-detached.slice`, which is under `builds.slice`.
 The limits and anonymous memory totals of `builds.slice` include the nested scopes.
@@ -835,10 +857,12 @@ The scope launchers use the run slice when the variable is set.
 Transient services keep their usual placement.
 `detached_runs.py start` requires `systemd-run --scope` or `systemd-run --user --scope` when the program is `systemd-run`.
 Other `systemd-run` forms return exit 2.
-With a run slice, the launcher uses the user manager and adds `--slice-inherit` to this scope wrapper.
+The launcher adds `--slice-inherit` unless the wrapper specifies its own slice or already requests inheritance.
+A wrapper with its own `--slice=` gets the limit, but the run slice can miss its memory kill.
+In that case, the result gives the exit status without the memory message.
 The guard skips `env` assignments and the two-word `-u` and `--unset` options.
 If `env` uses another option, the guard refuses the start when a later argument contains `systemd-run`.
-To limit memory, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
+To set a smaller limit, use `systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>`.
 The record saves the command's process group as `command_group`.
 
 1. Wait for the stop lock.
@@ -883,7 +907,7 @@ After a normal command exit, `finish` gives the slice members the stop grace to 
 `finish` stops any processes that remain and reports them as a cleanup in the result.
 A build hold records the run as stopped after the same slice stop confirms the end.
 A run with a saved stop reason reports `STOPPED` and includes the reason.
-The result includes the command's exit status.
+The result gives the exit status unless a memory failure replaces it with the saved limit.
 Exits 76 and 77 also include instructions for the next action.
 A stop ends only the detached run, regardless of who requests it.
 Agents start in the configured agents slice, even when a detached run starts them.
@@ -893,8 +917,8 @@ The sender restores a parked worker through the usual result route.
 The waiter records the exit status of the leader.
 `finish` checks that the stopped group ended before it delivers the result.
 The folder reader finds pending stops by index and verifies their status in the run record.
-The field `stop_pass_requested` records a committed run stop for compatibility with older supervisors.
-The sender ignores the old `self_stop` and `worker_park_confirmed` fields.
+Readers accept `stop_pass_requested` and `run_stop_committed` as names for a committed run stop.
+Writers still use `stop_pass_requested` so older supervisors can read the stop.
 
 ### Separate pass cancellation
 
@@ -944,7 +968,14 @@ The hook records an unreadable archived reply in `turn-end-ignored.jsonl` and co
 A run without a pane pass uses the ordinary result delivery.
 A repeated request to stop a finished run sends no additional signal or result.
 If the supervisor dies, the orphan reaper finishes the record and delivers the result.
-The next start, worker restore, or explicit `detached_runs.py reap` invokes this recovery.
+The next start, worker restore, notifier tick, or explicit `detached_runs.py reap` invokes this recovery.
+The tick job `recover-run-ends` calls `recover_lost_runs` for each open run folder and each staff run folder.
+It reads each run with a `.command-active` marker and a dead waiter.
+If the command ended, it delivers the result through the orphan reaper.
+If the command still runs, it sends one message: the run program died and the result is late.
+The session that owns the run gets this message. For a run of a worker, its director gets it.
+`late_notice` in the run record keeps the message single. A run with a committed stop gets no such message.
+A run with a saved exit status waits `DETACHED_RUN_START_GRACE_SECS`, because its finish step can still run.
 The result carries `Detached run: <run_id>` as its stable marker.
 Before Herdr sends keys to Codex, `foreground_pane_owner` checks which descendants can hold the terminal.
 The function reads the kernel process state and skips each confirmed exited child.

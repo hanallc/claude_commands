@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from contextlib import AbstractContextManager, contextmanager, redirect_stderr
+from contextlib import AbstractContextManager, contextmanager, redirect_stderr, suppress
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import io
 import json
@@ -23,6 +23,7 @@ import unittest
 from unittest import mock
 
 from scripts.lib import process_stop
+from scripts.lib.atomic_file import prepared_replacement, write_text_atomic
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.message import review_hold
 from scripts.production import staff
@@ -592,6 +593,7 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         timer = self.root / f"{unit}.timer"
         service = self.root / f"{unit}.service"
         legacy = "/old/python shutdown.py _recover-director-groups director-fixed"
+        arguments: list[str] = [*legacy.split()[2:]]
         _ = service.write_text(legacy)
         timer.touch()
         service.with_suffix(".running").touch()
@@ -603,14 +605,14 @@ review_hold.release_under_lock(identity, session, sys.stdin.fileno())
         refusal = self.root / "refuse-producer-timer"
         refusal.touch()
         with redirect_stderr(io.StringIO()) as errors:
-            self.assertNotEqual(shutdown.main(legacy.split()[2:]), 0)
+            self.assertNotEqual(shutdown.main(arguments), 0)
         self.assertIn(identity, errors.getvalue())
         self.assertTrue(timer.exists())
         self.assertEqual(service.read_text(), legacy)
         self.assertTrue(review_hold.has_producer_batch(key))
 
         refusal.unlink()
-        self.assertEqual(shutdown.main(legacy.split()[2:]), 0)
+        self.assertEqual(shutdown.main(arguments), 0)
         self.assertFalse(timer.exists())
         callback, = (timer for timer in FakeProducerTimers(self.root).active_callbacks(include_scan=True)
                      if timer.callback == ["_retry-director-groups"])
@@ -819,16 +821,24 @@ class DirectorBatchNoticeSizeTests(unittest.TestCase):
 
 
 class MessageKeyTests(unittest.TestCase):
+    root: Path = Path()
+    at: datetime = datetime(2026, 1, 10, tzinfo=timezone.utc)
+    checked: Path = Path()
+    base: Path = Path()
+    changes: Path = Path()
+    initial: dict[str, object] = {}
+
     @override
     def setUp(self) -> None:
-        self.root: Path = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.base: Path = self.root / "keys.json"
-        self.changes: Path = self.root / "keys.changes"
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.checked = self.root / "keys.pruned"
+        self.base = self.root / "keys.json"
+        self.changes = self.root / "keys.changes"
         _ = self.enterContext(mock.patch.object(review_hold, "APPEND_KEY_CHANGES", True))
         self.limit(512)
-        self.initial: dict[str, object] = {"one": {"last": {"reader": "old"}}, "padding": {"text": "x" * 1024}}
+        self.initial = {"one": {"last": {"reader": "old"}}, "padding": {"text": "x" * 1024}}
         review_hold.write_message_keys(self.root, self.initial)
-        review_hold.prepare_message_keys(self.root)
+        review_hold.prepare_message_keys(self.root, self.at - timedelta(days=1))
 
     def limit(self, size: int) -> None:
         _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", size))
@@ -905,6 +915,22 @@ class MessageKeyTests(unittest.TestCase):
             self.assertEqual(review_hold.read_message_keys(self.root, require_readable=True),
                              {"replacement": {}, "one": {"last": {}}})
 
+    def test_reader_takes_the_lock_when_writers_change_every_read(self) -> None:
+        original = cast(Callable[[Path], dict[str, object]], getattr(review_hold, "_read_changes"))
+        writes: list[int] = []
+
+        def write_before(path: Path) -> dict[str, object]:
+            with suppress(review_hold.MessageStateBusy), review_hold.lock_message_state(self.root, timeout=0):
+                writes.append(len(writes))
+                write_text_atomic(self.base, json.dumps({"write": {"count": len(writes)}}))
+            return original(path)
+
+        for require_readable in (True, False):
+            with self.subTest(require_readable=require_readable), mock.patch.object(review_hold, "_read_changes", write_before):
+                self.assertEqual(review_hold.read_message_keys(self.root, require_readable=require_readable),
+                                 {"write": {"count": len(writes)}})
+        self.assertEqual(len(writes), 6)
+
     def test_partial_tail_and_damaged_line(self) -> None:
         records = self.read()
         records["two"] = {"last": {}}
@@ -932,14 +958,14 @@ class MessageKeyTests(unittest.TestCase):
     def test_old_writer_cannot_restore_a_cleared_acceptance(self) -> None:
         original = {**self.initial, "one": {"last": {}, "once_accepted": True}}
         review_hold.write_message_keys(self.root, original)
-        review_hold.prepare_message_keys(self.root)
+        review_hold.prepare_message_keys(self.root, self.at)
         records = self.read()
         del cast(dict[str, object], records["one"])["once_accepted"]
         review_hold.write_message_keys(self.root, records)
         replacement = self.root / "old-writer"
         _ = replacement.write_text(json.dumps({**original, "other": {"last": {}}}))
         os.replace(replacement, self.base)
-        review_hold.prepare_message_keys(self.root)
+        review_hold.prepare_message_keys(self.root, self.at)
         fresh = self.read()
         self.assertEqual(fresh["one"], {"last": {}})
         self.assertEqual(fresh["other"], {"last": {}})
@@ -1001,6 +1027,155 @@ class MessageKeyTests(unittest.TestCase):
         self.assertEqual(errors.getvalue(), "")
         self.assertFalse(self.changes.exists())
         self.assertEqual(json.loads(self.base.read_bytes()), fresh)
+
+    def test_only_old_finished_events_expire(self) -> None:
+        now = self.at
+        old = (now - timedelta(days=8)).isoformat()
+        recent = (now - timedelta(days=6)).isoformat()
+        finished = {"last": {"reader": old}}
+        rows: dict[str, object] = {
+            "worker-completion:done": finished,
+            "producer-batch:done": {**finished, "once_accepted": True},
+            "detached-run:done": {**finished, "once_confirmed": True},
+            "worker-completion:finished": {**finished, "pending": {}},
+            "producer-batch:finished": {**finished, "once_accepted": True, "pending": {}},
+            "detached-run:finished": {**finished, "once_confirmed": True, "pending": {}},
+            "worker-completion:waiting": {**finished, "pending": {"reader": old}},
+            "producer-batch:resolved": {**finished, "once_accepted": True, "pending": {
+                "reader": {"started": old, "postmaster": {"stage": "resolved", "outcome": "delivered",
+                                                          "entry_id": "sent", "owner_pid": 42, "owner_start": old}},
+            }},
+            "other:done": finished,
+            "worker-completion:empty": {"last": {}},
+            "worker-completion:missing": {"once_accepted": True},
+            "worker-completion:new": {"last": {"first": old, "second": recent}},
+            "worker-completion:broken": {"last": {"first": old, "second": "invalid"}},
+            "worker-completion:local": {"last": {"reader": "2020-01-01T00:00:00"}},
+            "worker-completion:number": {"last": {"reader": 42}},
+            "worker-completion:invalid": "bad record",
+            "worker-completion:flag": {**finished, "once_accepted": "unknown"},
+        }
+        for field in ("pending", "handoffs", "pause_acceptance", "paused_batches", "paused_receipts",
+                      "kept_receipts", "unknown"):
+            rows["producer-batch:" + field] = {**finished, "once_accepted": True, field: []}
+        review_hold.write_message_keys(self.root, rows)
+        review_hold.prepare_message_keys(self.root, self.at)
+        saved = self.read()
+        for key, value in rows.items():
+            with self.subTest(key=key):
+                if key in ("worker-completion:done", "producer-batch:done", "detached-run:done",
+                           "worker-completion:finished", "producer-batch:finished", "detached-run:finished"):
+                    self.assertNotIn(key, saved)
+                else:
+                    self.assertEqual(saved[key], value)
+
+    def test_prune_preserves_a_concurrent_write(self) -> None:
+        key = "worker-completion:late"
+        records = {**self.initial, key: {"last": {"reader": "2000-01-01T00:00:00+00:00"}}}
+        review_hold.write_message_keys(self.root, records)
+        replacement = {**records, key: {"last": {}, "once_accepted": True}}
+
+        @contextmanager
+        def race(path: Path, text: bytes, *, mode: int) -> Generator[Path]:
+            with prepared_replacement(path, text, mode=mode) as staging:
+                review_hold.write_message_keys(self.root, replacement)
+                yield staging
+
+        with review_hold.lock_message_state(self.root):
+            review_hold.prepare_message_keys(self.root, self.at)
+        self.assertEqual(json.loads(self.base.read_bytes()), records)
+        self.assertEqual(self.checked.stat().st_mtime, (self.at - timedelta(days=1)).timestamp())
+        with mock.patch.object(review_hold, "prepared_replacement", race):
+            review_hold.prepare_message_keys(self.root, self.at)
+        self.assertEqual(json.loads(self.base.read_bytes()), replacement)
+        self.assertEqual(self.checked.stat().st_mtime, (self.at - timedelta(days=1)).timestamp())
+
+    def test_prune_keeps_an_append_that_runs_during_the_check(self) -> None:
+        key = "worker-completion:late"
+        expired = {"last": {"reader": "2000-01-01T00:00:00+00:00"}}
+        latest = {"last": {"reader": self.at.isoformat()}}
+        edits: dict[str, object] = {"new": {"last": {}}, key: latest}
+        for name, value in edits.items():
+            with self.subTest(name=name):
+                review_hold.write_message_keys(self.root, {**self.initial, key: expired})
+                review_hold.prepare_message_keys(self.root, self.at - timedelta(days=9500))
+                original = self.base.read_bytes()
+
+                @contextmanager
+                def append(path: Path, text: bytes, *, mode: int) -> Generator[Path]:
+                    with prepared_replacement(path, text, mode=mode) as staging:
+                        records = self.read()
+                        records[name] = value
+                        with review_hold.lock_message_state(self.root):
+                            review_hold.write_message_keys(self.root, records)
+                        self.assertEqual(self.base.read_bytes(), original)
+                        yield staging
+
+                with mock.patch.object(review_hold, "prepared_replacement", append):
+                    review_hold.prepare_message_keys(self.root, self.at)
+                self.assertEqual(json.loads(self.base.read_bytes()), self.initial)
+                self.assertEqual(json.loads(self.changes.read_bytes()), {name: value})
+                self.assertEqual(dict(self.read()), {**self.initial, name: value})
+
+    def test_daily_prune_skips_the_full_decode(self) -> None:
+        _ = self.enterContext(mock.patch.object(review_hold, "APPEND_KEY_CHANGES", False))
+        key = "detached-run:old"
+        records = self.read()
+        records[key] = {"last": {"reader": "2000-01-01T00:00:00+00:00"}}
+        review_hold.write_message_keys(self.root, records)
+        review_hold.prepare_message_keys(self.root, self.at)
+        fresh = self.read()
+        self.assertNotIn(key, fresh)
+        fresh["another"] = {"last": {"reader": "x" * 5000}}
+        review_hold.write_message_keys(self.root, fresh)
+        with mock.patch.object(json, "loads", side_effect=AssertionError("second decode")):
+            review_hold.prepare_message_keys(self.root, self.at)
+        self.assertEqual(dict(self.read()), dict(fresh))
+
+        boundary = {"last": {"reader": (self.at - timedelta(days=7)).isoformat()}}
+        for layout in ("small", "large", "damaged"):
+            with self.subTest(layout=layout):
+                if layout == "small":
+                    review_hold.write_message_keys(self.root, {key: boundary})
+                else:
+                    review_hold.write_message_keys(self.root, {**self.initial, key: boundary})
+                    review_hold.prepare_message_keys(self.root, self.at)
+                    if layout == "damaged":
+                        _ = self.base.write_bytes(self.base.read_bytes().replace(b'"one":', b'"one":!'))
+                saved = self.base.read_bytes()
+                inode = self.base.stat().st_ino
+                future = (self.at + timedelta(days=2)).timestamp()
+                os.utime(self.checked, (future, future))
+                review_hold.prepare_message_keys(self.root, self.at)
+                self.assertEqual(self.checked.stat().st_mtime, self.at.timestamp())
+                self.assertEqual(self.base.stat().st_ino, inode)
+                self.assertEqual(self.base.read_bytes(), saved)
+                with mock.patch.object(json, "loads", side_effect=AssertionError("second decode")):
+                    review_hold.prepare_message_keys(self.root, self.at + timedelta(hours=23))
+                review_hold.prepare_message_keys(self.root, self.at + timedelta(days=1))
+                if layout == "damaged":
+                    self.assertEqual(self.base.read_bytes(), saved)
+                    with self.assertRaises(ValueError):
+                        _ = json.loads(self.base.read_bytes())
+                else:
+                    self.assertNotIn(key, json.loads(self.base.read_bytes()))
+
+    def test_prune_keeps_a_newer_change(self) -> None:
+        key = "worker-completion:retry"
+        expired = {"last": {"reader": "2000-01-01T00:00:00+00:00"}}
+        base = self.read()
+        base[key] = expired
+        with mock.patch.object(review_hold, "APPEND_KEY_CHANGES", False):
+            review_hold.write_message_keys(self.root, base)
+        records = self.read()
+        latest = {"last": {"reader": self.at.isoformat()}}
+        records[key] = latest
+        review_hold.write_message_keys(self.root, records)
+        changes = self.changes.read_bytes()
+        review_hold.prepare_message_keys(self.root, self.at)
+        self.assertNotIn(key, json.loads(self.base.read_bytes()))
+        self.assertEqual(self.changes.read_bytes(), changes)
+        self.assertEqual(self.read()[key], latest)
 
     def test_random_changes_match_a_dictionary(self) -> None:
         rng = random.Random(3153)

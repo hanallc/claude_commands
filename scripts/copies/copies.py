@@ -911,8 +911,18 @@ def register_scratch_clone(path: Path, source: CloneSourceCommit | CloneSource, 
     }, scratch_settings=scratch_settings)
 
 
+def clone_repository(source: Path) -> str:
+    """Use the same upstream name as remove --repo and the mirror registry."""
+    try:
+        name = repository_name(source)
+        _ = repository_scope(SelectedRepository(name))
+        return name
+    except (CopyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        raise CopyError(f"Give --repository because Git cannot identify the repository for {source}.") from error
+
+
 def clone(source: Path, task: str = "", word: str = "hana", now: float | None = None, *,
-          owner: str = "", repository: str = "hana", session: str = "", register_mirror: bool = False,
+          owner: str = "", repository: str = "", session: str = "", register_mirror: bool = False,
           scratch_settings: conf.ConfigRead | UseConfiguredValue = UseConfiguredValue.CURRENT,
 ) -> Path:
     """Create a task-owned clone. Keep partial files owned if Git fails."""
@@ -924,6 +934,8 @@ def clone(source: Path, task: str = "", word: str = "hana", now: float | None = 
     if isinstance(scratch_settings, UseConfiguredValue):
         scratch_settings = conf.read("scratch")
     precheck_copy_owner(checked_owner(owner) if owner else owner)
+    if owner and not repository:
+        repository = clone_repository(source)
     moment = time.time() if now is None else now
     task = scratch.task_or_default(task, moment, scratch_settings=scratch_settings)
     prefix = clone_owner_prefix(checked_owner(owner)) if owner else ""
@@ -3255,8 +3267,8 @@ def remote_copies_command(action: str, mirror: RemoteFolderRegistration, *tail: 
 
 def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path, options: list[str],
                  *, receiver_setup: str = "", protect_fixed_recovery: bool = False,
-                 refusal_key: str = "") -> list[str]:
-    """Refresh a leased mirror through the remote copy owner."""
+                 refusal_key: str = "", added_folder: Path | None = None) -> list[str]:
+    """Refresh a leased mirror through the remote copy owner. An added folder goes to the top of the mirror."""
     from scripts.lib import build_folders
     from scripts.mac_test import floor_claims
 
@@ -3273,7 +3285,8 @@ def remote_rsync(source: Path, mirror: RemoteFolderRegistration, excludes: Path,
     return ["rsync", RSYNC_RECEIVER_WRITE_TIME_FLAGS, "--compress", "--delete", f"--rsync-path={receiver}",
             *(f"--exclude=/{name}" for name in exclusions),
             f"--exclude-from={excludes}", "-e", shlex.join(["ssh", *options]),
-            f"{source}/", f"{mirror.host}:{shlex.quote(mirror.path)}/"]
+            f"{source}/", *([str(added_folder)] if added_folder is not None else []),
+            f"{mirror.host}:{shlex.quote(mirror.path)}/"]
 
 
 def remote_use_command(mirror: RemoteFolderRegistration, command: str, *, clear_fetch: str = "") -> str:
@@ -3351,7 +3364,8 @@ def _mirror_process_uses(roots: Sequence[str], paths: Sequence[tuple[str, int, s
     from scripts.lint import tmp_sweep
 
     prefixes = tuple(os.path.join(root, "") for root in roots)
-    labels = {tmp_sweep.WORKS_IN: "cwd", tmp_sweep.MAPS_FILE: "mapped file", tmp_sweep.WRITES_FILE: "written file"}
+    labels = {tmp_sweep.WORKS_IN: "cwd", tmp_sweep.SEALED_MOUNT: "sealed mount",
+              tmp_sweep.MAPS_FILE: "mapped file", tmp_sweep.WRITES_FILE: "written file"}
     holders: dict[int, set[str]] = {}
     for path, pid, how in paths:
         if pid != os.getpid() and how in labels and (path in roots or path.startswith(prefixes)):
@@ -3867,12 +3881,12 @@ def _read_checked_mirror_record(parent: build_folders.AuthorizedRemovalParent, n
 
 
 def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: dict[str, object],
-                              claims: floor_claims.ClaimSnapshot, exemption: floor_claims.MirrorIdentity) -> None:
+                              claims: floor_claims.ClaimSnapshot, exemption: floor_claims.MirrorIdentity, *,
+                              clone_path: bool) -> None:
     """Use the record from the held directory to identify any claim holder."""
     from scripts.mac_test import floor_claims
 
-    repository = raw.get("repo")
-    if "*" in claims.repositories or not isinstance(repository, str):
+    if "*" in claims.repositories:
         raise MirrorClaimRefused(tree)
     for held in claims.mirrors:
         if held.identity == exemption or held.identity.host != exemption.host:
@@ -3884,12 +3898,21 @@ def _require_unclaimed_mirror(tree: Path, canonical: Path, current: Path, raw: d
             raise MirrorClaimRefused(tree) from error
         if matches:
             raise MirrorClaimRefused(tree, held.session)
-    if repository in claims.repositories:
-        holder = claims.repository_holders.get(repository)
-        if holder is None:
-            check = "mirror root changed" if canonical != current else ""
-            raise MirrorClaimRefused(tree, check=check)
-        raise MirrorClaimRefused(tree, holder.session, what=holder.what, repository_claim=True)
+    if clone_path:
+        holder = claims.clone_claim(canonical, current)
+    else:
+        repository = raw.get("repo")
+        if not isinstance(repository, str):
+            raise MirrorClaimRefused(tree)
+        if repository not in claims.repositories:
+            return
+        holder = claims.repository_holders.get(repository, floor_claims.UnknownClaimHolder())
+    if isinstance(holder, floor_claims.NoMatchingClaim):
+        return
+    if isinstance(holder, floor_claims.UnknownClaimHolder):
+        check = "mirror root changed" if canonical != current else ""
+        raise MirrorClaimRefused(tree, check=check)
+    raise MirrorClaimRefused(tree, holder.session, what=holder.what, repository_claim=True)
 
 
 @contextmanager
@@ -4248,7 +4271,9 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
         location = parent.canonical(tree)
         in_build = (copy_record.is_build_clone(location)
                     or parent.path == copy_record.build_root() and scratch.pending_build_clone(location))
-        if clone_scope is not None and not (in_scratch or in_build or scratch.in_session_folder(parent.canonical(tree))):
+        session_folder = scratch.in_session_folder(location)
+        clone_root = in_scratch or session_folder or in_build
+        if clone_scope is not None and not clone_root:
             raise CopyError(f"{tree}: the clone is outside the scratch and session folders and has no valid build record")
         mode = MirrorRemovalMode.CHECK if args.check else MirrorRemovalMode.REMOVE
         if mode is MirrorRemovalMode.REMOVE:
@@ -4309,9 +4334,12 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
                         except FileNotFoundError as error:
                             raise CopyError(f"{tree}: no mirror marker or removal record") from error
                     current = git_files.directory_path(child.directory)
-            _require_unclaimed_mirror(tree, parent.canonical(tree), current, raw, claims,
-                                      floor_claims.MirrorIdentity(args.host, args.path))
             marker_owner = raw.get("owner")
+            clone_path = (clone_root and args.host == "localhost" and OWNER.fullmatch(args.owner) is not None
+                          and isinstance(marker_owner, str)
+                          and tree.name.startswith((clone_owner_prefix(args.owner), clone_owner_prefix(marker_owner))))
+            _require_unclaimed_mirror(tree, location, current, raw, claims,
+                                      floor_claims.MirrorIdentity(args.host, args.path), clone_path=clone_path)
             repository, session = args.repository, args.session
             if clone_scope is not None:
                 repo_name, session_name = raw.get("repo"), raw.get("session")
@@ -4339,17 +4367,11 @@ def remove_leased_mirror(tree: Path, args: CopyArguments, *, clone_scope: Reposi
                 info = parent.check_entry(tree.name)
                 if owner_source is None or not os.path.samestat(info, owner_source):
                     raise CopyError(f"{tree}: mirror changed after the owner check")
-                location = parent.canonical(tree)
                 with parent.open_child(tree.name, info) as child:
                     task = scratch.read_checked_task_record(child, copy_record.RECORD)
                     freed = mirror_blocks(child)
                 if isinstance(task, copy_record.UnreadableRecord):
                     raise CopyError(task.reason)
-                session_folder = scratch.in_session_folder(location)
-                clone_path = (args.host == "localhost" and OWNER.fullmatch(args.owner) is not None
-                              and (tree.name.startswith(clone_owner_prefix(args.owner))
-                                   or tree.name.startswith(clone_owner_prefix(marker_owner)))
-                              and (in_scratch or session_folder or in_build))
                 task_clone = (isinstance(task, copy_record.Registered)
                               and task.fields.get("test_hana_clone") is True
                               and (in_scratch or (session_folder or in_build) and task.fields.get("clone_path") == str(location)))
@@ -4613,15 +4635,10 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
 def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
     """Read the --replace run ids; each is pid:start, as the submit reply prints it (List 590)."""
     from scripts.build_queue import admission_client
-    from scripts.build_queue.admission_wire import RunIdentity
-
-    runs: list[RunIdentity] = []
-    for value in values:
-        run = admission_client.parse_run_identity(value)
-        if not isinstance(run, RunIdentity):
-            raise CopyError(f"--replace {value} is not a run id; a run id is pid:start, as the submit reply prints it")
-        runs.append(run)
-    return tuple(runs)
+    try:
+        return tuple(admission_client.replacement_run(value) for value in values)
+    except argparse.ArgumentTypeError as error:
+        raise CopyError(str(error)) from error
 
 
 def start_copy_wait(state: CopyRunWait) -> NoReturn:
@@ -4837,7 +4854,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     command = rebase_gate_launcher(command)
     if args.merge_test and not is_test_gate(command):
         raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
-    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
+    run_kind = placement.merge_test_run(os.environ) if args.merge_test else placement.STANDARD_RUN
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
         arguments = program[1]
@@ -4863,7 +4880,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                       and Path(launcher[0]).is_absolute())
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
-        raise CopyError("--replace takes a gate or program run; a verify run takes its place in verify.sh")
+        command = [*command, *(word for value in args.replaces for word in ("--replace", value))]
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
@@ -5006,7 +5023,7 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
         assignments["COPIES_RUN_PID"] = str(os.getpid())
     if args.merge_test and not is_test_gate(command):
         raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
-    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
+    run_kind = placement.merge_test_run(os.environ) if args.merge_test else placement.STANDARD_RUN
     item = resolve_item(args.item, command, merge_source=source, commit="HEAD")
     assignments.update(item_environment(item))
     paths = command_write_paths(source, {**os.environ, **assignments})
@@ -5937,7 +5954,7 @@ def parse_copy_arguments(argv: list[str] | None) -> CopyArguments:
     _ = ends.add_argument("--until", default="")
     _ = clone_command.add_argument("--name", default="hana")
     _ = clone_command.add_argument("--owner", default="")
-    _ = clone_command.add_argument("--repository", default="hana")
+    _ = clone_command.add_argument("--repository", default="")
     _ = clone_command.add_argument("--session", default="")
     run = commands.add_parser("run", help="run a command in a private source copy")
     gate = commands.add_parser("gate-step", help="place a gate in a prepared checkout")
@@ -6046,8 +6063,18 @@ def detach_run(arguments: list[str]) -> int | None:
         return None
     scripts = Path(__file__).resolve().parents[1]
     python = str(scripts / "lib" / "py")
+    label: list[str] = []
+    words = iter(arguments)
+    for word in words:
+        if word == "--":
+            label.extend((word, *words))
+            break
+        if word == "--replace":
+            _ = next(words, None)
+        elif not word.startswith("--replace="):
+            label.append(word)
     status = subprocess.run([python, str(scripts / "agents" / "detached_runs.py"), "start",
-                             "--label", f"copies.py {shlex.join(arguments)}",
+                             "--label", f"copies.py {shlex.join(label)}",
                              "--", python, str(Path(__file__).resolve()), *arguments]).returncode
     if status in DETACH_END_STATUSES:
         return status
@@ -6153,7 +6180,8 @@ def main(argv: list[str] | None = None) -> int:
                 session = os.environ.get("CODEX_THREAD_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID", "")
             if owner:
                 refuse_dead_clones(owner, source)
-            checkout = clone(source, task, args.name, owner=owner, repository=args.repository, session=session,
+            repository = args.repository or clone_repository(source)
+            checkout = clone(source, task, args.name, owner=owner, repository=repository, session=session,
                              register_mirror=bool(args.owner))
             print(checkout)
             return 0

@@ -37,7 +37,9 @@ Loop/verbose only:
    Order. Refuse the checkpoint if an earlier `done` phase still has a Work Order.
    Repair its shrink before the checkpoint.
 3. Formatting is covered by <PhaseChecks/>; do not rerun it here.
-4. Mark the phase `status: done`.
+4. For a sequenced plan, omit `status: done`. The List keeps the item state.
+   The checkpoint, `finish-phase` and the next start do not wait for delivery.
+   For a phased plan, mark the phase `status: done`.
 5. First record a first touch no hook recorded. When the state is still
    `EnrolledAwaitingFirstTouch`, this checks every path of this phase changed
    since `${PHASE_DIR}/phase_baseline` and writes `Active` from the clear
@@ -235,7 +237,8 @@ Loop/verbose only:
 
    `release` takes its snapshot at the invoking checkout's `HEAD`.
    Read back the Pending record after the call if release wrote it.
-   Require exit `0`, envelope status `outstanding`, and release payload status `checkpointed` on the first attempt.
+   Require exit `8` when `output_contract_version` is 7 or higher. An older cargo-berth gives exit `0`.
+   Require envelope status `outstanding` and release payload status `checkpointed` on the first attempt.
    Require the requested reservation ID and a `payload.data.protected_tip` equal to the saved `checkpoint_commit`.
    Require `payload.data.session_mapping_publication`. Report its `unavailable` diagnostic and keep the journalled checkpoint.
 
@@ -247,7 +250,7 @@ Loop/verbose only:
    **Recovery.** A process kill, crash, or power loss can retain the durable
    record after the `Checkpoint` operation was appended but before this workflow
    observed the reply. On a later recovery from that retained record, invoke the
-   same release once. An exit-`0` reply naming the requested reservation with
+   same release once. A reply with exit `0`, `8` or `9` naming the requested reservation with
    payload status `resnapshotted`, `evidence_revalidated`, or `released` instead
    of `checkpointed` requires the lifecycle query below. Do not gate recovery on
    envelope status: `resnapshotted` has `outstanding`, while

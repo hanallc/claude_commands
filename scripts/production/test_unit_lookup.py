@@ -21,7 +21,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 
 
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production import fake_unit_host
 from scripts.production import showrunners
 from scripts.production import unit_lookup
@@ -123,6 +123,12 @@ class UnitLookupTests(unittest.TestCase):
                     with self.assertRaisesRegex(staff.StaffUnreadable, "no native runtime identity"):
                         _ = sources.member(unit_lookup.ObservedUnit("retired"), record)
                 self.assertEqual(unit_lookup.unit_row("retired", record, reference=session_staff.StoredReference(retired.id)), retired)
+
+    def test_fixture_host_ids_leave_every_kernel_process_id_free(self) -> None:
+        fake_unit_host.write(self.environment, [HostedUnit("first", "w1:p1", {}), HostedUnit("second", "w2:p1", {})])
+        hosts = [int(path.name) for path in (self.root / "proc").iterdir() if path.name.isdigit()]
+        self.assertEqual(len(hosts), 4)
+        self.assertGreaterEqual(min(hosts), 4_194_304)
 
     def test_session_labels_under_a_wrapped_parent_are_left_out_without_hiding_other_units(self) -> None:
         historical = unit_membership("wrapped", "historical")
@@ -504,10 +510,10 @@ print(observed.row.id)
         fake_unit_host.write(self.environment, [labeled(name, pane, unit,
             production_name="new" if (self.root / "new-production.md").exists() else "show",
             CODEX_THREAD_ID=row.current_session)])
-        self.process(os.getpid(), 991001, ["claude"], HERDR_PANE_ID=pane,
+        self.process(os.getpid(), fake_unit_host.FIRST_SHELL, ["claude"], HERDR_PANE_ID=pane,
                      CODEX_THREAD_ID=row.current_session)
-        fake_unit_host.pane_foreground(self.environment, name, pane, 991001, os.getpid(), "claude")
-        shell_environment = self.root / "proc/991001/environ"
+        fake_unit_host.pane_foreground(self.environment, name, pane, fake_unit_host.FIRST_SHELL, os.getpid(), "claude")
+        shell_environment = self.root / f"proc/{fake_unit_host.FIRST_SHELL}/environ"
         values = [value for value in shell_environment.read_text().split("\0")
                   if not value.startswith(("CODEX_THREAD_ID=", "CLAUDE_CODE_SESSION_ID="))]
         _ = shell_environment.write_text("\0".join(values))
@@ -522,7 +528,7 @@ print(observed.row.id)
         raw = (self.root / "proc" / str(pid) / "environ").read_bytes().decode().split("\0")
         marks = dict(item.split("=", 1) for item in raw if "=" in item)
         identity = session_id or marks.get("CODEX_THREAD_ID") or fixture_runtime_id("lookup-backend:" + name)
-        path = Path(self.enterContext(short_socket_directory())) / f"{name}-{updated}.sock"
+        path = Path(self.enterContext(shared_socket_directory())) / f"{name}-{updated}.sock"
         held = socket.socket(socket.AF_UNIX)
         held.bind(str(path))
         held.listen(128)
@@ -671,7 +677,7 @@ print(observed.row.id)
 
     def test_a_herdr_unit_joins_its_newest_live_claude_and_deduplicates_processes(self) -> None:
         self.herdr_session()
-        self.process(991001, 991000, ["zsh"], HERDR_PANE_ID="w1:p1",
+        self.process(fake_unit_host.FIRST_SHELL, fake_unit_host.FIRST_SERVER, ["zsh"], HERDR_PANE_ID="w1:p1",
                      CODEX_THREAD_ID=unit_membership("show", "trunk").current_session)
         self.claude("old", "", updated=1)
         self.claude("current", "", updated=2)
@@ -687,7 +693,7 @@ print(observed.row.id)
 
     def test_attach_started_server_joins_live_claude_by_its_listening_socket(self) -> None:
         self.herdr_session(name="writing")
-        server = self.root / "proc/991000"
+        server = self.root / f"proc/{fake_unit_host.FIRST_SERVER}"
         _ = (server / "cmdline").write_bytes(b"herdr\0server\0")
         _ = (server / "environ").write_bytes(b"HERDR_SESSION=writing\0")
         self.claude("writer", "", session_id=unit_membership("show", "trunk").id)
@@ -705,13 +711,13 @@ print(observed.row.id)
         running = [SessionRecord(pid=991099, name="director", sessionId=row.current_session,
                                  procStart="1", updatedAt=1, messagingSocketPath="/fixture.sock", tmux="", formerNames=[])]
         for command, parent, unavailable, retained in (
-            ("zsh", 991001, False, False),
-            ("python3", 991001, False, False),
+            ("zsh", fake_unit_host.FIRST_SHELL, False, False),
+            ("python3", fake_unit_host.FIRST_SHELL, False, False),
         ):
             with self.subTest(command=command, parent=parent, unavailable=unavailable):
-                self.process(991001, 991000, [command], CODEX_THREAD_ID=row.current_session)
+                self.process(fake_unit_host.FIRST_SHELL, fake_unit_host.FIRST_SERVER, [command], CODEX_THREAD_ID=row.current_session)
                 self.process(991099, parent, ["claude"], CODEX_THREAD_ID=row.current_session)
-                processes = [herdr.HerdrProcess(991001, place, {"CODEX_THREAD_ID": row.current_session}, command, ""),
+                processes = [herdr.HerdrProcess(fake_unit_host.FIRST_SHELL, place, {"CODEX_THREAD_ID": row.current_session}, command, ""),
                              herdr.HerdrProcess(991099, place, {}, "claude", "")]
                 with (mock.patch.object(herdr, "herdr_processes", return_value=processes),
                       mock.patch.object(herdr, "live_sessions", return_value=[{"name": "native"}]),
@@ -727,7 +733,7 @@ print(observed.row.id)
                         observed = unit_lookup.observed_session_labels(record=staff.snapshot(), running=running)
                 self.assertEqual([pane.process.pid for pane in observed.labels
                                   if isinstance(pane.process, session_staff.ObservedProcess)],
-                                 [991001, 991099] if retained else [991099])
+                                 [fake_unit_host.FIRST_SHELL, 991099] if retained else [991099])
                 grouped = unit_lookup.group_labeled_sessions(observed)
                 self.assertIsInstance(grouped.units["show"]["trunk"].claude, LiveClaude)
 
@@ -735,12 +741,12 @@ print(observed.row.id)
     def test_empty_pane_ignores_only_holders_proved_outside_the_shell(self) -> None:
         row = unit_membership("show", "trunk")
         place = herdr.HerdrPlace("native", "w1:p1")
-        shell, detached, holder = 991001, 991080, 991081
+        shell, detached, holder = fake_unit_host.FIRST_SHELL, 991080, 991081
         self.hosts({"pane": labeled(place.session, place.pane, row.name,
                                     CLAUDE_CODE_SESSION_ID=row.current_session)})
         group = f"0::/user.slice/app.slice/{pane_reader.server_unit(place.session)}\n"
         proc = self.root / "proc"
-        _ = (proc / "991000/cgroup").write_text(group)
+        _ = (proc / f"{fake_unit_host.FIRST_SERVER}/cgroup").write_text(group)
         self.process(detached, 1, ["python3", "supervise"], HERDR_PANE_ID=place.pane,
                      CLAUDE_CODE_SESSION_ID="detached-candidate")
         _ = (proc / str(detached) / "cgroup").write_text(group)
@@ -774,7 +780,7 @@ print(observed.row.id)
             ("new parent", 1, "0", "34816", True),
         ):
             with self.subTest(case=case):
-                write_stat(shell, 991000, shell_terminal)
+                write_stat(shell, fake_unit_host.FIRST_SERVER, shell_terminal)
                 if parent:
                     self.process(holder, parent, ["claude"], HERDR_PANE_ID=place.pane,
                                  CLAUDE_CODE_SESSION_ID="pane-candidate")
@@ -813,13 +819,13 @@ print(observed.row.id)
         place = herdr.HerdrPlace("native", "w1:p1")
         self.hosts({"pane": labeled(place.session, place.pane, row.name,
                                     CLAUDE_CODE_SESSION_ID=row.current_session)})
-        foreground_test_support.write_argv(pane_reader.proc_root(), 991002, ["sleep", "1"], parent=991001)
+        foreground_test_support.write_argv(pane_reader.proc_root(), 991002, ["sleep", "1"], parent=fake_unit_host.FIRST_SHELL)
         with (mock.patch.object(herdr, "herdr_processes", return_value=[]),
               mock.patch.object(herdr, "live_sessions", return_value=[{"name": place.session}]),
               mock.patch.object(pane_reader.HerdrReader, "listed", return_value=[{
                   "pane_id": place.pane, "agent_session": {"kind": "id", "value": row.current_session}}]),
               mock.patch.object(pane_reader.HerdrReader, "result", return_value={"process_info": {
-                  "shell_pid": 991001, "foreground_process_group_id": 991002,
+                  "shell_pid": fake_unit_host.FIRST_SHELL, "foreground_process_group_id": 991002,
                   "foreground_processes": [{"pid": 991002, "argv": ["sleep", "1"]}],
               }})):
             marked = unit_lookup.observed_session_labels(running=(), probe_address=False)
@@ -831,7 +837,7 @@ print(observed.row.id)
     def test_empty_foreground_list_reports_a_known_descendant(self) -> None:
         row = unit_membership("show", "trunk")
         place = herdr.HerdrPlace("native", "w1:p1")
-        shell, holder = 991001, 991002
+        shell, holder = fake_unit_host.FIRST_SHELL, 991002
         ancestry = herdr.ProcessAncestry({holder: shell})
         processes = [herdr.HerdrProcess(holder, place, {}, "sleep", str(self.root), ancestry)]
         with (mock.patch.object(herdr, "herdr_processes", return_value=processes),
@@ -852,7 +858,7 @@ print(observed.row.id)
         place = herdr.HerdrPlace("native", "w1:p1")
         running = [SessionRecord(pid=991099, name="director", sessionId=row.current_session,
                                  procStart="1", updatedAt=1, messagingSocketPath="/fixture.sock", tmux="", formerNames=[])]
-        self.process(991099, 991000, ["claude"], CLAUDE_CODE_SESSION_ID=row.current_session)
+        self.process(991099, fake_unit_host.FIRST_SERVER, ["claude"], CLAUDE_CODE_SESSION_ID=row.current_session)
         self.process(991200, 991099, ["claude", "--print"], CLAUDE_CODE_SESSION_ID=row.current_session)
         processes = [herdr.HerdrProcess(991099, place, {}, "claude", ""),
                      herdr.HerdrProcess(991200, place, {"CLAUDE_CODE_SESSION_ID": row.current_session}, "claude", "")]
@@ -896,7 +902,7 @@ print(observed.row.id)
 
     def test_live_claude_with_deleted_cwd_joins_its_marked_shell(self) -> None:
         self.herdr_session(name="writing")
-        self.process(991001, 991000, ["zsh"], HERDR_PANE_ID="w1:p1",
+        self.process(fake_unit_host.FIRST_SHELL, fake_unit_host.FIRST_SERVER, ["zsh"], HERDR_PANE_ID="w1:p1",
                      CODEX_THREAD_ID=unit_membership("show", "trunk").current_session)
         claude_cwd = self.root / "proc" / str(os.getpid()) / "cwd"
         claude_cwd.unlink()
@@ -913,7 +919,7 @@ print(observed.row.id)
     def test_a_herdr_unit_without_a_live_record_is_stopped_or_unknown(self) -> None:
         self.hosts({"native": labeled("native", "w1:p1", "trunk")})
         self.assertIsInstance(unit_lookup.every_labeled_session().units.get("show", {})["trunk"].claude, ClaudeUnknown)
-        environment = self.root / "proc/991001/environ"
+        environment = self.root / f"proc/{fake_unit_host.FIRST_SHELL}/environ"
         _ = environment.write_bytes(environment.read_bytes().replace(b"CODEX_THREAD_ID=", b"CLAUDE_CODE_SESSION_ID="))
         self.assertIsInstance(unit_lookup.every_labeled_session().units.get("show", {})["trunk"].claude, ClaudeNotRunning)
         _ = (self.records / "broken.json").write_text("{")
@@ -1044,7 +1050,7 @@ print(observed.row.id)
         record = self.records / "trunk-1.json"
         fields = cast(dict[str, object], json.loads(record.read_text()))
         listening = str(fields["messagingSocketPath"])
-        stale = Path(self.enterContext(short_socket_directory())) / "closed.sock"
+        stale = Path(self.enterContext(shared_socket_directory())) / "closed.sock"
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(stale))
         for path, expected in ((listening, listening), (str(stale), ""), ("", "")):
@@ -1139,7 +1145,7 @@ print(observed.row.id)
                                         workers.UnknownUnitDirector(reason))
 
     def test_claude_address_requires_a_listener_owned_by_the_proved_pid(self) -> None:
-        path = str(Path(self.enterContext(short_socket_directory())) / "listener.sock")
+        path = str(Path(self.enterContext(shared_socket_directory())) / "listener.sock")
         pid = os.getpid()
         started = sessions.process_start(pid)
         assert started is not None
@@ -1169,7 +1175,7 @@ print(observed.row.id)
         self.claude("trunk", "", session_id=row.current_session)
         before = sessions.read_session(self.records / f"{pid}.json")
         assert isinstance(before, dict)
-        stale = str(Path(self.enterContext(short_socket_directory())) / "previous.sock")
+        stale = str(Path(self.enterContext(shared_socket_directory())) / "previous.sock")
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(stale)
             listener.listen()

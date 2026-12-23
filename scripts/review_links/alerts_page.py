@@ -13,12 +13,14 @@ from scripts.alerts import active, registry, switch
 from scripts.disks import disks_page
 from scripts.lib import conf
 from scripts.lib.user_zone import shown_time, user_zone, zone_label
-from scripts.production import duty_alert, staff
+from scripts.message.address import STAFF_PREFIX
+from scripts.production import duty_alert, producer_map, staff
 from scripts.review_links import change_page, console_theme, console_tune, latest_save, page_frame, page_version, setting_controls
 
 PAGE_PATH = f"/{change_page.CONSOLE_FOLDER}/alerts.html"
 # These alerts keep the on/off setting that nate set before the page: (file, key). Every other switch is in alerts.conf.
 OWN_SETTINGS = {18: ("gate", "nightly_result_push")}
+STAFF_ADDRESS = re.compile(re.escape(STAFF_PREFIX) + r"([\w-]+)")
 DETAIL_CLASSES = {"What happened": ' class="happened"', "Notice": ' class="quote"'}
 
 
@@ -127,7 +129,9 @@ def save_switch(number: str, value: str) -> console_tune.Saved | console_tune.Re
                                         why=why, user_words=words)
 
 
-def _route_duty(route: registry.DutyRoute, configs: registry.Configs) -> staff.Duty:
+def _receiver_duty(route: registry.DutyRoute | registry.CodeDuty, configs: registry.Configs) -> staff.Duty:
+    if isinstance(route, registry.CodeDuty):
+        return route.duty
     settings = configs.file(route.file)
     if settings is None:
         raise conf.Unusable(f"Could not read {route.file}.conf.")
@@ -135,31 +139,46 @@ def _route_duty(route: registry.DutyRoute, configs: registry.Configs) -> staff.D
 
 
 def move_receiver(number: str, expected_duty: str, recipient: str) -> staff.DutyMove:
-    """Move the alert's current duty through the staff authority."""
+    """Move one current duty of the alert through the staff authority."""
     alert = next((alert for alert in registry.alerts() if str(alert.number) == number), None)
-    if alert is None or not isinstance(alert.goes_to, registry.DutyRoute):
+    routes = ([part for part in alert.receivers if isinstance(part, (registry.DutyRoute, registry.CodeDuty))]
+              if alert is not None else [])
+    if not routes:
         raise staff.StaffRefused("This alert has no receiver duty.")
-    duty = _route_duty(alert.goes_to, registry.Configs())
-    if duty != expected_duty:
+    configs = registry.Configs()
+    duty = next((duty for route in routes if (duty := _receiver_duty(route, configs)) == expected_duty), None)
+    if duty is None:
         raise staff.StaffRefused("The alert duty changed. Open the receiver control again.")
     return staff.move_duty(duty, recipient)
 
 
+def _duty_producer(duty: staff.Duty, record: staff.StaffSnapshot) -> str:
+    holder = staff.duty_holder(record, duty)
+    if isinstance(holder, staff.NoDutyHolder):
+        raise ValueError(f"No agent holds the duty {duty}.")
+    mapped = producer_map.producer_for(holder.id, record)
+    if not isinstance(mapped, producer_map.MappedProducer):
+        raise ValueError(f"The producer of {holder.name} is unknown.")
+    return record.page_name(mapped.producer.id)
+
+
 def _receiver(
-    alert: registry.Alert, configs: registry.Configs, record: staff.StaffSnapshot | ReceiverUnavailable,
+    number: int, part: registry.Receiver, configs: registry.Configs, record: staff.StaffSnapshot | ReceiverUnavailable,
 ) -> str | DutyReceiver | DutyWithoutReceiver | ReceiverUnavailable:
-    if not isinstance(alert.goes_to, registry.DutyRoute):
-        return registry.row_text(alert.goes_to, configs)
+    if isinstance(part, str):
+        return part
     if isinstance(record, ReceiverUnavailable):
         return record
     try:
-        duty = _route_duty(alert.goes_to, configs)
+        if isinstance(part, registry.DutyProducer):
+            return _duty_producer(part.duty, record)
+        duty = _receiver_duty(part, configs)
         try:
             recipient = duty_alert.recipient(duty, record)
         except duty_alert.FallbackUnavailable:
             return DutyWithoutReceiver(duty)
     except (KeyError, OSError, ValueError, staff.StaffRefused) as error:
-        print(f"alerts receiver {alert.number}: {error}", file=sys.stderr)
+        print(f"alerts receiver {number}: {error}", file=sys.stderr)
         return ReceiverUnavailable()
     return DutyReceiver(duty, recipient, record.page_name(recipient.staff_id))
 
@@ -167,10 +186,11 @@ def _receiver(
 def _receiver_html(
     number: int, receiver: str | DutyReceiver | DutyWithoutReceiver | ReceiverUnavailable,
 ) -> tuple[str, str]:
+    """The name to sort by and the markup of one receiver."""
     if isinstance(receiver, str):
-        return receiver, html.escape(receiver)
+        return receiver, f"<span data-receiver-name>{html.escape(receiver)}</span>"
     if isinstance(receiver, ReceiverUnavailable):
-        return "Receiver unavailable", '<span class="receiver-empty">Receiver unavailable</span>'
+        return "Receiver unavailable", '<span class="receiver-empty" data-receiver-name>Receiver unavailable</span>'
     missing = ""
     if isinstance(receiver, DutyWithoutReceiver):
         name = "No duty holder"
@@ -184,13 +204,26 @@ def _receiver_html(
         if not holder:
             missing = '<span class="receiver-empty" data-no-holder>No duty holder</span>'
     tip = f"{name} holds the duty {receiver.duty}" if holder else f"No agent holds the duty {receiver.duty}"
-    notice = f'alert-receiver-failure-{number}'
+    notice = f'alert-receiver-failure-{number}-{receiver.duty}'
     button = (f'<button type="button" class="receiver-control" data-receiver="{number}" data-duty="{receiver.duty}"'
               f' data-holder="{holder}" data-current="{current}" data-receiver-tip="{html.escape(tip)}"'
               ' aria-haspopup="dialog" aria-expanded="false" aria-controls="alert-receiver-menu"'
               f' aria-describedby="alert-receiver-tip {notice}">'
               f'<span data-receiver-name{label_style}>{html.escape(name)}</span>{RECEIVER_CHEVRON}</button>')
     return name, button + missing + page_frame.action_failure(notice)
+
+
+def _receivers_html(alert: registry.Alert, configs: registry.Configs,
+                    record: staff.StaffSnapshot | ReceiverUnavailable) -> tuple[str, str]:
+    """The sort text and the markup of the Goes to cell, with one line for each receiver."""
+    names: list[str] = []
+    lines: list[str] = []
+    for part in alert.receivers:
+        name, markup = _receiver_html(alert.number, _receiver(alert.number, part, configs, record))
+        before = "" if isinstance(part, str) else html.escape(part.before)
+        names.append(name)
+        lines.append(f'<div class="receiver-line">{before}{markup}</div>')
+    return " · ".join(names), "".join(lines)
 
 
 def _receiver_menu(record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
@@ -219,7 +252,16 @@ def _since(moment: float) -> str:
     return f"{shown_time(when)} {zone_label(when)}"
 
 
-def detail(row: Row) -> str:
+def _shown_text(text: str, record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
+    """Show each staff address as the present name, and each time mark in the zone of the user."""
+    def name(address: re.Match[str]) -> str:
+        return staff.NAME_UNAVAILABLE if isinstance(record, ReceiverUnavailable) else record.page_name(address[1])
+
+    text = STAFF_ADDRESS.sub(name, text)
+    return active.TIME_MARK.sub(lambda mark: _since(float(mark[1])), text)
+
+
+def detail(row: Row, record: staff.StaffSnapshot | ReceiverUnavailable) -> str:
     alert = row.alert
     found = row.opened
     if found is None:
@@ -228,7 +270,7 @@ def detail(row: Row) -> str:
              ("Notice", found.notice), ("Sent to", found.sent_to), ("Clears when", found.clears))
     cells: list[str] = []
     for name, value in items:
-        text = html.escape(value or "—")
+        text = html.escape(_shown_text(value, record) or "—")
         if name == "Action" and alert.number == registry.DISKS_REPORT_ALERT:
             try:
                 url = disks_page.repair_url()
@@ -266,16 +308,17 @@ def row_html(row: Row, configs: registry.Configs, record: staff.StaffSnapshot | 
                f'{CHEVRON}{name}</button>') if opens else f'<span class="opener"><i class="pad"></i>{name}</span>')
     program = html.escape(alert.program).replace("/", "/<wbr>")
     starts = registry.row_text(alert.starts, configs)
-    goes_to, receiver = _receiver_html(alert.number, _receiver(alert, configs, record))
+    goes_to, receiver = _receivers_html(alert, configs, record)
+    clears = registry.row_text(alert.clears, configs)
     sort = {"num": str(alert.number), "name": alert.name, "start": starts,
-            "value": row.threshold, "to": goes_to, "rep": row.repeats, "clear": alert.clears, "prog": alert.program}
+            "value": row.threshold, "to": goes_to, "rep": row.repeats, "clear": clears, "prog": alert.program}
     keys = "".join(f' data-sort-{key}="{html.escape(value.casefold(), quote=True)}"' for key, value in sort.items())
     return ((f'<tr id="alert-{alert.number}" data-state="{row.state.value}"{keys}>'
             f'<td class="dotcell"><i class="dot {row.state.value}"></i></td><td class="num">{alert.number}</td>'
             f'<td class="name">{opener}</td><td>{html.escape(starts)}</td>'
             f'<td class="value">{_value(row)}</td><td>{receiver}</td>'
-            f'<td>{html.escape(row.repeats)}</td><td>{html.escape(alert.clears)}</td>'
-             f'<td class="program">{program}</td><td class="toggle">{_switch(row)}</td></tr>') + detail(row))
+            f'<td>{html.escape(row.repeats)}</td><td>{html.escape(clears)}</td>'
+             f'<td class="program">{program}</td><td class="toggle">{_switch(row)}</td></tr>') + detail(row, record))
 
 
 def slug(title: str) -> str:
@@ -426,6 +469,7 @@ col.c-rep{width:9%}col.c-clear{width:11%}col.c-prog{width:18%}col.c-on{width:7%}
 .receiver-control span{border-bottom:1px dotted var(--ink-3);text-align:start;min-width:0}
 .receiver-control svg{width:13px;height:13px;flex:none;color:var(--ink-3)}
 .receiver-control:hover,.receiver-control[aria-expanded=true]{background:var(--hover)}
+.receiver-line+.receiver-line{margin-top:6px}
 .receiver-empty{color:var(--ink-3)}
 [data-no-holder]{display:inline-block;margin-inline-start:6px}
 .receiver-control ~ .action-failure{margin:4px 0 0}
@@ -531,6 +575,10 @@ function toggleReceiver(button){
  }
  menu.hidden=false;filterReceivers();showReceiverTip(button);search.focus({preventScroll:true});
 }
+// The server sorts the Goes to column by the same text.
+function sortReceivers(row){
+ row.dataset.sortTo=[...row.querySelectorAll('[data-receiver-name]')].map(label=>label.textContent).join(' · ').toLowerCase();
+}
 function updateReceivers(duty,recipient,name){
  for(const button of content.querySelectorAll('[data-receiver]')){
   if(button.dataset.duty!==duty) continue;
@@ -540,7 +588,7 @@ function updateReceivers(duty,recipient,name){
   const label=button.querySelector('[data-receiver-name]');
   label.textContent=name;label.classList.remove('receiver-empty');
   button.parentElement.querySelector('[data-no-holder]')?.remove();
-  button.closest('tr').dataset.sortTo=name.toLowerCase();
+  sortReceivers(button.closest('tr'));
  }
  hideReceiverTip();apply();
 }
@@ -560,10 +608,10 @@ function receiverCells(duty){
  const cells=[...content.querySelectorAll('[data-receiver]')].filter(button=>button.dataset.duty===duty).map(button=>{
   const label=button.querySelector('[data-receiver-name]'),row=button.closest('tr');
   const empty=button.parentElement.querySelector('[data-no-holder]');
-  const {holder,current,receiverTip}=button.dataset,text=label.textContent,style=label.className,sortTo=row.dataset.sortTo;
+  const {holder,current,receiverTip}=button.dataset,text=label.textContent,style=label.className;
   return ()=>{
    Object.assign(button.dataset,{holder,current,receiverTip});
-   label.textContent=text;label.className=style;row.dataset.sortTo=sortTo;
+   label.textContent=text;label.className=style;sortReceivers(row);
    if(empty && !empty.isConnected) button.after(empty);
   };
  });
@@ -659,7 +707,7 @@ function bind(){
   const recipient=choice.dataset.recipient;
   closeReceiver(true);
   if(recipient===holder) return;
-  const failure=document.getElementById('alert-receiver-failure-'+alert);
+  const failure=document.getElementById('alert-receiver-failure-'+alert+'-'+duty);
   if(!receivers.has(duty)){
    const entry={failure};
    entry.choose=pageLatestSave({
@@ -696,13 +744,13 @@ async function refresh(supersede=false,current=()=>true,pauseForTyping=()=>{}){
   if(!opened) remember();
   const top=scrollY,focus=document.activeElement;
   const place=focus?.dataset.open || focus?.dataset.filter || focus?.dataset.receiver || focus?.closest?.('th')?.dataset.sort || '';
-  const onReceiver=focus?.hasAttribute('data-receiver');
+  const duty=focus?.dataset.duty;
   hideReceiverTip();
   for(const notice of content.querySelectorAll('.action-failure:not([hidden])')){
    fresh.querySelector('#'+notice.id)?.replaceWith(notice);
   }
   content.replaceWith(fresh);content=fresh;bind();apply();
-  if(place) content.querySelector(onReceiver ? `[data-receiver="${place}"]` :
+  if(place) content.querySelector(duty ? `[data-receiver="${place}"][data-duty="${duty}"]` :
    `[data-open="${place}"],[data-filter="${place}"],th[data-sort="${place}"] .sort`)?.focus({preventScroll:true});
   scrollTo({top,behavior:'instant'});return pageRefreshFacts(page);
  }finally{if(request===generation) active=false;}

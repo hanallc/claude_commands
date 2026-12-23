@@ -30,7 +30,7 @@ from scripts.production import (
 from scripts.review_links import (
     console_paths, list_question_delivery, question_answers, console, list_page, page_frame, staff_names,
     studio_page, change_page, question_record, studio_cache, review_actions, review_items,
-    review_page,
+    review_page, send_hold,
 )
 from scripts.agents.remote import local_machine
 from scripts.herdr.place import HerdrPlace
@@ -676,7 +676,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
                     self.assertIn(card, detail)
                     positions.append(detail.index(card))
                 self.assertEqual(positions, sorted(positions))
-        with patch.object(review_items, "read", return_value=[
+        with patch.object(review_page, "read_requested_list_reviews", return_value=[
                 replace(review, state=review_items.ReviewState.DONE) for review in reviews]) as read:
             refreshed = self.render_card_fixture(root).decode()
         read.assert_called_once()
@@ -706,7 +706,7 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             review_items.ReviewTimes(NOW, NOW), (), (), source)
         _ = the_list.link(MORTY.id, item.id, (ready.key,), source="morty")
         parked = the_list.park(MORTY.id, item.id, list_records.ParkUntilDelivered.DELIVERED, source="nate")
-        with (patch.object(review_items, "read", return_value=[ready]) as read,
+        with (patch.object(review_page, "read_requested_list_reviews", return_value=[ready]) as read,
               patch.object(the_list, "_save", side_effect=OSError("The store is read-only.")) as save):
             before = self.render_card_fixture(root, include_counts=False).decode()
             self.assertIn("Parked until delivered", before)
@@ -718,7 +718,8 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
 
     def test_unlinked_rows_do_not_read_the_review_stores(self) -> None:
         _ = self.add("Work without reviews")
-        with patch.object(review_items, "read", side_effect=AssertionError("No review read is needed")) as read:
+        with patch.object(review_page, "read_requested_list_reviews",
+                          side_effect=AssertionError("No review read is needed")) as read:
             body = self.render_card_fixture(self.root / "reviews").decode()
         read.assert_not_called()
         self.assertIn('<strong>Work without reviews</strong>', body)
@@ -740,8 +741,9 @@ check(sortKey()==='paused' && pills()==='Paused' && order()==='2',
             with self.subTest(key=review.key):
                 item = self.add("Review " + review.key)
                 _ = the_list.link(MORTY.id, item.id, (review.key,), source="morty")
-                with patch.object(review_items, "read", return_value=[ready, done, proposal, efficiency]) as read, patch.object(
-                        list_page, "counts_strip", return_value=""):
+                with (patch.object(review_page, "read_requested_list_reviews",
+                                   return_value=[ready, done, proposal, efficiency]) as read,
+                      patch.object(list_page, "counts_strip", return_value="")):
                     body = self.render_card_fixture(self.root / "reviews").decode()
                 read.assert_called_once()
                 row = body.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split('</tbody>', 1)[0]
@@ -1245,16 +1247,16 @@ document.body.append(result);
                 deliver_on_open_page(entry, 6)
                 notice = "document.getElementById('delivered-seen-failure')"
                 self.studio_wait(f"!!{mark}")
-                seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
-                original = seen.read_bytes()
-                seen.unlink()
-                seen.mkdir()
-                try:
-                    self.studio_click(button)
-                    self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('Not saved.') && !{notice}.hidden")
-                finally:
-                    seen.rmdir()
-                    _ = seen.write_bytes(original)
+                _ = self.studio_evaluate(r"""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ window.fetch=async (path,options)=>{
+  if(options?.method!=='POST' || !String(path).includes('delivered-seen=1')) return fetchPage(path,options);
+  window.fetch=fetchPage;
+  return Response.json({reason:'The server refused the save.'},{status:403});
+ };
+})()""")
+                self.studio_click(button)
+                self.studio_wait(f"!!{mark} && {notice}?.textContent.includes('Not saved.') && !{notice}.hidden")
                 if omit_record:
                     path = list_records.folder(MORTY.id) / f"{entry.id}.md"
                     record = path.read_bytes()
@@ -1278,10 +1280,10 @@ document.body.append(result);
  const fetchPage=window.fetch.bind(window);
  window.fetch=async (path,options)=>{
   if(options?.method!=='POST' || !String(path).includes('delivered-seen=1')) return fetchPage(path,options);
-  window.fetch=fetchPage;
-  window.completeDeliveredSave=async()=>(
-   await fetchPage(path,{...options,signal:undefined})
-  ).ok;
+  window.completeDeliveredSave=async()=>{
+   window.fetch=fetchPage;
+   return (await fetchPage(path,{...options,signal:undefined})).ok;
+  };
   throw new DOMException('The save timed out.','TimeoutError');
  };
 })()""")
@@ -1291,12 +1293,45 @@ document.body.append(result);
                 _ = self.studio_evaluate("document.dispatchEvent(new Event('visibilitychange'))")
                 self.studio_wait(f"!{mark} && {notice}.hidden && !{notice}.textContent")
 
+            def recover_stored_save(entry: list_records.ListItem) -> None:
+                deliver_on_open_page(entry, 8)
+                notice = "document.getElementById('delivered-seen-failure')"
+                self.studio_wait(f"!!{mark}")
+                _ = self.studio_evaluate(r"""(()=>{
+ const fetchPage=window.fetch.bind(window);
+ window.deliveryPosts=0;
+ window.fetch=async (path,options)=>{
+  if(options?.method==='POST' && String(path).includes('delivered-seen=1')) deliveryPosts++;
+  const response=await fetchPage(path,options);
+  if(response.headers.get('X-Send-Hold')==='pending') window.deliveryPending=response.url;
+  if(response.url===window.deliveryPending && response.status===200) window.deliverySaved=true;
+  return response;
+ };
+})()""")
+                seen = change_page.console_folder(self.root / "reviews") / console.SEEN_NAME
+                original = seen.read_bytes()
+                seen.unlink()
+                seen.mkdir()
+                try:
+                    with patch.object(send_hold, "result_wait", return_value=0.1):
+                        self.studio_click(button)
+                        self.studio_wait("window.deliveryPending")
+                        self.assertTrue(self.studio_evaluate(f"(!{mark} || {mark}.hidden) && {notice}.hidden"))
+                finally:
+                    seen.rmdir()
+                    _ = seen.write_bytes(original)
+                self.studio_wait(f"window.deliverySaved && !{mark} && {notice}.hidden && !{notice}.textContent")
+                self.assertEqual(self.studio_evaluate("window.deliveryPosts"), 1)
+                self.assertIn(list_page.ListRecord(MORTY.id, list_records.load(MORTY.id, entry.id)).delivery_key,
+                              list_page.delivered_seen(self.root / "reviews"))
+
             repairs: tuple[tuple[str, Callable[[list_records.ListItem], None]], ...] = (
                 ("click during a save", click_during_save),
                 ("click the New icon", click_the_icon),
                 ("retry a refused save", retry_refused_save),
                 ("refresh after a timed-out save succeeds", refresh_after_late_save),
                 ("retry after a refresh omits the delivery", lambda entry: retry_refused_save(entry, omit_record=True)),
+                ("recover a stored save after a disk failure", recover_stored_save),
             )
             for action, check in repairs:
                 with self.subTest(action=action):
@@ -1913,6 +1948,84 @@ window.fetch=async url=>{
 </script>'''
         self.browser_actions(markup, setup, probe, reduced_motion=True)
 
+    @staticmethod
+    def linked_review_update(item: list_records.ListItem, label: str) -> str:
+        """Render the answer of a linked Review read for one item."""
+        return (f'<template data-list-review-key="{MORTY.id}/{item.id}"'
+                + f' data-list-review-version="{list_page.review_version(item)}">'
+                + f'<span data-list-review-summary>{label}</span></template>')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_rows_that_come_during_a_read_take_its_answer(self) -> None:
+        def add_linked(number: int) -> list_records.ListItem:
+            item = self.add(f"Show linked item {number}")
+            return the_list.link(MORTY.id, item.id, (f"sdlc/C{number}",), source="morty")
+
+        def render() -> str:
+            return self.render_card_fixture(self.root / "reviews", defer_counts=True,
+                                            review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
+
+        def answer(*items: list_records.ListItem) -> str:
+            return complete_studio_detail("".join(self.linked_review_update(item, f"Status {item.number}") for item in items))
+
+        first = add_linked(1)
+        markup = render()
+        same, absent = add_linked(2), add_linked(3)
+        before = add_linked(4)
+        changed = the_list.link(MORTY.id, before.id, ("sdlc/C40",), source="morty")
+        self.assertNotEqual(list_page.review_version(before), list_page.review_version(changed))
+        saved = add_linked(5)
+        later = complete_studio_detail(self.linked_review_update(first, "New status")
+                                       + self.linked_review_update(absent, "Status 3")
+                                       + self.linked_review_update(saved, "Status 5"))
+        answers = [answer(first, same, before), answer(absent, changed, saved), later]
+        setup = """<script>
+const reads=[];
+window.fetch=url=>String(url).includes('?counts=') ?
+ new Promise(resolve=>reads.push(markup=>resolve({headers:new Headers(),ok:true,text:async()=>markup}))) :
+ new Promise(()=>{});
+</script>"""
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+ const status=number=>row(number).querySelector('[data-list-review-summary]').textContent;
+ const waits=number=>status(number)==='Checking linked reviews…' && row(number).hasAttribute('data-list-review-version');
+ const done=number=>status(number)==='Status '+number && !row(number).hasAttribute('data-list-review-version');
+ const later=new DOMParser().parseFromString(FULL_PAGE,'text/html');
+ const arrive=number=>row(1).after(later.querySelector('[data-list-item][data-number="'+number+'"]'));
+ const answer=async markup=>{
+  reads.at(-1)(markup);
+  for(let turn=0;turn<10;turn++) await new Promise(resolve=>setTimeout(resolve,0));
+ };
+ try{
+  check(reads.length===1,'The first read starts with one row.');
+  arrive(2);arrive(3);arrive(4);
+  await answer(ANSWERS[0]);
+  check(done(1) && done(2),'A row that comes during the read takes its answer.');
+  check(waits(3),'A row that the answer does not have waits.');
+  check(waits(4),'A row with a different version waits.');
+  check(reads.length===2,'The waiting rows start the next read.');
+  arrive(5);
+  document.dispatchEvent(new Event('review-item-saved'));
+  await answer(ANSWERS[1]);
+  check(done(3) && done(4),'The rows of the read take its answer.');
+  check(waits(5),'A row that comes during the read waits after a save.');
+  check(reads.length===3,'The waiting row starts the next read.');
+  const status3=row(3).querySelector('[data-list-review-summary]').firstChild;
+  await answer(ANSWERS[2]);
+  check(done(5) && reads.length===3,'The read after the save completes the row.');
+  check(status(1)==='New status' && !row(1).hasAttribute('data-list-review-version'),'A later answer replaces the status.');
+  check(done(3) && status3===row(3).querySelector('[data-list-review-summary]').firstChild,'The same status keeps its content.');
+  check(done(2),'A row that the later answer does not have keeps its status.');
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>""".replace("FULL_PAGE", json.dumps(render()).replace("</", "<\\/")).replace(
+            "ANSWERS", json.dumps(answers).replace("</", "<\\/"))
+        self.browser_actions(markup, setup, probe)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_refresh_keeps_the_follow_up_request_and_retries_after_timeout(self) -> None:
         settings = conf.path("review_links")
@@ -1930,13 +2043,9 @@ window.fetch=async url=>{
         refreshed = self.render_card_fixture(root, defer_counts=True,
                                      review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
 
-        def update(item: list_records.ListItem, label: str) -> str:
-            return (f'<template data-list-review-key="{MORTY.id}/{item.id}"'
-                    + f' data-list-review-version="{list_page.review_version(item)}">'
-                    + f'<span data-list-review-summary>{label}</span></template>')
-
-        first_updates = update(changed, "Old review status") + update(stable, "Unchanged review status")
-        current_updates = update(renewed, "Current review status") + update(stable, "Unchanged review status")
+        unchanged = self.linked_review_update(stable, "Unchanged review status")
+        first_updates = self.linked_review_update(changed, "Old review status") + unchanged
+        current_updates = self.linked_review_update(renewed, "Current review status") + unchanged
         setup = """<script>
 const requests=[],deadlines=new Map();
 let page=INITIAL_PAGE;
@@ -1948,7 +2057,9 @@ AbortSignal.timeout=milliseconds=>{
 window.fetch=(url,options)=>{
  if(!String(url).includes('?counts=')) return Promise.resolve(new Response(page));
  return new Promise((resolve,reject)=>{
-  const request={url,signal:options.signal,finish:markup=>resolve({headers:new Headers(),ok:true,text:()=>Promise.resolve(markup)})};
+  const request={url,signal:options.signal,continuation:options.headers['X-Studio-Refresh'],
+   wait:header=>resolve(new Response(null,{status:202,headers:{'X-Studio-Refresh':header}})),
+   finish:markup=>resolve({headers:new Headers(),ok:true,text:()=>Promise.resolve(markup)})};
   requests.push(request);
   request.signal.addEventListener('abort',()=>reject(request.signal.reason));
  });
@@ -1976,10 +2087,12 @@ window.fetch=(url,options)=>{
  check(requests.length===1 && !first.signal.aborted,'Refreshes keep the active request until it completes.');
  first.finish('<aside>First counts</aside>'+FIRST_UPDATES);
  await new Promise(resolve=>setTimeout(resolve,0));
- check(footer().textContent==='' && summary(2).textContent==='Checking linked reviews…',
-  'The old response changes neither the footer nor an unchanged linked row.');
+ check(footer().textContent==='' && summary(2).textContent==='Unchanged review status',
+  'The old response fills an unchanged linked row and leaves the footer.');
+ check(document.querySelector('[data-number="2"]').hasAttribute('data-list-review-version'),
+  'The row still waits for the status of the newer snapshot.');
  check(summary(1).textContent==='Checking linked reviews…',
-  'The old response also skips the changed row.');
+  'The old response skips the changed row.');
  check(requests.length===2,'The latest snapshot starts one follow-up without another refresh.');
  deadlines.get(requests[1].signal).timer.abort();
  for(let turn=0;turn<10;turn++) await new Promise(resolve=>setTimeout(resolve,0));
@@ -2010,7 +2123,12 @@ window.fetch=(url,options)=>{
  await new Promise(resolve=>setTimeout(resolve,0));
  check(footer().textContent==='New counts' && requests.length===6 &&
   requests[5].url.endsWith('?counts=1&linked-reviews=1'),'The latest snapshot requests counts and linked status.');
- const links=requests[5];
+ requests[5].wait('server:7');
+ for(let turn=0;turn<10;turn++) await new Promise(resolve=>setTimeout(resolve,0));
+ check(requests.length===7 && requests[5].continuation==='new' && requests[6].continuation==='server:7' &&
+  requests[6].url===requests[5].url && summary(2).textContent==='Checking linked reviews…',
+  'A slow read continues with the header of the server.');
+ const links=requests[6];
  if(links){
   const statusLoaded=changed(summary(2));
   links.finish('<aside>Final counts</aside>'+CURRENT_UPDATES);
@@ -2018,7 +2136,9 @@ window.fetch=(url,options)=>{
   check(summary(2).textContent==='Unchanged review status' && footer().textContent==='Final counts',
    'The follow-up fills the new row and the footer.');
  }
- check(requests.length===6 && [...deadlines.values()].every(deadline=>deadline.milliseconds===4000),
+ check(!document.querySelector('[data-number="2"]').hasAttribute('data-list-review-version'),
+  'The latest status completes the row.');
+ check(requests.length===7 && [...deadlines.values()].every(deadline=>deadline.milliseconds===4000),
   'Each request uses the configured time limit.');
  const result=document.createElement('p');
  result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
@@ -2195,9 +2315,11 @@ window.fetch=(url,options)=>{
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             list_page.recover_pending(self.root / "reviews")
             list_page.recover_pending(self.root / "reviews")
-        send.assert_not_called()
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], DWIGHT.id)
         saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual(the_list.feedback_requests(saved)[fields["request"]], feedback)
+        notice = the_list.feedback_requests(saved)[fields["request"]]
+        self.assertEqual((notice.state, notice.failed_recipients), ("sent", ()))
 
     def test_unassigned_studio_notice_alerts_the_saved_recipients_team(self) -> None:
         item = self.add("Read the unassigned item", owner=list_records.UnassignedOwner.NATE)

@@ -132,6 +132,9 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             and "asked" in record):
         # No caller names a machine; an older record's asked field has no reader (L2602 part a).
         record = {key: value for key, value in record.items() if key != "asked"}
+    if writing and schema.__name__ == "MergeTestRun" and record.get("first") == {"kind": "NotMergeFirst"}:
+        # A merge test with no Merge first order keeps the wire shape of the readers from before List 408.
+        del record["first"]
     # A request with no fact, no parent reservation or no AWS pin keeps the wire shape from before List 2760 phase B.
     if writing and record.get("facts") == []:
         del record["facts"]
@@ -164,10 +167,18 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
             del record["permission"]
         if record.get("report") == {"kind": "NoTerminalReport"}:
             del record["report"]
+    if writing and schema.__name__ in ("QueueRead", "CloudQueueRead"):
+        ranked = cast(list[list[object]], record["ordered"])
+        record["ordered"] = [[path, legacy_ranked_waiter(cast(dict[str, object], row))] for path, row in ranked]
     if schema.__module__ == "scripts.build_queue.admission_records":
         if writing and schema.__name__ == "QueueInputs":
             # Pinned clients require this inactive field in the wire record.
             record = {**record, "override": {"kind": "NoHeadAdmissionOverride"}}
+        elif writing and schema.__name__ == "HeadExplanation":
+            # Pinned clients require this field after List 408 removes priority.
+            record["has_priority"] = False
+        elif writing and schema.__name__ == "QueueExplanation":
+            record["ordered"] = [legacy_ranked_waiter(row) for row in cast(list[dict[str, object]], record["ordered"])]
         elif writing and schema.__name__ == "MemoryRoom":
             # Pinned clients require the cap field with the value that they read before the display owned the cap.
             # Remove when no pinned client of the older form is left.
@@ -234,6 +245,11 @@ def wire_record(schema: type, record: dict[str, object], *, writing: bool) -> di
         elif "running_with_remote" in record:
             return {**record, "running": record["running_with_remote"]}
     return record
+
+
+def legacy_ranked_waiter(row: dict[str, object]) -> dict[str, object]:
+    """Supply the normal order tag that pinned readers require."""
+    return {**row, "order": {"kind": "NormalOrder"}}
 
 
 def pinned_client_cap(room: dict[str, object]) -> object:

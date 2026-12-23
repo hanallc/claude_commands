@@ -363,6 +363,7 @@ class PromptSubmitted:
 @dataclass(frozen=True)
 class PromptNotSubmitted:
     reason: str
+    agent_started: bool = field(default=False, kw_only=True)
     screen: str | PromptScreenNotRead = PromptScreenNotRead()
     state: Literal["not_sent", "unknown"] = "unknown"
     publication_error: str | None = None
@@ -912,6 +913,7 @@ def encode_prompt_outcome(outcome: PromptSubmitOutcome) -> str:
     if isinstance(outcome, PromptNotSubmitted):
         return json.dumps({**fields, "kind": "not submitted", "reason": outcome.reason,
                            **({"state": outcome.state} if outcome.state == "not_sent" else {}),
+                           **({"agent_started": True} if outcome.agent_started else {}),
                            **({"screen": outcome.screen} if isinstance(outcome.screen, str) else {})})
     process = outcome.process
     return json.dumps({**fields, "kind": "submitted", "at": outcome.at.isoformat(),
@@ -941,7 +943,8 @@ def decode_prompt_outcome(text: str) -> PromptSubmitOutcome:
                 return PromptNotSubmitted(cast(str, row["reason"]),
                                           screen if isinstance(screen, str) else PromptScreenNotRead(),
                                           "not_sent" if row.get("state") == "not_sent"
-                                          else "unknown", publication_error)
+                                          else "unknown", publication_error,
+                                          agent_started=row.get("agent_started") is True)
     except (ValueError, TypeError):
         pass
     return PromptNotSubmitted("launcher supplied no valid submit proof")
@@ -2681,7 +2684,7 @@ class Herdr(pane_reader.HerdrReader):
                 run.reported.add(notice)
 
     @pane_evidence_run()
-    def retitle_row(self, row_id: str) -> bool:
+    def retitle_row(self, row_id: str, *, known: ExistingPane | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> bool:
         """Set each proved pane's title from its row."""
         record = _tab_staff()
         row = record.by_id(staff.StaffId(row_id))
@@ -2692,8 +2695,15 @@ class Herdr(pane_reader.HerdrReader):
             agent_name = cast(Callable[[staff.StaffRow, str], str], import_module("scripts.herdr.worker_panes").agent_name)
             title = agent_name(record.rows_by_id[cast(staff.ReportsTo, row.parent).id], row.name)
         with _LayoutLock(self.session):
-            scan = self.scan_row_panes(record, self.listed("pane"))
+            panes = self.listed("pane")
+            scan = self.scan_row_panes(record, panes)
             matches = scan.found.get(row.id, [])
+            if isinstance(known, ExistingPane):
+                saved = next((pane for pane in panes if pane.get("pane_id") == known.pane), None)
+                if saved is None or not known.terminal or saved.get("terminal_id") != known.terminal:
+                    raise HerdrFailure(f"{known.pane}: the saved terminal changed or is absent")
+                if saved not in matches and str(saved.get("label")).startswith(f"{row.name} profile "):
+                    matches = [*matches, saved]
             changed = any([self._retitle(pane, title, tab=base_kind(row.kind) != "worker") for pane in matches])
             if changed:
                 if base_kind(row.kind) != "worker":
@@ -2882,6 +2892,57 @@ class Herdr(pane_reader.HerdrReader):
     def close_tab_of(self, pane: str) -> None:
         """Close only the selected shell for outside callers."""
         _ = self.close_pane(pane, target="")
+
+    def check_empty_shell_pane(self, row: pane_reader.PaneIdentity, info: dict[str, object], *, terminal: str) -> None:
+        """Require the same terminal, an idle shell and an empty prompt."""
+        pane = row["pane_id"]
+        if not terminal or row.get("terminal_id") != terminal:
+            raise HerdrFailure("the terminal changed or has no ID")
+        foreground = pane_reader.pane_foreground(HerdrPlace(self.session, pane), info)
+        if isinstance(foreground, pane_reader.PaneWithNonAgentForeground):
+            programs = ", ".join(f"{process.command} (process {process.pid})" for process in foreground.processes)
+            raise HerdrFailure(f"a program runs in the foreground: {programs}")
+        if isinstance(foreground, pane_reader.UnknownPaneOwner):
+            raise HerdrFailure(f"the foreground process is unknown: {foreground.reason}")
+        if not isinstance(foreground, pane_reader.ObservedEmpty):
+            raise HerdrFailure("an agent runs in the tab")
+        children = _startup_processes(PaneShell(foreground.shell_pid), "claude", set())
+        if isinstance(children, PaneProcessesUnreadable):
+            raise HerdrFailure("the shell's child processes are unknown")
+        if isinstance(children, AgentProcessPresent):
+            raise HerdrFailure("an agent runs in the tab")
+        if isinstance(children, PaneRunning):
+            raise HerdrFailure("the shell has a background job")
+        try:
+            screen = self.read(pane, 10, joined=True, ansi=False)
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            raise HerdrFailure(f"cannot read the screen: {error}") from error
+        prompt = screen.rstrip().split("\n")[-1]
+        if not re.fullmatch(r"[^>%$#❯]*(?<!\s)[%$#❯]", prompt):
+            raise HerdrFailure("the last line is not an empty prompt; it can hold unsent text")
+
+    def require_empty_shell_close(self, pane: str, *, terminal: str) -> None:
+        """Raise a failure if the saved terminal stays open."""
+        row = self.pane_row(pane)
+        if isinstance(row, pane_reader.NoPane):
+            if self._pane_closed(pane, terminal):
+                return
+            raise HerdrFailure("the terminal moved")
+        forget_pane_evidence(self.session, pane)
+        info = pane_reader.json_object(self.result("pane", "process-info", "--pane", pane).get("process_info"),
+                                       "pane process info")
+        self.check_empty_shell_pane(row, info, terminal=terminal)
+        if not self.close_tab_confirmed(pane, terminal=terminal):
+            raise HerdrFailure("Herdr could not confirm closure")
+
+    def close_empty_shell_pane(self, pane: str, *, terminal: str) -> bool:
+        """Close only the saved terminal at an empty shell prompt."""
+        try:
+            self.require_empty_shell_close(pane, terminal=terminal)
+            return True
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"anomaly: {self.session}:{pane}: pane retained: {error}", file=sys.stderr)
+            return False
 
     def close_tab_confirmed(self, pane: str, *, target: str = "", terminal: str = "") -> bool:
         """Return true only after the selected pane and terminal are absent."""
@@ -3107,16 +3168,21 @@ class Herdr(pane_reader.HerdrReader):
             if load is not None:
                 load.submitted()
             self.run_in_pane(pane, command, terminal=terminal, exit_marker=marker)
+            claude_seen = False
             while True:
                 condition = f"Herdr has not reported {label}"
                 try:
                     agent = load.observe(self, pane, kind) if load is not None else {}
+                    if kind == "claude" and agent.get("agent") == kind:
+                        claude_seen = True
                     status = AgentStatus.decode(agent.get("agent_status", "unknown"))
                     if load is None or status in (AgentStatus.EXITED, AgentStatus.STOPPED, AgentStatus.DEAD):
                         self._check_start_exit(pane, marker)
                     if load is None:
                         with operation_deadline.within(time.monotonic() + _STARTUP_QUERY_SECONDS):
                             agent = pane_reader.json_object(self.result("agent", "get", pane).get("agent"), "herdr agent get")
+                            if kind == "claude" and agent.get("agent") == kind:
+                                claude_seen = True
                             forget_pane_evidence(self.session, pane)
                             row = self.pane_row(pane)
                             if isinstance(row, pane_reader.NoPane) or row.get("terminal_id") != terminal:
@@ -3130,6 +3196,7 @@ class Herdr(pane_reader.HerdrReader):
                     if agent and agent.get("terminal_id", terminal) != terminal:
                         raise HerdrFailure(f"{pane}: the terminal changed", "wrong_target")
                     if agent.get("agent") == kind:
+                        claude_seen = kind == "claude"
                         status = AgentStatus.decode(agent.get("agent_status"))
                         condition = f"{label} reports {status.value}"
                         if status == AgentStatus.BLOCKED:
@@ -3153,6 +3220,9 @@ class Herdr(pane_reader.HerdrReader):
                             condition = f"{label} has no visible composer"
                 except HerdrFailure as error:
                     if error.code != "agent_not_found" and not isinstance(error.__cause__, subprocess.TimeoutExpired):
+                        if (claude_seen and not isinstance(error, AgentExited)
+                                and error.code not in {"agent_not_ready", "wrong_target", "claude_trust"}):
+                            raise HerdrFailure(str(error), "agent_not_ready") from error
                         raise
                     condition = str(error)
                 except TimeoutError:
@@ -3179,6 +3249,7 @@ class Herdr(pane_reader.HerdrReader):
         launched_at = datetime.now(timezone.utc)
         deadline = time.monotonic() + operation_deadline.remaining(timeout_ms / 1000)
         attempt_timeout_ms = min(timeout_ms, _AGENT_START_TIMEOUT_MAXIMUM_MS)
+        resuming = "--resume" in agent_arguments or kind == "codex" and "resume" in agent_arguments
         if isinstance(opening, OpeningPrompt):
             opening = opening.prepare_for_launch(launched_at)
         try:
@@ -3270,17 +3341,29 @@ class Herdr(pane_reader.HerdrReader):
                         print(f"herdr {name}:{pane}: {reason}; pane retained", file=sys.stderr)
                 elif isinstance(opening, OpeningPrompt):
                     print(f"herdr {name}:{pane}: pane is starting; pane retained", file=sys.stderr)
-                return (_without_prompt_transport(opening, launched_at, PromptNotSubmitted(f"{reason}; prompt retained"))
+                return (_without_prompt_transport(opening, launched_at, PromptNotSubmitted(f"{reason}; prompt retained", agent_started=True))
                         if isinstance(opening, OpeningPrompt) else PromptSubmissionNotRequired())
             except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"anomaly: herdr {name}:{pane}: legacy launch publication is unavailable: {error}; launch continues", file=sys.stderr)
         if isinstance(opening, OpeningPrompt):
-            if isinstance(opening.transcript, SessionTranscript):
-                assert isinstance(opening.cursor, TranscriptCursor)
-                with operation_deadline.within(deadline):
-                    return self._started_target(name, pane, kind, deadline, opening, opening.cursor)
-            return self.submit_opening_prompt(pane, opening, launched_at,
-                                              max(0, int((deadline - time.monotonic()) * 1000)))
+            try:
+                if isinstance(opening.transcript, SessionTranscript):
+                    assert isinstance(opening.cursor, TranscriptCursor)
+                    with operation_deadline.within(deadline):
+                        submitted = self._started_target(name, pane, kind, deadline, opening, opening.cursor)
+                else:
+                    submitted = self.submit_opening_prompt(pane, opening, launched_at,
+                        max(0, int((deadline - time.monotonic()) * 1000)))
+            except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+                # The caller keeps the terminal after a timeout and adopts the late session.
+                if (isinstance(error, (AgentExited, subprocess.TimeoutExpired))
+                        or publication is LaunchPublicationTiming.AFTER_FORK_CHECKS):
+                    raise
+                if isinstance(error, HerdrFailure) and error.code == "wrong_target" and (codex_switch_terminal or not resuming):
+                    raise
+                print(f"herdr {name}:{pane}: start incomplete: {error}; pane retained", file=sys.stderr)
+                return _without_prompt_transport(opening, launched_at, PromptNotSubmitted(str(error), agent_started=True))
+            return replace(submitted, agent_started=True) if isinstance(submitted, PromptNotSubmitted) else submitted
         return PromptSubmissionNotRequired()
 
     @_target_check_retries()
@@ -3549,6 +3632,7 @@ class Herdr(pane_reader.HerdrReader):
                                                        and row.get("interactive_ready", True) is True):
                         forget_pane_evidence(self.session, pane)
                         self.check_command_target(pane, start.terminal, target=target, codex=kind == "codex")
+                        start = replace(start, agent_started=True)
                         ready = self.prompt_input_state(pane)
                         if isinstance(ready, PromptInputReady) and ready.idle:
                             if load is not None:
@@ -3571,11 +3655,15 @@ class Herdr(pane_reader.HerdrReader):
             return PromptSubmissionNotRequired()
         if not isinstance(opening.transcript, SessionTranscript):
             return replace(start, reason="The opening prompt transcript is unknown")
-        with operation_deadline.within(deadline):
-            self.check_command_target(pane, start.terminal, target=target, codex=kind == "codex")
-            _ = opening.before_prompt(opening.transcript)
-            return self.submit_opening_prompt(pane, replace(opening, terminal=start.terminal), launched_at,
-                                              max(0, int((deadline - time.monotonic()) * 1000)))
+        try:
+            with operation_deadline.within(deadline):
+                self.check_command_target(pane, start.terminal, target=target, codex=kind == "codex")
+                _ = opening.before_prompt(opening.transcript)
+                submitted = self.submit_opening_prompt(pane, replace(opening, terminal=start.terminal), launched_at,
+                                                       max(0, int((deadline - time.monotonic()) * 1000)))
+                return replace(submitted, agent_started=True) if isinstance(submitted, PromptNotSubmitted) else submitted
+        except (HerdrFailure, OSError, ValueError, subprocess.SubprocessError) as error:
+            return replace(start, reason=str(error))
 
     def composer(self, pane: str, *, codex: bool = False) -> ComposerInput | NoComposer:
         """Read the visible input region."""

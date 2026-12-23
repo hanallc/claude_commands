@@ -65,6 +65,11 @@ The rescue includes clean local branches, tags, and every stash reflog entry.
 When no local source remains, removal exports the rescue into a sibling bare repository named `<workspace-root>-rescues.git`.
 Removal verifies the exported rescue before it deletes the workspace.
 `copies.py clone` creates a task folder directly under `roots.build` and returns its path.
+The clone record and registration use the source repository name from `copies.repository_name`, as `remove --repo` does.
+The command follows local origins to the upstream repository. It uses the main checkout name if the repository has no origin.
+An explicit `--repository` sets the name directly.
+If the command cannot identify the repository, it stops before it creates the folder.
+The `--name` option controls only the folder name. Its default is `hana`.
 The clone and its `target/` stay together, even when the caller has a session folder.
 The maker uses the `scratch` pattern. Each clone has one task hold.
 `scratch.py end` records the end in the hold and the task record. It keeps the folder for the manual removal list.
@@ -83,6 +88,11 @@ The guard probes the folder lock without delay.
 It refuses only when the folder lease proves that the holder ended or the PID was reused.
 The refusal lists each path and gives one `copies.py mirror-remove` command for it.
 The scratch coordinator handles removal of build clones and older clones in the scratch root or session folders.
+A Mac test claim keeps a local task clone when its work folder is the clone or a folder inside it.
+Cleanup checks all claims and lost Mac fences across all repositories.
+It keeps the clone if it cannot determine the work folders or if a claim covers all repositories.
+A repository claim keeps every Mac mirror of that repository. The same rule applies to remote hosts and other mirrors.
+The lease, process, busy lock and Git publication checks still apply.
 The saved-work check trusts cached remote-tracking refs when they cover all local commits.
 Otherwise, removal runs `git ls-remote` in the clone once per named remote.
 Git uses the named remote's configured transport.
@@ -143,6 +153,15 @@ Recovery leaves the files if the clone is already absent when recovery starts.
 The borrow check keeps sources with recorded borrowers or unreadable copy records.
 It checks the copy folders in the registry and the adopted copies in the holds file.
 It also checks numbered copy source records before it removes a Git source.
+A clone can have no copy record, and an old record can omit the source. So the check also searches the temporary roots:
+the session root, the former session root and the scratch root. `scratch.temporary_repositories` finds each repository
+there at any depth that can use objects of another folder. The search runs only if the source can hold Git objects and
+no record names a borrower.
+One command uses one search for all its folders. The search repeats when it is older than `repository_git_timeout`,
+which is also its time limit. The check reads the recorded copies again for each folder. It does not see a clone without
+a record that somebody makes after the search. A search that passes the limit or cannot read a folder keeps the source.
+An unreadable folder does not count if its link count proves that it has no child folder.
+A `.git` entry that Git cannot open does not count. The search does not read `/build` or the worktrees.
 If a repository or unit folder disappears, the scan skips it only if a second check confirms its absence.
 If a numbered folder is missing, its pending removal or its held lock still protects its Git source.
 The borrow check skips an unregistered folder if the folder's parent is directly under the copies root and contains `.git`.
