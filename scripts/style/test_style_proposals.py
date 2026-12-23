@@ -747,6 +747,7 @@ class StyleProposalsTests(unittest.TestCase):
         done = subprocess.CompletedProcess([], 0, "list-report decision.md: unchanged\n", "")
         failed = subprocess.CompletedProcess([], 1, "", "natedev: timed out")
         with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(style_proposals, "proposal_command", proposal_command),
               mock.patch.object(subprocess, "run", side_effect=[done, done, failed]) as run):
             proposal_command("start", str(issue))
             style_proposals.confirm_list_report(issue, issue.parent, owner=None)

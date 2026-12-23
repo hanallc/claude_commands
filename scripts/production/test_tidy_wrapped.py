@@ -20,6 +20,7 @@ from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdo
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+from types import ModuleType
 from typing import Literal, cast, override
 from unittest import mock
 from urllib.parse import urlencode
@@ -181,8 +182,11 @@ class TidyWrappedTests(unittest.TestCase):
         own = self.state_files("done")
         owner = self.owner("done")
         unit = fixture_member("unit", name="done-unit", parent=owner.id)
-        with (mock.patch.object(staff, "is_owner", return_value=False),
-              mock.patch.object(staff, "record_command", side_effect=[1, 0]) as command):
+        # Only this program runs as the Mac. The staff fixture stays on this machine.
+        command = mock.Mock(side_effect=[1, 0])
+        mac_staff = ModuleType("staff")
+        vars(mac_staff).update(vars(staff), is_owner=lambda: False, record_command=command)
+        with mock.patch.object(tidy_wrapped, "staff", mac_staff):
             refused = self.run_tidy(doc)
             self.assertEqual(refused.returncode, 1)
             self.assertIn("natedev did not close the records", refused.stderr)
