@@ -172,6 +172,7 @@ The CLI provides no completion command.
 
 `scripts/review_links/for_you.py` returns a `ForYouSnapshot` with typed `ForYouRow` values.
 It groups rebuild needs into one row per machine.
+The status line on natedev starts the comparison refresh that Studio reads.
 Each rebuild card shows the reasons and each distinct requester.
 A comparison without a request shows **Found by the system check**.
 An old time without a UTC offset uses UTC.

@@ -60,6 +60,19 @@ class WorkersFieldTest(unittest.TestCase):
             _ = plan.write_text(_plan(workers_block), encoding="utf-8")
             _ = _validated_orders(str(plan), Path(root), ExactPhaseSelection("1"))
 
+    def test_outside_plan_requires_an_absolute_path(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            repository = Path(root) / "checkout"
+            repository.mkdir()
+            plan = Path(root) / "plan.md"
+            _ = plan.write_text(_plan(""), encoding="utf-8")
+            selection = ExactPhaseSelection("1")
+            path, orders = _validated_orders(str(plan), repository, selection)
+            self.assertEqual(path, str(plan))
+            self.assertEqual(orders[0].phase, "1")
+            with self.assertRaisesRegex(WorkOrderValidationError, "outside the repository"):
+                _ = _validated_orders("../plan.md", repository, selection)
+
     def test_absent_workers_validates(self) -> None:
         self._validate("")
 
@@ -123,6 +136,31 @@ class LetteredPhaseTest(unittest.TestCase):
             with self.subTest(identifier=identifier):
                 orders = self._orders((identifier,), EveryWorkOrderSelection())
                 self.assertEqual([order.phase for order in orders], [identifier])
+
+    def test_a_result_of_a_sequenced_plan_is_selected_by_its_item_number(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            plan = Path(root) / "plan.md"
+
+            def item(number: str) -> str:
+                return _phase(number).replace("### Phase", "### Item").replace("  · status: todo", "\n**After:** none")
+
+            broken = item("13").replace("Item 13 — Replay", "Item — Broken")
+            for separator, middle in ((" ", ""), ("  ", broken), ("\t", broken)):
+                with self.subTest(separator=separator):
+                    text = item("12") + middle + item("120")
+                    _ = plan.write_text(text.replace("### Item", f"###{separator}Item"))
+                    _, orders = _validated_orders(str(plan), Path(root), ExactPhaseSelection("12"))
+                    self.assertEqual([order.goal for order in orders], ["phase 12 works."])
+
+    def test_fenced_item_keeps_the_files_of_the_phase(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            plan = Path(root) / "plan.md"
+            example = "```markdown\n### Item 12 — An example\n#### Work Order\n```"
+            _ = plan.write_text(_phase("1").replace("Replay the log.", example))
+            _, orders = _validated_orders(str(plan), Path(root), EveryWorkOrderSelection())
+        order, = orders
+        self.assertIn(example, order.specification)
+        self.assertEqual([entry.path for entry in order.files], ["src/phase_1.rs"])
 
     def test_work_order_rejects_a_bare_word_as_a_phase_id(self) -> None:
         for identifier in ("N", "Review"):

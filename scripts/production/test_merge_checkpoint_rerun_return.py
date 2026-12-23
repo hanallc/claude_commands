@@ -1,15 +1,18 @@
 """A killed checkpoint resumes unfinished work using its own merge evidence."""
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
+from dataclasses import replace
 from pathlib import Path
-from typing import TextIO, Unpack, final
+from typing import TextIO, Unpack, cast, final
 from unittest.mock import patch
 import builtins
+import subprocess
 import unittest
 
 from scripts.production import (
     checkpoint_gate, checkpoint_run_test_support as group_tests, land_queue, land_runs, merge_bisect,
-    merge_checkpoint, merge_group_record,
+    merge_checkpoint, merge_group_record, production_doc, staff,
 )
 from scripts.production.checkpoint_run_test_support import (
     Killed, MergeGroupRerunFixture, setUpModule as setUpModule,
@@ -254,6 +257,112 @@ subprocess.run(["git", "commit", "-m", "Format the part"], check=True, timeout=T
         delta = next(member for member in group.members if member.row.commit == rows[2].commit)
         self.assertEqual(delta.published_tip, published)
         self._check_completed(rows)
+
+    def _retire(self, name: str) -> AbstractContextManager[object]:
+        """Remove the staff row of a unit from each later read of the staff record."""
+        read = staff.snapshot
+
+        def without_unit() -> staff.StaffSnapshot:
+            record = read()
+            return replace(record, rows=tuple(row for row in record.rows if row.name != name))
+
+        return patch.object(staff, "snapshot", side_effect=without_unit)
+
+    def _run_claim(self, group_id: str) -> subprocess.CompletedProcess[str]:
+        """Continue the group as land_queue.py run-group does, with the lines of all its members."""
+        with patch.object(merge_checkpoint, "main", side_effect=lambda: land_queue.run_claim(group_id)):
+            result = self.invoke([])
+        self.last_batch_output: str = result.stdout + result.stderr
+        return result
+
+    def _refs(self, unit: str) -> tuple[str, str, str]:
+        """The checkout and the branches of a unit."""
+        branch = f"{unit}-branch"
+        return (self.git("rev-parse", "HEAD", cwd=self.root / unit), self.git("for-each-ref", f"refs/heads/{branch}"),
+                self.git("for-each-ref", f"refs/heads/{branch}", cwd=self.origin))
+
+    def test_a_group_continues_after_the_unit_of_a_merged_member_retires(self) -> None:
+        # List 5994: the unit pugsley retired after its row merged, and its open group could not continue.
+        rows = self._three_rows()
+        delta = rows[2]
+
+        def stop_between_parts(call: group_tests.GroupGateCall) -> tuple[int, str]:
+            if call.main != self.start:
+                raise Killed()
+            return self._verdict(call)
+
+        with self.gate(stop_between_parts), self.assertRaises(Killed):
+            _ = self.batch(*rows)
+        interrupted = self.group()
+        self.assertEqual([member.row.commit for member in interrupted.members if member.completion_receipt], [delta.commit])
+        before, entry = self._refs("delta"), self.entries()
+        delete, notify = merge_checkpoint.delete_landed_branch, merge_checkpoint.send_showrunner_message
+        with (self._retire("delta"), self.gate(self._verdict),
+              patch.object(merge_checkpoint, "delete_landed_branch", side_effect=delete) as deleted,
+              patch.object(merge_checkpoint, "send_showrunner_message", side_effect=notify) as notices):
+            result = self._run_claim(interrupted.group_id)
+        self.assertEqual(result.returncode, 1, self.last_batch_output)
+        self._check_completed(rows)
+        requests = [cast(merge_checkpoint.MergeRequest, call.args[0]) for call in deleted.call_args_list]
+        self.assertEqual([request.unit.name for request in requests], ["alpha"])
+        messages = [cast(str, call.args[2]) for call in notices.call_args_list]
+        self.assertTrue(any("alpha phase 2" in message for message in messages), messages)
+        self.assertFalse(any("delta" in message for message in messages), messages)
+        self.assertNotIn("send delta:", result.stdout)
+        self.assertEqual(self._refs("delta"), before)
+        self.assertEqual([item for item, _ in self.entries() - entry], [rows[0].item])
+
+    def test_a_part_completes_after_the_unit_of_its_first_finished_row_retires(self) -> None:
+        rows = self.row("gamma", 1), self.row("delta", 2)
+        save_outcome = merge_group_record.GroupRecord.set_outcome
+
+        def stop_after_the_first_receipt(group: merge_group_record.GroupRecord, row: land_queue.BatchCommit,
+                                         outcome: merge_bisect.Outcome,
+                                         **changes: Unpack[merge_group_record._MemberUpdate],  # pyright: ignore[reportPrivateUsage]
+                                         ) -> merge_group_record.GroupRecord:
+            _ = save_outcome(group, row, outcome, **changes)
+            raise Killed()
+
+        with self.gate(lambda _: self.red()):
+            with patch.object(merge_group_record.GroupRecord, "set_outcome", new=stop_after_the_first_receipt):
+                with self.assertRaises(Killed):
+                    _ = self.batch(*rows)
+            interrupted = self.group()
+            finished, = (member.row.unit for member in interrupted.members if member.completion_receipt)
+            before = self._refs(finished)
+            publish = merge_checkpoint.publish_review_after_promotion
+            with (self._retire(finished), patch.object(merge_checkpoint, "delete_landed_branch") as deleted,
+                  patch.object(merge_checkpoint, "send_showrunner_message") as notice,
+                  patch.object(merge_checkpoint, "publish_review_after_promotion", side_effect=publish) as review):
+                result = self._run_claim(interrupted.group_id)
+        self.assertEqual(result.returncode, 0, self.last_batch_output)
+        self.outcomes(gamma=merge_bisect.Outcome.MERGED, delta=merge_bisect.Outcome.MERGED)
+        deleted.assert_not_called()
+        self.assertFalse(any(finished in cast(str, call.args[2]) for call in notice.call_args_list), notice.call_args_list)
+        self.assertNotIn(f"send {finished}:", result.stdout)
+        self.assertEqual(self._refs(finished), before)
+        review.assert_called_once()
+
+    def test_a_group_stops_when_the_unit_of_a_pending_member_retires(self) -> None:
+        rows = self._three_rows()
+
+        def stop(_: group_tests.GroupGateCall) -> tuple[int, str]:
+            raise Killed()
+
+        with self.gate(stop), self.assertRaises(Killed):
+            _ = self.batch(*rows)
+        interrupted = self.group()
+        with self._retire("delta"), self.gate(self._verdict):
+            with self.assertRaisesRegex(land_queue.Refusal, "delta: no unique staff entry"):
+                _ = self._run_claim(interrupted.group_id)
+        self.assertEqual(self.origin_tip(), self.start)
+
+    def test_a_retired_unit_refuses_each_use_except_its_name(self) -> None:
+        unit = merge_checkpoint.RetiredUnit.named("delta")
+        self.assertEqual(unit.name, "delta")
+        for use in (lambda: unit.plan, lambda: unit.worktree, lambda: unit.branch, lambda: unit.staff_id):
+            with self.assertRaisesRegex(production_doc.Refusal, "^delta has no staff row"):
+                _ = use()
 
     def test_group_completes_after_the_push_succeeds_and_promotion_fails(self) -> None:
         rows = self._three_rows()
