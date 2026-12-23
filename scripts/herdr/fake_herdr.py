@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
@@ -64,6 +65,18 @@ def option(arguments: list[str], name: str) -> str | None:
     return arguments[arguments.index(name) + 1] if name in arguments[:-1] else None
 
 
+def _write_process_file(path: Path, data: bytes) -> None:
+    """Keep each reader on one complete version of the file."""
+    temporary = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with temporary:
+            _ = temporary.write(data)
+        os.replace(temporary.name, path)
+    except BaseException:
+        Path(temporary.name).unlink(missing_ok=True)
+        raise
+
+
 def write_argv(root: Path, pid: int, argv: Sequence[str], *, parent: int = 1,
                only_missing: bool = False) -> None:
     """Write arguments and a start time for a fake Linux process."""
@@ -71,10 +84,10 @@ def write_argv(root: Path, pid: int, argv: Sequence[str], *, parent: int = 1,
     process.mkdir(parents=True, exist_ok=True)
     stat = process / "stat"
     if not stat.exists():
-        _ = stat.write_text(f"{pid} (fixture) S {parent} " + "0 " * 17 + "1\n")
+        _write_process_file(stat, (f"{pid} (fixture) S {parent} " + "0 " * 17 + "1\n").encode())
     cmdline = process / "cmdline"
     if not only_missing or not cmdline.exists():
-        _ = cmdline.write_bytes(b"\0".join(map(os.fsencode, argv)) + b"\0")
+        _write_process_file(cmdline, b"\0".join(map(os.fsencode, argv)) + b"\0")
 
 
 def write_reply_argv(root: Path, reply: Mapping[str, object], *, only_missing: bool = False) -> None:
