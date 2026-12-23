@@ -241,6 +241,17 @@ def _place(keeper: staff.StaffId, owner: staff.StaffId, numbers: list[int], butt
     return [number for number in numbers if number not in redirected]
 
 
+def _start_notice_waits(keeper: staff.StaffId, line: LineResult) -> bool:
+    if not isinstance(line.result, Started):
+        return False
+    try:
+        notice = the_list.feedback_requests(list_records.load(keeper, f"L{line.number}")).get(line.result.notice)
+    except (ValueError, OSError):
+        # The delivery reads the item again.
+        return True
+    return notice is not None and notice.state == "pending"
+
+
 def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalButton, request: str) -> PlanApprovalResult:
     """Apply the button to a Plan revision. The caller holds List admission."""
     document = plan_sequence.read(text)
@@ -284,9 +295,7 @@ def approve(keeper: staff.StaffId, identity: str, text: str, button: ApprovalBut
                                               previous.earlier)
                 return _apply(keeper, plan, previous, lines, titles, problems)
             replaced = (*previous.replaced, previous.request)
-            if isinstance(previous, plan_press.OpenPress):
-                started = (row for row in previous.lines if isinstance(row.result, Started))
-                earlier = (*previous.earlier, *started)
+            earlier = tuple(row for row in (*previous.earlier, *previous.lines) if _start_notice_waits(keeper, row))
         atomic_file.write_text_atomic(approved_text(keeper, revision), text)
         press = plan_press.OpenPress(request, button, revision, (), replaced, tuple(problems), earlier=earlier)
         plan_press.write(keeper, identity, press)

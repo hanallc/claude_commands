@@ -8,7 +8,7 @@ from scripts.production import (
     staff, the_list, tidy_wrapped, unrouted_alert, update_registration,
 )
 from scripts.review_links import (
-    console_paths, new_item_dialog, page_frame, question_record, reply_proofs, reply_tokens, review_submissions,
+    console_paths, new_item_dialog, page_frame, question_record, receipt_alert, reply_proofs, reply_tokens, review_submissions,
     answer_sources, change_browser, change_page, console, image_store, images, list_page, review_actions,
     review_events, review_later, review_page, review_items, send_hold, serve, settings_page, studio_cache, studio_page,
     test_review_page,
@@ -922,7 +922,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
         keeper = self.configure_list_keeper()
         list_settings.write_model(list_records.folder(keeper.id), list_settings.Model.NEW)
         self.server.verified_tailscale_address = self.server.bound_address
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=60\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nsave.retry_seconds=60\nsave.receipt_alert_minutes=60\n")
         plan = the_list.add(keeper.id, "Prepare the release", owner=keeper.id, source="nate",
                             changes={"item_type": list_records.ItemType.PLAN, "state": list_records.ItemState.NEW})
         text = f"### Item 2 — Draft\n**Owner:** {keeper.name}\n**After:** none\n"
@@ -947,6 +947,20 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
             _ = the_list.reserve_numbers(keeper.id, 1)
             with patch.object(the_list, "add", side_effect=OSError("The item is busy.")):
                 first = post("approve-plan", "Work on now", 202)
+                source = list_records.folder(keeper.id) / f"{plan.id}.md"
+                receipt_alert.check_approvals(self.server.send_holds, stopped=False)
+                start = time.time()
+                with (patch.object(time, "time", return_value=start) as clock,
+                      patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
+                    for minutes, count in ((59, 0), (60, 1), (120, 1)):
+                        clock.return_value = start + 60 * minutes
+                        receipt_alert.check_approvals(self.server.send_holds, stopped=False)
+                        self.assertEqual(alert.call_count, count)
+                alert.assert_called_once_with(
+                    plan.producer, change_page.SENDER,
+                    f"An approval needs attention\nList: {source}\nRow: {plan.id}\n"
+                    + "Last error: The approval has not finished.\nThe press is saved. The server repeats it.", purpose="alert",
+                    key=change_page.review_delivery_key(source, plan.id, first, purpose="approval"))
             pending = plan_press.read(keeper.id, plan.id)
             assert isinstance(pending, plan_press.OpenPress)
             _ = post("tell", "Check the draft.", 200)

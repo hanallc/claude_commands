@@ -296,6 +296,28 @@ class PlanActionTests(unittest.TestCase):
             assert isinstance(press, plan_press.CompletePress)
             self.assertEqual(press.texts, {2: "No change", 3: "Rank 1"})
 
+    def test_a_new_press_sends_the_failed_start_notice_of_the_complete_press_that_it_replaces(self) -> None:
+        with private_plan() as plan, deliveries(fail_first=True) as attempts:
+            root = Path.home() / "reviews"
+            _ = the_list.reserve_numbers(KEEPER, 2)
+            text = line(2, "Draft") + line(3, "Review", owner=RUNNER.name)
+            first, _ = list_page.save_action(root, urlencode(form(plan, text)))
+            self.assertIsInstance(list_page.deliver_with_outcome(first), change_page.FailedDelivery)
+            press = plan_press.read(KEEPER, plan.id)
+            assert isinstance(press, plan_press.CompletePress)
+            self.assertEqual([recipient for recipient, _ in attempts], [OWNER.id, RUNNER.id])
+
+            with deliveries() as later:
+                for expected in ([2], []):
+                    delivery, _ = list_page.save_action(root, urlencode(form(plan, text, "Add to queue")))
+                    list_page.deliver(delivery)
+                    press = plan_press.read(KEEPER, plan.id)
+                    assert isinstance(press, plan_press.CompletePress)
+                    self.assertEqual([row.number for row in press.earlier], expected)
+                notice, = the_list.feedback_requests(load(2)).values()
+                self.assertEqual(notice.state, "sent")
+                self.assertEqual(later, [(OWNER.id, notice.words)])
+
     def test_a_failed_producer_notice_stays_pending_and_the_retry_sends_it_once(self) -> None:
         with private_plan() as plan, deliveries() as attempts:
             root = Path.home() / "reviews"

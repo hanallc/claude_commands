@@ -911,13 +911,14 @@ The row then says "Did not start: morty must repair this item." or "Not added: m
 It names the producer of the Plan. The reason goes to that producer and to the server log.
 An item with a refused After link stays Blocked with the After words as text.
 If the Plan log write fails, the press stays open.
+After `save.receipt_alert_minutes`, the producer of the Plan gets one alert about a press that is still open.
 The server retries the same request after `save.retry_seconds`, even after a restart.
 It skips items with saved results, so a later queue move stays in effect.
 If an attempt fails while its press file has this request, the server keeps the request and repeats it.
 A failure before the press file exists is a normal refusal.
 A repeat of a complete press returns its saved results.
 A new request replaces the previous press.
-It keeps the Started results of the replaced open press, so that their start notices still go out. A repeat of a replaced request ends without changes.
+It keeps each Started result of the replaced press whose start notice still waits, so that the notice goes out. A repeat of a replaced request ends without changes.
 
 The action sends each pending start notice to its item owner.
 When the press completes, it saves one message on the Plan for all lines that need a correction.

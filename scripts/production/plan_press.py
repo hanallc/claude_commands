@@ -85,7 +85,7 @@ class PlanPress:
     lines: tuple[LineResult, ...]
     replaced: tuple[str, ...]
     for_producer: tuple[ProducerLine, ...]
-    # Items that the replaced open presses started. Their start notices may still wait.
+    # Items that the replaced presses started. Their start notices waited when this press began.
     earlier: tuple[LineResult, ...] = field(default=(), kw_only=True)
 
 
