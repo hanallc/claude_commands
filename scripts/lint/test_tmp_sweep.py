@@ -11,7 +11,7 @@ import io
 import fcntl
 import json
 import os
-from errno import EACCES, EIO
+from errno import EACCES, EINVAL, EIO
 import select
 import signal
 import subprocess
@@ -19,8 +19,8 @@ import sys
 import tempfile
 import time
 import unittest
-from collections.abc import Iterator
-from contextlib import AbstractContextManager, ExitStack, redirect_stderr, redirect_stdout
+from collections.abc import Generator, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,7 +39,7 @@ from scripts.message import sessions
 from scripts.production import list_records, staff, the_list
 from scripts.production.staff_test_support import StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file
 
-from scripts.lib import conf, removal_proof, unit_runs
+from scripts.lib import checkout_safety, conf, removal_proof, unit_runs
 from scripts.herdr import worker_panes
 from scripts.herdr.test_worker_panes import PaneWorld
 from scripts.lib.atomic_file import write_text_atomic
@@ -958,6 +958,17 @@ class ProcessUseTests(TmpSweepCase):
                 self.assertEqual(sorted(used.paths), [(str(cwd), 17, tmp_sweep.WORKS_IN) for cwd in targets])
                 self.assertEqual(used.unreadable_process_pids, ())
 
+        for folder in (self.proc / "self", process, process / "task/18", process / "task/19"):
+            (folder / "ns").mkdir()
+            (folder / "ns/mnt").symlink_to(f"mnt:[{folder.name}]")
+            _ = (folder / "mountinfo").write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+        for tid in ("18", "19"):
+            _ = (process / "task" / tid / "mountinfo").write_text(f"2 1 8:1 {self.tmp} /box rw - ext4 disk rw\n")
+        used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual([row for row in used.paths if row[2] == tmp_sweep.SEALED_MOUNT],
+                         [(str(self.tmp), 17, tmp_sweep.SEALED_MOUNT)])
+
     def test_process_scan_reads_a_live_threads_own_root_and_descriptors(self) -> None:
         fake_caller_capabilities(self.proc)
         folder = self.tmp / "old"
@@ -1213,6 +1224,45 @@ class ProcessUseTests(TmpSweepCase):
             assert isinstance(used, tmp_sweep.ProcessUsesKnown)
             self.assertEqual(used.unreadable_process_pids, unreadable)
             self.assertEqual(used.kernel_hidden, ())
+        for folder in (self.proc / "self", process):
+            (folder / "ns").mkdir()
+            (folder / "ns/mnt").symlink_to(f"mnt:[{folder.name}]")
+        _ = (self.proc / "self/mountinfo").write_text("1 0 8:1 / / rw - ext4 disk rw\n")
+        table = process / "mountinfo"
+        _ = (process / "stat").write_text("17 (box) S " + "0 " * 18 + "42 0 0\n")
+        (process / "exe").symlink_to("/bin/tool")
+        (process / "root").symlink_to("/")
+        _ = table.write_text(f"2 1 8:1 {self.tmp} /box rw - ext4 disk rw\n" +
+                             "3 1 0:4 net:[4026532000] /net rw - nsfs nsfs rw\n")
+        used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        with self.subTest("nsfs"):
+            self.assertEqual(used.paths, [(str(self.tmp), 17, tmp_sweep.SEALED_MOUNT)])
+        (process / "task").mkdir()
+        (process / "task/17").symlink_to(process)
+        read_bytes = Path.read_bytes
+
+        def exiting_process(path: Path) -> bytes:
+            if path == table:
+                raise OSError(EINVAL, "no namespace")
+            return read_bytes(path)
+
+        with mock.patch.object(Path, "read_bytes", exiting_process):
+            with self.subTest("checkout EINVAL"):
+                self.assertEqual(checkout_safety.linux_process_directories(self.proc),
+                                 checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(17, Path("/")),)))
+            with self.subTest("sweep EINVAL"):
+                used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+                self.assertEqual(used, tmp_sweep.ProcessUsesKnown([]))
+
+        _ = table.write_text("broken mount table\n")
+        used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
+        assert isinstance(used, tmp_sweep.ProcessUsesKnown)
+        self.assertEqual(used.unreadable_process_pids, (17,))
+        _ = table.write_bytes(b"")
+        self.assertEqual(tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True),
+                         tmp_sweep.ProcessUsesKnown([]))
+        table.unlink()
         (process / "maps").unlink()
         (process / "maps").mkdir()
         used = tmp_sweep.process_paths(str(self.proc), str(self.tmp), require_readable_user_processes=True)
@@ -2994,6 +3044,88 @@ with copies.standing("verify-unit", source, copies.WorktreeSource("HEAD", source
         self.pane_world.add(worker, "w1:p2", family="codex", live=status != "ended")
         _ = write(run / "detached_runs" / "run.json", json.dumps({"cwd": str(cwd), "status": run_status}))
         return run
+
+    def test_sweep_checks_a_clone_five_levels_down(self) -> None:
+        repo = self.clone("deep")
+        root = repo.parent
+        parent = root / "a/b/c/d"
+        parent.mkdir(parents=True)
+        repo = repo.rename(parent / "repo")
+        self.assertIn(str(root), [row["path"] for row in self.sweep().review])
+        _ = write(repo / "file", "local edit")
+        with self.subTest(check="idle_run_data"):
+            self.assertEqual(tmp_sweep.idle_run_data(root, self.now, tmp_sweep.ProcessUsesKnown([])),
+                             tmp_sweep.KeptEntry(str(root), tmp_sweep.UNSAVED_WORK))
+        with self.subTest(check="judge_entries"):
+            self.assertIn(str(root), self.sweep().kept.get(tmp_sweep.UNSAVED_WORK, []))
+        with self.subTest(check="clone tier"):
+            self.assertTrue(tmp_sweep.holds_git(root))
+
+    def test_git_lookup_on_a_case_insensitive_disk(self) -> None:
+        root = self.tmp / "mixed-case"
+        (root / ".GIT").mkdir(parents=True)
+        lookup = os.lstat
+
+        def insensitive(name: str, *, dir_fd: int) -> os.stat_result:
+            return lookup(".GIT" if name == ".git" else name, dir_fd=dir_fd)
+
+        if not (root / ".git").exists():
+            self.assertFalse(tmp_sweep.holds_git(root))
+            (root / ".GIT/.git").mkdir()
+            self.assertEqual(list(tmp_sweep.git_folders(root)), [root / ".GIT"])
+            (root / ".GIT/.git").rmdir()
+        with mock.patch.object(os, "lstat", insensitive):
+            self.assertTrue(tmp_sweep.holds_git(root))
+
+    def test_a_link_that_replaces_a_listed_folder_keeps_the_tree(self) -> None:
+        outside = self.clone("outside")
+        scan = os.scandir
+        for check in ("sweep", "scratch", "holds_git"):
+            with self.subTest(check=check):
+                root = self.tmp / check
+                child = root / "child"
+                child.mkdir(parents=True)
+
+                @contextmanager
+                def replace_after_scan(directory: int | Path) -> Generator[Iterator[os.DirEntry[str]]]:
+                    with scan(directory) as entries:
+                        yield entries
+                    if not child.is_symlink():
+                        child.rmdir()
+                        child.symlink_to(outside)
+
+                with mock.patch.object(os, "scandir", replace_after_scan):
+                    if check == "sweep":
+                        self.assertIs(tmp_sweep.git_work(root), tmp_sweep.GitWork.UNREADABLE)
+                    elif check == "scratch":
+                        self.assertIn("cannot inspect source", scratch.unsaved_work(root) or "")
+                    else:
+                        self.assertTrue(tmp_sweep.holds_git(root))
+
+    def test_git_work_beyond_the_recursion_limit(self) -> None:
+        root = self.tmp / "deep"
+        root.mkdir()
+        # Keep the chain within the Mac path limit.
+        if sys.platform == "darwin":
+            self.addCleanup(sys.setrecursionlimit, sys.getrecursionlimit())
+            sys.setrecursionlimit(300)
+        folder = root
+        try:
+            for _ in range(sys.getrecursionlimit() + 1):
+                child = folder / "d"
+                child.mkdir()
+                folder = child
+            self.assertIs(tmp_sweep.git_work(root), tmp_sweep.GitWork.SAVED)
+            marker = folder / ".git"
+            marker.mkdir()
+            try:
+                self.assertIs(tmp_sweep.git_work(root), tmp_sweep.GitWork.UNREADABLE)
+            finally:
+                marker.rmdir()
+        finally:
+            while folder != root:
+                folder.rmdir()
+                folder = folder.parent
 
     def test_dirty_clone_without_worker_stays_and_plan_names_unsaved_work(self) -> None:
         repo = self.clone("dirty")

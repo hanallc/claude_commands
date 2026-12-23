@@ -177,6 +177,11 @@ os.execvp(sys.argv[1], sys.argv[1:])
 """
 
 
+class GateOrigin(Enum):
+    MAIN = auto()
+    OTHER = auto()
+
+
 @dataclass
 class GateArguments(argparse.Namespace):
     """Typed command-line boundary; merge fields are validated before use."""
@@ -200,6 +205,7 @@ class GateArguments(argparse.Namespace):
     fail_fast: bool = False
     types_only: bool = False
     nightly_report: bool = False
+    origin: GateOrigin = GateOrigin.OTHER
     modules: list[str] = field(default_factory=list)
     imports: tuple[str, ...] = ()
     gate_job: StepJob | GateJobNotRecorded = GATE_JOB_NOT_RECORDED
@@ -4330,6 +4336,8 @@ class MainRedResult:
     assignment: NightlyFixUnassigned | NightlyFixAssigned = NightlyFixUnassigned()
     alerted: NightlyAlertUnsent | NightlyAlertSent = NightlyAlertUnsent()
     closed: MainRedOpen | MainRedClosed = MainRedOpen()
+    notice_delivered: bool = True
+    change: str = ""
 
 
 def save_main_red(directory: Path, result: MainRedResult) -> None:
@@ -4340,11 +4348,15 @@ def read_main_red(path: Path) -> MainRedResult:
     record = SavedRedRecord(path, "main red result")
     saved = record.table(cast(object, json.loads(path.read_text())))
     closed = record.table(saved.get("closed"))
+    delivered = saved.get("notice_delivered", True)
+    if not isinstance(delivered, bool):
+        raise GateRefused(f"{path}: invalid main red notice status")
     return MainRedResult(record.identity(saved), record.text(saved, "module"), record.text(saved, "commit"),
         record.text(saved, "tree"), record.text(saved, "latest"), record.at(saved, "finished"),
         record.text(saved, "team"), record.lines(saved, "lines"), record.assignment(saved),
         record.alert(saved.get("alerted")),
-        MainRedClosed(record.at(closed, "at"), record.text(closed, "tree")) if closed else MainRedOpen())
+        MainRedClosed(record.at(closed, "at"), record.text(closed, "tree")) if closed else MainRedOpen(),
+        delivered, "" if delivered else record.text(saved, "change"))
 
 
 @dataclass(frozen=True)
@@ -4436,10 +4448,27 @@ def _main_run(repo: Path, run: GateRun, commit: str, parent: str) -> MainRun:
                    tuple(f"{job.suite}/{job.module}" for job in jobs if not job.returncode), tuple(red))
 
 
-def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bool = False) -> None:
+def _send_main_red_notice(directory: Path, result: MainRedResult, tell: Callable[..., str | None]) -> bool:
+    key = f"main-red:{result.tree[:12]}:{result.module}"
+    text = (f"Test module {result.module} is red on main at commit {result.commit[:10]}. {result.change}\n"
+            + "\n".join(result.lines)
+            + f"\nAssign the fix, then run gate.py nightly-assigned --result {result.id} --unit UNIT.")
+    try:
+        outcome = tell(result.team, key, text, sender="gate")
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        print(f"Main red notice could not be sent: {error}", flush=True)
+        return False
+    if outcome is not None:
+        print(f"Main red notice: {outcome}", flush=True)
+    if outcome != f"told {result.team}":
+        return False
+    save_main_red(directory, replace(result, notice_delivered=True, change=""))
+    return True
+
+
+def _count_main_run(directory: Path, repo: Path, run: MainRun) -> None:
     """Join or close the open result of each module, then tell the team of each new red module."""
     from scripts.production import showrunners
-    from scripts.production import staff
     now = datetime.now(UTC).isoformat()
     red = {item.module: item for item in run.red}
     open_modules: set[str] = set()
@@ -4457,18 +4486,14 @@ def _count_main_run(directory: Path, repo: Path, run: MainRun, *, owner_told: bo
             save_main_red(directory, replace(result, closed=MainRedClosed(now, run.tree)))
             open_modules.discard(result.module)
             print(f"Main red result {result.id} closed: {result.module} passed at {run.commit[:10]}.", flush=True)
-    new = [item for item in run.red if item.module not in open_modules]
-    owner = staff.snapshot().by_id(staff.StaffId(nightly_owner(GateArguments(merge_branch="main")))) if new and owner_told else None
-    for item in new:
-        if owner is not None and item.team == owner.name:
-            print(f"Main red {item.module}: the nightly notice to {item.team} covers it.", flush=True)
+    for item in run.red:
+        if item.module in open_modules:
             continue
         identity = hashlib.sha256(f"{item.module}\n{run.tree}\n{now}".encode()).hexdigest()[:24]
-        save_main_red(directory, MainRedResult(identity, item.module, run.commit, run.tree, run.commit, now, item.team, item.lines))
-        outcome = showrunners.tell(item.team, f"main-red:{run.tree[:12]}:{item.module}",
-            f"Test module {item.module} is red on main at commit {run.commit[:10]}. {item.change}\n" + "\n".join(item.lines)
-            + f"\nAssign the fix, then run gate.py nightly-assigned --result {identity} --unit UNIT.", sender="gate")
-        print(f"Main red notice: {outcome}", flush=True)
+        result = MainRedResult(identity, item.module, run.commit, run.tree, run.commit, now, item.team, item.lines,
+                               notice_delivered=False, change=item.change)
+        save_main_red(directory, result)
+        _ = _send_main_red_notice(directory, result, showrunners.tell)
 
 
 def _keep_main_candidate(directory: Path, run: MainRun, main_tip: str) -> None:
@@ -4489,7 +4514,7 @@ def _keep_main_candidate(directory: Path, run: MainRun, main_tip: str) -> None:
     print(f"Main candidate {run.commit[:10]}: its module results count after its push to main.", flush=True)
 
 
-def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> None:
+def record_main_red(repo: Path, run: GateRun, *, origin: GateOrigin) -> None:
     """Tell the team of each test module that stays red on main.
 
     A run counts on an origin/main first-parent commit. A run on a main candidate, a commit whose
@@ -4497,10 +4522,9 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
     it after the push. A team run on its own change does not count. A run stopped at its time limit
     or by SIGTERM did not finish. A run of a checkout with uncommitted changes does not count: its
     results are not those of the commit. A red on a newer main commit joins the open result of its module,
-    and a pass on a later main commit closes it. With owner_told, the production owner already has
-    the notice, so a red without a team gets no second one.
+    and a pass on a later main commit closes it.
     """
-    if run.time_limit_report or _GATE_RECEIVED_SIGTERM.get():
+    if origin is not GateOrigin.MAIN or run.time_limit_report or _GATE_RECEIVED_SIGTERM.get():
         return
     try:
         listing = git(repo, "rev-list", "--first-parent", MAIN_REF)
@@ -4517,7 +4541,7 @@ def record_main_red(repo: Path, run: GateRun, *, owner_told: bool = False) -> No
         result = _main_run(repo, run, commit, parent)
         with main_red_lock(wait=True) as directory:
             if commit in main:
-                _count_main_run(directory, repo, result, owner_told=owner_told)
+                _count_main_run(directory, repo, result)
             else:
                 _keep_main_candidate(directory, result, main[0])
     except (GateRefused, OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
@@ -4565,11 +4589,15 @@ def alert_main_red_unassigned(directory: Path, notices: showrunners.NoticeBatch)
     for path in sorted(directory.glob("*.json")):
         try:
             result = read_main_red(path)
+            if not isinstance(result.assignment, NightlyFixUnassigned) or not isinstance(result.closed, MainRedOpen):
+                continue
+            if not result.notice_delivered:
+                changed = _send_main_red_notice(directory, result, notices.tell) or changed
+                continue
             now = datetime.now(UTC)
             since = datetime.fromisoformat(result.alerted.at if isinstance(result.alerted, NightlyAlertSent)
                                            else result.finished)
-            if (not isinstance(result.assignment, NightlyFixUnassigned) or not isinstance(result.closed, MainRedOpen)
-                    or now - since < window):
+            if now - since < window:
                 continue
             minutes = int((now - datetime.fromisoformat(result.finished)).total_seconds() // 60)
             outcome = notices.tell(result.team, f"main-red-unassigned:{result.id}",
@@ -4926,8 +4954,9 @@ def _run_types_only(args: GateArguments, repo: Path, target: Callable[[], GateTa
 
     def run_types(assigned: GateTarget) -> GateRun:
         try:
+            job = aws_test_job(args, repo) if isinstance(assigned, AwsGateAssignment) else args.gate_job
             return run_gate_suites(repo, NIGHTLY_TYPE_DIRS, module_time_limit_s=args.module_time_limit_s,
-                                   full=True, gate_job=args.gate_job, target=assigned,
+                                   full=True, gate_job=job, target=assigned,
                                    types_only=True, daily_limit=daily_limit_scope(args.daily_limit_words))
         except (GatePlacementIncomplete, NightlyTypeCheckNotRun):
             raise
@@ -5458,8 +5487,13 @@ def run_queued_nightly_types(repo: Path, type_dirs: Sequence[str], module_time_l
     tried: set[str] = set()
 
     def run_types(assigned: GateTarget) -> GateRun:
+        job = args.gate_job
+        if isinstance(assigned, AwsGateAssignment):
+            if isinstance(job, StepJob) and isinstance(gate_job, StepJob):
+                job = replace(job, unit=gate_job.unit)
+            job = aws_test_job(replace(args, gate_job=job), repo)
         run = run_gate_suites(repo, type_dirs, module_time_limit_s, full=True, target=assigned,
-                              gate_job=args.gate_job, types_only=True,
+                              gate_job=job, types_only=True,
                               daily_limit=daily_limit, place_missing_nightly_types=False)
         if isinstance(assigned, (MacLinuxAssignment, AwsGateAssignment)):
             tried.add(assigned.assignment.destination.target)
@@ -5833,6 +5867,43 @@ def _caller_address(session_id: str) -> str:
     return f"codex:{session_id}" if session_id == os.environ.get("CODEX_THREAD_ID") else f"session:{session_id}"
 
 
+def aws_staff_name(caller: admission_records.QueueCaller | admission_records.OwnerNotGiven) -> str:
+    """Use the staff list to confirm the name for the cost report."""
+    from scripts.production import staff
+
+    if isinstance(caller, admission_records.OwnerNotGiven):
+        return ""
+    members = admission_records.queue_staff()
+    if not isinstance(members, staff.StaffSnapshot):
+        return ""
+    for reference in (caller.session_id, os.environ.get("BUILDLOG_OWNER_STAFF_ID", ""), caller.name):
+        member = members.resolve_member_reference(reference)
+        if isinstance(member, staff.StaffRow):
+            owner = members.parent_of(member) if member.kind == "worker" else member
+            return owner.name if owner else ""
+    return ""
+
+
+def aws_run_unit(caller: Path | admission_records.QueueCaller | admission_records.OwnerNotGiven) -> str:
+    from scripts.buildlog.aws_costs import recorded_unit
+
+    with suppress(OSError, ValueError, LookupError, TypeError):
+        owner = admission_records.request_owner(str(caller.resolve())) if isinstance(caller, Path) else caller
+        return recorded_unit(owner.unit or aws_staff_name(owner))
+    return ""
+
+
+def aws_test_job(args: GateArguments, caller: Path | admission_records.QueueCaller | admission_records.OwnerNotGiven) -> StepJob | GateJobNotRecorded:
+    """Add the caller to the AWS record after the queue checks the command."""
+    from scripts.buildlog.aws_costs import recorded_unit
+
+    job = args.gate_job
+    if not isinstance(job, StepJob):
+        return job
+    name = recorded_unit(job.unit) if job.unit else aws_run_unit(caller)
+    return replace(job, unit=name, branch=job.branch or args.merge_branch or args.unit_branch)
+
+
 def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> int:
     from scripts.copies import copies
     try:
@@ -5844,18 +5915,24 @@ def run_tests_only(args: GateArguments, mode: SuiteMode, target: GateTarget) -> 
             else:
                 owner = copies.source_owner(repo)
             _ = cleanup.enter_context(gate_recovery(repo))
+            job = args.gate_job
+            if isinstance(target, AwsGateAssignment):
+                with suppress(OSError, ValueError, LookupError):
+                    aws_caller = (admission_records.request_owner(str(repo))
+                                  if isinstance(caller, admission_records.OwnerNotGiven) else caller)
+                    job = aws_test_job(args, aws_caller)
             _ = cleanup.enter_context(admission_records.default_owner(
                 owner if isinstance(caller, admission_records.OwnerNotGiven) else ""))
             fail_fast = GATE_FAIL_FAST.set(args.fail_fast)
             try:
                 result = run_gate_suites(repo, module_time_limit_s=args.module_time_limit_s, full=args.full,
-                                         mode=mode, gate_job=args.gate_job, target=target, named=args.modules,
+                                         mode=mode, gate_job=job, target=target, named=args.modules,
                                          daily_limit=daily_limit_scope(args.daily_limit_words), imports=args.imports)
             finally:
                 GATE_FAIL_FAST.reset(fail_fast)
             if result.time_limit_report:
                 tell_time_limit(owner, repo, result)
-            record_main_red(repo, result)
+            record_main_red(repo, result, origin=args.origin)
             return 0 if result.passed else 1
     except GatePlacementIncomplete:
         raise
@@ -5956,10 +6033,11 @@ def check_prepared_gate_source(arguments: Sequence[str], parser: argparse.Argume
         parser.error(str(error))
 
 
-def submit_committed_gate(repo: Path, arguments: Sequence[str], modules: Sequence[str]) -> int:
+def submit_committed_gate(repo: Path, arguments: Sequence[str], modules: Sequence[str], origin: GateOrigin) -> int:
     """Submit the current commit through the same handoff as copies run."""
     from scripts.build_queue import first_step
     from scripts.copies import copies
+    from scripts.production.checkpoint_gate import MAIN_GATE_ENV
 
     if checked_git(repo, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"):
         raise GateRefused("Commit your changes first. The build queue runs a commit.")
@@ -5980,7 +6058,8 @@ def submit_committed_gate(repo: Path, arguments: Sequence[str], modules: Sequenc
     with admission_records.default_owner(owner):
         try:
             return copies.run_copy(copies.CopyArguments(repo=str(repo), owner=owner), command,
-                                   copies.CommittedSource(commit), copies.NO_MERGE)
+                                   copies.CommittedSource(commit), copies.NO_MERGE,
+                                   assignments={MAIN_GATE_ENV: "1"} if origin is GateOrigin.MAIN else {})
         except copies.RunTerminated:
             print("REFUSED: TERM stopped the queued gate.", file=sys.stderr, flush=True)
             return copies.TERMINATED_EXIT
@@ -6003,6 +6082,9 @@ def is_gate_guest() -> bool:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    from scripts.production.checkpoint_gate import MAIN_GATE_ENV
+
+    origin = GateOrigin.MAIN if os.environ.pop(MAIN_GATE_ENV, "") == "1" else GateOrigin.OTHER
     prepared = os.environ.get("BUILDLOG_PREPARED_COPY")
     handed_off = caller_env.take_prepared_gate_handoff()
     import_request = os.environ.get(FAST_TRACK_IMPORTS)
@@ -6027,6 +6109,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             pid = 0
         if pid <= 0 or not isinstance(process_start(pid), Started) or not nightly_run.started_by_nightly(pid):
             parser.error(nightly_run.TYPE_CHECK_REFUSAL)
+    args.origin = origin
     args.command = ("gate.py", *arguments)
     args.gate_job = gate_job_for_command(args.command)
     source = Path(args.repo).expanduser().resolve()
@@ -6068,7 +6151,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 elif "GATE_PARENT_PID" in os.environ:
                     raise GateAssignmentRefused("The gate parent has no queue reservation")
                 else:
-                    return submit_committed_gate(git_files.locate(source).toplevel, arguments, args.modules)
+                    return submit_committed_gate(git_files.locate(source).toplevel, arguments, args.modules, origin)
             elif not args.types_only:
                 target = checked_gate_target(args)
                 if test_mode and isinstance(target, NoGateAssignment) and not args.prepared_copy:
