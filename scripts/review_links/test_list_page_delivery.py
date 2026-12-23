@@ -2163,6 +2163,13 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
         saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[notice.request]
         self.assertEqual((saved.state, saved.failed_recipients), ("pending", (MORTY.id,)))
+        root = self.root / "reviews"
+        question = list_page.submit(root, urlencode(self.fields(list_records.load(MORTY.id, item.id), "question", words="Which check is next?")),
+                                    change_page.DeliveryStatus(root))
+        wire.reset_mock()
+        with patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)):
+            list_page.deliver(question)
+        self.assertEqual({cast(float, call.kwargs["timeout"]) for call in wire.call_args_list}, {55})
 
     def test_start_names_the_owner_after_an_unconfirmed_send(self) -> None:
         item = self.add("Check the start", owner=MORTY.id)
@@ -2301,6 +2308,11 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                             else:
                                 self.assertEqual(alert.call_count, int(stopped and turn >= 3))
                             self.assertEqual(sum(call.args[0] == OWNER.id for call in wire.call_args_list), 1 if left else turn)
+                        if case == "owner left":
+                            with (patch.object(staff, "snapshot", return_value=staff.StaffSnapshot((MORTY,))),
+                                  change_page.retry_saved_words()):
+                                _ = list_page.deliver_go(root, go_id, retry_words=True)
+                            self.assertEqual(alert.call_count, 2)
                         log.assert_called_once_with(MORTY.id, item.id, go_id, OWNER.id)
                     with (patch.object(change_page, "send_to_staff") as wire, patch.object(list_page, "NOTICE_LOCK_SECONDS", 0),
                           go_ledger.delivery_lock(root, go_id)):
@@ -2540,8 +2552,15 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 self.assertEqual((alert.call_count, log.call_count), (len(reported) if check > 2 else 0,) * 2)
             wire.assert_not_called()
         self.assertEqual(len(errors.getvalue().splitlines()), len(reported), errors.getvalue())
-        with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
-            list_page.recover_goes(root)
+        with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as wire,
+              patch.object(go_ledger, "delivery_lock", wraps=go_ledger.delivery_lock) as lock, change_page.retry_saved_words()):
+            _ = list_page.deliver_go(root, go_id, retry_words=True)
+        # The timer cannot repeat this press, so the press waits for the lock.
+        lock.assert_called_once_with(root, go_id, wait_seconds=None)
+        # Each alert has all the words that the person gets.
+        self.assertEqual({cast(list[change_page.DeliveryFailure], call.args[0])[0].recipient: call.kwargs["message"]
+                          for call in alert.call_args_list},
+                         {call.args[0]: call.args[2] for call in wire.call_args_list})
         self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.DeliveryConfirmed)
         self.assertFalse(path.exists())
 

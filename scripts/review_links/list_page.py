@@ -5510,6 +5510,7 @@ def send_to_recipients(people: tuple[staff.StaffId, ...], text: str, key: str, m
     for person in people:
         if person not in members.rows_by_id:
             if not notice_alerts.former_owner_received(key, person):
+                notice_alerts.start_group(key, person, members)
                 failures.append(change_page.DeliveryFailure(person, staff.NAME_UNAVAILABLE))
         else:
             notice_alerts.start_group(key, person, members)
@@ -5715,7 +5716,8 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
     if isinstance(delivery, change_page.NoMessageDelivery):
         return change_page.DeliveryUnconfirmed()
     if isinstance(delivery, ListQuestionDelivery):
-        return change_page.deliver_with_outcome(delivery.delivery, delivery.status)
+        with unrouted_alert.limited_list_sends():
+            return change_page.deliver_with_outcome(delivery.delivery, delivery.status)
     unconfirmed = change_page.DeliveryUnconfirmed()
     outcome: change_page.DeliveryOutcome = unconfirmed
     attempted = False
@@ -5979,8 +5981,12 @@ def go_words_status(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
 
 def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False,
                timer_check: bool = False) -> change_page.DeliveryOutcome:
-    """Serialize delivery of one Go across browser retries, startup and timer recovery."""
-    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=NOTICE_LOCK_SECONDS) as lock:
+    """Serialize delivery of one Go across browser retries, startup and timer recovery.
+
+    The timer cannot repeat a press of Retry, so that press waits until the other send ends.
+    """
+    wait_seconds = None if change_page.retry_requested() and not timer_check else NOTICE_LOCK_SECONDS
+    with go_ledger.delivery_lock(ledger, go_id, wait_seconds=wait_seconds) as lock:
         if lock is not file_lock.LockResult.BUSY:
             return _deliver_go(ledger, go_id, retry_words=retry_words)
     return _count_busy_go(ledger, go_id) if timer_check else change_page.DeliveryUnconfirmed()
@@ -5988,6 +5994,21 @@ def deliver_go(ledger: Path, go_id: str, *, retry_words: bool = False,
 
 def _go_alert_title(ask: list_records.Ask) -> str:
     return "List answer needs attention" if ask.kind is list_records.AskKind.CHOICE else "List Go needs attention"
+
+
+def _go_next_step(item: list_records.ListItem, keeper: staff.StaffId, go_id: str,
+                  retrying: Collection[str]) -> tuple[list_records.PageFeedback | None, staff.StaffId | None]:
+    """Return the next-step notice of a Go and the person who gets it together with the Go."""
+    notice = the_list.feedback_requests(item).get(the_list.go_next_step_request(go_id))
+    producer = None if notice is None else notice.recipient_id(keeper)
+    return notice, producer if notice is not None and (notice.state == "pending" or producer in retrying) else None
+
+
+def _go_text(person: str, message: str, next_step: str, entry: go_ledger.GoRecord) -> str:
+    """Join the words that one person gets for a Go."""
+    text = message + "\n" + next_step if next_step else message
+    return (duty_alert.Recipient(staff.StaffId(person), staff.Duty.GO_COPIES).message(text)
+            if person == entry.get("copy_fallback") else text)
 
 
 def _count_busy_go(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
@@ -6003,9 +6024,15 @@ def _count_busy_go(ledger: Path, go_id: str) -> change_page.DeliveryOutcome:
     source = list_records.folder(keeper) / f"{item.id}.md"
     failures: list[change_page.DeliveryFailure] = [change_page.UnconfirmedDelivery(person, "The Go lock is busy.", stopped=True)
                                                    for person in recipients]
-    _, no_new_name = apply_notices(keeper, item, members, change_page.review_delivery_key(source, item.id, go_id), recipients, failures,
-                                   go_ledger.message(item, ask, entry, target.name if target is not None else ask.target),
+    key = change_page.review_delivery_key(source, item.id, go_id)
+    message = go_ledger.message(item, ask, entry, target.name if target is not None else ask.target)
+    notice, with_next_step = _go_next_step(item, keeper, go_id, entry.get("words_unconfirmed", ()))
+    no_new_name: set[staff.StaffId] = set()
+    for person in recipients:
+        next_step = notice.words if notice is not None and person == with_next_step else ""
+        _, waiting = apply_notices(keeper, item, members, key, (person,), failures, _go_text(person, message, next_step, entry),
                                    title=_go_alert_title(ask), lock_busy=True)
+        no_new_name.update(waiting)
     failures = [failure for failure in failures if failure.recipient not in no_new_name or entry["reported"].get(str(failure.recipient))]
     if not failures:
         return change_page.DeliveryUnconfirmed(needs_staff_receipt=True)
@@ -6055,9 +6082,7 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     source = list_records.folder(keeper) / f"{item.id}.md"
     key = change_page.review_delivery_key(source, item.id, go_id)
     next_step = the_list.go_next_step_request(go_id)
-    notice = the_list.feedback_requests(item).get(next_step)
-    producer = None if notice is None else notice.recipient_id(keeper)
-    with_next_step = producer if notice is not None and (notice.state == "pending" or producer in retrying_words) else None
+    notice, with_next_step = _go_next_step(item, keeper, go_id, retrying_words)
     pending_words: set[staff.StaffId] = set()
     unconfirmed: set[staff.StaffId] = set()
     copy_fallback = entry.get("copy_fallback")
@@ -6079,16 +6104,12 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     plain = tuple(recipient for recipient in recipients if recipient != with_next_step)
     failures = send_go(tuple(recipient for recipient in plain if recipient != copy_fallback), message)
     if copy_fallback is not None and copy_fallback in plain:
-        fallback = duty_alert.Recipient(staff.StaffId(copy_fallback), staff.Duty.GO_COPIES)
-        failures.extend(send_go((fallback.staff_id,), fallback.message(message)))
+        failures.extend(send_go((staff.StaffId(copy_fallback),), _go_text(copy_fallback, message, "", entry)))
     failed = {failure.recipient for failure in failures}
     sent = [recipient for recipient in plain if recipient not in failed and recipient not in unconfirmed]
     if with_next_step is not None and with_next_step in recipients:
         def send(_: list_records.ListItem, saved: list_records.PageFeedback) -> list_records.PageFeedback:
-            text = message + "\n" + saved.words
-            if with_next_step == copy_fallback:
-                text = duty_alert.Recipient(with_next_step, staff.Duty.GO_COPIES).message(text)
-            missed = send_go((with_next_step,), text)
+            missed = send_go((with_next_step,), _go_text(with_next_step, message, saved.words, entry))
             failures.extend(missed)
             if missed or with_next_step in unconfirmed:
                 return saved
@@ -6239,7 +6260,8 @@ def _recover_questions(entry: ListRecord, status: change_page.DeliveryStatus, st
             if message.local_question and message.intent is not None:
                 try:
                     pending = list_question_delivery.claim_saved_question(entry.keeper, entry.item, message, status)
-                    change_page.deliver(pending, status)
+                    with unrouted_alert.limited_list_sends():
+                        change_page.deliver(pending, status)
                 except Exception as error:
                     print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
     else:
@@ -6247,7 +6269,8 @@ def _recover_questions(entry: ListRecord, status: change_page.DeliveryStatus, st
             if stopping():
                 return
             try:
-                change_page.deliver(_replay_ask(entry.keeper, entry.item, receipt, status), status)
+                with unrouted_alert.limited_list_sends():
+                    change_page.deliver(_replay_ask(entry.keeper, entry.item, receipt, status), status)
             except Exception as error:
                 print(f"List question recovery {entry.key}: {error}", file=sys.stderr)
 

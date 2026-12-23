@@ -181,6 +181,29 @@ class NoticeStates(ReviewLinksServerFixture):
                     self.assertEqual(copies.call_count, total)
                     self.assertEqual(parent.call_count, total // 3)
 
+    def test_each_worker_session_gets_at_most_three_copies(self) -> None:
+        fixture, worker, key, go_id = self.worker_go()
+        with (patch.object(review_hold, "request_kept_delivery"), patch.object(review_hold, "start_kept_delivery"),
+              patch.object(unrouted_alert, "subprocess", self.go_bridge(key, worker.id)),
+              patch.object(send, "resolve_recipient") as route,
+              patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")) as copies,
+              patch.object(send, "send_director_handoff", side_effect=self.accept_alert()) as parent):
+            first, second, third = str(worker.current_session), str(uuid4()), str(uuid4())
+            # The worker changes its session while the queue still has the notice.
+            for session, checks, total, alerts in ((first, 1, 2, 0), (second, 4, 5, 1), (first, 2, 5, 1), (third, 1, 7, 1),
+                                                   (second, 2, 7, 2), (first, 1, 7, 2)):
+                with self.subTest(session=session, total=total):
+                    row = replace(worker, current_session=staff.StaffId(session))
+                    fixture.staff_rows[worker.id] = row
+                    route.return_value = send.PaneWorkerRecipient(row)
+                    for _ in range(checks):
+                        _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+                        _ = send.deliver_kept(worker.id)
+                    self.assertEqual((copies.call_count, parent.call_count), (total, alerts))
+            with change_page.retry_saved_words():
+                _ = list_page.deliver_go(self.root, go_id, retry_words=True)
+            self.assertEqual((copies.call_count, send.review_copies(key, worker.id)), (8, 1))
+
     @staticmethod
     def accept_alert(failures: int = 0) -> Callable[[str, str, send.QueuedMessage, str], send.DirectorHandoff]:
         """Record each accepted alert, as the sender does. The first alerts can fail."""

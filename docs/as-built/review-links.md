@@ -3443,6 +3443,7 @@ The name shows at `delivery_copy_limit` such checks. The List then sends one ale
 The List reads the key file without the lock to find an accepted alert of the sender.
 An unreadable key state shows the name. This difference is wanted: a busy lock is usually free again in the next minute, and an unreadable state gives no proof of delivery.
 The timer and the page actions wait two seconds for the delivery lock of a Go. A press that finds the lock busy adds no stop, and the timer sends the Go.
+The timer cannot repeat a press of **Retry**. Thus, that press waits until the other send ends.
 The timer and the page actions wait two seconds for each lock of a Studio alert.
 If a lock stays busy, the timer continues with the next notice and tries again the next minute. A busy lock gives no error line before the stop limit.
 A busy group lock has this effect only for its recipient.
@@ -3474,7 +3475,8 @@ Thus, no second stop alert follows an accepted alert. **Retry words** removes th
 The timer lists the files before it reads open notices. It removes obsolete files only after a complete read.
 The removal has these limits. A change outside them goes to bob first.
 
-- The code sets the folder. No path comes from input or configuration.
+- The code sets the folder name `notice-alerts`. The base folder comes from `REVIEW_LINKS_ROOT`, or from `review_links_directory` in the configuration.
+- Each file name is a hash of the notice key and the person. No other part of the path comes from input or configuration.
 - It removes files in that folder only. It removes no folder and reads no subfolder.
 
 Two checks at the same time use one group, so both use the same alert key. Each file has its own lock. A notice never waits for another notice.
@@ -3503,8 +3505,10 @@ They start another group only if the recipient has a session that received no pr
 Each group uses the same notice key and can send up to three copies.
 When a queue row for a worker ends before the copy limit, the next List check queues the notice again and continues the count.
 Thus, a worker session gets at most three copies of a notice. **Retry words** or a new session starts the count again.
-A worker receipt does not hold the session, so the sender saves each session that gets a copy in `worker_sessions`.
-A copy from the queue also marks the session. An unknown session starts no new count.
+A worker receipt does not hold the session, so the sender saves the copy count of each session in `worker_sessions`.
+A copy from the queue also adds to this count. An unknown session starts no new count.
+If the worker changes its session while the queue has the notice, the queue uses the count of the new session.
+If the worker returns to a session that has three copies, that session gets no more copies.
 If a worker has no open pane or its pane is blocked, its queue keeps the words and its holder gets one alert with the full words.
 The name clears only when the worker gives a receipt.
 The other machine needs this version before it receives `--retry-words` because an older `send.py` refuses the option.
