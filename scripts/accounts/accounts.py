@@ -2088,6 +2088,7 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
         environment = environment.copy()
         codex_settings: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
         requested_account = environment.pop(LAUNCH_ACCOUNT_REQUEST, "")
+        kept_launch = member_launch.take_kept_launch(environment)
         identity = {**environment, "STAFF_ID": member.id} if isinstance(member, session_folder.Member) else environment
         configured: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
         intent = member_launch.bound_unit_launch(environment)
@@ -2136,6 +2137,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                         and environment.get(models_registry.OPERATION_ENVIRONMENT[0])):
                     configuration = models_registry.launch_snapshot(environment)
                     configured = member_launch.configured_launch(row.id, worker_family=tool, configuration=configuration)
+                elif kept_launch is not None and kept_launch.account.tool == tool and base_kind(row.kind) in ("unit", "showrunner"):
+                    configured = kept_launch
                 elif (session := member_launch.session_reference(tool, arguments)) and (
                         tool == "codex" or session == row.current_session
                         or claude_flags.parse_claude_flags(arguments).value(claude_flags.RESUME_FLAGS)):

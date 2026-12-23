@@ -17,7 +17,7 @@ from unittest.mock import patch
 from uuid import uuid4
 from subprocess import CompletedProcess
 
-from scripts.production import add_unit
+from scripts.production import add_unit, unit_config
 from scripts.lib import autocompact, models_registry
 from scripts.lib.groups_file_test_support import checked_groups_file
 from scripts.lib.test_models_registry import registry_text, write_registry
@@ -602,14 +602,23 @@ class AddUnitAccountsTests(AddUnitTestCase):
                     self.assertFalse(codex_start(claude, claim))
                     closed.assert_called_once_with("fixture", "w1:p1")
                     self.assertFalse(opening_file.exists())
-                    # A new Codex start uses the empty pane again.
                     self.assertTrue(codex_start(codex, claim))
-                    self.assertEqual(json.loads(opening_file.read_text()), claim)
-                    closed.assert_called_once()
+                    self.assertEqual(closed.call_count, 2)
+                    self.assertFalse(opening_file.exists())
         self.assertTrue(codex_start(claude, {"session_id": native, "terminal": "saved"}, native))
-        self.assertFalse(codex_start(codex, {"session_id": native}))
-        opening_file.unlink()
+        home = Path(self.env["HOME"]) / ".claude2"
+        transcript = home / "projects/fixture" / f"{native}.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        _ = transcript.write_text("{}\n")
+        saved = {"session_id": native, "config_dir": str(home)}
+        self.assertFalse(codex_start(codex, saved))
+        self.assertTrue(opening_file.exists())
+        transcript.unlink()
+        with self.subTest(claude="no conversation"):
+            self.assertTrue(codex_start(codex, saved))
+            self.assertFalse(opening_file.exists())
 
+        _ = transcript.write_text("{}\n")
         row = fixture_member("unit", name=name, parent=staff.ReportsTo(production.owner.id), runtime_id=native)
         with self.subTest(enrolled="claude"):
             self.assertFalse(codex_start(codex, {}))
@@ -685,7 +694,11 @@ class AddUnitAccountsTests(AddUnitTestCase):
     def test_live_codex_unit_drops_an_empty_start_and_uses_the_current_role(self) -> None:
         self.check_named_codex_unit_account("direct", live_row="unit.live-dropped-direct", empty=True)
 
-    def check_named_codex_unit_account(self, unit_type: staff.UnitType, *, live_row: str = "", empty: bool = False) -> None:
+    def test_live_codex_unit_takes_the_row_of_a_claude_start_without_a_conversation(self) -> None:
+        self.check_named_codex_unit_account("direct", live_row="unit.live-codex-direct", enrolled=True)
+
+    def check_named_codex_unit_account(self, unit_type: staff.UnitType, *, live_row: str = "", empty: bool = False,
+                                       enrolled: bool = False) -> None:
         live = bool(live_row)
         name = f"live-{'dropped' if empty else 'codex'}-{unit_type}" if live else f"i1716-00e4a339-5-codex-{unit_type}"
         identity = fixture_runtime_id(name)
@@ -770,6 +783,16 @@ class AddUnitAccountsTests(AddUnitTestCase):
             production = read_production(self.production_name)
         intent_file = add_unit.unit_intent_path(production, name)
         opening_file = add_unit.opening_record(production, name)
+        claude_row = None
+        if enrolled:
+            _ = self.git("worktree", "add", str(self.unit_tree(name)), "-b", f"{name}-worktree")
+            _ = unit_config.write(self.unit_tree(name), unit_config.UnitConfig(unit_config.StandbyPlan(), unit_config.NoAppPort(), ()))
+            with patch.dict(os.environ, self.env):
+                claude_row = staff.ensure("unit", name=name, parent=staff.ReportsTo(production.owner.id),
+                                          worktree=staff.PresentWorktree("natedev", self.unit_tree(name)),
+                                          runtime_id=fixture_runtime_id("claude-start"), unit_type=unit_type)
+            opening_file.parent.mkdir(parents=True, exist_ok=True)
+            _ = opening_file.write_text(json.dumps({"session_id": claude_row.current_session, "config_dir": str(home / ".claude2")}))
         roster = self.staff.staff_file.read_bytes()
         with (patch.object(role_map, "is_role_map_host", return_value=True),
               patch.object(herdr, "start_server"),
@@ -799,12 +822,14 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 # The start made no conversation and its process ended.
                 running = False
                 _ = write_registry(self.agent_config, {'roles': {'unit': 'codex:gpt-test:medium'}})
-                again = self.cli(*command)
+                with patch.object(herdr, "close_agent") as closed:
+                    again = self.cli(*command)
+                closed.assert_called_once_with(herdr.shared_session(), pane)
                 self.assertIn(add_unit.dropped_start(name), again.stdout, again.stderr)
                 self.assertIn("destination never became ready", again.stderr)
                 self.assertEqual(len(attempts), 2)
                 self.assertNotIn("resume", attempts[-1])
-                opened.assert_called_once()
+                self.assertEqual(opened.call_count, 2)
                 self.assertIn("codex:gpt-test:medium", intent_file.read_text())
                 return
             if live:
@@ -848,8 +873,14 @@ class AddUnitAccountsTests(AddUnitTestCase):
             self.assertFalse(intent_file.exists())
             first_owner = staff.authority_snapshot().by_current_session(identity)
             assert first_owner is not None
+            if claude_row is not None:
+                self.assertEqual(first_owner.id, claude_row.id)
             running = False
             # The role of the live unit names only Claude now. The conversation keeps its program.
+            if repeats:
+                # An intent of the finished start does not bind this resume to its settings.
+                _ = write_registry(self.agent_config, {'roles': {'unit': 'codex:gpt-test:medium'}})
+                _ = intent_file.write_bytes(saved)
             resumed = self.cli(*command, "--resume", identity, "--cwd", str(self.unit_tree(name)))
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertEqual(len(attempts), 2 + repeats)

@@ -572,16 +572,17 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
         _ = self.named_account()
         transcript = home / ".claude2" / "projects/fixture" / f"{native}.jsonl"
-        for conversation in (True, False):
-            with self.subTest(conversation=conversation):
+        for conversation, resume in ((True, ()), (True, ("--resume", native, "--cwd", str(self.root))), (False, ())):
+            with self.subTest(conversation=conversation, resume=resume):
                 if conversation:
                     transcript.parent.mkdir(parents=True, exist_ok=True)
                     write_text_atomic(transcript, '{}\n')
                 else:
                     transcript.unlink()
                 with patch.object(add_showrunner, "launch", side_effect=OSError("fixture launch")) as launch:
-                    repeat = self.run_command("kid")
+                    repeat = self.run_command("kid", *resume)
                 self.assertIn("fixture launch", repeat.stderr)
+                self.assertEqual(launch.call_args.kwargs["kept"], conversation)
                 selected = cast(accounts.NamedAccount | accounts.CodexWorkersAccount, launch.call_args.args[5])
                 profile = cast(models_registry.ResolvedProfile, launch.call_args.kwargs["profile"])
                 if conversation:

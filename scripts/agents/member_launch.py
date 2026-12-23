@@ -4,12 +4,14 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from importlib import import_module
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Literal, NewType, NotRequired, Protocol, TypedDict, cast
 
 from scripts.accounts import moves, role_map
@@ -29,6 +31,7 @@ Family = Literal["claude", "codex"]
 DirectorRole = Literal["unit", "showrunner"]
 DOCUMENT_JOB_ENV = "DOCUMENT_JOB"
 UNIT_LAUNCH_INTENT_ENV = "UNIT_LAUNCH_INTENT_FILE"
+KEPT_LAUNCH_ENV = "STAFF_KEPT_LAUNCH_FILE"
 
 
 @dataclass(frozen=True)
@@ -205,6 +208,34 @@ def bound_unit_launch(environment: Mapping[str, str]) -> UnitLaunchIntent | NoUn
     if isinstance(intent, NoUnitLaunchIntent):
         raise LaunchConfigurationRefused("unit launch intent is missing")
     return intent
+
+
+@contextmanager
+def bind_kept_launch(launch: ConfiguredLaunch | None) -> Generator[dict[str, str]]:
+    """Give the pane program the settings of a saved start. The file ends with this start."""
+    if launch is None:
+        yield {}
+        return
+    with TemporaryDirectory(prefix="kept-launch-") as folder:
+        path = Path(folder) / "launch.json"
+        _ = path.write_text(json.dumps({"account": launch.account.label, "model": launch.model, "effort": launch.effort}),
+                            encoding="utf-8")
+        yield {KEPT_LAUNCH_ENV: str(path)}
+
+
+def take_kept_launch(environment: MutableMapping[str, str]) -> ConfiguredLaunch | None:
+    """Read the settings of a saved start. A later start in the same pane finds no file."""
+    supplied = environment.pop(KEPT_LAUNCH_ENV, "")
+    try:
+        fields = cast(dict[str, str], json.loads(Path(supplied).read_text(encoding="utf-8"))) if supplied else None
+    except FileNotFoundError:
+        fields = None
+    if fields is None:
+        return None
+    account = parse_account_label(fields["account"])
+    if not isinstance(account, NumberedAccountLabel):
+        raise LaunchConfigurationRefused("saved start: expected a numbered account")
+    return ConfiguredLaunch(account, ModelId(fields["model"]), Effort(fields["effort"]))
 
 
 @dataclass(frozen=True)
