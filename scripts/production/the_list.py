@@ -7276,6 +7276,14 @@ class SequenceLink:
         return SequenceLink(fields[0], fields[1], LinkOrder(fields[2]))
 
 
+def _step_height(member: int, path: frozenset[int], followers: Mapping[int, Sequence[int]],
+                 heights: dict[int, int]) -> int:
+    if member not in heights:
+        later = [after for after in followers.get(member, ()) if after not in path]
+        heights[member] = 1 + max((_step_height(after, path | {member}, followers, heights) for after in later), default=-1)
+    return heights[member]
+
+
 class SequenceLinkIndex:
     """Index direct links and share each After group among its members."""
 
@@ -7323,14 +7331,7 @@ class SequenceLinkIndex:
             followers.setdefault(link.target, []).append(link.item)
         members = {member for link in group for member in (link.item, link.target)}
         heights: dict[int, int] = {}
-
-        def height(current: int, path: frozenset[int]) -> int:
-            if current not in heights:
-                later = [after for after in followers.get(current, ()) if after not in path]
-                heights[current] = 1 + max((height(after, path | {current}) for after in later), default=-1)
-            return heights[current]
-
-        top = max(height(member, frozenset()) for member in sorted(members))
+        top = max(_step_height(member, frozenset(), followers, heights) for member in sorted(members))
         return tuple(tuple(sorted(member for member in members if heights[member] == level))
                      for level in range(top, -1, -1))
 
