@@ -18,11 +18,14 @@ completes.
    beside one still running leaves that one open. Then run
    `progress_history.py start-phase --session-dir "${SESSION_DIR}"
    --phase-id <id> --phase-title <title> --work-order-file
-   "${PHASE_DIR}/implementation_prompt.md"`. When the phase heading is only in a
+   "${PHASE_DIR}/implementation_prompt.md"`.
+   For a sequenced plan, use `start-phase --phase-id <number> --phase-title "<title>" --item L<number>`.
+   Keep `--session-dir` and `--work-order-file`. Omit `--plan-doc`.
+   For a phased plan, when the phase heading is only in a
    phase worktree's plan, add `--plan-doc <that plan>`. Add `--item L<n>` when
    the work serves a List item that neither the phase id nor a `List <n>` line in
-   the prompt names. Use `ad hoc` plus scope without a
-   phased plan; pass the original prompt only. Both run before the dispatch in
+   the prompt names. Without a plan, use `ad hoc` plus scope.
+   Pass the original prompt only for ad hoc work. Both run before the dispatch in
    step 4, never after it.
 3. `~/.claude/config/models.conf` owns worker family/model/effort, one row
    per kind. On a worker's first phase, its kind is its opening role from the Work

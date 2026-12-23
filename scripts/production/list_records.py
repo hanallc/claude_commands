@@ -28,6 +28,7 @@ from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
+from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
@@ -37,23 +38,11 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
-class ItemState(StrEnum):
-    NEW = "New"
-    # List 1103: the item has an owner and a place in that owner's queue.
-    QUEUED = "Queued"
-    WORKING = "Working"
-    ANSWERED = "Answered"
-    SCHEDULED = "Scheduled"
-    DELIVERED = "Delivered"
-    CLOSED = "Closed"
+class ActionChanged(ListError, question_record.AnswerRefused):
+    """The item no longer permits the action on the signed form."""
 
 
-class ItemMark(StrEnum):
-    NEEDS_ME = "Needs me"
-    WAITING_ON_QUESTION = "Waiting on question"
-    NEW_ANSWER = "New answer"
-    BLOCKED = "Blocked"
-    PAUSED = "Paused"
+AFTER_CONDITION = "Delivered"
 
 
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
@@ -79,20 +68,6 @@ class ReportKind(StrEnum):
     PROPOSAL = "Proposal"
     EFFICIENCY = "Efficiency"
     TASK = "Task"
-
-
-class ItemType(StrEnum):
-    """Item 941: each item has exactly one type."""
-
-    BUG = "Bug"
-    ENHANCEMENT = "Enhancement"
-    FEATURE = "Feature"
-    INVESTIGATION = "Investigation"
-    PROPOSAL = "Proposal"
-    QUESTION = "Question"
-    TASK = "Task"
-    PLAN = "Plan"
-    SCHEDULED = "Scheduled"
 
 
 OFFERED_TYPES = tuple(kind for kind in ItemType if kind not in (ItemType.PLAN, ItemType.SCHEDULED))
@@ -915,6 +890,12 @@ class AwaitingInstruction(StrEnum):
 
 
 @dataclass(frozen=True)
+class AwaitingArrival:
+    """The sender holds the instruction. The producer hears of it at the report time."""
+    report_at: datetime
+
+
+@dataclass(frozen=True)
 class AwaitingConfirmation:
     deadline: datetime
 
@@ -925,18 +906,24 @@ class RunResult(StrEnum):
     MANUALLY_SETTLED = "manually settled"
 
 
-RunConfirmation = AwaitingInstruction | AwaitingConfirmation | RunResult
+RunConfirmation = AwaitingInstruction | AwaitingArrival | AwaitingConfirmation | RunResult
 
 
 class RunNotice(StrEnum):
     OWNER_START = "owner start"
     PRODUCER_START = "producer start"
+    PRODUCER_HELD = "producer held"
     PRODUCER_TIMEOUT = "producer timeout"
     # Only older records hold this phone push; the List never sends it.
     USER_TIMEOUT = "user timeout"
 
 
 START_NOTICES = (RunNotice.OWNER_START, RunNotice.PRODUCER_START)
+
+
+def run_start_notices(owner: staff.StaffId, producer: staff.StaffId) -> tuple[RunNotice, ...]:
+    """One person who is the owner and the producer gets the instruction only."""
+    return (RunNotice.OWNER_START,) if owner == producer else START_NOTICES
 
 
 TIMEOUT_NOTICES = (RunNotice.PRODUCER_TIMEOUT,)
@@ -948,6 +935,7 @@ _OLDER_TIMEOUT_NOTICES = (RunNotice.USER_TIMEOUT, RunNotice.PRODUCER_TIMEOUT)
 class NoticeState(StrEnum):
     READY = "ready"
     SENDING = "sending"
+    HELD = "held"
     ACCEPTED = "accepted"
     UNCERTAIN = "uncertain"
 
@@ -958,7 +946,7 @@ class ScheduledNotice:
     state: NoticeState = NoticeState.READY
 
     def needs_check(self) -> bool:
-        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING)
+        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING, NoticeState.HELD)
 
 
 @dataclass(frozen=True)
@@ -972,6 +960,12 @@ class RunDelivery:
     confirmation: RunConfirmation
     notices: tuple[ScheduledNotice, ...]
 
+    def end_hold(self, state: NoticeState = NoticeState.ACCEPTED) -> RunDelivery:
+        """Settle the held instruction and drop a held message that the producer did not get yet."""
+        return replace(self, notices=tuple(
+            replace(notice, state=state) if notice.kind is RunNotice.OWNER_START else notice for notice in self.notices
+            if notice != ScheduledNotice(RunNotice.PRODUCER_HELD)))
+
     def log_text(self) -> str:
         due = schedule_time_text(self.run.start)
         match self.confirmation:
@@ -983,6 +977,8 @@ class RunDelivery:
                 status = "Settled by a manual state change."
             case AwaitingInstruction.OWNER:
                 status = "Sending the instruction."
+            case AwaitingArrival():
+                status = "Instruction held. Not delivered yet."
             case AwaitingConfirmation():
                 owner = next(notice for notice in self.notices if notice.kind is RunNotice.OWNER_START)
                 status = ("Instruction sent. Waiting for confirmation." if owner.state is NoticeState.ACCEPTED
@@ -1683,6 +1679,8 @@ def read_run_delivery(raw: object) -> RunDelivery:
         name = field_text(fields["confirmation"], "confirmation")
         if name == "waiting for confirmation":
             confirmation: RunConfirmation = AwaitingConfirmation(required_time(confirm_by))
+        elif name == "waiting for arrival":
+            confirmation = AwaitingArrival(required_time(confirm_by))
         else:
             if confirm_by:
                 raise ListError("unexpected scheduled run confirmation deadline")
@@ -2286,9 +2284,14 @@ def validate_item(item: ListItem) -> None:
         confirmation = delivery.confirmation
         if isinstance(confirmation, AwaitingConfirmation):
             validate_time(confirmation.deadline)
+        if isinstance(confirmation, AwaitingArrival):
+            validate_time(confirmation.report_at)
         timeouts = (TIMEOUT_NOTICES, _OLDER_TIMEOUT_NOTICES) if confirmation is RunResult.NOT_CONFIRMED else ((),)
         kinds = {notice.kind for notice in delivery.notices}
-        if (len(delivery.notices) != len(kinds) or kinds not in [{*START_NOTICES, *timeout} for timeout in timeouts]
+        # An older run of one person has both start notices.
+        starts = (START_NOTICES, run_start_notices(delivery.owner, delivery.producer))
+        if (len(delivery.notices) != len(kinds)
+                or kinds - {RunNotice.PRODUCER_HELD} not in [{*start, *timeout} for start in starts for timeout in timeouts]
                 or not re.fullmatch("[a-f0-9]{32}", delivery.key)
                 or delivery.key in seen_runs or delivery.log_index in seen_logs
                 or not 0 <= delivery.log_index < len(item.log)
@@ -2296,7 +2299,9 @@ def validate_item(item: ListItem) -> None:
             raise ListError("invalid scheduled run delivery or log reference")
         owner = next(notice for notice in delivery.notices if notice.kind is RunNotice.OWNER_START)
         if (confirmation is AwaitingInstruction.OWNER and not owner.needs_check()
-                or isinstance(confirmation, AwaitingConfirmation) and owner.needs_check()):
+                or isinstance(confirmation, AwaitingConfirmation) and owner.needs_check()
+                or isinstance(confirmation, AwaitingArrival) != (owner.state is NoticeState.HELD)
+                or confirmation is AwaitingInstruction.OWNER and RunNotice.PRODUCER_HELD in kinds):
             raise ListError("invalid owner instruction state for confirmation")
         seen_runs.add(delivery.key)
         seen_logs.add(delivery.log_index)
@@ -2399,7 +2404,9 @@ def item_type(item: ListItem | ListSummary) -> ItemType | NoItemType:
     return kind
 
 
-def is_question_type(item: ListItem) -> bool:
+def is_question_type(item: ListItem | ListSummary) -> bool:
+    if isinstance(item, ListSummary):
+        return item.is_question
     return (item_type(item) is ItemType.QUESTION
             or not work_type(item) and item.keyless_question_kind is not NoQuestionItem.ORDINARY)
 
@@ -2475,7 +2482,9 @@ def change_verdicts(item: ListItem, key: str) -> tuple[ChangeVerdict, ...]:
                  if isinstance(entry.what, ChangeVerdict) and entry.what.evidence_key == key)
 
 
-def shown_step(item: ListItem) -> WorkStep | NoStep:
+def shown_step(item: ListItem | ListSummary) -> WorkStep | NoStep:
+    if isinstance(item, ListSummary):
+        return item.step
     if item.state is not ItemState.WORKING:
         return NoStep.ABSENT
     seen: set[str] = set()
@@ -3480,6 +3489,15 @@ class ListSummary:
     news_time: Timestamp
     blocked_by: tuple[ItemDependency, ...]
     start_delay_hours: int
+    step: WorkStep | NoStep
+    part_of: int | NoPlan
+    # True only if the item names a Plan and reached Delivered at least once.
+    delivered_in_plan: bool
+    plan_approved: bool
+    design: Design | NoDesign
+    not_before: Timestamp
+    is_question: bool
+    tags: tuple[Tag, ...]
 
     @property
     def id(self) -> str:
@@ -3490,16 +3508,26 @@ class ListSummary:
         return f"{self.keeper}/{self.id}"
 
 
+# The saved text of these keys is the key itself.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
+
+
 def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                      naming: tuple[str, ...] = (),
                       skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
                       skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
+
+    With naming, decode only the rows whose saved text holds one of these keys. The search is much faster than
+    the decode of each row. A key that JSON or the record header can escape selects every row. A row with no
+    valid header still raises an error, because the scan cannot tell which keys the row held.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
+    wanted = naming if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
     rows: list[ScannedListRow] = []
     path = record_store.list_root()
     seen: set[Path] = set()
@@ -3530,6 +3558,11 @@ def scan_list_records(*, require_root: bool = False,
                     continue
                 location = f"{keeper}/{stem}"
                 try:
+                    if wanted:
+                        text = store.text(stem)
+                        _ = store.parse_text(stem, text)
+                        if not any(key in text for key in wanted):
+                            continue
                     item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
                     rows.append(ScannedListRow(keeper, load(keeper, stem) if item is None else item))
                 except (OSError, ListError, RecursionError) as error:

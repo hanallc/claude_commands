@@ -120,7 +120,7 @@ class GateWaitTests(unittest.TestCase):
     def test_a_resumed_gate_forgets_a_submission_with_its_receipt(self) -> None:
         controller = self.submitted(receipt=True)
         with mock.patch.dict(os.environ, {waits.WAIT_RESUME_ENV: str(controller.record), waits.WAIT_END_ENV: "ended"}):
-            cloud_gate_run.finish_resumed_controller(self.folder)
+            self.assertEqual(cloud_gate_run.finish_resumed_controller(self.folder), "remove")
             self.assertNotIn(waits.WAIT_RESUME_ENV, os.environ)
         self.assertFalse(controller.record.exists())
         self.assertFalse(controller.record.with_suffix(".clean").exists())
@@ -130,7 +130,7 @@ class GateWaitTests(unittest.TestCase):
         with (mock.patch.dict(os.environ, {waits.WAIT_RESUME_ENV: str(controller.record),
                                            waits.WAIT_END_ENV: "stopped TERM"}),
               self.assertRaises(SystemExit) as ended):
-            cloud_gate_run.finish_resumed_controller(self.folder)
+            _ = cloud_gate_run.finish_resumed_controller(self.folder)
         self.assertEqual(ended.exception.code, 143)
         self.assertFalse(controller.record.exists())
 
@@ -138,7 +138,7 @@ class GateWaitTests(unittest.TestCase):
         controller = self.submitted(receipt=True)
         other = self.folder.parent / "other"
         with mock.patch.dict(os.environ, {waits.WAIT_RESUME_ENV: str(controller.record)}):
-            cloud_gate_run.finish_resumed_controller(other)
+            self.assertEqual(cloud_gate_run.finish_resumed_controller(other), "keep")
             self.assertEqual(os.environ[waits.WAIT_RESUME_ENV], str(controller.record))
         self.assertTrue(controller.record.exists())
 

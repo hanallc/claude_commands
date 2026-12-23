@@ -136,7 +136,12 @@ The command refuses the List producer, a remote producer, a pending admission, a
 7. Repair the session and display names.
 8. Change each vault line that has the full old path `<producer_folder_root name>/OLD/`, for example `hanadocs/OLD/`. The command also reads untracked files. It does not read ignored files.
 9. Start the same conversation in the new folder if it was live.
-10. Send the renamed session one list: the tracked `~/.claude` files that hold the old name as a whole word, and the tracked vault files that link to the old folder by its vault path `OLD/`.
+10. Send the renamed session one list with these groups in order.
+    - Tracked `~/.claude` files that contain the old name as a whole word.
+    - Text files in the producer's current document folder that contain the exact old name. The search includes untracked files and skips ignored files. It requires a Git repository. Paths start at the document folder.
+    - Other tracked vault files that link to the old folder by its vault path `OLD/`.
+
+    The message asks the session to correct the files, but not a file that records history.
 11. Send each live session one "OLD is now NEW" message with the notice key.
 12. Look for the full old path again. If a file still has it, list the file, keep the journal, and fail. If not, print the number of changed lines.
 

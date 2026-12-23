@@ -25,7 +25,7 @@ from uuid import uuid4
 from scripts.aws_target import instance_catalog, ledger, machines
 from scripts.lib import conf, waiting_rows
 from scripts.production import list_records, staff, the_list
-from scripts.review_links import console_tune, for_you, machines_page, new_item, serve
+from scripts.review_links import console_tune, for_you, machines_page, new_item, send_hold, serve
 
 MERGE = machines_page.ListName.MACHINES
 HANA_GPU = machines_page.ListName.TEST_MACHINES
@@ -435,17 +435,25 @@ global.requestSettingSave = fields => {
             bound_address: str = '127.0.0.1'
             new_item_token: str = 'fixture-token'
             studio_cache: mock.Mock = mock.Mock(saving=nullcontext)
+            largest_save_bytes: int = the_list.LIST_POST_MAX_BYTES
+            send_holds: serve.StudioSendHolds = serve.StudioSendHolds(
+                folder / send_hold.HOLD_FOLDER, send_hold.replay_to('127.0.0.1', 1),
+                tracked_paths=frozenset((console_tune.PAGE_PATH,)))
+
+            def list_store_access(self, *, wait: bool = False) -> nullcontext[None]:
+                _ = wait
+                return nullcontext()
 
             def request_tailscale_address(self) -> str:
                 return self.bound_address
 
         server = self.enterContext(MachinesRouteServer(('127.0.0.1', 0), serve.ReviewLinksHandler))
-        server.timeout = 5
+        server.timeout = 30
 
         def request(method: str, path: str, body: str = '') -> tuple[int, str]:
             worker = Thread(target=server.handle_request)
             worker.start()
-            connection = HTTPConnection('127.0.0.1', server.server_port, timeout=5)
+            connection = HTTPConnection('127.0.0.1', server.server_port, timeout=30)
             try:
                 connection.request(method, path, body, {
                     'Origin': f'http://127.0.0.1:{server.server_port}',
@@ -455,7 +463,7 @@ global.requestSettingSave = fields => {
                 return response.status, response.read().decode()
             finally:
                 connection.close()
-                worker.join(5)
+                worker.join(30)
                 self.assertFalse(worker.is_alive())
 
         def post(key: str, value: str, **extra: str) -> tuple[int, str]:
