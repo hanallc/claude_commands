@@ -54,7 +54,7 @@ from scripts.alerts import aws_reads
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_files
-from scripts.message import send_result, session_send
+from scripts.message import review_hold, send, send_result, session_send
 from scripts.review_links.browser_test_support import (
     Chrome, firefox_probe_results, shared_chrome, FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, firefox_start_failure,
     firefox_test_environment, shared_firefox, firefox_probe_failure, marionette_command, marionette_limit,
@@ -467,6 +467,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "REBUILD_NEEDS_DIR": str(temporary / "rebuild-needs"),
             "XDG_STATE_HOME": str(temporary / "key-state"),
             "STAFF_FILE": str(staff_file)})))
+        _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
         self.outside = temporary / "outside.txt"
         _ = self.outside.write_text("outside the served root", encoding="utf-8")
         # The startup tests exercise code scans and recovery separately.

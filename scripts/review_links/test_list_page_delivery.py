@@ -2265,6 +2265,10 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                                 self.assertEqual(alert.call_count, int(stopped and turn >= 3))
                             self.assertEqual(sum(call.args[0] == OWNER.id for call in wire.call_args_list), 1 if left else turn)
                         log.assert_called_once_with(MORTY.id, item.id, go_id, OWNER.id)
+                    with (patch.object(change_page, "send_to_staff") as wire, patch.object(list_page, "NOTICE_LOCK_SECONDS", 0),
+                          go_ledger.delivery_lock(root, go_id)):
+                        list_page.recover_goes(root)
+                        wire.assert_not_called()
                     with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()):
                         list_page.recover_goes(root)
                     self.assertIsInstance(list_page.go_words_status(root, go_id), change_page.DeliveryConfirmed)

@@ -3439,6 +3439,9 @@ If the List cannot read or decode a file, it uses no rows from that file. It rep
 An unreadable row gives no proof of delivery. The List counts the stop if it finds no delivery path.
 The message and group locks share a two-second limit for each delivery check.
 A busy message lock preserves the names, counts and alert records of all stopped recipients until the next check.
+An unreadable key state shows the name. This difference is wanted: the lock is free again in the next minute, and an unreadable state gives no proof of delivery.
+The timer waits two seconds for the delivery lock of a Go and two seconds for each lock of a Studio alert.
+If a lock stays busy, the timer continues with the next notice and tries again the next minute. Page actions have no such limit.
 A busy group lock has this effect only for its recipient. The timer tries again the next minute.
 A fault in one alert file keeps the notice open. The timer continues with the other recipients.
 The timer reports the fault on stderr and tries again with the same saved alert key.
@@ -3447,13 +3450,25 @@ If a worker misses a Builds Kill or Go notice, the parent can accept the alert.
 The worker's name stays until a receipt arrives.
 At `delivery_copy_limit` consecutive stops, the List alerts the showrunner unless the sender already has an accepted alert for this notice.
 An accepted sender alert shows the name immediately. A deadline mark alone does not prove acceptance.
-A later hard failure can still cause a separate List alert.
-If the List alerts first, the sender can still alert the parent at the deadline.
+An accepted stop alert of the List also covers the sender. The queue then sends no deadline alert for this notice.
+If the message lock is busy, the next check saves this mark. A new List group removes the mark, so the sender can alert again.
+Two alerts for one notice are still possible in these orders:
+
+- a stop alert or a sender alert, and then a hard failure.
+- a hard failure, and then the deadline or the copy limit of the queue.
+- a List alert and a sender alert at the same moment.
+
 The timer saves the group, session, stop count and accepted alert in `notice-alerts` beside the Go ledger.
 A digest of the notice key and staff ID names each file.
 The timer retries each unaccepted alert with the same key for that person and fact.
 A damaged file starts a new group with zero stops and no accepted alert.
 The timer lists the files before it reads open notices. It removes obsolete files only after a complete read.
+The removal has these limits. A change outside them goes to bob first.
+
+- The code sets the folder. No path comes from input or configuration.
+- It removes files in that folder only. It removes no folder and reads no subfolder.
+
+Two checks at the same time use one group, so both use the same alert key.
 Go records keep the old format. The List saves one additional recipient as a string and two or more as a list.
 An older console cannot read a List item with a saved No (`go-no`) or two or more additional recipients.
 Before you restore an older console, add support for both forms to its List reader.
@@ -3471,13 +3486,16 @@ Three such stops end the group, keep the name on the page and cause one alert.
 If the sender stops after the last reservation, the next send puts the notice in the queue.
 The queue checks for a receipt and alerts the parent or the reader without sending another copy.
 A replacement row keeps the deadline, count and receipts of the group.
+The sender adds one line with `kept_event: lost` to `log.jsonl` for each missing row that it replaces.
 The sender checks postmaster receipts first. It then reads each session transcript backwards once for the group.
 The timer and startup recovery check for late receipts from all groups.
 They start another group only if the recipient has a session that received no previous copy.
 **Retry words** and **Retry Go delivery** start another group for each missing recipient who reached the copy limit.
 Each group uses the same notice key and can send up to three copies.
-When a queue row for a worker ends before the copy limit, the next List check starts a new group with count 0.
-Thus, the limit of three copies applies to one group.
+When a queue row for a worker ends before the copy limit, the next List check queues the notice again and continues the count.
+Thus, a worker gets at most three copies of a notice. **Retry words** or a new session starts the count again.
+If a worker has no open pane or its pane is blocked, its queue keeps the words and its holder gets one alert with the full words.
+The name clears only when the worker gives a receipt.
 The other machine needs this version before it receives `--retry-words` because an older `send.py` refuses the option.
 If a copy waits or a receipt confirms delivery, the button sends no new copy.
 Before List admission, the timer checks new transcript lines for receipts.
@@ -3496,7 +3514,8 @@ The List timer is the only retry loop for a notice that a List item holds, Studi
 A second thread repeats messages that no List item holds, such as the words of a Review row.
 The List timer starts the sender for each retry when the owner uses another host.
 The server reads the key file once per round with open notices. The file on natedev measures 26 MB.
-A damaged Go record stops alert cleanup. The server reports the path once.
+Alert cleanup skips a damaged Go record because no send uses it. A Go record that the server cannot read stops the cleanup.
+The server reports each path once.
 Page actions use the sender directly.
 The command `send.py reopen KEY` clears the key for the next send.
 A saved question follows the same rule while its send is unconfirmed.

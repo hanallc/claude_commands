@@ -5,6 +5,8 @@ import hashlib
 import json
 import secrets
 import sys
+import threading
+import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
@@ -18,6 +20,7 @@ from scripts.production import staff, unrouted_alert
 from scripts.review_links import change_page, review_link
 
 FOLDER = "notice-alerts"
+SENDER_LOCK_SECONDS = 2
 
 
 class Accepted(StrEnum):
@@ -77,7 +80,14 @@ def active_rows() -> list[send.QueuedMessage]:
     """Read each queue once while the caller holds the message lock."""
     folder = send.STATE / "queue"
     rows: list[send.QueuedMessage] = []
-    for path in folder.iterdir() if folder.exists() else ():
+    try:
+        paths = tuple(folder.iterdir())
+    except FileNotFoundError:
+        return rows
+    except OSError:
+        report_unreadable(folder)
+        return rows
+    for path in paths:
         if path.suffix != ".jsonl":
             continue
         try:
@@ -129,40 +139,64 @@ def stop_evidence(key: str, person: staff.StaffId, session: str, states: send.Ke
     return StopEvidence(DeliveryPath.NONE, alerted, reserved)
 
 
+# One change at a time reads and saves a group. No send runs under this lock.
+_changes = threading.Lock()
+
+
+def set_sender_alert(key: str, person: staff.StaffId, *, accepted: bool) -> None:
+    """Share the stop alert with the sender. The next check tries again if the message lock is busy."""
+    try:
+        with review_hold.limit_message_wait(time.monotonic() + SENDER_LOCK_SECONDS):
+            send.set_list_alert(key, person, accepted=accepted)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"List alert for {person} is not in the message state: {error}", file=sys.stderr)
+
+
 def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
           failure: change_page.DeliveryFailure | None,
           alert: Callable[[change_page.DeliveryFailure, int, str], bool], *, evidence: StopEvidence = NO_STOP) -> tuple[bool, int]:
-    """Save the group before the send. A retry uses the same alert key."""
+    """Save the group before the send. A retry and a call at the same time use the same alert key."""
     path = review_link.review_root() / FOLDER / filename(key, person)
     if failure is None:
-        path.unlink(missing_ok=True)
+        with _changes:
+            path.unlink(missing_ok=True)
         return False, 0
-    current = read(path)
     row = members.by_id(person)
-    session = str(row.current_session) if row else current.session
-    group = current
-    if change_page.retry_requested() or current.session != session:
-        group = Group(secrets.token_hex(16), session)
-    fact = Accepted.FAILURE
-    if isinstance(failure, change_page.UnconfirmedDelivery):
+    unconfirmed = isinstance(failure, change_page.UnconfirmedDelivery)
+    stopped = isinstance(failure, change_page.UnconfirmedDelivery) and failure.stopped
+    with _changes:
+        current = read(path)
+        session = str(row.current_session) if row else current.session
+        group = current
+        if change_page.retry_requested() or current.session != session:
+            group = Group(secrets.token_hex(16), session)
         stops = group.stops
-        if failure.stopped:
+        if stopped:
             stops = stops + 1 if evidence.path is DeliveryPath.NONE else 0
-        elif failure.held or failure.not_arrived:
+        elif not isinstance(failure, change_page.UnconfirmedDelivery) or failure.held or failure.not_arrived:
             stops = 0
-        group = replace(group, stops=stops)
-        if evidence.sender_alerted or not stops or stops < send.delivery_copy_limit() or group.accepted != Accepted.NONE:
-            if group != current and (path.exists() or stops):
-                group.save(path)
-            return False, stops
-        fact = Accepted.STOP
+        reported = not unconfirmed and group.accepted is Accepted.FAILURE
+        due = not reported and (not unconfirmed or not evidence.sender_alerted and stops > 0
+                                and stops >= send.delivery_copy_limit() and group.accepted is Accepted.NONE)
+        if not reported:
+            group = replace(group, stops=stops)
+        if due or group != current and not reported and (path.exists() or stops):
+            group.save(path)
+    if current.accepted is Accepted.STOP and group.group != current.group:
+        set_sender_alert(key, person, accepted=False)
+    elif stopped and group.accepted is Accepted.STOP and not evidence.sender_alerted:
+        set_sender_alert(key, person, accepted=True)
+    if not due:
+        return reported, 0 if reported else stops
+    fact = Accepted.STOP if unconfirmed else Accepted.FAILURE
+    if unconfirmed:
         failure = change_page.DeliveryFailure(person, "The List timer stopped the send.")
-    elif group.accepted == Accepted.FAILURE:
-        return True, 0
-    else:
-        group = replace(group, stops=0)
-    group.save(path)
-    if alert(failure, group.stops or 1, f"{group.group}:{person}:{fact}"):
-        replace(group, accepted=fact).save(path)
-        return True, group.stops
-    return False, group.stops
+    if not alert(failure, stops or 1, f"{group.group}:{person}:{fact}"):
+        return False, stops
+    with _changes:
+        latest = read(path)
+        if latest.group == group.group and latest.accepted is not Accepted.FAILURE:
+            replace(latest, accepted=fact).save(path)
+    if fact is Accepted.STOP:
+        set_sender_alert(key, person, accepted=True)
+    return True, stops
