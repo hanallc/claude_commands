@@ -21,15 +21,14 @@ from pathlib import Path
 from contextlib import ExitStack, closing, contextmanager, redirect_stderr, redirect_stdout
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timezone
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, ClassVar, Literal, TypedDict, cast, override
+from typing import TYPE_CHECKING, ClassVar, TypedDict, cast, override
 from unittest import mock
 from scripts.style import _rule_request, rules
 from scripts.style.style_config import StyleUnitAssignment
-from scripts.style import style_config, style_finding, style_ledger, style_reader
+from scripts.style import style_config, style_ledger, style_reader
 from scripts.style.approved_renames import AppliedCheck
 from scripts.style import style_rules
-from scripts.style.style_reader_test_support import python_reader
+from scripts.style.test_ledger_revision import MIGRATIONS
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, isolated_staff_file
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
@@ -164,32 +163,12 @@ def add_saved_reservation_path(ledger: style_ledger.Ledger, ticket: str, path: s
 @contextmanager
 def legacy_overlapping_tickets() -> Generator[None]:
     """Seed ticket combinations that an earlier ledger allowed."""
-    with mock.patch.object(style_ledger.Ledger, "_check_reservation_overlap"):
-        yield
+    def plan(ledger: style_ledger.Ledger, ticket: style_ledger.TicketRecord, branch: str = "") -> style_ledger.TicketReservation:
+        base = ledger._reservation_base(ticket, branch)  # pyright: ignore[reportPrivateUsage]
+        return ledger._plan_assignment(ticket, base)  # pyright: ignore[reportPrivateUsage]
 
-
-@contextmanager
-def assert_finding_proof_source(source: Literal["python", "rust"], python_method: str) -> Generator[None]:
-    """Observe the real Rust process and the Python proof for one call."""
-    binary = os.environ["STYLE_TEST_FINDING_BINARY"]
-    rust = mock.Mock(wraps=subprocess.run)
-    finding_subprocess = SimpleNamespace(run=rust, DEVNULL=subprocess.DEVNULL)
-    with (mock.patch.dict(os.environ, {"STYLE_TEST_FINDING_SOURCE": source, "STYLE_READER_BINARY": binary}),
-          mock.patch.object(style_config, "reader_protocol", return_value=1),
-          mock.patch.object(style_finding, "subprocess", finding_subprocess),
-          mock.patch.object(style_ledger.Ledger, python_method, autospec=True,
-                            side_effect=getattr(style_ledger.Ledger, python_method)) as python):
+    with mock.patch.object(style_ledger.Ledger, "check_assignment_paths", plan):
         yield
-    if source == "rust":
-        rust.assert_called()
-        python.assert_not_called()
-        for call in rust.call_args_list:
-            command = cast(list[str], call.args[0])
-            if command[:2] != [binary, "finding"]:
-                raise AssertionError(f"expected the real cargo-style finding process, got {command[:2]!r}")
-    else:
-        python.assert_called()
-        rust.assert_not_called()
 
 
 @dataclass(frozen=True)
@@ -299,7 +278,7 @@ def remove_generation_schema(connection: sqlite3.Connection) -> None:
     _ = connection.execute("ALTER TABLE judgments DROP COLUMN generation")
     remove_finding_anchor_schema(connection)
     # Migration 29's view exists on copies that have already run it.
-    for statement in style_ledger.MIGRATIONS[29].split(";"):
+    for statement in MIGRATIONS[29].split(";"):
         if statement.strip():
             _ = connection.execute(statement)
 
@@ -325,11 +304,11 @@ def seeded_ledger_init(seed: Path) -> Callable[..., None]:
     The seed holds the bytes that the migrations write to a new database, so the ledger opens the same schema.
     """
     create = cast(Callable[..., None], style_ledger.Ledger.__init__)
-    migrations = dict(style_ledger.MIGRATIONS)
+    migrations = dict(MIGRATIONS)
 
     def init(ledger: style_ledger.Ledger, repo: Path, database: Path, **options: object) -> None:
         writable = options.get("access", style_ledger.LedgerAccess.READ_WRITE) == style_ledger.LedgerAccess.READ_WRITE
-        if writable and style_ledger.MIGRATIONS == migrations and not database.exists():
+        if writable and MIGRATIONS == migrations and not database.exists():
             database.parent.mkdir(parents=True, exist_ok=True)
             staged = database.with_name(f".{database.name}.seed")
             _ = shutil.copyfile(seed, staged)
@@ -342,13 +321,6 @@ def seeded_ledger_init(seed: Path) -> Callable[..., None]:
         create(ledger, repo, database, **options)
 
     return init
-
-
-def python_coverage_fact(line: str) -> bool:
-    """Only Python coverage reads the stored cells, their dependencies, ancestry witnesses and scope comparisons."""
-    return (line.startswith(('INSERT INTO "refill_cells" ', 'INSERT INTO "refill_cell_ancestors" ',
-                             """INSERT INTO "refill_dependencies" VALUES('refill_cells',"""))
-            or (line.startswith('INSERT INTO "refill_inputs" ') and line.split(",", 2)[1] == "'scope_comparison'"))
 
 
 def has_ticket_extension() -> bool:
@@ -457,7 +429,6 @@ class _Refusal:
 
 
 _ticket_results = Path(__file__).with_name("ticket_results")
-_record_ticket_results = False
 _variable = re.compile(
     r"(?P<clock>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+\+00:00)"
     + r"|(?P<native>\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b)"
@@ -480,7 +451,7 @@ def _reply(value: object) -> str:
     if is_dataclass(value) and not isinstance(value, type):
         parts = [f"{field.name}={_reply(cast(object, getattr(value, field.name)))}"
                  for field in fields(value) if field.compare or field.repr]
-        # Python computes these values on request. Rust supplies them with the reply.
+        # Include the public properties in the stored answer.
         if isinstance(value, style_ledger.TicketReservation):
             parts.append(f"editable_paths={_reply(value.editable_paths)}")
         if isinstance(value, style_ledger.RuleCounts):
@@ -552,28 +523,20 @@ class WriterComparisonCase(unittest.TestCase):
 
     _comparison: int = 0
 
-    def _check_ticket_result(self, key: str, lines: list[str], record: bool) -> None:
+    def _check_ticket_result(self, key: str, lines: list[str]) -> None:
         path = _ticket_results / (type(self).__module__.split(".")[-1] + ".json")
         cases: dict[str, list[str]] = {}
         if path.exists():
             cases = cast(dict[str, list[str]], json.loads(path.read_text()))
-        if record:
-            cases[key] = lines
-            path.parent.mkdir(exist_ok=True)
-            _ = path.write_text(json.dumps(cases, indent=2, sort_keys=True, ensure_ascii=False) + "\n")
         if key not in cases:
             raise KeyError(f"Missing ticket result {key} in {path}")
         self.assertEqual(cases[key], lines, key)
 
     def compare_ticket_writers(self, seed: style_ledger.Ledger, actions: tuple[str, ...],
-                               exercise: Callable[[style_ledger.Ledger], object], *, coverage: bool = False,
+                               exercise: Callable[[style_ledger.Ledger], object], *,
                                proves: tuple[str, ...] = (), read_only: bool = False,
                                resume: tuple[tuple[str, ...], Callable[[style_ledger.Ledger], object]] | None = None) -> None:
-        """Compare each result and each saved row. Keep the exact write order separate from the named proofs.
-
-        To replace the answers, set ledger_test_support._record_ticket_results to True before unittest starts.
-        Only a Python run can save an answer. Rust must match the declared write order and the saved answer.
-        """
+        """Check the Rust write order, proof actions and saved result."""
         if not has_ticket_extension():
             self.skipTest("requires the ticket extension beside the reader")
         write = style_reader.TicketWriter.write
@@ -584,14 +547,12 @@ class WriterComparisonCase(unittest.TestCase):
 
         def rows(ledger: style_ledger.Ledger) -> Counter[str]:
             return Counter(line for line in self.ledger_contents(ledger)
-                           if line.startswith("INSERT INTO") and '"ledger_revision"' not in line
-                           and not (coverage and python_coverage_fact(line)))
+                           if line.startswith("INSERT INTO") and '"ledger_revision"' not in line)
 
-        def run(source: style_config.ReaderSource, database: Path, expected: tuple[str, ...],
+        def run(expected: tuple[str, ...],
                 operation: Callable[[style_ledger.Ledger], object], names: tuple[str, ...]) -> _TicketResult:
             statements: list[str] = []
-            with (mock.patch.object(style_config, "ticket_source", return_value=source),
-                  mock.patch.object(style_config, "reader_protocol", return_value=1),
+            with (mock.patch.object(style_config, "reader_protocol", return_value=1),
                   mock.patch.object(style_ledger, "_now", return_value=recorded_at),
                   mock.patch.object(style_reader.TicketWriter, "write", autospec=True, side_effect=write) as writer,
                   _ticket_trace(statements, self.observe_ticket_sql),
@@ -603,13 +564,9 @@ class WriterComparisonCase(unittest.TestCase):
                 except style_ledger.LedgerError as error:
                     result = _Refusal(str(error))
                 called = {action for sql in statements for action in _ticket_actions(sql)}
-                rust = source is style_config.ReaderSource.RUST
-                if rust:
-                    self.assertTrue(called, "Rust called no ticket action")
-                    self.assertTrue(names or expected, "Name the actions under comparison")
-                    self.assertFalse(set(names) - called, f"Missing ticket actions {sorted(set(names) - called)}")
-                else:
-                    self.assertFalse(called, f"Python called ticket actions {sorted(called)}")
+                self.assertTrue(called, "Rust called no ticket action")
+                self.assertTrue(names or expected, "Name the actions under comparison")
+                self.assertFalse(set(names) - called, f"Missing ticket actions {sorted(set(names) - called)}")
                 after = ledger.revision()
                 if read_only:
                     self.assertIsNotNone(result, "A read-only comparison needs a result")
@@ -617,27 +574,17 @@ class WriterComparisonCase(unittest.TestCase):
                 else:
                     self.assertNotEqual(after, before)
                 writes = tuple(cast(str, call.args[1]) for call in writer.call_args_list)
-                self.assertEqual(writes, expected if rust else ())
-                return _TicketResult(result, writes if rust else expected, rows(ledger), before, after)
+                self.assertEqual(writes, expected)
+                return _TicketResult(result, writes, rows(ledger), before, after)
 
         original_rows = rows(seed)
-        sources = (
-            style_config.ReaderSource.PYTHON,
-            style_config.ReaderSource.RUST,
-        )
-        outcomes: list[list[tuple[object, Counter[str]]]] = []
-        for second in sources if resume else (None,):
-            for first in sources:
-                database = self.root / (f"{first.value}-{second.value}.sqlite" if second else f"{first.value}.sqlite")
-                with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
-                    original.backup(copy)
-                outcome = [run(first, database, actions, exercise, proves)]
-                if resume and second:
-                    outcome.append(run(second, database, *resume, ()))
-                record = _record_ticket_results and first.value == "python" and second in (None, first)
-                self._check_ticket_result(key, _ticket_changes(self.root, original_rows, outcome), record)
-                outcomes.append([(step.reply, step.rows) for step in outcome])
-                self.assertEqual(outcomes[0], outcomes[-1], (first, second))
+        database = self.root / f"comparison-{self._comparison}.sqlite"
+        with closing(sqlite3.connect(seed.database)) as original, closing(sqlite3.connect(database)) as copy:
+            original.backup(copy)
+        outcome = [run(actions, exercise, proves)]
+        if resume:
+            outcome.append(run(*resume, ()))
+        self._check_ticket_result(key, _ticket_changes(self.root, original_rows, outcome))
 
 
 class LedgerTestCase(WriterComparisonCase):
@@ -659,8 +606,6 @@ class LedgerTestCase(WriterComparisonCase):
     @override
     def setUpClass(cls) -> None:
         super().setUpClass()
-        # Use the Python reader by default for the class.
-        _ = cls.enterClassContext(python_reader())
         cls.template_repo = Path(cls.enterClassContext(tempfile.TemporaryDirectory())) / "sample"
         config = cls.template_repo.parent / "config"
         _ = write_config_fixture(config / "style_ledger.conf", "# whole: 1..\nwrite.lock_attempts=3\n")
@@ -845,9 +790,7 @@ class LedgerTestCase(WriterComparisonCase):
 
     def strict_site(self, ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding,
                     at: str) -> style_ledger.SiteEvidence:
-        # Exercise the additive proof independently of earlier proved declaration transitions.
-        proof = cast(Callable[[style_ledger.HeldFinding, str], style_ledger.SiteEvidence], getattr(ledger, "_site_proof"))
-        return proof(finding, at)
+        return ledger.finding_site(finding, at)
 
     def expected_site(self, ledger: style_ledger.Ledger, finding: style_ledger.HeldFinding,
                       path: str, line: int) -> style_ledger.UnchangedSite:

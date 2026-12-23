@@ -3,14 +3,17 @@
 import os
 import sqlite3
 from collections.abc import Callable
-from contextlib import closing, nullcontext
+from contextlib import closing
 from dataclasses import replace
 from typing import cast, override
 from unittest import mock
 
-from scripts.style import refill_cells, refill_facts, refill_findings, rules, style_config, style_next_adapter, style_plan, style_reader
+from scripts.style import refill_cells, refill_facts, refill_findings, rules, style_next_adapter, style_plan, style_reader
 
 from scripts.style import style_ledger as ledger
+from scripts.style.test_ledger_revision import MIGRATIONS
+from scripts.style import style_reader_test_support as observed
+from scripts.style.style_reader_test_support import listed_sites
 from scripts.style.ledger_test_support import LedgerTestCase, MOVED_FILE, PARENT, PARENT_FILE, ticket_owner_id
 
 
@@ -51,7 +54,7 @@ class FindingComparisons(LedgerTestCase):
                         copy.held_findings(ledger.UnfiledFindingsFromOpenTickets()),
                         copy.held_findings(ledger.HeldFindingsInState("waived")))
 
-            with copy.finding_reads():
+            with copy.on_demand_tip_facts():
                 before = lists()
                 replaced = copy.replace_held(identity, "correct")
                 after = lists()
@@ -70,7 +73,7 @@ class FindingComparisons(LedgerTestCase):
         outside = seed.hold(rule, self.sources[1], 1, "value", "rename", "value", "other", self.blob(rule), "outside")
 
         def read(copy: ledger.Ledger) -> object:
-            return tuple((copy.judged_commit(item), copy.finding_anchor(item), copy.newest_held_judgment(rule, item.path))
+            return tuple((observed.judged(copy, item), copy.finding_anchor(item), observed.held_row(copy, rule, item.path))
                          for item in (finding, outside))
 
         self.compare_ticket_writers(seed, (), read, read_only=True, proves=(
@@ -101,7 +104,7 @@ class FindingComparisons(LedgerTestCase):
                 copy.waive_held(identity, ledger.WaiveByUnit("36001"))
             person = ledger.WaiveUndoneBy("sam")
             restored = copy.unwaive_held((identity,), person)
-            return restored, copy.latest_held_judgments(), self.refusal(lambda: copy.unwaive_held((identity,), person))
+            return restored, observed.latest_held(copy), self.refusal(lambda: copy.unwaive_held((identity,), person))
 
         self.compare_ticket_writers(self.ledger(), ("waive-held", "unwaive-held"), exercise, proves=(
             "waive-held", "unwaive-held", "decide-finding-waive", "decide-finding-restore-check"))
@@ -185,13 +188,13 @@ class FindingComparisons(LedgerTestCase):
 
         def exercise(copy: ledger.Ledger) -> object:
             copy.set_tip(self.initial_tip, "main")
-            first = copy.listed_sites(rule)
+            first = listed_sites(copy, rule)
             with closing(ledger.Ledger(self.repo, copy.database)) as reopened:
                 reopened.set_tip(self.initial_tip, "main")
-                return first, reopened.listed_sites(rule), reopened.listed_sites(rule, "absent")
+                return first, listed_sites(reopened, rule), listed_sites(reopened, rule, "absent")
 
-        self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip") * 2, exercise, proves=(
-            "lookup-tree", "save-tree", "lookup-sources", "lookup-fact", "save-fact", "lookup-partition", "save-partition", "save-membership"))
+        self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip", "set-tip"), exercise, proves=(
+            "listed-sites", "set-tip"))
 
     def test_cells(self) -> None:
         rule = self.rule("refill")
@@ -204,9 +207,9 @@ class FindingComparisons(LedgerTestCase):
             with mock.patch.object(ledger, "ledger_location", return_value=location):
                 for outcome in ("ready", "waiting"):
                     ledger.record_refill(self.repo, "names", outcome)
-            return tuple((tuple(copy.cells()), copy.line_counts(self.initial_tip, self.sources)) for _ in range(2))
+            return tuple((tuple(copy.cells()), observed.line_totals(copy, self.initial_tip, self.sources)) for _ in range(2))
 
-        self.compare_ticket_writers(self.ledger(), ("tip-done", "save-result", "save-result"), exercise, coverage=True, proves=(
+        self.compare_ticket_writers(self.ledger(), ("tip-done", "save-result", "save-result"), exercise, proves=(
             "save-result", "lookup-counts", "save-counts"))
 
     def test_names(self) -> None:
@@ -315,25 +318,23 @@ class FindingComparisons(LedgerTestCase):
                 _ = db.execute("UPDATE held_findings SET state='unfiled',proposal=''")
             after = copy.judged_again_without(finding, definition)
             with copy.selection_write():
-                return before, after, copy.superseded_findings({rule: definition}), copy.superseded_findings({})
+                return before, after, observed.withdrawal(copy, {rule: definition}), observed.withdrawal(copy, {})
 
         self.compare_ticket_writers(seed, (), exercise, proves=(
             "decide-proof-rows/build/superseding", "decide-withdrawal-pins", "decide-rule-scope", "decide-rule-inputs", "decide-finding-later", "decide-finding-current", "decide-withdrawal/select", "decide-withdrawal/checked"))
 
     def test_saved_cells(self) -> None:
         def exercise(copy: ledger.Ledger) -> object:
-            rust = style_config.ticket_source() is style_config.ReaderSource.RUST
             with closing(sqlite3.connect(copy.database)) as db:
-                if rust:
-                    _ = style_reader.TicketWriter(db)
-                facts = refill_facts.RefillFacts(db, "store", "catalog", rust=rust)
+                _ = style_reader.TicketWriter(db)
+                facts = refill_facts.RefillFacts(db, "store", "catalog")
 
                 def scan(paths: tuple[str, ...], *, cached: bool = False) -> object:
                     cells = refill_cells.JudgmentCells(facts, "synced")
-                    answers = tuple(cells.result(
-                        "rule", path, lambda _: path, lambda _: True, lambda: self.fail("Expected a saved cell") if cached else ("open", ""),
-                        lambda: refill_cells.CellDependencies(()), crate="alpha", family="names", tier="C")
-                                    for path in paths)
+                    if not cached:
+                        observed.save_open_cells(cells, paths)
+                    answers = observed.cell_rows(cells, paths)
+                    self.assertEqual(answers, (("open", ""),) * len(paths))
                     cells.finish(("rule",), None)
                     return answers
 
@@ -373,26 +374,22 @@ class FindingComparisons(LedgerTestCase):
 
     def test_saved_inputs(self) -> None:
         def exercise(copy: ledger.Ledger) -> object:
-            rust = style_config.ticket_source() is style_config.ReaderSource.RUST
             with closing(sqlite3.connect(copy.database)) as db:
-                if rust:
-                    _ = style_reader.TicketWriter(db)
-                facts = refill_facts.RefillFacts(db, "store", "catalog", rust=rust)
+                _ = style_reader.TicketWriter(db)
+                facts = refill_facts.RefillFacts(db, "store", "catalog")
                 with db:
                     _ = db.execute("UPDATE refill_tables SET version=version+1")
 
                 def read() -> object:
-                    return (facts.fact("blob", "source_text"), facts.input_fact("scope", ("blob",), 1),
+                    return (facts.input_fact("scope", ("blob",), 1),
                             tuple(db.execute("SELECT * FROM refill_tables ORDER BY source_table")))
 
                 before = read()
                 with facts.publication():
-                    facts.store_fact("blob", "source_text", "", "first")
                     facts.store_input("scope", ("blob",), 1, "first")
                     facts.observe_sources()
                 first = read()
                 with facts.publication():
-                    facts.store_fact("blob", "source_text", "", "second")
                     facts.store_input("scope", ("blob",), 1, "second")
                     facts.observe_sources()
                 self.assertNotEqual(before, first)
@@ -400,7 +397,7 @@ class FindingComparisons(LedgerTestCase):
                 return before, first
 
         self.compare_ticket_writers(self.ledger(), (), exercise, read_only=True, proves=(
-            "save-fact", "save-input", "save-versions", "lookup-fact", "lookup-input"))
+            "save-input", "save-versions", "lookup-input"))
 
     def test_locked(self) -> None:
         rule = self.rule("locked")
@@ -418,7 +415,7 @@ class FindingComparisons(LedgerTestCase):
                 self.assertTrue(saved)
                 return answers, saved
 
-        self.compare_ticket_writers(self.ledger(), ("lint",), exercise, coverage=True, proves=(
+        self.compare_ticket_writers(self.ledger(), ("lint",), exercise, proves=(
             "lookup-lint", "save-lint", "save-history", "save-versions"))
 
     def test_site(self) -> None:
@@ -465,7 +462,7 @@ class FindingComparisons(LedgerTestCase):
 
             bad = self.refusal(lambda: record("clean", "0" * 40))
             record("held", blob)
-            return bad, self.refusal(lambda: record("clean", blob)), copy.latest_held_judgments()
+            return bad, self.refusal(lambda: record("clean", blob)), observed.latest_held(copy)
 
         self.compare_ticket_writers(seed, ("generation", "record", "generation"), exercise, proves=(
             "decide-pin", "decide-rule-select", "decide-finding-live", "decide-finding-inputs"))
@@ -513,13 +510,13 @@ class FindingComparisons(LedgerTestCase):
             _ = db.execute("UPDATE held_findings SET state='filed',built_at='' WHERE build_ticket='1'")
 
         def exercise(copy: ledger.Ledger) -> object:
-            with copy.selection_write() if style_config.ticket_source() is style_config.ReaderSource.RUST else nullcontext():
+            with copy.selection_write():
                 copy.mark_built(ids[0])
                 first = copy.named_held(ids)
                 return first, copy.recheck_merged_findings(), copy.recheck_merged_findings(), copy.named_held(ids)
 
         def batch(copy: ledger.Ledger) -> object:
-            with copy.selection_write() if style_config.ticket_source() is style_config.ReaderSource.RUST else nullcontext():
+            with copy.selection_write():
                 result = copy.mark_built_at_merge(ids, tip, ledger.NotReadByPerson())
                 denied = self.refusal(lambda: copy.mark_built_at_merge(ids, tip, ledger.NotReadByPerson()))
                 return result, denied
@@ -568,7 +565,7 @@ class FindingComparisons(LedgerTestCase):
                     return current, self.refusal(version)
                 finally:
                     with db:
-                        _ = db.execute("UPDATE schema_version SET version=?", (max(ledger.MIGRATIONS),))
+                        _ = db.execute("UPDATE schema_version SET version=?", (max(MIGRATIONS),))
 
         self.compare_ticket_writers(self.ledger(), (), read, read_only=True, proves=("decide-rule-schema",))
 
@@ -581,27 +578,17 @@ class FindingComparisons(LedgerTestCase):
 
         def read(copy: ledger.Ledger) -> object:
             cache = ledger.GitReadCache(self.repo)
-            held = copy.newest_held_judgment(rule, finding.path)
+            held = observed.held_row(copy, rule, finding.path)
             assert isinstance(held, ledger.NewestHeldJudgment)
             missing = replace(held, inputs=replace(held.inputs, commit="f" * 40))
-            return tuple(copy.decline_outcome(judgment, finding.path, definition, cache.tip(tip), [finding], False)
-                         for judgment, tip in ((held, comment), (held, code), (missing, code)))
+            def outcome(judgment: ledger.NewestHeldJudgment, tip: str) -> ledger.DeclineOutcome:
+                same = copy._compare_judgment_inputs(  # pyright: ignore[reportPrivateUsage]
+                    judgment.inputs, cache.tip(tip), ledger.CellInputScope.FILE, finding.path, definition.family)
+                return ledger.CellWaived(judgment.judgment) if same else ledger.InputChangedSinceJudged()
+
+            return outcome(held, comment), outcome(held, code), outcome(missing, code)
 
         self.compare_ticket_writers(seed, (), read, read_only=True, proves=("decide-rule-changes", "decide-rule-code", "decide-rule-missing"))
-
-    def test_membership(self) -> None:
-        rule = self.rule("membership", "tier: B\nfamily: names\ninput_scope: file\npre_filter: value\n")
-        extra = ledger.ListedSite(rule, self.sources[0], "crates/alpha", 77, "extra")
-
-        def exercise(copy: ledger.Ledger) -> object:
-            log = copy.database.parent / ledger.MEMBERSHIP_DIFFERENCES
-            offset = len(log.read_text()) if log.exists() else 0
-            with mock.patch.object(copy, "_rust_listed_sites", return_value={extra}):
-                copy.set_tip(self.initial_tip)
-            return log.read_text()[offset:], copy.listed_sites(rule)
-
-        with mock.patch.object(style_config, "refill_membership", return_value=style_config.ReaderSource.RUST):
-            self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip"), exercise, proves=("lookup-membership",))
 
     def test_traits(self) -> None:
         traits = self.rule("traits", "tier: B\nfamily: names\ninput_scope: file\ncandidates:\n"
@@ -613,12 +600,12 @@ class FindingComparisons(LedgerTestCase):
 
         def exercise(copy: ledger.Ledger) -> object:
             copy.set_tip(self.initial_tip)
-            before = copy.listed_sites(traits), copy.listed_sites(regex)
+            before = listed_sites(copy, traits), listed_sites(copy, regex)
             copy.set_tip(tip)
-            return before, copy.listed_sites(traits), copy.listed_sites(regex)
+            return before, listed_sites(copy, traits), listed_sites(copy, regex)
 
         self.compare_ticket_writers(self.ledger(), ("listed-sites", "set-tip") * 2, exercise, proves=(
-            "lookup-partitions", "lookup-traits", "save-traits"))
+            "listed-sites", "set-tip"))
 
     def test_footprint_objects(self) -> None:
         seed, _, finding = self.site_fixture()
@@ -660,14 +647,12 @@ class FindingComparisons(LedgerTestCase):
 
         def read(copy: ledger.Ledger) -> object:
             with closing(sqlite3.connect(copy.database)) as db:
-                rust = style_config.ticket_source() is style_config.ReaderSource.RUST
-                if rust:
-                    _ = style_reader.TicketWriter(db)
-                facts = refill_facts.RefillFacts(db, "store", "catalog", rust=rust)
+                _ = style_reader.TicketWriter(db)
+                facts = refill_facts.RefillFacts(db, "store", "catalog")
                 results = refill_findings.FindingResults(facts, refill_findings.SearchIndex())
 
                 def load() -> object:
-                    return results.load_follow_outcome(identity, (), lambda _: True, lambda _: False)
+                    return observed.stored_outcome(results, identity)
 
                 before = load()
                 with db:
@@ -709,7 +694,7 @@ class FindingComparisons(LedgerTestCase):
         seed, _, _, ids, _ = self.checkpointed_decision_ticket()
 
         def exercise(copy: ledger.Ledger) -> object:
-            with copy.selection_write() if style_config.ticket_source() is style_config.ReaderSource.RUST else nullcontext():
+            with copy.selection_write():
                 merged = copy.ticket_merge("1")
                 return merged, copy.named_held(ids)
 
@@ -726,7 +711,7 @@ class FindingComparisons(LedgerTestCase):
         seed.ticket_assign("2", "main")
 
         def exercise(copy: ledger.Ledger) -> object:
-            with copy.selection_write() if style_config.ticket_source() is style_config.ReaderSource.RUST else nullcontext():
+            with copy.selection_write():
                 refused = copy.ticket_refuse("2", ids[:1], "holder", "unrelated")
                 released = copy.bulk_release("2", {ids[1]: "blocked"})
                 return refused, released

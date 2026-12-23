@@ -346,7 +346,7 @@ class RecordComparisons(LedgerTestCase):
                 return absent, tuple(copy.cells(rule))
 
         def compare() -> None:
-            self.compare_ticket_writers(seed, ("lint",), cells, coverage=True, proves=("decide-coverage/tools",))
+            self.compare_ticket_writers(seed, ("lint",), cells, proves=("decide-coverage/tools",))
 
         compare()
         _reject_decision_change(self, compare, "coverage", ["rustfmt"], "tools")
@@ -393,8 +393,7 @@ class PlanComparisons(StylePlanFixture, WriterComparisonCase):
         def compare(calls: int = 2) -> None:
             if warm:
                 _ = tuple(seed.cells())
-            # Python saves coverage cells that a later read can compute again.
-            self.compare_ticket_writers(seed, ("decide-plan",) * calls, split, read_only=True, coverage=not warm,
+            self.compare_ticket_writers(seed, ("decide-plan",) * calls, split, read_only=True,
                                         proves=("decide-plan/population", "decide-plan/classify"))
 
         compare()
