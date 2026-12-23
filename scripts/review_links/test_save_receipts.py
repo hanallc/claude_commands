@@ -893,7 +893,8 @@ class ServerReceiptTests(ReviewLinksServerFixture):
     def test_delete_picture_from_item(self) -> None:
         folder, first, _ = self.joined_picture_delete_forms()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\nundo_seconds.remove=0\n")
-        _ = repeat(self, self.server, studio_page.PAGE_PATH, urlencode(first), lambda: image_store.is_removed(folder), refusal=400)
+        _ = repeat(self, self.server, studio_page.PAGE_PATH, urlencode(first), lambda: image_store.is_removed(folder),
+                   kept_button="Delete picture")
         self.assertTrue(image_store.is_removed(folder))
 
 

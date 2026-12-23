@@ -1179,9 +1179,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 release.set()
                 if started.is_set():
                     self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
-            finished.clear()
+            # The server gives the saved reply again and starts no delivery.
             self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
-            self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS))
             self.assertEqual(deliveries[0][0], morty.id)
             self.assertEqual(len(deliveries), 1)
             self.assertEqual(list_records.load(morty.id, item.id), opened)
@@ -1471,10 +1470,9 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
               patch.object(list_page, "deliver", side_effect=deliver),
               patch.object(change_page, "send_question", return_value=question_outcome()) as send):
-            for _ in range(2):
-                finished.clear()
-                self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
-                self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS), "List question delivery did not finish.")
+            self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
+            self.assertTrue(finished.wait(TEST_HANG_GUARD_SECS), "List question delivery did not finish.")
+            self.assertEqual(self.post(list_page.PAGE_PATH, urlencode(fields))[0], 200)
             send.assert_called_once()
         self.assertEqual([(question.question_id, question.words) for question in list_records.load(morty.id, item.id).questions],
                          [("Q1", words)])
