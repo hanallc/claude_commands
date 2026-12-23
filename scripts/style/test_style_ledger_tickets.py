@@ -7337,11 +7337,12 @@ exec "{git}" "$@"
         reads: list[object] = []
 
         def add_need(**selection: object) -> dict[str, object]:
+            if "yield_findings" not in selection:
+                return original(**selection)
+            reads.append(selection)
             plan = original(**selection)
-            if "yield_findings" in selection:
-                reads.append(plan)
-                if len(reads) == 1:
-                    ledger.finding_need(kept, self.sources[1])
+            if len(reads) == 1:
+                ledger.finding_need(kept, self.sources[1])
             return plan
 
         with mock.patch.object(ledger, "_path_read", side_effect=add_need):

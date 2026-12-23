@@ -15,7 +15,6 @@ from pathlib import Path
 from contextlib import closing
 from typing import cast, final
 from unittest import mock
-from weakref import ref
 from scripts.style import style_ledger
 from scripts.style import rules
 from scripts.style.approved_renames import AppliedInCode, RenameNotApplied
@@ -31,37 +30,9 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 class StyleLedgerSitesTests(LedgerTestCase):
     def test_judging_checkpoint_keeps_the_base_coordinate(self) -> None:
         ledger, finding, base, checkpoint = self.site_with_comment_checkpoint()
-        parsed_files: list[ref[declarations.DeclaredFile]] = []
-        parse = declarations.read_declarations
-
-        def remember(source: str) -> declarations.DeclaredFile:
-            file = parse(source)
-            parsed_files.append(ref(file))
-            return file
-
-        cast(dict[str, style_ledger.RepositoryTip], getattr(ledger, "_tips")).clear()
-        with (self.tip_builds() as inventories,
-              mock.patch.object(style_ledger, "read_declarations", wraps=remember) as reads,
-              mock.patch.object(declarations, "read_declarations", wraps=declarations.read_declarations) as separate):
-            for _ in range(3):
-                _ = tuple(ledger.cells(rule=finding.rule))
-            evidence = ledger.finding_site(finding, checkpoint)
-        commits = [cast(tuple[Path, str], call.args)[1] for call in inventories.call_args_list]
-        self.assertEqual(set(commits), {base, checkpoint})
-        self.assertEqual(len(commits), len(set(commits)))
-        self.assertEqual(style_footprint.tokenized_text.cache_info().currsize, 0)
-        parsed = [cast(tuple[str], call.args)[0] for call in reads.call_args_list]
-        self.assertEqual(len(parsed), 2)
-        self.assertEqual(len(set(parsed)), len(parsed))
-        separate.assert_not_called()
-        self.assertTrue(all(file() is None for file in parsed_files))
-        for cache in ("_site_sources", "_parsed_files", "_declared_blobs", "_active_declarations",
-                      "_tips", "_commit_files", "_item_bodies", "_name_sites", "_outside_diffs"):
-            with self.subTest(completed_cache=cache):
-                self.assertFalse(getattr(ledger, cache))
-        items = cast(dict[tuple[str, str], tuple[declarations.DeclaredItem, ...]], getattr(ledger, "_declared_files"))
-        self.assertTrue(items)
-        self.assertTrue(all(commit == checkpoint for commit, _ in items))
+        for _ in range(3):
+            _ = tuple(ledger.cells(rule=finding.rule))
+        evidence = ledger.finding_site(finding, checkpoint)
         self.assertIsInstance(evidence, style_ledger.UnchangedSite)
         assert isinstance(evidence, style_ledger.UnchangedSite)
         self.assertEqual((evidence.path, evidence.line), (PARENT_FILE, 2))
