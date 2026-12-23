@@ -119,6 +119,31 @@ class NoticeAlerts(ListPageFixture):
         self.assertFalse(sender_alerted())
         self.assertEqual(notice_alerts.read(path).stops, 1)
 
+        def next_session(name: str) -> staff.StaffSnapshot:
+            return staff.StaffSnapshot((replace(OWNER, current_session=staff.StaffId(name)),))
+
+        # A hard failure after the stop alert keeps the mark. The next group removes it when the lock is free.
+        self.assertTrue(notice_alerts.apply("key", OWNER.id, members, stopped, accept)[0])
+        self.assertTrue(notice_alerts.apply("key", OWNER.id, members, change_page.DeliveryFailure(OWNER.id, "offline"), accept)[0])
+        self.assertTrue(sender_alerted())
+        members = next_session("third")
+        with patch.object(send, "delivery_copy_limit", return_value=3):
+            with (patch.object(send, "set_list_alert", side_effect=review_hold.MessageStateBusy("The lock is busy.")),
+                  patch("builtins.print")):
+                self.assertFalse(notice_alerts.apply("key", OWNER.id, members, stopped, accept)[0])
+            self.assertTrue(sender_alerted())
+            self.assertFalse(notice_alerts.apply("key", OWNER.id, members, stopped, accept)[0])
+            self.assertFalse(sender_alerted())
+
+        def accept_late(failure: change_page.DeliveryFailure, tries: int, key: str) -> bool:
+            with patch.object(send, "delivery_copy_limit", return_value=3):
+                _ = notice_alerts.apply("key", OWNER.id, next_session("fourth"), stopped, accept)
+            return accept(failure, tries, key)
+
+        # The alert of an older group does not mark the group that started during its send.
+        self.assertTrue(notice_alerts.apply("key", OWNER.id, members, stopped, accept_late)[0])
+        self.assertFalse(sender_alerted())
+
     def test_two_checks_at_the_same_time_use_one_alert_key(self) -> None:
         members = staff.snapshot()
         failure = change_page.DeliveryFailure(OWNER.id, "offline")
@@ -149,7 +174,7 @@ class NoticeAlerts(ListPageFixture):
                 with lock, patch.object(list_page, "NOTICE_LOCK_SECONDS", 0.05 if busy else 2):
                     _ = list_page.apply_notices(MORTY.id, item, staff.snapshot(), request, (OWNER.id,), [failure], "Later.", studio=studio)
                 self.assertEqual(sent.call_count, int(not busy))
-            report.assert_called_once()
+            report.assert_not_called()
 
     def test_an_unreadable_queue_folder_is_reported_one_time(self) -> None:
         folder = send.STATE / "queue"

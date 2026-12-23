@@ -3440,8 +3440,9 @@ An unreadable row gives no proof of delivery. The List counts the stop if it fin
 The message and group locks share a two-second limit for each delivery check.
 A busy message lock preserves the names, counts and alert records of all stopped recipients until the next check.
 An unreadable key state shows the name. This difference is wanted: the lock is free again in the next minute, and an unreadable state gives no proof of delivery.
-The timer waits two seconds for the delivery lock of a Go and two seconds for each lock of a Studio alert.
-If a lock stays busy, the timer continues with the next notice and tries again the next minute. Page actions have no such limit.
+The timer waits two seconds for the delivery lock of a Go. A page action has no such limit for a Go.
+The timer and the page actions wait two seconds for each lock of a Studio alert.
+If a lock stays busy, the timer continues with the next notice and tries again the next minute. A busy lock gives no error line.
 A busy group lock has this effect only for its recipient. The timer tries again the next minute.
 A fault in one alert file keeps the notice open. The timer continues with the other recipients.
 The timer reports the fault on stderr and tries again with the same saved alert key.
@@ -3451,7 +3452,8 @@ The worker's name stays until a receipt arrives.
 At `delivery_copy_limit` consecutive stops, the List alerts the showrunner unless the sender already has an accepted alert for this notice.
 An accepted sender alert shows the name immediately. A deadline mark alone does not prove acceptance.
 An accepted stop alert of the List also covers the sender. The queue then sends no deadline alert for this notice.
-If the message lock is busy, the next check saves this mark. A new List group removes the mark, so the sender can alert again.
+A new List group removes the mark, so the sender can alert again. The group file records the mark.
+If the message lock is busy, each later check tries the same change again.
 Two alerts for one notice are still possible in these orders:
 
 - a stop alert or a sender alert, and then a hard failure.

@@ -5570,8 +5570,11 @@ def apply_notices(keeper: staff.StaffId, item: list_records.ListItem, members: s
             page = change_page.ReviewPage(source, source.parent, (row,), "")
             saved = change_page.MessageDelivery(page, row, recipients, message, attempt)
             owner = None if isinstance(item.owner, list_records.UnassignedOwner) else item.owner
-            with file_lock.wait_limit(NOTICE_LOCK_SECONDS):
-                targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
+            try:
+                with file_lock.wait_limit(NOTICE_LOCK_SECONDS):
+                    targets = studio.alert_status.alert_studio_failure(saved, [failure], tries, item_owner=owner, title=title)
+            except file_lock.LockWaitExpired:
+                return False
             return bool(targets)
         return change_page.alert_delivery_failures([failure], tries, source=source, row=item.id, message=message,
             recipients=targets, attempt=attempt, title=title, allow_failed_recipient=not no)
@@ -5755,8 +5758,12 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
             status = studio.alert_status
             if status.closeout_path(page, row).exists():
                 saved = change_page.MessageDelivery(page, row, recipients, message, feedback.request)
-                with status.locked():
-                    status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
+                try:
+                    with file_lock.wait_limit(NOTICE_LOCK_SECONDS), status.locked():
+                        status.record_result_locked(saved, change_page.NO_FAILED_DELIVERY)
+                except file_lock.LockWaitExpired:
+                    # The next check closes the alert. It sends no second copy to a confirmed recipient.
+                    return replace(feedback, state="pending")
         outcome = change_page.DeliveryConfirmed()
         return replace(feedback, state="sent", alerted_to="", action_words_unconfirmed=False)
 

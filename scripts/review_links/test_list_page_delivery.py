@@ -954,6 +954,25 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request], first)
         self.assertEqual(send.call_args_list[0], send.call_args_list[2])
 
+    def test_a_busy_studio_lock_delays_the_end_of_a_studio_alert_without_a_second_copy(self) -> None:
+        item = self.add("Check the desktop layout", owner=DWIGHT.id)
+        request = uuid4().hex
+        _ = the_list.save_feedback(MORTY.id, item.id, list_records.PageFeedback(
+            request, "Check the desktop layout.", action="read", recipient=DWIGHT.id,
+            origin=list_records.PageNoticeOrigin.STUDIO))
+        root = self.root / "reviews"
+        delivery = review_actions.StudioNoticeDelivery(MORTY.id, item.id, request, change_page.DeliveryStatus(root))
+        with (patch.object(change_page, "studio_alert_targets", return_value=(OWNER.id,)),
+              patch.object(change_page, "send_to_staff", side_effect=[RuntimeError("Offline"), None, None]) as send):
+            _ = list_page.deliver_with_outcome(delivery)
+            with (file_lock.exclusive(root.resolve() / ".review-link-delivery.lock"),
+                  patch.object(list_page, "NOTICE_LOCK_SECONDS", 0.05)):
+                _ = list_page.deliver_with_outcome(delivery)
+            self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request].state, "pending")
+            self.assertIsInstance(list_page.deliver_with_outcome(delivery), change_page.DeliveryConfirmed)
+            self.assertEqual(send.call_count, 3)
+        self.assertEqual(the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request].state, "sent")
+
     def test_mark_read_on_a_waiting_item_with_an_open_question_sends_no_message(self) -> None:
         root = self.root / "reviews"
         item = self.add("Answer the waiting question", marks=frozenset({list_records.ItemMark.NEEDS_ME}))

@@ -35,6 +35,8 @@ class Group:
     session: str
     stops: int = 0
     accepted: Accepted = Accepted.NONE
+    # This group or an earlier one also marked the alert of the sender.
+    marks_sender: bool = False
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -50,7 +52,7 @@ def read(path: Path) -> Group:
         fields = cast(dict[str, object], json.loads(path.read_text()))
         group, session, stops = fields["group"], fields["session"], fields["stops"]
         if isinstance(group, str) and group and isinstance(session, str) and type(stops) is int and stops >= 0:
-            return Group(group, session, stops, Accepted(fields["accepted"]))
+            return Group(group, session, stops, Accepted(fields["accepted"]), fields.get("marks_sender") is True)
     except (OSError, ValueError, TypeError, KeyError):
         pass
     return Group(secrets.token_hex(16), "")
@@ -139,17 +141,19 @@ def stop_evidence(key: str, person: staff.StaffId, session: str, states: send.Ke
     return StopEvidence(DeliveryPath.NONE, alerted, reserved)
 
 
-# One change at a time reads and saves a group. No send runs under this lock.
+# One change at a time reads and saves a group and the mark of its sender. No send runs under this lock.
 _changes = threading.Lock()
 
 
-def set_sender_alert(key: str, person: staff.StaffId, *, accepted: bool) -> None:
+def set_sender_alert(key: str, person: staff.StaffId, *, accepted: bool) -> bool:
     """Share the stop alert with the sender. The next check tries again if the message lock is busy."""
     try:
         with review_hold.limit_message_wait(time.monotonic() + SENDER_LOCK_SECONDS):
             send.set_list_alert(key, person, accepted=accepted)
+        return True
     except (OSError, ValueError, RuntimeError) as error:
         print(f"List alert for {person} is not in the message state: {error}", file=sys.stderr)
+        return False
 
 
 def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
@@ -169,7 +173,7 @@ def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
         session = str(row.current_session) if row else current.session
         group = current
         if change_page.retry_requested() or current.session != session:
-            group = Group(secrets.token_hex(16), session)
+            group = Group(secrets.token_hex(16), session, marks_sender=current.marks_sender)
         stops = group.stops
         if stopped:
             stops = stops + 1 if evidence.path is DeliveryPath.NONE else 0
@@ -182,10 +186,14 @@ def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
             group = replace(group, stops=stops)
         if due or group != current and not reported and (path.exists() or stops):
             group.save(path)
-    if current.accepted is Accepted.STOP and group.group != current.group:
-        set_sender_alert(key, person, accepted=False)
-    elif stopped and group.accepted is Accepted.STOP and not evidence.sender_alerted:
-        set_sender_alert(key, person, accepted=True)
+        if group.marks_sender and group.accepted is Accepted.NONE:
+            # The mark is from an earlier group. The next check tries again until the mark is gone.
+            if set_sender_alert(key, person, accepted=False):
+                group = replace(group, marks_sender=False)
+                group.save(path)
+        elif stopped and group.accepted is Accepted.STOP and not evidence.sender_alerted:
+            replace(group, marks_sender=True).save(path)
+            _ = set_sender_alert(key, person, accepted=True)
     if not due:
         return reported, 0 if reported else stops
     fact = Accepted.STOP if unconfirmed else Accepted.FAILURE
@@ -195,8 +203,10 @@ def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
         return False, stops
     with _changes:
         latest = read(path)
-        if latest.group == group.group and latest.accepted is not Accepted.FAILURE:
-            replace(latest, accepted=fact).save(path)
-    if fact is Accepted.STOP:
-        set_sender_alert(key, person, accepted=True)
+        if latest.group == group.group:
+            stop = fact is Accepted.STOP
+            replace(latest, accepted=Accepted.FAILURE if latest.accepted is Accepted.FAILURE else fact,
+                    marks_sender=stop or latest.marks_sender).save(path)
+            if stop:
+                _ = set_sender_alert(key, person, accepted=True)
     return True, stops
