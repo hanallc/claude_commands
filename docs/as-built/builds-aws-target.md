@@ -884,8 +884,11 @@ Success writes `stage=bwrap ready` to the boot log.
 Failure reports that bwrap or unprivileged user namespaces do not work for `gate-trial`.
 The boot log and the boot error record include this reason.
 A failed check prevents the gate box from running tests.
-A new disk loads each block from its snapshot at the first read, so the first Firefox start could wait more than 30 seconds.
-When the tools are ready, the boot script reads the Firefox files in parallel in the background and writes `stage=browser files read` to the boot log.
+A new disk loads each block from its snapshot at the first read, and the first Firefox start of a run can be slow.
+In the run of 2026-12-23 01:30 UTC, the box log shows `io_some_avg10` values of 15 to 29 for about 45 seconds, and the first Firefox tests took 39 to 43 seconds.
+When the tools are ready, the boot script reads the Firefox files in parallel in the background.
+It then writes `browser files read` to the boot log. This line is not a stage.
+The boot continues when Firefox or one of its files is absent.
 The production EXIT handler attempts to send any boot error before it requests poweroff.
 The handler requests poweroff and keeps the boot session exit status even if it cannot write the boot error record.
 Cloud gates and paired trials use this boot script.

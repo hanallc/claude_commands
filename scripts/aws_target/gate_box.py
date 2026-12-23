@@ -1391,14 +1391,15 @@ log_push_pid=$!
 '''
 
 
-# A new disk loads each block from its snapshot at the first read. Firefox reads its files one small part at a
-# time, so its first start can wait more than 30 s. Read them in parallel before the first test starts it.
+# A new disk loads each block from its snapshot at the first read. Read the Firefox files in parallel before the
+# first test starts Firefox. The log line has no stage, because a boot error names the last stage in the log.
 BROWSER_READ = '''read_browser() {
     folder=$(dirname "$(readlink -f "$1")")/../lib/firefox
     for name in libxul.so omni.ja browser/omni.ja; do
+        if [ ! -f "$folder/$name" ]; then continue; fi
         seq 0 8 "$(($(stat -Lc %s "$folder/$name") / 1048576))" | sed "s|$| $folder/$name|"
-    done | xargs -P 16 -L 1 sh -c 'dd if="$1" of=/dev/null bs=1M count=8 skip="$0" status=none'
-    printf '%s stage=browser files read\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
+    done | xargs -r -P 16 -L 1 sh -c 'dd if="$1" of=/dev/null bs=1M count=8 skip="$0" status=none'
+    printf '%s browser files read\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
 }
 if browser=$(command -v firefox); then read_browser "$browser" & fi
 '''
