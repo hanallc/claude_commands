@@ -7552,5 +7552,14 @@ def _sweep_workspace(roots: list[str], budget_config: conf.ConfigRead, dry_run: 
         release(locks.held)
 
 
+def run_command(argv: list[str]) -> int:
+    """Run one typed command. A cleanup run can last longer than one version of the installed code (List 2901)."""
+    if argv[:1] == ["--unused-folders"]:
+        from scripts.production.gate import pin_checkout_code
+
+        pin_checkout_code()
+    return main(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run_command(sys.argv[1:]))

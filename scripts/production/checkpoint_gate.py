@@ -1,4 +1,4 @@
-"""Run checkpoint tests and record and deliver bump gate results."""
+"""Run checkpoint tests and record and deliver after-merge gate results."""
 from __future__ import annotations
 
 import fcntl
@@ -55,6 +55,21 @@ def merge_test_run() -> Generator[None]:
         yield
     finally:
         _TEST_RUN_KIND.reset(token)
+
+
+@contextmanager
+def merge_first_run(order: placement.MergeFirst | placement.NotMergeFirst) -> Generator[None]:
+    """Give nate's Merge first order to each step that the merge starts (List 408)."""
+    if isinstance(order, placement.NotMergeFirst):
+        yield
+        return
+    values = order.environment()
+    os.environ.update(values)
+    try:
+        yield
+    finally:
+        for name in values:
+            _ = os.environ.pop(name, None)
 
 
 _FAIL_FAST = ContextVar[bool]("checkpoint_fail_fast", default=False)
@@ -1301,11 +1316,21 @@ def test_passed(result: subprocess.CompletedProcess[str]) -> bool:
     return result.returncode == 0
 
 
-# The detail of a gate that ran no tests because placement failed; such a bump gate can run once more.
+# The detail of a gate that ran no tests because placement failed; such an after-merge gate can run once more.
 PLACEMENT_FAULT = "could not complete placement"
 
 
-class BumpGateRecord(TypedDict):
+class BypassMerge(TypedDict):
+    item: NotRequired[str]
+    commit: str
+    producer: str
+    commands: str
+
+
+type Recipient = Literal["unit", "showrunner", "producer"]
+
+
+class AfterMergeGateRecord(TypedDict):
     """The gate plan and its process or completed result, owned by one merge."""
 
     tip: str
@@ -1321,7 +1346,9 @@ class BumpGateRecord(TypedDict):
     production_log: str
     zone: str
     unit: str
-    delivered_to: list[Literal["unit", "showrunner"]]
+    delivered_to: list[Recipient]
+    bypass: NotRequired[BypassMerge]
+    test_error: NotRequired[str]
     paths: list[str]
     merge_tests: list[list[str]]
     flakes: list[str]
@@ -1338,6 +1365,7 @@ class BumpGateRecord(TypedDict):
     result: Literal["pending", "green", "red", "blocked"]
     detail: str
     log: str
+
 
 _held_record_locks: ContextVar[frozenset[Path]] = ContextVar("held_record_locks", default=frozenset())
 
@@ -1358,33 +1386,37 @@ def record_lock(path: Path) -> Generator[None]:
             _held_record_locks.reset(token)
 
 
-def read_record(path: Path) -> BumpGateRecord:
+def read_record(path: Path) -> AfterMergeGateRecord:
     raw = cast(object, json.loads(path.read_text(encoding="utf-8")))
     if not isinstance(raw, dict):
-        raise ValueError(f"invalid bump gate record: {path}")
-    return cast(BumpGateRecord, cast(object, raw))
+        raise ValueError(f"invalid after-merge gate record: {path}")
+    return cast(AfterMergeGateRecord, cast(object, raw))
 
 
-def save_record(path: Path, record: BumpGateRecord) -> None:
+def save_record(path: Path, record: AfterMergeGateRecord) -> None:
     write_text_atomic(path, json.dumps(record, indent=2) + "\n")
 
 
-def same_gate_runner(first: BumpGateRecord, second: BumpGateRecord) -> bool:
+def same_gate_runner(first: AfterMergeGateRecord, second: AfterMergeGateRecord) -> bool:
     return (first["tip"], first["pid"], first["proc_start"]) == (second["tip"], second["pid"], second["proc_start"])
 
 
-def send_result(path: Path, record: BumpGateRecord) -> None:
+def send_result(path: Path, record: AfterMergeGateRecord, lookup: Callable[[str], str] | None = None) -> None:
     """Deliver each pending notice to the current recipient. Save each successful delivery."""
     with record_lock(path):
         current = read_record(path)
         if not same_gate_runner(current, record) or current["result"] == "pending":
-            print("bump gate delivery superseded; no notice sent", flush=True)
+            print("after-merge gate delivery superseded; no notice sent", flush=True)
             return
-        text = (f"Bump gate {current['result']}: {current['unit']}; tip {current['tip']}; "
+        text = (f"After-merge gate {current['result']}: {current['unit']}; tip {current['tip']}; "
                 + f"{current['detail']}; log {current['log']}")
         script = tool("send.py", session_send.default_send_script(), "MERGE_CHECKPOINT_SEND")
-        recipients: tuple[Literal["unit", "showrunner"], ...] = (
+        recipients: tuple[Recipient, ...] = (
             ("showrunner",) if current["result"] == "green" else ("unit", "showrunner"))
+        bypass = current.get("bypass") if current["result"] != "green" else None
+        if bypass:
+            recipients = (*recipients, "producer")
+            text += "\n" + bypass["commands"]
         delivered = current.get("delivered_to", [])
         current["delivered_to"] = delivered
         for recipient in recipients:
@@ -1395,9 +1427,19 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     members = staff.snapshot().rows_by_id
                     owner = members[staff.StaffId(current["owner_id"])]
                     target = members[staff.StaffId(current["unit_id"])] if recipient == "unit" else owner
+                    if recipient == "producer" and bypass:
+                        if not bypass["producer"] or staff.StaffId(bypass["producer"]) not in members:
+                            bypass["producer"] = lookup(bypass.get("item", "")) if lookup else ""
+                            if not bypass["producer"] or staff.StaffId(bypass["producer"]) not in members:
+                                error_text = f"Cannot find the List producer for {bypass.get('item', '')}."
+                                if error_text not in current["detail"]:
+                                    current["detail"] += " " + error_text
+                                save_record(path, current)
+                                raise ValueError(error_text)
+                        target = members[staff.StaffId(bypass["producer"])]
                     address = f"session:{target.current_session}"
                     result = subprocess.run(
-                        session_send.send_argv("--to", address, "--from", owner.name, "--text", text, send_script=Path(script), urgent=False),
+                        session_send.send_argv("--to", address, "--from", owner.name, "--text", text, send_script=Path(script), urgent=bypass is not None),
                         capture_output=True, text=True, check=False, env=session_send.notice_environment(),
                     )
                     if result.returncode:
@@ -1405,22 +1447,22 @@ def send_result(path: Path, record: BumpGateRecord) -> None:
                     delivered.append(recipient)
                     save_record(path, current)
                     break
-                except (OSError, ValueError, KeyError) as error:
-                    print(f"bump gate send {recipient} attempt {attempt} failed: {error}", flush=True)
+                except (OSError, ValueError, KeyError, staff.StaffRefused) as error:
+                    print(f"after-merge gate send {recipient} attempt {attempt} failed: {error}", flush=True)
 
 
-def complete_gate(path: Path, record: BumpGateRecord, result: Literal["green", "red", "blocked"], detail: str, *,
-                  tests_started: bool | None = None) -> bool:
+def complete_gate(path: Path, record: AfterMergeGateRecord, result: Literal["green", "red", "blocked"], detail: str, *,
+                  lookup: Callable[[str], str], tests_started: bool | None = None) -> bool:
     """Save the result and send its notice. Return False when another gate runner superseded this one."""
     with record_lock(path):
         current = read_record(path)
         if not same_gate_runner(current, record):
-            print("bump gate completion superseded; no result saved or notice sent", flush=True)
+            print("after-merge gate completion superseded; no result saved or notice sent", flush=True)
             return False
         current["result"] = result
         current["detail"] = " ".join(detail.splitlines())
         if tests_started is not None:
             current["tests_started"] = tests_started
         save_record(path, current)
-    send_result(path, current)
+    send_result(path, current, lookup)
     return True

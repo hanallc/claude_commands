@@ -39,7 +39,7 @@ durable before dispatch. The verbs:
 | First touch to `Active` | The Codex worker hook, or `phase_reservation.py record-active` at <CheckpointCommit/> step 5 |
 | Lost open phase record | `phase_reservation.py repair --session-dir "${SESSION_DIR}" --phase <id> --repo <repository>` requires a recorder-open phase. It restores `Active` from a live mapped reservation and the phase baseline. Without that mapping, a recorded `Active` reservation in `CHECKPOINT_RELEASED` returns to `enrolled_awaiting_first_touch`. Repair logs and posts the change, then prints `claim`. Other reservation-bearing records stay unchanged. Missing records without a live mapping exit 2 with enroll/claim commands. A finished phase prints `progress_history.py start-phase`. A phase with its own release marker refuses repair. |
 | `Active` to pending release | `phase_reservation.py committed --session-dir "${SESSION_DIR}" --phase <id> --commit <checkpoint commit>`; a style ticket adds `--ticket <ticket>`, and the record then also names the ticket and the worktree, so the reservation stays held until that ticket's merge |
-| Unbound checkpoint release | `phase_reservation.py release` calls `cargo-berth release` under the phase's work name. If `Active` names the requested reservation and the open instance's checkpoint event names `HEAD`, the wrapper writes Pending first. A failed release keeps Pending for the next invocation. |
+| Unbound checkpoint release | `phase_reservation.py release` calls `cargo-berth release` under the phase's work name. If `Active` names the requested reservation and the open instance's checkpoint event names `HEAD`, the wrapper writes Pending first. A failed release keeps Pending for the next invocation. The wrapper returns the exit code of Berth: 0 = the reservation has ended, 8 = it stays open for the merge, 9 = it stays open because Berth cannot judge it. A cargo-berth before output contract 7 gives 0 for all three. |
 | Missing checkout | For an `Active` record, read the lifecycle from a surviving checkout. For `outstanding` or `released_after_checkpoint`, run the printed `committed` and `clear --released` commands with the protected tip. For `released_without_checkpoint`, run `clear`. For `active`, tell your showrunner and run the orphan retirement command only on its word. Then run `clear`. |
 | Held reservation released at ticket merge | `style_ledger.py ticket merge` runs `phase_reservation.py release-held --session-dir <run> --phase <id> --ticket <ticket> --merged <style branch tip>`: it releases an `active` reservation from the recorded worktree at the checkpoint, confirms on the board a release whose protected tip is the checkpoint, or a later commit that descends from it and that the merged commit contains, and clears the record as `clear --released` does; a record not held for that ticket is a no-op, and a moved worktree or an unconfirmed release exits 2 and keeps it |
 | Pending release confirmed | `phase_reservation.py clear --session-dir "${SESSION_DIR}" --phase <id> --released <checkpoint commit>` leaves `reservation_released` with the commit; the phase leaves edit attribution while its plan review finishes. |
@@ -202,24 +202,30 @@ Do not dispatch until this contract reaches one of its four persisted states.
    cargo-berth compares the worktree with its saved fingerprint and claims only changed paths.
    The hook names the worker's work name (`CARGO_BERTH_SESSION_ID`) as the session.
    When cargo-berth sets `berth.stop`, the hook stops the turn with cargo-berth's reason.
+   A stop only for an overlap with another holder is a notice, and the worker continues.
+   The notice has the report of cargo-berth first, then the result of a new check of each changed path.
+   A refusal in that check stops the turn. A stop with a cause that the hook does not know also stops it.
    When cargo-berth has nothing to report, the hook claims nothing for a read.
    A newer cargo-berth then sets `berth.stop` to false with no message. An older one exits 0 and prints nothing.
    It still applies the refusals of `check_edit` that need no claim to each new changed path.
    One example is a path that no files list covers.
-   It reads the board. A path that another worktree blocks goes to `cargo-berth check`.
+   It reads the board. When only another worktree holds a changed path, this is an overlap.
+   An overlap does not stop the worker, and both changes stay in the file. The hook records no claim and no order.
+   The notice names the paths, the other unit, its branch and its reservation. The worker sends this to the director.
+   The director decides the order with item 2, or with `cargo-berth claim --reservation` for an active phase.
+   The next shell command checks these paths again, so the notice repeats until the order is recorded.
+   This is the same in each repository. The `default_answer` key in its `berth.toml` does not change it.
+   A path that this worktree and another one hold goes to `cargo-berth check`, which is clear after an order.
    A path that this worktree released and then wrote again also goes there, and the check claims it.
    This applies to a plain, a kept (`--keep-work`) and an abandoned release.
    For the last two, the board can state the time of the last claim and not of the release.
    A write between that claim and the release then also goes to the check.
    The hook records the content of a released path. A `touch` or a `chmod` that Git does not record makes no claim.
    The first check of a Codex session has no recorded content, so there the change time decides.
-   When a claim after a silent answer needs an order with another holder, the hook records no claim and no order.
-   It does not stop the worker. It names the paths and the holders, and the director decides.
-   The next shell command checks these paths again.
    A path whose change time is not readable also gets a check at the next shell command.
    When the board is not readable, each new changed path goes to `cargo-berth check`.
    When any other response has no `berth.stop`, the hook runs the earlier `git status` and `check_edit` check.
-   A refusal of that check stops the turn.
+   A refusal of that check stops the turn. An overlap is a notice here too.
    Codex ends the hook after 30 seconds. The hook ends its steps after 25 seconds and tells the worker.
    The next shell command does the check again.
    At this limit, cargo-berth can hold a claim that the run state does not record.
