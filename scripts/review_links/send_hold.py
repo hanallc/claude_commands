@@ -77,6 +77,13 @@ class IncompleteHold(StoreError):
     """Keep a request whose saved fields do not permit replay."""
 
 
+class AlertRoute(TypedDict):
+    """Keep one recipient and key for all attempts to send an alert."""
+
+    key: str
+    recipient: str
+
+
 class PendingFile(TypedDict):
     state: Literal["pending", "applying"]
     request_id: NotRequired[str]
@@ -86,6 +93,9 @@ class PendingFile(TypedDict):
     body: str
     due: float
     received: NotRequired[float]
+    approval_since: NotRequired[float | Literal["stopped"]]
+    approval_alert: NotRequired[str]
+    approval_route: NotRequired[AlertRoute]
     accepted_list: NotRequired[Literal[True]]
     # The console token was valid when the server saved the send. A later server has another token.
     token_checked: NotRequired[Literal[True]]
@@ -153,12 +163,16 @@ class HeldResponse:
     kept: bool = False
 
     def needs_retry(self) -> bool:
-        if self.status != 202:
+        if self.status not in (202, 503):
             return self.status >= 500
         try:
-            return cast(object, json.loads(self.body)) == {"outcome": "pending"}
+            answer = cast(object, json.loads(self.body))
         except ValueError:
-            return False
+            return self.status == 503
+        if self.status == 202:
+            return answer == {"outcome": "pending"}
+        # Mockups keeps the saved words while its delivery waits.
+        return not (isinstance(answer, dict) and cast(dict[str, object], answer).get("saved") is True)
 
 
 @dataclass
@@ -166,7 +180,7 @@ class DirectSave:
     """The original HTTP handler owns this request until it finishes."""
     hold: str
     result: HeldResponse | HoldState = field(default_factory=lambda: HoldState.PENDING)
-    # A request with no ID ends with its reply. Its next press is a new save.
+    # Review cards without a request ID end with the first reply.
     repeats_failure: bool = True
     follow_hold: bool = False
     reply_started: bool = False
@@ -329,6 +343,22 @@ class Holds:
         with self._lock:
             if saved["state"] == "released" and hold_id in self._confirmed_during_release:
                 return
+            if saved["state"] == "pending" or saved["state"] == "applying":
+                active = self._active.get(hold_id)
+                if saved["state"] == "applying" and active is not None and active["state"] == "pending":
+                    # Preserve approval changes that arrived while the replay waited for the fixture.
+                    saved = {**active, "state": "applying", "request_id": hold_id}
+                elif "approval_since" in saved and saved is not active:
+                    if active is None or not self._unfinished(hold_id):
+                        return
+                    current = self._read_hold(self._file(hold_id))
+                    if current is BadFile.UNREADABLE or current["state"] not in ("pending", "applying"):
+                        return
+                    saved = {**saved, "due": active["due"], "state": active["state"]}
+                write_text_atomic(self._file(hold_id), json.dumps(saved), new_file_mode=0o600)
+                if active is not None:
+                    self._active[hold_id] = saved
+                return
             write_text_atomic(self._file(hold_id), json.dumps(saved), new_file_mode=0o600)
 
     def _saved(self, path: Path) -> HoldFile | BadFile:
@@ -471,7 +501,6 @@ class Holds:
                     claimed = False
                 else:
                     self._timers.pop(key).cancel()
-                    self._active[key] = applying
                     self._releasing.add(key)
         if not claimed:
             yield held
@@ -549,6 +578,31 @@ class Holds:
             save_log.record(self._folder.parent, hold_id, self._targets[hold_id], "stored", saved["due"])
             self._schedule(hold_id, saved)
         return {"hold": hold_id, "seconds": seconds}
+
+    def _unfinished(self, key: str) -> bool:
+        return (key not in self._unwritten and key not in self._confirmed_during_release
+                and (key not in self._direct or not self._direct[key].finished()))
+
+    def open_saves(self) -> dict[str, PendingFile]:
+        with self._lock:
+            return {key: saved.copy() for key, saved in self._active.items()
+                    if self._unfinished(key)}
+
+    def update_approval(self, key: str, snapshot: PendingFile) -> bool:
+        """Keep the alert with the open press. A result always takes precedence."""
+        with self._lock:
+            saved = self._active.get(key)
+            if saved is None or not self._unfinished(key):
+                return False
+            if snapshot == saved:
+                current = self._read_hold(self._file(key))
+                return current is not BadFile.UNREADABLE and current["state"] in ("pending", "applying")
+        self._write(key, snapshot)
+        with self._lock:
+            active = self._active.get(key)
+            return (active is not None and self._unfinished(key)
+                    and active.get("approval_route") == snapshot.get("approval_route")
+                    and active.get("approval_since") == snapshot.get("approval_since"))
 
     def active_bodies(self, path: str) -> tuple[bytes, ...]:
         """Return the bodies of unfinished sends for this path.
@@ -895,10 +949,7 @@ class Holds:
                     return True
                 # NotDone starts the action. Partly completes only its missing steps with the same ID.
             else:
-                applying: PendingFile = {**saved, "state": "applying", "request_id": hold_id}
-                self._write(hold_id, applying)
-                with self._lock:
-                    self._active[hold_id] = applying
+                self._write(hold_id, {**saved, "state": "applying", "request_id": hold_id})
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f"review-links send hold {hold_id}: {error}", file=sys.stderr)
             with self._lock:

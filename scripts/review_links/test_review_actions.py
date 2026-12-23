@@ -20,6 +20,8 @@ from scripts.production import list_destination
 from scripts.production import list_records, list_settings
 from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lib import file_lock
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.list_stop import admission
 from scripts.agents.remote import local_machine
 from scripts.production import change_review, change_routing, investigation, record_store, staff, the_list, update_registration
 from scripts.production.staff_test_support import fixture_member
@@ -31,6 +33,111 @@ from scripts.review_links import change_browser, change_page, new_item_dialog, r
 
 
 class MovedSubmissionTests(ReviewLinksServerFixture):
+    def test_first_message_retries_a_failed_claim_or_startup_scan(self) -> None:
+        case = self.review_fixture()
+        recipient = fixture_member("producer", name="first-recipient")
+        for fault in ("claim", "scan", "dispatch", "thread", "admission"):
+            with (self.subTest(fault=fault), patch.object(self.server, "delivery_status", case.status),
+                  patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+                request = case.submission_request(new_item_dialog.SubmissionKind.BUG, recipient.id)
+                saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+                if fault == "thread":
+                    delivery = review_actions.prepare_submission_delivery(saved, request.words, case.status)
+                    assert isinstance(delivery, change_page.MessageDelivery)
+                    with patch("threading.Thread.start", side_effect=RuntimeError("Thread limit.")):
+                        _ = self.server.start_new_item_delivery(
+                            lambda: change_page.deliver(delivery, case.status), claim=delivery)
+                    case.status.release_owned_claims((delivery.attempt,))
+                elif fault == "admission":
+                    delivery = review_actions.prepare_submission_delivery(saved, request.words, case.status)
+                    assert isinstance(delivery, change_page.MessageDelivery)
+
+                    def fail_read() -> None:
+                        # The server releases this lock after it transfers the claim to the thread.
+                        with case.status.locked():
+                            raise OSError("Admission read failed.")
+
+                    with patch.object(admission, "state_root", return_value=case.root), patch.object(
+                            admission, "read", side_effect=fail_read):
+                        admission.prepare()
+                        thread = self.server.start_new_item_delivery(
+                            lambda: change_page.deliver(delivery, case.status), claim=delivery)
+                        assert thread is not None
+                        thread.join(TEST_HANG_GUARD_SECS)
+                        self.assertFalse(thread.is_alive())
+                elif fault == "dispatch":
+                    with patch.object(case.status, "save_dispatch_start", side_effect=OSError("Write failed.")):
+                        review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
+                elif fault == "scan":
+                    with patch.object(review_submissions, "pending_initial_deliveries", side_effect=OSError("Scan failed.")):
+                        review_actions.recover_submission_deliveries(case.status, review_page.PAGE_PATH)
+                else:
+                    with patch.object(case.status, "write_slots", side_effect=OSError("Claim failed.")), self.assertRaises(OSError):
+                        _ = review_actions.prepare_submission_delivery(saved, request.words, case.status)
+                sent.assert_not_called()
+                pending = list(review_submissions.pending_initial_deliveries(case.root))
+                if fault in ("claim", "scan"):
+                    self.assertTrue(pending)
+                else:
+                    self.assertEqual(pending, [])
+                self.server.retry_studio_notices()
+                sent.assert_called_once()
+                self.server.retry_studio_notices()
+                sent.assert_called_once()
+                self.assertIn(request.words, cast(str, sent.call_args.args[2]))
+                self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [])
+
+    def test_damaged_claim_does_not_block_another_first_message(self) -> None:
+        case = self.review_fixture()
+        recipient = fixture_member("producer", name="claim-recipient")
+        request = case.submission_request(new_item_dialog.SubmissionKind.BUG, recipient.id)
+        saved = review_submissions.submit(request, initial_delivery=review_submissions.InitialDelivery())
+        delivery = review_actions.prepare_submission_delivery(saved, request.words, case.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        case.status.release_owned_claims((delivery.attempt,))
+        path = case.status.path(delivery.page, delivery.row)
+        fields = cast(dict[str, object], json.loads(path.read_text()))
+        message = cast(dict[str, object], fields["review_message"])
+        message["row"] = None
+        _ = path.write_text(json.dumps(fields))
+
+        other = replace(case.submission_request(new_item_dialog.SubmissionKind.BUG, recipient.id),
+                        words="Check the second report.")
+        pending = review_submissions.submit(other, initial_delivery=review_submissions.InitialDelivery())
+        case.status.keep_first_message(review_submissions.initial_marker(pending.address))
+        with (patch.object(self.server, "delivery_status", case.status), redirect_stderr(StringIO()) as errors,
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            self.server.retry_studio_notices()
+            self.assertIn(path.name, errors.getvalue())
+            sent.assert_called_once()
+            self.assertIn(other.words, cast(str, sent.call_args.args[2]))
+            self.server.retry_studio_notices()
+            sent.assert_called_once()
+
+    def test_bad_delivery_file_reports_once_and_sends_after_repair(self) -> None:
+        case = self.review_fixture()
+        request = case.submission_request(new_item_dialog.SubmissionKind.BUG, case.ready_submission_recipient().id)
+        delivery = review_actions.prepare_submission_delivery(review_submissions.submit(request), request.words, case.status)
+        assert isinstance(delivery, change_page.MessageDelivery)
+        path = case.status.path(delivery.page, delivery.row)
+        original = path.read_bytes()
+        _ = path.write_bytes(b"{")
+        errors = StringIO()
+        with (patch.object(self.server, "delivery_status", change_page.DeliveryStatus(case.root)),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent,
+              redirect_stderr(errors)):
+            self.server.restore_action_words()
+            self.server.retry_action_words()
+            self.server.retry_action_words()
+            self.assertEqual(errors.getvalue().count("review-links recovery " + path.name + ":"), 1, errors.getvalue())
+            self.assertEqual(path.read_bytes(), b"{")
+            sent.assert_not_called()
+            _ = path.write_bytes(original)
+            self.server.retry_action_words()
+            self.server.retry_action_words()
+            sent.assert_called_once()
+            self.assertIn(request.words, cast(str, sent.call_args.args[2]))
+
     def test_question_keeps_the_form_at_the_dialog_limit(self) -> None:
         case, key, row = self.filed_studio_team_question()
         words = "a" * new_item_dialog.read_new_item_limits().words_chars

@@ -844,7 +844,7 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                               ("edit-description", json.dumps(["", "The top row."])), ("add-tag", "red"),
                               ("park", ""), ("read", ""), ("top", "Start here."), ("remove", ""),
                               ("delivered-seen", ""), ("exception", "Check the form."), ("no ID", "Check again.")):
-            with self.subTest(action=action), capture_sender("send_to_staff"):
+            with self.subTest(action=action), capture_sender("send_to_staff") as sent:
                 item = the_list.add(keeper.id, "The menu", owner=keeper.id, source="nate",
                                     changes={"state": list_records.ItemState.WORKING})
                 if action == "delivered-seen":
@@ -860,12 +860,21 @@ void fetch('/results', {method:'POST',body:JSON.stringify(failures)});
                                       action="tell" if action in ("exception", "no ID") else action,
                                       until="2099-12-02" if action == "park" else "")).encode()
                 if action == "no ID":
-                    with patch.object(list_records, "load", side_effect=OSError("The item is unavailable.")):
-                        status, _, reply = self.held_http("POST", studio_page.PAGE_PATH, body,
+                    with (patch.object(list_records, "load", side_effect=OSError("The item is unavailable.")),
+                          patch.object(send_hold, "result_wait", return_value=0)):
+                        status, marker, reply = self.held_http("POST", studio_page.PAGE_PATH, body,
                             headers={"Content-Type": "application/x-www-form-urlencoded"})
-                    self.assertEqual(status, 503, reply)
-                    self.assertEqual(self.server.send_holds.active_bodies(studio_page.PAGE_PATH), ())
-                    self.assertEqual(list_records.load(keeper.id, item.id), item)
+                    self.assertEqual((status, marker), (202, "held"), reply)
+                    hold = reply["hold"]
+                    assert isinstance(hold, str)
+                    result = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(result, send_hold.HeldResponse), result
+                    self.assertEqual(result.status, 200, result.body)
+                    saved = list_records.load(keeper.id, item.id)
+                    self.assertEqual([note.words for note in the_list.feedback_requests(saved).values()], [words])
+                    sent.wait_until_called(timeout=TEST_HANG_GUARD_SECS)
+                    sent.assert_called_once()
+                    self.assertIn(words, cast(str, sent.call_args.args[2]))
                     continue
                 self.repeat_direct_save(studio_page.PAGE_PATH, body, crash=action == "exception",
                                         attempt=uuid4().hex if action == "read" else "")

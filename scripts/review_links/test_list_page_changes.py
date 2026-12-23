@@ -120,6 +120,7 @@ class ListPageTests(ListPageFixture):
        'The item says that the title edit was not applied, and why.');
  check(kept().includes('Keep my title draft'),'The item keeps the words of the title edit.');
  check(dialog.open,'The dialog stays open after the editor closes.');
+ check(document.activeElement===dialog.querySelector('[data-edit-title]'),'Focus returns to Edit title.');
  check(reads===1 && title()==='Read the new title' && dialog.querySelector('h2').textContent.endsWith(title()),
        'One refresh applies the current title to the row and dialog.');
 """)
@@ -209,6 +210,7 @@ class ListPageTests(ListPageFixture):
  check(kept().includes('Your Works at') && kept().includes('The desktop layout fits.'),
        'The item names the verdict that was not applied and keeps its words.');
  check(works().getAttribute('aria-pressed')!=='true','The verdict of the old form is not applied.');
+ check(document.activeElement===works(),'The refreshed change keeps focus on Works.');
  works().click();
  await ready(()=>works().getAttribute('aria-pressed')==='true','the saved verdict');
 """)

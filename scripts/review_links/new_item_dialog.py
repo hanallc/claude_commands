@@ -2447,9 +2447,9 @@ function bindDraft(dialog, fresh = false) {
   const options = {method: 'POST', headers: {'Content-Type': 'application/json'},
                    body: JSON.stringify(payload), keepalive, signal};
   const route = newItemEndpoint();
-  const response = await (hold ? heldFetch(route, {...options, holdRequestId, allowUndo, filedReceipt: listFilingReceipt,
-                                           requestTimeoutSeconds: limits.requestTimeoutSeconds}, receiver)
-                               : fetch(route, options));
+  const send = hold ? {...options, holdRequestId, allowUndo, filedReceipt: listFilingReceipt,
+                       requestTimeoutSeconds: limits.requestTimeoutSeconds} : {...options, allowUndo:false};
+  const response = await (window.heldFetch ? window.heldFetch(route, send, receiver) : fetch(route, options));
   return responseData(response, 'Could not send this item.');
  }
 

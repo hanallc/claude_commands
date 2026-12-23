@@ -24,7 +24,7 @@ from zoneinfo import ZoneInfo
 from scripts.accounts import account_colors
 from scripts.production import investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, workflow
-from scripts.review_links import unapplied_saves
+from scripts.review_links import receipt_alert, unapplied_saves
 from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
@@ -5486,7 +5486,10 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         attempted = True
         separate_words = feedback.action in ("action-words", "not-applied", "moved-form", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
-        failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
+        failures = receipt_alert.send_list(delivery.keeper, item.id, feedback.request, recipients, message, key=key,
+                                         root=review_link.review_root(),
+                                         kind=(receipt_alert.ListSendKind.NEXT_STEP if list_records.next_step_go_id(feedback.request)
+                                               else receipt_alert.ListSendKind.FEEDBACK),
                                          confirm=repair or separate_words or feedback.studio_save_notice
                                          or feedback.action == "unpause",
                                          pending_recipients=pending_recipients if feedback.carries_action_words else None)
@@ -5756,7 +5759,9 @@ def _deliver_go(ledger: Path, go_id: str, *, retry_words: bool) -> change_page.D
     copy_fallback = entry.get("copy_fallback")
 
     def send_go(targets: tuple[staff.StaffId, ...], text: str) -> list[change_page.DeliveryFailure]:
-        failures = change_page.send_once(change_page.SENDER, targets, text, key=key,
+        failures = receipt_alert.send_list(keeper, item.id, go_id, targets, text, key=key, root=ledger,
+                                         kind=(receipt_alert.ListSendKind.ANSWER if ask.kind is list_records.AskKind.CHOICE
+                                               else receipt_alert.ListSendKind.GO),
                                          pending_recipients=pending_words if entry.get("feedback") else None)
         unconfirmed.update(failure.recipient for failure in failures
                            if isinstance(failure, change_page.UnconfirmedDelivery)
@@ -9133,7 +9138,8 @@ function bindLinkedChange(card,view){
     if(!saved){pendingChangeVerdicts.delete(key);undoAll();}
     if(draft) confirmReviewDraft(key,draft,confirmedReviewWords(data,result),form);
    },
-   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view),
+   saved:()=>view===tableView ? undefined : refreshListOverlay(item,view,
+    !saved && focus?.dataset.changeVerdict==='works' ? {focusButton:focus,changeKey:key} : undefined),
    failed:refused,recover:refused,unconfirmed:showNotice,undone:showNotice,
    deliveryFailed:reason=>{refresh=true;showNotice(reason);},
    displayFailed:()=>showNotice('Saved; the change could not refresh.'),

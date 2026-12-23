@@ -32,7 +32,7 @@ from scripts.lib import test_hang_guard
 from scripts.lib.build_steps import RECORDED_STEP_NAMES, read_step_names
 from scripts.message import unit_labels
 from scripts.review_links import page_frame
-from scripts.review_links.browser_test_support import chrome_page_dom, shared_chrome
+from scripts.review_links.browser_test_support import chrome_page_dom, firefox_probe_results, shared_chrome
 from scripts.review_links import new_item_dialog
 from scripts.production import staff
 from scripts.review_links import staff_names
@@ -294,6 +294,35 @@ class MemoryHoverTests(unittest.TestCase):
                                               "runner": "linus", "units": 2, "since": 100, "pending": 5, **group}}
         return cast(list[object], self.page_expression(
             "tooltipRows('row:merge-step', data).map(field => field.value)", {"read_at": 200, "walk": [row]}))
+
+    def test_queue_move_waits_for_the_saved_position(self) -> None:
+        html = Path(memory_feed.__file__).with_name("memory_live.html").read_text()
+        start = html.index("async function sendQueueMove(")
+        sender = html[start:html.index('$("queue-action").addEventListener', start)]
+        probe = """<!doctype html><body><script>""" + page_frame.HELD_SEND_SCRIPT + """
+(async()=>{
+""" + sender + """
+ const realFetch=window.fetch, failures=[], move={id:'a'.repeat(24),rowId:'build',answeredAt:0};
+ const queueAccess={token:'fixture'},queueMovePath='/move',latest=null;
+ let queueMoves=[move],reading,finish,refreshes=0;
+ const pageRefresh={refresh:()=>refreshes++},queueMessage=reason=>failures.push(reason);
+ const pending=new Promise(resolve=>reading=resolve);
+ window.fetch=async(path,options)=>{
+   if(path.startsWith('/send-hold/')) return new Promise(resolve=>{finish=resolve;reading();});
+   if(new Headers(options.headers).has('X-Undo-Hold')) failures.push('The move requested Undo.');
+   return Response.json({hold:move.id,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}});
+ };
+ const sent=sendQueueMove(move,{},1,{},{});
+ await pending;
+ if(queueMoves[0]!==move || move.answeredAt || refreshes || document.body.innerText.includes('Undo'))
+   failures.push('The page must keep the move while it waits.');
+ finish(Response.json({answered_at:123}));
+ await sent;
+ if(move.answeredAt!==123 || refreshes!==1) failures.push('The page must refresh after the move.');
+ await realFetch('/results',{method:'POST',body:JSON.stringify(failures)});
+})();
+</script>"""
+        self.assertEqual(firefox_probe_results(probe.encode()), [[]])
 
     def test_step_tooltip_shows_the_merge_group_size(self) -> None:
         fields = self.merge_step_tooltip(subset="g-fixture/s1", round=1, active=5, merged=0, sent_back=0, part="all")

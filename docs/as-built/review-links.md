@@ -5728,6 +5728,48 @@ The console returns HTTP 409 with the current order when it detects a conflict.
 
 ## Receipts for held saves
 
+The server stores each save before it runs the handler.
+If a temporary fault interrupts a stored save, these routes return HTTP 202 with `X-Send-Hold: held`.
+
+- The List, Studio List actions and Go
+- Mockups and both New item paths
+- Kill and queue moves on Builds
+- Settings at `/console/tune`
+
+The server supplies an ID when the browser omits it.
+The page follows the hold until it gets the result.
+The server checks the receipt before each retry and completes only the missing steps.
+Review cards keep their direct replies.
+A queue refusal returns HTTP 400. A stale move returns HTTP 409.
+Kill checks the original handle against the current run before it stops the process.
+
+The server scans for interrupted New item messages at startup.
+It keeps each marker path in memory until the claim saves.
+It then keeps the claim path until delivery ends.
+A retry uses the saved claim if the marker has gone.
+The server reports each error for a file once and continues to retry the file.
+
+All senders share the receipt watch for a server root.
+A tracked Review stores its held recipients and time in `review_dispatch`.
+Each other held Review or change message has a separate file for its attempt.
+The watch checks staff receipts without sending the message again.
+A hold leaves the page result and the immediate alerts for failed recipients unchanged.
+Each List send records its successful recipients across retries.
+One Go alert covers all recipients and the next step.
+Recovery saves the next step receipt before it marks the Go as sent.
+
+After `save.receipt_alert_minutes` (60 minutes), the server alerts the item producer once.
+Linked change feedback uses the producer of the linked List item.
+If the producer has no route, the server uses the holder of `unrouted_alert_recipient`.
+The server never sends this alert to nate.
+Before the first try, the server saves the alert key and recipient.
+It uses both for each retry until the sender confirms the alert or the staff receipt arrives.
+
+An open `approve-plan` press uses the same time limit and route.
+The timer starts at the first check while the List accepts work.
+After a List stop, the first such check starts a new hour.
+The hold keeps the alert key across a restart. The server continues to retry the press.
+
 `scripts/review_links/save_receipts.check(path, headers, body, request_id)` reads the stored request and the published records.
 Pass the decoded body bytes and the Undo ID.
 The browser can use a different ID for the action.
