@@ -530,6 +530,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     @override
     def tearDown(self) -> None:
+        # A held send goes through this server, so each one finishes before the server stops, as in the live server.
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
         # Finish writes before test cleanups restore the state folders.
         self.server.shutdown()
         self.finish_background_writes()
@@ -2004,7 +2006,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             reviews = efficiency_reviews.stored_reviews(efficiency_reviews.path(path))
             review = cast(dict[str, object], reviews[decision_store.efficiency_identity(item)])
             return (text, reviews), review_events.from_rows(cast(list[review_events.StoredReviewLog], review.pop('log')))
-        saved, = cast(list[str], re.findall(r'"?\[\{\\?"time\\?": .*\}\]"?', text))
+        saved, = cast(list[str], re.findall(r'"\[\{\\"time\\": (?:[^"\\]|\\.)*"|\[\{"time": .*\}\]', text))
         log = cast(str, json.loads(saved)) if saved.startswith('"') else saved
         return text.replace(saved, ''), review_events.decode(log)
 
@@ -2015,7 +2017,10 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.assertEqual(fields, source[0])
         if not note.keeper:
             self.assertEqual(log[:-1], source[1])
-            self.assertEqual((log[-1].who, log[-1].words, log[-1].feedback_request_id), ('nate', note.feedback().words, ''))
+            self.assertTrue(note.reason)
+            message = (f'nate pressed {note.action} on {note.identity}. The action was not applied.\n'
+                       + f'Reason: {note.reason}\n{note.words}')
+            self.assertEqual((log[-1].who, log[-1].words, log[-1].feedback_request_id), ('nate', message, ''))
             return
         self.assertEqual(log, source[1])
         current = list_records.load(note.keeper, note.identity)

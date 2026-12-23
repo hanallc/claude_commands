@@ -38,7 +38,7 @@ from xml.etree import ElementTree
 from scripts.aws_target import aws_page
 from scripts.agents.remote import local_machine
 from scripts.build_queue import memory_feed
-from scripts.for_you.action import ActionListItem, ActionStore, NoActionListItem, review_place
+from scripts.for_you.action import ActionClearCheck, ActionListItem, ActionStore, NoActionListItem, UserAction, review_place
 from scripts.review_links.test_for_you import comparison_cache_details
 from scripts.review_links.test_page_question import question_outcome
 from scripts.review_links.browser_test_support import MarionetteFirefox, shared_chrome
@@ -471,7 +471,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 send_hold.REQUEST_HEADER: send_hold.new_hold_id(), review_page.SAVE_ATTEMPT_HEADER: uuid4().hex})
         self.assertEqual((status, hold, reply.get("state")), (200, "", "read"), reply)
         self.assertIs(reply.get("words_saved"), True)
-        self.assertEqual(self.hold_states(), [])
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS))
+        self.assertEqual(self.hold_states(), ["released"])
         self.assertFalse(list_records.unread_answer_ids(list_records.load(keeper.id, answered.id)))
 
     def test_studio_load_gets_an_old_page_at_once_but_never_without_a_save(self) -> None:
@@ -1086,7 +1087,6 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
               patch.object(change_page, 'send_to_staff') as send):
             with self.busy_review_repository(listing), redirect_stderr(StringIO()) as errors:
                 status, body = self.post(review_page.PAGE_PATH, case.card_body(cache.get(), 'page-owner/C1', 'works'))
-                self.finish_background_writes()
                 self.assertEqual(status, 200, body)
                 self.assertIn('written but not committed', errors.getvalue())
                 self.assertEqual(change_review.review_snapshot(listing).reviewed[0]['Verdict'], 'works')
@@ -1610,11 +1610,12 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         record, = update_registration.selected_question_records([path], (), None)
         update_registration.answer_followup(record.item, 'The second case.')
         update_registration.write_question_record(record)
-        before = path.read_bytes()
+        item = review_items.read_reply_target(case.root, key, staff.snapshot())
+        source = self.source_without_log(item)
         with patch.object(self.server, 'review_cache', cache), patch.object(
                 serve, 'tailscale_ip', return_value='127.0.0.1'):
-            _ = self.post_kept(review_page.PAGE_PATH, stale, 'Answer', 'Use that case.')
-        self.assertEqual(path.read_bytes(), before)
+            note = self.post_kept(review_page.PAGE_PATH, stale, 'Answer', 'Use that case.')
+        self.assert_only_the_words_are_new(item, note, source, investigation.NoListDestination.ABSENT)
 
     def test_review_rejects_an_unavailable_assignee_before_saving(self) -> None:
         case = self.review_fixture()
@@ -2000,18 +2001,22 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                 elif key in (proposal, efficiency):
                     self.assertNotIn('question-delivery:'+investigation_key, current.assets)
 
-    def test_review_returns_conflict_for_a_deleted_investigation(self) -> None:
+    def test_review_keeps_an_action_on_a_deleted_investigation(self) -> None:
         case = self.review_fixture()
         report = case.investigation()
         key = f'investigation/{report.owner}/{report.id}'
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
-        request = case.card_body(cache.get(), key, 'read')
+        words = 'Which check failed?'
+        requests = (('Mark read', '', case.card_body(cache.get(), key, 'read')),
+                    ('Ask question', words, case.card_body(cache.get(), key, 'question', words)))
+        producer = record_store.list_keeper_row(conf.read('console'), staff.snapshot()).id
         (investigation.folder(report.owner)/(report.id+'.md')).unlink()
         with patch.object(self.server, 'review_cache', cache), patch.object(
                 serve, 'tailscale_ip', return_value='127.0.0.1'):
-            status, reply = self.post(review_page.PAGE_PATH, request)
-            self.assertEqual(status, 409, reply)
-            self.assertIn(b'no longer on the list', reply)
+            for label, words, request in requests:
+                with self.subTest(label=label):
+                    note = self.post_kept(review_page.PAGE_PATH, request, label, words)
+                    self.assertEqual((note.reason, note.producer), ('This item is no longer on the list.', producer))
         self.assertNotIn(key, cache.get().records)
 
     def test_review_verdict_and_question_answer_read_only_the_selected_source(self) -> None:
@@ -2478,7 +2483,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             status, reply = self.post(review_page.PAGE_PATH, request.replace('token=', 'token=wrong'))
             self.assertEqual(status, 400, reply)
             self.assertEqual(store.get(action.key), action)
-            with patch.object(atomic_file, 'sync_folder', side_effect=OSError('The action directory sync failed.')):
+            sync = atomic_file.sync_folder
+
+            def fail_action_sync(folder: Path) -> None:
+                if folder == store.folder:
+                    raise OSError('The action directory sync failed.')
+                sync(folder)
+
+            with patch.object(atomic_file, 'sync_folder', side_effect=fail_action_sync):
                 status, reply = self.post(review_page.PAGE_PATH, request)
             self.assertEqual(status, 200, reply)
             result = cast(dict[str, object], json.loads(reply))
@@ -2885,27 +2897,40 @@ const until=async(test,message)=>{
         self.assertEqual(store.get(second).status, "open")
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the For you browser test.")
-    def test_for_you_clear_restores_the_card_when_the_save_fails(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\n")
+    def test_for_you_clear_keeps_the_card_hidden_until_the_save_works(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=1\nsave.retry_seconds=1\n")
         store = ActionStore()
         action = store.add(title="Release waits for your Go", command="Go", machine="natedev",
                            cwd="/fixture", requested_by="fixture", reason="Only you can give the Go.",
                            waits="Release", concerns="console", dedupe_key="release-go")
-        with patch.object(ActionStore, "mark_done", side_effect=OSError("Fixture clear write failed.")):
+        mark_done = ActionStore.mark_done
+        failed = threading.Event()
+
+        def fail_once(target: ActionStore, key: str, *, evidence: str,
+                      clear_revision: str | ActionClearCheck = ActionClearCheck.CURRENT_ACTION) -> UserAction:
+            if not failed.is_set():
+                failed.set()
+                raise OSError("Fixture clear write failed.")
+            return mark_done(target, key, evidence=evidence, clear_revision=clear_revision)
+
+        with patch.object(ActionStore, "mark_done", new=fail_once):
             evaluate = self.open_for_you_browser()
             evaluate(r"""
 (async()=>{
  await until(()=>stops().querySelector('[data-clear-id]') && badgeCount()==='1');
  const card=stops().querySelector('[data-clear-id]');
+ const notice=stops().querySelector('[data-for-you-notice]');
  card.querySelector('[data-for-you-clear]').click();
  check(card.hidden && badge.hidden,'Clear hides the row and its count during the hold.');
- await until(()=>stops().querySelector('[data-for-you-notice]:not([hidden])'));
- await until(()=>!card.hidden && badgeCount()==='1');
- check(stops().querySelector('[data-for-you-notice]').textContent.includes('Could not clear Release waits for your Go.'),
-       'The notice names the card.');
+ let shown=false;
+ new MutationObserver(()=>{shown ||= !card.hidden;}).observe(card,{attributes:true,attributeFilter:['hidden']});
+ await until(()=>!card.isConnected);
+ check(!shown && badge.hidden,'The card and its count stay hidden while the server repeats the save.');
+ check(notice.hidden,'A repeated save shows no failure.');
 })();
 """)
-        self.assertEqual(store.get(action.key).status, "open")
+        self.assertTrue(failed.is_set())
+        self.assertEqual(store.get(action.key).evidence, "Cleared in For you.")
 
     def test_for_you_clear_requires_the_console_token_and_origin(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
@@ -4249,7 +4274,8 @@ const until=async(test,message)=>{
             self.assertEqual(fields['list_item'], address)
             fields.update(outcome='read', feedback='')
             before = archive.read_bytes()
-            _ = self.post_kept(review_page.PAGE_PATH, urlencode(fields | {'list_item': f'{keeper}/{item.id}'}), 'Mark read', '')
+            note = self.post_kept(review_page.PAGE_PATH, urlencode(fields | {'list_item': f'{keeper}/{item.id}'}), 'Mark read', '')
+            self.assertEqual((note.keeper, note.identity), (keeper, item.id))
             self.assertEqual(investigation.read_review_record(saved.path).state, investigation.InvestigationState.OPEN)
             status, body = self.post(review_page.PAGE_PATH, urlencode(fields))
             self.assertEqual(status, 200, body)

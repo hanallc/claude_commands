@@ -438,6 +438,7 @@ class MergeCheckpointTests(CheckpointMergeFixture):
         checkpoint = self.checkpoint("scripts/production/gate.py", "\n".join((
             "import os, subprocess",
             "from pathlib import Path",
+            f"assert os.environ.get({checkpoint_gate.MAIN_GATE_ENV!r}) == '1'",
             "os.fstat(int(os.environ['NUMBERED_COPY_LOCK_FD']))",
             "assert Path(os.environ['BUILDLOG_PLACEMENT_FILE']).is_file()",
             f"Path({str(launched)!r}).write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD']))",

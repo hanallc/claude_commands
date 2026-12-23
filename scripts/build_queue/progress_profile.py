@@ -778,6 +778,9 @@ class ProfileHistory:
     merged: dict[str, MergedHistory] = field(default_factory=dict)
     # A time that is not after the oldest file of each key folder; the sweep skips a folder until this time ends.
     oldest_files: dict[str, float] = field(default_factory=dict)
+    # The key folders of the last list, and the change time of the root before that list.
+    folders: list[Path] = field(default_factory=list)
+    folders_changed_at: int = -1
     # The .active files from an earlier service, by episode; finish reads no folder (one read here at start).
     leftover_active: dict[str, set[Path]] = field(init=False)
 
@@ -819,11 +822,21 @@ class ProfileHistory:
     def prune(self, cutoff: float, sweep_seconds: float) -> None:
         """Remove expired files by their modification time until the sweep time ends; the sweep reads no record."""
         deadline = time.monotonic() + sweep_seconds
-        for directory in _key_folders(self.root):
+        for directory in self._current_folders():
             if self.oldest_files.get(directory.name, -math.inf) < cutoff:
                 self._remove_expired(directory, cutoff)
                 if time.monotonic() >= deadline:
                     return
+
+    def _current_folders(self) -> list[Path]:
+        """List the key folders again only after a folder was added to the root or removed from it."""
+        try:
+            changed_at = self.root.stat().st_mtime_ns
+        except FileNotFoundError:
+            changed_at = -1
+        if changed_at != self.folders_changed_at:
+            self.folders, self.folders_changed_at = _key_folders(self.root), changed_at
+        return self.folders
 
     def _remove_expired(self, directory: Path, cutoff: float) -> None:
         oldest = math.inf
