@@ -232,7 +232,8 @@ def proposal_score(issue: Issue, *, sources: list[Path] | None = None) -> float:
     goal_text = issue.value("backlog_goal")
     values = {name: stars(issue.value(f"backlog_{name}")) for name in STAR_FIELDS}
     if not goal_text or not all(values.values()):
-        line = RANKING_LINE.search(read_body(issue.path, sources=sources))
+        body = issue.value("body") if "body" in issue.fields else read_body(issue.path, sources=sources)
+        line = RANKING_LINE.search(body)
         parts = {part.strip().split(" ", 1)[0]: part.strip() for part in (line["values"] if line else "").split("·")}
         goal_text = parts.get("goal", "").removeprefix("goal ")
         values = {name: stars(parts.get(name, "")) for name in STAR_FIELDS}

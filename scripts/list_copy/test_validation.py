@@ -22,9 +22,10 @@ from scripts.lib.showrunner_state import STATE_ROOT_ENV
 from scripts.list_copy import inside, list_copy, validation
 from scripts.list_copy.box import INSTALLED, REAL_CODE, SealedCopy
 from scripts.list_copy.inside import ScriptedRole
-from scripts.list_copy.proof import Failed, Item, Page
+from scripts.list_copy.proof import Item, Page
 from scripts.list_copy.validation_list import AnswerQuestion, FileQuestion, MoveUp, OPERATIONS, Operation, Press, Refusal, Tool
 from scripts.list_copy.validation_result import Names, NotBuilt, OperationResult, write_report
+from scripts.list_copy.wait import Failed
 from scripts.production import list_records, record_store, staff
 from scripts.production.staff_rows_test_support import OTHER, RUNNER
 from scripts.review_links import item_links

@@ -261,6 +261,32 @@ def normalize_search_text(text: str) -> str:
     return search_fold.fold(text)
 
 
+def investigation_sources(item: list_records.ListItem) -> Iterator[tuple[staff.StaffId, str]]:
+    for key in investigation.moved_keys(item):
+        _, record_owner, number = key.split("/")
+        report = investigation.investigation_report(item, key)
+        match report.submission_scope.split("/"):
+            case ["submission", "bug" | "investigation", recipient, _, _]:
+                owner = recipient
+            case _:
+                owner = record_owner
+        yield staff.StaffId(owner), number
+
+
+def investigation_search(item: list_records.ListItem, members: staff.StaffSnapshot) -> str:
+    """Keep each old number with its source owner, even on a shared item."""
+    return "\n".join(normalize_search_text(members.page_name(owner) + "/" + number)
+                     for owner, number in investigation_sources(item))
+
+
+def matches_investigation(sources: str, search: str) -> bool:
+    for source in sources.splitlines():
+        owner, _, number = source.rpartition("/")
+        if search in (number, owner, source, owner + " " + number, number + " " + owner):
+            return True
+    return False
+
+
 class SearchText(NamedTuple):
     owner: str
     title: str
@@ -3345,6 +3371,44 @@ def answer_state_text(item: list_records.ListItem, names: staff_names.StaffNames
     return f"Answered by {who}."
 
 
+def investigation_history(entry: ListRecord, today: datetime, names: staff_names.StaffNames,
+                          rows: list[tuple[datetime, str]]) -> str:
+    """Show each moved report and put its original owner and events in the item log."""
+    item = entry.item
+    sections: list[str] = []
+    for key in investigation.moved_keys(item):
+        record = investigation.item_record(item, entry.destination, key, read_proof=False)
+        report = investigation.investigation_report(item, key)
+        if report is not item.report:
+            sections.append(review_page.section(report.kind.value, report.words))
+        if record.question != report.words:
+            sections.append(review_page.section("Question", record.question))
+        source = (f"submission/{record.kind}/{record.submission.request_id}"
+                  if isinstance(record.submission, new_item_dialog.ReviewSubmission) else key)
+        filed_answers = {exchange.answer.text for exchange in item.filed_exchanges
+                         if exchange.source_key == source and isinstance(exchange.answer, list_exchange.ExchangeAnswer)}
+        if record.answer and record.answer not in filed_answers:
+            sections.append(review_page.answer_section(record.answer))
+        if isinstance(record.submission, new_item_dialog.ReviewSubmission):
+            sections.append(review_page.submission_assets(key, record.submission))
+        if record.state is investigation.InvestigationState.OPEN and record.waiting_why:
+            sections.append(review_page.waiting_reason_html(record.waiting_why))
+        zone = user_zone()
+        filed = review_items.aware(datetime.fromisoformat(record.filed), zone)
+        prefix = html.escape(key, quote=True)
+        owner = names.html(record.source_owner, names.members.page_name(record.source_owner))
+        body = f" <small>— {owner}</small>" + item_text_html(record.title)
+        rows.append((filed, log_row(prefix, filed, body, today)))
+        for index, event in enumerate(record.log):
+            if event.words.startswith("Answer: ") and event.words[8:] in filed_answers | {record.answer}:
+                continue
+            speaker = names.html(event.who, names.members.page_name(event.who))
+            body = f" <small>— {speaker}</small>" + item_text_html(event.words, paragraphs=True)
+            moment = review_items.aware(event.time, zone)
+            rows.append((moment, log_row(f"{prefix}-{index}", moment, body, today)))
+    return "".join(sections)
+
+
 def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff_names.StaffNames,
                  replies: UnreadItemReplies, progress: ListProgress, asks: str = "",
                  *, latest_answer: str = "", schedule: DisplayedSchedule = list_records.NoSchedule.UNSET, linked_items: str = "",
@@ -3372,6 +3436,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
                           + item_text_html(feedback.words, paragraphs=True) + '</section>')
                 cards.append(QuestionCard(markup, change.time, True, ()))
     shown_cards, logged_rows = shown_question_cards(cards)
+    if item.record_details and not item.display_only:
+        report_evidence += investigation_history(entry, today, names, logged_rows)
     to_nate = item.question_kind is list_records.QuestionItemKind.TO_NATE
     shown_filed_answers = {card.filed_answer for card in cards if question and card.filed_answer is not None}
     show_list_questions = (question and isinstance(schedule, list_records.NoSchedule)
@@ -3427,6 +3493,8 @@ def detail_panel(entry: ListRecord, sections: str, today: datetime, names: staff
         heading = change_page.filing_words_heading(item.report.kind.value, the_list.item_filing(item), names)
         report = review_page.section(heading, item.report.words)
     investigation_keys = frozenset(investigation.investigation_record_key(report) for report in investigations)
+    if item.record_details:
+        investigation_keys = investigation_keys.union(investigation.moved_keys(item))
     item_links = investigation_box(investigations) + item_links_html(
         entry, log, progress.next_step, pictures, investigation_keys, definition)
     exchanges = unapplied_saves.note_html(entry.keeper, item.id)
@@ -3665,6 +3733,9 @@ def _report_review_details(item: list_records.ListItem, reviews: ReviewRecords, 
 
 def report_evidence(item: list_records.ListItem, reviews: ReviewDisplay) -> str:
     if isinstance(item.report, list_records.ListReport) and reviews is not LinkedReviewRead.AFTER_RENDER:
+        if item.record_details and any(key in (item.report.evidence_key, item.report.original_evidence_key)
+                                       for key in investigation.moved_keys(item)):
+            return ""
         return review_page.list_report_evidence(item.report, reviews)
     return ''
 
@@ -4022,13 +4093,13 @@ def closed_detail(entry: ListRecord, today: datetime, secret: str, names: staff_
     reports: list[investigation.Investigation] = []
     history = ""
     if the_list.closed_import(item):
-        for key in item.reviews:
+        for key in linked_review_keys(item):
             reports.extend(imported_investigation(key))
         history = import_details(item.number, [key for key in item.reviews if not key.startswith("investigation/")])
         if history or reports:
             changes_html = history
     else:
-        for key in item.reviews:
+        for key in linked_review_keys(item):
             if (review := reviews.get(key)) and isinstance(review.source, review_items.InvestigationSource):
                 reports.append(review.source.record)
     sections = _report_review_details(item, reviews) + closed_note(item, names, today.tzinfo)
@@ -4075,23 +4146,25 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                   else list_question_delivery.QuestionAttention())
     schedule = schedule_display(item)
     parked = the_list.parking_active(item.parked_until, today)
-    routing = list_routing(names.members, conf.read("review_links"))
+    settings = conf.read("review_links")
+    routing = list_routing(names.members, settings)
     secret = form_secret(root)
     folder = record_store.live_list_folder(list_records.list_folder_identity(entry.keeper))
     held = () if held_unlinks is None else held_unlinks.get(folder, ())
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
     model = list_settings.read_model(list_records.folder(entry.keeper))
-    body = details(entry, today, secret, reviews, names, visibility, replies,
-                   parking_label=field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else "",
-                   schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
-                   progress=item_progress(item, names, schedule), routing=routing, root=root,
-                   linked_items=sequence_html(entry, links.group(item, today), names.members, secret,
-                                              model=model, definition=definition), links=links,
-                   # List 2929: a Closed item shows its changes too; most old finished items are Closed.
-                   changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
-                                                    frozenset(reply.change.key for reply in replies.linked), names.members,
-                                                    definition=definition),
-                   change_keys=changes.keys, definition=definition)
+    with new_item_dialog.saved_submission_settings(settings):
+        body = details(entry, today, secret, reviews, names, visibility, replies,
+                       parking_label=field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else "",
+                       schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
+                       progress=item_progress(item, names, schedule), routing=routing, root=root,
+                       linked_items=sequence_html(entry, links.group(item, today), names.members, secret,
+                                                  model=model, definition=definition), links=links,
+                       # List 2929: a Closed item shows its changes too; most old finished items are Closed.
+                       changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
+                                                        frozenset(reply.change.key for reply in replies.linked), names.members,
+                                                        definition=definition),
+                       change_keys=changes.keys, definition=definition)
     # A fragment can name a Closed item that the initial page omitted.
     row = ""
     if item.state is list_records.ItemState.CLOSED:
@@ -4220,6 +4293,8 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
         "title": search_text.title, "owner-name": search_text.owner,
         "order": str(index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    if sources := investigation_search(item, names.members):
+        attributes["investigations"] = sources
     if ids := facts["answer_deliveries"]:
         attributes["answer-failures"] = json.dumps(answer_failures(pictures.root, ids, names.members, source_stamps))
     if conversation_membership(item) is not None:
@@ -4606,7 +4681,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
     saved: SavedActionState = {"unread": str(isinstance(unread, datetime)).lower(),
                                "unread_sort": unread.timestamp() if isinstance(unread, datetime) else 0,
                                "item_state": item.state.value,
-                               "late_reason": the_list.late_reason(item, local_today, zone=zone),
+                               "late_reason": the_list.late_reason(item, local_today, zone=zone,
+                                                                   model=list_settings.read_model(list_records.folder(owner))),
                                "item_marks": json.dumps(list_records.ordered_marks(item.marks)),
                                "needs_me": str(the_list.needs_nate(item, members, parked=parked, asked_after_park=asked_after_park)).lower(),
                                "unpark_needs_me": str(the_list.needs_nate(item, members, parked=False, asked_after_park=False)).lower(),
@@ -6456,12 +6532,14 @@ class ListQuery:
         }, read_tag_query(first("tag")), first("q"), keys,
                    item, first("reveal") == "1")
 
-    def eligible(self, entry: ListRecord, text: SearchText, search: str, labels: SearchLabels, *, parked: bool,
+    def eligible(self, entry: ListRecord, text: SearchText, search: str, labels: SearchLabels, *, members: staff.StaffSnapshot, parked: bool,
                  pill: ListChip | None = None, new_answer: bool = False) -> bool:
         item = entry.item
         if self.keys and entry.key not in self.keys:
             return False
         if search:
+            if item.record_details and matches_investigation(investigation_search(item, members), search):
+                return True
             marks = row_marks(item, pill, new_answer=new_answer)
             search_values = {"number": str(item.number), "ownerName": text.owner, "title": text.title,
                              "state": labels.states[shown_state(item, pill)],
@@ -6593,7 +6671,7 @@ def closed_search_text(entry: ListRecord, owner_display: OwnerDisplay,
                       search_words.get(entry.key, ("", ""))[0])
 
 
-def closed_filter_rows(closed: list[ListRecord], owner_display: OwnerDisplay,
+def closed_filter_rows(closed: list[ListRecord], owner_display: OwnerDisplay, members: staff.StaffSnapshot,
                        search_words: Mapping[str, tuple[str, str]]) -> str:
     """Give the filter values of the Closed rows before the rows load."""
     rows: list[dict[str, str]] = []
@@ -6602,6 +6680,8 @@ def closed_filter_rows(closed: list[ListRecord], owner_display: OwnerDisplay,
         row = {"key": entry.key, "number": str(item.number), "owner": record_table.identity_value(str(item.owner)),
                "producer": record_table.identity_value(item.producer), "itemType": type_value(list_records.item_type(item)),
                "state": item.state.value, "parked": "false", "title": text.title, "ownerName": text.owner}
+        if sources := investigation_search(item, members):
+            row["investigations"] = sources
         if item.title != text.title:
             row["displayTitle"] = item.title
         if text.request:
@@ -6755,6 +6835,8 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
         "unread-answer": "false", "title": normalize_search_text(item.title), "owner-name": owner_search,
         "order": str(CLOSED_ROW_ORDER + index), "sort-values": json.dumps(values, ensure_ascii=False),
     }
+    if sources := investigation_search(row.studio.display, names.members):
+        attributes["investigations"] = sources
     if item.producer == item.keeper:
         attributes["keeper-produces"] = "true"
     if display["report"]:
@@ -7074,10 +7156,10 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                  request_text.get(entry.key, ("", ""))[0])
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
-        late_reason = the_list.late_reason(entry.item, today, zone=zone)
+        late_reason = the_list.late_reason(entry.item, today, zone=zone, model=model, followup=open_followup)
         matches_other_filters = (
             (show_closed or chip is not ListChip.CLOSED)
-            and selection.eligible(entry, search_text, search, labels, parked=parked, pill=reply.state_pill,
+            and selection.eligible(entry, search_text, search, labels, members=members, parked=parked, pill=reply.state_pill,
                                    new_answer=shows_new_answer(entry.item, reply, replies))
             and count_list_row(entry, chip, selection.selected, chip_totals, needs_me=needs_me, open_ask=open_ask,
                                agent_question=agent_question, open_followup=open_followup,
@@ -7117,7 +7199,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
         tags = {tag.text for tag in entry.item.tags}
         matches_tags = selected_tags <= tags
         if show_closed and selection.eligible(entry, closed_search_text(entry, owner_display, request_text),
-                                              search, labels, parked=False):
+                                              search, labels, members=members, parked=False):
             _ = record_table.count_filter_row(
                 FILTER_FACETS, {"itemType": type_value(list_records.item_type(entry.item)), "chip": ListChip.CLOSED,
                                 "owner": entry.item.owner, "producer": entry.item.producer},
@@ -7130,7 +7212,7 @@ def render(root: Path, *, include_counts: bool = True, defer_counts: bool = Fals
                                    links=folder_links.get(folder_identity(entry.keeper), NO_LINKS),
                                    facts=facts[entry.key], definition=definition))
     owner_labels = json.dumps(sorted(owner_name(members, owner) for owner in row_owners))
-    closed_rows = closed_filter_rows(closed, owner_display, request_text)
+    closed_rows = closed_filter_rows(closed, owner_display, members, request_text)
     search_version = hashlib.sha256("".join(row["revision"] for row in facts.values()).encode()).hexdigest()[:24]
     shows = show_chips(chip_totals["show"], item_type=selection.selected["type"], show=selection.selected["show"],
                        show_closed=show_closed, questions_to_me=model is list_settings.Model.NEW, definition=definition)
@@ -9308,6 +9390,12 @@ function loadRowSearch(active){
  })();
 }
 function matchesWords(data,search){
+ if(data.investigations){
+  for(const source of data.investigations.split('\n')){
+   const slash=source.lastIndexOf('/'),owner=source.slice(0,slash),number=source.slice(slash+1);
+   if([number,owner,source,owner+' '+number,number+' '+owner].includes(search)) return true;
+  }
+ }
  // Most short searches match the title. Avoid reading the other fields for these rows.
  if(data.title?.includes(search)) return true;
  const {reply,hiddenState,marks}=rowMarks(data);
