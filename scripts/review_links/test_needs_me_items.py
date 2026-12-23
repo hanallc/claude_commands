@@ -767,13 +767,14 @@ window.reloadRetries=async row=>{
  const lostPosts=()=>requests.filter(request=>request.get('delivery-mode')==='lost');
  check(lostPosts().length===1 && lostPosts()[0].get('words')==='Check the date too.' && lostPosts()[0].get('answer')==='Undo',
   'Send the words of a Go whose record is gone.');
- finishPost({reason:'Try again.'});await flush();
+ finishPost({status:503,reason:'Try again.'});await flush();
  const lostRow=recordDetails(row).querySelector('[data-words-retry]');
  check(lostRow?.innerText.includes('Check the date too.'),'Keep the words after a failed send.');
  lostRow.querySelector('button').click();await flush();
  check(lostPosts().length===2,'Send the words again.');
  finishPost({state:'saved',kept:true,applied:false});await flush();
  check(!recordDetails(row).querySelector('[data-words-retry]'),'Remove the words that the server has.');
+ check(!recordDetails(row).innerText.includes('Not sent to '),'Remove the failure of the words that the server has.');
  readback=()=>({complete:true,words_retries:answers});
  await reloadRetries(row);
  readback=()=>({complete:true,words_retries:[]});
@@ -917,12 +918,17 @@ window.reloadRetries=async row=>{
  for(let turn=0;turn<2;turn++){await refreshRetries();await flush();}
  check(reads===0,'Read a lost Go record only once.');
  check(lostPosts().length===3,'One send of the lost words runs at a time.');
- finishPost({reason:'Try again.'});await flush();
+ finishPost({status:503,reason:'Try again.'});await flush();
  check(recordDetails(current).querySelector('[data-words-retry]')?.innerText.includes('Check the date too.'),
   'Keep the lost words after a refresh.');
  await refreshRetries();await flush();
  check(lostPosts().length===4,'A refresh sends the lost words again.');
- finishPost({state:'saved',kept:true,applied:false});await flush();
+ readback=()=>{reads++;return {complete:true,words_retries:answers};};
+ finishPost({reason:'The server has the record of this Go.'});await flush();
+ await refreshRetries();await flush();
+ check(reads===1 && lostPosts().length===4,'Read the status again when the record is back.');
+ check(recordDetails(current).querySelector('[data-action-words-retries] button')?.textContent==='Retry answer delivery',
+  'Let nate send the answer again when the record is back.');
  readback=()=>({complete:true,words_retries:[]});
  await reloadRetries(current);
  const [keeper,id]=current.dataset.key.split('/');

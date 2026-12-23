@@ -5764,7 +5764,8 @@ def forward_to_producer(producer: staff.StaffId, feedback: list_records.PageFeed
     if missed is None:
         return [failure for failure in failures if failure.recipient not in left], left
     if not isinstance(missed, change_page.UnconfirmedDelivery) or missed.stopped:
-        return failures, ()
+        # The alert must not go to a producer who gets no message.
+        return failures if missed in failures else [missed, *failures], ()
     waiting = missed.not_arrived or "The producer does not have the words yet."
     return [change_page.UnconfirmedDelivery(failure.recipient, missed.error, held=True, not_arrived=waiting)
             if failure.recipient in left else failure for failure in failures], ()
@@ -6072,8 +6073,8 @@ def keep_lost_go_words(root: Path, ledger: Path, body: str) -> unapplied_saves.N
         raise question_record.AnswerRefused("The server has the record of this Go.")
     fields = parse_qs(body, keep_blank_values=True)
     closed = the_list.now() if isinstance(ask.status, list_records.AskOpen) else ask.status.closed
-    return unapplied_saves.keep(ledger, fields, hold, unapplied_saves.button_name(go_ledger.GO_PATH, fields),
-                                unapplied_saves.LOST_GO_REASON, closed)
+    reason = unapplied_saves.LOST_GO_REASON if ask.state is list_records.GoState.GIVEN else unapplied_saves.LOST_WORDS_REASON
+    return unapplied_saves.keep(ledger, fields, hold, unapplied_saves.button_name(go_ledger.GO_PATH, fields), reason, closed)
 
 
 def pending_go_recipients(entry: go_ledger.GoRecord) -> tuple[staff.StaffId, ...]:
@@ -12121,9 +12122,12 @@ async function sendLostGoWords(item){
   try{
    const response=await heldFetch(record.path,{method:'POST',body,signal:listRequestSignal(),keepalive:false,
     repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
+   // A refusal can mean that the record is back. The next refresh reads the status again.
+   if(response.status>=400 && response.status<500) record.lost=false;
    if(!response.ok) throw new Error('HTTP '+response.status);
    const records=unresolvedActionWords.get(key);
    if(records?.get(id)===record) records.delete(id);
+   answerNotice(item,'',true,id,true);
    if(!records?.size) unresolvedActionWords.delete(key);
    refreshAfterListSave(true);
   }catch(_){record.sending=false;}

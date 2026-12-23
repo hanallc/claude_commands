@@ -2191,6 +2191,16 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                 if people[0] == OWNER.id:
                     self.assertRegex(re.sub("<[^>]+>", "", list_page.render(root).decode()), r"morty has your words since \S")
                 _ = the_list.close(MORTY.id, item.id, "Done.", source="morty")
+        with self.subTest("The alert goes past a producer who gets no message."):
+            members = staff.StaffSnapshot((MORTY, DWIGHT))
+            item = replace(self.add("Check the alert"), producer=DWIGHT.id)
+            feedback = list_records.PageFeedback(uuid4().hex, "Check this.", action="tell", recipient=OWNER.id)
+            left = change_page.DeliveryFailure(OWNER.id, "Name unavailable")
+            with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryUnconfirmed(stopped=True)):
+                failures, _ = list_page.forward_to_producer(DWIGHT.id, feedback, "Check this.", feedback.request, members,
+                                                            (OWNER.id,), [left])
+            self.assertEqual([failure.recipient for failure in failures], [DWIGHT.id, OWNER.id])
+            self.assertEqual(list_page.delivery_alert_targets(MORTY.id, item, members, failures), (MORTY.id,))
 
     def test_start_names_the_owner_after_an_unconfirmed_send(self) -> None:
         item = self.add("Check the start", owner=MORTY.id)

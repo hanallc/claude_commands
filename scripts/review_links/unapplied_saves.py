@@ -7,7 +7,7 @@ import html
 import json
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
 from glob import escape
@@ -21,6 +21,7 @@ from scripts.review_links import change_page, go_ledger, review_actions, review_
 
 FOLDER = ".review-link-unapplied"
 LOST_GO_REASON = "The server lost its record."
+LOST_WORDS_REASON = "The team has the Go. The server lost these words."
 
 
 class NoNote(Enum):
@@ -43,6 +44,11 @@ class Note:
     row: str
     replacement: str
 
+    @property
+    def shown(self) -> bool:
+        """Show no note when the team has the Go, or after a later answer took the place of a lost Go."""
+        return self.reason != LOST_WORDS_REASON and not (self.reason == LOST_GO_REASON and self.replacement)
+
     def reply(self) -> dict[str, object]:
         reply: dict[str, object] = {"state": "saved", "kept": True, "applied": False, "action": self.action,
                 "reason": self.reason, "words_saved": bool(self.words.strip()), "answer": "",
@@ -53,7 +59,8 @@ class Note:
         return reply
 
     def message(self, reason: str = "") -> str:
-        lines = (f"nate pressed {self.action} on {self.identity}. The action was not applied.",
+        result = self.reason if self.reason == LOST_WORDS_REASON else "The action was not applied."
+        lines = (f"nate pressed {self.action} on {self.identity}. {result}",
                  f"Reason: {reason}" if reason else "", self.words)
         return "\n".join(line for line in lines if line)
 
@@ -126,7 +133,7 @@ def lost_goes(keeper: str, identity: str) -> set[str]:
 
 
 def note_html(keeper: str, identity: str) -> str:
-    note = max(_item_notes(keeper, identity), key=lambda entry: datetime.fromisoformat(entry.time), default=NoNote.ABSENT)
+    note = max((entry for entry in _item_notes(keeper, identity) if entry.shown), key=lambda entry: datetime.fromisoformat(entry.time), default=NoNote.ABSENT)
     if not isinstance(note, Note):
         return ""
     zone = user_zone()
@@ -160,9 +167,12 @@ def clear(root: Path, keeper: staff.StaffId, identity: str, answer: str) -> None
         if not isinstance(note, Note) or not note.ask:
             continue
         old = next((ask for ask in asks if ask.ask_id == note.ask), None)
-        if answer in (note.ask, note.replacement) or (
-                not note.replacement and old and answered and old.kind == answered.kind
-                and asks.index(answered) > asks.index(old) and answered.opened >= datetime.fromisoformat(note.time)):
+        later = (not note.replacement and old and answered and old.kind == answered.kind
+                 and asks.index(answered) > asks.index(old) and answered.opened >= datetime.fromisoformat(note.time))
+        if later and note.reason == LOST_GO_REASON:
+            # The file stays: without it, the lost Go shows as sent again.
+            atomic_file.write_text_atomic(path, json.dumps(asdict(replace(note, replacement=answer))), new_file_mode=0o600)
+        elif later or answer == note.ask or answer == note.replacement and note.reason != LOST_GO_REASON:
             _remove(path)
 
 

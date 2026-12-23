@@ -141,6 +141,43 @@ class UnappliedTests(ReviewLinksServerFixture):
         assert isinstance(receipt, save_receipts.Done)
         self.assertTrue(receipt.kept)
 
+    def test_lost_go_note_ends_with_a_later_go(self) -> None:
+        self.prepare_server()
+        keeper, unit, item, _ask, body = self.go_fixture()
+        given = body + "&" + urlencode({"words": "Keep the old notes."})
+        self.assertEqual(self.post_go(given)[0], 200)
+        record, = self.go_ledger_records()
+        record.unlink()
+        with capture_sender("send_message"):
+            self.assertEqual(self.post(go_ledger.GO_PATH, given + "&delivery-mode=lost")[0], 200)
+        self.assertIn("was not applied", unapplied_saves.note_html(keeper.id, item.id))
+        later = the_list.add_ask(keeper.id, item.id, kind=list_records.AskKind.GO, target=unit.id, what="Merge it again.",
+                                 why="The first Go is gone.", config=False, requester=keeper.id, source="morty")
+        _ = the_list.give_go(keeper.id, item.id, later.ask_id, "later-go", source="nate")
+        for _ in range(2):
+            unapplied_saves.clear(self.root, keeper.id, item.id, later.ask_id)
+            self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
+            entry, = (entry for entry in list_page.records() if entry.item.id == item.id)
+            boxes = list_page.ask_boxes(entry, "secret", staff_names.StaffNames(staff.snapshot()))
+            self.assertEqual(boxes.count("Go sent to"), 1, "Only the later Go shows as sent.")
+
+    def test_words_of_a_running_go_reach_the_producer_without_a_note(self) -> None:
+        self.prepare_server()
+        keeper, unit, item, ask, body = self.go_fixture()
+        given = body + "&" + urlencode({"words": "Keep the old notes."})
+        self.assertEqual(self.post_go(given)[0], 200)
+        go_id = next(entry.go_id for entry in list_records.load(keeper.id, item.id).asks if entry.ask_id == ask.ask_id)
+        _ = the_list.start_go(keeper.id, item.id, ask.ask_id, go_id, caller=unit.id)
+        record, = self.go_ledger_records()
+        record.unlink()
+        with capture_sender("send_message") as send:
+            self.assertEqual(self.post(go_ledger.GO_PATH, given + "&delivery-mode=lost")[0], 200)
+        send.assert_called_once()
+        message = str(cast(object, send.call_args.args[2]))
+        self.assertIn("The team has the Go. The server lost these words.\nKeep the old notes.", message)
+        self.assertNotIn("not applied", message)
+        self.assertEqual(unapplied_saves.note_html(keeper.id, item.id), "")
+
     def test_closed_ask_and_moved_review_keep_separate_notes(self) -> None:
         self.prepare_server()
         keeper, unit, item, ask, body = self.go_fixture()

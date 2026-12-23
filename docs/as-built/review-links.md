@@ -3602,7 +3602,7 @@ The sender uses the saved recipient's current session on each attempt.
 For older feedback without a saved recipient, the sender uses the record keeper.
 If a recipient of nate's words left the staff, the sender sends the words to the producer of the item with the same key.
 The message to the producer names the person who left. A producer who already has the words gets no second copy.
-If the producer left the staff too, the failure stays visible.
+If the producer left the staff too, the failure stays visible. An alert goes past a producer who gets no message.
 The sender records missing recipients in each saved request.
 The row and the open card show “Not sent to <names>.” for missing recipients.
 A later log entry keeps this line. A message that the sender keeps for later delivery shows an unconfirmed status.
@@ -5819,7 +5819,9 @@ Only a confirmed message or a message that the sender keeps durably is complete.
 The next answer to the changed ask removes its note. The words stay in the item.
 When the server has no record of a Go but its folder exists, an open page sends the words of that Go with `delivery-mode=lost`.
 The server keeps them in the same note and sends the same `not-applied` message. The words never count as a Go.
-The note says `The server lost its record.` and replaces the green Go line of that ask. The server refuses the request when the record exists or the Go has no words.
+The note says `The server lost its record.` and replaces the green Go line of that ask. The server refuses the request when the record exists or the Go has no words. After a refusal, the page reads the status again.
+The note leaves the page after a later Go gets an answer.
+When the team started the Go before the loss, the producer gets the words and the item shows no note.
 The same words of one Go make one message. The page sends them again at each refresh until the server has them.
 A page that loads after the loss no longer has these words.
 A `producer-assignment`, `owner-assignment`, `scheduled-assignment` or `start-assignment` message stays in the item until its delivery.
