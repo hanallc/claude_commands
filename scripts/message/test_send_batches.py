@@ -3844,17 +3844,36 @@ class SendTests(SendFixture):
 
     def test_urgent_producer_keeps_a_new_group_when_queue_order_times_out(self) -> None:
         at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=15\ndirector_batch_retry_seconds=30")
+        _ = self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}))
         with file_lock.exclusive(send.STATE / ".lock"), self.expire_lock_waits():
             result = self.send_producer("Urgent report.", "--urgent")
             self.assertEqual(result.outcome, "kept", result.detail)
             self.assertEqual(self.relayed, [])
-        self.release_producer_batch(at + timedelta(minutes=2))
+        state = review_hold.reservation_snapshot(review_hold.BatchRecipientKey("recipient"))
+        self.assertTrue(state.ready)
+        timer, = FakeProducerTimers(self.root).active_callbacks()
+        self.assertIn("--on-active=30.000000s", timer.arguments)
+        with (file_lock.exclusive(send.STATE / ".lock"), self.expire_lock_waits(),
+              mock.patch.object(send, "now", return_value=at + timedelta(seconds=30))):
+            send.release_inbox_batch(review_hold.BatchRecipientKey("recipient"), timer.callback, timer.unit)
+        self.assertEqual(self.relayed, [])
+        retry, = FakeProducerTimers(self.root).active_callbacks()
+        self.assertIn("--on-active=30.000000s", retry.arguments)
+        self.run_producer_callback(at + timedelta(seconds=60), retry)
         delivered, = self.relayed
         self.assertIn("Urgent report.", self.batch_text(delivered))
 
     def test_urgent_producer_keeps_the_message_after_the_key_wait_expires(self) -> None:
         at = self.producer_batch()
-        self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=15\ndirector_batch_retry_seconds=30")
+        _ = self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}))
+        normal = self.send_producer("Saved report.")
+        self.assertEqual(normal.outcome, "kept")
+        self.assertIn("release by 14:15 +07 unless nate types again", normal.detail)
+        timers = FakeProducerTimers(self.root)
+        original, = timers.active_callbacks()
+        self.assertIn("--on-active=900.000000s", original.arguments)
         identity = self.staff_rows["recipient"].id
         shared = send.STATE / ".lock"
         acquire = file_lock.exclusive_within
@@ -3877,13 +3896,19 @@ class SendTests(SendFixture):
         self.assertTrue(expired)
         self.assertEqual(result.outcome, "kept", result.detail)
         self.assertEqual(self.relayed, [])
-        self.release_producer_batch(at + timedelta(minutes=2))
+        retry, = timers.active_callbacks()
+        self.assertIn("--on-active=30.000000s", retry.arguments)
+        self.assertNotEqual(retry.unit, original.unit)
+        self.assertTrue(review_hold.reservation_snapshot(review_hold.BatchRecipientKey("recipient")).ready)
+        self.run_producer_callback(at + timedelta(seconds=30), retry)
         delivered, = self.relayed
         self.assertIn("Saved report.", self.batch_text(delivered))
         self.assertIn("URGENT: report.", self.batch_text(delivered))
 
     def test_urgent_producer_keeps_the_message_when_the_claim_wait_expires(self) -> None:
         at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=15\ndirector_batch_retry_seconds=30")
+        _ = self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}))
         busy = review_hold.DirectorReleaseLockBusy("the lock .lock is busy")
         with (mock.patch.object(send, "reserve_postmaster_claim", side_effect=busy) as claim,
               mock.patch.object(send, "new_queue_order", return_value=send.QueueOrder(1)),
@@ -3892,18 +3917,30 @@ class SendTests(SendFixture):
         claim.assert_called_once()
         self.assertEqual(result.outcome, "kept", result.detail)
         self.assertEqual(self.relayed, [])
-        self.release_producer_batch(at + timedelta(minutes=2))
+        self.assertIn("release by 14:01 +07", result.detail)
+        key = review_hold.BatchRecipientKey("recipient")
+        saved = review_hold.reservation_snapshot(key).messages[-1]
+        self.assertEqual(saved.release_by, at.timestamp() + 60)
+        self.assertEqual(saved.notice_at, at.timestamp() + 960)
+        self.release_producer_batch(at + timedelta(seconds=30))
         delivered, = self.relayed
         self.assertIn("Urgent report.", self.batch_text(delivered))
 
     def test_urgent_producer_keeps_the_group_when_the_shared_lock_wait_expires(self) -> None:
         at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send.conf", "producer_batch_minutes=15\ndirector_batch_retry_seconds=30")
+        _ = self.enterContext(mock.patch.dict(os.environ, {"USER_ZONE": "Asia/Bangkok"}))
         self.assertEqual(self.send_producer("Saved report.").outcome, "kept")
         with file_lock.exclusive(send.STATE / ".lock"), self.expire_lock_waits():
             result = self.send_producer("Urgent report.", "--urgent")
             self.assertEqual(result.outcome, "kept", result.detail)
             self.assertEqual(self.relayed, [])
-        self.release_producer_batch(at + timedelta(minutes=2))
+        self.assertIn("release by 14:01 +07", result.detail)
+        key = review_hold.BatchRecipientKey("recipient")
+        saved = review_hold.reservation_snapshot(key).messages[-1]
+        self.assertEqual(saved.release_by, at.timestamp() + 60)
+        self.assertEqual(saved.notice_at, at.timestamp() + 960)
+        self.release_producer_batch(at + timedelta(seconds=30))
         delivered, = self.relayed
         self.assertIn("Urgent report.", delivered.text)
 
