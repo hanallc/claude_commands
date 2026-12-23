@@ -1,0 +1,307 @@
+"""Move a running worker between Claude and Codex with its open task."""
+from __future__ import annotations
+
+import json
+import os
+import unittest
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import copy_context
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from threading import Event
+from typing import cast, override
+from unittest.mock import patch
+
+from scripts.accounts import accounts, moves, role_map, test_accounts
+from scripts.agents import detached_runs, member_launch, set_model, stop_resume
+from scripts.agents.test_set_model import OPUS_ID, SetModelTests
+from scripts.direct import progress_history
+from scripts.herdr import herdr, pane_reader, pass_notices, turn_end, worker_panes
+from scripts.lib.fixture_test_support import set_up_fixture
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.lib.test_models_registry import write_registry
+from scripts.message import switch_queue
+from scripts.production import staff, worker_admission
+
+
+class WorkerSwitchCommandTests(unittest.TestCase):
+    """Run the set-model command against one live worker and its real pane, records and transcripts."""
+
+    def __init__(self, methodName: str = "runTest") -> None:
+        super().__init__(methodName)
+        self.models: SetModelTests = SetModelTests()
+        self.fixture: test_accounts.PaneWorkerMoveTests = test_accounts.PaneWorkerMoveTests()
+        self.prompts: list[str] = []
+        self.previews: dict[str, str] = {}
+
+    @override
+    def setUp(self) -> None:
+        self.models = set_up_fixture(self.addCleanup, SetModelTests())
+        self.fixture = self.models.pane_move_fixture(test_roles=False)
+        with (self.fixture.root / "conf/shutdown.conf").open("a") as config:
+            _ = config.write("# range: 1..300\nstart_seconds=2\n# range: 0..300\nstay_seconds=0\n")
+        _ = cast(object, self.enterContext(patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(self.registry)})))
+        self.models.write_cache("gpt-test")
+        for label in ("claude1", "claude2"):
+            home = self.fixture.account_home(label)
+            home.mkdir(exist_ok=True)
+            self.models.write_catalog(home, OPUS_ID)
+        self.prompts, self.previews = [], {}
+
+    @property
+    def registry(self) -> Path:
+        return self.fixture.root / "conf/models.conf"
+
+    def worker(self, family: staff.NativeFamily, *, open_task: bool = True) -> staff.StaffRow:
+        """Give the director one live worker that has an open task."""
+        row = self.fixture.worker("writer", family=family)
+        self.fixture.dispatch(row, status="active" if open_task else "completed")
+        account = "claude1" if family == "claude" else "codex1"
+        _ = write_registry(self.registry,
+                           {"roles": {f"worker.{row.id}": "claude:opus:high" if family == "claude" else "codex:gpt-test:high"}}, update=True)
+        at = datetime.now(timezone.utc).isoformat()
+        role_map.write_role_map(role_map.RoleMapChange("workers", "codex1", "Fixture pool.", at))
+        role_map.write_role_map(role_map.RoleMapChange("units", "claude1", "Fixture pool.", at))
+        return staff.set_home(row.id, staff.SessionHome(self.fixture.account_home(account)))
+
+    def current(self, row: staff.StaffRow) -> staff.StaffRow:
+        current = staff.authority_snapshot().by_id(row.id)
+        assert current is not None
+        return current
+
+    def transcript(self, row: staff.StaffRow) -> Path:
+        backend = staff.backend(row)
+        assert isinstance(backend, (staff.ClaudeBackend, staff.CodexBackend))
+        return worker_admission.transcript_source(row, backend)
+
+    def write(self, row: staff.StaffRow, role: str, text: str) -> None:
+        codex = isinstance(staff.backend(row), staff.CodexBackend)
+        record: dict[str, object] = (
+            {"type": "event_msg", "payload": {"type": "user_message" if role == "user" else "agent_message", "message": text}}
+            if codex else {"type": role, "message": {"role": role, "content": [{"type": "text", "text": text}]}})
+        record["timestamp"] = datetime.now(timezone.utc).isoformat()
+        with self.transcript(row).open("a") as stream:
+            _ = stream.write(json.dumps(record) + "\n")
+
+    @contextmanager
+    def connected(self, row: staff.StaffRow) -> Generator[None]:
+        world = self.fixture.world
+
+        def stop(identity: str, _family: str, **_options: object) -> stop_resume.Stopped:
+            pane, pid = next((pane, pid) for pane, (pid, _, _) in world.foreground.items()
+                             if world.processes[pid].current_identity == identity)
+            world.end_agent(pane)
+            world.stops.append(identity)
+            return stop_resume.Stopped(identity, pid)
+
+        def launch(name: str, destination: herdr.ProfileSwitchPaneLaunch, prepared: herdr.PreparedAgentEnvironment,
+                   kind: str, arguments: list[str], opening: herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str,
+                   client: herdr.Herdr, agent_name: str | herdr.AgentNameSource,
+                   configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+            self.assertIs(client, world)
+            prepared = replace(prepared, env={**prepared.env, "HERDR_PANE_ID": destination.pane, "HERDR_SESSION": client.session})
+            started = world.launch(name, destination, prepared, kind, arguments, opening, timeout_ms, agent=agent,
+                                   agent_name=agent_name, configured=configured)
+            pid, _, _ = world.foreground[started.pane]
+            process = world.processes[pid]
+            world.locations[started.pane]["agent_session"] = {"value": process.identity.id}
+            world.processes[pid] = replace(process, identity=pane_reader.PaneSessionReport(process.identity.id))
+            return started
+
+        def codex_prompt(_pane: str, prompt: str, *, target: str) -> None:
+            self.assertEqual(target, self.current(row).current_session)
+            self.prompts.append(prompt)
+            self.write(self.current(row), "user", prompt)
+
+        def claude_prompt(_pane: str, opening: herdr.OpeningPrompt, since: datetime, _timeout: int) -> herdr.PromptSubmitted:
+            self.prompts.append(opening.text)
+            self.write(self.current(row), "user", opening.text)
+            return herdr.PromptSubmitted(since)
+
+        with (patch.object(stop_resume, "stop", side_effect=stop),
+              patch.object(herdr, "open_tab", side_effect=AssertionError("The worker left its place beside the director.")),
+              patch.object(herdr, "launch_prepared_agent", side_effect=launch),
+              patch.object(world, "command_footer", return_value=("gpt-test high", "claude2 | Opus 5.5 high")),
+              patch.object(switch_queue, "read_source_queue", return_value=()),
+              patch.object(world, "prompt", side_effect=codex_prompt),
+              patch.object(world, "submit_opening_prompt", side_effect=claude_prompt)):
+            yield
+
+    def move(self, row: staff.StaffRow, family: staff.NativeFamily, request: str) -> set_model.ProfileMoveResult:
+        scope = moves.ProfileMoveScope("worker", row.id)
+        target = moves.ProfileMoveTarget("opus" if family == "claude" else "gpt-test", "high")
+        if request not in self.previews:
+            preview = accounts.preview_move(scope, target, request)
+            self.assertTrue(preview["eligible"], preview)
+            self.previews[request] = preview["preview_id"]
+        return accounts.apply_move(self.previews[request], request, scope=scope, target=target)
+
+    def check_round_trip(self, first: staff.NativeFamily, second: staff.NativeFamily) -> None:
+        source = self.worker(first)
+        instance = f"dispatch-{source.name}"
+        line = progress_history.dispatch_delivery(worker_panes.worker_pass(source, self.fixture.run_dir)).line
+        pane = next(pane for pane, place in self.fixture.world.locations.items() if place["label"] == source.name)
+        sessions_seen = [source.current_session]
+        with self.connected(source):
+            for index, family in enumerate((second, first)):
+                result = self.move(source, family, f"round-trip-{index}")
+                self.assertEqual((result.exit_code, result.report.get("status")), (0, "confirmed"), result.report)
+                moved = self.current(source)
+                self.assertEqual((moved.id, moved.kind, moved.parent, moved.role),
+                                 (source.id, source.kind, source.parent, source.role))
+                self.assertEqual(self.fixture.world.foreground[pane][1], family)
+                passed = worker_panes.worker_pass(moved, self.fixture.run_dir)
+                self.assertEqual((passed["instance_id"], passed["status"]), (instance, "active"))
+                self.assertEqual(passed["submitted_worker_thread"], moved.current_session)
+                self.assertEqual(len(self.prompts), index + 1)
+                self.assertEqual(self.prompts[-1].count(line), 1, self.prompts[-1])
+                self.assertIn(sessions_seen[-1], self.prompts[-1])
+                sessions_seen.append(moved.current_session)
+        self.assertEqual(len(set(sessions_seen)), 3)
+        for (_, _, environment), agent in zip(self.fixture.world.requests, self.fixture.world.agent_names, strict=True):
+            self.assertEqual((environment["UNIT_TEAM_ROLE"], environment["UNIT_RUN_DIR"]),
+                             (source.name, str(self.fixture.run_dir)))
+            self.assertEqual(agent, "director-writer")
+
+    def test_a_running_worker_moves_to_codex_and_back_with_its_task(self) -> None:
+        self.check_round_trip("claude", "codex")
+
+    def test_a_running_worker_moves_to_claude_and_back_with_its_task(self) -> None:
+        self.check_round_trip("codex", "claude")
+
+    def task(self, row: staff.StaffRow) -> dict[str, object]:
+        return dict(worker_panes.worker_pass(row, self.fixture.run_dir))
+
+    def test_the_done_of_the_new_session_counts_once(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source), patch.object(pass_notices, "deliver") as deliver:
+            _ = self.move(source, "codex", "count-once")
+            moved = self.current(source)
+            reply = f"The work is complete.\nDONE dispatch-{source.name}"
+            self.write(moved, "assistant", reply)
+            event = turn_end.WorkerEvent(str(moved.current_session), turn_end.EventKind.TURN_END, reply)
+            self.assertIs(turn_end.handle(event), turn_end.TurnOutcome.DONE)
+            _ = turn_end.handle(event)
+        self.assertEqual(self.task(moved)["status"], "completed")
+        self.assertEqual({call.args[1] for call in deliver.call_args_list}, {f"dispatch-{source.name}"})
+
+    def test_a_done_before_the_stop_is_recorded_and_the_task_does_not_start_again(self) -> None:
+        source = self.worker("claude")
+        self.write(source, "assistant", f"The work is complete.\nDONE dispatch-{source.name}")
+        with self.connected(source), patch.object(pass_notices, "retry_result") as notice:
+            result = self.move(source, "codex", "finished")
+        self.assertEqual(result.report.get("status"), "confirmed", result.report)
+        self.assertEqual(self.task(source)["status"], "completed")
+        notice.assert_called_once()
+        self.assertIn("The worker has no open task.", self.prompts[0])
+        self.assertNotIn("DONE dispatch-", self.prompts[0])
+
+    def test_a_live_worker_with_no_open_task_gets_only_the_setting(self) -> None:
+        source = self.worker("claude", open_task=False)
+        with self.connected(source):
+            result = self.move(source, "codex", "setting-only")
+        self.assertEqual(result.exit_code, 0, result.report)
+        self.assertEqual((self.fixture.world.stops, self.fixture.world.requests, self.prompts), ([], [], []))
+        self.assertEqual(self.current(source).current_session, source.current_session)
+        self.assertIn(f"worker.{source.id}=codex:gpt-test:high", self.registry.read_text())
+
+    def test_a_worker_with_a_closed_pane_opens_beside_its_director(self) -> None:
+        source = self.worker("claude")
+        world = self.fixture.world
+        splits: list[herdr.SplitPane] = []
+
+        def open_split(destination: herdr.SplitPane, directory: Path, _environment: dict[str, str]) -> str:
+            splits.append(destination)
+            world.locations["w1:p9"] = {**world.locations[destination.of_pane], "pane_id": "w1:p9", "label": destination.label,
+                                        "terminal_id": "terminal-w1:p9", "cwd": str(directory), "agent_status": "idle"}
+            return "w1:p9"
+
+        with self.connected(source), patch.object(world, "open_split", side_effect=open_split):
+            stop = cast(Callable[..., stop_resume.Stopped], stop_resume.stop)
+
+            def stop_and_close(identity: str, family: str, **options: object) -> stop_resume.Stopped:
+                stopped = stop(identity, family, **options)
+                _ = world.locations.pop("w1:p1")
+                return stopped
+
+            with patch.object(stop_resume, "stop", side_effect=stop_and_close):
+                result = self.move(source, "codex", "closed-pane")
+        self.assertEqual(result.report.get("status"), "confirmed", result.report)
+        self.assertEqual([split.of_pane for split in splits], ["w1:p0"])
+        self.assertEqual(world.foreground["w1:p9"][1], "codex")
+
+    def test_the_new_session_gets_the_list_of_live_runs(self) -> None:
+        source = self.worker("claude")
+        with (self.connected(source), patch.object(detached_runs, "resume_context_for_staff",
+                                                   return_value=("Detached run gate-1 remains live.",)) as runs):
+            _ = self.move(source, "codex", "live-runs")
+        runs.assert_called_once_with(self.fixture.run_dir / detached_runs.DETACHED_RUNS_DIR, source.id)
+        self.assertIn("Detached run gate-1 remains live.\nContinue this task.", self.prompts[0])
+
+    def test_a_failed_start_puts_the_old_session_back_on_its_task(self) -> None:
+        source = self.worker("claude")
+        with self.connected(source):
+            launch = cast(Callable[..., herdr.AgentLaunched], herdr.launch_prepared_agent)
+
+            def refuse_codex(name: str, destination: herdr.ProfileSwitchPaneLaunch, prepared: herdr.PreparedAgentEnvironment,
+                             kind: str, *arguments: object, **options: object) -> herdr.AgentLaunched:
+                if kind == "codex":
+                    return herdr.AgentLaunched(destination.pane, herdr.AgentNotStarted("Fixture agent did not start."))
+                return launch(name, destination, prepared, kind, *arguments, **options)
+
+            with patch.object(herdr, "launch_prepared_agent", side_effect=refuse_codex):
+                result = self.move(source, "codex", "failed-start")
+        self.assertEqual(result.report.get("status"), "rolled back", result.report)
+        self.assertEqual(self.current(source).current_session, source.current_session)
+        self.assertEqual(self.fixture.world.foreground["w1:p1"][1], "claude")
+        self.assertEqual(self.task(source)["status"], "active")
+        self.assertEqual(len(self.prompts), 1)
+        self.assertIn(f"Continue the saved dispatch dispatch-{source.name}.", self.prompts[0])
+        self.assertNotIn("Read the unchanged prompt file", self.prompts[0])
+
+    def test_a_repeated_command_does_not_type_the_task_again(self) -> None:
+        source = self.worker("codex")
+        with self.connected(source):
+            def unconfirmed(_pane: str, opening: herdr.OpeningPrompt, _since: datetime, _timeout: int) -> herdr.PromptNotSubmitted:
+                self.prompts.append(opening.text)
+                self.write(self.current(source), "user", opening.text)
+                return herdr.PromptNotSubmitted("Fixture session shows no user turn.")
+
+            with patch.object(self.fixture.world, "submit_opening_prompt", side_effect=unconfirmed):
+                first = self.move(source, "claude", "repeated")
+            self.assertNotEqual(first.report.get("status"), "confirmed", first.report)
+            second = self.move(source, "claude", "repeated")
+        self.assertEqual(second.report.get("status"), "confirmed", second.report)
+        self.assertEqual(len(self.prompts), 1)
+        self.assertEqual(self.task(source)["submitted_worker_thread"], self.current(source).current_session)
+
+    def test_a_held_worker_lock_keeps_the_worker_unchanged(self) -> None:
+        source = self.worker("claude")
+        config = self.fixture.root / "conf/direct.conf"
+        _ = config.write_text(config.read_text().replace("worker_publish_lock_seconds=15", "worker_publish_lock_seconds=0.01"))
+        ready, release = Event(), Event()
+
+        def dispatch() -> None:
+            with worker_panes.worker_lock(self.fixture.owner.id, staff.WorkerName.parse(source.name)):
+                ready.set()
+                self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
+
+        with self.connected(source), ThreadPoolExecutor(1) as pool:
+            held = pool.submit(copy_context().run, dispatch)
+            self.assertTrue(ready.wait(TEST_HANG_GUARD_SECS))
+            try:
+                result = self.move(source, "codex", "held")
+            finally:
+                release.set()
+                held.result()
+            self.assertEqual(result.report.get("status"), "pending", result.report)
+            self.assertEqual((self.fixture.world.stops, self.prompts), ([], []))
+            result = self.move(source, "codex", "held")
+        self.assertEqual(result.report.get("status"), "confirmed", result.report)
+
+
+if __name__ == "__main__":
+    _ = unittest.main()

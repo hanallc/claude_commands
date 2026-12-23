@@ -36,7 +36,7 @@ from scripts.lib.test_models_registry import write_registry
 from scripts.lint import memory_test_support
 from scripts.message import codex_daemon, process_identity, sessions
 from scripts.production import session_staff, staff, unit_lookup
-from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
+from scripts.production.staff_test_support import LIVE_DIRECTOR_KINDS, fixture_member, fixture_runtime_id
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.statusline import codex_footer
 
@@ -1377,7 +1377,7 @@ unit.director=flex
             self.assertEqual(fixture.account_home, self.root / ".claude3")
             self.assertNotEqual(retry.report.get("observed_account"), "claude2")
 
-    def test_live_worker_refuses_another_family_a_timed_move_and_another_codex_account(self) -> None:
+    def test_live_worker_refuses_a_timed_move_and_another_codex_account(self) -> None:
         worker = replace(self.member("writer", "worker"), role=staff.KnownWorkerRole("impl"),
                          home=staff.SessionHome(self.root / ".codex1"))
         routes = role_map.RoleMap(role_map.StoredGroupSelections(), "codex1")
@@ -1388,8 +1388,6 @@ unit.director=flex
               patch.object(accounts, "read_authoritative_role_map", return_value=routes),
               patch.object(set_model, "_observe", return_value={worker.id: set_model.SessionResult(set_model.SessionState.ABSENT)}),
               patch.object(restart, "session_launch", side_effect=FileNotFoundError)):
-            with self.assertRaisesRegex(ValueError, "stay in the codex family"):
-                _ = accounts.preview_move(scope, moves.ProfileMoveTarget("opus", "high"), uuid4().hex, pilot=True)
             for choice in (target, moves.ProfileMoveTarget(account="codex2")):
                 with self.subTest(choice=choice):
                     request = uuid4().hex
@@ -1784,7 +1782,7 @@ unit.director=flex
         self.assertIn(launch.settings.model, " ".join(launch.arguments))
 
     def test_one_move_changes_the_model_effort_and_account_of_a_live_member(self) -> None:
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             for source in self.LIVE_PROFILES:
                 with self.subTest(kind=kind, source=source), self.live_move_world(kind, source) as (world, key):
                     other: staff.NativeFamily = "codex" if source == "claude" else "claude"
@@ -1807,7 +1805,7 @@ unit.director=flex
         from scripts.agents import stop_results
 
         ready = accounts.PickReason("claude2", accounts.NoWindow(), accounts.NoWindow(), "ready")
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             with self.subTest(kind=kind), self.live_move_world(kind, "claude") as (world, key):
                 selected = ["claude3"]
 
@@ -1837,7 +1835,7 @@ unit.director=flex
                 self.assertEqual(world.row.current_session, world.member.current_session)
 
     def test_remove_moves_a_live_member_to_the_program_of_its_default(self) -> None:
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             for source in self.LIVE_PROFILES:
                 other: staff.NativeFamily = "codex" if source == "claude" else "claude"
                 default = f"{other}:{':'.join(self.LIVE_PROFILES[other])}"
@@ -1855,7 +1853,7 @@ unit.director=flex
                     self.assert_live_launch(world, other)
 
     def test_remove_with_the_same_program_keeps_the_live_conversation(self) -> None:
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             with (self.subTest(kind=kind), self.live_move_world(kind, "claude", default="claude:fable:medium") as (world, _key),
                   patch.object(set_model, "_apply_prepared_profile", return_value=0) as apply):
                 _code, preview, errors = self.live_command(world, "claude", remove=True, dry_run=True)
@@ -1867,7 +1865,7 @@ unit.director=flex
                 self.assertEqual(world.row, world.member)
 
     def test_the_same_command_continues_an_open_live_move(self) -> None:
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             with self.subTest(kind=kind):
                 self.check_open_live_move(kind, remove=False)
 
@@ -1904,7 +1902,7 @@ unit.director=flex
                 self.assertEqual(len(world.launches), 1)
 
     def test_a_paused_live_member_saves_its_model_row_and_account(self) -> None:
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             for source in self.LIVE_PROFILES:
                 other: staff.NativeFamily = "codex" if source == "claude" else "claude"
                 with self.subTest(kind=kind, source=source), self.live_move_world(kind, source) as (world, key):
@@ -1975,7 +1973,7 @@ unit.director=flex
             self.assertEqual((code, report.get("status")), (0, "confirmed"), report)
 
     def test_a_live_member_cannot_schedule_a_move(self) -> None:
-        for kind in staff.LIVE_SWITCH_KINDS:
+        for kind in LIVE_DIRECTOR_KINDS:
             with self.subTest(kind=kind), self.live_move_world(kind, "claude") as (world, _key):
                 for target in (moves.ProfileMoveTarget("sol", "high", "codex1"), moves.ProfileMoveTarget(account="claude3")):
                     with self.assertRaisesRegex(ValueError, "^Only test members can schedule a move\\.$"):
@@ -2143,8 +2141,10 @@ unit.director=flex
         def launch_fixture(name: str, destination: herdr.ProfileSwitchPaneLaunch,
                            prepared: herdr.PreparedAgentEnvironment, kind: str, arguments: list[str],
                            opening: herdr.NoOpeningPrompt, timeout_ms: int, *, agent: str, client: herdr.Herdr,
-                           configured: member_launch.ConfiguredLaunch) -> herdr.AgentLaunched:
+                           configured: member_launch.ConfiguredLaunch,
+                           agent_name: str | herdr.AgentNameSource) -> herdr.AgentLaunched:
             self.assertIs(client, fixture.world)
+            self.assertIsInstance(agent_name, str)
             prepared = replace(prepared, env={**prepared.env, "HERDR_PANE_ID": destination.pane,
                                                "HERDR_SESSION": client.session})
             started = fixture.world.launch(name, destination, prepared, kind, arguments, opening, timeout_ms,

@@ -95,6 +95,7 @@ class PaneMoveFixture(Protocol):
     closed: list[tuple[str, str]]
     launches: list[herdr.ExistingPane | herdr.SplitPane]
     requests: list[tuple[str, list[str], dict[str, str]]]
+    agent_names: list[str]
     stops: list[str]
     outcome: herdr.PromptSubmissionNotRequired | herdr.PromptNotSubmitted
     process_root: Path

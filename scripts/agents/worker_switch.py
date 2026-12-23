@@ -7,7 +7,7 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 
@@ -51,7 +51,7 @@ def task_lock(row: staff.StaffRow) -> Generator[TaskLock]:
     if isinstance(held, worker_panes.WorkerLockHold) and held.owns(row):
         yield held
         return
-    deadline = time.monotonic() + conf.read("shutdown").number("upkeep_row_wait_seconds")
+    deadline = time.monotonic() + conf.read("direct").number("worker_publish_lock_seconds")
     with worker_panes.worker_lock(row.parent.id, staff.WorkerName.parse(row.name), deadline=deadline) as hold:
         if isinstance(hold, worker_panes.Kept):
             yield hold
@@ -86,6 +86,9 @@ def settle_finished_task(source: staff.StaffRow, run: Path, record: staff.StaffS
     task = open_task(source, run, record)
     if isinstance(task, NoOpenWorkerTask):
         return
+    if isinstance(source.ownership, staff.RecordedOwnership):
+        # The switch fences the owner, and a fenced owner has no transcript.
+        source = replace(source, ownership=replace(source.ownership, fenced=False))
     try:
         _ = turn_end.recover_completion(source, parent, run, hold, record=record,
                                         pane=worker_panes.KeepCompletedPane.KEEP)
