@@ -3021,7 +3021,8 @@ gpu_size_trial_lifetime_minutes=60
         self.fake.manifest['sha256'] = {name: checksum for name, checksum in
             gpu_trial_records.mapping(self.fake.manifest['sha256']).items() if name not in
             ('hana-tests.tar.zst', 'gpu_trial_wrapper.py', 'inventory.json')}
-        def prepared(repo: Path, commit: str, folder: Path, request: trial.HanaGpuRequest, _fallback: ExitStack) -> None:
+        def prepared(repo: Path, commit: str, folder: Path, request: trial.HanaGpuRequest,
+                     _fallback: ExitStack | Literal['no runner'] = 'no runner') -> None:
             self.fake.manifest['trial'] = folder.name
             self.assertEqual(repo, self.root)
             self.assertEqual(commit, 'a' * 40)
@@ -4856,6 +4857,7 @@ print('\n200', end='')
                         self.assertFalse((box / 'steps.json').exists())
                     elif archive:
                         partial = archive == 'partial'
+                        self.fake.interrupted_result_targets.clear()
                         with (mock.patch.object(self.fake, 'lose_nextest_result', True),
                               mock.patch.object(self.fake, 'on_launch', new=publish_build),
                               mock.patch.object(self.fake, 'result_list_error', '' if partial else 'AccessDenied'),
