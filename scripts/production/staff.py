@@ -2438,6 +2438,10 @@ def require_available_name(name: str, other_rows: Iterable[StaffRow]) -> None:
         raise StaffRefused(f"{name}: another staff row has this name")
 
 
+def require_test_name(name: str, rows: Iterable[StaffRow]) -> None:
+    _require_available_current_name(name, (row for row in rows if not is_test_kind(row.kind)))
+
+
 def _require_available_current_name(name: str, other_rows: Iterable[StaffRow]) -> None:
     folded = name.casefold()
     if any(row.name.casefold() == folded for row in other_rows):
@@ -3890,7 +3894,7 @@ def _ensure_row(rows: list[StaffRow], kind: Kind, name: str, parent: ReportsTo |
     if expected_owner is not None:
         raise StaffRefused(f"{expected_owner.id}: owner changed")
     if is_test_kind(kind):
-        _require_available_current_name(name, (row for row in rows if not is_test_kind(row.kind)))
+        require_test_name(name, rows)
     if role == "unit":
         validate_unit_name_for_write(name)
         require_available_name(name, rows)
@@ -3998,8 +4002,8 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
                           "present" if isinstance(worktree, PresentWorktree) else "removed"))
     observed = None
     if unit_process is not None:
-        if kind != "test_unit" or not isinstance(worktree, PresentWorktree):
-            raise StaffRefused("unit process proof requires a test unit with a present worktree")
+        if kind not in ("unit", "test_unit") or not isinstance(worktree, PresentWorktree):
+            raise StaffRefused("unit process proof requires a unit with a present worktree")
         arguments.extend(("--unit-process", unit_process.encode()))
         if is_owner():
             observed = _admission_member(_load(initial=True).all_rows, kind, name, parent)
@@ -4036,8 +4040,8 @@ def ensure(kind: Kind, *, name: str, parent: ReportsTo | StaffRoot = STAFF_ROOT,
         admitted = _ensure_row(rows, kind, name, parent, worktree=worktree, doc=doc, runtime_id=runtime_id,
                                unit_type=unit_type, showrunner_log=showrunner_log, expected_owner=expected_owner,
                                owner_start=producer_start, recover_committed=recover_committed)
-        if unit_process is not None and admitted.kind != "test_unit":
-            raise StaffRefused("unit process proof requires a test unit")
+        if unit_process is not None and admitted.kind not in ("unit", "test_unit"):
+            raise StaffRefused("unit process proof requires a unit")
         return admitted
 
     if not isinstance(worktree, WorktreeUnfilled):
@@ -4520,7 +4524,7 @@ def _check_owner_version(row: StaffRow, expected: StaffRow) -> None:
 
 
 def _check_unit_owner(row: StaffRow, expected: StaffRow) -> None:
-    if row.kind != "test_unit" or row.owner_receipts != expected.owner_receipts:
+    if row.kind not in ("unit", "test_unit") or row.kind != expected.kind or row.owner_receipts != expected.owner_receipts:
         raise StaffRefused(f"{row.id}: owner changed")
     _check_owner_version(row, expected)
 
@@ -5772,6 +5776,34 @@ def _registry_profile_changes(text: str, members: Sequence[ProfileMemberChange],
                                       profile_row_presence(wanted.get(("roles", key)))) for key in keys)
 
 
+def _pending_conversion(identity: StaffId) -> ProfileOperationReceipt | None:
+    if not is_owner():
+        raw = _remote(["profile-operation", "pending-conversion"], input_text=json.dumps(identity))
+        return ProfileOperationReceipt.decode(raw) if raw is not None else None
+    return next((receipt for receipt in _profile_receipts() if receipt.pending
+                 and receipt.member_ids[0] == identity and isinstance(receipt.destination, ProfileConversion)), None)
+
+
+def promotion_profiles(original: StaffSnapshot, desired: StaffSnapshot, child: StaffRow,
+                       text: str) -> tuple[tuple[ProfileRowTransition, ...], str]:
+    """Preview the staff conversion or verify its pending registry changes."""
+    from scripts.lib import registry_rows
+
+    receipt = _pending_conversion(child.id)
+    if receipt is not None:
+        if receipt.destination != _profile_conversion(child):
+            raise _profile_conflict(receipt, "another conversion is pending")
+        _require_profile_state(original.all_rows, receipt, after=False)
+        values = registry_rows.values(text)
+        for after in (True, False):
+            if all(profile_row_presence(values.get((row.section, row.key))) == (row.after if after else row.before)
+                   for row in receipt.profiles):
+                return receipt.profiles, receipt.identity
+        raise _profile_conflict(receipt, "registry changed during profile operation")
+    members = _profile_member_changes(original, desired, (child.id,))
+    return _registry_profile_changes(text, members, original, desired), ""
+
+
 def _tracked_profile_members(original: StaffSnapshot, desired: StaffSnapshot, head: StaffId,
                              destination: ProfileDestination) -> tuple[StaffId, ...]:
     before = original.by_id(head)
@@ -6726,8 +6758,8 @@ def set_worktree(unit: StaffId, worktree: PresentWorktree | RemovedWorktree, *,
         command.extend(("--unit-process", unit_process.encode()))
         if is_owner():
             observed = _required(local_snapshot().all_rows, unit)
-            if observed.kind != "test_unit":
-                raise StaffRefused("unit process proof requires a test unit")
+            if observed.kind not in ("unit", "test_unit"):
+                raise StaffRefused("unit process proof requires a unit")
 
     def edit(rows: list[StaffRow]) -> StaffRow:
         row = _required(rows, unit)
@@ -7862,7 +7894,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = process_proof.add_argument("unit_process")
     _ = process_proof.add_argument("--json", action="store_true")
     profiles = verbs.add_parser("profile-operation", help=argparse.SUPPRESS)
-    _ = profiles.add_argument("profile_action", choices=("read-fence", "pending-rename", "recover-rename",
+    _ = profiles.add_argument("profile_action", choices=("read-fence", "pending-conversion", "pending-rename", "recover-rename",
                                                          "recover-transfer", "transfer-delivery", "restore-directors"))
     _ = profiles.add_argument("--json", action="store_true")
     lock_status = verbs.add_parser("worktree-write-lock-status", help=argparse.SUPPRESS)
@@ -8354,6 +8386,9 @@ def _profile_owner_command(action: str, request: object) -> object:
     args: str | tuple[object, ...] = (tuple(cast(list[object], request)) if isinstance(request, list)
                                     else request if isinstance(request, str) else ())
     match action, args:
+        case "pending-conversion", str() as identity:
+            receipt = _pending_conversion(StaffId(identity))
+            return _decode(receipt.encode()) if receipt is not None else None
         case "pending-rename" | "recover-rename", [str() as old, str() as new]:
             row = _find_profile_rename(old, new, recover=action == "recover-rename")
             return row.to_json() if row is not None else None

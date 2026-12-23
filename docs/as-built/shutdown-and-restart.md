@@ -755,7 +755,21 @@ A completed recovery rerun restores the workers again.
 
 ### Pane closure after a stop
 
-Producer retirement, transfer, and family changes wait for the shell to take the foreground before Herdr checks the close target.
+Before a profile switch stops the source, it saves the Herdr session, pane ID, and terminal ID when it can identify the pane.
+If the native scan cannot identify one pane, the switch checks the member’s launch records, including ended records.
+It saves the terminal if exactly one recorded pane exists in Herdr.
+A retry closes only panes with saved terminal IDs.
+After the continuation succeeds, Herdr sets the tab title to the member name.
+The saved terminal identifies a new pane with a temporary title even when the native ID is unavailable.
+Workers keep their worker pane names.
+A saved terminal ID permits closure even if the switch cannot read the launch record.
+If the source resumes after a failed switch, the switch also closes the failed destination pane.
+Herdr keeps the other panes in a shared tab.
+Closure requires the same terminal, an idle shell without children, and an empty prompt.
+Herdr refuses continuation prompts that contain `>`.
+A retry repeats the title and closure checks without changing the confirmed result.
+
+Producer retirement and transfer wait for the shell to take the foreground before Herdr checks the close target.
 `agents remove-stray` waits for the shell after it checks the saved tab ID.
 Promotion waits for the director's shell in the same way.
 The wait uses `stop_grace_seconds` plus `kill_grace_seconds` from `shutdown.conf`.
@@ -999,6 +1013,21 @@ If the live conversation already holds the name, the command removes any unrelat
 If the journal has no valid stage, use the removal command in the error message. Then repeat the cast.
 After an interrupted write, repeat the cast if the error gives that instruction.
 To remove the matching staff row and journal instead, run `agents retire NAME`.
+If the List notice fails, `agents transfer NAME` leaves the journal with the old conversation. `agents retire NAME` clears it by staff ID.
+
+`agents cast SESSION unit [NAME] --showrunner SHOWRUNNER [--plan PATH] [--unit-type direct|merge|style] [--dry-run]` gives a live Claude or Codex conversation a unit role.
+The tab title supplies the default name. A native session ID requires NAME.
+The command checks the repository and staff role before admission.
+It does not wait for an open turn or form. Finish them first, because the stop ends them.
+The preview shows the source folder, unit worktree, branch, accounts and named row with the live model and effort.
+The cast saves this row before the stop. The default unit profile stays the same.
+The cast saves a record for the showrunner and unit before it writes the profile.
+The terminal prints `agents cast SESSION unit NAME --showrunner SHOWRUNNER` with the conversation ID and options before the stop.
+Repeat that command after an interruption. The cast removes its record after it clears the opening and launch intent.
+Retirement removes this row. For a live or test unit, `agents set-model units --member STAFF_ID --remove-override` also removes it.
+The attach path in `add_unit.py` stops the source and proves that the process ended.
+It resumes the same conversation in its original folder on the units account.
+A new unit waits on standby without a plan.
 
 `agents stop NAME` resolves a producer name to its row's `current_session` before tab label selection.
 Several tabs with the producer label therefore do not select a different conversation.
@@ -1414,7 +1443,7 @@ The gate reads the composer first, then checks the terminal and registered foreg
 The gate checks that the agent is idle before record publication and transport.
 Typing requires an empty composer. Herdr types at most once per launch.
 An empty composer ends Enter retries for that launch.
-Add-unit, add-showrunner, and promote-showrunner reruns check the transcript before they send Enter for a matching draft.
+Retries of `add_unit.py`, `add_showrunner.py` and `agents promote UNIT` check the transcript before they send Enter for a matching draft.
 A rerun in the retained pane never types the prompt.
 If the composer is empty at the deadline and the transcript has no matching turn, Herdr reports "sent once, not confirmed".
 The terminal, process, or composer can still change between the last check and the terminal's receipt of input.

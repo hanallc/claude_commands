@@ -1,5 +1,12 @@
 # herdr adoption
 
+## Resume an interrupted unit cast
+
+Repeat the printed `agents cast SESSION unit NAME --showrunner SHOWRUNNER` command with its options.
+The saved record identifies the conversation even when no client runs.
+After admission, a live client receives the opening only if its transcript lacks the prompt and its input is empty.
+An ordinary pending opening belongs to the original `add_unit.py` command.
+
 ## What it is
 
 Every showrunner, unit director, and standalone Claude session uses a tab in the shared herdr session, `agents`, on both machines.
@@ -28,7 +35,7 @@ The implementation uses `scripts/herdr/`, `scripts/production/`, `scripts/messag
 | `scripts/production/unit_lookup.py` | Units selected by native runtime ids on herdr panes. |
 | `scripts/production/session_pane.py` | Read, type, send keys and locate a unit or session pane. |
 | `scripts/production/add_unit.py` | Starts and restores unit directors in herdr. |
-| `scripts/production/add_showrunner.py`, `promote_showrunner.py` | Start a lower showrunner in herdr; turn a unit into one. |
+| `scripts/production/add_showrunner.py`, `promote_showrunner.py` | Start a lower showrunner in Herdr or promote a unit with `agents promote UNIT`. |
 | `scripts/production/fake_unit_host.py` | Production fixtures over the fake herdr CLI and a fake `/proc`. |
 | `scripts/message/roster.py` | Joins units with session labels and interactive Codex panes into the roster. |
 | `scripts/agents/session_types.py` | Host wire types, including the legacy tmux forms. |
@@ -351,7 +358,16 @@ The opening is `/showrunner:produce <doc>` with `resume` when the conversation r
 The launcher proves prompt submission before it completes the start.
 The command waits for the showrunner's registration before it attaches the child to its caller.
 
-**Promotion.** `promote_showrunner.stop` types `/exit` with `type_place`. It waits up to `PROMOTE_STOP_WAIT_S` (60 s) for the Claude pid to go, then closes its tab with `close_agent(place.session, place.pane)`. `add_showrunner.main --resume <id> --cwd <worktree> --config-dir <showrunners account dir>` then resumes the same conversation as the child's showrunner. A failed start prints the `add_unit.py --resume` line that brings the unit back. Before stopping, promotion saves the unit, conversation, child doc and target account in `promotions/<unit>.json` in the parent's Git directory. A rerun uses that record when the unit is gone and resumes the saved conversation. If the child tab already holds that conversation, it finishes its opening and waits for its update timer without a second start. It repeats the same-parent attach so routing notices can finish. It clears the record after attachment succeeds and its retirement is reported.
+**Promotion.** `agents promote UNIT [NEW_NAME]` checks the showrunner profile before it stops the unit.
+It saves the conversation, document, account and unit type in `promotions/<unit>.json` in the parent's Git directory.
+The shared stop preserves workers. The child resumes the same conversation through `add_showrunner`.
+A failed start prints the `add_unit.py --resume` command for recovery.
+A retry completes the opening and attachment of a running child without another start.
+The command removes the journal after attachment and worker restoration.
+
+**Demotion.** `agents demote SHOWRUNNER` stops the child and resumes its conversation through `add_unit`.
+The journal in `demotions/<showrunner>.json` records the source and each completed step.
+The command keeps the stopped notifier until it finishes the change.
 
 ### Roster
 
