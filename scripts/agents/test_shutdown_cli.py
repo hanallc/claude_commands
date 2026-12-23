@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Literal, cast, final
 from unittest import mock
 from scripts.accounts import accounts, role_map
-from scripts.agents import set_model, shutdown_record, status_entry, test_stop_resume
+from scripts.agents import set_model, shutdown_failures, shutdown_record, status_entry, test_stop_resume
 from scripts.agents.shutdown import retirement_production_of
 from scripts.copies import copies
 from scripts.copies.workspace_test_support import registered_workspace
@@ -1056,6 +1056,8 @@ class ShowrunnerStateTests(unittest.TestCase):
             saved = shutdown.CompletedShowrunnerCleanup(shutdown.ShowrunnerCleanupMembers(row, token, ()))
             if mount:
                 shutdown.save_showrunner_retirement(saved)
+            elif case == "valid":
+                _ = shutdown_failures.reserve_notice_key(row.current_session)
             with (mock.patch.object(staff, "authority_snapshot", side_effect=[record, staff.StaffSnapshot((neighbour,))]),
                   mock.patch.object(shutdown, "showrunner_retirement_machine", return_value="natedev"),
                   mock.patch.object(shutdown, "unit_machine_is_local", return_value=True),
@@ -1068,6 +1070,7 @@ class ShowrunnerStateTests(unittest.TestCase):
                 if case == "valid":
                     self.assertTrue(shutdown.finish_showrunner_retirement(saved, record))
                     finish.assert_called_once()
+                    self.assertFalse(shutdown_failures.any_active())
                 else:
                     with self.assertRaises((OSError, ValueError, staff.StaffRefused), msg=case) as refused:
                         _ = shutdown.finish_showrunner_retirement(saved, record)
@@ -1176,6 +1179,16 @@ class RetireUnitTests(RetireUnitFixture):
                 self.assertNotIn(key, models_registry.parse_registry(shared)["roles"])
                 self.assertEqual(git(self.checkout, "log", "-1", "--format=%s", "origin/main"),
                                  "config(models): remove retired model rows")
+
+    def test_retire_of_a_cast_unit_removes_its_model_row(self) -> None:
+        # A cast saves the live model of the session as unit.<name>.
+        path = self.shared_retirement_registry("unit.alpha", "unit.other")
+        code, output = self.retire(reference=self.unit_staff_id)
+        self.assertEqual(code, 0, output)
+        for text in (path.read_text(), git(self.checkout, "show", "origin/main:config/models.conf")):
+            roles = models_registry.parse_registry(text)["roles"]
+            self.assertNotIn("unit.alpha", roles)
+            self.assertIn("unit.other", roles)
 
     def test_retire_during_a_merge_removes_the_test_profile_on_main(self) -> None:
         document = self.checkout / "merging.md"

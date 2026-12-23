@@ -417,7 +417,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             endpoint = f"{send_hold.HOLD_PATH}/{held['hold']}"
             self.assertEqual(list_records.load(keeper.id, answered.id), answered)
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            status, _, result = self.held_http("GET", endpoint)
+            status, _, result = self.held_result(endpoint)
             self.assertEqual(status, 200, result)
             self.assertIs(result["words_saved"], True)
             self.assertEqual(result["item_state"], "Closed")
@@ -659,7 +659,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                     self.assertEqual(status, 202, fields)
                     endpoint = f"{send_hold.HOLD_PATH}/{fields['hold']}"
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-                status, _, saved = self.held_http("GET", endpoint)
+                status, _, saved = self.held_result(endpoint)
                 self.assertEqual((status, saved.get("open_followup")), (200, "true"), saved)
                 self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
                 self.assertEqual(self.list_filter_markup("?show=needs-me")[0], [])
@@ -2277,7 +2277,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         self.assertFalse(image_store.is_removed(picture))
         held = f"{send_hold.HOLD_PATH}/{original['hold']}"
         self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
-        status, _, result = self.held_http("GET", held)
+        status, _, result = self.held_result(held)
         self.assertEqual(status, 200, result)
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
@@ -2299,7 +2299,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         held = f"{send_hold.HOLD_PATH}/{original['hold']}"
         with patch.object(list_records, "load", side_effect=load_source):
             self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
-            status, _, result = self.held_http("GET", held)
+            status, _, result = self.held_result(held)
         self.assertEqual(status, 200, result)
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
@@ -2316,7 +2316,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         _ = the_list.refresh_evidence(staff.StaffId(first["keeper"]), first["id"], "No picture.")
         held = f"{send_hold.HOLD_PATH}/{original['hold']}"
         self.assertEqual(self.held_http("POST", held + "/send")[0], 200)
-        status, _, result = self.held_http("GET", held)
+        status, _, result = self.held_result(held)
         self.assertEqual(status, 200, result)
         self.assertEqual(result.get("state"), "saved")
         self.assertTrue(image_store.is_removed(picture))
@@ -4572,6 +4572,7 @@ const until=async(test,message)=>{
             browser.navigate(f'http://127.0.0.1:{self.port}{url}')
             words = 'Keep these words after the copy changes.'
             _ = browser.command('Runtime.evaluate', {'expression': r"""
+ const heldReply=Promise.withResolvers();
  const selectedForm=document.querySelector('[data-review-form]');
  const draft=selectedForm.elements.feedback;
  draft.value=WORDS;
@@ -4592,7 +4593,10 @@ const until=async(test,message)=>{
    const response=await fetchBefore(...args);
    if(response.headers.get('Content-Type')?.includes('application/json')){
     const reply=await response.clone().json();
-    if(reply.kept || !response.ok) resolve([response.status,reply.applied,reply.words_saved]);
+    if(reply.kept || !response.ok){
+     resolve([response.status,reply.applied,reply.words_saved]);
+     await heldReply.promise;
+    }
    }
    return response;
   };
@@ -4604,6 +4608,12 @@ const until=async(test,message)=>{
             self.assertNotIn('exceptionDetails', result, result)
             value = cast(dict[str, object], result['result']).get('value')
             self.assertEqual(value, [200, False, True])
+            # The page reloads when it gets the saved reply, so the test releases the reply and waits for that load.
+            browser.loaded.clear()
+            _ = browser.command('Runtime.evaluate', {'expression': 'heldReply.resolve()'}, browser.session)
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            while not browser.loaded:
+                _ = browser.read(deadline)
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
             sent.assert_called_once()
             saved = list_records.load(keeper, identity)
@@ -5457,7 +5467,7 @@ const until=async(test,message)=>{
                 self.assertEqual((status, marker, preview.get("item_state")), (202, "pending", "Working"))
             finally:
                 release.set()
-            status, _, reply = self.held_http("GET", endpoint)
+            status, _, reply = self.held_result(endpoint)
             self.assertEqual(status, 200)
             self.assertEqual(reply["not_fixed_receipt"], {"request": fields["request"],
                                                         "state": "delivered"})
@@ -5471,7 +5481,7 @@ const until=async(test,message)=>{
         with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
               patch.object(change_page, "alert_delivery_failures", return_value=False)):
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+            self.assertEqual(self.held_result(endpoint)[0], 200)
         restarted = send_hold.Holds(self.root / send_hold.HOLD_FOLDER, Mock())
         restarted.recover()
         reply = restarted.result(hold, wait=0)
@@ -5485,7 +5495,7 @@ const until=async(test,message)=>{
         with (patch.object(change_page, "send_to_staff", side_effect=RuntimeError(reason)),
               patch.object(change_page, "alert_delivery_failures", return_value=False)):
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            status, _, reply = self.held_http("GET", endpoint)
+            status, _, reply = self.held_result(endpoint)
             self.assertEqual(status, 200)
             check = reply.get("delivery", hold)
             query = urlencode({"item-state": fields["id"], "keeper": fields["keeper"],
@@ -5495,7 +5505,7 @@ const until=async(test,message)=>{
                 self.server.service_actions()
                 current = self.request(f"{studio_page.PAGE_PATH}?{query}")
                 self.assertNotIn("send_failure", cast(dict[str, object], json.loads(current.body)))
-                self.assertEqual(self.held_http("GET", endpoint)[2]["send_failure"], f"Delivery failed: {reason}")
+                self.assertEqual(self.held_result(endpoint)[2]["send_failure"], f"Delivery failed: {reason}")
 
     def test_list_works_closes_bugs_and_sends_words_to_the_owner(self) -> None:
         keeper = self.configure_list_keeper()

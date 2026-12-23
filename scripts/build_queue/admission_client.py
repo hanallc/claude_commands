@@ -592,6 +592,8 @@ def request_placement(request: wire.PlacementRequest, *, report_refusal: bool = 
             raise RunReplaced(line)
         if reply.reason.startswith(NAMED_MACHINES_RULE):
             raise NamedMachinesRefused(reply.reason)
+        if reply.reason.startswith("--replace "):
+            raise PlacementRefused(reply.reason)
         raise wire.AdmissionUnavailable(reply.reason)
     if isinstance(reply, (wire.Assignment, wire.LocalPlacementGranted, wire.PlacementWait, wire.DispatchStatus)):
         return reply
@@ -616,6 +618,8 @@ def report_prerequisite(request: wire.PrerequisiteReport, *, unit: str = "", rep
     if isinstance(reply, wire.Refused):
         if (line := replaced_line(reply.reason, unit)) is not None:
             raise RunReplaced(line)
+        if reply.reason.startswith("--replace "):
+            raise PlacementRefused(reply.reason)
         if not report_refusal:
             raise wire.AdmissionUnavailable(reply.reason)
     raise wire.AdmissionUnavailable("invalid prerequisite answer")
@@ -907,7 +911,11 @@ class RunReplaced(wire.AdmissionUnavailable):
     """A newer run of the unit took the place of this run."""
 
 
-class NamedMachinesRefused(wire.AdmissionUnavailable):
+class PlacementRefused(wire.AdmissionUnavailable):
+    """The service refused the request and gave the caller a reason."""
+
+
+class NamedMachinesRefused(PlacementRefused):
     """The queue refused the named machines of a caller that is not a showrunner (List 845)."""
 
 
@@ -2493,7 +2501,7 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     refuse_unowned(caller)
     verify = verify_call()
     # A merge test marks each step that it queues: a verify step and a plain cargo step alike (List 2714).
-    run_kind = (placement.MERGE_TEST_RUN if os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1"
+    run_kind = (placement.merge_test_run(os.environ) if os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1"
                 else placement.STANDARD_RUN)
     identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
                        verify=verify, item=recorded_item, run_kind=run_kind)
@@ -2644,6 +2652,7 @@ class ClientArguments(argparse.Namespace):
     gpu_targets: bool = False
     region: str = ""
     run: str = ""
+    replaces: list[wire.RunIdentity] = []
     item: str | None = None
     parent_episode: str = ""
     call_started: float = 0.0
@@ -2660,6 +2669,13 @@ class ClientArguments(argparse.Namespace):
     reason: str = ""
     status: int = 0
     request_file: Path | None = None
+
+
+def replacement_run(value: str) -> wire.RunIdentity:
+    run = parse_run_identity(value)
+    if not isinstance(run, wire.RunIdentity):
+        raise argparse.ArgumentTypeError(f"--replace {value} is not a run id; a run id is pid:start, as the submit reply prints it")
+    return run
 
 
 def step_facts(args: ClientArguments) -> tuple[wire.StepFactWord, ...]:
@@ -2783,7 +2799,8 @@ def _place_step(args: ClientArguments, output: WaitOutput) -> int:
         # A GPU-only test step keeps the configured GPU targets; the caller cannot name machines (List 2602).
         gpu_test_targets = target_config.gpu_test_targets(conf.read("build_targets")) if args.gpu_targets else ()
         registry = conf.read("build_targets") if mac_only else None
-        identity = replace(local.identity, what=assignment_what(args.assignment_file), facts=step_facts(args))
+        identity = replace(local.identity, what=assignment_what(args.assignment_file), facts=step_facts(args),
+                           replaces=tuple(args.replaces))
         # A Mac-only step is pinned to the configured macOS target, so the routing rule lets a build leave natedev.
         selection = (step_selection.Pinned(target_config.macos_target(registry)) if registry is not None
                      else step_selection.ROUTED)
@@ -2943,6 +2960,7 @@ def main(argv: list[str] | None = None) -> int:
     placement_parser = subcommands.add_parser("place-step")
     for name in ("episode", "repo-root", "package", "kind", "source-key", "session-id", "run", "sidecar", "parent-episode"):
         _ = placement_parser.add_argument("--" + name, default="")
+    _ = placement_parser.add_argument("--replace", dest="replaces", action="append", type=replacement_run, default=[])
     _ = placement_parser.add_argument("--region", default="")
     _ = placement_parser.add_argument("--item", metavar="LNNNN")
     _ = placement_parser.add_argument("--gpu-targets", action="store_true")
@@ -3079,9 +3097,9 @@ def main(argv: list[str] | None = None) -> int:
                 + str(output.elapsed_seconds()) + "\n")
         return 75
     except (_QueueUnreachable, wire.AdmissionUnavailable, ValueError, OSError) as error:
-        if isinstance(error, (RunReplaced, NamedMachinesRefused)):
+        if isinstance(error, (RunReplaced, PlacementRefused)):
             reason = error.reason
-            if isinstance(error, NamedMachinesRefused) and not args.pinned_refusals:
+            if isinstance(error, PlacementRefused) and not args.pinned_refusals:
                 # The refusal handler already printed this line.
                 return 2
         elif isinstance(error, wire.AdmissionUnavailable):

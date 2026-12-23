@@ -1654,8 +1654,12 @@ print("placement image", flush=True)
 
         with AdmissionFixture() as fixture:
             original = fixture.request()
-            for marked, kind in (("1", placement.MERGE_TEST_RUN), ("", placement.STANDARD_RUN)):
-                with self.subTest(marked=marked), mock.patch.dict(os.environ, {placement.MERGE_TEST_RUN_ENV: marked}):
+            order = placement.MergeFirst("merge this first", "work")
+            for marked, first, kind in (("1", {}, placement.MERGE_TEST_RUN), ("", {}, placement.STANDARD_RUN),
+                                        ("1", order.environment(), placement.MergeTestRun(order)),
+                                        ("", order.environment(), placement.STANDARD_RUN)):
+                with (self.subTest(marked=marked, first=first),
+                      mock.patch.dict(os.environ, {placement.MERGE_TEST_RUN_ENV: marked, **first})):
                     request = client.step_request(list(original.argv), original.cwd, original.owner,
                         original.since, original.sidecar, original.episode, original.profile)
                     self.assertEqual(request.identity.run_kind, kind)

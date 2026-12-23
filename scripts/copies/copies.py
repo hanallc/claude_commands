@@ -4634,15 +4634,10 @@ def run_prepared_gate(command: Sequence[str], *, cwd: Path, descriptors: tuple[i
 def replaced_runs(values: Sequence[str]) -> tuple[admission_wire.RunIdentity, ...]:
     """Read the --replace run ids; each is pid:start, as the submit reply prints it (List 590)."""
     from scripts.build_queue import admission_client
-    from scripts.build_queue.admission_wire import RunIdentity
-
-    runs: list[RunIdentity] = []
-    for value in values:
-        run = admission_client.parse_run_identity(value)
-        if not isinstance(run, RunIdentity):
-            raise CopyError(f"--replace {value} is not a run id; a run id is pid:start, as the submit reply prints it")
-        runs.append(run)
-    return tuple(runs)
+    try:
+        return tuple(admission_client.replacement_run(value) for value in values)
+    except argparse.ArgumentTypeError as error:
+        raise CopyError(str(error)) from error
 
 
 def start_copy_wait(state: CopyRunWait) -> NoReturn:
@@ -4858,7 +4853,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     command = rebase_gate_launcher(command)
     if args.merge_test and not is_test_gate(command):
         raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
-    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
+    run_kind = placement.merge_test_run(os.environ) if args.merge_test else placement.STANDARD_RUN
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
         arguments = program[1]
@@ -4884,7 +4879,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
                       and Path(launcher[0]).is_absolute())
     replaces = replaced_runs(args.replaces)
     if replaces and isinstance(verification, VerifyCommand):
-        raise CopyError("--replace takes a gate or program run; a verify run takes its place in verify.sh")
+        command = [*command, *(word for value in args.replaces for word in ("--replace", value))]
     with ExitStack() as scope:
         # Enter first so the handler stays in place until the queue place and the copy are released.
         scope.enter_context(term_ends_run())
@@ -5027,7 +5022,7 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
         assignments["COPIES_RUN_PID"] = str(os.getpid())
     if args.merge_test and not is_test_gate(command):
         raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
-    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
+    run_kind = placement.merge_test_run(os.environ) if args.merge_test else placement.STANDARD_RUN
     item = resolve_item(args.item, command, merge_source=source, commit="HEAD")
     assignments.update(item_environment(item))
     paths = command_write_paths(source, {**os.environ, **assignments})
@@ -6067,8 +6062,18 @@ def detach_run(arguments: list[str]) -> int | None:
         return None
     scripts = Path(__file__).resolve().parents[1]
     python = str(scripts / "lib" / "py")
+    label: list[str] = []
+    words = iter(arguments)
+    for word in words:
+        if word == "--":
+            label.extend((word, *words))
+            break
+        if word == "--replace":
+            _ = next(words, None)
+        elif not word.startswith("--replace="):
+            label.append(word)
     status = subprocess.run([python, str(scripts / "agents" / "detached_runs.py"), "start",
-                             "--label", f"copies.py {shlex.join(arguments)}",
+                             "--label", f"copies.py {shlex.join(label)}",
                              "--", python, str(Path(__file__).resolve()), *arguments]).returncode
     if status in DETACH_END_STATUSES:
         return status

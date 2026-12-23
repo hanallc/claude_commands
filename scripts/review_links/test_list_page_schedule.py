@@ -1946,6 +1946,77 @@ window.fetch=async url=>{
 </script>'''
         self.browser_actions(markup, setup, probe, reduced_motion=True)
 
+    @staticmethod
+    def linked_review_update(item: list_records.ListItem, label: str) -> str:
+        """Render the answer of a linked Review read for one item."""
+        return (f'<template data-list-review-key="{MORTY.id}/{item.id}"'
+                + f' data-list-review-version="{list_page.review_version(item)}">'
+                + f'<span data-list-review-summary>{label}</span></template>')
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_browser_rows_that_come_during_a_read_take_its_answer(self) -> None:
+        def add_linked(number: int) -> list_records.ListItem:
+            item = self.add(f"Show linked item {number}")
+            return the_list.link(MORTY.id, item.id, (f"sdlc/C{number}",), source="morty")
+
+        def render() -> str:
+            return self.render_card_fixture(self.root / "reviews", defer_counts=True,
+                                            review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
+
+        def answer(*items: list_records.ListItem) -> str:
+            return complete_studio_detail("".join(self.linked_review_update(item, f"Status {item.number}") for item in items))
+
+        first = add_linked(1)
+        markup = render()
+        same, absent = add_linked(2), add_linked(3)
+        before = add_linked(4)
+        changed = the_list.link(MORTY.id, before.id, ("sdlc/C40",), source="morty")
+        self.assertNotEqual(list_page.review_version(before), list_page.review_version(changed))
+        saved = add_linked(5)
+        answers = [answer(first, same, before), answer(absent, changed, saved)]
+        setup = """<script>
+const reads=[];
+window.fetch=url=>String(url).includes('?counts=') ?
+ new Promise(resolve=>reads.push(markup=>resolve({headers:new Headers(),ok:true,text:async()=>markup}))) :
+ new Promise(()=>{});
+</script>"""
+        probe = """<script>
+(async()=>{
+ const failures=[],check=(ok,message)=>{if(!ok) failures.push(message);};
+ const row=number=>document.querySelector('[data-list-item][data-number="'+number+'"]');
+ const status=number=>row(number).querySelector('[data-list-review-summary]').textContent;
+ const waits=number=>status(number)==='Checking linked reviews…' && row(number).hasAttribute('data-list-review-version');
+ const done=number=>status(number)==='Status '+number && !row(number).hasAttribute('data-list-review-version');
+ const later=new DOMParser().parseFromString(FULL_PAGE,'text/html');
+ const arrive=number=>row(1).after(later.querySelector('[data-list-item][data-number="'+number+'"]'));
+ const answer=async markup=>{
+  reads.at(-1)(markup);
+  for(let turn=0;turn<10;turn++) await new Promise(resolve=>setTimeout(resolve,0));
+ };
+ try{
+  check(reads.length===1,'The first read starts with one row.');
+  arrive(2);arrive(3);arrive(4);
+  await answer(ANSWERS[0]);
+  check(done(1) && done(2),'A row that comes during the read takes its answer.');
+  check(waits(3),'A row that the answer does not have waits.');
+  check(waits(4),'A row with a different version waits.');
+  check(reads.length===2,'The waiting rows start the next read.');
+  arrive(5);
+  document.dispatchEvent(new Event('review-item-saved'));
+  await answer(ANSWERS[1]);
+  check(done(3) && done(4),'The rows of the read take its answer.');
+  check(waits(5),'A row that comes during the read waits after a save.');
+  check(reads.length===3,'The waiting row starts the next read.');
+  await answer(ANSWERS[1]);
+  check(done(5) && reads.length===3,'The read after the save completes the row.');
+ }catch(error){failures.push(String(error));}
+ const result=document.createElement('p');
+ result.id='probe-results';result.textContent=JSON.stringify(failures);document.body.append(result);
+})();
+</script>""".replace("FULL_PAGE", json.dumps(render()).replace("</", "<\\/")).replace(
+            "ANSWERS", json.dumps(answers).replace("</", "<\\/"))
+        self.browser_actions(markup, setup, probe)
+
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_browser_refresh_keeps_the_follow_up_request_and_retries_after_timeout(self) -> None:
         settings = conf.path("review_links")
@@ -1963,13 +2034,9 @@ window.fetch=async url=>{
         refreshed = self.render_card_fixture(root, defer_counts=True,
                                      review_records=list_page.LinkedReviewRead.AFTER_RENDER).decode()
 
-        def update(item: list_records.ListItem, label: str) -> str:
-            return (f'<template data-list-review-key="{MORTY.id}/{item.id}"'
-                    + f' data-list-review-version="{list_page.review_version(item)}">'
-                    + f'<span data-list-review-summary>{label}</span></template>')
-
-        first_updates = update(changed, "Old review status") + update(stable, "Unchanged review status")
-        current_updates = update(renewed, "Current review status") + update(stable, "Unchanged review status")
+        unchanged = self.linked_review_update(stable, "Unchanged review status")
+        first_updates = self.linked_review_update(changed, "Old review status") + unchanged
+        current_updates = self.linked_review_update(renewed, "Current review status") + unchanged
         setup = """<script>
 const requests=[],deadlines=new Map();
 let page=INITIAL_PAGE;
