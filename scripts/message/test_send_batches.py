@@ -4191,6 +4191,30 @@ class SendTests(SendFixture):
             self.assertEqual(times_by_row, {"Left": [0, 60, 180], "Right": [1, 61, 181],
                                             "Detached run: split": [0, 30, 62, 92, 122, 152, 182]})
 
+        with self.subTest(case="one wake serves each missed row"):
+            self.session("missed", "missed")
+            missed = self.staff_rows["missed"].id
+            owner = send.staff_queue_key(missed)
+            send.queue_run_result(missed, "missed", "Detached run: missed")
+            for name in ("Left", "Middle", "Right"):
+                send.enqueue(send.Message(owner, "fixture", "Report", name, name, socket_reply=True), "busy", at,
+                             recipient=send.StableRecipient(owner), kept_after_busy=True)
+
+            def fail_row(entry: send.QueuedMessage, receipt: str) -> send.Result:
+                if entry["text"] in ("Left", "Middle", "Right"):
+                    turns.append(entry["text"])
+                return send.Result("retry", "offline")
+
+            with mock.patch.object(send, "now", return_value=at) as clock, mock.patch.object(send, "send_kept", fail_row):
+                turns.clear()
+                with mock.patch.object(send.worker_lifecycle, "effective_deadline", cutoff_deadline):
+                    send.release_kept(missed, {})
+                self.assertEqual(turns, ["Left"])
+                turns.clear()
+                clock.return_value = at + timedelta(seconds=1)
+                send.release_kept(missed, {})
+                self.assertEqual(turns, ["Middle", "Right"])
+
         for address, interval in (("staff:recipient", 30), ("peer:" + "a" * 32, 60)):
             with self.subTest(mailbox=address):
                 identity = staff.StaffId(address.removeprefix("staff:"))

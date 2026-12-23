@@ -13065,6 +13065,10 @@ class MailboxRetrySchedule:
         return True
 
     def defer(self, entry: QueuedMessage, saved: dict[str, str]) -> bool:
+        row_id = entry.get("kept_id", "")
+        if row_id in self.due:
+            # An earlier claim of this wake found the row due.
+            return False
         if result_message(entry):
             if self.ready and active_kept(entry) and not result_transport(entry):
                 return False
@@ -13077,9 +13081,8 @@ class MailboxRetrySchedule:
         else:
             last_try = self.ordinary_at - self.delay
             deadline = 0.0 if self.ready else self.ordinary_at
-            row_id = entry.get("kept_id", "")
             missed = saved.get("retry:" + row_id)
-            if missed and row_id not in self.due:
+            if missed:
                 with suppress(ValueError):
                     earlier = float(missed)
                     if math.isfinite(earlier):
