@@ -426,6 +426,7 @@ class _Refusal:
 
 
 _ticket_results = Path(__file__).with_name("ticket_results")
+_checkout = str(Path(__file__).resolve().parents[2])
 _variable = re.compile(
     r"(?P<clock>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d+\+00:00)"
     + r"|(?P<native>\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b)"
@@ -498,7 +499,7 @@ def _ticket_changes(root: Path, seed: Counter[str], results: list[_TicketResult]
     lines: list[str] = []
 
     def add(line: str) -> None:
-        lines.append(_variable.sub(name, line.replace(str(root), "<root>")))
+        lines.append(_variable.sub(name, line.replace(str(root), "<root>").replace(_checkout, "<checkout>")))
 
     for result in results:
         reply = _reply(result.reply)
