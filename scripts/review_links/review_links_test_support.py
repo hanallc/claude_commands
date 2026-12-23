@@ -57,7 +57,7 @@ from scripts.build_queue import admission_wire, kill_action, memory_files
 from scripts.message import send_result, session_send
 from scripts.review_links.browser_test_support import (
     Chrome, firefox_probe_results, shared_chrome, FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, firefox_start_failure,
-    firefox_test_environment, shared_firefox, firefox_probe_failure, marionette_command, marionette_limit,
+    firefox_test_environment, shared_firefox, marionette_command, marionette_limit,
     USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
 from scripts.review_links.server_test_support import started_review_server
@@ -4294,30 +4294,14 @@ STEPS
 
     def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                           route: str = '/') -> None:
-        self.run_probe_with_tab(handler, complete, route, self.firefox_commands)
-
-    @staticmethod
-    @contextmanager
-    def open_single_origin_tab(destination: str) -> Generator[Callable[..., object]]:
         browser = shared_firefox()
-        with browser.single_origin_page(destination, 1600, 1100):
-            yield browser.send
-
-    def run_single_origin_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
-                                route: str) -> None:
-        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab, shared_firefox().log)
-
-    def run_probe_with_tab(
-        self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, route: str,
-        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]], log: Path | None = None,
-    ) -> None:
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
             try:
-                with open_tab(f'http://127.0.0.1:{server.server_port}{route}') as command:
+                with browser.single_origin_page(f'http://127.0.0.1:{server.server_port}{route}', 1600, 1100):
                     if not complete.wait(TEST_HANG_GUARD_SECS):
-                        self.fail(firefox_probe_failure('The browser did not post the probe result.', command, log))
+                        self.fail(browser.probe_failure('The browser did not post the probe result.'))
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
@@ -4326,14 +4310,6 @@ STEPS
     def firefox_probe_results(self, page: bytes, *, width: int | None = None,
                               reload_page: bytes = b'', image: bytes = b'',
                               legacy_pages: Mapping[str, bytes] | None = None) -> list[list[str]]:
-        return self.probe_results(self.run_browser_probe, page, width=width, reload_page=reload_page,
-                                  image=image, legacy_pages=legacy_pages)
-
-    def probe_results(
-        self, run_probe: Callable[[type[BaseHTTPRequestHandler], threading.Event, str], None], page: bytes, *,
-        width: int | None = None, reload_page: bytes = b'', image: bytes = b'',
-        legacy_pages: Mapping[str, bytes] | None = None,
-    ) -> list[list[str]]:
         results: list[list[str]] = []
         complete = threading.Event()
         frame = b'<iframe src="/accounts"></iframe>' if width is None else (
@@ -4375,7 +4351,7 @@ STEPS
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        run_probe(Probe, complete, '/')
+        self.run_browser_probe(Probe, complete)
         return results
 
     def check_owner_refresh(self, page: str, initial: dict[str, object], fresh: dict[str, object],
