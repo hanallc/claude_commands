@@ -4372,6 +4372,18 @@ class SendTests(SendFixture):
                     self.assertNotIn("wake failed; result remains queued", errors.getvalue())
                 self.assertIn("wake failed; result remains queued", errors.getvalue())
 
+    def test_native_mailbox_wakes_after_another_drain_has_the_staff_turn(self) -> None:
+        row = self.staff_rows["recipient"]
+        native = staff.StaffId(f"session:{row.current_session}")
+        with mock.patch.object(review_hold, "start_kept_delivery") as start:
+            with send.kept_turn(send.staff_queue_key(row.id)) as acquired:
+                self.assertTrue(acquired)
+                self.assertEqual(send.deliver_kept(native), send.EXIT["failed"])
+                start.assert_not_called()
+                with review_hold.pause_lock(row.id):
+                    pass
+            start.assert_called_once_with(native)
+
     def test_record_scans_copy_only_the_records_they_can_change(self) -> None:
         _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
         at = send.now()

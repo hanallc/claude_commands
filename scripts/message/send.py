@@ -12929,12 +12929,13 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
                    else membership.by_current_session(member.conversation))
         lock_id = row.id if row is not None else identity
         # Keep the native queue exclusive with pending and the member exclusive with other drains.
+        # Mark the wait first. A return below must not lose the wake at the next unlock.
+        if lock_id != identity:
+            review_hold.mark_native_waiter(lock_id, identity)
         if isinstance(member, ConversationRecipient) and row is not None:
             if not turns.enter_context(kept_turn(staff_queue_key(row.id))):
                 review_hold.mark_kept(identity)
                 return EXIT["failed"]
-        if lock_id != identity:
-            review_hold.mark_native_waiter(lock_id, identity)
         with review_hold.try_pause_lock(lock_id) as available:
             if available:
                 review_hold.clear_kept_mark(identity)
