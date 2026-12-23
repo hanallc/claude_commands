@@ -22,7 +22,7 @@ from urllib.parse import SplitResult, parse_qs, quote, unquote, urlencode, urlsp
 from zoneinfo import ZoneInfo
 
 from scripts.accounts import account_colors
-from scripts.production import investigation, issues, list_destination
+from scripts.production import followers, investigation, issues, list_destination
 from scripts.production import list_design, list_questions, list_records, list_settings, list_workflows, workflow
 from scripts.review_links import console_paths
 from scripts.lib import conf
@@ -2604,7 +2604,9 @@ class ListLinks:
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
     tags: frozenset[str] = frozenset()
-    _sequences: dict[int | tuple[the_list.SequenceLink, ...], SequenceGroup] = field(default_factory=dict, init=False)
+    done_plans: frozenset[int] = frozenset()
+    _sequences: dict[tuple[list_settings.Model, int | tuple[the_list.SequenceLink, ...]], SequenceGroup] = field(
+        default_factory=dict, init=False)
 
     @cached_property
     def _held_by_edge(self) -> dict[the_list.SequenceLink, list[HeldSequenceUnlink]]:
@@ -2619,10 +2621,11 @@ class ListLinks:
         # Keep the removed links in the view until the server finishes the write.
         return self.sequence.with_links(self._held_by_edge) if self.held_unlinks else self.sequence
 
-    def group(self, item: list_records.ListItem | list_records.ListSummary, today: datetime) -> SequenceGroup:
+    def group(self, item: list_records.ListItem | list_records.ListSummary, today: datetime, *,
+              model: list_settings.Model = list_settings.Model.OLD) -> SequenceGroup:
         index = self._sequence_with_holds
         edges = index.group(item.number)
-        key = edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number
+        key = (model, edges if edges and all(edge.order is the_list.LinkOrder.AFTER for edge in edges) else item.number)
         cached = self._sequences.get(key)
         if cached is not None and cached.today == today:
             return cached
@@ -2630,7 +2633,7 @@ class ListLinks:
         steps = index.steps(item.number)
         items = {number: found for step in steps for number in step
                  if (found := item if number == item.number else self.read(number)) is not None}
-        group = SequenceGroup(steps, items, {number: waiting_befores(found, self) for number, found in items.items()},
+        group = SequenceGroup(steps, items, {number: waiting_befores(found, self, model) for number, found in items.items()},
                               edges, held, today)
         self._sequences[key] = group
         return group
@@ -2651,7 +2654,7 @@ class ListLinks:
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
                     () if held_unlinks is None else held_unlinks.get(folder, ()),
-                    frozenset(tag.text for item in items.values() for tag in item.tags))
+                    frozenset(tag.text for item in items.values() for tag in item.tags), followers.done_plans(items))
                 for folder, items in folders.items()}
 
     @staticmethod
@@ -2668,7 +2671,7 @@ class ListLinks:
             if version := dict(scan.link_versions).get(folder):
                 with _link_lock:
                     _published_links[folder] = version, index
-        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags)
+        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags, index.done_plans)
 
 
 NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
@@ -2682,12 +2685,21 @@ def sequence_note(definition: workflow.Definition) -> str:
 SEQUENCE_NOTE = sequence_note(workflow.FIXED)
 
 
-def waiting_befores(item: list_records.ListItem | list_records.ListSummary, links: ListLinks) -> tuple[int, ...]:
-    """Give the items before this item that are not done yet."""
+def waiting_befores(item: list_records.ListItem | list_records.ListSummary, links: ListLinks,
+                    model: list_settings.Model) -> tuple[int, ...]:
+    """Give the open items before this item."""
     if item.state is list_records.ItemState.CLOSED:
         return ()
-    return tuple(number for number in the_list.after_numbers(item)
-                 if (before := links.read(number)) is None or not the_list.before_done(before))
+
+    def done(number: int) -> bool:
+        before = links.read(number)
+        if before is None:
+            return False
+        if model is list_settings.Model.NEW and list_records.item_type(before) is list_records.ItemType.PLAN:
+            return number in links.done_plans
+        return the_list.before_done(before)
+
+    return tuple(number for number in the_list.after_numbers(item) if not done(number))
 
 
 def item_names(numbers: Sequence[int]) -> str:
@@ -2696,28 +2708,27 @@ def item_names(numbers: Sequence[int]) -> str:
             else "items " + ", ".join(map(str, numbers[:-1])) + f" and {numbers[-1]}")
 
 
-def queued_task(item: list_records.ListItem | list_records.ListSummary, model: list_settings.Model) -> bool:
-    return (item.state is list_records.ItemState.QUEUED and list_records.item_type(item) is list_records.ItemType.TASK
-            and model is list_settings.Model.NEW and bool(the_list.after_numbers(item)))
+def shows_after(item: list_records.ListItem | list_records.ListSummary) -> bool:
+    return (not the_list.before_done(item)
+            and (item.state in (list_records.ItemState.NEW, list_records.ItemState.QUEUED)
+                 or list_records.ItemMark.BLOCKED in item.marks))
 
 
-def waits_line_html(numbers: Sequence[int], delay_hours: int = 0, *, task: bool = False) -> str:
-    """Name the items that an item still waits for, and the wait after them (List 1126)."""
+def waits_line_html(numbers: Sequence[int], delay_hours: int = 0, *, model: list_settings.Model) -> str:
+    """Name the open items and the delay after them."""
     if not numbers:
         return ''
-    attribute = "data-start-delay-note" if task else "data-list-waits"
     if delay_hours:
         complete = "is complete" if len(numbers) == 1 else "are complete"
-        return (f'<small {attribute}>Starts {delay_words(delay_hours)} after {item_names(numbers)}'
+        return (f'<small data-list-waits>Starts {delay_words(delay_hours)} after {item_names(numbers)}'
                 + f' {complete}</small>')
-    return f'<small {attribute}>Waits for {item_names(numbers)}</small>'
+    prefix = "After" if model is list_settings.Model.NEW else "Waits for"
+    return f'<small data-list-waits>{prefix} {item_names(numbers)}</small>'
 
 
 def waits_html(item: list_records.ListItem, links: ListLinks, model: list_settings.Model) -> str:
-    task = queued_task(item, model)
-    if not task and list_records.ItemMark.BLOCKED not in item.marks:
-        return ''
-    return waits_line_html(waiting_befores(item, links), item.start_delay_hours, task=task)
+    show = shows_after(item) if model is list_settings.Model.NEW else list_records.ItemMark.BLOCKED in item.marks
+    return waits_line_html(waiting_befores(item, links, model), item.start_delay_hours, model=model) if show else ''
 
 
 def delay_note_html(item: list_records.ListItem) -> str:
@@ -2832,11 +2843,13 @@ def sequence_html(entry: ListRecord, sequence: SequenceGroup, members: staff.Sta
             label = imported_owner_name(members, record.reviews)
         owner = html.escape(label)
         waiting = sequence.waits[number]
+        if group_model is list_settings.Model.NEW and not shows_after(found):
+            waiting = ()
         if here:
             delay = start_delay_html(found, waiting)
         else:
-            show_wait = found.start_delay_hours or state_pill_hidden(found) or queued_task(found, group_model)
-            waits = waits_line_html(waiting, found.start_delay_hours) if show_wait else ''
+            show_wait = group_model is list_settings.Model.NEW or found.start_delay_hours or state_pill_hidden(found)
+            waits = waits_line_html(waiting, found.start_delay_hours, model=group_model) if show_wait else ''
             delay = f'<div class="sequence-start">{CLOCK_ICON}{waits}</div>' if waits else ''
         check = sequence.checks.get(number, '')
         return (container + f'<span class="sequence-top">{icon}{link}{you}{remove}</span>'
@@ -3964,7 +3977,7 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
                    parking_label=field_html("parked_until", item.parked_until, today, names, definition=definition) if parked else "",
                    schedule=schedule, mark=top_priority_mark(TopPriority.SHOWN, names.members, item),
                    progress=item_progress(item, names, schedule), routing=routing, root=root,
-                   linked_items=sequence_html(entry, links.group(item, today), names.members, secret,
+                   linked_items=sequence_html(entry, links.group(item, today, model=model), names.members, secret,
                                               model=model, definition=definition), links=links,
                    # List 2929: a Closed item shows its changes too; most old finished items are Closed.
                    changes_html=render_item_changes(item, changes, change_card_browser(root) if changes.items else None,
@@ -4178,7 +4191,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     prose_targets = resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"])
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
-    sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
+    sequence = links.group(item, today, model=model).version if links.has_sequence(item.number) else ""
     # The Late mark turns on when the producer order is sent, so the card version carries it.
     version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
@@ -4541,7 +4554,8 @@ def action_state(owner: staff.StaffId, item: list_records.ListItem, *,
             saved['review_summary_html'] = review_summary(item, reviews, today, change_keys=changes.keys)
         linked_items = ""
         if include_top_band and item.state is list_records.ItemState.WORKING and the_list.allows_work_buttons(owner, item):
-            linked_items = sequence_html(entry, ListLinks.loaded(owner).group(item, local_today), members, secret, definition=definition)
+            sequence = ListLinks.loaded(owner).group(item, local_today, model=list_settings.Model.NEW)
+            linked_items = sequence_html(entry, sequence, members, secret, model=list_settings.Model.NEW, definition=definition)
         body = details(entry, local_today, secret, reviews, names,
                        visibility, replies, linked_items=linked_items, parking_label=parked_until,
                        schedule=schedule, mark=top_priority_mark(top_priority, members, item), progress=progress,
@@ -5138,9 +5152,10 @@ def save_action(root: Path, body: str, status: change_page.DeliveryStatus | None
         if edits_links:
             entry = ListRecord(keeper, item)
             today = the_list.now().astimezone(user_zone())
-            sequence = ListLinks.loaded(keeper).group(item, today)
+            model = list_settings.read_model(list_records.folder(keeper))
+            sequence = ListLinks.loaded(keeper).group(item, today, model=model)
             state["sequence_key"] = entry.key
-            state["sequence_html"] = sequence_html(entry, sequence, staff.snapshot(), form_secret(root), definition=definition)
+            state["sequence_html"] = sequence_html(entry, sequence, staff.snapshot(), form_secret(root), model=model, definition=definition)
             reload = f'{PAGE_PATH}?item={quote(str(keeper) + "/" + item.id, safe="")}&amp;reveal=1'
             state["linked_items_html"] = ('<section data-linked-items><h3>Sequence</h3>'
                                           + f'<a href="{reload}">'
@@ -6221,7 +6236,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
              title + row_tags(row.tags), state, "—")
     targets = resolve_prose_targets(item.keeper, links, display["prose_numbers"], display["prose_tags"])
     prose_version = hashlib.sha256(repr((targets, ())).encode()).hexdigest()[:24] if targets else ""
-    sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
+    sequence = links.group(item, today, model=model).version if links.has_sequence(item.number) else ""
     version_data = (display["revision"], sequence, closed_picture_versions(pictures, display["picture_urls"]), prose_version)
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     return list_row_markup(attributes, panel, cells, version, prose_version, hidden=True)
@@ -6333,7 +6348,7 @@ def projected_folder_links(scan: the_list.ListProjectionScan,
         if folder in versions:
             published[folder] = versions[folder], index
         held = () if held_unlinks is None else held_unlinks.get(folder, ())
-        links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
+        links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags, index.done_plans)
     with _link_lock:
         _published_links.clear()
         _published_links.update(published)
@@ -9015,7 +9030,13 @@ async function refreshListOverlay(item,view,{focusButton,changeKey,reason,snapsh
  if(view.openItem!==item) return;
  const request=view.startItemRequest(item.dataset.key);
  if(snapshot){
-  const shown=recordDetails(item),incoming=recordDetails(snapshot);
+''', WorkPreview(r'''  const state=item.querySelector('.list-row [data-label="State"]');
+  const waits=state.querySelector('[data-list-waits]');
+  const nextWaits=snapshot.querySelector('.list-row [data-list-waits]');
+  if(!nextWaits) waits?.remove();
+  else if(waits) waits.replaceWith(nextWaits.cloneNode(true));
+  else [...state.querySelectorAll('.list-state')].at(-1)?.after(nextWaits.cloneNode(true));
+'''), r'''  const shown=recordDetails(item),incoming=recordDetails(snapshot);
   const previous=shown.querySelector('.list-changes'),next=incoming.querySelector('.list-changes');
   const previousLinks=itemLinksBox(shown),nextLinks=itemLinksBox(incoming);
   const form=shown.querySelector('[data-feedback-form]'),nextForm=incoming.querySelector('[data-feedback-form]');
@@ -9184,7 +9205,7 @@ function showListState(item,value,marks=item.dataset.marks){
  const note=cell.querySelector('[data-state-note]');
  if(note) note.hidden=!shownMarks.includes(note.dataset.stateNote);
  const waits=cell.querySelector('[data-list-waits]');
- if(waits) waits.hidden=!itemMarks(item.dataset).includes('Blocked');
+ if(waits) waits.hidden=''', WorkPreview(r'''value!=='New' && value!=='Queued' && '''), r'''!itemMarks(item.dataset).includes('Blocked');
  syncNewAnswer(item);
  const sortValues=JSON.parse(item.dataset.sortValues);
  sortValues[5]=(visibleReply?.[0] ?? primary ?? hiddenStateMark ?? value).toLowerCase();

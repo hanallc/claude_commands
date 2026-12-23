@@ -2401,8 +2401,13 @@ The state pill returns when the item has neither mark.
 A work item with the Needs me mark shows **You:** and its sentence below the pills.
 The sentence is the record field `needs_me_sentence`: one line that says the one thing nate does.
 The open item shows the same **You:** sentence as its first section, in a box with the Needs me color (`list_page.needs_me_html`).
-A Blocked row shows **Waits for item N** below the mark in the Blocked color.
-Two dependencies show as **items N and M**.
+With the new model, a New or Queued row shows open After links in muted text below the state.
+The line says **After item 531** or **After items 371 and 372**. Tasks use the same words.
+An open item with Blocked also shows this line. A Working item without Blocked hides it.
+An After link alone leaves the Queued pill visible.
+The row and Sequence use the counted state of each Plan. They omit the link when the Plan reaches Delivered or Closed.
+With the old model, the line for an After link says **Waits for item N** under Blocked.
+For other conditions, both models show **Waits for item N** in the Blocked color.
 With a start delay the line is **Starts 2 days after item N is complete** (List 1126).
 A row that the After clock scheduled shows **Starts** and its time, then **2 days after item N** (`list_page.delay_note_html`).
 The title line shows the next step once. Its links open in a new tab and keep the row open or closed.
@@ -3031,7 +3036,7 @@ The control and the other boxes' delay notes name only the items they still wait
 The delay choices are At once, 1 hour later, 1 day later, 2 days later, 1 week later, and Custom.
 Custom accepts a number in hours, days, or weeks.
 A change saves through `start-delay`.
-The row keeps the wait under its state while the item is Blocked.
+The Sequence uses the same After text and visibility rules as the row. The current box keeps its start delay control.
 
 The Links section shows other blockers and URLs.
 A full snapshot replaces the whole Sequence when its links or any box change.

@@ -213,8 +213,59 @@ class ListPageTests(ListPageFixture):
         page = self.render_card_fixture(self.root / "reviews", include_counts=False).decode()
         row = page.split(f'data-key="{MORTY.id}/{task.id}"', 1)[1].split("</tbody>", 1)[0]
         self.assertIn('data-state="Queued"', row)
-        self.assertIn(f'Waits for item {first.number}', row)
+        self.assertIn(f'<small data-list-waits>After item {first.number}</small>', row)
         self.assertNotIn('Blocked', row)
+
+    def test_after_line_in_the_row_and_sequence(self) -> None:
+        state, bug = list_records.ItemState, list_records.ItemType.BUG
+        first = self.add("Read the draft", number=371)
+        second = self.add("Check the draft", number=372)
+        both = self.add("Publish both changes", state.QUEUED, number=374, item_type=bug)
+        one = self.add("Check memory use", state.QUEUED, number=422, item_type=bug)
+        limit = self.add("Set the limit", number=531)
+        held = self.add("Get approval", state.QUEUED, item_type=bug)
+        active = self.add("Read the notes", item_type=bug)
+        new = self.add("Send the notes", state.NEW, item_type=bug)
+        delayed = self.add("Check the result", state.QUEUED, item_type=bug)
+        plan = replace(self.add("Publish the notes", state.QUEUED, item_type=bug), item_type=list_records.ItemType.PLAN)
+        member = self.add("Check the title", state.DELIVERED, item_type=bug)
+        follower = self.add("Check the release", state.QUEUED, item_type=bug, marks=frozenset({list_records.ItemMark.BLOCKED}))
+        store = list_records.item_store(MORTY.id)
+        with store.locked():
+            the_list.save_item(store, plan)
+            the_list.save_item(store, replace(member, part_of=plan.number))
+            for item, targets in ((both, (first, second)), (one, (limit,)), (held, (first,)),
+                                  (active, (first,)), (new, (first,)), (delayed, (first,)), (follower, (plan,))):
+                links = tuple(list_records.ItemDependency(target.number, the_list.AFTER_CONDITION) for target in targets)
+                the_list.save_item(store, replace(item, blocked_by=links, start_delay_hours=72 if item is delayed else 0))
+        _ = the_list.wait_after(MORTY.id, held.id, (), "Wait for approval.", source="runner")
+        for model in list_settings.Model:
+            list_settings.write_model(store.folder(), model)
+            page = list_page.render(self.root / "reviews", include_counts=False).decode()
+            current = model is list_settings.Model.NEW
+            sequence = sequence_section(self.render_sequence_detail(first))
+            for item, pill, line in (
+                (one, "Queued", "After item 531" if current else ""),
+                (both, "Queued", "After items 371 and 372" if current else ""),
+                (held, "Blocked", "After item 371" if current else "Waits for item 371"),
+                (follower, "Blocked", "" if current else f"Waits for item {plan.number}"),
+                (active, "Working", ""),
+                (new, "New", "After item 371" if current else ""),
+                (delayed, "Queued", "Starts 3 days after item 371 is complete" if current else ""),
+            ):
+                with self.subTest(model=model, item=item.number):
+                    row = page.split(f'data-key="{MORTY.id}/{item.id}"', 1)[1].split("</tr>", 1)[0]
+                    cell = row.split('data-label="State">', 1)[1].split("</td>", 1)[0]
+                    self.assertIn(f">{pill}</span>", cell)
+                    self.assertEqual(re.findall(r'<small data-list-waits>([^<]*)</small>', cell), [line] if line else [])
+                    group = sequence
+                    if item is one or item is follower:
+                        group = sequence_section(self.render_sequence_detail(limit if item is one else plan))
+                    box = group.find(f"ol/li/ol/li[@data-sequence-number='{item.number}']")
+                    assert box is not None
+                    self.assertEqual(box.findtext("div/span[@class='sequence-state']/span"), pill)
+                    self.assertEqual(box.findtext("div[@class='sequence-start']/small", ""),
+                                     "Starts 3 days after item 371 is complete" if item is delayed else line)
 
     def test_scheduled_type_filter_and_start_now(self) -> None:
         root = self.root / "reviews"
