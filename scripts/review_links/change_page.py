@@ -5146,8 +5146,19 @@ def _forward_reply(machine: str, key: str, words: str, token: str) -> int:
     return result.returncode
 
 
-@admitted
 def main(arguments: list[str]) -> int:
+    """Run on natedev. A New item that the Mac sent keeps its reply there, and the console link needs no record."""
+    if arguments[:1] == ["answer-question"]:
+        parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        _ = parser.add_argument("--item", default="")
+        options, _ = parser.parse_known_args(arguments[1:])
+        if cast(str, options.item).startswith(new_item_dialog.KEY_PREFIX):
+            return _local_main(arguments)
+    return staff.record_command(__file__, arguments, _local_main) if arguments else _local_main(arguments)
+
+
+@admitted
+def _local_main(arguments: list[str]) -> int:
     if arguments and arguments[0] == "answer-question":
         parser = argparse.ArgumentParser(description="Answer an Ask question action on a Review item.")
         _ = parser.add_argument("--item", default="")

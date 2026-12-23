@@ -507,7 +507,9 @@ class QuestionIdentityTests(RegistrationFixture):
 
     @legacy_question_store()
     def test_record_commands_use_natedev_on_mac(self) -> None:
+        from scripts.direct import plan_tool
         from scripts.production import the_list
+        from scripts.review_links import change_page
 
         title = "/Users/nate/My project"
         self.file_question()
@@ -526,24 +528,39 @@ echo detail >&2
 exit 7
 """)
         fake.chmod(0o700)
-        env = {**self.env, "ZONE_SSH": str(fake), "CALLS": str(calls), "CODEX_THREAD_ID": "mac-thread"}
+        env = {**self.env, "ZONE_SSH": str(fake), "CALLS": str(calls), "HOME": str(self.root),
+               "CODEX_THREAD_ID": "mac-thread", "CLAUDE_CODE_SESSION_ID": ""}
         answer = ["answer", "--production", "example", "--item", title]
-        remote_answer = """answer --production example --item "$HOME"/'My project'"""
+        remote_answer = f"answer --production example --item '{title}'"
+        state = self.root / "My state"
+        state.touch()
         words = "Use /Users/nate/My project"
-        for module, command_main, arguments, expected, offline in (
-            (registration, registration.main, answer, remote_answer, False),
+        codex, claude = env, {**env, "CODEX_THREAD_ID": "", "CLAUDE_CODE_SESSION_ID": "mac-thread"}
+        for module, command_main, arguments, expected, caller, offline in (
+            (registration, registration.main, answer, remote_answer, codex, False),
+            (registration, registration.main, ["questions", "--production", "example", "--state", str(state)],
+             f"questions --production example --state '{state}'", codex, False),
+            (plan_tool, lambda: plan_tool.main(sys.argv[1:]), ["save", f"--plan={state}", "--item", "L1"],
+             f"save '--plan={state}' --item L1", claude, False),
+            (change_page, lambda: change_page.main(sys.argv[1:]), ["answer-question", "--item", "question/a/b", "--text", words],
+             f"answer-question --item question/a/b --text '{words}'", claude, False),
             (the_list, the_list.main, ["answer", "L1", "--question", "Q1", "--text", words],
-             f"answer L1 --question Q1 --text '{words}'", False),
-            (registration, registration.main, answer, remote_answer, True),
+             f"answer L1 --question Q1 --text '{words}'", claude, False),
+            (registration, registration.main, answer, remote_answer, codex, True),
         ):
             with self.subTest(arguments=arguments, offline=offline), mock.patch.object(staff, "is_owner", return_value=False):
-                result = invoke_cli(module, command_main, arguments, {**env, "OFFLINE": "yes" if offline else "no"},
+                result = invoke_cli(module, command_main, arguments, {**caller, "OFFLINE": "yes" if offline else "no"},
                                     self.checkout, production_state=True)
                 self.assertEqual(record.path.read_bytes(), before)
                 self.assertEqual((result.returncode, result.stdout, result.stderr),
-                                 (255, "", "natedev unavailable\n") if offline else (7, "received\n", "detail\n"))
-                command = ('CODEX_THREAD_ID= CLAUDE_CODE_SESSION_ID=mac-thread "$HOME/.claude/scripts/lib/py" '
-                           f'"$HOME/.claude/scripts/production/{Path(str(module.__file__)).name}" {expected}')
+                                 (255, "", "natedev unavailable\n") if offline else (7, "received\n", "detail\n" + (
+                                     "natedev cannot read a file of the Mac. Copy the file to natedev and use its path there.\n"
+                                     if str(state) in expected else "")))
+                names = "CODEX_THREAD_ID=mac-thread CLAUDE_CODE_SESSION_ID=''" if caller is codex else (
+                    "CODEX_THREAD_ID='' CLAUDE_CODE_SESSION_ID=mac-thread")
+                script = Path(str(module.__file__))
+                command = (f'cd / && {names} "$HOME/.claude/scripts/lib/py" '
+                           + f'"$HOME/.claude/scripts/{script.parent.name}/{script.name}" {expected}')
                 self.assertEqual(calls.read_text().splitlines(), ["-o", "BatchMode=yes", "natedev", command])
                 calls.unlink()
         with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(remote, "other_machine", return_value="natedev"):

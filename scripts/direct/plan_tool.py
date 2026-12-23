@@ -119,6 +119,12 @@ class _Arguments(argparse.Namespace):
 
 
 def main(argv: list[str]) -> int:
+    """Save a linked document on natedev, because its List item is there."""
+    linked = argv[:1] == ["save"] and any(argument.partition("=")[0] == "--item" for argument in argv)
+    return staff.record_command(__file__, argv, _local_main) if linked else _local_main(argv)
+
+
+def _local_main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     _ = commands.add_parser("format", help="print the format of the new plans of this session")

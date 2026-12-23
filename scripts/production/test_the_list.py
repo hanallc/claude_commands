@@ -3069,7 +3069,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             self.assertEqual(self.command("confirm", "--id", item.id, "--run", run_key),
                              (0, f"confirmed {item.id}\n", ""))
             args = cast(tuple[str, ...], ssh.call_args.args)
-            self.assertEqual(shlex.split(args[0]), ["CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={MORTY.current_session}",
+            self.assertEqual(shlex.split(args[0]), ["cd", "/", "&&", "CODEX_THREAD_ID=", f"CLAUDE_CODE_SESSION_ID={MORTY.current_session}",
                              "$HOME/.claude/scripts/lib/py", "$HOME/.claude/scripts/production/the_list.py",
                              "confirm", "--id", item.id, "--run", run_key])
             ssh.assert_called_once_with(args[0], ssh_program=os.environ.get("ZONE_SSH") or "ssh", host="natedev",

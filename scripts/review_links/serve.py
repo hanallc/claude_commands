@@ -2053,21 +2053,20 @@ def with_saved_link(content: bytes, target: str) -> bytes:
     return script + content
 
 
-def record_address(root: Path, route: SplitResult) -> bool:
+def record_address(route: SplitResult) -> bool:
     path = route.path
     if path in ("/console", "/console/"):
         page = parse_qs(route.query).get("page", [""])[0]
-        return page in ("", "studio", "list", "for-you", "delivered") or page in old_addresses.PAGES
+        return page in ("", "studio", "list", "for-you", "delivered", "images") or page in old_addresses.PAGES
     if path == "/console/for-you.json":
         return route.query != "view=badges"
-    browser = re.fullmatch(change_browser.FOLDER + "/" + re.escape(change_page.PAGE_NAME), path)
-    if browser and browser[1] != change_page.CONSOLE_FOLDER:
-        return not (root / browser[1] / change_page.MANIFEST).exists()
-    return (path in LIST_ACTION_PATHS or path in CARD_SAVE_PATHS or path in NEW_ITEM_PATHS
+    return (re.fullmatch(change_browser.FOLDER + "/" + re.escape(change_page.PAGE_NAME), path) is not None
+            or path in LIST_ACTION_PATHS or path in CARD_SAVE_PATHS or path in NEW_ITEM_PATHS
             or path in ATTACHMENT_PATHS or path in old_addresses.PAGES.values()
             or old_addresses.navigation(path, route.query)
-            or path.startswith((send_hold.HOLD_PATH + "/", LEGACY_DELIVERED_ITEM_PATH, studio_page.AVATAR_PATH + "/"))
-            or path in (CONSOLE_NEWS_PATH, pasted_image.PATH, LEGACY_DELIVERED_PATH, review_page.SAVE_FAILURE_PATH,
+            or path.startswith((send_hold.HOLD_PATH + "/", LEGACY_DELIVERED_ITEM_PATH, studio_page.AVATAR_PATH + "/",
+                                f"/{image_store.IMAGES_FOLDER}/", f"/{image_store.CHANGE_FOLDER}/"))
+            or path in (images.PAGE_PATH, CONSOLE_NEWS_PATH, pasted_image.PATH, LEGACY_DELIVERED_PATH, review_page.SAVE_FAILURE_PATH,
                         review_page.DELIVERY_RETRY_PATH, page_frame.PAGE_SAVE_REPORT_PATH, go_ledger.GO_PATH,
                         go_ledger.GO_NO_PATH, go_ledger.GO_CHECK_PATH, for_you_page.PAGE_PATH, for_you_page.CLEAR_PATH))
 
@@ -2087,6 +2086,12 @@ def owner_tokens(timeout: float) -> tuple[str, str]:
         raise ValueError("Cannot read the form tokens from natedev.")
     page, browser = result.stdout.decode().split()
     return page, browser
+
+
+def token_refused(status: int, body: bytes) -> bool:
+    return (status == 403 and (b"stale_token" in body or b"token expired" in body
+                               or b"The capture preview is not authorized." in body)
+            or status == 400 and b"token does not match this page" in body)
 
 
 type Headers = list[tuple[str, str]]
@@ -2215,10 +2220,7 @@ class RecordForwarder:
             finally:
                 connection.close()
             # Only a definite token refusal permits another send.
-            stale = (response.status == 403 and (b"stale_token" in result or b"token expired" in result
-                                                 or b"The capture preview is not authorized." in result)
-                     or response.status == 400 and b"token does not match this page" in result)
-            if not refreshed and (translated or data != body) and stale:
+            if not refreshed and (translated or data != body) and token_refused(response.status, result):
                 refreshed = True
                 with self.lock:
                     self.cached = ("", "")
@@ -2255,7 +2257,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
     def forward_record(self, route: SplitResult) -> bool:
         server = cast(ReviewLinksServer, self.server)
         forward = server.forward
-        if forward is None or not record_address(server.root, route):
+        if forward is None or not record_address(route):
             return False
         hold = route.path.startswith(send_hold.HOLD_PATH + "/")
         if hold:
@@ -2291,8 +2293,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             status, headers, result = forward.send(self.command, route, list(self.headers.items()), body,
                                                    document=not post and self.may_open_document())
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
-            reason = "No answer from natedev. Keep your words and try again."
-            self.json_response(502, {"reason": reason, "error": reason})
+            reason = "No answer from natedev. Your words stay on this page."
+            self.json_response(503, {"reason": reason, "error": reason})
             return True
         self.send_response_only(status)
         for name, value in headers:
@@ -7492,28 +7494,52 @@ class MacSendHolds(StudioSendHolds):
     def __init__(self, forward: RecordForwarder, replay: send_hold.Replay, attempts: ReviewSaveAttempts,
                  tracked_paths: frozenset[str]) -> None:
         self.forward: RecordForwarder = forward
+        self._reported: set[str] = set()
         super().__init__(forward.root / send_hold.HOLD_FOLDER, replay, attempts=attempts, tracked_paths=tracked_paths)
 
     @override
     def _send(self, hold_id: str) -> bool:
         saved = self._active[hold_id]
         route = urlsplit(saved["path"])
-        if not record_address(self.forward.root, route):
+        if not record_address(route):
             return super()._send(hold_id)
+        if saved["state"] == "pending":
+            # natedev can save the press before its answer is lost. Undo must not succeed then.
+            applying: send_hold.PendingFile = {**saved, "state": "applying", "request_id": hold_id}
+            try:
+                self._write(hold_id, applying)
+            except OSError as error:
+                return self._keep(hold_id, f"The press file cannot be written: {error}.")
+            with self._lock:
+                self._active[hold_id] = applying
         headers = [*saved["headers"].items(), (send_hold.REQUEST_HEADER, hold_id)]
         try:
             status, received, body = self.forward.send("POST", route, headers, base64.b64decode(saved["body"]))
         except (OSError, ValueError, subprocess.SubprocessError, http.client.HTTPException, conf.Unusable):
-            raise OSError("No answer from natedev. The Mac kept the press.") from None
+            return self._keep(hold_id, "No answer from natedev.")
         fields = {name.lower(): value for name, value in received}
         result = send_hold.HeldResponse(status, fields.get("content-type", ""), body, fields.get("location", ""))
-        if result.needs_retry() or status >= 400:
-            print(f"review-links: The Mac kept one stored press. natedev returned HTTP {status}.", file=sys.stderr)
+        # natedev can hold the press. The same ID then reads its final result.
+        if result.needs_retry() or fields.get("x-send-hold") == "held" or token_refused(status, body):
+            return self._keep(hold_id, f"natedev returned HTTP {status}.")
+        self._reported.discard(hold_id)
+        if status >= 400:
+            # The file stays. The next start of the server sends it again.
+            print(f"review-links: natedev refused a stored press with HTTP {status}. The Mac kept it.", file=sys.stderr)
             with self._lock:
-                self._retrying.add(hold_id)
+                self._failed[hold_id] = result
             return False
         self._record_replay(hold_id, result)
         return True
+
+    def _keep(self, hold_id: str, reason: str) -> bool:
+        """Send the press again after the usual interval. Report its first failure only."""
+        if hold_id not in self._reported:
+            self._reported.add(hold_id)
+            print(f"review-links: The Mac kept a stored press. {reason}", file=sys.stderr)
+        with self._lock:
+            self._retrying.add(hold_id)
+        return False
 
 
 class FixtureSendHolds(StudioSendHolds):
@@ -8589,7 +8615,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
                     target=self.refusal_index.maintain, kwargs={"stopping": self._stopping.is_set},
                     name="Refusal answer index repair", daemon=True)
                 self.refusal_index_recovery.start()
-            if self.image_answer_recovery is None or not self.image_answer_recovery.is_alive():
+            if self.forward is None and (self.image_answer_recovery is None or not self.image_answer_recovery.is_alive()):
                 self.image_answer_recovery = self.recovery_thread("Image answer recovery", partial(
                     images.recover_answers, self.root, self.image_answer_retries, self.image_answer_maintenance,
                     stopping=self._stopping.is_set))

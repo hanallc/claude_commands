@@ -1863,7 +1863,7 @@ def record_command(script: str, argv: list[str], local: Callable[[list[str]], in
         return local(argv)
     from scripts.lib import main_publish
     path = Path(script)
-    return main_publish.forward(f"{path.parent.name}/{path.name}", argv, caller=caller_identity(),
+    return main_publish.forward(f"{path.parent.name}/{path.name}", argv, record=True,
                                 label=path.stem, ssh_program=os.environ.get("ZONE_SSH") or "ssh")
 
 

@@ -32,7 +32,7 @@ from functools import partial
 from http.client import HTTPConnection
 from io import StringIO
 from pathlib import Path
-from unittest.mock import ANY, Mock, call, patch
+from unittest.mock import ANY, DEFAULT, Mock, call, patch  # pyright: ignore[reportAny]
 from typing import Literal, cast, override
 from urllib.parse import parse_qsl, urlencode
 from uuid import uuid4
@@ -101,7 +101,8 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
     def test_mac_record_pages(self) -> None:
         _ = self.mac_server(self.root.parent / "mac")
         navigation = {"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"}
-        for path in ("/console/", "/console?page=studio", review_page.PAGE_PATH + "?item=Q1", studio_page.PAGE_PATH):
+        for path in ("/console/", "/console?page=studio", review_page.PAGE_PATH + "?item=Q1", studio_page.PAGE_PATH,
+                     images.PAGE_PATH, "/images/a/b.png", "/abc123/changes.html"):
             with self.subTest(path=path):
                 reply = self.request(path, headers=navigation)
                 self.assertEqual((reply.status, reply.headers.get("location")),
@@ -164,6 +165,50 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{request}/undo")[0], 200)
             clear.assert_called_once()
 
+    def test_mac_stored_press_failures(self) -> None:
+        refused = (409, [("Content-Type", "application/json")], b'{"reason":"Item changed."}')
+        held = (202, [("X-Send-Hold", "held")], b'{"hold":"other","seconds":0}')
+        for name, failure, attempts, status in (("refused", refused, 1, 409), ("held", held, 3, 200),
+                                                ("lost", ConnectionResetError("Lost answer"), 3, 200)):
+            with self.subTest(name=name):
+                self.port = self.server.server_port
+                mac = self.mac_server(self.root.parent / f"mac-{name}")
+                assert mac.forward is not None
+                card = f"action/{uuid4()}"
+                body = urlencode({"token": mac.new_item_token, "card": card}).encode()
+                headers = {"Content-Type": "application/x-www-form-urlencoded", "Origin": f"http://127.0.0.1:{self.port}"}
+                holds = mac.send_holds
+                key = holds.hold(for_you_page.CLEAR_PATH, headers, body, 60)["hold"]
+                endpoint = f"{send_hold.HOLD_PATH}/{key}"
+                path = mac.root / send_hold.HOLD_FOLDER / f"{key}.json"
+                timer = holds._start_timer  # pyright: ignore[reportPrivateUsage]
+
+                def start_now(identity: str, _seconds: float) -> None:
+                    undone.append(holds.undo(identity))
+                    timer(identity, 0)
+
+                undone: list[send_hold.UndoResult] = []
+                replies = [failure, DEFAULT] if status == 409 else [failure, failure, DEFAULT]
+                with (patch.object(for_you, "clear_card") as clear, redirect_stderr(StringIO()) as errors,
+                      patch.object(holds, "_start_timer", side_effect=start_now),
+                      patch.object(mac.forward, "send", wraps=mac.forward.send, side_effect=replies) as send):
+                    self.assertTrue(holds.send_now(key))
+                    code, _, result = self.held_http("GET", endpoint)
+                    self.assertEqual((send.call_count, code), (attempts, status))
+                    self.assertEqual(set(undone), {send_hold.UndoResult.ALREADY_SENT} if attempts > 1 else set())
+                    self.assertEqual(sum(line.startswith("review-links") for line in errors.getvalue().splitlines()), 1)
+                    if status == 409:
+                        self.assertEqual(result, {"reason": "Item changed."})
+                        clear.assert_not_called()
+                        self.assertEqual(json.loads(path.read_bytes())["state"], "applying")
+                        self.assertTrue(holds.stop_when_idle(5))
+                        mac.shutdown()
+                        self.port = self.server.server_port
+                        _ = self.mac_server(mac.root)
+                        self.assertEqual(self.held_http("GET", endpoint)[0], 200)
+                    clear.assert_called_once_with(card)
+                    self.assertEqual(json.loads(path.read_bytes())["state"], "released")
+
     def test_mac_open_form_tokens(self) -> None:
         mac = self.mac_server(self.root.parent / "mac")
         path = studio_page.PAGE_PATH + "?" + list_page.DELIVERED_SEEN_QUERY
@@ -192,7 +237,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                      headers={"Content-Type": "application/json"})
             send.assert_called_once()
             receive.assert_called_once()
-        self.assertEqual(status, 502)
+        self.assertEqual(status, 503)
         self.assertIn("natedev", cast(dict[str, str], json.loads(body))["error"])
         self.assertFalse(list(mac.root.rglob("Q*.md")))
 
@@ -4477,6 +4522,7 @@ class ReviewLinksConfigTests(unittest.TestCase):
         server = serve.ReviewLinksServer.__new__(serve.ReviewLinksServer)
         server.kill_actions = cast(kill_action.KillActions, Mock(spec=kill_action.KillActions))
         server.mode = serve.ServerMode.LIVE
+        server.forward = None
         server.next_attachment_retry = 105.0
         server.next_list_projection_check = 500.0
         server.watch_disks = True

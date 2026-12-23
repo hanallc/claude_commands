@@ -423,20 +423,26 @@ def ssh(remote: str, *, ssh_program: str, host: str = "mac",
     return ssh_command.run(remote, ssh_program=ssh_program, host=host, timeout=time_limit.seconds)
 
 
-def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, caller: str = "") -> int:
-    """Run a command on natedev and return its output and exit code."""
+def forward(script: str, arguments: list[str], *, label: str, ssh_program: str, record: bool = False) -> int:
+    """Run a command on natedev and return its output and exit code. A record command carries its caller."""
     command = f'"$HOME/.claude/scripts/lib/py" "$HOME/.claude/scripts/{script}" '
-    if caller:
-        command = f'CODEX_THREAD_ID= CLAUDE_CODE_SESSION_ID={shlex.quote(caller)} ' + command
-    command += " ".join(remote_path(PurePosixPath("~", match[1])) if (match := re.fullmatch(r"/Users/[^/]+/(.*)", arg))
-                        else shlex.quote(arg) for arg in arguments)
+    if record:
+        # Each value stays in its own variable, because the name tells the session family.
+        command = "".join(f"{name}={shlex.quote(os.environ.get(name, ''))} "
+                          for name in ("CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")) + command
+        # A relative path must not find a file of the natedev home folder.
+        command = "cd / && " + command
+    command += shlex.join(arguments)
     limit = CommandTimeLimit(conf.read_or_repository("live_settings").whole("natedev_forward_seconds"))
     done = ssh(command, ssh_program=ssh_program, host="natedev", time_limit=limit)
     if isinstance(done, str):
-        print(f"{label}: natedev: {done}", file=sys.stderr)
+        unknown = " The result is not known. Read the record before you repeat the command." if record else ""
+        print(f"{label}: natedev: {done}{unknown}", file=sys.stderr)
         return 1
     print(done.stdout, end="")
     print(done.stderr, end="", file=sys.stderr)
+    if record and done.returncode and any(os.path.isfile(part) for arg in arguments for part in (arg, arg.partition("=")[2])):
+        print("natedev cannot read a file of the Mac. Copy the file to natedev and use its path there.", file=sys.stderr)
     return done.returncode
 
 
