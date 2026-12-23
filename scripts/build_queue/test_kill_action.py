@@ -1921,7 +1921,8 @@ with socket.socket(fileno=int(sys.argv[1])) as peer:
         invocation = "b" * 32
 
         def abandoned_submission() -> int:
-            def interrupted_cleanup(_folder: Path, _worker: cloud_gate.GateWorker) -> bool:
+            def interrupted_cleanup(_folder: Path, _worker: cloud_gate.GateWorker, *, on_empty: Callable[[int], None]) -> bool:
+                del on_empty
                 os._exit(73)
 
             def client(command: Sequence[str]) -> int:
