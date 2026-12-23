@@ -889,7 +889,7 @@ unittest.TextTestRunner().run(Example("test_long"))
                   mock.patch.object(runtime_test_proof, "process_cgroup", return_value=cgroup),
                   mock.patch.object(startup, "_start_transient_unit") as start,
                   mock.patch.object(subprocess, "run"),
-                      mock.patch("select.select", return_value=([], [], [])),
+                  mock.patch("select.select", return_value=([], [], [])),
                   mock.patch.object(startup, "_settle_direct_test_scope", return_value=False),
                   mock.patch.object(os, "dup", return_value=12),
                   mock.patch.object(os, "close"),
