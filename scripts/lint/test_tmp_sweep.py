@@ -2559,6 +2559,20 @@ class EndedScratchTests(RunDataCase):
             self.assertEqual(tmp_sweep.remove_run_data(entry, self.now, "/proc", roots), "")
         self.assertFalse(folder.exists())
 
+    def test_borrowed_git_objects_keep_the_folder(self) -> None:
+        folder = self.project / ENDED_SESSION
+        _ = write(folder / "store/objects/aa/object")
+        entry = self.approved_scratch(folder)
+        session = self.tmp.parent / "borrower-session"
+        borrower = session / "unit/clone"
+        _ = write(borrower / ".git/objects/info/alternates", f"{folder / 'store/objects'}\n")
+        roots = self.roots()
+        with (mock.patch.dict(os.environ, {"SESSION_TEMP_ROOT": str(session)}),
+              mock.patch.object(tmp_sweep, "default_roots", return_value=roots)):
+            reason = tmp_sweep.remove_run_data(entry, self.now, str(self.proc), roots)
+        self.assertEqual(reason, f"borrowed: {borrower} still uses its git objects")
+        self.assertTrue(folder.is_dir())
+
     def test_session_starts_at_rename(self) -> None:
         payload = write(self.project / ENDED_SESSION / "trace", "needed")
         entry = self.approved_scratch(payload.parent)
