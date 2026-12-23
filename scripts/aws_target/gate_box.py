@@ -1391,6 +1391,18 @@ log_push_pid=$!
 '''
 
 
+# A new disk loads each block from its snapshot at the first read. Firefox reads its files one small part at a
+# time, so its first start can wait more than 30 s. Read them in parallel before the first test starts it.
+BROWSER_READ = '''read_browser() {
+    folder=$(dirname "$(readlink -f "$1")")/../lib/firefox
+    for name in libxul.so omni.ja browser/omni.ja; do
+        seq 0 8 "$(($(stat -Lc %s "$folder/$name") / 1048576))" | sed "s|$| $folder/$name|"
+    done | xargs -P 16 -L 1 sh -c 'dd if="$1" of=/dev/null bs=1M count=8 skip="$0" status=none'
+    printf '%s stage=browser files read\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
+}
+if browser=$(command -v firefox); then read_browser "$browser" & fi
+'''
+
 BWRAP_UNAVAILABLE_STAGE = 'bwrap unavailable: bwrap or unprivileged user namespaces do not work for gate-trial'
 
 
@@ -1507,7 +1519,7 @@ fi
     session = '''set +x +v
 umask 022
 ''' + SHELL_CURL + '''printf '%s stage=tools ready\\n' "$(date --utc '+%Y-%m-%dT%H:%M:%SZ')"
-''' + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
+''' + BROWSER_READ + f'''flock -x "$box_dir/upload.lock" python3 -I -c {shlex.quote(cpu_work)} ||
     printf '%s\\n' {cpu_work_unavailable} >> "$box_dir/boot.log" || :
 ''' + box_metadata_log() + downloads
     profile_tools = '''cp -af /etc/gate-tools/profile/bin/. "$box_dir/tool-profile/"
