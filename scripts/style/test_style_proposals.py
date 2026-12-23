@@ -147,7 +147,8 @@ class StyleProposalsTests(unittest.TestCase):
             if results:
                 for path, content in initial.items():
                     _ = path.write_bytes(content)
-            with self._ticket_path(source):
+            # The fixture shifts numeric settings. The verified reader uses protocol 1.
+            with self._ticket_path(source), mock.patch.object(style_config, "reader_protocol", return_value=1):
                 code, preview = self.follow("--dry-run")
                 self.assertEqual(code, 0, preview)
                 self.assertEqual({path: path.read_bytes() for path in initial}, initial)
