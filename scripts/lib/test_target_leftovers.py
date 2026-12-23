@@ -219,11 +219,11 @@ class OldUnitTests(unittest.TestCase):
     def test_a_host_unit_of_a_target_build_is_a_present_dependency(self) -> None:
         host = self.member("build/serde_derive/00000000000000aa", 900)
         write_fingerprint(host, 10)
-        cross = "../aarch64-apple-darwin/debug"
+        cross = "../aarch64-apple-darwin/debug/build"
         _ = touch(self.profile.parent / "aarch64-apple-darwin/debug/.cargo-lock", 100)
-        old = self.member(f"{cross}/build/log/0123456789abcdef", 1000)
+        old = self.member(f"{cross}/log/0123456789abcdef", 1000)
         write_fingerprint(old, 1, (10,))
-        _ = self.member(f"{cross}/build/log/fedcba9876543210", 2000)
+        _ = self.member(f"{cross}/log/fedcba9876543210", 2000)
         self.assert_units_stay(self.profile.parent / "aarch64-apple-darwin/debug/build/log/0123456789abcdef")
 
     def test_a_unit_stays_without_a_record_or_with_one_whole_record(self) -> None:
