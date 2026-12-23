@@ -80,7 +80,7 @@ def select_step(directory: Path, selector: str
             machine = next((host.alias for host in machines.workstations() if host.platform == "linux"), "Linux")
         except conf.Unusable:
             machine = "Linux"
-        return admission_protocol.Refused(f"the step waits for the {machine} safety floor and has no place to bump")
+        return admission_protocol.Refused(f"the step waits for the {machine} safety floor and has no place in line")
     for entry in ordered:
         if caller_session(entry) in matching_sessions:
             return entry

@@ -66,7 +66,7 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use, rustc_cpu
 from scripts.build_queue import scheduled_runs
 from scripts.build_queue import snapshot_codec as codec
-from scripts.build_queue import cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
+from scripts.build_queue import approved_moves, cloud_progress, limits_view, person_actions, placement, program_memory_feed, queue_snapshot
 from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
@@ -756,6 +756,7 @@ class RowQueueNotes(CallNotes):
     priority_entries: NotRequired[list[admission_records.PriorityEntry]]
     # Each line names the unit or the one run, the actor that asked, and the user's words.
     priority_lines: NotRequired[list[str]]
+    approved_move: NotRequired[ApprovedMoveNote]
     ci_label: NotRequired[str]
     runs_on: NotRequired[str]
     # The AWS region of a run on an AWS machine, as the box reported it.
@@ -2555,10 +2556,12 @@ class HeldPlaceRow(TypedDict):
     # The Verify and Step cells of the kept run, in the form of a run row.
     verify: str
     step: str
+    approved_move: NotRequired[ApprovedMoveNote]
 
 
 def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: StepNames,
-                   move: admission_records.QueueMoveMember | None = None) -> HeldPlaceRow:
+                   move: admission_records.QueueMoveMember | None = None,
+                   approved: ApprovedMoveNote | None = None) -> HeldPlaceRow:
     """Show the kept place and its times in the user's zone."""
     unit = public_queue_text(place.unit)
     match_rule = ("same repository and test family" if admission_records.place_kind(place.job) == "test"
@@ -2577,6 +2580,8 @@ def held_place_row(place: admission_records.HeldPlace, zone: tzinfo, names: Step
         "kept_until": targets.clock(datetime.fromtimestamp(place.ends_at, UTC), zone)}
     if move is not None:
         row["move"] = move
+    if approved is not None:
+        row["approved_move"] = approved
     return row
 
 
@@ -2775,6 +2780,22 @@ class BumpNotice(TypedDict):
     detail: str
 
 
+class MoveNotice(TypedDict):
+    """A saved move record that waits for the queue, or the reason the queue refused it."""
+    unit: str
+    detail: str
+
+
+class ApprovedMoveNote(TypedDict):
+    """The approved move of the exact waiting run or kept place (List 408)."""
+    from_place: int
+    to_place: int
+    at: str
+    by: str
+    words: str
+    grant: bool
+
+
 class OutsideQueueProcess(TypedDict):
     kill_ref: NotRequired[str]
     pid: int
@@ -2826,6 +2847,7 @@ class MemoryPage(TypedDict):
     priority_text: str
     queued_priority_units: list[str]
     bump_notices: list[BumpNotice]
+    move_notices: list[MoveNotice]
     unmatched_priority_text: str
     unmatched_priority_entries: list[admission_records.PriorityEntry]
     unmatched_priority_lines: list[str]
@@ -5411,6 +5433,51 @@ def move_progress(directory: Path) -> person_actions.BumpProgress:
         return person_actions.BumpProgress()
 
 
+def action_name(action: approved_moves.MoveRun | approved_moves.GrantMoves | approved_moves.RevokeGrant) -> str:
+    return ("Move" if isinstance(action, approved_moves.MoveRun)
+            else "Grant" if isinstance(action, approved_moves.GrantMoves) else "End of a grant")
+
+
+def move_notices(directory: Path, zone: tzinfo, progress: approved_moves.MoveProgress) -> list[MoveNotice]:
+    try:
+        status = approved_moves.action_status(directory, progress)
+    except (OSError, ValueError, TypeError) as error:
+        print(f"builds: cannot read move records: {error}", file=sys.stderr)
+        return []
+    notices: list[MoveNotice] = []
+    for entry in status:
+        if isinstance(entry, approved_moves.ActionNotApplied):
+            detail = f"Not applied: {entry.reason}"
+        else:
+            saved = datetime.fromtimestamp(entry.written_at, zone).strftime("%H:%M %Z")
+            detail = f"{action_name(entry.action)} saved at {saved}, waiting for the queue"
+        notices.append({"unit": entry.unit, "detail": detail})
+    return notices
+
+
+def approved_progress(directory: Path) -> approved_moves.MoveProgress:
+    try:
+        return approved_moves.move_progress(directory)
+    except (OSError, ValueError, TypeError) as error:
+        print(f"builds: cannot read applied moves: {error}", file=sys.stderr)
+        return approved_moves.MoveProgress()
+
+
+def approved_move_notes(progress: approved_moves.MoveProgress, zone: tzinfo, members: staff.StaffSnapshot
+                        ) -> dict[str, ApprovedMoveNote]:
+    """Name, for each moved run or kept place, who moved it and nate's words for the move."""
+    notes: dict[str, ApprovedMoveNote] = {}
+    for key, move in progress.moves.items():
+        reference = move.agent or move.actor
+        member = members.by_member_reference(reference) if reference else None
+        by = (member.name if member is not None
+              else "nate in a plain shell" if move.actor == admission_records.PLAIN_SHELL_ACTOR else move.actor)
+        notes[key] = {"from_place": move.from_place, "to_place": move.to_place,
+                      "at": datetime.fromtimestamp(move.at, zone).strftime("%H:%M %Z"), "by": by, "words": move.words,
+                      "grant": isinstance(move.approval, approved_moves.GrantApproval)}
+    return notes
+
+
 @target_config.command_configuration()
 def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.UseConfiguredValue.CURRENT,
             report_version: str = "", holders: TokenHolders | TokenHoldersUnknown = NO_TOKEN_DUMP_YET,
@@ -5455,6 +5522,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
     members = FeedStaff(staff_display.members)
     zone = user_zone()
     bump_progress = move_progress(admission)
+    applied_moves = approved_progress(admission)
+    move_notes = approved_move_notes(applied_moves, zone, staff_display.members)
     routes = target_availability.MacRoutes(snapshots, labels, zone)
     if isinstance(snapshots, target_availability.SnapshotsUnreadable):
         mac_routes_by_target = {MAC_TARGET: routes}
@@ -6067,6 +6136,8 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
             waiters[place]["job_start"] = job_start_text(waiter.ci_job_start, explanation.now, zone)
         if member is not None:
             waiters[place]["move"] = member
+            if (note := move_notes.get(member.row_id)) is not None:
+                waiters[place]["approved_move"] = note
     for place, wait_row in waiters.items():
         step = parsed.view.waiting[place - 1]
         if numbered_places.get((step.pid, step.since), 0) in wait_reason_places:
@@ -6337,11 +6408,13 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                  "swap_in_window_bytes": captured.returning_swap, "window_seconds": host.swap_in_window_seconds},
         "build_reserve": build_reserve_basis(captured, explanation.policy.build_reserve_share_percent),
         "walk": work_rows, "waiters": waiting_rows, "swap_by": swap.rows, "psi": pressure_values,
-        "held_places": [held_place_row(place, zone, names, kept_members.get(admission_records.kept_id(place)))
+        "held_places": [held_place_row(place, zone, names, kept_members.get(admission_records.kept_id(place)),
+                                       move_notes.get(admission_records.kept_id(place)))
                         for place in held_places],
         "priority_text": head_facts.priority_text(explanation.priority),
         "queued_priority_units": queued_priority_units,
         "bump_notices": bump_notices(admission, zone, bump_progress),
+        "move_notices": move_notices(admission, zone, applied_moves),
         "unmatched_priority_text": unmatched_priority_text,
         "unmatched_priority_entries": unmatched_priority_entries,
         "unmatched_priority_lines": unmatched_priority_lines,

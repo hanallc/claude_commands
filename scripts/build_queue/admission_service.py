@@ -79,7 +79,7 @@ from scripts.build_queue import progress_profile as progress
 from scripts.build_queue import remote_use
 from scripts.build_queue import memory_trace
 from scripts.build_queue import cloud_progress
-from scripts.build_queue import person_actions, queue_snapshot
+from scripts.build_queue import approved_moves, person_actions, queue_snapshot
 from scripts.build_targets import target_config
 from scripts.build_targets.execution_transport import BoxTransport, ExecutionTransport, HanaGpuNextestTransport, is_box_target
 from scripts.build_queue.admission_records import AdmissionWaitSnapshot, WaitHolder, reason_phrase
@@ -3591,6 +3591,7 @@ class AdmissionServer:
         self.pending_configuration: gate.UsableAdmissionConfiguration | gate.UnusableAdmissionConfiguration | NoPass = NoPass()
         self.priority: records.QueuePriority | records.NoQueuePriority = records.NO_QUEUE_PRIORITY
         self.bumps: person_actions.BumpProgress = person_actions.BumpProgress()
+        self.moves: approved_moves.MoveProgress = approved_moves.MoveProgress()
         self.pending_priority: PendingPriorityRoster | NoPendingPriorityRoster = NoPendingPriorityRoster()
         self.queue_changes: deque[OrderedQueueChange] = deque()
         self.priority_history: PriorityHistoryReadable | PriorityHistoryUnreadable = PriorityHistoryReadable()
@@ -3730,6 +3731,7 @@ class AdmissionServer:
             self.placement_replacements = ReplayLedger(state.placement_replacements)
             self.spacing, self.priority = state.spacing, state.priority
             self.bumps = state.bumps
+            self.moves = state.moves
             self.build_history_generation = state.build_history_generation
             self.run_places = state.run_places
             self.slots.update((key, slot) for key, slot in state.planned_slots.items() if self._run_alive(slot.run))
@@ -3957,7 +3959,7 @@ class AdmissionServer:
             self.build_history_generation, self.run_places, self.caller_versions,
             (*self.lifecycle_outbox, *(job.entry for job in self.source_alert_jobs)),
             self.placement_requests, self.assignments, self.current_assignments, self.pending_cloud_groups,
-            queue_pins=self.queue_pins, bumps=self.bumps, verify_run_slots=self.verify_run_slots,
+            queue_pins=self.queue_pins, bumps=self.bumps, moves=self.moves, verify_run_slots=self.verify_run_slots,
             held_places=self.held_places, placement_replacements=self.placement_replacements,
             mac_outages=self.mac_outages, pending_guest_cleanup_actions=tuple(sorted(self.pending_guest_cleanup_actions)),
             remote_verify_slots=self.remote_verify_slots,
@@ -5659,6 +5661,7 @@ class AdmissionServer:
               ) -> gate.PassResult | gate.UnusableAdmissionConfiguration:
         self.last_pass_started = self.clock.monotonic()
         self._apply_bumps()
+        self._apply_moves()
         self._prune_runs()
         self._prune_verify_run_slots()
         self.configuration = configuration
@@ -12374,6 +12377,114 @@ done
             self.persist()
             if not self._settle_priority():
                 return
+
+    def _move_unit(self, step_key: str) -> str | approved_moves.ActionRefused:
+        """Return the unit of the exact waiting run or kept place of a move (List 408)."""
+        for held in self.held_places:
+            if records.kept_id(held) == step_key:
+                return held.unit
+        # The saved place keeps the same key while a live waiter reconnects.
+        for place in self.places.values():
+            if place.move_id != step_key:
+                continue
+            request = self.placement_requests.get(place.episode)
+            if (place.episode in self.reservations
+                    or not (self._placement_waiting(request) if request is not None else self._live(place.owner))):
+                break
+            identity = place.queue_identity
+            unit = identity.get("unit", "")
+            session = identity["session_id"]
+            if not unit and session:
+                unit = gate.queue_unit(unit, session, gate.priority_labels([session]))
+            return "" if unit in (OWNER_NOT_RECORDED, "—") else unit
+        return approved_moves.ActionRefused("the run left the queue")
+
+    def _numbered_move_ids(self, order: Sequence[str], step_key: str) -> list[str]:
+        """Read the ids that have a place number on the Builds page, in queue order."""
+        shown = {member.row_id for member in self.move_line.order()}
+        if step_key not in shown:
+            # After a restart no line is published yet: number each run that has not started.
+            started = {place.move_id for place in self.places.values() if place.episode in self.reservations}
+            shown = set(order) - started - self._hidden_speculative_waits() - self._scaler_fallback_waits()
+        return [row_id for row_id in order if row_id in shown]
+
+    def _move_to_place(self, step_key: str, to_place: int) -> tuple[int, int] | approved_moves.ActionRefused:
+        """Pin one run as a page drag to that place does; return its old and new place (List 408)."""
+        full_order = self._full_queue_ids()
+        if step_key not in full_order:
+            return approved_moves.ActionRefused("the run left the queue")
+        if step_key in self.lost_move_ids:
+            return approved_moves.ActionRefused("the run lost its start and keeps its place at the head")
+        numbered = self._numbered_move_ids(full_order, step_key)
+        from_place = numbered.index(step_key) + 1
+        # The page keeps the merge test runs and the other runs in two groups; a move stays in its group (List 1670).
+        group = self._move_group(full_order, step_key)
+        ahead = [row_id for row_id in numbered if row_id != step_key][:to_place - 1]
+        neighbor = next((row_id for row_id in reversed(ahead) if row_id in group), None)
+        protected = sum(member in self.lost_move_ids for member in group)
+        _, self.queue_pins = move_queue_pin(group, self.queue_pins, step_key,
+            QueueHeadAnchor() if neighbor is None else QueueRowAnchor(neighbor), protected)
+        self.pass_stale = True
+        return from_place, self._numbered_move_ids(self._full_queue_ids(), step_key).index(step_key) + 1
+
+    def _apply_action(self, entry: approved_moves.PersonAction, progress: approved_moves.MoveProgress
+                      ) -> approved_moves.MoveProgress | approved_moves.ActionRefused:
+        """Apply one saved grant, revoke or move (List 408)."""
+        action = entry.action
+        if isinstance(action, approved_moves.GrantMoves):
+            saved_grant = approved_moves.SavedGrant(action, entry.words, entry.actor, entry.written_at)
+            return replace(progress, grants={**progress.grants, entry.id: saved_grant})
+        if isinstance(action, approved_moves.RevokeGrant):
+            saved = progress.grants.get(action.grant)
+            if saved is None:
+                return approved_moves.ActionRefused(f"no grant {action.grant}")
+            if not isinstance(saved.revoked_at, approved_moves.NotRevoked):
+                return approved_moves.ActionRefused("the grant was revoked")
+            return replace(progress, grants={**progress.grants, action.grant: replace(saved, revoked_at=entry.written_at)})
+        unit = self._move_unit(action.step_key)
+        if isinstance(unit, approved_moves.ActionRefused):
+            return unit
+        grants, words = progress.grants, entry.words
+        if isinstance(action.approval, approved_moves.GrantApproval):
+            grant = action.approval.grant
+            saved = grants.get(grant)
+            if saved is None:
+                return approved_moves.ActionRefused(f"no grant {grant}")
+            if refusal := approved_moves.grant_refusal(saved, entry.agent, unit, entry.written_at):
+                return approved_moves.ActionRefused(refusal)
+            # One use of the grant is spent in the same state change that applies the move.
+            grants, words = {**grants, grant: replace(saved, used=saved.used + 1)}, saved.words
+        elif not words.strip():
+            return approved_moves.ActionRefused("the move has no words of nate")
+        places = self._move_to_place(action.step_key, action.to_place)
+        if isinstance(places, approved_moves.ActionRefused):
+            return places
+        from_place, to_place = places
+        # A new move of the same run replaces its earlier move.
+        move = approved_moves.AppliedMove(entry.id, unit, entry.actor, entry.agent, words, action.approval,
+                                          action.from_place or from_place, entry.written_at, to_place)
+        return replace(progress, moves={**progress.moves, action.step_key: move}, grants=grants)
+
+    def _apply_moves(self) -> None:
+        """End the moves of runs that left the line, then apply each new move record (List 408)."""
+        if self.moves.moves:
+            waiting = {place.move_id for place in self.places.values() if place.episode not in self.reservations}
+            waiting.update(records.kept_id(place) for place in self.held_places)
+            if not self.moves.moves.keys() <= waiting:
+                # A move ends when its run starts, cancels or exits; the same rule holds after a restart.
+                self.moves = replace(self.moves, moves={key: move for key, move in self.moves.moves.items()
+                                                       if key in waiting})
+                self.persist()
+        for offset, entry in approved_moves.pending_actions(self.state_dir, self.moves.offset):
+            progress = replace(self.moves, offset=offset)
+            result = self._apply_action(entry, progress)
+            if isinstance(result, approved_moves.ActionRefused):
+                refused = approved_moves.ActionNotApplied(entry.id, entry.unit, entry.actor, result.reason)
+                self.moves = replace(progress, refusals=(*progress.refusals, refused))
+            else:
+                self.moves = replace(result, refusals=tuple(
+                    refusal for refusal in result.refusals if refusal.actor != entry.actor))
+            self.persist()
 
     def _mutation_reply(self, key: str, reply: wire.Ok | wire.Refused | wire.QueueMoveConflict,
                         reservation: str = "") -> list[wire.Reply]:
