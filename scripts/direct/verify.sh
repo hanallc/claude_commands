@@ -34,6 +34,7 @@
 #   --run-ignored only   test: run only ignored tests, with optional filters
 #   --features <list>    check, test, doc, build: enable Cargo features
 #   --no-cache           test, lint: ignore saved results
+#   --replace <pid:start>  Take the place of a waiting run. Repeat for each run.
 #   --attached           build: stay in the foreground; never detach
 #   --linux-only         build: the output must be Linux
 #   --item LNNNN        name the List item for all steps
@@ -664,7 +665,9 @@ print(" ".join(targets))
     fi
 }
 
+# Keep queue options separate from the command that identifies the work.
 verify_item_args=()
+VERIFY_REPLACE_ARGS=()
 while (( $# )); do
     if [[ "$1" == --item ]]; then
         if [[ ! "${2:-}" =~ ^L[1-9][0-9]*$ ]]; then
@@ -672,6 +675,13 @@ while (( $# )); do
             exit 2
         fi
         export BUILDLOG_ITEM="$2" BUILDLOG_ITEM_SOURCE=SUBMITTED
+        shift 2
+    elif [[ "$1" == --replace ]]; then
+        if [[ ! "${2:-}" =~ ^0*[1-9][0-9]*:[0-9]+$ ]]; then
+            printf 'verify.sh: --replace %s is not a run id; a run id is pid:start, as the submit reply prints it\n' "${2:-}" >&2
+            exit 2
+        fi
+        VERIFY_REPLACE_ARGS+=("$1" "$2")
         shift 2
     elif [[ "$1" == --session-dir ]] || verify_option_takes_value "$1"; then
         verify_item_args+=("${@:1:2}")
@@ -889,7 +899,7 @@ pin_verify_scripts() {
     trap 'finish_verify_script_pin' EXIT
     export VERIFY_SCRIPT_PIN="$VERIFY_OWNED_PIN" VERIFY_SCRIPT_REPO="$repo" VERIFY_SCRIPT_COMMIT="$commit"
     shopt -s execfail
-    exec "$BASH" "$VERIFY_SCRIPT_PIN/scripts/direct/verify.sh" "$@" || true
+    exec "$BASH" "$VERIFY_SCRIPT_PIN/scripts/direct/verify.sh" "$@" ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"} || true
     shopt -u execfail
     unset VERIFY_SCRIPT_PIN VERIFY_SCRIPT_REPO VERIFY_SCRIPT_COMMIT
     finish_verify_script_pin
@@ -1187,6 +1197,10 @@ if [[ "${VERIFY_QUERY_ARGS[0]:-}" == final-pass ]]; then
 fi
 VERIFY_FINAL_QUERY=0
 if [[ "${VERIFY_QUERY_ARGS[0]:-}" == final && " ${VERIFY_QUERY_ARGS[*]} " == *" --saved "* ]]; then
+    if [[ -n "${VERIFY_REPLACE_ARGS[0]:-}" ]]; then
+        echo 'verify.sh: --replace needs a run. A saved result query starts no run.' >&2
+        exit 2
+    fi
     CMD=final
     parse_command_arguments "${VERIFY_QUERY_ARGS[@]:1}"
     export CLAUDE_PYTHON="${CLAUDE_PYTHON:-python3}"
@@ -1250,7 +1264,7 @@ prepare_verify_environment() {
             VERIFY_NIX_ENV_REEXEC="$VERIFY_REPO_ROOT"
         fi
         VERIFY_NIX_COMMAND=("$PY" -S "${VERIFY_NIX_SCRIPT_DIR%/*}/lib/nix_env.py"
-            exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@")
+            exec "$VERIFY_NIX_SCRIPT_DIR/${BASH_SOURCE[0]##*/}" "$@" ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"})
         if [[ -z "$VERIFY_OWNED_PIN" ]]; then exec "${VERIFY_NIX_COMMAND[@]}"; fi
 
         # Keep the owner shell until the launcher and its command have ended.
@@ -1439,7 +1453,7 @@ run_verify_verbs() {
         env -u UNIT_DETACHED_RECORD UNIT_DETACHED_RUN=1 VERIFY_PLAN_OFFSET="$plan_offset" VERIFY_PLAN_TOTAL="$plan_total" \
             VERIFY_PLAN_REMAINING="$plan_remaining" VERIFY_PLAN_PROGRESS="$VERIFY_PLAN_PROGRESS" \
             bash "$VERIFY_START_DIR/verify.sh" \
-            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" <&0 70>&- 71<&- &
+            ${session_args[@]+"${session_args[@]}"} "${VERIFY_STEP_WORDS[@]:offset:length}" ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"} <&0 70>&- 71<&- &
         status=0
         wait "$!" || status=$?
         VERIFY_VERB_PREVIOUS_JOB=$!
@@ -1885,7 +1899,7 @@ if [[ -z "${UNIT_DETACHED_RUN:-}" && -n "${CODEX_THREAD_ID:-}${CLAUDE_CODE_SESSI
     detach_item_args=()
     if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then detach_item_args+=(--item "$BUILDLOG_ITEM"); fi
     verify_helper "$DETACHED_RUNS_SCRIPT" start --session-call "$$" --label "verify.sh ${VERIFY_ORIGINAL_ARGS[*]-}" "${detach_item_args[@]}" -- \
-        bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} || DETACH_STATUS=$?
+        bash "$VERIFY_SELF" ${VERIFY_ORIGINAL_ARGS[@]+"${VERIFY_ORIGINAL_ARGS[@]}"} ${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"} || DETACH_STATUS=$?
     finish_verify_detach "$DETACH_STATUS"
 fi
 
@@ -3734,7 +3748,10 @@ try_mac_test() {
         [[ -z "${VERIFY_EXIT_STDERR_FD:-}" ]] || close_verify_exit_stderr
         if [[ -n "$MAC_SOURCE_ROOT" && "$runner_root" == "$MAC_SOURCE_ROOT" ]]; then
             if [[ "$runner" != /* ]]; then runner=$PWD/$runner; fi
-            cd -- "$runner_root" || exit $?
+            # Keep Cargo's start folder when the runner uses a staged checkout.
+            local prefix
+            prefix=$(git rev-parse --show-prefix) || exit $?
+            cd -- "$runner_root/$prefix" || exit $?
         fi
         if [[ "${HANA_GPU_LOCAL_LINT:-0}" == 1 && "${TOKEN_HELD:-0}" == 1 ]]; then
             export VERIFY_STEP_OWNER_SOURCE="$STEP_OWNER_PY" VERIFY_PROCESS_GROUP_LIB="$VERIFY_LIVE_SCRIPTS/lib"
@@ -4169,7 +4186,7 @@ check_routing_hold() {
 initialize_step_record() {
     local answer table line name eligibility reason settings platform extra status=0 decision_reason="no eligible SSH target"
     local eligible_names="" mac_names="" mac_disk_exclusions=""
-    local arguments=(constraints --new-step --probe-marks-file "$HOLD_WAIT_DIR/probe-marks" --kind "$CMD" --repo-root "$(git rev-parse --show-toplevel)")
+    local arguments=(constraints --new-step --probe-marks-file "$HOLD_WAIT_DIR/probe-marks" --kind "$CMD" --repo-root "$PWD")
     NATEDEV_FOLLOWUP_FILE=""
     case "$CMD" in
         check|lint)
@@ -4267,7 +4284,7 @@ needs_natedev_followup() {
     [[ "$STEP_ASSIGNED_PLATFORM" == macos && "$MAC_ONLY" == 0 && "$LOCAL_ONLY" == 0 && -z "$PINNED_TARGET" ]] || return 1
     local decision
     decision=$(verify_helper "$BUILD_TARGETS_SCRIPT" natedev-coverage --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" \
-        --settings "$STEP_ASSIGNED_SETTINGS" --repo-root "$(git rev-parse --show-toplevel)" --package "$PKG") || {
+        --settings "$STEP_ASSIGNED_SETTINGS" --repo-root "$PWD" --package "$PKG") || {
         PLACEMENT_FAILED=1
         exit 2
     }
@@ -4620,7 +4637,10 @@ apply_placement_outcome() {
 placement_failed() {
     case "$1" in
         78|"$LINT_LEFT_QUEUE_STATUS") return 0 ;;
-        2) ;;
+        2)
+            if [[ -n "${VERIFY_REPLACE_ARGS[0]:-}" ]]; then
+                build_check_record_failure 'The queue refused the replacement.'
+            fi ;;
         *) printf 'verify.sh: step placement failed with status %s before the step started; this is a tooling failure, not a result of the tree\n' "$1" >&2 ;;
     esac
     PLACEMENT_FAILED=1
@@ -4913,6 +4933,7 @@ placement_once() {
         fi
         IFS=$'\t' read -r PLACEMENT_PROVIDER STEP_ASSIGNED_TARGET STEP_ASSIGNED_HOST STEP_ASSIGNED_SLOT \
             PLACEMENT_EPISODE PLACEMENT_ATTEMPT <<< "$route"
+        VERIFY_REPLACE_ARGS=()
         local metadata
         metadata=$(verify_helper "$BUILD_TARGETS_SCRIPT" assigned-info --assignment-file "$PLACEMENT_ASSIGNMENT_FILE") || {
             status=$?
@@ -4984,6 +5005,7 @@ placement_once() {
         --kind "$CMD" --source-key "$PLACEMENT_SOURCE_KEY" --session-id "$PLACEMENT_SESSION"
         --sidecar "${BUILDLOG_PEAK:+$BUILDLOG_PEAK.cgroup}" --token "$token"
         --assignment-file "$PLACEMENT_ASSIGNMENT_FILE" --shell-state "$PLACEMENT_GRANT_FILE")
+    placement_args+=(${VERIFY_REPLACE_ARGS[@]+"${VERIFY_REPLACE_ARGS[@]}"})
     if [[ "${BUILDLOG_ITEM_SOURCE:-}" == SUBMITTED ]]; then placement_args+=(--item "$BUILDLOG_ITEM"); fi
     if [[ "${GPU_TEST_MODE:-}" == only && ( "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'cargo nextest'
             || "${PLACEMENT_COMMAND[0]:-} ${PLACEMENT_COMMAND[1]:-}" == 'env HANA_GPU_TEST_MODE=only' ) ]]; then

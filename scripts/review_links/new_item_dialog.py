@@ -17,7 +17,7 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 from enum import Enum, StrEnum
 from io import BytesIO
-from typing import Literal, cast
+from typing import ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
 from scripts.review_links.console_paths import console_place_url
@@ -97,9 +97,9 @@ def read_new_item_limits() -> NewItemLimits:
     return _new_item_limits(limit, settings.whole_upper_bound)
 
 
-def read_saved_item_limits() -> NewItemLimits:
+def read_saved_item_limits(settings: conf.ConfigRead | None = None) -> NewItemLimits:
     """Read the effective upper bounds for checks against a saved item."""
-    upper_bound = conf.read("review_links").whole_upper_bound
+    upper_bound = (settings or conf.read("review_links")).whole_upper_bound
     return _new_item_limits(upper_bound, upper_bound)
 
 
@@ -644,7 +644,20 @@ class ReviewSubmission:
 type SubmissionOrigin = ReviewSubmission | NoReviewSubmission
 
 KEY_PREFIX = "submission/"
-NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: "Q", SubmissionKind.PROPOSAL: "P",
+
+
+class QuestionId(str):
+    """A question keeps its original Q number or its List number."""
+
+    prefix: ClassVar[str] = "[QL]"
+    pattern: ClassVar[str] = prefix + r"[1-9][0-9]*"
+
+    @classmethod
+    def parse(cls, value: object) -> QuestionId | None:
+        return cls(value) if isinstance(value, str) and re.fullmatch(cls.pattern, value) else None
+
+
+NATIVE_ID_PREFIX = {SubmissionKind.QUESTION: QuestionId.prefix, SubmissionKind.PROPOSAL: "P",
                     SubmissionKind.INVESTIGATION: "I", SubmissionKind.BUG: "I"}
 
 
@@ -3530,7 +3543,7 @@ function bindDraft(dialog, fresh = false) {
     if (submittedDraft) await storeSubmittedDraft({...submittedDraft, holdRequestId: heldFetch.newId()});
     result = await sendItem();
    }
-   const expectedId = item.kind === 'scheduled' ? /^L[1-9][0-9]*$/ : /^[QPI][1-9][0-9]*$/;
+   const expectedId = item.kind === 'scheduled' ? /^L[1-9][0-9]*$/ : /^[LQPI][1-9][0-9]*$/;
    if (typeof result.id !== 'string' || !expectedId.test(result.id)) {
     throw new Error('The server did not return a saved item ID.');
    }

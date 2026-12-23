@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import json
+import signal
+import subprocess
+import sys
+import threading
 import unittest
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
 
-from scripts.production import list_records, the_list, update_registration
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
+from scripts.production import list_records, queue_order, the_list, update_registration
 from scripts.review_links import (
     change_page, go_ledger, image_store, images, list_page, new_item_dialog, review_actions, review_items, review_page,
-    review_submissions, save_receipts, serve, studio_page, test_images, test_review_submissions,
+    review_submissions, save_receipts, send_hold, serve, studio_page, test_images, test_review_submissions,
 )
 from scripts.review_links.list_page_test_support import ListPageFixture, MORTY, NOW, OWNER
 from scripts.review_links.save_receipts import Done, NotDone, Partly
@@ -24,7 +30,146 @@ class Stop(BaseException):
     """Stop before the next step can write."""
 
 
+def record_message(messages: Path, recipient: str, sender: str, message: str, *, key: str, recipient_key: str) -> None:
+    """Keep one message for each key and recipient, as send.py does.
+
+    The server saves "sent" after the send. A stop between them makes the next server send the same key again.
+    """
+    del recipient, sender, message
+    line = f"{key} {recipient_key}"
+    with messages.open("a+") as stream:
+        _ = stream.seek(0)
+        if line not in stream.read().splitlines():
+            print(line, file=stream)
+
+
+# The child uses the List fixture from the parent. Only the child receives SIGKILL.
+INTERRUPT_SERVER = """
+import os, signal, sys, threading, time
+from pathlib import Path
+from http.client import HTTPConnection
+from scripts.production import the_list, queue_order
+from scripts.review_links import change_page, serve, send_hold, studio_page, settings_page
+from scripts.review_links.list_page_test_support import NOW
+from scripts.review_links.test_save_receipts_after_stop import record_message
+
+root, step, request, body, second = sys.argv[1:]
+root = Path(root)
+time.time = lambda: NOW.timestamp()
+the_list.now = lambda: NOW
+settings_page.undo_seconds = lambda *args: 60
+
+def stop():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+def interrupt_after(module, name):
+    operation = getattr(module, name)
+    def interrupted(*args, **kwargs):
+        operation(*args, **kwargs)
+        stop()
+    setattr(module, name, interrupted)
+
+def send(recipient, sender, message, **kwargs):
+    if step == "message":
+        stop()
+    record_message(root / "messages", recipient, sender, message, **kwargs)
+    if step == "sent":
+        stop()
+
+change_page.send_message = send
+with serve.ReviewLinksServer(("127.0.0.1", 0), root) as server:
+    server.verified_tailscale_address = server.bound_address
+    port = server.server_port
+    (root / "port").write_text(str(port))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    holds = server.send_holds
+    if step == "stored":
+        assert holds.stop_when_idle(10)
+    def post(key, data):
+        conn = HTTPConnection("127.0.0.1", port, timeout=15)
+        headers = {"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/x-www-form-urlencoded",
+                   send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: key}
+        conn.request("POST", studio_page.PAGE_PATH, data, headers)
+        response = conn.getresponse()
+        assert response.status == 202, response.read()
+        conn.close()
+    post(request, body)
+    if step == "stored":
+        stop()
+    if step == "applying":
+        holds._replay = lambda *args: stop()
+    elif step == "list":
+        interrupt_after(the_list, "save_feedback")
+    elif step == "start":
+        interrupt_after(the_list, "start_item")
+    elif step == "move":
+        post(second, sys.stdin.read())
+        interrupt_after(queue_order, "write")
+    elif step == "result":
+        holds._record_replay = lambda *args: stop()
+    assert holds.send_now(request)
+    raise AssertionError(holds.result(request, wait=20))
+"""
+
+
 class ListStopTests(ListPageFixture):
+    def test_server_recovers_after_sigkill(self) -> None:
+        root = self.root / "reviews"
+        for step in ("stored", "applying", "list", "message", "sent", "result", "start", "move"):
+            with self.subTest(step=step):
+                item = self.add(step, list_records.ItemState.NEW if step in ("start", "move")
+                                else list_records.ItemState.WORKING)
+                request, second = send_hold.new_hold_id(), send_hold.new_hold_id()
+                words = "Check the " + step + " layout."
+                other = item
+                later = ""
+                if step == "move":
+                    other = self.add("Other", list_records.ItemState.NEW)
+                    _ = the_list.queue_item(MORTY.id, other.id, top=False, source=list_records.PAGE_SOURCE)
+                    fields = self.fields(item, "queue-top")
+                    later = urlencode(self.fields(other, "queue-top"))
+                elif step == "start":
+                    fields = self.fields(item, "queue-start")
+                else:
+                    fields = self.fields(item, "tell", words=words)
+                messages = root / "messages"
+                messages.unlink(missing_ok=True)
+                run = subprocess.run([sys.executable, "-c", INTERRUPT_SERVER, str(root), step, request,
+                                      urlencode(fields), second], input=later, text=True, timeout=TEST_HANG_GUARD_SECS)
+                self.assertEqual(run.returncode, -signal.SIGKILL)
+                port = int((root / "port").read_text())
+
+                with (patch.object(change_page, "send_message", partial(record_message, messages)),
+                      serve.ReviewLinksServer(("127.0.0.1", port), root) as server):
+                    server.verified_tailscale_address = server.bound_address
+                    worker = threading.Thread(target=server.serve_forever, daemon=True)
+                    worker.start()
+                    try:
+                        holds = server.send_holds
+                        if step == "stored":
+                            self.assertTrue(holds.send_now(request))
+                        if later:
+                            self.assertTrue(holds.send_now(second))
+                        for key in (request, second) if later else (request,):
+                            result = holds.result(key, wait=TEST_HANG_GUARD_SECS)
+                            assert isinstance(result, send_hold.HeldResponse), result
+                            self.assertEqual(result.status, 200, result.body[:500])
+                            holds.confirm(key)
+                    finally:
+                        server.shutdown()
+                        worker.join()
+                saved = list_records.load(MORTY.id, item.id)
+                if later:
+                    self.assertEqual(queue_order.read(OWNER.id)[:2], (other.id, item.id))
+                else:
+                    notice, = the_list.feedback_requests(saved).values()
+                    self.assertEqual((notice.request, notice.state), (fields["request"], "sent"))
+                    if step == "start":
+                        self.assertEqual(saved.state, list_records.ItemState.WORKING)
+                    else:
+                        self.assertEqual(notice.words, words)
+                    self.assertEqual(len(messages.read_text().splitlines()), 1)
+
     def test_sequence_receipt_owners(self) -> None:
         first = self.add("First")
         second = self.add("Second")

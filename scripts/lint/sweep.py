@@ -10,7 +10,7 @@ The list orders these folders by their last recorded use.
 Review the list and pass its SHA-256 to removal_guard.py to remove a folder.
 The guard checks the folder, its maker, and its locks again at removal.
 
-Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run or session.
+Use prove <rule> <list> <list> <list> for ended-work-folder, finished-worktree, old-unit, retired-unit-run, scratch or session.
 Each rule needs its own proof record and approval before removal.
 Use --target-dir to assess one named folder.
 Use --floor-only to omit workspace assessment.
@@ -72,12 +72,12 @@ from scripts.buildlog.filesystem import (
 )
 from scripts.message import send_budget, send_result, session_send
 from scripts.message.session_send import session_send_argv
-from scripts.lib import file_lock, process_group
+from scripts.lib import checkout_safety, file_lock, process_group
 from scripts.lib.atomic_file import write_bytes_atomic
 from scripts.lib.file_lock import PROC_LOCKS as PROC_LOCKS
 from scripts.lib import build_folders, conf, finished_output, git_files, removal_approval, removal_guard, removal_proof
-from scripts.lib import folder_publication, target_leftovers
-from scripts.production import duty_alert, staff
+from scripts.lib import build_folder_lock, folder_publication, target_leftovers
+from scripts.production import duty_alert, retired_units, staff
 from scripts.worktree import finished_worktrees, worktree_records, worktrees
 from scripts.lib.display_text import display_field
 from scripts.lib.free_space import free_bytes as free_bytes
@@ -312,7 +312,7 @@ def discover_cargo_outputs(roots: Sequence[str], *,
     known_trees: dict[str, list[str]] = {}
     checkouts: list[str] = []
     discovered = target_dirs(roots, lint_settings=lint_settings, known_trees=known_trees, checkouts=checkouts)
-    recorded = recorded_output_roots(build_index.index_path(), store.host_name())
+    recorded = recorded_output_roots(build_index.read_path_in(store.root()), store.host_name())
     cached = saved_cargo_output_roots()
     mappings: tuple[CargoOutputRoots, ...] = ()
     if isinstance(recorded, RecordedStepOutputs):
@@ -2322,6 +2322,8 @@ def remove_listed_output(row: removal_guard.ListedEntry, guard: removal_guard.Re
                          ) -> removal_guard.Removed | removal_guard.Kept:
     if (kind := row_kind(row)) is None:
         return removal_guard.Kept(f"the reason {row.reason!r} is in no approved kind")
+    if kind is removal_approval.RemovalKind.RETIRED_UNIT_BUILD:
+        return removal_guard.Kept("only the retired unit sweep can remove this folder")
     if fault := removal_approval.approval_fault(kind):
         return removal_guard.Kept(fault)
     on_failure = SWEEP_NOTICES.get().record_failure
@@ -5899,10 +5901,12 @@ def proof_rules() -> dict[removal_approval.RemovalKind, removal_proof.RemovalPro
     from scripts.lint import session_sweep, tmp_sweep
 
     kinds = removal_approval.RemovalKind
-    return {kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
+    return {kinds.SCRATCH: tmp_sweep.ENDED_SCRATCH_RULE,
+            kinds.RETIRED_UNIT_RUN: tmp_sweep.RETIRED_RUN_RULE,
             kinds.ENDED_WORK_FOLDER: tmp_sweep.ENDED_WORK_RULE,
             kinds.OLD_UNIT: target_leftovers.OLD_UNIT_RULE,
             kinds.SESSION: session_sweep.SESSION_RULE,
+            kinds.RETIRED_UNIT_BUILD: RETIRED_BUILD_RULE,
             kinds.FINISHED_WORKTREE: FINISHED_WORKTREE_RULE}
 
 
@@ -5931,6 +5935,8 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
     kinds = removal_approval.RemovalKind
     if sys.platform == "darwin":
         return kinds.MAC
+    if row.tool is removal_guard.Tool.BUILD and row.reason == finished_output.RETIRED_BUILD_REASON:
+        return kinds.RETIRED_UNIT_BUILD
     if row.tool is removal_guard.Tool.DATACLASS:
         return kinds.DATACLASS_CODE
     if row.tool is removal_guard.Tool.TEMPORARY:
@@ -5938,7 +5944,7 @@ def row_kind(row: removal_guard.ListedEntry) -> removal_approval.RemovalKind | N
             return kinds.RETIRED_UNIT_RUN
         if row.reason == tmp_sweep.ENDED_WORK_REASON:
             return kinds.ENDED_WORK_FOLDER
-        return kinds.SCRATCH
+        return kinds.SCRATCH if row.reason == tmp_sweep.ENDED_SCRATCH_REASON else None
     if row.reason in (session_sweep.ENDED_REASON, session_sweep.TARGET_REASON):
         return kinds.SESSION
     if row.reason == FINISHED_WORKTREE_REASON:
@@ -6191,6 +6197,11 @@ def rebuilds_main(argv: list[str]) -> int:
     return 0
 
 
+RETIRED_BUILD_KIND = removal_approval.RemovalKind.RETIRED_UNIT_BUILD
+RETIRED_BUILD_RULE = removal_proof.RemovalProof(
+    RETIRED_BUILD_KIND.value, f"{RETIRED_BUILD_KIND.value}-removal-proof.json", frozenset({finished_output.RETIRED_BUILD_REASON}))
+
+
 FINISHED_WORKTREE_REASON = "finished worktree"
 FINISHED_WORKTREE_RULE = removal_proof.RemovalProof(
     "finished-worktree", "finished-worktree-removal-proof.json", frozenset({FINISHED_WORKTREE_REASON}))
@@ -6205,11 +6216,66 @@ class FinishedWorktree:
     path: Path
 
 
+def rescue_directory() -> Path:
+    return Path.home() / removal_guard.LIST_DIRECTORY / "sweep-rescues"
+
+
+@dataclass(frozen=True)
+class RescueNotice:
+    folder: str
+    unit: str
+    repository: str
+    ref: str
+    commit: str
+    titles: str
+
+    @property
+    def branch(self) -> str:
+        return f"{self.unit}-{Path(self.folder).name}"
+
+    @property
+    def record(self) -> Path:
+        key = hashlib.sha256(os.fsencode(self.repository) + b"\0" + os.fsencode(self.ref)).hexdigest()
+        return rescue_directory() / (key + ".json")
+
+    def message(self) -> str:
+        command = shlex.join(["git", "-C", self.repository, "branch", self.branch, self.ref])
+        return f"{self.folder} (unit {self.unit})\n{self.titles}\n{command}"
+
+    def save(self) -> None:
+        repo = Path(self.repository)
+        if not worktrees.ref_exists(repo, self.ref):
+            write_text_atomic(self.record, json.dumps(asdict(self)), new_file_mode=0o600)
+        worktrees.save_discard_tips(repo, self.branch, (self.commit,), "")
+
+
+def pending_rescues() -> list[RescueNotice]:
+    ready: list[RescueNotice] = []
+    for record in sorted(rescue_directory().glob("*.json")):
+        try:
+            data = cast(dict[str, str], json.loads(record.read_text(encoding="utf-8")))
+            notice = RescueNotice(**data)
+            repo = Path(notice.repository)
+            if (not all(isinstance(value, str) for value in cast(dict[str, object], data).values())
+                    or notice.record != record or notice.ref != worktrees.discarded_ref(notice.branch, notice.commit)
+                    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", notice.commit)):
+                raise ValueError("invalid rescue record")
+            if not worktrees.ref_exists(repo, notice.ref):
+                record.unlink()
+                continue
+            worktrees.check_discard_ref(repo, notice.branch, notice.commit)
+            ready.append(notice)
+        except (OSError, TypeError, ValueError, subprocess.SubprocessError, worktrees.Refused) as error:
+            print(f"lint sweep: cannot verify {record}: {removal_guard.single_line(error)}", file=sys.stderr)
+    return ready
+
+
 @dataclass
 class SweepNotices:
     observed: set[Path] = field(default_factory=set)
     failures: dict[Path, finished_output.SweepFailure] = field(default_factory=dict)
     kept_checkouts: dict[Path, finished_worktrees.WorktreeKeepReason] = field(default_factory=dict)
+    details: dict[Path, str] = field(default_factory=dict)
 
     def record_failure(self, path: Path, failure: finished_output.SweepFailure) -> None:
         self.observed.add(path)
@@ -6217,19 +6283,21 @@ class SweepNotices:
 
     def publish(self) -> None:
         folder = Path.home() / removal_guard.LIST_DIRECTORY / "sweep-keeps"
-        for path in sorted(self.observed):
+        rows: list[tuple[Path, str]] = []
+        digest = hashlib.sha256()
+        told: dict[Path, str] = {}
+        for path in sorted(self.observed | self.kept_checkouts.keys()):
             if stop_requested():
-                # Each notice starts a program and can take seconds; the next sweep judges the folders again.
+                # The notice starts a program and can take seconds; the next sweep judges the folders again.
                 print("sweep notices stopped: a stop signal")
                 return
             marker = folder / hashlib.sha256(os.fsencode(path)).hexdigest()
             try:
                 failure = self.failures.get(path)
                 kept = self.kept_checkouts.get(path)
-                if failure is None:
+                if failure is None and kept is None:
                     marker.unlink(missing_ok=True)
-                    if kept is None:
-                        continue
+                    continue
                 try:
                     info = path.lstat()
                 except FileNotFoundError:
@@ -6244,20 +6312,51 @@ class SweepNotices:
                         continue
                     identity = build_folders.CopyDirectoryIdentity.from_stat(info)
                 key = f"sweep-folder:{identity.device}:{identity.inode}:{marker.name}"
+                try:
+                    previous = marker.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    previous = ""
                 if kept is not None:
-                    send_sweep_keep(path, key, kept.value)
-                elif failure is not None:
+                    stamp = f"{key}:{kept.name}\n"
+                    reason = self.details.get(path, kept.value)
+                else:
+                    assert failure is not None
                     stamp = f"{key}:{failure.kind.name}\n"
-                    try:
-                        previous = marker.read_text(encoding="utf-8")
-                    except FileNotFoundError:
-                        previous = ""
-                    if previous == stamp:
-                        send_sweep_keep(path, key, failure.detail or failure.kind.value)
-                    else:
-                        write_text_atomic(marker, stamp, new_file_mode=0o600)
+                    reason = failure.detail or failure.kind.value
+                if previous == "told:" + stamp:
+                    continue
+                if previous != stamp:
+                    write_text_atomic(marker, stamp, new_file_mode=0o600)
+                    if kept is None:
+                        continue
+                told[marker] = "told:" + stamp
+                rows.append((path, reason))
+                digest.update(json.dumps([str(path), stamp, reason]).encode("ascii"))
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print(f"lint sweep: notice failed for {path}: {removal_guard.single_line(error)}", file=sys.stderr)
+        rescues = pending_rescues()
+        if not rows and not rescues:
+            return
+        for notice in rescues:
+            digest.update(json.dumps(asdict(notice)).encode("ascii"))
+        key = "sweep-folders:" + digest.hexdigest()
+        try:
+            accepted = send_sweep_keep(tuple(rows), key, rescues) if rescues else send_sweep_keep(tuple(rows), key)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f"lint sweep: notice failed for {len(rows) + len(rescues)} folders: {removal_guard.single_line(error)}",
+                  file=sys.stderr)
+            return
+        if accepted:
+            for marker, state in told.items():
+                try:
+                    write_text_atomic(marker, state, new_file_mode=0o600)
+                except OSError as error:
+                    print(f"lint sweep: cannot mark {marker}: {error}", file=sys.stderr)
+            for notice in rescues:
+                try:
+                    notice.record.unlink()
+                except OSError as error:
+                    print(f"lint sweep: cannot clear {notice.record}: {error}", file=sys.stderr)
 
 
 @dataclass(frozen=True)
@@ -6269,15 +6368,41 @@ class NoSweepNotices:
 SWEEP_NOTICES: ContextVar[SweepNotices | NoSweepNotices] = ContextVar("SWEEP_NOTICES", default=NoSweepNotices())
 
 
-def send_sweep_keep(path: Path, key: str, reason: str) -> None:
+def send_sweep_keep(rows: tuple[tuple[Path, str], ...], key: str, rescues: Sequence[RescueNotice] = ()) -> bool:
     recipient = duty_alert.recipient(staff.Duty.BUILD_FOLDER_SWEEP_ALERTS)
-    detail = removal_guard.single_line(reason).rstrip(".")
-    message = f"{path} kept: {detail}. It needs a person before removal."
-    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "sweep", "--text", recipient.message(message),
+    count = len(rows)
+    title = "1 build folder needs" if count == 1 else f"{count} build folders need"
+    lines = [f"{removal_guard.single_line(str(path))}: {removal_guard.single_line(reason)}" for path, reason in rows]
+    if rescues:
+        copies = "1 hidden copy" if len(rescues) == 1 else f"{len(rescues)} hidden copies"
+        folders = "1 kept folder" if count == 1 else f"{count} kept folders"
+        header = recipient.message(f"{folders} and {copies}.")
+        for index, rescue in enumerate(rescues):
+            lead = "These commits are not on main. Ask the producer whether to use or drop each copy.\n" if not index else ""
+            lines.append(lead + rescue.message())
+        count += len(rescues)
+    else:
+        header = recipient.message(f"{title} a person before removal:")
+    message = "\n".join([header, *lines])
+    # Linux limits one argument, including the final null byte, to 32 pages.
+    limit = 32 * os.sysconf("SC_PAGE_SIZE") - 1 if sys.platform == "linux" else 131071
+    if len(os.fsencode(message)) > limit:
+        report = Path.home() / removal_guard.LIST_DIRECTORY / "sweep-keeps" / (key.split(":")[-1] + ".txt")
+        write_bytes_atomic(report, os.fsencode(message + "\n"), mode=0o600)
+        used = len(os.fsencode(header))
+        for index, line in enumerate(lines):
+            tail = f"and {count - index} more: {report}"
+            used += 1 + len(os.fsencode(line))
+            if used + 1 + len(os.fsencode(tail)) > limit:
+                message = "\n".join([header, *lines[:index], tail])
+                break
+    result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "sweep", "--text", message,
                                                   "--key", key, "--once-per-key", urgent=False),
                             capture_output=True, text=True, check=False, timeout=send_budget.seconds())
     if result.returncode not in (0, 1):
-        print(f"lint sweep: notice failed for {path}: {failure_detail(result)}", file=sys.stderr)
+        print(f"lint sweep: notice failed for {count} folders: {failure_detail(result)}", file=sys.stderr)
+        return False
+    return True
 
 
 def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListMode, *,
@@ -6294,6 +6419,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
         print(f"kept every finished worktree: {removal_guard.single_line(error)}")
         return []
     units = {row.name for row in snapshot.rows if row.kind == "unit"}
+    unfinished = finished_worktrees.open_work(snapshot)
     rows: list[FinishedWorktree] = []
     notices = SWEEP_NOTICES.get()
     if isinstance(scope, finished_output.AllSweepFolders):
@@ -6315,7 +6441,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                 continue
             try:
                 assessed = finished_worktrees.assess_unit_worktrees(
-                    source, unit_folder, unit_folder.name, snapshot, keep_unstarted=True)
+                    source, unit_folder, unit_folder.name, snapshot, keep_unfinished_work=unfinished)
             except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
                 print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
                 continue
@@ -6361,16 +6487,25 @@ def remove_finished_worktree(row: FinishedWorktree) -> int:
 def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.StaffSnapshot) -> int:
     from scripts.direct import phase_reservation
 
+    work = finished_worktrees.open_work(snapshot)
     still = finished_worktrees.finished_unit_worktrees(
-        row.source, row.unit_folder, row.unit_folder.name, snapshot, keep_unstarted=True)
+        row.source, row.unit_folder, row.unit_folder.name, snapshot,
+        keep_unfinished_work=work)
     if row.path not in still:
-        print(f"kept {str(row.path)!r}: it is no longer a finished worktree")
+        reason = finished_worktrees.open_work_keep_reason(row.path, work)
+        detail = f" ({reason.value})" if reason is not None else ""
+        print(f"kept {str(row.path)!r}: it is no longer a finished worktree{detail}")
         return 0
     size = directory_blocks(str(row.path))
     try:
         # A process that takes the checkout lock after the check above makes this removal stop.
         with finished_worktrees.hold_checkout_lock(row.path):
-            _ = phase_reservation.release_before_removal(row.path, row.source, snapshot)
+            current = staff.authority_snapshot()
+            reason = finished_worktrees.open_work_keep_reason(row.path, finished_worktrees.open_work(current))
+            if reason is not None:
+                print(f"kept {str(row.path)!r}: {reason.value}")
+                return 0
+            _ = phase_reservation.release_before_removal(row.path, row.source, current)
             result = worktrees.git(row.source, "worktree", "remove", str(row.path), check=False)
     except phase_reservation.StateRefused as error:
         print(f"kept {str(row.path)!r}: {removal_guard.single_line(error)}")
@@ -6521,6 +6656,302 @@ def sweep_unused_folders(dry_run: bool, *, now: float, lint_settings: conf.Confi
             SWEEP_NOTICES.reset(token)
 
 
+class RetiredBuildStep(Enum):
+    OUTPUT = "worktree output"
+    COPY = "numbered copy"
+    PAIR = "unused lock and lease"
+    UNIT = "empty unit folder"
+
+
+def require_retired_name(unit: Path) -> None:
+    current = retired_units.free_names()
+    if unit.name.casefold() not in current.names:
+        raise ValueError("; ".join(current.problems) or f"{unit.name} is no longer free")
+
+
+def check_retired_metadata(path: Path) -> None:
+    """Accept only an empty old lock or a marked lock and a matching build lease."""
+    with build_folder_lock.folder_parent(path, build_folders.build_root(), create=False) as directory:
+        try:
+            _ = os.stat(build_folders.copy_keep_file(path).name, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise ValueError("the folder has a keep file")
+        lock = path.name + ".lock"
+        try:
+            info = os.stat(lock, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or (info.st_size and not build_folder_lock.is_marked_lock(lock, directory, info))):
+                raise ValueError(f"{lock} is not a build folder lock")
+    try:
+        fields = build_folders.folder_lease_fields(path)
+    except FileNotFoundError:
+        return
+    pid = fields.get("pid")
+    if (fields.get("unit") != path.parent.name or type(pid) is not int or pid <= 0
+            or not isinstance(fields.get("start_time"), str)
+            or fields.get("copy_path", str(path)) != str(path)):
+        raise ValueError("the lease does not identify this build folder")
+    if fields.get("released") is not True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except (OSError, OverflowError) as error:
+            raise ValueError("cannot verify the lease owner") from error
+        raise ValueError("the lease owner is active")
+
+
+def retired_output_use(path: Path, guard: removal_guard.RemovalGuard) -> str:
+    if reason := form_folder_use(path, guard):
+        return reason
+    if scratch.build_folder_has_borrowers(path):
+        return "a borrower uses the output or the borrower check failed"
+    if os.path.lexists(build_folders.copy_keep_file(path)):
+        return "the output has a keep file"
+    return ""
+
+
+def prune_retirement_records(root: Path, names: frozenset[str]) -> None:
+    """Keep the record if any repository still has any spelling of a name."""
+    for record in retired_units.read_records().records:
+        aliases = {name.casefold() for name in (record.name, *record.former_names)}
+        if not aliases <= names or stop_requested():
+            continue
+        try:
+            for repo in root.iterdir():
+                if build_folders.excluded_build_root_child(repo.name):
+                    continue
+                mode = repo.lstat().st_mode
+                if stat.S_ISLNK(mode) or (stat.S_ISDIR(mode) and any(
+                        child.name.casefold() in aliases for child in repo.iterdir())):
+                    break
+            else:
+                with staff.operation():
+                    if aliases <= retired_units.free_names().names:
+                        retired_units.delete_record(record.staff_id)
+        except (OSError, ValueError, staff.StaffRefused) as error:
+            print(f"kept retirement record {record.staff_id}: {removal_guard.single_line(error)}")
+
+
+@dataclass
+class RetiredBuildSweep:
+    root: Path
+    names: frozenset[str]
+    notices: SweepNotices
+    previews: dict[Path, str] = field(default_factory=dict)
+    rows: dict[Path, RetiredBuildStep] = field(default_factory=dict)
+    outputs: removal_guard.RemovalList = field(default_factory=lambda: removal_guard.RemovalList(removal_guard.Tool.BUILD))
+    approved: bool = False
+
+    def guard(self) -> removal_guard.RemovalGuard:
+        names = removal_guard.known_names()
+        return removal_guard.read(names=replace(names, units=self.names))
+
+    def assess(self, scope: finished_output.SweepScope, plan: removal_guard.RemovalList | removal_guard.ListMode,
+               removing: bool) -> None:
+        try:
+            guard = self.guard()
+        except removal_guard.Refused as error:
+            print(f"retired unit sweep: report only. {error}")
+            return
+        repos = [self.root / scope.word] if isinstance(scope, finished_output.RepositorySweep) else sorted(self.root.iterdir())
+        for repo in repos:
+            if (build_folders.excluded_build_root_child(repo.name) or not removal_guard.is_real_directory(repo)
+                    or copy_record.in_build_clone(repo) or build_folders.is_temporary_build_folder(repo)):
+                continue
+            try:
+                for unit in sorted(repo.iterdir()):
+                    if unit.name.casefold() not in self.names:
+                        continue
+                    try:
+                        self.assess_unit(unit, guard)
+                    except (OSError, ValueError, removal_guard.Refused) as error:
+                        self.keep(unit, error)
+            except OSError as error:
+                print(f"kept {str(repo)!r}: {removal_guard.single_line(error)}")
+        for path in tuple(self.rows):
+            if isinstance(plan, removal_guard.RemovalList) and path in plan.rows:
+                print(f"kept {str(path)!r}: another rule listed the folder")
+                del self.rows[path]
+                continue
+            size = self.outputs.rows[path].size if path in self.outputs.rows else 0
+            if isinstance(plan, removal_guard.RemovalList):
+                _ = plan.add_manual(removal_guard.Tool.BUILD, path, path, size, finished_output.RETIRED_BUILD_REASON)
+            print(f"would remove {path} ({finished_output.RETIRED_BUILD_REASON}){self.previews.get(path, '')}")
+        if not removing:
+            fault = "the sweep only lists folders"
+        elif not RETIRED_BUILD_RULE.proved():
+            fault = "the proof record is missing or invalid"
+        else:
+            fault = removal_approval.approval_fault(RETIRED_BUILD_KIND)
+        if fault:
+            print(f"{RETIRED_BUILD_KIND.words}: report only. {fault}.")
+        else:
+            self.approved = True
+
+    def keep(self, path: Path, error: Exception) -> None:
+        """Print the reason. A guard refusal in two runs in a row needs a person."""
+        from scripts.lib import build_copies
+
+        reason = removal_guard.single_line(error)
+        print(f"kept {str(path)!r}: {reason}")
+        if isinstance(error, (removal_guard.Refused, build_copies.BuildFolderGuardRefusal)):
+            self.notices.record_failure(path, finished_output.SweepFailure(
+                finished_output.SweepFailureKind.GUARD_REFUSAL, reason))
+
+    def assess_unit(self, unit: Path, guard: removal_guard.RemovalGuard) -> None:
+        if (unit.name.casefold() in guard.names.fixed_machines or build_folders.is_temporary_build_folder(unit)
+                or guard.match_planned_path(unit) is not removal_guard.Form.EMPTY_UNIT):
+            raise ValueError("the folder is not a unit build folder")
+        entries = sorted(unit.iterdir())
+        complete = True
+        for entry in entries:
+            try:
+                if removal_guard.is_real_directory(entry):
+                    self.assess_folder(entry, guard)
+                    continue
+                if not entry.is_file(follow_symlinks=False) or not entry.name.endswith((".lock", ".lease.json")):
+                    raise ValueError("unknown entry in the unit folder")
+                suffix = ".lock" if entry.name.endswith(".lock") else ".lease.json"
+                path = entry.with_name(entry.name.removesuffix(suffix))
+                if path in self.rows or os.path.lexists(path):
+                    continue
+                _ = guard.match_planned_path(path)
+                with build_folders.folder_removal_lease(path, wait=False) as lease:
+                    check_retired_metadata(path)
+                    if isinstance(lease, build_folders.RefusedRemovalLease):
+                        raise ValueError("the lock is held or the lease is unavailable")
+                if path.name.isdecimal() and isinstance(
+                        build_folders.numbered_copy_record(path), build_folders.NumberedCopyRemovalPending):
+                    self.rows[path] = RetiredBuildStep.COPY
+                else:
+                    self.rows[path] = RetiredBuildStep.PAIR
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, removal_guard.Refused) as error:
+                self.keep(entry, error)
+                complete = False
+        if complete:
+            self.rows[unit] = RetiredBuildStep.UNIT
+
+    def assess_folder(self, path: Path, guard: removal_guard.RemovalGuard) -> None:
+        from scripts.lib import build_copies
+
+        self.notices.observed.add(path)
+        check_retired_metadata(path)
+        form = build_folders.parse_resolved_form(path, self.root)
+        if reason := finished_output.staff_home_output_use(path, self.root):
+            raise ValueError(reason)
+        if isinstance(form, build_folders.BuildCopy):
+            with guard.check(path):
+                if reason := form_folder_use(path, guard):
+                    raise ValueError(reason)
+                build_copies.review_numbered_copy(path, self.root)
+                head = finished_output.check_numbered_checkout(
+                    path, path, self.notices.kept_checkouts.__setitem__, delete_started=False, retired=True)
+                if head is not None and head.outside_main:
+                    self.rescue(path, head, preview=True)
+            self.rows[path] = RetiredBuildStep.COPY
+        elif isinstance(form, build_folders.WorktreeOutput):
+            if not build_folders.worktree_removed(form, copy_record.worktree_root()):
+                raise ValueError("the worktree is present or its repository is unavailable")
+            result = finished_output.check_whole_folder(guard, path, self.outputs, finished_output.RETIRED_BUILD_REASON,
+                                                        check_use=retired_output_use)
+            if isinstance(result, removal_guard.Kept):
+                raise ValueError(result.reason)
+            self.rows[path] = RetiredBuildStep.OUTPUT
+        else:
+            raise ValueError("unknown build folder form")
+
+    def rescue(self, path: Path, head: checkout_safety.CheckedRetiredHead, *, preview: bool) -> None:
+        repo = head.repository
+        branch = f"{path.parent.name}-{path.name}"
+        ref = worktrees.discarded_ref(branch, head.commit)
+        try:
+            worktrees.require_complete_store(repo)
+            _ = worktrees.rescue_git(repo, "check-ref-format", ref)
+            titles = worktrees.rescue_git(repo, "log", "--format=%h %s",
+                                          f"refs/remotes/origin/main..{head.commit}", "--").stdout.rstrip()
+            notice = RescueNotice(str(path), path.parent.name, str(repo), ref, head.commit, titles)
+            if preview:
+                count = len(titles.splitlines())
+                self.previews[path] = f", {count} commit{'s' if count != 1 else ''} in {ref}"
+            else:
+                notice.save()
+        except (worktrees.Refused, OSError, ValueError, subprocess.SubprocessError) as error:
+            reason = checkout_safety.WorktreeKeepReason.RESCUE_FAILED
+            self.notices.kept_checkouts[path] = reason
+            detail = f"{reason.value}: {removal_guard.single_line(error)}"
+            self.notices.details[path] = detail
+            raise finished_output.CopyCheckoutKept(detail) from error
+
+    def remove(self, scope: finished_output.SweepScope) -> int:
+        status = 0
+        for path, step in self.rows.items():
+            if stop_requested():
+                return status
+            try:
+                status |= self.remove_one(path, step, self.guard())
+            except (OSError, RuntimeError, ValueError, removal_guard.Refused, staff.StaffRefused) as error:
+                self.keep(path, error)
+        if isinstance(scope, finished_output.AllSweepFolders) and not stop_requested():
+            prune_retirement_records(self.root, self.names)
+        return status
+
+    def remove_one(self, path: Path, step: RetiredBuildStep, guard: removal_guard.RemovalGuard) -> int:
+        def check_pair(target: Path) -> None:
+            if reason := finished_output.staff_home_output_use(target, self.root):
+                raise ValueError(reason)
+            check_retired_metadata(target)
+            require_retired_name(target.parent)
+
+        def check_empty(target: Path, event: build_folders.EmptyParentPrune) -> None:
+            if event is build_folders.EmptyParentPrune.INTENT:
+                with guard.check(target):
+                    if reason := finished_output.staff_home_output_use(target, self.root) or form_folder_use(target, guard):
+                        raise ValueError(reason)
+                    require_retired_name(target)
+
+        if step is RetiredBuildStep.OUTPUT:
+            row = self.outputs.rows[path]
+            result = finished_output.remove_listed_output(
+                row, guard, check_use=retired_output_use, before_stage=lambda tree: check_pair(path),
+                on_failure=self.notices.record_failure)
+            removal_guard.print_row(row, result)
+            return 0
+        if step is RetiredBuildStep.COPY:
+            _ = guard.match_planned_path(path)
+            def check_retirement() -> None:
+                try:
+                    check_pair(path)
+                except (OSError, ValueError, staff.StaffRefused, removal_guard.Refused) as error:
+                    self.notices.kept_checkouts[path] = checkout_safety.WorktreeKeepReason.RETIREMENT_CHANGED
+                    self.notices.details[path] = removal_guard.single_line(error)
+                    raise finished_output.CopyCheckoutKept(self.notices.details[path]) from error
+
+            return finished_output.remove_finished_numbered_copy(
+                finished_output.FinishedNumberedCopy(path), cutoff="any age", on_kept=self.notices.kept_checkouts.__setitem__,
+                on_failure=self.notices.record_failure, require_retirement=check_retirement,
+                save_retired=lambda head: self.rescue(path, head, preview=False))
+        if step is RetiredBuildStep.UNIT:
+            build_folders.prune_build_unit(build_folders.BuildUnitParent(path, path.name), record_prune=check_empty)
+        else:
+            _ = guard.match_planned_path(path)
+            with build_folders.authorized_removal_parent(path) as parent:
+                if path.name.isdecimal():
+                    if not build_folders.remove_copy_pair(path, parent=parent, before_release=check_pair):
+                        raise ValueError("the copy lock or lease must stay")
+                else:
+                    release = build_folders.release_removed_folder(path, parent=parent, before_release=check_pair)
+                    if release is not build_folders.FolderPairRelease.RELEASED:
+                        raise ValueError(release.value)
+        print(f"removed {str(path)!r} ({step.value})")
+        return 0 if record_sweep_removal(str(path), "copy release", 0, "whole", time.time()) else 1
+
+
 UNFINISHED_REASON = "a removal of this folder started and did not end"
 
 
@@ -6582,10 +7013,13 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
     remove_copies = (not dry_run and settings.text("removal.mode") == "remove"
                      and not removal_approval.approval_fault(removal_approval.RemovalKind.IDLE_COPY))
     has_root = removal_guard.is_real_directory(root)
+    retired = retired_units.free_names() if sys.platform != "darwin" else retired_units.CleanupNames(frozenset(), ())
+    for problem in retired.problems:
+        print(f"retired unit sweep: {problem}")
     finished = (finished_output.finished_build_folders(
         root, plan, cutoff, scope=scope, on_assess=notices.observed.add, on_failure=notices.record_failure,
         on_kept=notices.kept_checkouts.__setitem__,
-        remove_copies=remove_copies)
+        remove_copies=remove_copies, retired_names=retired.names)
                 if has_root
                 else finished_output.FinishedBuildFolders())
     # A clone can have the same layout as a repository with a worktree named target/debug.
@@ -6607,6 +7041,9 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
         fixed = tuple(path for path in fixed if path.parent == root / scope.word)
     outputs = tuple(path for path in dict.fromkeys((*finished.kept_outputs, *fixed)) if not copy_record.in_build_clone(path))
     removing = isinstance(plan, removal_guard.RemovalList) and settings.text("removal.mode") == "remove"
+    retirement = RetiredBuildSweep(root, retired.names, notices)
+    if has_root and retired.names:
+        retirement.assess(scope, plan, removing)
     stages = UnfinishedRemovals()
     full_linux = has_root and sys.platform == "linux" and isinstance(scope, finished_output.AllSweepFolders)
     if full_linux:
@@ -6635,7 +7072,12 @@ def assess_unused_folders(dry_run: bool, now: float, scope: finished_output.Swee
                 if finished.worktree_outputs:
                     digest = hashlib.sha256(listing.read_bytes()).hexdigest()
                     status = removal_guard.remove_list(
-                        listing, digest, select=lambda row: row.reason != UNFINISHED_REASON, stop_requested=stop_requested)
+                        listing, digest,
+                        select=lambda row: row.reason not in (finished_output.RETIRED_BUILD_REASON, UNFINISHED_REASON),
+                        stop_requested=stop_requested)
+            if retirement.approved:
+                with steps.step("retired units"):
+                    status |= retirement.remove(scope)
             if full_linux:
                 with steps.step("stages"):
                     status |= stages.finish()
@@ -7110,5 +7552,14 @@ def _sweep_workspace(roots: list[str], budget_config: conf.ConfigRead, dry_run: 
         release(locks.held)
 
 
+def run_command(argv: list[str]) -> int:
+    """Run one typed command. A cleanup run can last longer than one version of the installed code (List 2901)."""
+    if argv[:1] == ["--unused-folders"]:
+        from scripts.production.gate import pin_checkout_code
+
+        pin_checkout_code()
+    return main(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run_command(sys.argv[1:]))

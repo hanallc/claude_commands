@@ -8,6 +8,7 @@ import functools
 import io
 import json
 import os
+import pwd
 import re
 import runpy
 import shlex
@@ -33,8 +34,9 @@ from scripts.direct import phase_reservation, plan_history  # noqa: E402
 from scripts.agents import worker_lifecycle
 from scripts.berth import work_name
 from scripts.copies.copies_test_support import copy_fixture_snapshot
-from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files
+from scripts.lib import atomic_file, berth_bound, build_folders, conf, conf_fixture, git_files, session_folder
 from scripts.lib.git_test_support import fixture_git_environment
+from scripts.lib.python_startup.message_guard_test_support import private_report
 from scripts.production import staff
 from scripts.production.cli_fixture import invoke_cli, process_boundary, process_boundary_for_case
 from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, fixture_unit_location, isolated_staff_file
@@ -474,6 +476,32 @@ class WorktreeAttributionTests(unittest.TestCase):
             self.assertEqual(error, "phase reservation: the order was not recorded because the phase has state "
                              + phase_reservation.PENDING + "\n")
         retry.assert_not_called()
+
+    def test_a_moved_unit_gets_the_order_command_for_an_active_second_phase(self) -> None:
+        # List 5699: the work folders are beside the run folder, so the run folder is not two levels up.
+        root = self.case / "session"
+        run = root / "worktree-27" / session_folder.UNIT
+        run.mkdir(parents=True)
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object],
+                                   mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(root)})))
+        state = cast(dict[str, object], json.loads((self.session / plan_history.STATE_FILENAME).read_text()))
+        state["open_phases"] = [{"id": name, "instance_id": name, "status": "active"} for name in ("1", "2")]
+        _ = (run / plan_history.STATE_FILENAME).write_text(json.dumps(state))
+        self.session = run
+        directory = phase_reservation.phase_directory(run, "2")
+        self.assertEqual(directory.parent, run.parent)
+        _ = phase_reservation.enroll(directory, "2", "board_ready")
+        _ = (directory / phase_reservation.FILES_FILE).write_text("second.txt\n")
+        held = phase_reservation.Acquisition("r2", "c2", phase_reservation.commit_id(self.second, "HEAD"))
+        answer = phase_reservation.CheckAnswer(phase_reservation.CLEAR, "", held, "published")
+        with mock.patch.object(phase_reservation, "_run_claim", return_value=(answer, {})):
+            self.assertEqual(self.claim("2", self.second), (0, ""))
+        holder = "01a225e2-5ff8-7663-90a4-a4f7e31acead"
+        code, error = self.claim("2", self.second, "--before", holder)
+        self.assertEqual(code, 1)
+        self.assertEqual(shlex.split(error.splitlines()[-1]), [
+            "cargo-berth", "claim", "--reservation", "r2", "--before", holder, "--overlap-why",
+            f"reservation phase 2 integrates before {holder}.", "--path", "file:second.txt"])
 
     def test_order_requires_files_and_a_new_reservation(self) -> None:
         directory = phase_reservation.phase_directory(self.session, "1")
@@ -1264,6 +1292,73 @@ class WorktreeAttributionTests(unittest.TestCase):
             with self.subTest(status=status), mock.patch.dict(os.environ, {"PATH": path}), self.assertRaisesRegex(
                     phase_reservation.StateRefused, f"fixture-claim: {reason}"):
                 _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard="drop")
+
+    def berth_answers(self, *answers: tuple[int, dict[str, object]]) -> Path:
+        """Put a cargo-berth stand-in on PATH. Each release takes the next answer and logs its arguments."""
+        folder = Path(tempfile.mkdtemp(dir=self.case))
+        for number, (code, answer) in enumerate(answers):
+            _ = (folder / f"answer-{number}").write_text(f"echo {shlex.quote(json.dumps(answer))}\nexit {code}\n")
+        calls = folder / "calls"
+        calls.touch()
+        command = folder / "cargo-berth"
+        _ = command.write_text(f"""#!/bin/sh
+if [ "$1" = board ]; then
+    echo {shlex.quote(json.dumps(checkout_board(self.second)))}
+    exit 0
+fi
+answer={shlex.quote(str(folder))}/answer-$(($(wc -l < {shlex.quote(str(calls))})))
+echo "$*" >> {shlex.quote(str(calls))}
+. "$answer"
+""")
+        command.chmod(0o755)
+        path = str(folder) + os.pathsep + os.environ["PATH"]
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object], mock.patch.dict(os.environ, {"PATH": path})))
+        return calls
+
+    @staticmethod
+    def release_answer(status: str, data: dict[str, object], *, version: int, state: str = "") -> dict[str, object]:
+        payload: dict[str, object] = {"kind": "release", "data": {"reservation_id": "fixture-claim", **data}}
+        if state:
+            payload["reservation_state"] = state
+        return {"output_contract_version": version, "verb": "release", "status": status,
+                "reservations": ["fixture-claim"], "message": "fixture reason", "payload": payload}
+
+    def test_discard_abandons_an_open_claim_in_both_berth_contracts(self) -> None:
+        pending: dict[str, object] = {"status": "checkpointed", "pending_paths": ["code.txt"]}
+        abandoned: dict[str, object] = {"status": "released", "disposition": {"kind": "abandoned"}}
+        for version, code, opened, ended in ((6, 0, "", ""), (7, 8, "open", "ended_now")):
+            with self.subTest(version=version):
+                calls = self.berth_answers((code, self.release_answer("outstanding", pending, version=version, state=opened)),
+                                           (0, self.release_answer("released", abandoned, version=version, state=ended)))
+                self.assertEqual(phase_reservation.release_before_removal(
+                    self.second, self.main, staff.snapshot(), discard="drop"), ["fixture-claim"])
+                self.assertEqual(calls.read_text().splitlines(), [
+                    "release fixture-claim --json", "release --abandon --why drop fixture-claim --json"])
+
+    def test_discard_keeps_each_claim_that_berth_did_not_report_open_with_pending_paths(self) -> None:
+        pending: dict[str, object] = {"status": "checkpointed", "pending_paths": ["code.txt"]}
+        rewritten: dict[str, object] = {"status": "evidence_revalidated"}
+        for code, status, data, state in ((9, "outstanding", pending, "open"), (4, "outstanding", pending, "unknown"),
+                                          (6, "outstanding", pending, "unknown"), (0, "outstanding", pending, "open"),
+                                          (8, "outstanding", pending, ""), (8, "trunk_rewritten", rewritten, "open")):
+            with self.subTest(code=code, status=status, state=state):
+                calls = self.berth_answers((code, self.release_answer(status, data, version=7, state=state)))
+                with self.assertRaisesRegex(phase_reservation.StateRefused, "fixture-claim: fixture reason"):
+                    _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard="drop")
+                self.assertEqual(calls.read_text(), "release fixture-claim --json\n")
+
+    def test_release_claim_confirms_only_an_ended_reservation_in_both_berth_contracts(self) -> None:
+        for version, code, status, state, expected in (
+                (6, 0, "integrated", "", "integrated"), (6, 0, "released", "", "released"), (6, 0, "outstanding", "", ""),
+                (7, 0, "integrated", "already_ended", "integrated"), (7, 0, "object_unknown", "already_ended", "released"),
+                (7, 0, "released", "ended_now", "released"), (7, 8, "outstanding", "open", ""),
+                (7, 9, "object_unknown", "open", ""), (7, 0, "released", "open", ""), (7, 2, "trunk_rewritten", "already_ended", "")):
+            with self.subTest(version=version, code=code, status=status, state=state):
+                _ = self.berth_answers((code, self.release_answer(status, {}, version=version, state=state)))
+                refused = (contextlib.nullcontext() if expected
+                           else self.assertRaisesRegex(phase_reservation.StateRefused, "fixture reason"))
+                with refused:
+                    self.assertEqual(phase_reservation.release_claim(self.second, "fixture-claim", "", keep_work=False), expected)
 
     def test_checkout_removal_accepts_berth_release_after_an_unrecorded_checkpoint(self) -> None:
         owner, directory, checkout = self.finished_phase_without_checkpoint()
@@ -2902,6 +2997,13 @@ class PhaseRepairTests(unittest.TestCase):
         _ = (ledger / phase_reservation.SESSION_MAP_FILE).write_text(json.dumps({"identities": {
             session: {"reservation_id": reservation, "coordination_run_id": "c1"}
             for session, reservation in sessions.items()}}))
+        if not (ledger / phase_reservation.JOURNAL_FILE).exists():
+            self.write_folder_events(*({"op": "claim", "reservation_id": reservation, "worktree_root": str(self.repo)}
+                                       for reservation in sessions.values()))
+
+    def write_folder_events(self, *events: dict[str, str]) -> None:
+        _ = (self.main / ".git" / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE).write_text(
+            "".join(json.dumps(event) + "\n" for event in events))
 
     def repair(self, *arguments: str) -> subprocess.CompletedProcess[str]:
         return self.run_verb("repair", *arguments)
@@ -2930,8 +3032,9 @@ class PhaseRepairTests(unittest.TestCase):
         return {name: (self.directory / name).read_bytes() for name in self.record_files()}
 
     def record_files(self) -> list[str]:
-        """The phase directory's files apart from the phase lock, which any state read may create."""
-        return sorted(path.name for path in self.directory.iterdir() if path.name != phase_reservation.BASELINE_FILE + ".lock")
+        """The phase directory's files apart from the lock and the kept folder answer, which any read may create."""
+        reads = (phase_reservation.BASELINE_FILE + ".lock", phase_reservation.RESERVATION_FOLDER_FILE)
+        return sorted(path.name for path in self.directory.iterdir() if path.name not in reads)
 
     def named_repair_board(self, *, status: str = "active", run: str = "c1",
                            holder: Path | None = None, target_head: str = "a" * 40) -> None:
@@ -3376,6 +3479,139 @@ class PhaseRepairTests(unittest.TestCase):
         self.board({"r1": "released"})
         self.assert_reopen_refusal(self.repair())
 
+    def test_a_test_can_not_write_a_live_run_folder(self) -> None:
+        # List 6018: a probe wrote the phase record of a live run. The child has a private session root, as in a gate.
+        root, private = self.root / "sessions", self.root / "private"
+        program = """import sys
+from pathlib import Path
+from scripts.direct import phase_reservation
+phase_reservation.enroll(Path(sys.argv[1]), "34h", "board_ready")
+"""
+        environment = {**os.environ, "DEVTOOLS_TEST_LIVE_SESSIONS": str(root), session_folder.ROOT_ENV: str(private)}
+        for run in (root / "one" / "unit", root / "two" / "run" / "id"):
+            for directory, refused in ((phase_reservation.phase_directory(run, "34h"), True),
+                                       (run / session_folder.TEMP / "phase", False)):
+                directory.mkdir(parents=True)
+                with self.subTest(directory=directory), private_report():
+                    result = subprocess.run([sys.executable, "-c", program, str(directory)], cwd=Path(__file__).resolve().parents[2],
+                                            env=environment, capture_output=True, text=True, check=False)
+                    self.assertEqual("Unsafe message write" in result.stderr, refused, result.stderr)
+                    self.assertEqual((directory / phase_reservation.STATE_FILE).exists(), not refused)
+
+    def test_the_write_guard_keeps_the_configured_session_root(self) -> None:
+        with mock.patch.dict(os.environ, {"HOME": pwd.getpwuid(os.getuid()).pw_dir}):
+            for name in (session_folder.ROOT_ENV, "CONF_DIR"):
+                _ = os.environ.pop(name, None)
+            configured = session_folder.configured_root().resolve()
+        with mock.patch.dict(os.environ, {session_folder.ROOT_ENV: str(self.root / "private")}):
+            child = subprocess.run([sys.executable, "-c", "import os; print(os.environ['DEVTOOLS_TEST_LIVE_SESSIONS'])"],
+                                   capture_output=True, text=True, check=True)
+        self.assertEqual(child.stdout.strip(), str(configured))
+
+    def test_repair_takes_only_a_mapped_reservation_of_its_own_folder(self) -> None:
+        # List 6018: the ad hoc phase moved to a new folder, and repair wrote the reservation of the old one.
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
+        other = self.root / "other folder"
+        claim = {"op": "claim", "reservation_id": "r1", "worktree_root": str(other)}
+        before = self.record_bytes()
+        self.write_folder_events(claim)
+        result = self.repair()
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertIn(f"belongs to {other}, not to {self.repo}", result.stderr)
+        self.assertEqual(self.record_bytes(), before)
+        self.assertFalse((self.root / "posts.log").exists())
+        for op, field in (("relocate_worktree", "current_root"), ("rebind_worktree", "current_worktree_root")):
+            with self.subTest(op=op):
+                self.write_folder_events(claim, {"op": op, "reservation_id": "r1", field: str(self.repo)},
+                                         {"op": "widen", "reservation_id": "r1"})
+                self.assertEqual(self.repair().returncode, 0)
+                self.assertEqual(self.state(), ACTIVE)
+                (self.directory / phase_reservation.STATE_FILE).unlink()
+
+    def test_repair_without_a_journal_folder_reads_the_board_and_leaves_no_refused_edit(self) -> None:
+        self.named_repair_board()
+        board, state = self.root / "board.json", self.directory / phase_reservation.STATE_FILE
+        kept = self.directory / phase_reservation.RESERVATION_FOLDER_FILE
+        journal = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
+        no_folder, own = journal.read_text(), board.read_text()
+        other = self.root / "other folder"
+        envelope = cast(dict[str, object], json.loads(own))
+        data = cast(dict[str, object], cast(dict[str, object], envelope["payload"])["data"])
+        target, = cast(list[dict[str, list[dict[str, dict[str, object]]]]], data["targets"])
+        target["reservations"][0]["holder"]["worktree_root"] = str(other)
+        phase = phase_reservation.OpenPhase("34h", self.directory, phase_reservation.phase_worktree(self.directory))
+        boards = (("this folder", own, 0), ("another folder", json.dumps(envelope), 2), ("no folder", '{"r1": "active"}', 0))
+        for text in (None, "", '{"reservation_id": "r1", damaged\n', no_folder):
+            for holder, content, code in boards:
+                with self.subTest(journal=text, holder=holder):
+                    state.unlink(missing_ok=True)
+                    kept.unlink(missing_ok=True)
+                    journal.unlink(missing_ok=True)
+                    if text is not None:
+                        _ = journal.write_text(text)
+                    _ = board.write_text(content)
+                    with mock.patch.dict(os.environ, self.environment):
+                        self.assertEqual(phase_reservation.enrolled_phases([phase], self.repo, DIRECTOR_SESSION), [phase])
+                        result = self.repair()
+                        self.assertEqual(result.returncode, code, result.stderr)
+                        self.assertEqual(state.exists(), code == 0)
+                        # The edit after a refused repair does not report the lost record again.
+                        self.assertEqual(phase_reservation.enrolled_phases([phase], self.repo, DIRECTOR_SESSION),
+                                         [phase] if code == 0 else [])
+
+    def test_the_kept_folder_follows_the_journal_and_the_mapping(self) -> None:
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
+        first, second, third = (self.root / name for name in ("first", "second", "third"))
+        journal = self.main / ".git" / phase_reservation.LEDGER_DIRECTORY / phase_reservation.JOURNAL_FILE
+
+        def claim(reservation: str, root: Path) -> dict[str, str]:
+            return {"op": "claim", "reservation_id": reservation, "worktree_root": str(root)}
+
+        def folder(reservation: str = "r1") -> Path | None:
+            return phase_reservation._reservation_folder(self.repo, reservation, self.directory)  # pyright: ignore[reportPrivateUsage]
+
+        self.write_folder_events(claim("r1", first), claim("r2", third))
+        with journal.open("a") as added:
+            _ = added.write('{"reservation_id": "r1", "op": "claim", damaged\n')
+        self.assertEqual(folder(), first, "a damaged line must not drop the folder of an earlier line")
+        with mock.patch.object(json, "loads", wraps=json.loads) as loads:
+            self.assertEqual(folder(), first)
+        self.assertEqual(loads.call_count, 1, "the next edit reads only the kept answer")
+        with journal.open("a") as added:
+            _ = added.write(json.dumps({"op": "relocate_worktree", "reservation_id": "r1", "current_root": str(second)}) + "\n")
+        self.assertEqual(folder(), second, "a move changes the kept answer")
+        self.assertEqual(folder("r2"), third, "a new mapping does not take the kept answer")
+        replacement = journal.with_suffix(".new")
+        _ = replacement.write_text(json.dumps(claim("r2", first)) + "\n")
+        _ = replacement.replace(journal)
+        self.assertEqual(folder("r2"), first, "a new journal file is read in full")
+        journal.unlink()
+        self.assertEqual(folder("r2"), first, "an unreadable journal keeps the answer")
+        # The compaction of cargo-berth removes the claim of an expired reservation.
+        _ = replacement.write_text(json.dumps(claim("r1", second)) + "\n")
+        _ = replacement.replace(journal)
+        for read in ("first", "next"):
+            with self.subTest(read=read):
+                self.assertIsNone(folder("r2"), "a new journal file without the claim ends the kept answer")
+        with journal.open("a") as added:
+            _ = added.write(json.dumps(claim("r2", third)) + "\n")
+        self.assertEqual(folder("r2"), third, "a later event gives the folder again")
+
+    def test_a_waiting_phase_does_not_hold_the_reservation_of_its_earlier_folder(self) -> None:
+        self.map_sessions({work_name.legacy_work_name(DIRECTOR_SESSION, "34h"): "r1"})
+        _ = (self.directory / phase_reservation.FILES_FILE).write_text("new.rs\n")
+        head = phase_reservation.commit_id(self.repo, "HEAD")
+        _ = (self.directory / phase_reservation.BASELINE_FILE).write_text(head + "\n")
+        self.environment["REPAIR_CLAIM_HEAD"] = head
+        for folder, reservation in ((self.root / "other folder", "r2"), (self.repo, "r1")):
+            with self.subTest(folder=folder.name):
+                for name in (phase_reservation.STATE_FILE, phase_reservation.RESERVATION_FOLDER_FILE):
+                    (self.directory / name).unlink(missing_ok=True)
+                _ = phase_reservation.enroll(self.directory, "34h", "board_ready")
+                self.write_folder_events({"op": "claim", "reservation_id": "r1", "worktree_root": str(folder)})
+                result = self.run_verb("claim")
+                self.assertIn(f"Active, reservation {reservation}", result.stdout, result.stderr)
+
     def test_an_existing_live_active_record_is_preserved_byte_for_byte(self) -> None:
         path = self.directory / phase_reservation.STATE_FILE
         original = json.dumps(ACTIVE, indent=2) + "\n"
@@ -3521,6 +3757,96 @@ else:
 
 
 @final
+class LiveRunTests(unittest.TestCase):
+    """List 6018: a probe from a worktree wrote the phase record of a live run."""
+    runs: tuple[Path, ...] = ()
+    code: Path = Path(__file__).resolve().parents[2]
+    installed: Path = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".claude"
+
+    @override
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        sessions = root / "sessions"
+        self.runs = sessions / "one" / "unit", sessions / "two" / "run" / "id"
+        for run in self.runs:
+            run.mkdir(parents=True)
+        (root / "config").mkdir()
+        _ = (root / "config/build_folders.conf").write_text(f"roots.session={sessions}\n")
+        _ = self.enterContext(mock.patch.object(conf, "repository_root", return_value=root))
+
+    def as_code(self, root: Path) -> None:
+        _ = self.enterContext(mock.patch.object(phase_reservation, "_code_root", return_value=root))
+
+    def enroll(self, run: Path) -> tuple[int, str]:
+        errors = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(errors):
+            code = phase_reservation.main(["enroll", "--board", "board_ready", "--session-dir", str(run), "--phase", "34h"])
+        return code, errors.getvalue()
+
+    def assert_writes(self, run: Path) -> None:
+        self.assertEqual(self.enroll(run), (0, ""))
+        self.assertTrue((phase_reservation.phase_directory(run, "34h") / phase_reservation.STATE_FILE).is_file())
+
+    def test_each_command_of_worktree_code_refuses_a_live_run(self) -> None:
+        self.as_code(self.code)
+        script = self.code / "scripts/direct/phase_reservation.py"
+        commit = ["--commit", "HEAD"]
+        verbs = {"record-active": [], "claim": ["--repo", str(self.code)], "repair": ["--repo", str(self.code)],
+                 "enroll": ["--board", "board_ready"], "committed": commit, "clear": [],
+                 "release-held": ["--ticket", "1", "--merged", "HEAD"], "drift": ["--reservation", "r1"],
+                 "release": ["--reservation", "r1"], "release-adhoc-edit": commit}
+        for run in self.runs:
+            for verb, options in verbs.items():
+                arguments = [verb, *options, "--session-dir", str(run)]
+                if verb != "release-adhoc-edit":
+                    arguments += ["--phase", "34h"]
+                errors = io.StringIO()
+                with (self.subTest(run=run, verb=verb), mock.patch.object(sys, "argv", [str(script), *arguments]),
+                      mock.patch("subprocess.run", side_effect=AssertionError("a program started")),
+                      contextlib.redirect_stderr(errors)):
+                    self.assertEqual(phase_reservation.main(arguments), 2)
+                    self.assertIn(f"{run} is a live run folder, and the code in {self.code} must not write there", errors.getvalue())
+                    self.assertIn(shlex.join([str(self.installed / "scripts/lib/py"),
+                                              str(self.installed / "scripts/direct/phase_reservation.py"), *arguments]), errors.getvalue())
+                    self.assertIn(f"closed_copy.py --session-dir {run}", errors.getvalue())
+                    self.assertEqual(list(run.iterdir()), [])
+
+    def test_each_function_of_worktree_code_refuses_a_live_run(self) -> None:
+        self.as_code(self.code)
+        directory = phase_reservation.phase_directory(self.runs[0], "34h")
+        for write in (lambda: phase_reservation.enroll(directory, "34h", "board_ready"),
+                      lambda: phase_reservation._write_state(directory, ACTIVE)):  # pyright: ignore[reportPrivateUsage]
+            with self.subTest(), self.assertRaisesRegex(phase_reservation.StateRefused, "is a live run folder"):
+                _ = write()
+        self.assertEqual(list(self.runs[0].iterdir()), [])
+
+    def test_installed_code_and_the_list_copy_write_a_live_run(self) -> None:
+        from scripts.list_copy.box import INSTALLED, REAL_CODE
+
+        for run, root in zip(self.runs, (INSTALLED.resolve(), REAL_CODE), strict=True):
+            with self.subTest(root=root), mock.patch.object(phase_reservation, "_code_root", return_value=root):
+                self.assert_writes(run)
+
+    def test_worktree_code_writes_a_private_run_and_the_temporary_folder_of_a_run(self) -> None:
+        self.as_code(self.code)
+        private = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for run in (private, self.runs[0] / session_folder.TEMP / "probe"):
+            with self.subTest(run=run):
+                self.assert_writes(run)
+
+    def test_a_script_pin_has_the_rights_of_its_checkout(self) -> None:
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "verify-scripts.one"
+        source = folder / "scripts/direct/phase_reservation.py"
+        source.parent.mkdir(parents=True)
+        for repository, refused in ((self.installed, False), (self.code, True)):
+            _ = (folder / ".verify-source").write_bytes(f"{repository}\0one\0".encode())
+            pin = {"VERIFY_SCRIPT_PIN": str(folder), "VERIFY_SCRIPT_REPO": str(repository), "VERIFY_SCRIPT_COMMIT": "one",
+                   "VERIFY_SCRIPT_PIN_IDENTITY": ""}
+            with (self.subTest(repository=repository), mock.patch.object(phase_reservation, "__file__", str(source)),
+                  mock.patch.dict(os.environ, pin)):
+                self.assertEqual(self.enroll(self.runs[0])[0], 2 if refused else 0)
+
+
 class HeldForTicketTests(unittest.TestCase):
     """A style ticket's checkpoint keeps its reservation, and `release-held` releases it at the ticket's merge."""
 
@@ -3771,7 +4097,7 @@ class HeldForTicketTests(unittest.TestCase):
             self.assertEqual(phase_reservation.read_state(first)["kind"], phase_reservation.PENDING)
             self.assertFalse(any(call[1:3] == ["release", "r1"] for call in self.berth_calls()))
             arguments = ["release-checkpoint", "--phase", "35", "--commit", later_checkpoint]
-            for expected in ("released reservation r2", "no pending bound reservation"):
+            for expected in ("released reservation r2", "no bound reservation released"):
                 with contextlib.redirect_stdout(io.StringIO()) as output:
                     self.assertEqual(phase_reservation.main(arguments), 0)
                 self.assertEqual(output.getvalue(), expected + "\n")

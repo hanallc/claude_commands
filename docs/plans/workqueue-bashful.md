@@ -91,35 +91,31 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Gotchas:** monotonic time stays real, so time limits work. A projection repeats its item, so the report gives only its name and a change mark. A failed notice can follow a successful save.
 
-### Phase 3 — The operations that main has (step 30a, first part)  · status: todo
+### Phase 3 — The operations that main has (step 30a, first part)  · status: done
 
-**Depends on:** Phase 2
+#### As-built
 
-#### Work Order
+`validation_list.OPERATIONS` has 140 operations, one for each row or value of the tables in sections 2 and 4 of the source plan. The name of an operation is `<table>.<row>`.
 
-**Goal:** the fixed list has each workflow, mark and button of the plan tables that main can run.
-
-**Spec:**
-1. Take the operations from sections 2 and 4 of the source plan. Make one operation for each row or value, with the name `<table>.<row>`.
-2. This phase has: the design field table, the marks (set and removed), the study, task and question workflows, the found-work answers, the "after item N" links and the buttons of `config/workflow.conf`.
-3. List each row of these tables in `validation_list.py`, also when main cannot run it. Such a row has the value `not built` and names its step.
-4. Each page action is a real press in the box browser. Each agent action is a tool command of a scripted role.
-5. When a table and main give different results, do not change the table or main. Report the difference to workqueue with the operation name.
+- 48 operations run: the design fields, the marks, the study, task and question workflows, the "after item N" links, the refusals and the buttons that main has. `missing(table, step, rows)` lists the other 92 rows with their step.
+- The actions are `Tool`, `Press`, `MoveUp`, `FileQuestion`, `AnswerQuestion`, `Refusal` and `NotBuilt`. A page action is a real press in the box browser. An agent action is a tool command of a scripted role.
+- A `Refusal` holds the exact error text. A different error, a success or a record change during a refusal fails the operation.
+- `report.json` has `not_built`, `not_built_count`, `failures`, `background` and the `refusal` of each operation. `background` holds only the copied Review fault alerts that name no test item.
+- `compare` reads the records, the outbox, the work read, the pages, the failures and the refusal of each operation. It ignores `background`.
+- The names in a result cover items, questions, drafts, requests, exchanges and shown times.
+- A stop of the run waits for the running step in both loops (`cancellation.deferred_stops()`).
 
 **Files:**
-- `scripts/list_copy/validation_list.py` — the operations
-- `scripts/list_copy/validation.py` — new kinds of action, if an operation needs one
-- `scripts/list_copy/test_validation.py` — each table row has one operation or one `not built` entry
+- `scripts/list_copy/validation_list.py` — the roles, the operations and the missing rows
+- `scripts/list_copy/validation.py` — the actions and the four parts
+- `scripts/list_copy/validation_result.py` — the names, the report and the comparison
+- `scripts/list_copy/test_validation.py` — the coverage of each table row
+- `config/list_copy.conf` — `validation.operation_seconds` (420) and `validation.limit_seconds` (7200)
+- `docs/as-built/list-copy.md` — the report and the refusals
 
-**Workers:** 1 writer + 1 tester — the operations are one table.
-- `impl` — `validation_list.py`, `validation.py`
-- `test` — `test_validation.py`: the coverage of each table row
+**Binds later work:** the operation names, the action types, `missing()` and the report keys.
 
-**State:** only files in the sealed copy and the report folder
-
-**Constraints from prior phases:** Phase 2 fixes the form of an operation and of a result.
-
-**Acceptance gate:** `list_copy/test_validation.py` passes, the type check is clean and the affected gate passes. Two runs give equal results. The report names each `not built` row and its step.
+**Gotchas:** a complete run needs about 25 minutes. Each run copies the live List of its moment, so a live change between two runs can make a real difference in the comparison.
 
 ### Phase 4 — The Sequence view (step 17)  · status: todo
 
@@ -251,7 +247,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 ### Phase 7 — The operations of the new model (step 30a, second part)  · status: todo
 
-**Depends on:** Phase 3. Outside this plan: steps 21B, 22B, 23B, 25 and 26B.
+**Depends on:** Phases 3 and 4. Outside this plan: steps 21B, 22B, 23B, 25 and 26B.
 
 #### Work Order
 
@@ -259,26 +255,47 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Spec:**
 1. The copy of a validation run has the model switch on (`list_settings`). The switch is a setting of the copy only.
-2. Add one operation for each row of: the step events (late, repeated, equal time, old count), the readiness table, the result table of the work read, the take and the design take with two takers at once, the "not before" wake, the 11 cases of rule 12, each row of the approval buttons table with both buttons, the counted state table, and the counted states of decision 5.
-3. The operations of Phase 3 run again with the switch on. Part 3 of each result comes from the work read of sneezy.
-4. A repeating role, a restart and a failed send use the tools that `inside.py` has. A failed send restarts the page server, because the server sends a pending message again only at its start.
-5. Connect the count of the Sequence heading ("14 of 31 closed") to the closed count that the unit happy makes. This is one line in `sequence_view.py`, with one test.
+2. Replace every `missing()` entry of `validation_list.py`. Keep the present operations and their names.
+   - Cover each table of sections 2 and 4 of the source plan: the step events, the readiness table, the result table of the work read, the takes, the wake, the design take, the 11 cases of rule 12, the approval table and the counted states.
+   - Include the Waiting on question mark, the four found-work answers, the Scheduled and Plan workflows, rules 4, 5, 6 and 8, and every button.
+   - Give each step event (late, repeated, equal time, old count) and each approval button its own action. Test both cases of decision 5 separately.
+3. The operations of Phase 3 run again with the switch on. Part 3 of each result comes from the work read of sneezy: `owner_work.read_many()` reads all test owners at one time.
+   - Record the result case, the place, the reasons and the visibility of each test item. Keep hidden Questions and finished items in the report.
+   - Use `WorkCase`, `NoPlace` and `NoStep` at this boundary. A hidden item is different from a visible item with no place. `NotBuilt` means only work that is not finished.
+   - Test an unreadable order, a dependency across owners, a counted Plan and a style item.
+4. Let one operation make several items. Extend the action types and `Validation.name_addition` for Plan saves, approvals, found work and conversions.
+   - Name each new item by its result line. Keep reserved numbers across edits.
+   - Test an approval after an interrupted write, a repeated approval and two lines with the same number.
+5. For each take case, start two tool processes together. Exactly one starts the work or the design.
+6. For a failed wake, set `inside.answer_sends("failed 3")`, restore the sends and run the scheduled job again. Check the same once key, one delivery and one wake entry. The item stays Queued until its owner takes it. Restart `PageServer` only for a pending page delivery.
+7. Read the visible `[data-item-step]` of each page and change its words to the fixed name through `steps.*.shown`. Record an absent step explicitly. Use the Turn into menu for each required target. Test the step events also across a restart. For `rules.8`, use the workflow rename of `proof.py`.
+8. Show the closed count in the Sequence heading ("14 of 31 closed"). Pass `PlanCount.text` from `plan_state.py` through `list_page.py` to `sequence_view.py`, and put it in the version of the Sequence. Test a Plan member outside the sequence, a changed count and an item without a Plan.
+9. Let two validations start from the same sealed starting records. A change of the live List between two copies then makes no difference.
 
 **Files:**
 - `scripts/list_copy/validation_list.py` — the operations
-- `scripts/list_copy/validation.py` — the switch, the work read
-- `scripts/list_copy/test_validation.py` — the coverage
-- `scripts/review_links/sequence_view.py`, `scripts/review_links/test_sequence_view.py` — the closed count
+- `scripts/list_copy/validation.py` — the switch, the work read, the new actions
+- `scripts/list_copy/validation_result.py` — names for run IDs, wake keys, event IDs and Plan references
+- `scripts/list_copy/inside.py`, `scripts/list_copy/proof.py`, `scripts/list_copy/box.py` — two takers, the failed wake, the shared start
+- `scripts/list_copy/stand_ins/clock/usercustomize.py` — the clock
+- `config/list_copy.conf` — the limits
+- `scripts/list_copy/test_validation.py`, `scripts/list_copy/test_list_copy.py` — tests
+- `scripts/review_links/list_page.py`, `scripts/review_links/sequence_view.py`, `scripts/review_links/test_sequence_view.py` — the closed count
 
-**Workers:** 1 writer + 1 tester — the operations are one table.
-- `impl` — `validation_list.py`, `validation.py`, `sequence_view.py`
-- `test` — `test_validation.py`, `test_sequence_view.py`
+**Workers:** 1 writer + 1 tester — the operations are one table and one driver.
+- `impl` — `validation_list.py`, `validation.py`, `validation_result.py`, `inside.py`, `proof.py`, `box.py`, `usercustomize.py`, `list_copy.conf`, `list_page.py`, `sequence_view.py`
+- `test` — `test_validation.py`, `test_list_copy.py`, `test_sequence_view.py`
 
 **State:** only files in the sealed copy and the report folder
 
-**Constraints from prior phases:** Phase 3 names each missing row and its step.
+**Constraints from prior phases:**
+- `validation_list.missing(table, step, rows)` names each row that main cannot run and its step. `validation.py` also records `NotBuilt` for the work read ("23") and the page step ("21") of each operation.
+- The actions are `Tool`, `Press`, `MoveUp`, `FileQuestion`, `AnswerQuestion`, `Refusal` and `NotBuilt`. A `Refusal` holds the exact error text.
+- The clock is fixed and moves one hour for each operation. Monotonic time stays real.
+- One operation has 420 seconds and a run has 7200 seconds. The present 140 operations need about 25 minutes. Measure the complete run.
+- Read these tools and do not repeat their code: `scripts/production/owner_work.py`, `work_read.py`, `plan_state.py`, `plan_approval.py`, `scripts/direct/plan_tool.py`, `plan_sequence.py`. Read `config/workflow.conf` for each fixed name.
 
-**Acceptance gate:** `list_copy/test_validation.py` passes, the type check is clean and the affected gate passes. The report has no `not built` entry. Two runs give equal results.
+**Acceptance gate:** two validations from the same starting records and the same revision give complete reports with no failure and `not_built_count == 0`, and `compare` returns 0. The comparison keeps each unexpected record change. `list_copy/test_validation.py`, `list_copy/test_list_copy.py` and `review_links/test_sequence_view.py` pass, the type check is clean and the affected gate passes. After a change of the copy, the seal proof passes again.
 
 ### Phase 8 — The report for nate (step 30, parts b to e)  · status: todo
 
@@ -289,25 +306,42 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 **Goal:** one command runs step 30 on a fresh copy of the main of that day and makes the report that nate checks.
 
 **Spec:**
-1. The run has the five parts of step 30: (a) the fixed list; (b) the List stop and the cutover tool on the whole copy, with the checks of cutover steps 5 and 6; (c) the owner move of item 1103 and one owner; (d) the scripted role takes one item from start to Delivered; (e) one run of the daily follow-up.
+1. The run has the five parts of step 30: (a) the fixed list; (b) the List stop and the cutover tool on the whole copy, with the checks of cutover steps 5 and 6; (c) the owner review and the owner move of item 1103 and one more owner; (d) the scripted role takes one item from start to Delivered; (e) one run of the daily follow-up.
+   - Take one fresh starting copy at revision R. Part (a) runs on its own copy of that start.
+   - Part (b) runs on the unchanged starting records, with the old model and the normal time. Test that no test role, test item or validation clock gets into it.
+   - Release the stop of the rehearsal before parts (c) to (e).
 2. The script calls the tools of steps 27, 28 and 29. It does not repeat their code.
-3. The report has the revision, the results of (a), the time of each part of the stop, pictures, one recording from the box browser and the outbox. `ffmpeg` makes the recording from browser pictures; the box has no screen.
-4. The report page is dark, for a desktop, and in the words of nate. It shows failures first. Send its path to workqueue.
-5. The report states the two numbers for the Go request: the sum of the stop limits and the restore time.
+3. Keep `report.json` of part (a) readable for `list_copy.py compare`. Store the other results in separate files.
+   - The report has the revision, the results of (a), the time of each part of the stop, pictures, one recording from the box browser and the outbox. `proof.Page.picture` makes the frames and `ffmpeg` makes the recording; the box has no screen.
+   - Export each file before the copy closes. Test the report after the copy is gone, a failed operation, an early end and a failed recording.
+4. The report page is dark, for a desktop, and in the words of nate. Send its path to workqueue.
+   - Show failures first. Then show each expected refusal with its operation and its exact reason.
+   - Show the copied Review fault alerts separately, from `background`. A change of an unrelated record stays with its operation.
+   - Show the number of completed operations when a run ends early.
+   - Test that a changed refusal changes the comparison, and that a `background` alert alone does not.
+5. The report states two separate numbers for the Go request: the sum of the stop limits of cutover steps 2 to 7, with each limit, and the measured restore time.
+   - The restore time comes from a recovery rehearsal at revision R. A successful cutover does not measure it.
+   - Give the report path, revision R, and what Go and No do. A missing measurement shows as missing.
 
 **Files:**
-- `scripts/list_copy/validation.py` — parts (b) to (e)
+- `scripts/list_copy/full_run.py` — new: parts (b) to (e)
+- `scripts/list_copy/validation.py` — part (a) from the shared start
 - `scripts/list_copy/validation_report.py` — new: the report page and the recording
 - `scripts/list_copy/list_copy.py` — the full run
-- `scripts/list_copy/test_validation.py` — tests
+- `scripts/list_copy/test_validation.py`, `scripts/list_copy/test_validation_report.py` — tests; the second is new
 - `docs/as-built/list-copy.md` — the full run
 
-**Workers:** 2 writers — the report page is separate from the run.
-- `impl` — `validation.py`, `list_copy.py`, `test_validation.py`, `docs/as-built/list-copy.md`
-- `test` — opens as impl: `validation_report.py`
+**Workers:** 2 writers — the report page is separate from the run. They agree on the input form of the report first.
+- `impl` — `full_run.py`, `validation.py`, `list_copy.py`, `test_validation.py`, `docs/as-built/list-copy.md`
+- `test` — opens as impl: `validation_report.py`, `test_validation_report.py`
 
 **State:** only files in the sealed copy and the report folder
 
-**Constraints from prior phases:** Phase 2 makes `compare`; the cutover compares its own run with the report folder of this phase.
+**Constraints from prior phases:**
+- Phase 2 makes `compare`; the cutover compares its own run with the report folder of this phase.
+- `background` holds only the copied Review fault alerts, and `compare` ignores it. `compare` checks the refusal and the failures of each operation.
+- `box.py` removes the copy at its end, and its Git checkout in the box is empty. Keep revision R separate from that checkout.
+- Read these tools and check their interfaces after their merges: `scripts/production/cutover.py`, `cutover_proof.py`, `owner_mapping.py`, `owner_transfer.py`, `workflow_scan_job.py` and `scripts/list_stop/list_stop.py`.
+- The restart and page checks use the programs of the box. Check the copied plans and queue sources against `manifest.py`.
 
-**Acceptance gate:** `list_copy/test_validation.py` passes, the type check is clean and the affected gate passes. One full run on the main of that day gives the report with no failure. simone and then nate check the report.
+**Acceptance gate:** `list_copy/test_validation.py` and `list_copy/test_validation_report.py` pass, the type check is clean and the affected gate passes. One full run on the main of that day completes all five parts with no failure. `compare` reads the exported part (a). The page agrees with the approved desktop picture. simone and then nate check the report.

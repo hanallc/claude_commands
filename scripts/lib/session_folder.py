@@ -26,6 +26,7 @@ import fcntl
 import json
 import math
 import os
+import pwd
 import re
 import sys
 import time
@@ -140,6 +141,26 @@ def in_session_folder(path: Path) -> bool:
 def is_unit_folder(path: Path) -> bool:
     """Check whether the path is the run folder of a unit that has no run level."""
     return path.name == UNIT and path.parent.parent == session_root()
+
+
+def live_run(path: Path) -> Path | None:
+    """The live run folder that holds the path. The temporary folder of a run is not a part of it.
+
+    The repository configuration gives the root, so the private session root of a test does not change the answer.
+    """
+    settings = conf.repository_root() / "config/build_folders.conf"
+    if not settings.is_file():
+        return None
+    configured = conf.read(settings).text("roots.session")
+    if configured.startswith("~/"):
+        configured = pwd.getpwuid(os.getuid()).pw_dir + configured[1:]
+    root = Path(configured).resolve()
+    resolved = path.resolve()
+    parts = resolved.relative_to(root).parts if resolved.is_relative_to(root) else ()
+    length = {UNIT: 2, RUN: 3}.get(parts[1], 0) if len(parts) > 1 else 0
+    if not length or len(parts) < length or parts[length:length + 1] == (TEMP,):
+        return None
+    return root.joinpath(*parts[:length])
 
 
 def former_root() -> Path:
@@ -265,12 +286,15 @@ def write_record(folder: Path, record: FolderRecord) -> None:
         os.close(holds)
 
 
+def _lock_wait_seconds() -> float:
+    return conf.read_or_repository("build_folders").value(
+        "session.lock_wait_seconds", lambda value: float(conf.decimal(value)), default=2.0)
+
+
 @contextmanager
 def root_lock(root: Path, *, deadline: float = math.inf) -> Generator[None]:
     """Acquire the root lock before the configured or caller deadline."""
-    seconds = conf.read_or_repository("build_folders").value(
-        "session.lock_wait_seconds", lambda value: float(conf.decimal(value)), default=2.0)
-    stop = min(deadline, time.monotonic() + seconds)
+    stop = min(deadline, time.monotonic() + _lock_wait_seconds())
     with (root / LOCK).open("a", encoding="utf-8") as handle:
         while True:
             try:
@@ -346,16 +370,12 @@ def _session_runs(session_id: str, registry: session_records.RegistryRead | None
     return not isinstance(state, session_records.SessionNotLive)
 
 
-def _reserve_indexed_running_sessions(root: Path) -> None:
-    """Reserve the indexed name of a running session whose legacy folder disappeared before the scan."""
-    from scripts.message import session_records
-
+def _missing_indexed_folders(root: Path) -> Iterator[tuple[str, Path]]:
     try:
         with os.scandir(root / INDEX) as entries:
             links = [entry.name for entry in entries if entry.is_symlink() and SESSION_ID.fullmatch(entry.name)]
     except FileNotFoundError:
         return
-    registry: session_records.RegistryRead | None = None
     for session_id in links:
         try:
             name = os.readlink(root / INDEX / session_id)
@@ -365,12 +385,36 @@ def _reserve_indexed_running_sessions(root: Path) -> None:
         if (name.startswith(".") or Path(name).name != name or os.path.lexists(folder)
                 or _read_record_at(record_path(folder)) is not FolderRecordRead.ABSENT):
             continue
-        registry = session_records.read_registry() if registry is None else registry
-        if _session_runs(session_id, registry):
+        yield session_id, folder
+
+
+class FolderSelection(Enum):
+    CALLER = "choose a folder for the caller"
+    SESSION_MOVE = "preserve the recorded session"
+
+
+@dataclass(frozen=True)
+class LaunchSessionCheck:
+    stopped: frozenset[str]
+
+
+def _reserve_indexed_running_sessions(root: Path, check: FolderSelection | LaunchSessionCheck) -> None:
+    """Keep the indexed name when the session can still run."""
+    from scripts.message import session_records
+
+    registry: session_records.RegistryRead | None = None
+    for session_id, folder in _missing_indexed_folders(root):
+        if isinstance(check, LaunchSessionCheck):
+            running = session_id not in check.stopped
+        else:
+            if registry is None:
+                registry = session_records.read_registry()
+            running = _session_runs(session_id, registry)
+        if running:
             write_record(folder, FolderRecord(owner=session_id, session_id=session_id))
 
 
-def _move_legacy_records(root: Path) -> None:
+def _move_legacy_records(root: Path, check: FolderSelection | LaunchSessionCheck = FolderSelection.CALLER) -> None:
     """Move legacy records once per root. Hold the root lock."""
     if (root / HOLDS / LEGACY_RECORDS_MOVED).is_file():
         return
@@ -397,7 +441,7 @@ def _move_legacy_records(root: Path) -> None:
                 complete = False
     if not complete:
         return
-    _reserve_indexed_running_sessions(root)
+    _reserve_indexed_running_sessions(root, check)
     holds = _open_holds(root, create=True)
     try:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -436,13 +480,17 @@ def hold_folder_publication(root: Path, folders: Iterable[Path], *, migrate: boo
     """Hold session folders and their records before taking the root lock."""
     boundary = root.resolve()
     legacy = legacy_publication_paths(root) if migrate else ()
-    paths = tuple(boundary / path.relative_to(root) for path in (*folders, *legacy, root / HOLDS, root / INDEX, root / LOCK))
+    shared = {boundary / HOLDS, boundary / INDEX, boundary / LOCK}
+    paths = [boundary / path.relative_to(root) for path in (*folders, *legacy)]
+    paths.extend(shared)
     selected = folder_publication.path_change_names(paths)
     known = {name.path for name in selected}
     fallback = (folder_publication.PublicationName(boundary, path)
                 for path in dict.fromkeys(paths) if path not in known)
     names = (*selected, *fallback)
-    with folder_publication.hold_publication_names(names, extend=True, wait=True):
+    with folder_publication.hold_publication_names(
+            [name for name in names if name.path not in shared],
+            shared=[name for name in names if name.path in shared], extend=True, wait=True):
         if root.resolve() != boundary:
             raise OSError(f"{root}: the session root changed")
         if migrate and set(legacy_publication_paths(root)).difference(legacy):
@@ -525,13 +573,8 @@ def folder_publication_candidates(root: Path, base: str) -> list[Path]:
     return publication_candidates(root, _folder_candidates(root, base))
 
 
-class FolderSelection(Enum):
-    CALLER = "choose a folder for the caller"
-    SESSION_MOVE = "preserve the recorded session"
-
-
 def _claim_allowed(folder: Path, claimant: FolderRecord, hold: int | FolderHold,
-                   selection: FolderSelection = FolderSelection.CALLER) -> bool:
+                   selection: FolderSelection | LaunchSessionCheck) -> bool:
     if hold is FolderHold.BUSY:
         return False
     record = _read_record_at(record_path(folder))
@@ -540,17 +583,15 @@ def _claim_allowed(folder: Path, claimant: FolderRecord, hold: int | FolderHold,
         record = _read_record_at(folder / LEGACY_RECORD)
     if isinstance(record, FolderRecordRead):
         return record is FolderRecordRead.ABSENT
+    if isinstance(selection, LaunchSessionCheck) and record["session_id"] not in selection.stopped:
+        return False
     if _staff_owned(record) and (not _staff_owned(claimant) or claimant["owner"] != record["owner"]):
         return False
     if not current or hold is FolderHold.ABSENT or selection is FolderSelection.SESSION_MOVE:
         return record["session_id"] == claimant["session_id"] or (
-            current and hold is FolderHold.ABSENT and _reservation_ended(folder, record))
+            current and hold is FolderHold.ABSENT and not os.path.lexists(folder)
+            and (isinstance(selection, LaunchSessionCheck) or not _session_runs(record["session_id"])))
     return True
-
-
-def _reservation_ended(folder: Path, record: FolderRecord) -> bool:
-    """A record without a lock file (a mover or cutover reservation) ends with its folder and its session."""
-    return not os.path.lexists(folder) and not _session_runs(record["session_id"])
 
 
 def select_folder(root: Path, base: str, claimant: FolderRecord, *,
@@ -565,30 +606,35 @@ def select_folder(root: Path, base: str, claimant: FolderRecord, *,
     raise AssertionError("folder candidates ended")
 
 
-@dataclass
-class _WalkRegistry:
-    """One session registry read for a launch walk, which holds the session root names (List 2828).
+def _check_launch_sessions(root: Path, candidates: list[Path], deadline: float) -> LaunchSessionCheck:
+    """Check the owners under their publication holds before taking the root lock."""
+    from scripts.message import session_records
 
-    A background session runs without its folder lock, so the registry decides. A read with an unreadable record
-    falls back to a read for each session, because only that read can show the record is another session's.
-    """
-
-    deadline: float
-    reading: session_records.RegistryRead | None = None
-
-    def runs(self, folder: Path) -> bool:
-        from scripts.message import session_records
-
+    sessions: set[str] = set()
+    for folder in candidates:
         record = read_record(folder)
-        if record is None:
-            return False
-        if self.reading is None:
-            try:
-                self.reading = session_records.read_registry(deadline=self.deadline)
-            except session_records.RegistryReadExpired as error:
-                self.reading = error.registry
-        shared = None if self.reading.unreadable else self.reading
-        return _session_runs(record["session_id"], shared, deadline=self.deadline)
+        if record is not None:
+            # A busy folder stays unavailable even if its lock opens during the scan.
+            with ended_folder_hold(folder) as available:
+                if available:
+                    sessions.add(record["session_id"])
+    if not (root / HOLDS / LEGACY_RECORDS_MOVED).is_file():
+        sessions.update(session for session, _ in _missing_indexed_folders(root))
+    if not sessions:
+        return LaunchSessionCheck(frozenset())
+    registry = session_records.read_registry(deadline=deadline)
+    # An unreadable record can belong to another session. Check each ID in that case.
+    shared = None if registry.unreadable else registry
+    return LaunchSessionCheck(frozenset(session for session in sessions if not _session_runs(session, shared, deadline=deadline)))
+
+
+@contextmanager
+def _launch_selection(root: Path, candidates: list[Path], deadline: float) -> Generator[LaunchSessionCheck]:
+    with hold_folder_publication(root, candidates, migrate=True):
+        check = _check_launch_sessions(root, candidates, deadline)
+        with root_lock(root, deadline=deadline):
+            _move_legacy_records(root, check)
+            yield check
 
 
 def _save_folder(root: Path, folder: Path, record: FolderRecord) -> None:
@@ -748,15 +794,14 @@ def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str
     claimant = (staff_folder_record(resolved_member.id, session_id) if resolved_member is not None
                 else FolderRecord(owner=session_id, session_id=session_id))
     candidates = publication_candidates(root, _launch_candidates(root, resolved_member, session_id, cwd, environment, math.inf))
-    with hold_folder_publication(root, candidates, migrate=True), selection_lock(root, deadline=deadline):
-        registry = _WalkRegistry(deadline)
+    with _launch_selection(root, candidates, deadline) as check:
         current = publication_candidates(root, _launch_candidates(root, resolved_member, session_id, cwd, environment, deadline))
         if set(current).difference(candidates):
             raise BlockingIOError(f"{root}: the launch names changed")
         for folder in current:
             _check_selection_deadline(deadline)
             hold = _take_hold(folder, create=False)
-            if not _claim_allowed(folder, claimant, hold) or registry.runs(folder):
+            if not _claim_allowed(folder, claimant, hold, check):
                 if isinstance(hold, int):
                     os.close(hold)
                 continue
@@ -777,11 +822,25 @@ def _prepare_launch(root: Path, launch: ClaudeLaunch, environment: dict[str, str
     raise AssertionError("folder candidates ended")
 
 
+def _prepare_with_retry(root: Path, launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
+                        member: Member | FolderOwner, deadline: float) -> ClaudeLaunchEnvironment:
+    retry_until = min(deadline, time.monotonic() + _lock_wait_seconds())
+    while True:
+        try:
+            return _prepare_launch(root, launch, environment, cwd, member, deadline)
+        except BlockingIOError:
+            # Never wait with a borrowed hold.
+            if folder_publication.publication_hold.get() is not None or time.monotonic() >= retry_until:
+                raise
+            deadline = retry_until
+
+
 @contextmanager
 def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path, *,
                    member: Member | FolderOwner = FolderOwner.LOOK_UP_SESSION,
                    deadline: float = math.inf,
-                   on_publication_held: Callable[[str], None] | None = None) -> Generator[ClaudeLaunchEnvironment]:
+                   on_publication_held: Callable[[str], None] | None = None,
+                   on_error: Callable[[OSError | ValueError], None] | None = None) -> Generator[ClaudeLaunchEnvironment]:
     """Hold the folder across exec. Pass its descriptor to a subprocess when needed.
 
     A held publication name does not stop the launch, so its line is told only when the launch fails."""
@@ -793,14 +852,21 @@ def prepare_launch(launch: ClaudeLaunch, environment: dict[str, str], cwd: Path,
     prepared = ClaudeLaunchEnvironment(fallback)
     try:
         root = configured_root(environment)
-        if root.exists():
-            prepared = _prepare_launch(root, launch, environment, cwd, member, deadline)
+        try:
+            _ = root.stat()
+        except FileNotFoundError as error:
+            if on_error is not None:
+                on_error(error)
+        else:
+            prepared = _prepare_with_retry(root, launch, environment, cwd, member, deadline)
     except folder_publication.PublicationNameHeld as error:
         if on_publication_held is not None:
             on_publication_held(str(error))
         else:
             held = str(error)
     except (OSError, ValueError) as error:
+        if on_error is not None:
+            on_error(error)
         print(f"session folder: {error}", file=sys.stderr)
     try:
         yield prepared

@@ -8,15 +8,16 @@ except FileNotFoundError:
 
 from dataclasses import dataclass
 from datetime import datetime
+import os
 from pathlib import Path
 import sys
 import time
 import uuid
 
 from scripts.build_hold.override_guard import SharedStateWriteRefused
-from scripts.build_queue import admission_protocol, admission_records, approved_moves
-from scripts.build_queue.build_queue import select_step
+from scripts.build_queue import admission_protocol, admission_records, approved_moves, queue_snapshot
 from scripts.buildlog import store
+from scripts.lib import conf, machines
 from scripts.lib.user_zone import user_zone
 from scripts.lint import memory_admit
 from scripts.message import unit_labels
@@ -40,9 +41,83 @@ def actor_agent(actor: str) -> str:
 def record(directory: Path, action: approved_moves.MoveRun | approved_moves.GrantMoves | approved_moves.RevokeGrant,
            unit: str, actor: str, words: str) -> int:
     entry = approved_moves.PersonAction(uuid.uuid4().hex, action, unit, actor, actor_agent(actor), time.time(), words)
-    approved_moves.save_action(directory, entry)
+    try:
+        approved_moves.save_action(directory, entry)
+    except approved_moves.RevokeRefused as error:
+        print(f"build queue: {error}")
+        return 3
     print(f"build queue: recorded {entry.id}")
     return 0
+
+
+@dataclass(frozen=True)
+class SelectedStep:
+    row: admission_records.Waiter
+    place: int
+
+
+def waiting_positions(reading: admission_records.QueueRead) -> dict[int, admission_records.WaitingStep]:
+    """Use the same place numbers as the Builds page."""
+    kept = {place.position for place in reading.numbered_held_places(memory_admit.waiter_order)}
+    positions: dict[int, admission_records.WaitingStep] = {}
+    position = 1
+    for step in memory_admit.numbered_waiting_view(reading).view.waiting:
+        while position in kept:
+            position += 1
+        positions[position] = step
+        position += 1
+    return positions
+
+
+def select_step(directory: Path, selector: str
+                ) -> SelectedStep | admission_records.HeldPlace | admission_records.NoWaiter | admission_protocol.Refused:
+    numeric = selector.isdecimal()
+    try:
+        reading = queue_snapshot.read_view_snapshot(directory).reading
+    except admission_protocol.AdmissionUnavailable:
+        if numeric:
+            raise admission_protocol.AdmissionUnavailable("a numeric selector requires the published queue view") from None
+        raise admission_protocol.AdmissionUnavailable("a named selector requires the complete published queue view") from None
+    kept = {place.position: place for place in reading.numbered_held_places(memory_admit.waiter_order)}
+    ranked = {(row["pid"], row["since"]): row for _, row in reading.ordered}
+    positions = {place: SelectedStep(row, place) for place, step in waiting_positions(reading).items()
+                 if (row := ranked.get((step.pid, step.since))) is not None}
+    # A kept place is found by the same number, session and folder as a waiting step (List 835).
+    entries: dict[int, SelectedStep | admission_records.HeldPlace] = {**positions, **kept}
+    if numeric:
+        return entries.get(int(selector), admission_records.NoWaiter())
+    ordered = [entries[place] for place in sorted(entries)]
+    floor_waiters = [ranked[key] for key in memory_admit.gpu_floor_waits(reading)]
+    sessions = [caller_session(entry) for entry in ordered]
+    sessions.extend(row.get("session_id", "") for row in floor_waiters)
+    labels = unit_labels.unit_labels_for(sessions, os.environ)
+    matching_sessions = {session for session, label in labels.items() if label.session == selector}
+    matching_sessions.add(selector)
+    if any(row.get("session_id", "") in matching_sessions or matches_folder(selector, row.get("folder", ""))
+           or selector == row.get("session_name") for row in floor_waiters):
+        try:
+            machine = next((host.alias for host in machines.workstations() if host.platform == "linux"), "Linux")
+        except conf.Unusable:
+            machine = "Linux"
+        return admission_protocol.Refused(f"the step waits for the {machine} safety floor and has no place in line")
+    for entry in ordered:
+        if caller_session(entry) in matching_sessions:
+            return entry
+    for entry in ordered:
+        folder = entry.folder if isinstance(entry, admission_records.HeldPlace) else entry.row.get("folder", "")
+        if matches_folder(selector, folder):
+            return entry
+        if isinstance(entry, SelectedStep) and selector == entry.row.get("session_name"):
+            return entry
+    return admission_records.NoWaiter()
+
+
+def matches_folder(selector: str, folder: str) -> bool:
+    return bool(folder) and selector in (folder, Path(folder).name)
+
+
+def caller_session(entry: SelectedStep | admission_records.HeldPlace) -> str:
+    return entry.session_id if isinstance(entry, admission_records.HeldPlace) else entry.row.get("session_id", "")
 
 
 @dataclass(frozen=True)
@@ -88,7 +163,7 @@ def step_unit(row: admission_records.Waiter) -> str:
     session = row.get("session_id", "")
     unit = row.get("unit", "")
     if not unit and session:
-        unit = memory_admit.queue_unit(unit, session, memory_admit.priority_labels([session]))
+        unit = memory_admit.queue_unit(unit, session, memory_admit.session_units([session]))
     return "" if unit in (unit_labels.OWNER_NOT_RECORDED, "—") else unit
 
 

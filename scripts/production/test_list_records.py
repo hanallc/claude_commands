@@ -39,17 +39,20 @@ class ListRecordTests(ListPageFixture):
                 links = [source.text for source in list_page.item_link_sources(current, current.log, current.next_step)]
                 self.assertEqual(words in links, visible)
                 facts, _ = list_page.project_studio_row(MORTY.id, current, "revision")
-                self.assertEqual(facts.get("feedback_recovery"), visible)
+                self.assertIs(facts.get("feedback_recovery"), True)
                 if not visible:
                     self.assertEqual(facts["feedback"], ("", "", ""))
                     self.assertIs(the_list.feedback_notice_time(current), list_records.NoTimestamp.UNSET)
                     self.assertEqual(list(list_page.unconfirmed_list_words(current)), [])
-                with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send:
+                with (patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as send,
+                      patch.object(the_list, "deliver_assignment") as assign):
                     list_page.recover_pending(self.root / "reviews")
                     if visible:
                         key = change_page.review_delivery_key(path, item.id, saved.request)
                         send.assert_called_once_with(OWNER.id, change_page.SENDER, words, key=key)
+                        assign.assert_not_called()
                     else:
+                        assign.assert_called_once()
                         send.assert_not_called()
                 after = list_records.load(MORTY.id, item.id)
                 self.assertEqual(the_list.feedback_requests(after)["request"].state, "sent" if visible else "pending")

@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts.lib import conf
+from scripts.lib import build_folders, conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.message import send, session_send
 from scripts.message.session_send_test_support import forbid_real_sender
@@ -235,6 +235,40 @@ class SessionSendTests(unittest.TestCase):
         with mock.patch.object(session_send, "SEND_SCRIPT", sender):
             command = session_send.send_argv("x", urgent=False)
         self.assertEqual(command, [sys.executable, str(sender), "x"])
+
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {"HOME": directory}):
+            installed = Path(directory) / ".claude/scripts/message/send.py"
+            installed.parent.mkdir(parents=True)
+            installed.touch()
+            local = Path(session_send.__file__).resolve().with_name("send.py")
+            override = Path(directory) / "override.py"
+            for case, marker, expected in (
+                ("copy", "", installed),
+                ("child", "", installed),
+                ("child test", build_folders.TEST_RUN_FOLDER_ENV, local),
+                ("current test", "", local),
+                ("direct test", build_folders.TEST_RUN_FOLDER_ENV, local),
+                ("gate module", build_folders.GATE_MODULE_FOLDER_ENV, local),
+                ("gate temporary folder", build_folders.GATE_MODULE_TEMP_DIR, local),
+                ("explicit", "", override),
+                ("no installation", "", local),
+            ):
+                with self.subTest(case=case), mock.patch.dict(os.environ, {"HOME": directory}, clear=case != "current test"):
+                    if marker:
+                        os.environ[marker] = directory
+                    if case == "no installation":
+                        installed.unlink()
+                    if case in ("child", "child test"):
+                        child = dict(os.environ)
+                        _ = os.environ.pop(marker, None)
+                        os.environ["HOME"] = str(Path(directory) / "parent")
+                        self.assertEqual(session_send.default_send_script(child), expected)
+                        continue
+                    if case == "explicit":
+                        command = session_send.send_argv("x", urgent=False, send_script=override)
+                    else:
+                        command = session_send.send_argv("x", urgent=False)
+                    self.assertEqual(command, [sys.executable, str(expected), "x"])
 
     def test_command_uses_the_selected_sender_and_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

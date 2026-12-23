@@ -37,6 +37,9 @@ class LandRecord(TypedDict):
     owners: NotRequired[list[str]]
     destination: NotRequired[str]
     group_id: NotRequired[str]
+    # The urgent claim that this land runs, and whether its push has started.
+    claim_id: NotRequired[str]
+    pushing: NotRequired[bool]
 
 
 class LandResult(TypedDict):
@@ -73,7 +76,7 @@ def results_path() -> Path:
 
 @contextmanager
 def landing(commits: Sequence[str], owners: Sequence[str] = (), *, group_id: str = "",
-            destination: str = "") -> Generator[None]:
+            destination: str = "", claim_id: str = "") -> Generator[None]:
     """Record the commits of this land, and the "unit phase" that owns each, while the caller runs it."""
     identity = process_start(os.getpid())
     if not isinstance(identity, Started):
@@ -86,6 +89,8 @@ def landing(commits: Sequence[str], owners: Sequence[str] = (), *, group_id: str
         record["destination"] = destination
     if group_id:
         record["group_id"] = group_id
+    if claim_id:
+        record["claim_id"] = claim_id
     write_text_atomic(path, json.dumps(record) + "\n")
     try:
         yield
@@ -105,6 +110,7 @@ def _read_land(path: Path) -> LandRecord | None:
     commits, owners = row.get("commits"), row.get("owners", [])
     if (type(pid) is not int or pid <= 0 or not isinstance(start, str) or not start
             or not isinstance(row.get("group_id", ""), str) or not isinstance(row.get("destination", ""), str)
+            or not isinstance(row.get("claim_id", ""), str) or not isinstance(row.get("pushing", False), bool)
             or not isinstance(commits, list) or not isinstance(owners, list)):
         return None
     if (all(isinstance(commit, str) for commit in cast(list[object], commits))
@@ -240,6 +246,20 @@ def update_landing(commits: Sequence[str], owners: Sequence[str], *, group_id: s
     if group_id:
         record["group_id"] = group_id
     write_text_atomic(path, json.dumps(record) + "\n")
+
+
+def own_claim() -> str:
+    """The urgent claim that this process runs, or no text."""
+    record = _read_land(lands_dir() / f"{os.getpid()}.json")
+    return record.get("claim_id", "") if record is not None else ""
+
+
+def note_push() -> None:
+    """Save in the caller's land record that its push starts."""
+    path = lands_dir() / f"{os.getpid()}.json"
+    if (record := _read_land(path)) is not None:
+        record["pushing"] = True
+        write_text_atomic(path, json.dumps(record) + "\n")
 
 
 def holds(running: Collection[str], commit: str) -> bool:

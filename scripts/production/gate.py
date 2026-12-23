@@ -3622,6 +3622,18 @@ def hold_checkout_code(mode: int) -> Generator[int]:
         yield lock.fileno()
 
 
+def pin_checkout_code() -> None:
+    """Read the code of a long run from one commit until the run ends or reloads.
+
+    A merge or promotion by another run can move the installed checkout while this run waits on its tests
+    (List 5884, List 6098).
+    """
+    from scripts.lib import code_pin
+
+    with hold_checkout_code(fcntl.LOCK_SH):
+        _ = code_pin.pin_code()
+
+
 def rollback_merge(repo: Path, baseline: str, *, checkpoint: str = "", recorded_merge: str = "",
                    recovery: GateRecovery | NoGateRecovery = NO_GATE_RECOVERY) -> None:
     with hold_checkout_code(fcntl.LOCK_EX):
@@ -5835,7 +5847,7 @@ def run_named_modules(repo: Path, names: Sequence[str], mode: SuiteMode, *,
         caller = step_identity(mode.value, str(repo))
         labels: Mapping[str, memory_admit.UnitMembership] = {}
         if caller.session_id and not caller.unit:
-            labels = memory_admit.priority_labels([caller.session_id])
+            labels = memory_admit.session_units([caller.session_id])
         if memory_admit.queue_unit(caller.unit, caller.session_id, labels) == exempt_unit:
             machine = HoldExemptNamedModuleMachine()
     selected = NamedModules(tuple(f"scripts/{name}" for name in names))

@@ -39,7 +39,7 @@ from scripts.agents.remote import local_machine
 from scripts.nightly_review import candidates
 from scripts.production.issues import Issue
 from scripts.production.investigation import InvestigationKind
-from scripts.production.staff_test_support import fixture_member
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id
 from scripts.review_links import (
     answer_sources, change_browser, change_page, question_record, for_you, page_frame, review_items, review_page, review_link,
     decision_items, for_you_page, list_page, efficiency_reviews, new_item_dialog, review_events,
@@ -54,6 +54,27 @@ from scripts.review_links.review_links_test_support import (
     browser_markup as browser_markup, retained_body as retained_body, old_review_report_rows, browser_pages,
     ReviewPageFixture,
 )
+
+
+class ScanAfterWrite(threading.Event):
+    """Replace the ready event of the Review worker: each scan call permits one scan, and shutdown wakes it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._permits: threading.Semaphore = threading.Semaphore(0)
+
+    def scan(self) -> None:
+        self._permits.release()
+
+    @override
+    def wait(self, timeout: float | None = None) -> bool:
+        _ = self._permits.acquire()
+        return self.is_set()
+
+    @override
+    def set(self) -> None:
+        super().set()
+        self._permits.release()
 
 
 class ReviewPageTests(ReviewPageFixture):
@@ -481,7 +502,7 @@ class ReviewPageTests(ReviewPageFixture):
         snapshot = review_page.build_snapshot(self.root)
         self.assertIsInstance(snapshot.records[key].source, review_items.QuestionSource)
         self.assertEqual(sum(entry['key'] == key for entry in snapshot.entries), 1)
-        self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.action_notices))
+        self.assertFalse(any('Studio' in notice or question.path.name in notice for notice in snapshot.notices))
 
     def test_refusal_link_waits_for_the_studio_receipt(self) -> None:
         members = staff.snapshot()
@@ -1561,7 +1582,7 @@ window.fetch=(url,options)=>{
     return Promise.resolve(Response.json({hold,seconds:0},{status:202,headers:{'X-Send-Hold':'held'}}));
    }
    if(url==='/send-hold/'+hold)
-    return Promise.resolve(Response.json({reason:reviewSaveUnconfirmed},{status:503}));
+    return Promise.resolve(Response.json({reason:'The server is busy.'},{status:503}));
    return fixtureFetch(url,options);
   };
   form.requestSubmit(form.querySelector('[value="read"]'));
@@ -3252,6 +3273,7 @@ function installCardTransport(view){
         self.assertFalse(set(keys.values()) & snapshot.records.keys())
         cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
         self.addCleanup(cache.close)
+        _ = cache.get()
         for path, repaired in repairs.items():
             with self.subTest(path=path.name):
                 published = threading.Event()
@@ -3879,6 +3901,42 @@ function installCardTransport(view){
                 selected = unpublished.resolve_list_link(self.root, link)
                 self.assertEqual(review_items.source_path(selected), review_items.source_path(item))
 
+    def test_linked_proposals_keep_their_status_in_each_read(self) -> None:
+        proposal, _ = self.decisions()
+        source = Path(proposal.removeprefix('proposal/'))
+        text = source.read_text()
+        author_left = re.sub(r'(?m)^proposed_by: .*$', f"proposed_by: {fixture_runtime_id('author-left')}", text)
+        self.assertNotEqual(author_left, text)
+        keys: dict[str, str] = {}
+        for name, content in (('left', author_left), ('closed', author_left.replace('status: open', 'status: closed')),
+                              ('damaged', text.replace('status: open', 'status: open\nreview_state: blocked')),
+                              ('removed', None)):
+            path = source.with_name(f'linked-{name}.md')
+            if content is not None:
+                _ = path.write_text(content)
+            keys[name] = review_items.proposal_record_key(path)
+        owner = fixture_member("producer", name="morty").id
+        first = the_list.add(owner, "First", owner=list_records.UnassignedOwner.NATE, source="test", changes={})
+        first = the_list.link(owner, first.id, (keys['left'], keys['closed'], keys['damaged']), source='test')
+        second = the_list.add(owner, "Second", owner=list_records.UnassignedOwner.NATE, source="test", changes={})
+        _ = the_list.link(owner, second.id, (keys['removed'],), source='test')
+        snapshot = review_page.build_snapshot(self.root)
+        disk = list_page.LinkedReviewRead.FROM_DISK
+        with patch.object(review_items, 'log_source_failure'):
+            linked = list_page.linked_reviews(self.root, snapshot.members, disk, first)
+            updates = list_page.render_review_updates(self.root, snapshot.members, disk)
+        states = {keys['left']: review_items.ReviewState.OPEN, keys['closed']: review_items.ReviewState.DONE}
+        self.assertEqual({key: linked[key].state for key in linked}, states)
+        self.assertIn('data-list-review-read-error', updates)
+        done = updates.partition(f'data-list-review-key="{owner}/{second.id}"')[2].partition('</template>')[0]
+        self.assertIn('Reviews done', done)
+        self.assertNotIn('data-list-review-read-incomplete', done)
+        unpublished = replace(snapshot, records={}, list_detail_records={})
+        for key, state in states.items():
+            with self.subTest(key=key):
+                link = review_page.ListReviewLink(key, review_page.list_review_copy(linked[key]))
+                self.assertIs(unpublished.resolve_list_link(self.root, link).state, state)
+
     def test_malformed_linked_question_keeps_the_full_read_notice_and_other_records(self) -> None:
         keeper, identity, report, _ = self.completed_list_investigation()
         key = self.question()
@@ -4026,20 +4084,7 @@ function installCardTransport(view){
         keeper = self.prepare_list_handoff('C1', 'C2')
         reported = threading.Event()
         reports: list[str] = []
-        scan_ready = threading.Semaphore(0)
-
-        class ScanAfterWrite(threading.Event):
-            """Let the worker scan after a test write and wake it at shutdown."""
-
-            @override
-            def wait(self, timeout: float | None = None) -> bool:
-                _ = scan_ready.acquire()
-                return self.is_set()
-
-            @override
-            def set(self) -> None:
-                super().set()
-                scan_ready.release()
+        writes = ScanAfterWrite()
 
         def report(line: str) -> None:
             reports.append(line)
@@ -4058,7 +4103,7 @@ function installCardTransport(view){
         updates = (('new', lambda: self.file_list_handoff(keeper), {'page-owner/C1'}),
                    ('changed', change_handoff, {'page-owner/C2'}),
                    ('removed', path.unlink, set[str]()))
-        with (patch.object(cache, '_wake', ScanAfterWrite()),
+        with (patch.object(cache.readers.review, 'ready', writes),
               patch.object(review_page, 'build_snapshot', wraps=build) as full,
               ExitStack() as worker):
             _ = worker.callback(cache.close)
@@ -4069,7 +4114,7 @@ function installCardTransport(view){
                     _ = write()
                     # Finish the index write after a direct row edit or removal.
                     _ = the_list.handoff_list_records(())
-                    scan_ready.release()
+                    writes.scan()
                     self.assertTrue(reported.wait(TEST_HANG_GUARD_SECS),
                                     f'The worker did not publish the {operation} List handoff.')
                     cache.synchronize()
@@ -4099,6 +4144,7 @@ function installCardTransport(view){
         cache = review_page.ReviewSnapshotCache(self.root, start_worker=False, interval=0.02,
                                                 report=lambda _line: reported.set())
         self.addCleanup(cache.close)
+        _ = cache.get()
         path = self.file_list_handoff(keeper)
         key = self.question('A second source changed?')
         with (patch.object(review_page, 'build_snapshot', wraps=review_page.build_snapshot) as full,
@@ -4158,14 +4204,19 @@ function installCardTransport(view){
 
         _ = git('add', doc.name)
         _ = git('commit', '-m', 'Set the current proposals folder.')
-        cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
-        self.addCleanup(cache.close)
+        cache = review_page.ReviewSnapshotCache(self.root, start_worker=False)
         before = cache.get()
+        # The worker reads the sources only after each group of writes ends.
+        writes = ScanAfterWrite()
+        _ = self.enterContext(patch.object(cache.readers.review, 'ready', writes))
+        self.addCleanup(cache.close)
+        cache.start()
         folder = doc.parent
         self.assertIn(folder, before.source_checks.entries)
         builds = Mock(wraps=review_page.build_snapshot)
 
         def changes_seen(paths: Sequence[Path]) -> None:
+            writes.scan()
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             while any(cache.get().source_stamps[path] != review_page.source_stamp(path) for path in paths):
                 self.assertLess(time.monotonic(), deadline, 'The worker did not take the new stamps.')
@@ -4192,6 +4243,7 @@ function installCardTransport(view){
             _ = doc.write_text(doc.read_text() + '\n')
             _ = git('commit', '-am', 'Change the document.')
             _ = git('switch', 'main')
+            writes.scan()
             deadline = time.monotonic() + TEST_HANG_GUARD_SECS
             while not builds.called:
                 self.assertLess(time.monotonic(), deadline, 'A history change did not rebuild the snapshot.')

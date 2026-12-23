@@ -6,7 +6,8 @@ from scripts.lib.process_supervisor import ManagedProcess, launch as launch_proc
 
 from collections.abc import Callable, Generator, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -35,6 +36,7 @@ import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 import threading
 import time
+import tracemalloc
 from types import SimpleNamespace
 from typing import BinaryIO, Literal, TextIO, cast, final, override
 import unittest
@@ -585,7 +587,7 @@ class CloudGateHangGuard(unittest.TestCase):
 
     @override
     def run(self, result: unittest.TestResult | None = None) -> unittest.TestResult | None:
-        # A real launch watch can write aws-launch-problems.json after the fixture removes its state folder.
+        # A real launch watch can write aws-launch-causes.json after the fixture removes its state folder.
         with (self.watchdog.watch(), mock.patch.object(cloud_gate, 'alert_gate_fault'),
               mock.patch.object(s3_presign, 'Reader', FixtureArtifacts),
               mock.patch.object(launch_watch, 'start', self.launch_watch_starts.append)):
@@ -616,6 +618,111 @@ class GuestResultTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'exceeds the size limit'):
             _ = cloud_gate.read_guest_result(path, len(raw) - 1)
         self.assertEqual(path.read_bytes(), packed)
+
+    def gate_result(self, output: str = 'line "one"\n{[é') -> dict[str, object]:
+        job = {'suite': 'aws_target', 'module': 'test_ok.py', 'returncode': 0, 'seconds': 1.5, 'output': output,
+               'times': {'tests_run': 2, 'tests': [{'name': 'a', 'seconds': 0.5}]}, 'restart': ''}
+        check = {**job, 'times': {'reason': 'no tests'}, 'output': ''}
+        return {'attempt': 'attempt', 'gate_s': 12, 'gate': {'jobs': [job, check], 'executions': [job], 'seconds': 2.5},
+                'record': {'id': 'gate-attempt', 'modules': [{'output': output}, {}], 'status': 0}, 'empty': {}, 'none': None}
+
+    def kept_fields(self, row: dict[str, object]) -> dict[str, object]:
+        """Reduce a whole result to the fields that the row reader keeps."""
+        kept = deepcopy(row)
+        gate = kept.get('gate')
+        for key in ('jobs', 'executions'):
+            if isinstance(gate, dict) and isinstance(jobs := cast(dict[str, object], gate).get(key), list):
+                for job in cast(list[dict[str, object]], jobs):
+                    if 'output' in job:
+                        job['output'] = ''
+                    if 'times' in job:
+                        times = ledger.mapping(job['times'])
+                        job['times'] = {name: times[name] for name in ('tests_run', 'reason') if name in times}
+        record = kept.get('record')
+        if isinstance(record, dict) and 'modules' in record:
+            record['modules'] = []
+        return kept
+
+    def test_gate_result_reader_agrees_with_a_whole_read_for_each_damage(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        raw = json.dumps(self.gate_result(), ensure_ascii=False)
+        cut = [raw[:end] for end in range(len(raw))]
+        without_one = [raw[:at] + raw[at + 1:] for at in range(len(raw))]
+        extra_comma = [raw[:at] + ',' + raw[at:] for at in range(len(raw) + 1)]
+        refused = 0
+        for characters in (5, cloud_gate.RESULT_READ_CHARACTERS):
+            with mock.patch.object(cloud_gate, 'RESULT_READ_CHARACTERS', characters):
+                for text in (raw, raw + ' \n', raw + '{}', '[]', *cut, *without_one, *extra_comma):
+                    _ = path.write_text(text, encoding='utf-8')
+                    try:
+                        whole = cloud_gate.read(path)
+                    except ValueError:
+                        refused += 1
+                        with self.assertRaises(ValueError, msg=text):
+                            _ = cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result)
+                    else:
+                        self.assertEqual(cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result),
+                                         self.kept_fields(whole), text)
+        self.assertGreater(refused, 2 * len(cut))
+
+    def test_gate_result_reader_accepts_a_number_at_each_read_boundary(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        result = {**self.gate_result(), 'gate_s': 12.5, 'small': 1.5e-7, 'large': 1e+30, 'negative': -0.25}
+        raw = json.dumps(result)
+        _ = path.write_text(raw, encoding='utf-8')
+        for characters in range(1, len(raw) + 2):
+            with (self.subTest(characters=characters),
+                  mock.patch.object(cloud_gate, 'RESULT_READ_CHARACTERS', characters)):
+                self.assertEqual(cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result),
+                                 self.kept_fields(result))
+
+    def test_gate_result_reader_refuses_a_damaged_compressed_result(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        raw = json.dumps(self.gate_result()).encode()
+        packed = gzip.compress(raw)
+        for data in (b'', packed[:-4], packed[:len(packed) // 2], gzip.compress(b''), gzip.compress(raw[:-1]),
+                     raw.replace(b'line', b'l\xffne'), gzip.compress(raw.replace(b'line', b'l\xffne'))):
+            with self.subTest(size=len(data)):
+                _ = path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    _ = cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result)
+                self.assertEqual(path.read_bytes(), data)
+        _ = path.write_bytes(packed)
+        self.assertEqual(cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result),
+                         self.kept_fields(self.gate_result()))
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_gate_result_reader_does_not_hold_the_test_output(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        result = self.gate_result()
+        gate_row = ledger.mapping(result['gate'])
+        job, *_ = ledger.rows(gate_row, 'jobs')
+        gate_row['jobs'] = [{**job, 'output': 'x' * 100_000}] * 80
+        ledger.mapping(result['record'])['modules'] = [{'output': 'x' * 100_000}] * 80
+        cloud_gate.save(path, result)
+        size = path.stat().st_size
+        self.assertGreater(size, 15_000_000)
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        _ = cloud_gate.read_guest_result(path, decode=cloud_gate.read_gate_result)
+        cloud_gate.save_result_receipt(path, 5.0)
+        self.assertLess(tracemalloc.get_traced_memory()[1], size / 4)
+
+    def test_result_receipt_adds_only_the_receipt_time(self) -> None:
+        path = Path(self.enterContext(TemporaryDirectory())) / cloud_gate.RESULT_FILE
+        result = self.gate_result()
+        for end in ('', '\n', ' \r\n\t '):
+            with self.subTest(end=end):
+                _ = path.write_text(json.dumps(result) + end)
+                path.chmod(0o640)
+                cloud_gate.save_result_receipt(path, 1766483912.25)
+                self.assertEqual(cloud_gate.read(path), {**result, 'result_received_at': 1766483912.25})
+                self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+                self.assertEqual([entry.name for entry in path.parent.iterdir()], [path.name])
+        _ = path.write_text('damaged')
+        with self.assertRaises(ValueError):
+            cloud_gate.save_result_receipt(path, 1.0)
+        self.assertEqual(path.read_text(), 'damaged')
 
 
 class LaunchErrorCodeTests(unittest.TestCase):
@@ -1420,7 +1527,10 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
 
     def test_gate_startup_skips_a_blob_timestamp(self) -> None:
         import sqlite3
-        self.record_gate_startup()
+        self.record_gate_startup(seconds=90)
+        cloud_gate.append_launch(self.state, {'attempt': 'startup-history', 'result': 'launched',
+            'time': self.now - 180, 'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'mode': 'gate'},
+            gate_job=GATE_JOB_NOT_RECORDED)
         cloud_gate.append_launch(self.state, {'attempt': 'bad-startup', 'result': 'launched',
             'time': self.now - 180, 'region': 'fixture-region', 'instance_type': 'm7a.8xlarge', 'mode': 'gate'},
             gate_job=GATE_JOB_NOT_RECORDED)
@@ -4513,16 +4623,16 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                         self.advance(16)
                     return self.fake(arguments, **options)
 
-                def write(path: Path, content: str) -> None:
+                def replacement(path: Path, content: str | bytes, *, mode: int) -> AbstractContextManager[Path]:
                     if path == folder / cloud_gate.RESULT_FILE:
                         raise OSError(errno.ENOSPC, 'fixture receipt write')
-                    atomic_file.write_text_atomic(path, content)
+                    return atomic_file.prepared_replacement(path, content, mode=mode)
 
                 worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1, execute=transport),
                     self.book, self.settings, folder / 'reservation', clock=lambda: self.now, pause=self.advance)
                 with redirect_stderr(StringIO()) as errors, ExitStack() as fault:
                     if receipt_write_failed:
-                        _ = fault.enter_context(mock.patch.object(cloud_gate, 'write_text_atomic', side_effect=write))
+                        _ = fault.enter_context(mock.patch.object(cloud_gate, 'prepared_replacement', new=replacement))
                     if stderr_closed:
                         reader, writer = os.pipe()
                         os.close(reader)
@@ -5339,6 +5449,50 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         assert booking is not None
         self.assertEqual(booking.state, ledger.GateTerminated(int(started), 'i-cleanup'))
 
+    def test_stop_reports_booking_end_only_after_an_empty_launch_lookup(self) -> None:
+        override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=4\nresult_poll_s=2')
+        region = 'fixture-region'
+        expires = int(self.now) + 1020
+        reservation = ledger.GateReservation('attempt', int(self.now), expires, Decimal('.8'), Decimal('.02'),
+                                             region=region)
+        self.assertIsInstance(self.book.reserve_gate(self.settings, reservation), ledger.GateReserved)
+        cloud_gate.save(self.folder / 'launch.json', {'region': region, 'arguments': {'ClientToken': 'fixture-token'}})
+        sidecar = self.folder / 'sidecar'
+        worker = cloud_gate.GateWorker(AwsCli('fixture', region, 1, execute=self.fake), self.book,
+            self.settings, sidecar, clock=lambda: self.now, pause=self.advance)
+        unit = cloud_gate_run.gate_unit(self.folder)
+        arguments = ['cloud_gate', '--cleanup', str(self.folder), '--directory', str(self.state),
+                     '--sidecar', str(sidecar), '--settings', str(self.settings)]
+        gone = process_stop.UserUnitReading(process_stop.UserUnitState.GONE, '', '')
+        for lookups in (('empty',), ('error',), ('empty', 'found')):
+            with self.subTest(lookups=lookups):
+                controller = process_stop.GateController.register(unit, 10, self.folder)
+                self.fake.confirm_termination = False
+                self.fake.commands.clear()
+                with (mock.patch.dict(os.environ, {process_stop.GATE_CONTROLLER_ENV: str(controller.record),
+                                                  'INVOCATION_ID': 'a' * 32, 'USER_ZONE': 'Asia/Bangkok'}),
+                      mock.patch.object(sys, 'argv', arguments), redirect_stderr(StringIO()),
+                      mock.patch.object(cloud_gate, 'GateWorker', return_value=worker)):
+                    self.assertTrue(process_stop.start_gate_controller())
+                    for lookup in lookups:
+                        self.fake.has_instance = lookup == 'found'
+                        if lookup == 'error':
+                            self.fake.describe_errors = [AwsUnavailable('lookup failed')]
+                        self.assertEqual(cloud_gate.main(), 1)
+                self.assertTrue(any('Name=client-token,Values=fixture-token' in call for call in self.fake.commands))
+                self.assertEqual(self.fake.terminated, 'found' in lookups)
+                self.assertFalse(controller.record.with_suffix('.clean').exists())
+                with (mock.patch.object(process_stop, 'read_user_unit', return_value=gone),
+                      mock.patch.object(time, 'time', return_value=self.now),
+                      self.assertRaises(process_stop.GateControllerCleanupUnconfirmed) as stop):
+                    controller.stop()
+                expected = ('No machine was found. The booking stays until 08:17.' if lookups == ('empty',) else
+                            'No cleanup receipt: the cleanup did not finish. Its cause is in the cleanup log: '
+                            + f'{unit}. Read {controller.log_path}.')
+                self.assertEqual(str(stop.exception), expected)
+                booking, = self.book.read_snapshot().gate_reservations
+                self.assertTrue(ledger.gate_is_open(booking))
+
     def test_cleanup_reports_spending_changes_without_writing_the_receipt(self) -> None:
         override_fixture_settings(self.root / 'cloud_gate.conf', 'termination_timeout_s=4\nresult_poll_s=2')
         attempt, region = ledger.text(self.request, 'attempt'), 'fixture-region'
@@ -6031,7 +6185,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         worker = cloud_gate.GateWorker(AwsCli('build-scaler', 'fixture-region', 1), self.book, self.settings, sidecar)
         worker.kept_modules = 2
         _ = (self.folder / 'gate.log').write_text('Runner: 3 modules, whole machine, 8 CPUs\nfixture/test_ok.py exit=0 seconds=1.00\n')
-        worker.publish_log(self.folder)
+        _ = worker.publish_log(self.folder)
         self.assertEqual(progress_profile.read_counter(sidecar), progress_profile.ProgressCounter('modules', 3, 5))
 
     def test_a_lost_box_keeps_only_modules_with_no_red_or_stopped_result(self) -> None:
@@ -6039,7 +6193,7 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
                 + 'fixture/test_b.py exit=0 seconds=2.00\nfixture/test_c.py exit=0 seconds=3.00 stopped\n'
                 + 'other/test_d.py exit=0 seconds=4.00\n')
         modules = ['scripts/fixture/test_a.py', 'scripts/fixture/test_b.py', 'scripts/fixture/test_c.py']
-        self.assertEqual(cloud_gate_run.lost_box_passes(text, modules), {'scripts/fixture/test_a.py': 1.5})
+        self.assertEqual(cloud_gate_run.lost_box_passes(StringIO(text), modules), {'scripts/fixture/test_a.py': 1.5})
 
     def test_a_request_keeps_lost_passes_but_never_drops_every_module(self) -> None:
         box: dict[str, object] = {'attempt': 'lost', 'kept': [{'module': 'scripts/a/test_a.py', 'seconds': 1.5}]}
@@ -6444,6 +6598,40 @@ class CloudGateTests(CloudGateHangGuard, CostFixture):
         self.assertEqual([path.name for _, path in gate.module_order(modules, timings, repo)],
                          ['test_new.py', 'test_slow.py', 'test_fast.py'])
         self.assertEqual(outcome['status'], 'complete', outcome)
+
+    def test_gate_times_come_from_the_older_complete_index_during_a_rebuild(self) -> None:
+        override_fixture_settings(self.root / 'test_times.conf', 'slowest.claude_commands.runs=5')
+        module = 'scripts/fixture/test_slow.py'
+        self.record_gate_startup()
+        with closing(sqlite3.connect(index.index_path())) as connection, connection:
+            connection.execute("""INSERT INTO gate_runs
+                (id, src, started_at, step, vcpus, max_jobs, wall_s, modules_run, status, aborted, selection)
+                VALUES ('full', 'aws/2026-01.jsonl', '2026-01-15', 'gate', 16, 16, 300, 1, 0, 0, 'full')""").close()
+            connection.execute("""INSERT INTO gate_modules
+                (run_id, src, started_at, module_started_at, suite, module, attempt, restart, wall_s, status)
+                VALUES ('full', 'aws/2026-01.jsonl', '2026-01-15', '2026-01-15', 'fixture', 'test_slow.py', 1, '', 300, 0)""").close()
+
+        def times() -> tuple[object, ...]:
+            return (cloud_gate.gate_startup_seconds(self.state, self.now, 1200), cloud_gate.recorded_module_seconds([module]),
+                    cloud_gate.slow_module_seconds([module], 16), cloud_gate._full_gate_seconds(16, {}))  # pyright: ignore[reportPrivateUsage]
+
+        complete = index.index_path()
+        expected = (60, {module.removeprefix('scripts/'): 300}, {module: 300}, 300)
+        self.assertEqual(times(), expected)
+        rebuild = 'CREATE INDEX IF NOT EXISTS fixture_index ON steps (status)'
+        with mock.patch.object(index, 'COST_INDEXES', (*index.COST_INDEXES, rebuild)):
+            self.assertNotEqual(index.index_path(), complete)
+            self.assertFalse(index.index_path().exists())
+            self.assertEqual(times(), expected)
+            with closing(index.open_for_update(index.index_path())) as connection:
+                self.assertEqual(times(), expected)
+                connection.execute("INSERT INTO meta (key, value) VALUES ('updated_at', '100')").close()
+            # The new index is complete and has no gate rows.
+            self.assertEqual(times(), (cloud_gate.GateStartupUnmeasured(), {}, {}, 0.0))
+        self.assertEqual(times(), expected)
+        # The new index replaces the selected one before the open.
+        with mock.patch.object(index, 'complete_gate_index_in', side_effect=[self.root / 'removed.sqlite', complete]):
+            self.assertEqual(cloud_gate.slow_module_seconds([module], 16), {module: 300})
 
     def test_aws_outage_before_launch_allows_fallback(self) -> None:
         self.fake.upload_error = 'EndpointConnectionError'

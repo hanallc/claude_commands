@@ -14,7 +14,7 @@ from scripts.lib import names, session_folder
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.script_envelope import script_prompt
 from scripts.lib.test_names import fixture_names
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lib.unit_runs_test_support import bind_private_run_roots
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import sessions as runtime_sessions
@@ -433,7 +433,7 @@ class AddUnitTestCase(ShutdownTestCase):
                     "CODEX_MODELS_CACHE_FILE": str(codex_cache),
                     "CODEX_CATALOG_SYNC_STATE_FILE": str(sync_state)}
         self.env["STAFF_FILE"] = str(self.staff.staff_file)
-        socket_path = Path(self.enterContext(short_socket_directory())) / "claude.sock"
+        socket_path = Path(self.enterContext(shared_socket_directory())) / "claude.sock"
         messaging = socket.socket(socket.AF_UNIX)
         self.addCleanup(messaging.close)
         messaging.bind(str(socket_path))

@@ -24,7 +24,7 @@ review, gate and report. Every prompt sent to a worker carries them inline per
 - `verbose`: brief and gate each phase; bounded `auto` controls temporarily remove
   the per-phase stops without removing the briefings.
 - Free text amends or narrows the selected work.
-- In a sequenced plan, each phase represents one List item. Use the item number as the phase ID.
+- A plan with `### Item` headings is sequenced. Each phase represents one List item. Use the item number as the phase ID.
   The List holds its state and selects the next item. See “Sequenced plan” in `~/.claude/docs/direct_plan_format.md`.
 - `single` and `verbose` are mutually exclusive.
 
@@ -282,6 +282,8 @@ The closed list:
   If you have no showrunner and a refusal stops work, file the For you question.
   For a Go, have the item's producer open the ask with
   `the_list.py ask LN --kind go --target "<staff id>" --what "<change>" --why "<reason>"`.
+  As the owner, open a choice with
+  `the_list.py ask LN --kind choice --target "<staff id>" --what "Which view?" --why "The report has two views." --then "We update the report." --answer "Keep" --answer "Undo"`.
   The ask waits in the Studio. Send no push for it.
   An update to an earlier user push on the same subject reuses that push's `--key`,
   so silence keeps only the newest. A `--need blocked` push with a live earlier one
@@ -365,7 +367,8 @@ worker, per <WritePromptContract/> item 3. A live run keeps the worker's
 launcher attached, so the dispatch finishes only when the worker is done.
 Records are in `${SESSION_DIR}/detached_runs/`, each log beside its record.
 For Python test runs, pass `--kind python-tests` before `--`.
-To limit memory for the detached command, use this scope form.
+Background commands have an 8 GiB limit (`command.memory_max_gib`) that `systemd-run` can only reduce, so use `/build:hand_made` for more memory.
+Use this scope form for a smaller limit.
 
 ```sh
 systemd-run --user --scope --collect -q -p MemoryMax=<cap> -- <command>
@@ -399,11 +402,8 @@ only to complete a report.
   The sender restores a parked worker for delivery.
 - A detached `verify.sh` run uses the same record and command: `verify.sh`
   detaches through `detached_runs.py` and handles TERM to stop its step.
-- For a run in the memory queue, cancel its owning run as above. The queue
-  drops dead callers on its next read. It has no separate cancel command;
-  `memory_admit.py release` only releases a reservation. A clean queue cancel
-  and one command for all run kinds are not built yet; report any run you
-  cannot cancel.
+- Change the tests of a waiting run with `--replace <run id>` on `copies.py run` or `verify.sh`.
+- Remove a waiting run or a kept place with `~/.claude/scripts/lib/py ~/.claude/scripts/build_queue/queue_place.py withdraw <run id>`.
 </WorkerRuns>
 
 <WorkerLaunchFailure>
@@ -827,9 +827,45 @@ answer from the completed report and preserve the gate.
 </VerbosePostPhaseGate>
 
 <NextPhase>
-At <PhaseEnd/>'s next boundary, choose the next phase or close the plan.
-If no todo phase remains, run <FinalGate/>, <RunAsBuilt/>, the final <PeriodicCI/>
-point and <CICleanup/>, then <RunSummary/>.
+Use the headings of the current plan to select its steps.
+`plan_tool.py format` identifies the owner's work source only.
+
+A plan with `### Phase` headings keeps all phased plan steps, even if the owner moves to the List.
+At the next <PhaseEnd/> boundary, choose the next todo phase.
+When no todo phase remains, complete the plan in this order.
+
+1. Run <FinalGate/>.
+2. Run <RunAsBuilt/>.
+3. Run the final <PeriodicCI/> point.
+4. Run <CICleanup/>.
+5. Run <RunSummary/>.
+
+After the summary, a moved owner uses steps 1 to 4 below.
+A plan with `### Item` headings is sequenced. Its end does not trigger <FinalGate/> or end the run.
+For a sequenced plan or a moved owner without a current plan, use these steps.
+The session start shows the queue rows. Never start work from a saved copy.
+
+1. Read `the_list.py queue --owner <staff id>` before each start.
+   Read it again after any of these messages.
+   - “Item <n> can start: <title>”
+   - “Start L<n>: <title>”
+   - “You are the producer of item <n>: <title>”
+   - “New Task List item <n>. You are the assignee.”
+2. Continue the first row with `continue` that has work for you.
+   Skip rows with the step `merging` or `proving`.
+3. Otherwise, run `the_list.py take L<n>` for the first row with `take`.
+   Start the item only if the command prints `L<n> Working`.
+   After `not taken`, read the queue again.
+   If the same row still shows `take`, report the row and the printed text to the showrunner.
+   Do not repeat that take. For a different result, use the new rows from step 2.
+   If no row offers `take`, use the first design action.
+   - For `take-design`, run `the_list.py design-take --id L<n> --run <design run>`.
+   - For `continue-design`, continue the design of that item.
+4. If no row has an action for you, report that no work is ready.
+   End the turn with a wait per <WaitRecord/>.
+
+The tools record Writing, Reviewing, Testing, Merging and Proving. Never type a step.
+See “Unit work queue” in `docs/as-built/showrunner-automation.md`.
 
 For `next N`, decrement after completion and clear at zero. For `through X`,
 clear after X. In verbose mode outside an active window, use <PhaseEnd/>'s

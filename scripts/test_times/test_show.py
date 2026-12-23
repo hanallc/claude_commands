@@ -81,7 +81,7 @@ if sys.argv[3]:
     index.TABLES[table] = (columns + [('fixture_column', 'TEXT', 'fixture column')], key, description)
 event = socket.socket(fileno=int(sys.argv[4]))
 parent = os.getpid()
-update = index.update
+update = index.update_in
 if os.environ.get('TEST_LOCKED_INDEX'):
     from contextlib import contextmanager
     update_lock = index.update_lock_in
@@ -92,12 +92,12 @@ if os.environ.get('TEST_LOCKED_INDEX'):
         with update_lock(root):
             yield
     index.update_lock_in = report_update_lock
-def refresh():
+def refresh(root, *, build=True):
     if os.getpid() != parent:
         event.sendall(b'S')
         event.recv(1)
-    return update()
-index.update = refresh
+    return update(root, build=build)
+index.update_in = refresh
 status = main(sys.argv[5:])
 os.close(1)
 os.close(2)
@@ -1296,7 +1296,7 @@ with socket.socket(fileno=int(sys.argv[2])) as event, index.update_lock():
         with closing(sqlite3.connect(index_path_in(self.log))) as connection:
             _ = connection.execute("DROP TABLE gate_modules")
         for arguments in REPORT_COMMANDS:
-            with self.subTest(arguments=arguments), mock.patch.object(show.index, "update", return_value=0):
+            with self.subTest(arguments=arguments), mock.patch.object(show.index, "update_in", return_value=0):
                 status, output, errors = report_without_update(*arguments)
                 self.assertEqual(status, 1)
                 self.assertEqual(output, "")

@@ -530,11 +530,26 @@ class AllMachineSweepTests(unittest.TestCase):
     def test_kept_folder_sends_to_the_duty_holder(self) -> None:
         with (mock.patch.object(send_budget, "seconds", return_value=5),
               mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender):
-            sweep.send_sweep_keep(Path("/fixture/kept"), "fixture-key", "Folder kept.")
+            _ = sweep.send_sweep_keep(((Path("/fixture/kept"), "Folder kept."),), "fixture-key")
         sender.assert_called_once_with(session_send.send_argv(
             "--to", f"staff:{self.alert_holder.id}", "--from", "sweep", "--text",
-            "/fixture/kept kept: Folder kept. It needs a person before removal.", "--key", "fixture-key", "--once-per-key", urgent=False),
+            "1 build folder needs a person before removal:\n/fixture/kept: Folder kept.", "--key", "fixture-key", "--once-per-key", urgent=False),
             check=False, capture_output=True, text=True, timeout=5)
+
+    def test_long_sweep_notice_saves_the_complete_list(self) -> None:
+        rows = ((Path("/fixture/a"), "unsaved work"), (Path("/fixture/b"), "長" * 50000))
+        with (tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"HOME": home}),
+              mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender):
+            _ = sweep.send_sweep_keep(rows, "sweep-folders:fixture")
+            command = cast(list[str], sender.call_args.args[0])
+            message = command[command.index("--text") + 1]
+            report = Path(home) / removal_guard.LIST_DIRECTORY / "sweep-keeps/fixture.txt"
+            self.assertEqual(message.splitlines(), [
+                "2 build folders need a person before removal:", "/fixture/a: unsaved work", f"and 1 more: {report}",
+            ])
+            self.assertEqual(report.read_text().splitlines(), [
+                "2 build folders need a person before removal:", "/fixture/a: unsaved work", f"/fixture/b: {rows[1][1]}",
+            ])
 
     def test_sweep_alerts_name_the_missing_duty_to_the_console_owner(self) -> None:
         owner = replace(self.alert_holder, duties=())
@@ -547,7 +562,7 @@ class AllMachineSweepTests(unittest.TestCase):
                   mock.patch.object(send_budget, "seconds", return_value=5),
                   mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as sender,
                   redirect_stdout(io.StringIO())):
-                sweep.send_sweep_keep(Path("/fixture/kept"), "fixture-key", "Folder kept.")
+                _ = sweep.send_sweep_keep(((Path("/fixture/kept"), "Folder kept."),), "fixture-key")
                 self.assertEqual(sweep.sweep_unused_folders_all_machines(), 1)
         kept, nightly = sender.call_args_list
         for call in (kept, nightly):
@@ -650,7 +665,7 @@ class SweepTests(SweepCase):
         finished = write(unit / "landed/file").parent
         kept = finished_worktrees.WorktreeKeepReason
         rows = tuple(finished_worktrees.KeptWorktree(write(unit / name / "file").parent, reason)
-                     for name, reason in (("dirty", kept.DIRTY), ("ahead", kept.AWAITING_MAIN),
+                     for name, reason in (("dirty", kept.DIRTY), ("another", kept.DIRTY), ("ahead", kept.AWAITING_MAIN),
                                           ("held", kept.IN_USE), ("fresh", kept.UNSTARTED), ("home", kept.UNIT_HOME),
                                           ("gate", kept.MERGE_GATE)))
         _ = write_config_fixture(conf.path("build_folders"), "removal.mode=report\n")
@@ -673,7 +688,11 @@ class SweepTests(SweepCase):
             args = ["--unused-folders", "--repo", str(source)]
             self.assertEqual(sweep.main(args), 0, printed.getvalue())
             self.assertEqual(sweep.main(args), 0, printed.getvalue())
-        self.assertEqual(assess.call_count, 2)
+            self.assertEqual(send.call_count, 1)
+            new = finished_worktrees.KeptWorktree(write(unit / "new/file").parent, kept.DIRTY)
+            assess.return_value = (finished_worktrees.FinishedWorktree(finished), *rows[1:], new)
+            self.assertEqual(sweep.main(args), 0, printed.getvalue())
+        self.assertEqual(assess.call_count, 3)
         assert assess.call_args is not None
         self.assertEqual(assess.call_args.args[:3], (source, unit, "unit"))
         assert assess_outputs.call_args is not None
@@ -688,28 +707,34 @@ class SweepTests(SweepCase):
         for row in rows:
             self.assertIn(f"kept {row.path}: {row.reason.value}\n", printed.getvalue())
         commands = [cast(list[str], entry.args[0]) for entry in send.call_args_list]
-        self.assertEqual(len(commands), 2)
-        self.assertEqual(commands[0], commands[1])
-        command = commands[0]
-        row = rows[0]
+        command, changed = commands
+        self.assertNotEqual(command[command.index("--key") + 1], changed[changed.index("--key") + 1])
+        self.assertIn("--once-per-key", changed)
         self.assertEqual(command[command.index("--to") + 1], "staff:retirement-showrunner")
         self.assertIn("--once-per-key", command)
-        self.assertEqual(command[command.index("--text") + 1],
-                         f"{row.path} kept: {row.reason.value}. It needs a person before removal.")
+        self.assertEqual(command[command.index("--text") + 1].splitlines(), [
+            "2 build folders need a person before removal:",
+            f"{rows[1].path}: {kept.DIRTY.value}",
+            f"{rows[0].path}: {kept.DIRTY.value}",
+        ])
+        self.assertEqual(changed[changed.index("--text") + 1].splitlines(), [
+            "1 build folder needs a person before removal:", f"{new.path}: {kept.DIRTY.value}",
+        ])
 
     def test_sweep_notices_require_a_second_guard_refusal(self) -> None:
         path = write(self.output_root / "refused/file").parent
         refusal = finished_output.SweepFailure(finished_output.SweepFailureKind.GUARD_REFUSAL, "fixture refusal")
         with mock.patch.object(sweep, "send_sweep_keep") as send:
-            for failures, expected in ((True, 0), (False, 0), (True, 0), (True, 1)):
+            for failures, expected in ((True, 0), (False, 0), (True, 0), (True, 1), (True, 1)):
                 notices = sweep.SweepNotices(observed={path})
                 if failures:
                     notices.record_failure(path, refusal)
                 notices.publish()
                 self.assertEqual(send.call_count, expected)
-        assert send.call_args is not None
-        self.assertEqual(send.call_args.args[0], path)
-        self.assertEqual(send.call_args.args[2], "fixture refusal")
+            changed = sweep.SweepNotices()
+            changed.record_failure(path, replace(refusal, detail="fixture refusal from pid 42"))
+            changed.publish()
+        send.assert_called_once_with(((path, "fixture refusal"),), mock.ANY)
 
 
     def test_repository_worktree_scope_uses_the_resolved_repository(self) -> None:
@@ -734,7 +759,8 @@ class SweepTests(SweepCase):
             with self.assertRaisesRegex(ValueError, "expected the configured main checkout"):
                 _ = finished_output.RepositorySweep(source.with_name("elsewhere"))
         self.assertEqual(rows, [sweep.FinishedWorktree(source, unit, finished)])
-        assess.assert_called_once_with(source, unit, "unit", snapshot, keep_unstarted=True)
+        assess.assert_called_once_with(source, unit, "unit", snapshot,
+                                       keep_unfinished_work=finished_worktrees.OpenWork(frozenset()))
 
     def test_sweep_notices_require_a_second_failed_worktree_removal(self) -> None:
         write_worktree_proof(sweep.FINISHED_WORKTREE_RULE.path())
@@ -759,8 +785,7 @@ class SweepTests(SweepCase):
                 notices.publish()
                 self.assertEqual(send.call_count, expected)
         assert send.call_args is not None
-        self.assertEqual(send.call_args.args[0], path)
-        self.assertEqual(send.call_args.args[2], "git worktree remove: " + failure)
+        self.assertEqual(send.call_args.args[0], ((path, "git worktree remove: " + failure),))
         self.assertTrue(path.is_dir())
 
     def test_budget_requires_a_recent_window_before_it_can_remove_output(self) -> None:
