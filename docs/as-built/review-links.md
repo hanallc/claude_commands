@@ -2678,8 +2678,9 @@ A refresh keeps the Closed rows it read while `data-closed-version` stays the sa
 A Closed row with linked reviews shows “Checking linked reviews…” until the page reads their status (`?closed-reviews=1`, List 6137).
 That read starts after the rows load and is separate from the counts, so the open rows never wait for it.
 The server makes the status from the row projections and keeps the Review records that it read for the next request.
-A new copy of a row keeps the earlier status until the next answer. A review saved on the page starts the read again.
-After a failed read, the next page refresh reads the status again.
+While a Closed row shows, each page refresh and each review saved on the page reads the status one time.
+A closed item in the dialog gets its status from the same read. The page reads no status while no Closed row shows.
+A new copy of a row keeps the earlier status until the next answer. So does a row after a failed read.
 The State cell shows the parking end time or delivery condition under the saved state.
 The row shows **New answer** under the state when it is in Answered (List 1088).
 The total does not count unread items.

@@ -2061,10 +2061,10 @@ def proposal_items(members: staff.StaffSnapshot, documents: tuple[Path, ...], *,
                             found[item.key] = item
     for issue in linked_issues:
         # A List link needs the status after the author leaves the staff and after the proposal closes.
-        if proposal_record_key(issue.path) in found or proposal_state(issue) not in states:
+        if proposal_record_key(issue.path) in found:
             continue
         with guard_record(issue.path, sources) as readable:
-            if readable:
+            if readable and proposal_state(issue) in states:
                 item = issue_item(issue, proposal_issue.proposal_owner(issue, members=members), members, zone=zone, sources=sources)
                 source_loaded(sources, issue.path)
                 found[item.key] = item

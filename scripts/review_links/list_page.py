@@ -3486,8 +3486,9 @@ type ImmediateReviewRecords = ReviewRecords | Literal[LinkedReviewRead.FROM_DISK
 type ReviewDisplay = ReviewRecords | Literal[LinkedReviewRead.AFTER_RENDER]
 
 
-def _has_all_review_details(item: list_records.ListItem, reviews: ReviewRecords) -> bool:
-    return all(key in reviews for key in review_detail_keys(item))
+def _found_review_details(item: list_records.ListItem, reviews: ReviewRecords) -> tuple[bool, ...]:
+    """Tell which linked reviews have a known status. A Proposal whose file was removed counts as Done."""
+    return tuple(key in reviews or removed_proposal(key) for key in review_detail_keys(item))
 
 
 def read_linked_reviews(root: Path, *, members: staff.StaffSnapshot, sources: list[Path] | None = None,
@@ -3623,12 +3624,7 @@ def requested_review_rows(root: Path, members: staff.StaffSnapshot, records: Imm
             yield from disk_cache.read(root, members, keys=keys, sources=sources)
             return
         reads = sources if sources is not None else review_items.LinkedReviewSourceStamps()
-        question_keys = frozenset(key for key in keys if key.startswith('question/'))
-        if question_keys:
-            yield from read_linked_reviews(root, members=members, sources=reads, keys=question_keys)
-        if keys - question_keys:
-            kinds = tuple(kind for kind in review_items.REVIEW_TYPES if kind not in review_items.QUESTION_TYPES)
-            yield from read_linked_reviews(root, members=members, sources=reads, kinds=kinds)
+        yield from read_linked_reviews(root, members=members, sources=reads, keys=keys)
 
     published: ReviewRecords = {} if records is LinkedReviewRead.FROM_DISK else records
     mode = review_page.ListReviewReadMode.FILL_MISSING
@@ -3722,9 +3718,10 @@ def render_review_updates(root: Path, members: staff.StaffSnapshot, review_recor
                                              members, zone=user_zone(), sources=sources)
     updates: list[str] = []
     for entry, reviews in zip(entries, reviews_by_row, strict=True):
-        incomplete = bool(sources.notices) and not _has_all_review_details(entry.item, reviews)
-        if incomplete and not any(key in reviews for key in review_detail_keys(entry.item)):
+        found = _found_review_details(entry.item, reviews) if sources.notices else (True,)
+        if not any(found):
             continue
+        incomplete = not all(found)
         flag = ' data-list-review-read-incomplete' if incomplete else ''
         change_keys = item_changes(entry, changes).keys
         updates.append(f'<template data-list-review-key="{record_table.identity_attribute(entry.key)}"'
@@ -3759,10 +3756,8 @@ def render_closed_review_updates(root: Path, members: staff.StaffSnapshot, *,
     today = the_list.now()
     updates: list[str] = []
     for (summary, _, version), keys, reviews in zip(rows, shown, reviews_by_row, strict=True):
-        incomplete = bool(sources.notices) and any(key not in reviews for key in keys)
-        flag = ' data-list-review-read-incomplete' if incomplete else ''
         updates.append(f'<template data-list-review-key="{record_table.identity_attribute(summary.key)}"'
-                       + f' data-list-review-version="{html.escape(version, quote=True)}"{flag}>'
+                       + f' data-list-review-version="{html.escape(version, quote=True)}">'
                        + '<span data-list-review-summary>'
                        + review_keys_summary(keys, reviews, today, closed=True) + '</span></template>')
     return ''.join(updates)
@@ -4262,11 +4257,11 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     shows_reviews = (any(identity not in change_keys for identity in keys)
                      and not (item.state is list_records.ItemState.CLOSED
                               and the_list.projected_import(entry.keeper, item.id, facts)))
-    if reviews is LinkedReviewRead.AFTER_RENDER:
-        if closed_row and shows_reviews:
+    if closed_row:
+        if shows_reviews:
             attributes["closed-review-version"] = facts["review_version"]
-        elif not closed_row and detail_keys:
-            attributes["list-review-version"] = facts["review_version"]
+    elif reviews is LinkedReviewRead.AFTER_RENDER and detail_keys:
+        attributes["list-review-version"] = facts["review_version"]
     if item.tags:
         attributes["tags"] = json.dumps([tag.text for tag in item.tags], ensure_ascii=False)
     row_id = key.replace("/", "-")
@@ -8740,7 +8735,6 @@ function loadClosedRows(){
    if(!closedKeys.has(row.dataset.key)) continue;
    const existing=rowIn(list,row.dataset.key);
    row.dataset.closedRow='';
-   keepClosedReview(existing,row);
    // The open row keeps its card; the server rows of linked items are already current.
    if(!existing) table.append(row);
    else if(existing.hasAttribute('data-closed-row') && existing!==tableView.openItem) existing.replaceWith(row);
@@ -8756,7 +8750,6 @@ function loadClosedRows(){
   if(linkedArrives || linked && closedKeys.has(linked) && !tableView.opened.has(linked))
    tableView.followItemLink({inheritFilters:true});
   else tableView.preserveRecordRowTop(()=>tableView.apply(false));
-  void loadClosedReviews();
  })().finally(()=>{
   closedRowsRead=null;
   if(version!==content.dataset.closedVersion) loadClosedRowsWhenShown();
@@ -8778,7 +8771,7 @@ function closedRowsShown(){
 // A row that closed on this page stays in place until the read replaces it.
 function loadClosedRowsWhenShown(){
  if(closedRowsLoaded || content.querySelector('[data-closed-row=""]') || closedRowsShown()) void loadClosedRows();
- void loadClosedReviews();
+ loadClosedReviews();
 }
 const closedRowsEnd=typeof IntersectionObserver==='function' ? new IntersectionObserver(entries=>{
  if(!entries.some(entry=>entry.isIntersecting)) return;
@@ -12394,50 +12387,53 @@ async function refreshListCounts(source){
   if(source!==listCountsSource() || pendingRows().some(row=>!covers(row))) await loadListCounts();
  }
 }
-// The Closed rows get their linked Review status from their own read, so the counts never wait for them.
-let closedReviewsRead=null;
-const pendingClosedReviews=()=>[...content.querySelectorAll('[data-closed-review-version]')]
- .filter(row=>row.dataset.closedReviewRead!==String(reviewSaveVersion));
-// A new copy of a Closed row shows the status of the old copy until the next read.
-function keepClosedReview(existing,row){
- const shown=existing?.querySelector('[data-list-review-summary=""]');
- const summary=row.querySelector('[data-list-review-summary]');
- if(!shown || !summary || existing.dataset.closedReviewVersion!==row.dataset.closedReviewVersion) return;
- summary.replaceChildren(...shown.cloneNode(true).childNodes);
- summary.dataset.listReviewSummary='';
+// The Closed rows that show now get their linked Review status from their own read, so the counts never wait for them.
+// Keep the latest answer: a new copy of a row, the open item and a row that shows later all take it at once.
+let closedReviews=new Map(),closedReviewsRead=null,closedReviewsFor='',closedReviewTurn=0;
+const closedReviewId=row=>JSON.stringify([row.dataset.key,row.dataset.closedReviewVersion]);
+function shownClosedReviewRows(){
+ const rows=[...content.querySelectorAll('[data-closed-review-version]:not([hidden])')],overlay=activeListCard()?.item;
+ return overlay?.dataset.closedReviewVersion ? [...rows,overlay] : rows;
+}
+function showClosedReviews(rows){
+ const changed=rows.map(row=>[row.querySelector('[data-list-review-summary]'),closedReviews.get(closedReviewId(row))])
+  .filter(([summary,status])=>summary && status!==undefined && summary.innerHTML!==status);
+ if(changed.length) tableView.preserveRecordRowTop(()=>{
+  for(const [summary,status] of changed) summary.innerHTML=status;
+ });
 }
 function loadClosedReviews(){
- if(closedReviewsRead || !content.dataset.closedReviewsUrl || !pendingClosedReviews().length) return closedReviewsRead;
- closedReviewsRead=refreshClosedReviews(new Set(pendingClosedReviews()),reviewSaveVersion);
- return closedReviewsRead;
-}
-async function refreshClosedReviews(asked,saveVersion){
- try{
-  const markup=await readListAnswer(content.dataset.closedReviewsUrl);
-  await waitForStudioPointerHold();
-  // A failed read keeps the rows on Checking; the next page refresh reads them again.
-  if(markup===undefined || saveVersion!==reviewSaveVersion) return;
-  const answer=document.createElement('template');
-  answer.innerHTML=markup;
-  const updates=takeReviewUpdates(answer.content);
-  tableView.preserveRecordRowTop(()=>{
-   for(const row of asked) applyClosedReview(row,updates.get(row.dataset.key),saveVersion);
-  });
- }catch(_){}finally{
+ const rows=shownClosedReviewRows();
+ showClosedReviews(rows);
+ // Each page refresh and each saved review asks for one new read while a Closed row shows.
+ const wanted=reviewSaveVersion+'/'+closedReviewTurn;
+ if(closedReviewsRead || !rows.length || !content.dataset.closedReviewsUrl ||
+    (closedReviewsFor===wanted && rows.every(row=>closedReviews.has(closedReviewId(row))))) return;
+ closedReviewsFor=wanted;
+ closedReviewsRead=readClosedReviews(new Set(rows.map(closedReviewId)),reviewSaveVersion).catch(()=>false).then(read=>{
   closedReviewsRead=null;
-  if(saveVersion!==reviewSaveVersion || pendingClosedReviews().some(row=>!asked.has(row))) void loadClosedReviews();
- }
+  if(read || closedReviewsFor!==reviewSaveVersion+'/'+closedReviewTurn) loadClosedReviews();
+ });
 }
-function applyClosedReview(row,update,saveVersion){
- const summary=row.querySelector('[data-list-review-summary]');
- if(!summary) return;
- if(update?.dataset.listReviewVersion!==row.dataset.closedReviewVersion){
-  if(summary.dataset.listReviewSummary) summary.textContent=summary.dataset.listReviewSummary;
-  return;
+// A failed read keeps the rows as they are; the next page refresh reads them again.
+async function readClosedReviews(asked,saveVersion){
+ const markup=await readListAnswer(content.dataset.closedReviewsUrl);
+ await waitForStudioPointerHold();
+ if(markup===undefined || saveVersion!==reviewSaveVersion) return false;
+ const answer=document.createElement('template');
+ answer.innerHTML=markup;
+ const latest=new Map();
+ for(const [key,update] of takeReviewUpdates(answer.content))
+  latest.set(JSON.stringify([key,update.dataset.listReviewVersion]),
+   update.content.querySelector('[data-list-review-summary]').innerHTML);
+ for(const row of shownClosedReviewRows()){
+  const id=closedReviewId(row),summary=row.querySelector('[data-list-review-summary]');
+  // A status that the answer lacks stays as it is, so the row asks for no more reads now.
+  if(asked.has(id) && !latest.has(id))
+   latest.set(id,closedReviews.get(id) ?? (summary?.dataset.listReviewSummary || summary?.innerHTML || ''));
  }
- summary.replaceChildren(...update.content.querySelector('[data-list-review-summary]').cloneNode(true).childNodes);
- summary.dataset.listReviewSummary='';
- if(!update.hasAttribute('data-list-review-read-incomplete')) row.dataset.closedReviewRead=String(saveVersion);
+ closedReviews=latest;
+ return true;
 }
 function takeReviewUpdates(answer){
  const updates=new Map();
@@ -12561,6 +12557,7 @@ function patchStudioList(fresh){
 }
 function finishListRefresh(){
  void loadListCounts();
+ closedReviewTurn++;
  loadClosedRowsWhenShown();
  activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
  if(!reviewReadFailure || reviewRefreshError.textContent!==studioDetailFailure) showActionFailure(reviewRefreshError);
@@ -12635,6 +12632,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(listOverlayBlocksRefresh()){
   const {item,view}=activeListCard();
   if(!item) return;
+  closedReviewTurn++;
+  loadClosedReviews();
   const revision=item.dataset.detailRevision;
   const overlayCurrent=()=>current() && saveAllowsApply() && view.openItem===item &&
    item.dataset.detailRevision===revision && !listEditorOpen(item);
@@ -12664,7 +12663,8 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  if(unchanged){
   if(closedRowsFailed) loadClosedRowsWhenShown();
   if(content.querySelector('[data-list-review-version]')) void loadListCounts();
-  void loadClosedReviews();
+  closedReviewTurn++;
+  loadClosedReviews();
   activeReview()?.frame.contentWindow?.postMessage('console-shown',location.origin);
   return {...shown.facts,...requestFacts,answeredAt,aroundStatusDraw:keepRowBelowHeader};
  }
@@ -13299,6 +13299,7 @@ async function showListCard(key,label,returnFocus,{readMissing=false,answer}={})
   if(answer!==undefined) item.dataset.focusAnswer=answer;
   mountOpenTagEditor(item);
   installListDetail(item,card.view);
+  loadClosedReviews();
   showDescriptionAvailability(item);
   for(const question of questions){
    const form=question.querySelector('[data-review-form]');
