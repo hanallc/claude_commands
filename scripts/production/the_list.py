@@ -6193,8 +6193,10 @@ def _scheduled_notice_command(identity: str, delivery: RunDelivery, notice: RunN
         heading = f"Scheduled List item {number} has no confirmation"
         message = f"{heading}. {delivery.title} was due at {due}."
     recipient = delivery.owner if notice is RunNotice.OWNER_START else delivery.producer
+    # The owner acts at the start time, so the instruction does not wait for a message group.
     return session_send.send_argv("--from", "the List", "--key", key, *repeat,
-                                  "--to", f"staff:{recipient}", "--text", message, urgent=False)
+                                  "--to", f"staff:{recipient}", "--text", message,
+                                  urgent=notice is RunNotice.OWNER_START)
 
 
 # Adopt and reap children that remain in the sender group after the sender exits.

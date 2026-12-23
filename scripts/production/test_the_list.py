@@ -2144,9 +2144,10 @@ log = Path(__file__).with_name("sent.jsonl")
 attempted = log.with_name("attempted.jsonl")
 key = args[args.index("--key") + 1]
 to = args[args.index("--to") + 1]
+text = args[args.index("--text") + 1]
 with attempted.open("a") as stream:
     stream.write(json.dumps(args) + "\n")
-if ("Slow notice" in args[-1] or "Accepted notice" in args[-1]) and key.endswith(":owner_start"):
+if ("Slow notice" in text or "Accepted notice" in text) and key.endswith(":owner_start"):
     lock = log.with_name("sender-child.lock")
     program = (
         "import fcntl, sys, time\n"
@@ -2160,9 +2161,9 @@ if ("Slow notice" in args[-1] or "Accepted notice" in args[-1]) and key.endswith
                              start_new_session=os.environ.get("SEND_REPEAT_NOTICE_JOB") != "1")
     assert child.stdout.readline() == b"ready\n"
     child.stdout.close()
-    if "Slow notice" in args[-1]:
+    if "Slow notice" in text:
         child.wait()
-if ("Orphan sender" in args[-1] or "Exited sender" in args[-1]) and key.endswith(":owner_start"):
+if ("Orphan sender" in text or "Exited sender" in text) and key.endswith(":owner_start"):
     program = (
         "import os, signal, socket, sys\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
@@ -2174,7 +2175,7 @@ if ("Orphan sender" in args[-1] or "Exited sender" in args[-1]) and key.endswith
         "        connection.recv(1)\n"
     )
     command = [sys.executable, "-c", program, os.environ["SCHEDFIRE_TEST_READY_PORT"]]
-    if "Exited sender" in args[-1]:
+    if "Exited sender" in text:
         child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         assert child.stdout.readline() == b"release\n"
         child.stdout.close()
@@ -2187,11 +2188,11 @@ if any(key in json.loads(row) for row in rows):
     sys.exit(0)
 with log.open("a") as stream:
     stream.write(json.dumps(args) + "\n")
-if "Lose receipt" in args[-1] and key.endswith(":producer_start"):
+if "Lose receipt" in text and key.endswith(":producer_start"):
     sys.exit(3)
 if to == "user":
     print("KEPT: held during silence")
-elif key.endswith(":owner_start") and "Accepted notice" not in args[-1]:
+elif key.endswith(":owner_start") and "Accepted notice" not in text:
     print("QUEUED: owner is offline")
     sys.exit(1)
 else:
@@ -2290,7 +2291,8 @@ else:
                         self.assertIn("No confirmation", str(result_entry.what))
                         self.assertEqual([args[args.index("--to") + 1] for args in rows],
                                          [f"staff:{RUNNER.id}", f"staff:{BOB.id}", f"staff:{BOB.id}"])
-                        self.assertIn("has no confirmation", rows[2][-1])
+                        self.assertIn("has no confirmation", rows[2][rows[2].index("--text") + 1])
+                        self.assertEqual(["--urgent" in args for args in rows], [True, False, False])
                     else:
                         self.assertIn("Confirmed", str(result_entry.what))
                         self.assertEqual(rows, starts)
@@ -2579,7 +2581,7 @@ else:
         with sent.with_name("sender-child.lock").open("r+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         rows = [cast(list[str], json.loads(row)) for row in sent.read_text().splitlines()]
-        self.assertEqual(sum(later.title in args[-1] for args in rows), 2)
+        self.assertEqual(sum(later.title in args[args.index("--text") + 1] for args in rows), 2)
         done = list_records.load(MORTY.id, slow.id)
         if accepted:
             self.assertIn("sender group timed out after the sender exited", errors.getvalue())
@@ -2595,7 +2597,7 @@ else:
             self.assertEqual(self.command("confirm", "--id", item.id), (0, f"confirmed {item.id}\n", ""))
         the_list.fire_scheduled(UPKEEP_INTERVAL)
         rows = [cast(list[str], json.loads(row)) for row in attempted.read_text().splitlines()]
-        self.assertEqual(sum(slow.title in args[-1] and args[args.index("--key") + 1].endswith(":owner_start")
+        self.assertEqual(sum(slow.title in args[args.index("--text") + 1] and args[args.index("--key") + 1].endswith(":owner_start")
                              for args in rows), 1)
 
     def check_scheduled_sender_stops_after_upkeep_dies(self, sender: Path, *, sender_exits: bool) -> None:
@@ -2658,7 +2660,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
             with fixed_scheduled_clock():
                 the_list.fire_scheduled(UPKEEP_INTERVAL)
         rows = [cast(list[str], json.loads(row)) for row in sent.read_text().splitlines()]
-        self.assertEqual(sum(later.title in args[-1] for args in rows), 2)
+        self.assertEqual(sum(later.title in args[args.index("--text") + 1] for args in rows), 2)
         for item in (slow, later):
             self.assertEqual(self.command("confirm", "--id", item.id), (0, f"confirmed {item.id}\n", ""))
 
@@ -2715,7 +2717,7 @@ the_list.fire_scheduled(timedelta(minutes=2))
         rows = [cast(list[str], json.loads(row)) for row in sent.read_text().splitlines()]
         self.assertEqual(len(rows), 4)
         for args, due in zip(rows, (second, second, moved, moved), strict=True):
-            self.assertIn(due.isoformat(), args[-1])
+            self.assertIn(due.isoformat(), args[args.index("--text") + 1])
         self.assertIs(list_records.load(MORTY.id, item.id).schedule, list_records.NoSchedule.UNSET)
 
     def check_manual_run_settlement(self, attempted: Path, *, pending_instruction: bool) -> None:

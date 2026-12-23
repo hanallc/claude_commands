@@ -917,6 +917,8 @@ The List reports a group timeout separately from the sender's result.
 On the first check at or after the start, the List saves the run and sets the item to Working.
 The owner receives the instruction. The producer receives a copy in the same pass or a later pass.
 An owner who is also the producer receives only the instruction.
+The instruction is an urgent message, so it does not wait for a message group.
+The producer's copy and the timeout message are normal messages.
 The List opens the capture files before it saves the notice as sending.
 If a file cannot open, the notice stays ready for the next check.
 The List calls the sender after it saves the notice as sending.

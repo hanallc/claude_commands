@@ -26,19 +26,20 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
-from typing import Protocol, final, TextIO, cast
+from typing import IO, Protocol, final, TextIO, cast
 from unittest import mock
 from scripts.adhoc_review import migrate_legacy
+from scripts.agents import remote
 from scripts.herdr import pane_reader
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, operation_deadline
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.stop_injection_test_support import stop_in_child
-from scripts.message import review_hold, send
+from scripts.message import review_hold, send, session_send
 from scripts.message import failed_lookup
 from scripts.message import repeat_guard
 from scripts.lib import process_start, models_registry
-from scripts.production import staff
+from scripts.production import list_records, staff, the_list
 from scripts.message import send_result
 from scripts.notify import review
 from scripts.notify import push_reference
@@ -2339,6 +2340,46 @@ class SendTests(SendFixture):
                 self.assertTrue(send.once_accepted(delivered.key or ""))
                 self.assertFalse(review_hold.has_producer_batch(key))
                 del self.staff_rows["recipient"]
+
+    @contextmanager
+    def scheduled_sender(self) -> Generator[None]:
+        """Run the List's own send command through the real sender in this process."""
+        popen = subprocess.Popen
+
+        def launch(command: list[str], *, stdout: IO[bytes], stderr: IO[bytes], pass_fds: tuple[int, ...],
+                   **options: object) -> object:
+            script = str(session_send.SEND_SCRIPT)
+            if script not in command:
+                return cast(Callable[..., object], popen)(command, stdout=stdout, stderr=stderr, pass_fds=pass_fds, **options)
+            output, errors = io.StringIO(), io.StringIO()
+            with redirect_stdout(output), redirect_stderr(errors):
+                status = send.main(["--here", *command[command.index(script) + 1:]])
+            sizes = [stream.write(text.getvalue().encode()) for stream, text in ((stdout, output), (stderr, errors))]
+            _ = os.write(pass_fds[0], f"{status} {sizes[0]} {sizes[1]}\n".encode())
+            return mock.MagicMock(returncode=0)
+
+        with mock.patch.object(subprocess, "Popen", side_effect=launch):
+            yield
+
+    def test_an_owner_who_is_a_producer_gets_the_scheduled_start_at_once_and_can_confirm(self) -> None:
+        at = self.producer_batch()
+        keeper = self.needs_go_item().producer
+        _ = write_config_fixture(self.root / "config/the_list.conf", "confirm_wait_minutes=15\nseries_run_limit=730\nlate_working_time=23:59")
+        self.assertEqual(self.send_producer("Earlier report.").outcome, "kept")
+        owner = self.staff_rows["recipient"]
+        with mock.patch.object(the_list, "now", side_effect=lambda: send.now()), self.scheduled_sender():
+            item = the_list.add(keeper, "Check the figures", owner=owner.id, source="morty", changes={
+                "state": list_records.ItemState.SCHEDULED, "producer": owner.id,
+                "schedule": list_records.ScheduledRun(at, "Compare the predictions.")})
+            with mock.patch.object(remote, "local_machine", return_value=staff.OWNER_MACHINE):
+                the_list.fire_scheduled(timedelta(minutes=2))
+            delivered = "\n".join(self.batch_text(message) for message in self.relayed)
+            self.assertIn("Compare the predictions.", delivered)
+            run, = list_records.load(keeper, item.id).run_deliveries
+            self.assertEqual(run.confirmation, list_records.AwaitingConfirmation(at + timedelta(minutes=15)))
+            with mock.patch.object(send, "now", return_value=at + timedelta(minutes=14)):
+                the_list.confirm_scheduled(keeper, item.id, owner, run_key=run.key)
+        self.assertIn("Confirmed.", str(list_records.load(keeper, item.id).log[-1].what))
 
     def test_release_errors_log_kept_only_for_saved_groups(self) -> None:
         _ = self.producer_batch()
