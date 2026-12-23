@@ -32,7 +32,7 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib import live_settings, main_push_lock, session_move
 from scripts.lib.conf import UseConfiguredValue
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
-from scripts.lib.test_models_registry import write_registry
+from scripts.lib.test_models_registry import unchanged_profile, write_registry
 from scripts.message import roster, sessions
 from scripts.production import showrunners, staff, staff_test_support, unit_config, add_unit, the_list, update_registration
 from scripts.production.cli_fixture import ImmutableGitSeed
@@ -1915,7 +1915,7 @@ class RetireUnitTests(RetireUnitFixture):
             self.assertGreater(deadline, time.monotonic())
             states[0] = worker_panes.StoppedWorker(row, "outside-pane", "same-terminal")
             return True
-        _ = self.shared_retirement_registry()
+        registry = self.shared_retirement_registry()
         idle = fixture_member("worker", name="idle", parent=self.unit_staff_id)
         _ = moves.pin_member(idle.id, "showrunners", "claude3", test_member=False)
         with (mock.patch.object(models_registry, "save_registry", side_effect=AssertionError("Unexpected save")),
@@ -1928,6 +1928,9 @@ class RetireUnitTests(RetireUnitFixture):
                 self.assertEqual(staff.retire(idle.id), idle)
             groups = cast(dict[str, dict[str, object]], json.loads(role_map.groups_file().read_text()))
             self.assertNotIn(idle.id, groups[role_map.LIVE_MEMBER_PINS])
+            unpinned = fixture_member("worker", name="unpinned", parent=self.unit_staff_id)
+            with mock.patch.object(staff, "require_stopped"), unchanged_profile(self, registry):
+                self.assertEqual(staff.retire(unpinned.id), unpinned)
             code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertEqual(stops.call_count, 1)

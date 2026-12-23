@@ -1094,11 +1094,16 @@ def member_family(row: staff.StaffRow) -> ProfileFamily:
     if isinstance(row.ownership, staff.RecordedOwnership):
         return row.ownership.family
     if isinstance(row.home, staff.SessionHome):
-        name = row.home.path.name.removeprefix(".")
-        if re.fullmatch(r"claude[0-9]*", name):
+        from scripts.whoami import note_file
+
+        name = row.home.path.name
+        if name == ".claude":
             return "claude"
-        if re.fullmatch(r"codex[0-9]*", name):
+        if name == ".codex":
             return "codex"
+        label = note_file.parse_account_label(name.removeprefix("."))
+        if isinstance(label, note_file.NumberedAccountLabel):
+            return label.tool
     return "assigned"
 
 

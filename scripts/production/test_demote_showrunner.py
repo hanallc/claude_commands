@@ -31,6 +31,7 @@ from scripts.production.production_doc import Production, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_session
 from scripts.agents import pane_record, remote, shutdown, stop_resume
+from scripts.lib.test_models_registry import unchanged_profile
 
 
 class DemoteShowrunnerTests(StaffTestCase):
@@ -1249,6 +1250,24 @@ class ProfileDemotionTests(unittest.TestCase):
                 self.assertNotIn(("roles", f"showrunner.{case.child_name}"), saved)
                 self.assertNotIn(("roles", f"unit.{case.child_name}"), saved)
 
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed), self.fixture(named=False) as case:
+                child = case.retired_unit("retained", "missing-retained")
+                models = models_registry.registry_path()
+                record = staff.initial_snapshot()
+                if mixed:
+                    write_text_atomic(models, models.read_text() + f"\n[roles]\nshowrunner.{case.child_name}=claude:sonnet:medium\n")
+                    record = replace(record, rows=tuple(replace(row, kind="test_unit") if row.id == child.id else row
+                                                        for row in record.rows))
+                case.start.side_effect = None
+                case.start.return_value = 2
+                with staff.supplied_snapshot(record), unchanged_profile(self, models, demotion=True):
+                    code, output, error = case.run_command()
+                self.assertEqual(code, 1, output + error)
+                journal = cast(dict[str, object], json.loads(case.journal().read_text()))
+                self.assertNotIn("profile_operation", journal)
+                self.assertEqual(journal["step"], demote.Step.CONVERTED)
+
         with self.fixture(named=False) as case:
             child = case.retired_unit("retained", "missing-retained")
             models = models_registry.registry_path()
@@ -1261,22 +1280,28 @@ class ProfileDemotionTests(unittest.TestCase):
             self.assertEqual(rows["roles", f"unit.{case.parent_name}/{child.name}"], "claude:sonnet:medium")
 
     def test_promote_unit_keeps_the_named_profile_for_a_test_unit(self) -> None:
-        for named in (True, False):
-            with self.subTest(named=named), self.fixture(named=named) as case:
+        for named, own in ((True, True), (False, True), (False, False)):
+            with self.subTest(named=named, own=own), self.fixture(named=named) as case:
                 name = f"{case.parent_name}-promoted"
                 candidate = fixture_member("unit", name=name, parent=case.parent.id)
                 worker = fixture_member("test_worker" if named else "worker", name=f"{name}-review", parent=candidate.id)
                 path = models_registry.registry_path()
                 old, new = f"unit.{case.parent_name}/{name}", f"showrunner.{name}"
                 value = "claude:sonnet:medium"
-                text = path.read_text() + f"\n[roles]\n{old}={value}\n"
-                write_text_atomic(path, text)
+                if own:
+                    write_text_atomic(path, path.read_text() + f"\n[roles]\n{old}={value}\n")
                 doc = staff.LiveDoc("natedev", case.root / "promoted.md")
-                with case.machine("mac"):
-                    promoted = staff.promote_unit(candidate.id, name=name, parent=case.parent.id, doc=doc)
+                if own:
+                    with case.machine("mac"):
+                        promoted = staff.promote_unit(candidate.id, name=name, parent=case.parent.id, doc=doc)
+                else:
+                    with unchanged_profile(self, path):
+                        promoted = staff.promote_unit(candidate.id, name=name, parent=case.parent.id, doc=doc)
                 self.assertEqual(promoted, replace(candidate, kind="test_showrunner" if named else "showrunner", doc=doc, unit_type=staff.NotUnit()))
                 self.assertEqual(staff.by_id(candidate.id), promoted)
                 self.assertEqual(staff.by_id(worker.id), worker)
+                if not own:
+                    continue
                 rows = registry_rows.values(path.read_text())
                 self.assertEqual(rows["roles", new], value)
                 self.assertNotIn(("roles", old), rows)

@@ -30,12 +30,10 @@ def build(from_name: str, given: str, to_name: str) -> UnitTransfer:
     record = staff.snapshot()
     giving = read_production(from_name, record=record)
     receiving = read_production(to_name, record=record)
-    if is_test_kind(giving.owner.kind) != is_test_kind(receiving.owner.kind):
-        raise ValueError("cannot transfer between live and test productions")
     selected = record.by_id(staff.StaffId(given))
     if (selected is not None and base_kind(selected.kind) == "unit"
             and (selected.reports_to(giving.owner.id) or selected.reports_to(receiving.owner.id))
-            and is_test_kind(selected.kind) == is_test_kind(giving.owner.kind)):
+            and is_test_kind(selected.kind) == is_test_kind(giving.owner.kind) == is_test_kind(receiving.owner.kind)):
         return UnitTransfer(selected, receiving.owner, receiving, selected.name)
     found = staff_sources.member(staff_sources.UnitMember(giving.name, given), record)
     if isinstance(found, staff_sources.NoSuchMember):
@@ -55,9 +53,11 @@ def _transfer_parents(from_name: str, to_name: str, unit: str, record: staff.Sta
         return None
     if giving.kind != receiving.kind:
         return None
+    member = next((row for row in record.rows if base_kind(row.kind) == "unit" and unit in (row.id, row.name)
+                   and (row.reports_to(giving.id) or row.reports_to(receiving.id))), None)
+    if member is not None and is_test_kind(member.kind) != is_test_kind(giving.kind):
+        return None
     if not is_test_kind(giving.kind):
-        member = next((row for row in record.rows if row.kind == "unit" and unit in (row.id, row.name)
-                       and (row.reports_to(giving.id) or row.reports_to(receiving.id))), None)
         if member is None or not staff.has_director_profile(record, (
                 replace(member, parent=staff.ReportsTo(giving.id)), replace(member, parent=staff.ReportsTo(receiving.id)))):
             return None

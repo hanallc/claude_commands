@@ -867,6 +867,12 @@ class GroupMoveLockTests(unittest.TestCase):
                 moves.remove_retired_test_pins((), live_members=(member,))
             self.assertEqual(moves.member_pin(member, "units", test_member=False), moves.FollowMemberGroup())
             self.assertEqual(moves.member_pin(other, "units", test_member=False), note_file.NumberedAccountLabel("claude", 2))
+            lock = role_map.groups_file().with_suffix(".lock")
+            lock.unlink()
+            with self.subTest(pin="absent"):
+                moves.remove_retired_test_pins((), live_members=(member,))
+                self.assertFalse(lock.exists())
+                self.assertEqual(moves.member_pin(other, "units", test_member=False), note_file.NumberedAccountLabel("claude", 2))
 
     def test_live_codex_director_keeps_a_hand_move_until_the_workers_account_changes(self) -> None:
         identity = self.add_director("director")

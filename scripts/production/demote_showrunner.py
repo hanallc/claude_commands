@@ -402,8 +402,7 @@ def _apply_demotion(request: Demotion, path: Path, fields: dict[str, object], re
         profile_operation = cast(str, fields.get("profile_operation", ""))
         children = tuple(staff.StaffId(identity) for identity in cast(list[str], fields["directors"]))
         if not profile_operation and (staff.test_director_group(record, request.child.owner, request.parent.owner.id, children)
-                or not is_test_kind(request.child.owner.kind) and staff.has_director_profile(
-                    record, (request.child.owner, *(row for row in record.rows if row.id in children)))):
+                or staff.live_director_profile(record, request.child.owner, request.parent.owner.id, children)):
             profile_operation = uuid4().hex
             fields["profile_operation"] = profile_operation
             save(path, fields, Step.STOPPED)

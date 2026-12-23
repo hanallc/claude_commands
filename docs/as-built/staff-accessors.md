@@ -102,7 +102,8 @@ Live and test members use the same claim and recovery path for account moves.
 `moves.is_profile_member` selects continuing members of either kind and excludes document workers.
 `moves.is_test_profile_member` limits pilot role moves and scheduled moves to test members.
 The registry uses the production name to distinguish live units with the same name.
-A transfer or role change moves named settings with the director and affected units.
+A transfer or role change moves named settings with the director and affected units of the same kind.
+A mixed group of live and test members keeps its registry rows unchanged.
 A retry uses the saved operation and notice ID. A demotion restore also restores the saved settings.
 A director with no named settings keeps the role default.
 Resume finishes a pending profile publication on the receipt host before it forwards the launch.
