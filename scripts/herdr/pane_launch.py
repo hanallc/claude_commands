@@ -19,7 +19,6 @@ from uuid import uuid4
 if TYPE_CHECKING:
     from scripts.production.session_labels import StaffLabels
 
-from scripts.agents import codex_status_line
 from scripts.production.development_roles import base_kind
 from scripts.message import sessions
 from scripts.herdr.place import HerdrPlace
@@ -1218,6 +1217,8 @@ def launch(pane_id: str, session_id: str, cwd: str, environment: Mapping[str, st
     if environment.get(BERTH_BOUND_ENV) == "1" and environment.get("UNIT_RUN_DIR"):
         entry["environment"].update({BERTH_BOUND_ENV: "1", "UNIT_RUN_DIR": environment["UNIT_RUN_DIR"]})
     if kind == "codex":
+        from scripts.agents import codex_status_line
+
         policy: list[str] = []
         options = iter(arguments[1:])
         for argument in options:
