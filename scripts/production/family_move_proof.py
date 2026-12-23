@@ -914,17 +914,13 @@ def _check_old_verdict(plan: family_move.Plan, proof: Proof, server: serve.Revie
     identity = next(row["item"] for row in plan.moved() if row["key"] == key)
     file = list_records.item_store(plan.keeper).path(identity)
 
-    def verdicts() -> list[str]:
-        return [entry.what.words for entry in list_records.load(plan.keeper, identity).log
-                if isinstance(entry.what, list_records.ChangeVerdict) and entry.what.evidence_key == key]
-
     # The first repeat waits for the end of the press.
     _ = request(server, address, fields, headers)
     saved, sent = file.read_bytes(), len(deliveries)
     _ = request(server, address, fields, headers)
     item = list_records.load(plan.keeper, identity)
     proof.check(f"an old page sets one verdict on {key} and a repeat changes nothing",
-                verdict_words(item, key)[0] == verdict and verdicts() == [verdict] and file.read_bytes() == saved
+                verdict_words(item, key) == (verdict, (verdict,)) and file.read_bytes() == saved
                 and len(deliveries) == sent and not any(review_page.card_url(key) in notice.words
                                                         for notice in the_list.feedback_requests(item).values()), 0)
 

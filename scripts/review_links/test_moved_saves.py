@@ -281,10 +281,14 @@ class MovedSaveTests(ReviewLinksServerFixture):
             headers = {send_hold.REQUEST_HEADER: request, review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}"}
             return self.post(*forms[key], origin=origin, headers=headers | ({send_hold.HOLD_HEADER: "1"} if hold else {}))
 
-        def verdicts(key: str) -> list[str]:
+        def saved(key: str) -> tuple[str, list[str], list[str]]:
+            """Return the verdict, its log events and the messages of one change."""
             item = list_records.load(row.keeper, row.item.id)
-            return [entry.what.words for entry in item.log
-                    if isinstance(entry.what, list_records.ChangeVerdict) and entry.what.evidence_key == key]
+            events = [str(entry.what) for entry in item.log if dict(entry.extra_keys).get("change") == key
+                      and str(dict(entry.extra_keys).get("request")).startswith(change_review.LIST_VERDICT_MARK)]
+            messages = [notice.words for notice in the_list.feedback_requests(item).values()
+                        if review_page.card_url(key) in notice.words]
+            return change_review.current_verdict(item_changes.cells(item, key)).words, events, messages
 
         with (patch.object(self.server, "root", case.root),
               patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
@@ -305,11 +309,11 @@ class MovedSaveTests(ReviewLinksServerFixture):
                         self.assertEqual(status, 200, body)
                     else:
                         self.assertTrue(self.server.send_holds.send_now(request))
-                    expected = [outcome + (": " + words if words else "")]
-                    self.assertEqual(verdicts(key), expected)
+                    verdict = outcome + (": " + words if words else "")
+                    self.assertEqual(saved(key), (verdict, [verdict], []))
                     status, body = press(index, hold=False)
                     self.assertEqual(status, 200, body)
-                    self.assertEqual(verdicts(key), expected)
+                    self.assertEqual(saved(key), (verdict, [verdict], []))
         self.assertEqual(the_list.feedback_requests(list_records.load(row.keeper, row.item.id)), {})
         self.assertEqual(path.read_bytes(), original)
 
