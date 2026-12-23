@@ -1454,6 +1454,12 @@ The queue saves final failure receipts before it closes a held group.
 The group keeps its record if the line lacks the original request for a pending or held checkpoint.
 The queue removes merged and returned requests by the member's saved request ID.
 The queue keeps rows when the old group record lacks their request IDs.
+A change that a group returns for a red test or a conflict keeps its place one time (List 408).
+The kept place is a row with no commit. It holds back no other row, and it has no time limit.
+The next `add` of the same unit and List item takes the place with no option. The label can be different.
+After `replace_after_fail.max_times` returns in sequence, the next row goes to the end of the line.
+`withdraw` ends a kept place. A return that `return-member` asked for keeps no place.
+A fix for an open blocking item still goes to the front. Its kept place ends.
 Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.
 Builds reads a preview of the group claims and queue.
 `resume-group` schedules the same group for rows that reach a search limit.

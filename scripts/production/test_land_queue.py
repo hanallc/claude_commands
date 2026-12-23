@@ -2163,6 +2163,114 @@ class LandQueueTests(unittest.TestCase):
 
         self.assertEqual(self._rows(), fresh)
 
+    def _keep_returned_places(self) -> None:
+        self.enterContext(patch.dict(os.environ, config_environment(self.root / "config")))
+        _ = write_config_fixture(self.root / "config" / "build_admission.conf",
+                                 "# whole: 0..\nreplace_after_fail.max_times=1\n"
+                                 + "# whole: 1..\nreplace_after_fail.time_limit_minutes=30\n")
+
+    def _return_first(self) -> None:
+        """Claim the free rows and return the first one. The other rows leave the line as merged."""
+        group = self._claim()
+        first, *others = group.members
+        group = group.set_outcome(first.row, merge_bisect.Outcome.SENT_BACK, completion_receipt=first.row.commit)
+        for member in others:
+            group = group.set_outcome(member.row, merge_bisect.Outcome.MERGED, published_tip="1" * 40,
+                                      completion_receipt="merged")
+        _ = group.close()
+        land_queue.release_group(group.group_id)
+
+    def test_a_returned_change_keeps_its_place_for_the_next_change_of_its_unit_and_item(self) -> None:
+        self._keep_returned_places()
+        for outcome in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE):
+            with self.subTest(outcome=outcome):
+                self._add_approved("alpha p1", "a" * 40)
+                group = self._claim()
+                self._add_approved("beta p1", "b" * 40, item="L2")
+                _ = group.set_outcome(group.members[0].row, outcome, completion_receipt="a" * 40).close()
+                land_queue.release_group(group.group_id)
+                self.assertEqual(list(self._rows()), ["alpha p1", "beta p1"])
+                places = land_queue.places()
+                assert not isinstance(places, land_queue.NoLine)
+                self.assertEqual({commit: place.number for commit, place in places.items()}, {"b" * 40: 1})
+                self.assertIn("-. alpha p1: kept place, the next change of alpha for L1 takes it", self.run_line("list")[1])
+                self.assertEqual(self.run_line("move", "alpha p1", "--first")[0], 1)
+
+                self._add_approved("alpha p8", "c" * 40, item="L3")
+                self._add_approved("gamma p1", "d" * 40)
+                self._add_approved("alpha p2", "e" * 40)
+
+                self.assertEqual(list(self._rows()), ["alpha p2", "beta p1", "alpha p8", "gamma p1"])
+                for label in self._rows():
+                    self.assertEqual(self.run_line("withdraw", label), (0, "", ""))
+
+    def test_after_the_second_return_in_sequence_the_next_change_goes_to_the_end(self) -> None:
+        self._keep_returned_places()
+        self._add_approved("alpha p1", "a" * 40)
+        self._return_first()
+        self._add_approved("alpha p1", "b" * 40)
+        self._return_first()
+        self.assertEqual(self._rows(), {})
+
+        self._add_approved("beta p1", "c" * 40, item="L2")
+        self._add_approved("alpha p1", "d" * 40)
+        self.assertEqual(list(self._rows()), ["beta p1", "alpha p1"])
+
+        self._add_approved("gamma p1", "e" * 40, item="L3")
+        with land_queue.edited() as rows:
+            rows.sort(key=lambda row: row["label"])
+        self._return_first()
+        self.assertEqual(self._rows()["alpha p1"].get("returns"), 1)
+
+    def test_a_kept_place_holds_back_no_row_and_ends_at_a_withdraw(self) -> None:
+        self._keep_returned_places()
+        self._add_approved("alpha p1", "a" * 40)
+        self._return_first()
+        self._add_approved("beta p1", "b" * 40, item="L2")
+        group = self._claim()
+        self.assertEqual([member.title for member in group.members], ["beta p1"])
+
+        self.assertEqual(self.run_line("withdraw", "alpha p1"), (0, "", ""))
+        self._add_approved("alpha p1", "c" * 40)
+        self.assertEqual(list(self._rows()), ["beta p1", "alpha p1"])
+
+        self.assertEqual(self.run_line("return-member", "beta p1")[0], 0)
+        _ = group.set_outcome(group.members[0].row, merge_bisect.Outcome.SENT_BACK, completion_receipt="b" * 40).close()
+        land_queue.release_group(group.group_id)
+        self.assertEqual(list(self._rows()), ["alpha p1"])
+
+    def test_a_fix_for_an_open_blocking_item_goes_to_the_front_and_ends_its_kept_place(self) -> None:
+        self._private_list()
+        self._keep_returned_places()
+        blocker = self._blocker("A test fails on main")
+        self._add_approved("alpha p1", "a" * 40, item=blocker.id)
+        self._add_approved("beta p1", "b" * 40, item="L99")
+        with land_queue.edited() as rows:
+            kept = rows.pop(0)
+            rows.append({**kept, "commits": [], "invocation": "", "kept_for": "alpha", "returns": 1})
+
+        self._add_approved("alpha p1", "c" * 40, item=blocker.id)
+
+        self.assertEqual([(label, row["commits"]) for label, row in self._rows().items()],
+                         [("alpha p1", ["c" * 40]), ("beta p1", ["b" * 40])])
+        rows = land_queue.read_items()
+        assert not isinstance(rows, land_queue.NoLine)
+        self.assertEqual(len(rows), 2)
+
+    def test_replace_keeps_the_place_and_the_return_count_of_a_waiting_row(self) -> None:
+        self._keep_returned_places()
+        self._add_approved("alpha p1", "a" * 40)
+        self._return_first()
+        self._add_approved("beta p1", "b" * 40, item="L2")
+        self._add_approved("alpha p1", "c" * 40)
+        self.assertEqual(self.run_line("add", *self._row_args("alpha p1", "d" * 40), "--replace"), (0, "", ""))
+        rows = self._rows()
+        self.assertEqual(list(rows), ["alpha p1", "beta p1"])
+        self.assertEqual((rows["alpha p1"]["commits"], rows["alpha p1"].get("returns")), (["d" * 40], 1))
+
+        self._return_first()
+        self.assertEqual(self._rows(), {})
+
     def test_group_cleanup_keeps_a_legacy_row_without_a_branch(self) -> None:
         group = self._phase_five_group()
         with land_queue.edited() as rows:

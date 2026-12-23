@@ -23,7 +23,7 @@ from uuid import uuid4
 
 from scripts.production.list_destination import ListDestination
 from scripts.aws_target.daily_limit import OUTSIDE_DAILY_LIMIT_FLAG
-from scripts.lib import cancellation, file_lock
+from scripts.lib import cancellation, conf, file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.main_push_lock import merge_lock
 from scripts.production import land_runs, record_store, staff, list_records, waits_on
@@ -89,6 +89,10 @@ class LineItem(TypedDict):
     request_id: NotRequired[str]
     # The List items of the checkpoint, resolved once at add (List 2467 one source).
     items: NotRequired[list[str]]
+    # The unit whose next change for the same List item takes this place. Such a row names no commit.
+    kept_for: NotRequired[str]
+    # How many times in sequence a group returned the changes of this place.
+    returns: NotRequired[int]
 
 
 class BlockingCause(StrEnum):
@@ -310,7 +314,7 @@ def places() -> dict[str, Place] | NoLine:
         items = read_items()
         if isinstance(items, NoLine):
             return items
-        for number, item in enumerate(items, 1):
+        for number, item in enumerate((row for row in items if not row.get("kept_for")), 1):
             for commit in item["commits"]:
                 _ = found.setdefault(commit, Place(number, item["label"], item["label"]))
             for entry in batch_commits(item["batch"]):
@@ -511,6 +515,40 @@ def _free(row: LineItem) -> None:
         raise Refusal(f"Group {group_id} claims {row['label']}.")
 
 
+def _check_change(row: LineItem) -> None:
+    if unit := row.get("kept_for"):
+        raise Refusal(f"No change waits at {row['label']}. The place is kept for the next change of {unit}.")
+
+
+def _item_numbers(row: LineItem) -> set[str]:
+    return {number for item in row.get("items") or [row.get("item", "")] if (number := _item_number(item))}
+
+
+def _kept_place(row: LineItem) -> tuple[LineItem, ...]:
+    """The row that keeps the place of a returned change, or no row when the change has no kept place.
+
+    A second return in sequence and a return that the line asked for keep no place (nate, Dec 23, List 408).
+    """
+    settings, key = conf.read("build_admission"), "replace_after_fail.max_times"
+    # Without the key no place is kept, as in the build line.
+    limit = settings.whole(key) if settings.effective_key(key) in settings.values() else 0
+    returns = row.get("returns", 0) + 1
+    if row.get("return_requested") or returns > limit or (request := _request_row(row)) is None:
+        return ()
+    destination, branch, policy = _target(row)
+    return (LineItem(label=row["label"], batch="", commits=[], added=row["added"], item=row.get("item", ""),
+                     items=row.get("items", []), request_id=uuid4().hex, destination=destination, branch=branch,
+                     policy=policy, kept_for=request.unit, returns=returns),)
+
+
+def _own_kept_place(items: list[LineItem], new: LineItem, unit: str) -> int | None:
+    """The kept place that a new row takes: the place of its own label first, then of its unit and List item."""
+    owned = [index for index, row in enumerate(items)
+             if row.get("kept_for") == unit and _target(row)[:2] == _target(new)[:2]]
+    same_item = (index for index in owned if _item_numbers(items[index]) & _item_numbers(new))
+    return next((index for index in owned if items[index]["label"] == new["label"]), next(same_item, None))
+
+
 def add(label: str, *, batch: str = "", commits: list[str] | None = None, first: bool = False,
         before: str | None = None, item: str = "", invocation: str = "", destination: str = "",
         branch: str = "", policy: str = "", replace: bool = False,
@@ -559,29 +597,35 @@ def add(label: str, *, batch: str = "", commits: list[str] | None = None, first:
         _check_urgent_owner(pending, destination, branch, request)
         if any(item["label"] == label for item in pending):
             raise Refusal(f"The urgent claim already owns {label}.")
-        previous = position(items, label) if replace else None
+        found = _find_list_item(item) if item else None
+        if item:
+            row["item"] = _item_reference(found.destination) if found is not None else item
+        previous = (position(items, label) if replace else
+                    _own_kept_place(items, row, request.unit) if request is not None else None)
         if previous is not None:
             replaced = items[previous]
             _free(replaced)
+            if returns := replaced.get("returns"):
+                row["returns"] = returns
             same_commit = _row_commits(replaced, require_all=False) == set(commits)
             row["held_on"] = [hold for hold in replaced.get("held_on", [])
                               if same_commit or not hold.startswith(_ANCESTOR_HOLD)]
-        elif any(entry["label"] == label for entry in items):
+        if any(entry["label"] == label and index != previous for index, entry in enumerate(items)):
             raise Refusal(f"item {label!r} is already in the land line")
         if request is not None and any(index != previous and _target(entry)[:2] == (destination, branch)
                               and _request_row(entry) == request for index, entry in enumerate(items)):
             raise Refusal("This checkpoint already has a row for the destination branch.")
-        if item:
-            found = _find_list_item(item)
-            row["item"] = _item_reference(found.destination) if found is not None else item
-            if previous is None and _open_blocking(found):
-                fixes: list[LineItem] = []
-                others: list[LineItem] = []
-                for entry in items:
-                    (fixes if _open_blocking(_find_list_item(entry.get("item", ""))) else others).append(entry)
-                items[:] = [*fixes, row, *others]
-                return
-        if previous is None:
+        if previous is not None and not replace and (first or before is not None or _open_blocking(found)):
+            # The row gets a place of its own, so the kept place ends.
+            _remove_request(items, items[previous], "withdraw")
+            previous = None
+        if previous is None and _open_blocking(found):
+            fixes: list[LineItem] = []
+            others: list[LineItem] = []
+            for entry in items:
+                (fixes if _open_blocking(_find_list_item(entry.get("item", ""))) else others).append(entry)
+            items[:] = [*fixes, row, *others]
+        elif previous is None:
             insert(items, row, first=first, before=before)
         else:
             _remove_request(items, items[previous], "replace", (row,))
@@ -592,6 +636,7 @@ def move(label: str, *, first: bool, before: str | None) -> None:
         index = position(items, label)
         item = items[index]
         _free(item)
+        _check_change(item)
         if before == label:
             return
         if before is not None:
@@ -650,6 +695,7 @@ def order(label: str, kind: OrderKind, words: str, tab: str, at: str) -> None:
         raise Refusal("Give the exact words, tab and time from an identified session.")
     with _reconciled(skip_unchanged=True) as (items, groups):
         row = items[position(items, label)]
+        _check_change(row)
         entry = _claim_request(row)
         if entry is None or entry.review_trial_refusal:
             raise Refusal("Order one checkpoint with a valid saved invocation.")
@@ -750,6 +796,7 @@ def approve(label: str, commit: str, by: str) -> None:
     with _reconciled() as (items, _groups):
         row = items[position(items, label)]
         _free(row)
+        _check_change(row)
         pending = pending_urgents()
         destination, branch, _ = _target(row)
         _check_urgent_owner(pending, destination, branch, _request_row(row))
@@ -792,6 +839,7 @@ def migrate(label: str, *, destination: str, branch: str, policy: str, invocatio
             _check_urgent_owner(pending_urgents(), *_target(row)[:2], _request_row(row))
             return
         _free(row)
+        _check_change(row)
         check_label(label)
         if row["batch"]:
             if invocation:
@@ -890,14 +938,20 @@ def _remove_recorded_rows(items: list[LineItem], changes: Mapping[str, tuple[Lin
 def _remove_completed_rows(items: list[LineItem], group: merge_group_record.GroupRecord, *, preview: bool) -> None:
     from scripts.production import merge_bisect
 
-    changes = {member.request_id: () for member in group.members if member.request_id and member.outcome in (
-        merge_bisect.Outcome.MERGED, merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE)}
+    sent_back = (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE)
+    returned = {member.row for member in group.members if member.outcome in sent_back}
+    changes: dict[str, tuple[LineItem, ...]] = {
+        member.request_id: () for member in group.members
+        if member.request_id and member.outcome in (merge_bisect.Outcome.MERGED, *sent_back)}
     for member, row in _group_line_rows(items, group).items():
-        if row.get("order") and any(saved.row == member and saved.outcome in (merge_bisect.Outcome.SENT_BACK, merge_bisect.Outcome.NEEDS_REBASE)
-                                    for saved in group.members):
+        if member not in returned:
+            continue
+        if row.get("order"):
             row["request_id"] = uuid4().hex
             row["claimed_by"] = ""
             _ = row.pop("return_requested", None)
+        else:
+            changes[_request_id(row)] = _kept_place(row)
     _remove_recorded_rows(items, changes, action="" if preview else group.group_id)
 
 
@@ -988,7 +1042,7 @@ def _approved(row: LineItem) -> bool:
 
 def _ready(row: LineItem) -> bool:
     """nate, Dec 11 (List 2467): no row waits for a producer go before its claim and test run."""
-    return not row.get("claimed_by")
+    return not row.get("claimed_by") and not row.get("kept_for")
 
 
 def _claim_request(row: LineItem) -> BatchEntry | None:
@@ -2065,7 +2119,6 @@ def approve_daily_limit_use(group_id: str, words: str, approved_by: str) -> None
     Only a production in outside_daily_limit_productions of merge_checkpoint.conf can use the words, and the showrunner
     of the group's production approves each use. The monthly limit still counts the run.
     """
-    from scripts.lib import conf
     from scripts.production import merge_group_record
 
     group = merge_group_record.load(group_id)
@@ -2151,7 +2204,13 @@ def listing() -> str:
 
     rows: list[str] = []
     with _check_holds(items, None) as held:
-        for number, item in enumerate(items, 1):
+        number = 0
+        for item in items:
+            if unit := item.get("kept_for"):
+                names = " or ".join(sorted(_item_numbers(item))) or "the same List item"
+                rows.append(f"-. {item['label']}: kept place, the next change of {unit} for {names} takes it")
+                continue
+            number += 1
             named = [f"{entry.unit} {entry.phase} {entry.commit[:9]}" for entry in batch_commits(item["batch"])]
             named += [commit[:9] for commit in item["commits"]]
             reason = ""
