@@ -7056,8 +7056,9 @@ with open(sys.argv[1], "a") as log:
             archive = self.root / "undelivered-messages"
             archive.touch()
             failed: dict[Path, tuple[int, int]] = {}
+            deferred: dict[Path, send.DeferredRelease] = {}
             for _ in range(4):
-                deferred: dict[Path, send.DeferredRelease] = {}
+                deferred = {}
                 _ = send.drain_release_requests(folder, failed=failed, deferred=deferred)
             with self.subTest(case="intact message"):
                 self.assertEqual([item.summary for item in self.relayed], ["Intact"])
