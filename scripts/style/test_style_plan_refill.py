@@ -28,7 +28,7 @@ from scripts.style import style_ledger
 
 from scripts.production import staff
 
-from scripts.style.style_plan_test_support import StylePlanFixture
+from scripts.style.style_plan_test_support import StylePlanFixture, require_installed_selector
 
 
 @final
@@ -43,6 +43,7 @@ class StylePlanTests(StylePlanFixture):
             self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
             self.assertIn("selection=python is no longer supported", refused.stderr)
 
+        require_installed_selector()
         for source in ("python", "rust"):
             with self.subTest(selection="rust", writer=source):
                 if source == "rust" and not os.environ.get("STYLE_READER_BINARY"):
