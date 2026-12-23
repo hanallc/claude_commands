@@ -941,7 +941,9 @@ class IndexTests(unittest.TestCase):
             yield
 
     def index_files(self) -> set[str]:
-        return {path.name for path in self.root.glob(f"{index.INDEX_PREFIX}*")}
+        # A read-only reader leaves the write-ahead log files beside the index.
+        return {path.name for path in self.root.glob(f"{index.INDEX_PREFIX}*")
+                if not path.name.endswith(index.INDEX_SIDECAR_SUFFIXES)}
 
     def query_steps(self) -> tuple[int, str, str]:
         printed, noted = io.StringIO(), io.StringIO()
