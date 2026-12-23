@@ -10,6 +10,7 @@ import time
 from typing import cast, final, override
 from unittest.mock import patch
 
+from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.production import list_records
 from scripts.review_links import change_page, console, for_you_page, go_ledger, page_frame, pause_actions, send_hold
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, setUpModule as setUpModule
@@ -167,6 +168,15 @@ document.querySelector('button').onclick=async()=>{
         self.addCleanup(self.first_answer.set)
         _ = self.enterContext(self.browser.single_origin_page(
             f"http://127.0.0.1:{self.probe.server_port}/console/?page=studio", 1440, 900, dark=True))
+        # The tab opens at an empty page, so wait for the shell and for the Studio in its frame.
+        end = time.monotonic() + TEST_HANG_GUARD_SECS
+        while not self.browser.script("""
+const frame=document.querySelector('#console-down') && document.querySelector('iframe');
+return document.readyState==='complete' && frame?.contentDocument?.readyState==='complete'
+ && Boolean(frame.contentDocument.querySelector('textarea'));
+""", []):
+            self.assertLess(time.monotonic(), end, "The console did not load.")
+            time.sleep(0.02)
 
     def start_server(self, port: int, handler: type[BaseHTTPRequestHandler]) -> None:
         self.servers.append(ThreadingHTTPServer(("127.0.0.1", port), handler))

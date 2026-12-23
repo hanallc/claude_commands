@@ -508,8 +508,10 @@ window.fetch=(url,options)=>{
         self.assertIn("if (opened) frame.contentWindow.postMessage('console-shown', location.origin);", source)
         self.assertIn("frame.contentWindow.postMessage('console-space', location.origin);", source)
         self.assertIn("if (event.target.closest?.('input, textarea, select, button, summary, [contenteditable]')) return;", source)
-        for removed in ("<dialog", "showModal", "lucide-x"):
-            self.assertNotIn(removed, source)
+        # The outage view is the only dialog of the shell.
+        self.assertEqual(source.count("<dialog"), 1)
+        self.assertIn('<dialog id="console-down"', source)
+        self.assertNotIn("lucide-x", source)
         self.assertIn('class="lucide lucide-refresh-cw"', source)
         self.assertIn("/builds/memory_live.html", source)
         self.assertIn("/aws/aws_prices.html", source)
@@ -1514,7 +1516,8 @@ window.fetch=(url,options)=>{
   answer=value;
   const finished=nextRead();
   dispatchEvent(new Event('focus'));
-  return finished;
+  // A timer runs after all promise steps of the shell.
+  return finished.then(()=>new Promise(resolve=>setTimeout(resolve)));
  };
  const entry=document.querySelector('[data-page=studio]'),badge=entry.querySelector('[data-studio-count]');
  const hasCount=count=>badge.hidden===(count===0) && badge.textContent===String(count);
