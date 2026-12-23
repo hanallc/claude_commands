@@ -4859,7 +4859,7 @@ def run_copy(args: CopyArguments, command: Sequence[str], policy: SourcePolicy, 
     command = rebase_gate_launcher(command)
     if args.merge_test and not is_test_gate(command):
         raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
-    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
+    run_kind = placement.merge_test_run(os.environ) if args.merge_test else placement.STANDARD_RUN
     program = parse_command_program(command)
     if not isinstance(program, OtherCommand) and program[0] in GATE_SCRIPTS:
         arguments = program[1]
@@ -5028,7 +5028,7 @@ def run_gate_step(args: CopyArguments, command: Sequence[str]) -> int:
         assignments["COPIES_RUN_PID"] = str(os.getpid())
     if args.merge_test and not is_test_gate(command):
         raise CopyError(f"{MERGE_TEST_FLAG} requires a test gate")
-    run_kind = placement.MERGE_TEST_RUN if args.merge_test else placement.STANDARD_RUN
+    run_kind = placement.merge_test_run(os.environ) if args.merge_test else placement.STANDARD_RUN
     item = resolve_item(args.item, command, merge_source=source, commit="HEAD")
     assignments.update(item_environment(item))
     paths = command_write_paths(source, {**os.environ, **assignments})

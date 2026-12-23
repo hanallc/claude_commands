@@ -1,4 +1,4 @@
-"""Test admission at the bump gate caller."""
+"""Test admission at the after-merge gate caller."""
 
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
@@ -15,13 +15,13 @@ from scripts.copies import copies
 from scripts.herdr.missing_binary import MISSING_HERDR_BIN
 from scripts.lib import build_folders
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import bump_gate, checkpoint_gate, land_queue, staff
+from scripts.production import after_merge_gate, checkpoint_gate, land_queue, staff
 
 
 GATE = ["python3", "scripts/production/gate.py", "--tests-only"]
 
 
-def bump_record(root: Path) -> checkpoint_gate.BumpGateRecord:
+def urgent_record(root: Path) -> checkpoint_gate.AfterMergeGateRecord:
     return {
         "tip": "tip", "checkpoint": "checkpoint", "production_doc": str(root / "plan.md"),
         "owner_id": "owner", "unit_id": "unit", "name": "production", "merge_branch": "main",
@@ -31,12 +31,12 @@ def bump_record(root: Path) -> checkpoint_gate.BumpGateRecord:
     }
 
 
-class BumpGateTests(unittest.TestCase):
-    def test_bump_result_omits_the_test_binary_for_both_recipients(self) -> None:
+class AfterMergeGateTests(unittest.TestCase):
+    def test_urgent_result_omits_the_test_binary_for_both_recipients(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             path = root / "bump-gate.json"
-            record = bump_record(root)
+            record = urgent_record(root)
             record["result"] = "red"
             checkpoint_gate.save_record(path, record)
             members = {name: SimpleNamespace(name=name, current_session=name) for name in ("unit", "owner")}
@@ -49,6 +49,53 @@ class BumpGateTests(unittest.TestCase):
             self.assertEqual(send.call_count, 2)
             for call in send.call_args_list:
                 self.assertNotIn("HERDR_BIN", cast(dict[str, str], call.kwargs["env"]))
+
+    def test_a_bypass_failure_reaches_all_three_sessions_once(self) -> None:
+        for result in ("red", "blocked"):
+            with TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                path = root / "gate.json"
+                record = urgent_record(root)
+                record["bypass"] = checkpoint_gate.BypassMerge(
+                    commit="abc", producer="producer", commands="git revert --no-edit -m 1 abc")
+                record["result"] = result
+                record["detail"] = "merge test 1 failed"
+                checkpoint_gate.save_record(path, record)
+                members = {name: SimpleNamespace(name=name, current_session=name) for name in ("unit", "owner", "producer")}
+                with (mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
+                      mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
+                    checkpoint_gate.send_result(path, record)
+                    checkpoint_gate.send_result(path, record)
+                commands = [cast(list[str], call.args[0]) for call in send.call_args_list]
+                self.assertEqual([command[command.index("--to") + 1] for command in commands],
+                                 ["session:unit", "session:owner", "session:producer"])
+                for command in commands:
+                    self.assertIn("--urgent", command)
+                    for text in ("merge test 1", "tip tip", str(root / "gate.log"), "git revert --no-edit -m 1 abc"):
+                        self.assertIn(text, command[command.index("--text") + 1])
+
+    def test_missing_producer_retries_the_saved_item_without_an_empty_address(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "gate.json"
+            record = urgent_record(root)
+            record["bypass"] = checkpoint_gate.BypassMerge(commit="abc", producer="", item="L9", commands="revert")
+            record["result"] = "red"
+            checkpoint_gate.save_record(path, record)
+            members = {name: SimpleNamespace(name=name, current_session=name) for name in ("unit", "owner", "producer")}
+            with (mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
+                  mock.patch.object(land_queue, "order_producer", side_effect=["missing", "missing", "", "", "producer"]) as lookup,
+                  mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
+                checkpoint_gate.send_result(path, record, land_queue.order_producer)
+                self.assertIn("L9", checkpoint_gate.read_record(path)["detail"])
+                self.assertEqual(send.call_count, 2)
+                checkpoint_gate.send_result(path, record, land_queue.order_producer)
+                self.assertIn("L9", checkpoint_gate.read_record(path)["detail"])
+                self.assertEqual(send.call_count, 2)
+                checkpoint_gate.send_result(path, record, land_queue.order_producer)
+                self.assertEqual(send.call_count, 3)
+                self.assertEqual(lookup.call_args_list, [mock.call("L9")] * 5)
+                self.assertIn("session:producer", str(send.call_args))
 
     def test_only_the_first_verify_command_receives_the_copy_assignment(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -69,7 +116,7 @@ class BumpGateTests(unittest.TestCase):
             (root / "src").mkdir()
             (root / "src/lib.rs").touch()
             record_path = root / "bump-gate.json"
-            record = bump_record(root)
+            record = urgent_record(root)
             record.update(paths=["src/lib.rs"], merge_tests=[["bash", str(verify), "test", "merge"]],
                           flaky_tests=["checks::flaky"])
             checkpoint_gate.save_record(record_path, record)
@@ -87,8 +134,8 @@ class BumpGateTests(unittest.TestCase):
             with (mock.patch.dict(os.environ, {"MERGE_CHECKPOINT_VERIFY": str(verify)}),
                   mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                   mock.patch.object(copies, "command_tree", return_value=prepared_tree()),
-                  mock.patch.object(bump_gate, "complete_gate", return_value=False)):
-                self.assertEqual(bump_gate.run_gate(record_path), 0)
+                  mock.patch.object(after_merge_gate, "complete_gate", return_value=False)):
+                self.assertEqual(after_merge_gate.run_gate(record_path), 0)
 
             lines = Path(record["log"]).read_text().splitlines()
             self.assertIn("package initial owner:123 package-assignment.json package-route 123.25", lines)
@@ -100,7 +147,7 @@ class BumpGateTests(unittest.TestCase):
             root = Path(temporary).resolve()
             verify = str(root / "verify.sh")
             record_path = root / "bump-gate.json"
-            record = bump_record(root)
+            record = urgent_record(root)
             record["merge_tests"] = []
             record["paths"] = ["crates/alpha/src/lib.rs", "crates/beta/src/lib.rs"]
             _ = (root / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/*"]\n')
@@ -117,23 +164,23 @@ class BumpGateTests(unittest.TestCase):
                   mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                   mock.patch.object(copies, "command_tree", return_value=nullcontext(root)) as tree,
                   mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(command, 0, "", rows)) as run,
-                  mock.patch.object(bump_gate, "complete_gate")):
-                self.assertEqual(bump_gate.run_gate(record_path), 0)
+                  mock.patch.object(after_merge_gate, "complete_gate")):
+                self.assertEqual(after_merge_gate.run_gate(record_path), 0)
 
             tree.assert_called_once_with("owner", root, copies.CommittedSource("HEAD"), command, step="integrate")
             run.assert_called_once_with(command, cwd=root, capture_output=True, text=True, check=False, pass_fds=())
             self.assertIn(rows, Path(record["log"]).read_text())
 
-    def test_bump_gate_prepares_its_copy_for_the_gate(self) -> None:
+    def test_after_merge_gate_prepares_its_copy_for_the_gate(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             record_path = root / "bump-gate.json"
             with (mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                   mock.patch.object(copies, "command_tree", return_value=nullcontext(root)) as tree,
-                  mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed") as test_steps,
-                  mock.patch.object(bump_gate, "complete_gate") as complete):
-                checkpoint_gate.save_record(record_path, bump_record(root))
-                self.assertEqual(bump_gate.run_gate(record_path), 0)
+                  mock.patch.object(after_merge_gate, "run_checkpoint_test_steps", return_value="passed") as test_steps,
+                  mock.patch.object(after_merge_gate, "complete_gate") as complete):
+                checkpoint_gate.save_record(record_path, urgent_record(root))
+                self.assertEqual(after_merge_gate.run_gate(record_path), 0)
                 tree.assert_called_once_with("owner", root, copies.CommittedSource("HEAD"), GATE, step="integrate")
                 test_steps.assert_called_once()
                 self.assertEqual(test_steps.call_args.args[2], (("env", f"{checkpoint_gate.MAIN_GATE_ENV}=1", *GATE),))
@@ -148,22 +195,22 @@ class BumpGateTests(unittest.TestCase):
                 with (self.subTest(saved=saved, destination=destination),
                       mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                       mock.patch.object(copies, "command_tree", return_value=nullcontext(root)),
-                      mock.patch.object(bump_gate, "run_checkpoint_test_steps", return_value="passed"),
-                      mock.patch.object(bump_gate, "complete_gate", return_value=saved),
+                      mock.patch.object(after_merge_gate, "run_checkpoint_test_steps", return_value="passed"),
+                      mock.patch.object(after_merge_gate, "complete_gate", return_value=saved),
                       mock.patch.object(land_queue, "release_red_fix_holds", return_value="L7") as release):
-                    record = bump_record(root)
+                    record = urgent_record(root)
                     if destination:
                         record["destination"] = destination
                     checkpoint_gate.save_record(record_path, record)
-                    self.assertEqual(bump_gate.run_gate(record_path), 0)
+                    self.assertEqual(after_merge_gate.run_gate(record_path), 0)
                     expected = mock.call(destination or "production", "checkpoint")
                     self.assertEqual(release.call_args_list, [expected] if saved else [])
 
-    def test_bump_gate_with_an_invalid_registry_records_and_sends_blocked(self) -> None:
+    def test_after_merge_gate_with_an_invalid_registry_records_and_sends_blocked(self) -> None:
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
             record_path = root / "bump-gate.json"
-            checkpoint_gate.save_record(record_path, bump_record(root))
+            checkpoint_gate.save_record(record_path, urgent_record(root))
             _ = write_config_fixture(root / "build_targets.conf",
                 "targets=mac-linux,natedev\nkind.natedev=invalid\n")
             members = {
@@ -174,10 +221,10 @@ class BumpGateTests(unittest.TestCase):
                   mock.patch.object(build_folders, "repo_word", return_value="claude"),
                   mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
                   mock.patch.object(copies, "command_tree") as tree,
-                  mock.patch.object(bump_gate, "run_checkpoint_test_steps") as tests,
+                  mock.patch.object(after_merge_gate, "run_checkpoint_test_steps") as tests,
                   mock.patch.object(staff, "snapshot", return_value=SimpleNamespace(rows_by_id=members)),
                   mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as send):
-                self.assertEqual(bump_gate.run_gate(record_path), 1)
+                self.assertEqual(after_merge_gate.run_gate(record_path), 1)
             tree.assert_not_called()
             tests.assert_not_called()
             record = checkpoint_gate.read_record(record_path)
@@ -189,15 +236,15 @@ class BumpGateTests(unittest.TestCase):
                              ["session:unit-session", "session:owner-session"])
             for argv in notices:
                 notice = argv[argv.index("--text") + 1]
-                self.assertIn("Bump gate blocked: unit; tip tip; test:", notice)
+                self.assertIn("After-merge gate blocked: unit; tip tip; test:", notice)
                 self.assertIn("kind.natedev", notice)
 
 
 class RetryPlacementTests(unittest.TestCase):
-    """List 2467: a bump gate that ran no tests because placement failed can run once more."""
+    """List 2467: a after-merge gate that ran no tests because placement failed can run once more."""
 
     def blocked_record(self, root: Path, detail: str) -> Path:
-        record = bump_record(root)
+        record = urgent_record(root)
         record.update(result="blocked", detail=f"test: merge test 1 {detail}. Gate status 79. Log x",
                       delivered_to=["unit", "showrunner"], pid=7, proc_start="1")
         path = root / "bump-gate.json"
@@ -210,7 +257,7 @@ class RetryPlacementTests(unittest.TestCase):
         item = copies.submitted_item("L2467")
         with (mock.patch.object(merge_checkpoint, "resolved_job_item", return_value=item),
               mock.patch.object(merge_checkpoint, "launch_gate", return_value="") as launch):
-            return bump_gate.retry_placement(path), launch
+            return after_merge_gate.retry_placement(path), launch
 
     def test_a_placement_fault_starts_the_gate_once_more_in_a_new_scope(self) -> None:
         with TemporaryDirectory() as temporary:
@@ -220,7 +267,7 @@ class RetryPlacementTests(unittest.TestCase):
             self.assertEqual(code, 0)
             launch.assert_called_once()
             launched_path, record, merge_head, checkout, environment = cast(
-                tuple[Path, checkpoint_gate.BumpGateRecord, str, Path, dict[str, str]], launch.call_args.args)
+                tuple[Path, checkpoint_gate.AfterMergeGateRecord, str, Path, dict[str, str]], launch.call_args.args)
             self.assertEqual((launched_path, merge_head, checkout), (path, "tip", root))
             self.assertEqual((record["result"], record["detail"], record["delivered_to"], record["pid"],
                               record.get("placement_retry")), ("pending", "", [], 0, True))
@@ -240,16 +287,16 @@ class RetryPlacementTests(unittest.TestCase):
             self.assertEqual(checkpoint_gate.read_record(path)["result"], "blocked")
 
     def run_failed_gate(self, root: Path, error: Exception, *, at_tests: bool) -> Path:
-        """Run a bump gate that raises error in copy preparation, or in its test steps when at_tests is True."""
+        """Run an after-merge gate that raises error in copy preparation, or in its test steps when at_tests is True."""
         path = root / "bump-gate.json"
-        checkpoint_gate.save_record(path, bump_record(root))
+        checkpoint_gate.save_record(path, urgent_record(root))
         steps = mock.Mock(side_effect=error) if at_tests else mock.Mock(return_value="passed")
         tree = mock.Mock(return_value=nullcontext(root)) if at_tests else mock.Mock(side_effect=error)
         with (mock.patch.object(copies, "requested_source", return_value=nullcontext(root)),
               mock.patch.object(copies, "command_tree", tree),
-              mock.patch.object(bump_gate, "run_checkpoint_test_steps", steps),
+              mock.patch.object(after_merge_gate, "run_checkpoint_test_steps", steps),
               mock.patch.object(checkpoint_gate, "send_result")):
-            self.assertEqual(bump_gate.run_gate(path), 1)
+            self.assertEqual(after_merge_gate.run_gate(path), 1)
         return path
 
     def test_an_admission_prepare_failure_runs_once_more_and_only_once(self) -> None:
@@ -266,7 +313,7 @@ class RetryPlacementTests(unittest.TestCase):
             self.assertEqual(code, 0)
             launch.assert_called_once()
             # launch_gate saves the record it starts; the mock does not, so read the record from the call.
-            again = cast(checkpoint_gate.BumpGateRecord, launch.call_args.args[1])
+            again = cast(checkpoint_gate.AfterMergeGateRecord, launch.call_args.args[1])
             self.assertEqual((again["result"], again.get("placement_retry"), "tests_started" in again),
                              ("pending", True, False))
             again.update(result="blocked", detail=record["detail"], tests_started=False)
@@ -296,7 +343,7 @@ class RetryPlacementTests(unittest.TestCase):
                                        ("a test step ended", f"merge_test_1_EXIT=1\n{detail}\n", False),
                                        ("no log", None, False)):
                 with self.subTest(log=name):
-                    record = bump_record(root)
+                    record = urgent_record(root)
                     record.update(result="red", detail=detail, pid=7, proc_start="1")
                     path = root / "bump-gate.json"
                     checkpoint_gate.save_record(path, record)
