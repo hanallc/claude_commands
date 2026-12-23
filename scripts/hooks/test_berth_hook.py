@@ -9,6 +9,7 @@ import os
 import runpy
 import shutil
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -905,6 +906,57 @@ class BerthHookTests(unittest.TestCase):
         self.assertIn("did not finish in 1 seconds", answer)
         del self.environment["FAKE_BERTH_WAITS"]
         self.assert_next_command_names(new)
+
+    def test_no_late_end_or_fault_loses_the_answer_of_cargo_berth(self) -> None:
+        # List 6006: the limit can end in the write of the record or just after the answer is read, and a check can fail.
+        from scripts.lib import atomic_file
+
+        new = self.checked_file()
+        write, timer = atomic_file.write_text_atomic, signal.setitimer
+        waits = [True]
+
+        def write_late(path: Path, text: str) -> None:
+            if waits.pop() if waits else False:
+                wait_for_the_limit()
+            write(path, text)
+
+        def end_at_once(which: int, seconds: float) -> tuple[float, float]:
+            return timer(which, min(seconds, 0.000001))
+
+        fault = RuntimeError("the recorder state is old")
+        unknown = f"{incursion(new)}\nNEW CAUSE: reservation own-1 has a new fault."
+        for name, change, told in (
+                ("the write of the record", mock.patch.object(atomic_file, "write_text_atomic", write_late), "did not finish"),
+                ("just after the answer", mock.patch.object(signal, "setitimer", end_at_once), "did not finish"),
+                ("a fault", mock.patch.object(berth_edit_check, "check_edit", side_effect=fault), str(fault))):
+            for text in (unknown, incursion(new)):
+                with self.subTest(name=name, text=text):
+                    self.forget_checked_files()
+                    (self.root / "answer.json.hook").unlink()
+                    _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope(populated=False)))
+                    self.assertEqual(self.shell_hook().stdout, "")
+                    self.other_unit_holds(Path("/tmp/worker"))
+                    self.hook_answer(text, stop=True)
+                    waits[:] = [True]
+                    with change:
+                        answer = self.shell_hook_here(seconds=6)
+                    if text == unknown:
+                        self.assertEqual((answer["continue"], answer["decision"]), (False, "block"))
+                        self.assertIn(text, str(answer["stopReason"]))
+                    else:
+                        self.assertEqual(answer.keys(), {"systemMessage", "hookSpecificOutput"})
+                        self.assertIn(text, str(answer["systemMessage"]))
+                        self.assertIn(told, str(answer["systemMessage"]))
+                    self.assert_next_command_names(new)
+                    self.hook_answer(text, stop=True)
+
+    def test_a_fault_in_the_check_reaches_the_worker(self) -> None:
+        # List 6006: check_edit can raise OldRecorderState. The hook ended with a traceback and no answer.
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        with mock.patch.object(berth_edit_check, "check_edit", side_effect=RuntimeError("the recorder state is old")):
+            self.assertIn("RuntimeError: the recorder state is old", str(self.shell_hook_here()["systemMessage"]))
+        self.assertEqual(self.shell_hook().stdout, "")
+        self.assertEqual(self.berth_calls()[-1]["argv"], ["check", "src/lib.rs", "--json"])
 
     def test_a_committed_overlap_keeps_the_report_beside_another_file(self) -> None:
         # List 6006: the command wrote and committed the file, so Git status does not name it.

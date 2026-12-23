@@ -38,7 +38,7 @@ from scripts.accounts import role_map
 from scripts.agents import pane_record, producer_creation, remote, shutdown, status_entry, stop_resume, restart_support, worker_lifecycle
 from scripts.agents.remote import local_machine
 from scripts.agents.inventory import Inventory
-from scripts.agents.stop_results import ClaudeStartState
+from scripts.agents.stop_results import ClaudeStartState, shutdown_state_root
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.copies import copies
 from scripts.herdr import herdr, pane_reader, launch_records, worker_panes
@@ -1459,6 +1459,21 @@ class NativeRuntimeIdentityTests(StaffCommandTestCase):
         with mock.patch.object(session_records, "session_liveness", return_value=sessions.SessionNotLive()):
             self.assertEqual(staff.retire(worker.id), worker)
         self.assertEqual(shutdown_record.read(), [str(unit.id)])
+
+    def test_removing_a_member_removes_its_failed_start_record(self) -> None:
+        from scripts.agents import shutdown_failures
+
+        _, unit, worker = self.tree()
+        for member in (unit, worker):
+            _ = shutdown_failures.reserve_notice_key(member.current_session)
+        # A record whose quota wait is over also goes.
+        failure = shutdown_failures.active(worker.current_session)
+        assert isinstance(failure, shutdown_failures.ActiveRestartFailure)
+        shutdown_failures.end_at(worker.current_session, failure.id, datetime(2026, 1, 1, tzinfo=timezone.utc))
+        with mock.patch.object(session_records, "session_liveness", return_value=sessions.SessionNotLive()):
+            self.assertEqual(staff.retire(worker.id), worker)
+        saved = cast(dict[str, object], json.loads((shutdown_state_root() / "restart-failures.json").read_text()))
+        self.assertEqual(list(saved), [unit.current_session])
 
     def test_runtime_session_changes_only_current_session_in_one_write_and_rerun_changes_no_byte(self) -> None:
         runner, unit, worker = self.tree()

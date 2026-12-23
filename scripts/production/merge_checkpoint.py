@@ -968,6 +968,10 @@ def _finished_member_units(production: Production, name: str, record: staff.Staf
         return _RequestUnits(RetiredUnit.named(unit_names.name(name)), (), StaffParentIsDestination())
 
 
+class _ProductionFault(Refusal):
+    """The production document or its merge policy is not valid. The change is not the cause."""
+
+
 def request_from(args: argparse.Namespace, *, finished: bool = False,
                  claim: land_queue.UrgentExecution | None = None) -> MergeRequest:
     mode = claim.kind if claim else land_queue.MergeKind.USUAL
@@ -975,12 +979,15 @@ def request_from(args: argparse.Namespace, *, finished: bool = False,
     if tests_after_merge(args) != (mode in (land_queue.MergeKind.BYPASS, land_queue.MergeKind.FIX)):
         raise Refusal("--tests-after-merge needs a matching open claim")
     record = staff.snapshot()
-    production = read_production(cast(str, args.production), record)
+    try:
+        production = read_production(cast(str, args.production), record)
+        policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))),
+                                   bypass=mode == land_queue.MergeKind.BYPASS)
+    except Refusal as error:
+        raise _ProductionFault(str(error)) from error
     name = cast(str, args.unit)
     read_units = _finished_member_units if finished else _staff_units
     unit, units, parent_production = read_units(production, name, record, cast(str, args.hash))
-    policy = read_merge_policy(production, daily_limit_scope(cast(str, getattr(args, "daily_limit_words", ""))),
-                               bypass=mode == land_queue.MergeKind.BYPASS)
     if cast(bool, args.cancel_prior) and isinstance(policy.push, GitPush):
         raise Refusal("--cancel-prior applies only to Push: validate_and_push")
     if cast(bool, args.shrink) and cast(bool, args.as_built):
@@ -7169,7 +7176,7 @@ def main() -> int:
                 if urgent is not None:
                     urgent.check_target(request.production.name, request.production.merge_branch)
             except (Refusal, land_queue.Refusal, staff.StaffRefused) as error:
-                if urgent is not None:
+                if urgent is not None and not isinstance(error, _ProductionFault):
                     urgent.refuse(str(error))
                 raise
             owners = [f"{request.unit.name} {request.phase}"]
@@ -7190,7 +7197,8 @@ def main() -> int:
         return 1
     except (Refusal, land_queue.Refusal, staff.StaffRefused, OSError, ValueError) as error:
         checkpoint_gate.report("input", "failed", str(error))
-        print(f"send {cast(str, args.unit)}: correct the checkpoint input and resend it")
+        print("the change keeps its claim; send nothing" if urgent_claim and isinstance(error, _ProductionFault) else
+              f"send {cast(str, args.unit)}: correct the checkpoint input and resend it")
         return 1
 
 

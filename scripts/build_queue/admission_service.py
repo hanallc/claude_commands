@@ -4780,14 +4780,18 @@ class AdmissionServer:
         return wire.Refused(status_wire.WITHDRAWN_REASON if withdrawn else status_wire.REPLACED_REASON)
 
     def _withdraw_run(self, request: wire.RunWithdrawRequest) -> list[wire.Reply]:
-        """End one waiting run of the caller's unit; a run with a grant or of another unit stays (List 590)."""
+        """Remove a waiting run or a kept place of the caller's unit."""
         key = "run-withdraw:" + request.request_id
         previous = self.ledger.get(key)
         if previous is not None:
             return [previous.reply]
         run = request.run
         name = f"{run.pid}:{run.start_time}"
-        place = self.run_places.get(records.run_owner(run.pid, run.start_time))
+        owner = records.run_owner(run.pid, run.start_time)
+        held = next((place for place in self.held_places if place.failed_run == owner), None)
+        if held is not None and request.unit and held.unit == request.unit:
+            return self._remove_kept_place(key, held, request.unit, f"queue_place.py withdraw {name}")
+        place = self.run_places.get(owner)
         if place is None or not request.unit or place.unit != request.unit:
             return self._mutation_reply(key, wire.Refused(
                 f"run {name} is not a run of unit {request.unit or '(none)'} in the line"))
@@ -4796,7 +4800,7 @@ class AdmissionServer:
                 waiting.run != run for waiting, _ in self._unit_waiting_runs(place.unit, line.repository)):
             return self._mutation_reply(key, wire.Refused(
                 f"run {name} has a grant or has ended; withdraw takes only a waiting run"))
-        self.run_places[records.run_owner(run.pid, run.start_time)] = replace(place, unit_place=replace(line, replaced_by=run))
+        self.run_places[owner] = replace(place, unit_place=replace(line, replaced_by=run))
         self._end_replaced_run(run)
         print(f"memory admission: unit {request.unit} withdrew waiting run {name}", file=sys.stderr, flush=True)
         self.pass_stale = True
@@ -4984,7 +4988,10 @@ class AdmissionServer:
         held = next((place for place in self.held_places if records.kept_id(place) == request.kept_id), None)
         if held is None:
             return self._mutation_reply(key, wire.Refused("the kept place is gone"))
-        self._depart_queue_id(request.kept_id)
+        return self._remove_kept_place(key, held, actor, words)
+
+    def _remove_kept_place(self, key: str, held: records.HeldPlace, actor: str, words: str) -> list[wire.Reply]:
+        self._depart_queue_id(records.kept_id(held))
         self.held_places = tuple(place for place in self.held_places if place is not held)
         self._record_held_place_end(held, self.clock.now(), {"killed_by": actor, "words": words})
         self.pass_stale = True
@@ -9003,6 +9010,16 @@ done
                 request, key, saved, remote_start_hold_seconds)
             if not pending_remote and not self._placement_waiting(request):
                 continue
+            # An earlier request in this pass can take one of the named places.
+            if (refusal := self._replace_option_refusal(request.run, request.identity,
+                                                        profile_repository_name(request.profile))) is not None:
+                self._forget_waiting_placement(request)
+                place_key = _place_key(request.owner, request.since)
+                if (place := self.places.get(place_key)) is not None and place.episode == request.episode:
+                    del self.places[place_key]
+                replay_key = self._placement_replacement_key(request.episode, request.owner)
+                self.placement_replacements[replay_key] = ReplayEntry(refusal, self.clock.now())
+                continue
             candidates, local_holder, provider_holders = self._candidate_eligibility(
                 request, keys, mac_busy_refusals, slots_used=slots_used)
             self.placement_eligibility[request.episode] = candidates
@@ -9174,6 +9191,10 @@ done
     def _placement_reply(self, request: wire.PlacementRequest, local_holder: placement.ResourceHolder,
                          keys: PlacementEvidenceKeys | None = None
                          ) -> wire.Assignment | wire.LocalPlacementGranted | wire.PlacementWait | wire.DispatchStatus | wire.Refused:
+        if request.episode not in self.placement_requests and request.identity.replaces:
+            replay = self.placement_replacements.get(self._placement_replacement_key(request.episode, request.owner))
+            if replay is not None and isinstance(replay.reply, wire.Refused):
+                return replay.reply
         if (reason := self._reused_guest_timeout(request)) is not None:
             return wire.DispatchStatus(placement.UnknownAssignment(request.episode, ""),
                 placement.ClosedAssignment(reason), placement.NoLaunchPermission(reason), reason, placement.DoNotRetry(reason))

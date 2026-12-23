@@ -665,23 +665,36 @@ Older run records use empty defaults for the queue row ID and repository name.
 
 ### Waiting runs of one unit
 
-A unit can have more than one waiting run in each repository (List 590).
-A new run enters the line as its own run. Without `--replace`, it replaces no other run.
-A run id is `pid:start`, the value of `BUILDLOG_RUN`.
-`copies.py run --replace <run id>` replaces a waiting run of the same unit and repository. The option can repeat.
-The new run takes the earliest place of the runs it replaces, of any job.
-Each replaced run ends with `Replaced: a newer run of <unit> took the place of this run.`
-The service refuses a `--replace` that names a run that does not wait, or a run of another unit or repository. The new run then does not enter the line.
-A verify run takes no `--replace`, because `verify.sh` makes its own first request.
-At the first wait of a copies run, the client reads the view once.
-It names the other waiting runs of the unit and repository, with run id, job and place, and the number of waiting steps in the line.
-For each run it prints `Submit with --replace <run id> to keep place <N>.`, and then the withdraw command.
-nate chose the name `--replace` (12-01, via bob).
-`queue_place.py withdraw <run id>` removes one waiting run of the caller's unit. It sends a `RunWithdrawRequest`, which needs the service account.
-The withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
-The service refuses a withdraw of a run with a grant, an ended run, or a run of another unit.
-A failed run keeps its place for the next run of its key: unit, repository and job kind.
-When runs of the key wait, only the oldest of them takes the failed place.
+A unit can have several waiting runs in one repository.
+Use the run id `pid:start` from `BUILDLOG_RUN`.
+Without `--replace`, a new run replaces no waiting run.
+
+1. Add `--replace <run id>` to `copies.py run` or `verify.sh` to change the tests of a waiting run.
+2. Repeat the option for each run to replace.
+
+Verify sends the ids with its first placement request, including when it starts through `copies.py run` or detaches.
+The ids do not change the command match, the build key or the saved result.
+The option has no effect in the AWS line.
+
+Each named run must wait in the same unit and repository.
+If any id fails this check, the service refuses the new run before it enters the line.
+The new run takes the earliest place of the named runs, regardless of job.
+Each old run ends with `Replaced: a newer run of <unit> took the place of this run.`
+
+At the first wait, the copies client reads the queue view once.
+It shows the total number of waiting steps and the other waiting runs of the unit in the repository.
+Each entry gives the run id, job, place and the message `Submit with --replace <run id> to keep place <N>.`
+The withdraw command follows.
+
+Use `queue_place.py withdraw <run id>` to remove a waiting run or a kept place of your unit.
+The command sends a `RunWithdrawRequest` with the service account.
+A withdrawn run ends with `Withdrawn: <unit> removed this waiting run with queue_place.py withdraw.`
+For a kept place, use the id of the failed run.
+The service records the unit and command when it removes the place.
+The service refuses a run of another unit, a run with a grant or an ended run without a kept place.
+
+A failed run keeps its place for the next run with the same unit, repository and job kind.
+If several runs match, only the oldest takes the place.
 
 ### The admission service
 
