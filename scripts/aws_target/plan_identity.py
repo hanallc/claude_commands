@@ -70,6 +70,13 @@ PROPAGATION_ERRORS = frozenset((
 ))
 
 
+PLAN_KEY_LOCKED = 'The AWS plan key is locked. Run github-warmup in a terminal on natedev.'
+PLAN_KEY_GPG_FAILED = 'GPG could not complete the AWS plan credential operation.'
+PLAN_KEY_NOT_DECRYPTED = 'GPG could not decrypt the AWS plan credential.'
+PLAN_KEY_NOT_READABLE = 'Require a private mode 0600 file at ~/.config/aws-build/plan.gpg.'
+PLAN_KEY_NOT_OPENED = frozenset((PLAN_KEY_LOCKED, PLAN_KEY_GPG_FAILED, PLAN_KEY_NOT_DECRYPTED, PLAN_KEY_NOT_READABLE))
+
+
 class PlanIdentityRefused(ValueError):
     """The plan identity operation cannot continue."""
 
@@ -228,7 +235,7 @@ def _gpg(*arguments: str, content: bytes = b'', interactive: bool = False) -> su
             ['gpg', '--no-options', '--no-tty', '--quiet', *mode, *arguments],
             input=content, capture_output=True, timeout=120 if interactive else 10, check=False, env=environment)
     except (OSError, subprocess.SubprocessError):
-        raise PlanIdentityRefused('GPG could not complete the AWS plan credential operation.') from None
+        raise PlanIdentityRefused(PLAN_KEY_GPG_FAILED) from None
 
 
 def decrypt_credential(content: bytes, *, interactive: bool = False) -> bytes:
@@ -237,8 +244,8 @@ def decrypt_credential(content: bytes, *, interactive: bool = False) -> bytes:
         errors = (match[1] for match in re.finditer(
             rb'^\[GNUPG:\] ERROR pkdecrypt_failed ([0-9]+)$', result.stderr, re.M))
         if not interactive and any(int(code) & 0xffff == 85 for code in errors):  # GPG_ERR_NO_PIN_ENTRY
-            raise PlanAgentCold('The AWS plan key is locked. Run github-warmup in a terminal on natedev.')
-        raise PlanIdentityRefused('GPG could not decrypt the AWS plan credential.')
+            raise PlanAgentCold(PLAN_KEY_LOCKED)
+        raise PlanIdentityRefused(PLAN_KEY_NOT_DECRYPTED)
     return result.stdout
 
 
@@ -277,7 +284,7 @@ def _read_encrypted(path: Path) -> bytes:
     except FileNotFoundError:
         raise PlanIdentityRefused(f'The AWS plan key is missing. On natedev, run {CREATE_COMMAND}.') from None
     except OSError:
-        raise PlanIdentityRefused('Require a private mode 0600 file at ~/.config/aws-build/plan.gpg.') from None
+        raise PlanIdentityRefused(PLAN_KEY_NOT_READABLE) from None
 
 
 def _stored_credentials(path: Path) -> PlanCredentials:

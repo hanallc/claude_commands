@@ -142,6 +142,7 @@ It denies change set execution, role passing, EC2, IAM and S3 writes, and S3 obj
 It denies EC2 instance attribute and Spot request reads because those calls can return user data.
 
 Sessions use `plan_credentials()` to decrypt the key without a prompt.
+If natedev cannot open the key for the hourly job, the AWS page shows: `natedev could not open the key for AWS.`
 If the agent is cold, run `github-warmup` in a terminal on natedev.
 The approved removal command removes the IAM resources before it removes `plan.gpg`.
 It removes `plan.gpg` even if it cannot decode the file.
@@ -293,6 +294,7 @@ It groups recovered reads into one recovery notice.
 A read stays failed until a good read clears it.
 Each failure notice gives the cause and the AWS error code or exception class.
 For a permission failure, the notice also gives the AWS action.
+If natedev cannot open the plan key, the notice gives only this cause: `natedev could not open the key for AWS`.
 The default publisher records notices in private state.
 The hourly publisher, the console, and `publish --notice-route=live` use the live sender.
 The settings reader starts `publish --notice-route=private`.
