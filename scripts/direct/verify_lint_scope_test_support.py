@@ -236,11 +236,13 @@ def verify_class_environment(root: Path, environment: dict[str, str]) -> dict[st
 
 
 def clear_verify_bytecode(path: Path, environment: dict[str, str]) -> None:
-    """A child mirrors the absolute source path under its private bytecode prefix."""
+    """Remove the compiled file of a changed source: a private copy, or the link to the file of the gate."""
+    source = path.absolute()
+    name = Path(importlib.util.cache_from_source(str(source))).name
     if prefix := environment.get("PYTHONPYCACHEPREFIX"):
-        source = path.absolute()
-        name = Path(importlib.util.cache_from_source(str(source))).name
         (Path(prefix) / source.parent.relative_to(source.anchor) / name).unlink(missing_ok=True)
+    elif (link := source.parent / "__pycache__" / name).is_symlink():
+        link.unlink()
 
 
 class VerifyLintScopeFixture(unittest.TestCase):
