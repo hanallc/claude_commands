@@ -679,6 +679,11 @@ class RetiredTestStateTests(StaffTestCase):
                     self.assertIn(worker.name, line)
                     self.assertIn("authority is unavailable", line)
                     self.assertIn("model row stays", line)
+                    self.assertIn(f"Run agents retire {worker.id}.", line)
+                    self.assertEqual(shutdown.main(["retire", worker.id]), 0)
+                    self.assertNotIn(("roles", key), registry_rows.values(registry.read_text()))
+                    groups = cast(dict[str, dict[str, object]], json.loads(role_map.groups_file().read_text()))
+                    self.assertNotIn(worker.id, groups[role_map.LIVE_MEMBER_PINS])
 
     def test_prune_reports_the_recovery_command_once(self) -> None:
         from scripts.accounts import moves
@@ -1125,26 +1130,67 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertTrue(timer.is_dir())
         return owner, timer
 
+    def shared_retirement_registry(self, *keys: str) -> Path:
+        path = write_registry(self.checkout / "config/models.conf", {"roles": dict.fromkeys(keys, "claude:opus:high")})
+        _ = git(self.checkout, "add", "config/models.conf")
+        _ = git(self.checkout, "commit", "-qm", "Add the retirement profiles")
+        _ = git(self.checkout, "push", "-q", "origin", "main")
+        self.enterContext(mock.patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(path), "MODELS_CONFIG_PUBLISH": "1",
+            "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state")}))
+        _ = self.enterContext(mock.patch.object(models_registry, "DEFAULT_PATH", path))
+        return path
+
+    def test_retry_removes_live_profiles_after_publication_fails(self) -> None:
+        document = self.checkout / "retiring.md"
+        _ = document.write_bytes(self.doc.read_bytes())
+        owner = fixture_member("showrunner", name="retiring", doc=staff.LiveDoc(remote.local_machine(), document))
+        _ = fixture_list_producer()
+        folder = self.root / "retiring-producer"
+        folder.mkdir()
+        (folder / "handoff.md").touch()
+        producer = fixture_member("producer", name="retiring-producer", doc=staff.LiveDoc("natedev", folder))
+        cases = ((self.unit_staff_id, "unit.alpha/alpha"), (owner.id, "showrunner.retiring"),
+                 (producer.id, "producer.retiring-producer"))
+        path = self.shared_retirement_registry(*(key for _, key in cases))
+        for identity, key in cases:
+            with self.subTest(key=key), ExitStack() as context:
+                if identity == producer.id:
+                    _ = context.enter_context(mock.patch.object(producer_lifecycle, "_machinery_stop"))
+                    _ = context.enter_context(mock.patch.object(staff, "require_stopped"))
+                    _ = context.enter_context(mock.patch.object(update_registration, "question_records_for_document", return_value=[]))
+                    _ = context.enter_context(mock.patch.object(the_list, "records", return_value=[]))
+                    _ = context.enter_context(mock.patch.object(the_list, "require_no_open_producer_items", return_value=nullcontext()))
+                with mock.patch.object(models_registry, "_fetch", side_effect=OSError("Offline")):
+                    _, output = self.retire(reference=identity)
+                self.assertIn("Offline", output)
+                self.assertIn(f"Run agents retire {identity}.", output)
+                self.assertNotIn("prune-test-state", output)
+                self.assertIn(key, models_registry.parse_registry(path.read_text())["roles"])
+                if identity == producer.id:
+                    # The live file lost the row. Local main still has it.
+                    _ = write_registry(path)
+                code, output = self.retire(reference=identity)
+                self.assertEqual(code, 0, output)
+                self.assertNotIn(key, models_registry.parse_registry(path.read_text())["roles"])
+                shared = git(self.checkout, "show", "origin/main:config/models.conf")
+                self.assertNotIn(key, models_registry.parse_registry(shared)["roles"])
+                self.assertEqual(git(self.checkout, "log", "-1", "--format=%s", "origin/main"),
+                                 "config(models): remove retired model rows")
+
     def test_retire_during_a_merge_removes_the_test_profile_on_main(self) -> None:
         document = self.checkout / "merging.md"
         _ = document.write_bytes(self.doc.read_bytes())
         owner = fixture_member("test_showrunner", name="merging", doc=staff.LiveDoc(remote.local_machine(), document))
         key = f"showrunner.{owner.name}"
-        path = write_registry(self.checkout / "config/models.conf", {"roles": {key: "claude:opus:high"}})
-        _ = git(self.checkout, "add", "config/models.conf")
-        _ = git(self.checkout, "commit", "-qm", "Add the test profile")
-        _ = git(self.checkout, "push", "-q", "origin", "main")
-        environment = {"MODELS_CONFIG_FILE": str(path), "MODELS_CONFIG_PUBLISH": "1",
-                       "MODELS_CONFIG_TIER_ONLY": "1", "XDG_STATE_HOME": str(self.root / "state")}
-        with mock.patch.dict(os.environ, environment), mock.patch.object(models_registry, "DEFAULT_PATH", path):
-            with main_push_lock.merge_lock(self.checkout, "retirement-test"):
-                code, output = self.retire(reference=owner.id)
-                self.assertEqual(code, 0, output)
-                self.assertNotIn(key, models_registry.parse_registry(path.read_text())["roles"])
-                self.assertNotIn(owner.id, staff.authority_snapshot().retirement_cleanup)
-                self.assertIn(key, git(self.checkout, "show", "origin/main:config/models.conf"))
-                publication = live_settings.publish_in_merge(self.checkout)
-                self.assertFalse(publication.failed, publication.lines)
+        path = self.shared_retirement_registry(key)
+        with main_push_lock.merge_lock(self.checkout, "retirement-test"):
+            code, output = self.retire(reference=owner.id)
+            self.assertEqual(code, 0, output)
+            self.assertNotIn(key, models_registry.parse_registry(path.read_text())["roles"])
+            self.assertNotIn(owner.id, staff.authority_snapshot().retirement_cleanup)
+            self.assertIn(key, git(self.checkout, "show", "origin/main:config/models.conf"))
+            publication = live_settings.publish_in_merge(self.checkout)
+            self.assertFalse(publication.failed, publication.lines)
         shared = git(self.root / "origin.git", "show", "main:config/models.conf")
         self.assertNotIn(key, models_registry.parse_registry(shared)["roles"])
 
@@ -1855,6 +1901,8 @@ class RetireUnitTests(RetireUnitFixture):
         self.assertTrue(self.worktree.is_dir())
 
     def test_retire_removes_stopped_worker_rows(self) -> None:
+        from scripts.accounts import moves
+
         row = staff.snapshot().find(kind="worker", parent=self.unit_staff_id)[0]
         states: list[worker_panes.WorkerPane] = [worker_panes.OpenWorker(row, "outside-pane", "same-terminal", herdr.AgentStatus.WORKING)]
         self.marked = None
@@ -1867,9 +1915,19 @@ class RetireUnitTests(RetireUnitFixture):
             self.assertGreater(deadline, time.monotonic())
             states[0] = worker_panes.StoppedWorker(row, "outside-pane", "same-terminal")
             return True
-        with (mock.patch.object(worker_panes, "worker_run", return_value=self.run_folder),
+        _ = self.shared_retirement_registry()
+        idle = fixture_member("worker", name="idle", parent=self.unit_staff_id)
+        _ = moves.pin_member(idle.id, "showrunners", "claude3", test_member=False)
+        with (mock.patch.object(models_registry, "save_registry", side_effect=AssertionError("Unexpected save")),
+              mock.patch.object(models_registry, "_fetch", side_effect=AssertionError("Unexpected fetch")),
+              mock.patch.object(models_registry, "_registry_publication_lock", side_effect=AssertionError("Unexpected lock")),
+              mock.patch.object(worker_panes, "worker_run", return_value=self.run_folder),
               mock.patch.object(worker_panes, "observe", side_effect=observe),
               mock.patch.object(restart, "stop_row", side_effect=stop) as stops):
+            with mock.patch.object(staff, "require_stopped"):
+                self.assertEqual(staff.retire(idle.id), idle)
+            groups = cast(dict[str, dict[str, object]], json.loads(role_map.groups_file().read_text()))
+            self.assertNotIn(idle.id, groups[role_map.LIVE_MEMBER_PINS])
             code, output = self.retire()
         self.assertEqual(code, 0, output)
         self.assertEqual(stops.call_count, 1)
@@ -2207,14 +2265,19 @@ class RetireUnitTests(RetireUnitFixture):
         _ = self.stop_session(DIRECTOR)
         _ = self.stop_session(SEAT)
         _ = git(self.checkout, "worktree", "remove", "--force", str(self.worktree))
-        with (mock.patch.object(shutdown, "cleanup_retired_test_state",
-                                side_effect=staff.StaffRefused("fixture deferred profile write")),
+        key = "unit.alpha/alpha"
+        path = self.shared_retirement_registry(key)
+        with (mock.patch.object(models_registry, "_fetch", side_effect=OSError("fixture deferred profile write")),
               mock.patch.object(shutdown, "resume_retired_copy_cleanup",
                                 return_value=shutdown.RetirementResult.COMPLETE) as cleanup):
             code, output = self.retire()
         cleanup.assert_called_once()
         self.assertEqual(code, 2, output)
         self.assertIn("fixture deferred profile write", output)
+        self.assertIn(f"Run agents retire {row.id}.", output)
+        code, output = self.retire(reference=row.id)
+        self.assertEqual(code, 0, output)
+        self.assertNotIn(key, models_registry.parse_registry(path.read_text())["roles"])
 
     def test_retired_record_removal_waits_for_busy_trees(self) -> None:
         cases = (

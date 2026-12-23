@@ -431,6 +431,8 @@ mac.hosts=mac-fixture.local
         roles = models_registry.parse_registry(shared)["roles"]
         self.assertNotIn(worker_key, roles)
         self.assertNotIn(owner_key, roles)
+        subject = self.git("--git-dir", str(self.remote), "log", "-1", "--format=%s", "main").stdout.strip()
+        self.assertEqual(subject, "config(models): remove retired test model rows")
 
     def test_prune_rechecks_the_worker_after_a_merge_advances_head(self) -> None:
         worker = staff.StaffId("retired-worker")

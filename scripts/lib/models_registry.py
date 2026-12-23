@@ -642,6 +642,9 @@ def remove_retired_models(members: Sequence[staff.StaffRow] | None,
         head = _git(target.repository, "rev-parse", "HEAD") if isinstance(target, SharedRegistry) else ""
         return info.st_ino, info.st_ctime_ns, head
 
+    live_only = bool(members) and all(not is_test_kind(row.kind) for row in members or ())
+    live_rows: set[tuple[str, str]] = set()
+
     # A new pilot can reuse a named unit key.
     previous: dict[tuple[str, str], str] = {}
 
@@ -690,6 +693,7 @@ def remove_retired_models(members: Sequence[staff.StaffRow] | None,
                         and (len(address.components) == 1 or (parent := record.parent_of(other)) is None
                              or address.components[0] in parent.current_and_former_names)
                         for other in enrolled):
+                    live_rows.add(location)
                     stale[location] = row.value
             elif address.role == "showrunner" and name.startswith(TEST_UNIT_PROFILE_SCOPE):
                 identity = staff.StaffId(name.removeprefix(TEST_UNIT_PROFILE_SCOPE))
@@ -825,7 +829,10 @@ def remove_retired_models(members: Sequence[staff.StaffRow] | None,
         confirmed_commit = ""
         # Include pending deletions from a previous cleanup.
         base = committed_text(original[2]) if shared_registry else ""
+        live_rows.clear()
         selected = candidates(before, authority, check_reservation, base=base)
+        if live_only and not selected:
+            return
         # A conditional save fetches main and retries selection after a fast-forward.
         if not selected and not shared_registry:
             latest = before
@@ -837,7 +844,8 @@ def remove_retired_models(members: Sequence[staff.StaffRow] | None,
         if shared_registry and os.environ.get("MODELS_CONFIG_PUBLISH") == "later":
             raise OSError("Set MODELS_CONFIG_PUBLISH=1 before you retry the cleanup")
         try:
-            saved = save_registry(path, before, remove(before, selected), "remove retired test model rows",
+            subject = "remove retired model rows" if live_rows else "remove retired test model rows"
+            saved = save_registry(path, before, remove(before, selected), subject,
                                   edit_latest=edit_latest, publish_conditionally=True, confirm_revision=confirm)
             check_publication(saved)
         except _RegistryChanged:

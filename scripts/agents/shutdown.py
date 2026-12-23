@@ -1261,11 +1261,28 @@ def cleanup_retired_test_state(members: Sequence[staff.StaffRow] | None = None, 
         models_registry.remove_retired_models(members, test_pins, pilot_reserved=add_unit.pilot_profile_reserved)
         moves.remove_retired_test_pins(test_pins, live_members=live)
     except (OSError, ValueError) as error:
-        recovery = "Run agents prune-test-state."
         reason = str(error).rstrip()
+        recovery = "Run agents prune-test-state."
+        if members and not is_test_kind(members[0].kind):
+            reason = reason.removesuffix(recovery).rstrip()
+            recovery = f"Run agents retire {members[0].id}."
+        else:
+            reason = f"test retirement cleanup is incomplete: {reason}"
         if not reason.endswith(recovery):
             reason = f"{reason.rstrip('.')}. {recovery}"
-        raise staff.StaffRefused(f"test retirement cleanup is incomplete: {reason}") from error
+        raise staff.StaffRefused(reason) from error
+
+
+def cleanup_without_retirement_journal(members: Sequence[staff.StaffRow]) -> None:
+    """Keep the rows for a retry if a worker or an old unit has no retirement journal."""
+    try:
+        cleanup_retired_test_state(members)
+    except staff.StaffRefused:
+        if not is_test_kind(members[0].kind):
+            path = retirement_journal_folder() / f"{members[0].id}.profiles"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_text_atomic(path, json.dumps([row.to_json() for row in members]) + "\n")
+        raise
 
 
 def _retire_member(options: CommandLine) -> int:
@@ -1277,12 +1294,19 @@ def _retire_member(options: CommandLine) -> int:
             or producer_lifecycle.lookup(options.session, record) is not None):
         return producer_lifecycle.retire(options.session, to=options.to, duty_to=options.duty_to,
                                          cleanup_profile=cleanup_producer)
-    if "/" not in options.session and not any(options.session in (row.name, row.id, row.current_session)
-               for row in record.all_rows) and producer_lifecycle.finish_removed(
-                   options.session, record, cleanup_profile=cleanup_producer):
+    absent = "/" not in options.session and not any(
+        options.session in (row.name, row.id, row.current_session) for row in record.all_rows)
+    if absent and producer_lifecycle.finish_removed(options.session, record, cleanup_profile=cleanup_producer):
         return 0
     if options.to:
         raise ValueError("--to is only for producer retirement")
+    if absent:
+        path = retirement_journal_folder() / f"{options.session}.profiles"
+        if path.is_file():
+            rows = cast(list[object], json.loads(path.read_text()))
+            cleanup_retired_test_state([staff.StaffRow.from_json(row) for row in rows])
+            path.unlink()
+            return 0
     member = record.by_member_reference(options.session)
     if member is None:
         member = next((row for row in record.rows if base_kind(row.kind) == "showrunner" and row.name == options.session), None)
@@ -4708,7 +4732,7 @@ def remove_retired_record(unit: RetiringUnit, location: staff.RemovedWorktree, r
     if isinstance(removal, staff.RetiredUnitRemoved):
         print(f"{unit.name}: retired record removed")
         result = resume_retired_copy_cleanup(row.id, removal.cleanup)
-        cleanup_retired_test_state((row, *record.children(row.id, "worker")))
+        cleanup_without_retirement_journal((row, *record.children(row.id, "worker")))
         return result
     print(f"{unit.name}: staff record is absent")
     return RetirementResult.COMPLETE

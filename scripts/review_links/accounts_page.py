@@ -5112,7 +5112,7 @@ async function submitSharedMove(){
  hideMoveDialog();
  showMemberSubmission('pending');
  let accepted=false, reason='';
- let refused=false;
+ let refused=false, failedMember;
  let fault=null;
  try{
   const result=await moveEndpoint.apply_move({scope,target,preview_id,request_id,...(when ? {when} : {})});
@@ -5131,11 +5131,11 @@ async function submitSharedMove(){
   });
   renderMoveReceipts();
   renderMemberProfiles();
-  const failed=members.find(member=>member.state==='failed');
-  if(failed || !receipts.length){
-   if(!failed && !result.reason && target.profile && target.account) throw new Error('The move result is unavailable.');
+  failedMember=members.find(member=>member.state==='failed');
+  if(failedMember || !receipts.length){
+   if(!failedMember && !result.reason && target.profile && target.account) throw new Error('The move result is unavailable.');
    delete draft.unknownSubmission;
-   reason=failed?.reason || result.reason || '';
+   reason=failedMember?.reason || result.reason || '';
    return;
   }
   delete draft.unknownSubmission;
@@ -5168,7 +5168,7 @@ async function submitSharedMove(){
    void updates.refresh(true);
   }
   else{
-   showMemberSubmission('failed');
+   showMemberSubmission(refused || failedMember ? 'failed' : 'pending');
    showMoveDialogAgain();
    moveError.textContent=reason;moveError.hidden=!reason;
    if(fault) showSaveFailure(moveError,'Accounts',fault,reason);

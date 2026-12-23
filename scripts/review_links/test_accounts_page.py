@@ -6902,6 +6902,7 @@ const capacity={'claude:opus':claudeCapacity,'claude:sonnet':claudeCapacity,'cod
  'claude:fable':[{label:'claude2',left:'60.0%',fable:'68.0%',picked:true}]};
 const reply=data=>({ok:true,json:async()=>data});
 let fresh=PAGE, receipts=[], delayPreview=false, delaySubmit=false, rejectSubmit=false, respondSubmit;
+let submitReply;
 const queuedProfiles=[];
 let loseSchedule=false, updateRoleDefault=false;
 let releaseMoveData, failMoveData=false;
@@ -6943,6 +6944,7 @@ window.fetch=async(path,options)=>{
   return reply({state:'scheduled'});
  }
  if(rejectSubmit){rejectSubmit=false;throw new Error('Fixture connection closed.');}
+ if(submitReply){const response=submitReply;submitReply=null;return response;}
  if(delaySubmit) await new Promise(resolve=>{respondSubmit=resolve;});
  const result=getRows(request);
  for(const row of result){
@@ -7023,11 +7025,28 @@ window.fetch=async(path,options)=>{
    && !saved.when,'Submit the same move now.');
   respondSubmit();await flush();await flush();
   row().querySelector('button').click();
+  field('[name=target][value=claude1]').click();await flush();
+  rejectSubmit=true;field('[data-move-submit]').click();await flush();
+  check(dialog.open && row().innerText.includes('Pending') &&
+   JSON.stringify(submits.at(-1).target)==='{"account":"claude1"}','Keep a lost account move pending.');
+  submitReply=reply({members:[{member_id:'producer-1',state:'failed',reason:'Move failed.'}]});
+  field('[data-move-submit]').click();await flush();
+  check(row().innerText.includes('Failed'),'Show a failed member.');
+  field('[data-move-cancel]').click();
+  row().querySelector('button').click();
   const effort=field('[data-pilot-effort]');
   effort.value='medium';effort.dispatchEvent(new Event('change',{bubbles:true}));await flush();
   check(when()==='now' && requests.at(-1).target.profile==='claude:opus:medium','A live profile changes now.');
   rejectSubmit=true;field('[data-move-submit]').click();await flush();
+  const lost=submits.at(-1).target;
+  check(dialog.open && row().innerText.includes('Pending') && lost.profile==='claude:opus:medium' && lost.account,
+   'Keep a lost profile and account move pending.');
+  submitReply={...reply({state:'refused',reason:'Account full.'}),ok:false,status:400};
+  field('[data-move-submit]').click();await flush();
   check(row().innerText.includes('Failed') && dialog.open && effort.value==='medium','Keep the failed edit.');
+  field('[data-move-cancel]').click();
+  row().querySelector('button').click();
+  effort.value='medium';effort.dispatchEvent(new Event('change',{bubbles:true}));await flush();
   delaySubmit=false;field('[data-move-submit]').click();await flush();await flush();
   check(visible(row().querySelector('[data-move-profile-entry=remove]')),'Offer Remove for the saved profile.');
   find('[data-role-toggle=impl]').click();

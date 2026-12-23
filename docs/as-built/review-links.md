@@ -1841,7 +1841,8 @@ A live Codex worker can move to the workers account or keep its current account 
 The window shows each choice only if that account has capacity for the selected model.
 The page shows **Move** if any Codex model has at least one choice.
 **Remove** stays available for a worker with its own profile.
-The row shows the move status while the request runs.
+The row shows **Pending** while the request runs or the result stays unknown.
+The row shows **Failed** if the server refuses the move or reports a failed member.
 A failed save keeps the choices in the dialog.
 Select **Remove** to restore the role default.
 A later group move replaces the account pin.

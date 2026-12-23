@@ -7013,11 +7013,11 @@ def retire(staff_id: StaffId) -> StaffRow | None:
             forget_retired_producer_state(removed)
         if owner and removed.kind == "worker":
             cleanup = cast(Callable[[Sequence[StaffRow]], None],
-                           import_module("scripts.agents.shutdown").cleanup_retired_test_state)
+                           import_module("scripts.agents.shutdown").cleanup_without_retirement_journal)
             try:
                 cleanup((removed,))
             except (StaffRefused, OSError, ValueError) as error:
-                reason = " ".join(str(error.__cause__ or error).splitlines())
+                reason = " ".join(str(error).splitlines())
                 print(f"staff: retired {removed.name} ({removed.id}). The model row stays. {reason}", file=sys.stderr)
     return removed
 
