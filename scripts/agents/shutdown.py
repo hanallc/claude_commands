@@ -1946,7 +1946,7 @@ class CheckoutTab:
     def retained(self, member: staff.StaffRow, reason: str = "") -> str:
         reason = reason or self.refusal or "Herdr could not confirm closure"
         return (f"{self.description()} stays open: {reason.rstrip('.')}."
-                + f" End its work, close the tab, then run agents retire {member.id}.")
+                + f" End its work or close the tab, then run agents retire {member.id}.")
 
 
 def retirement_checkout_tabs(processes: set[int], recorded: RetiringPane | pane_reader.NoPane
