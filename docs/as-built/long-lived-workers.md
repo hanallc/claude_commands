@@ -747,11 +747,15 @@ If the retry request fails, the sender restores it or uses the existing timer.
 A repeated finish checks the unread result under the worker lock before it restores a parked pass.
 The finisher combines duplicate wake requests only in the current process.
 A new process checks the queue again.
-Send schedules each source retry within `director_batch_retry_seconds` (30 seconds by default), with a limit of 60 seconds.
+Send schedules each source retry within 30 seconds or `director_batch_retry_seconds`, whichever is shorter.
 Send schedules each director handoff retry within 60 seconds.
-Both intervals start when the attempt starts. A longer mailbox delay cannot postpone the retry.
-Send does not interrupt a worker during a turn.
-The worker receives the result when the turn ends or at the next hook.
+Both intervals start when the attempt starts.
+The result claim keeps its deadline across restarts.
+In a mixed mailbox, the `.retry` file keeps the deadline and delay for ordinary messages.
+The timer uses the earliest deadline. Only due rows get a turn.
+An unlock or a turn end can start an ordinary retry early.
+Send submits the prompt immediately if the worker status is `WORKING`, `IDLE` or `DONE`.
+Submission does not interrupt the worker or prove that it read the prompt.
 
 The sender records the worker, the result key and the director ID.
 If staff data lacks the parent, the sender checks the original run owner.

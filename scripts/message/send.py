@@ -12482,7 +12482,7 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
             paths, entries, receipt = claim_kept(member, delivery=delivery)
             retrying_resume = bool(entries and entries[0].get("resume_failure") and entries[0].get("result_director_accepted"))
             code = deliver_kept_group(member, paths, entries, receipt)
-            schedule = _result_retries.get()
+            schedule = _mailbox_retries.get()
             if schedule and schedule.owner == kept_owner(member):
                 schedule.due.difference_update(required_kept_id(item) for item in entries)
             elif code and retrying_resume and review_hold.kept_marker(identity).exists():
@@ -12491,7 +12491,7 @@ def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
                 paths, entries, receipt = claim_kept(member, delivery=delivery)
                 _ = deliver_kept_group(member, paths, entries, receipt)
     # A keeper can arrive after the claim and lose its own try for the drain lock.
-    if not code and review_hold.kept_marker(identity).exists():
+    if not code and not (schedule and schedule.due) and review_hold.kept_marker(identity).exists():
         review_hold.start_kept_delivery(identity)
     if code:
         review_hold.mark_kept(identity)
@@ -12548,19 +12548,65 @@ def select_kept_store(owner: str, mixed: bool, delivery: ExitStack) -> tuple[boo
 
 
 @dataclass
-class ResultRetrySchedule:
+class MailboxRetrySchedule:
     owner: str
-    next_attempt: float
-    source_retry: float
+    at: float
+    ready: bool
+    ordinary_at: float = 0.0
+    delay: float = 0.0
+    result_at: float = math.inf
+    notice_at: float = math.inf
     earliest_deferred: float = math.inf
     due: set[str] = field(default_factory=set)
+    ordinary_ids: set[str] = field(default_factory=set)
     started: bool = False
+    ordinary: bool = False
 
     def deadline(self, entry: QueuedMessage) -> float:
-        return self.next_attempt if result_transport(entry) else self.source_retry
+        return self.at + (60 if result_transport(entry) else min(30, review_hold.batch_retry_seconds()))
+
+    def observe(self, entry: QueuedMessage) -> bool:
+        if not needs_release(entry) or _saved_mailbox_key(entry) != self.owner:
+            return False
+        if result_message(entry):
+            self.result_at = min(self.result_at, self.deadline(entry))
+        else:
+            self.ordinary = True
+        if active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
+            notice = entry.get("kept_notice_at", 0)
+            if notice > self.at:
+                self.notice_at = min(self.notice_at, notice)
+        return True
+
+    def defer(self, entry: QueuedMessage, saved: dict[str, str]) -> bool:
+        if result_message(entry):
+            if self.ready and active_kept(entry) and not result_transport(entry):
+                return False
+            deadline = float(saved.get("retry:" + required_kept_id(entry), "0"))
+            if not math.isfinite(deadline) or deadline > self.deadline(entry):
+                return False
+        else:
+            deadline = 0.0 if self.ready else self.ordinary_at
+        if deadline <= self.at:
+            return False
+        self.earliest_deferred = min(self.earliest_deferred, deadline)
+        return True
+
+    def recover(self, *, check_turns: bool = False) -> float:
+        # Only a complete read can defer a wake. After a failed claim, collect all available times.
+        saved = kept_claim(self.owner) if check_turns else {}
+        for path in sorted(queue_path(self.owner).parent.glob("*.jsonl")):
+            for row in _read_queue_rows(path, claims_needed=False):
+                if not isinstance(row, ReadableQueueRow):
+                    if check_turns:
+                        return self.at
+                    continue
+                if self.observe(row.message) and check_turns and not self.defer(row.message, saved):
+                    return self.at
+        return min(self.earliest_deferred, self.notice_at)
 
 
-_result_retries: ContextVar[ResultRetrySchedule | None] = ContextVar("result_retries", default=None)
+_mailbox_retries: ContextVar[MailboxRetrySchedule | None] = ContextVar("mailbox_retries", default=None)
 
 
 def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tuple[list[Path], list[QueuedMessage], str]:
@@ -12586,10 +12632,9 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             states = read_key_states(require_readable=True)
         sent: list[QueuedMessage] = []
         saved = kept_claim(owner)
-        schedule = _result_retries.get()
+        schedule = _mailbox_retries.get()
         if schedule and schedule.owner != owner:
             schedule = None
-        at = now().timestamp()
         other_claims: dict[str, str] = {}
         pending_receipts: set[str] = set()
         for path, rows in queues.items():
@@ -12597,21 +12642,21 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
                 if not isinstance(row, ReadableQueueRow):
                     continue
                 entry = row.message
-                if not needs_release(entry) or _saved_mailbox_key(entry) != owner:
+                if schedule:
+                    if not schedule.observe(entry):
+                        continue
+                elif not needs_release(entry) or _saved_mailbox_key(entry) != owner:
                     continue
                 identity = required_kept_id(entry)
                 ticket_key = "turn:" + identity
                 if ticket_key in saved:
                     other_claims[ticket_key] = saved[ticket_key]
                 retry_key = "retry:" + identity
-                if schedule and retry_key in saved and (result_transport(entry) or not active_kept(entry)):
-                    deadline = float(saved[retry_key])
-                    if at < deadline <= schedule.next_attempt:
-                        schedule.earliest_deferred = min(schedule.earliest_deferred, deadline)
-                        other_claims[retry_key] = saved[retry_key]
-                        if identity in saved:
-                            other_claims[identity] = saved[identity]
-                        continue
+                if schedule and schedule.defer(entry, saved):
+                    for key in (retry_key, identity):
+                        if key in saved:
+                            other_claims[key] = saved[key]
+                    continue
                 if (identity in recovery) != use_recovery:
                     if identity in saved:
                         other_claims[identity] = saved[identity]
@@ -12649,18 +12694,18 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
         entries.sort(key=turn_order)
         if schedule:
             if not schedule.started:
-                schedule.due.update(required_kept_id(item) for item in entries if result_message(item))
+                if any(map(result_message, entries)):
+                    schedule.due.update(required_kept_id(item) for item in entries)
+                    schedule.ordinary_ids.update(required_kept_id(item) for item in entries if not result_message(item))
                 schedule.started = True
             else:
-                # Later claims in this sweep serve only results from the first claim.
+                # Each due row has one turn in a mixed mailbox.
                 for item in entries:
                     identity = required_kept_id(item)
                     if identity not in schedule.due:
                         for key in (identity, "retry:" + identity):
                             if key in saved:
                                 other_claims[key] = saved[key]
-                        if not result_message(item):
-                            review_hold.mark_kept(staff.StaffId(owner.removeprefix(STAFF_PREFIX)))
                 entries = [item for item in entries if required_kept_id(item) in schedule.due]
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
@@ -15642,24 +15687,19 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
     first_delay = 60.0
     owner = identity if identity.startswith((SESSION_PREFIX, CODEX_PREFIX, "peer:")) else staff_queue_key(identity)
 
-    def has_result() -> bool:
-        return any(isinstance(row, ReadableQueueRow) and result_message(row.message) and needs_release(row.message)
-                   for row in _read_queue_rows(queue_path(owner), claims_needed=False))
-
-    if not ready and retries is not None and at < retries.get(identity, 0) <= at + first_delay:
-        return
+    schedule = MailboxRetrySchedule(owner, at, ready)
     path = review_hold.kept_marker(identity).with_suffix(".retry")
-    previous = 0.0
     expiry = math.inf
     try:
         peer = identity.startswith("peer:")
-        parked = peer and any(parked_peer(item) for item in read_queue(queue_path(identity)))
+        parked = peer and any(isinstance(row, ReadableQueueRow) and parked_peer(row.message)
+                              for row in _read_queue_rows(queue_path(identity), claims_needed=False))
         if path.exists():
-            deadline, previous = map(float, path.read_text().split())
-            # A lost wake can leave a new result behind an ordinary retry.
-            if (parked or not ready) and deadline > at and (deadline <= at + first_delay or not has_result()):
+            schedule.ordinary_at, schedule.delay = map(float, path.read_text().split())
+            check = identity.startswith((POSTMASTER_CHECK, RELAY_REPLY_PREFIX))
+            if (parked or check and not ready) and schedule.ordinary_at > at:
                 if retries is not None:
-                    retries[identity] = deadline
+                    retries[identity] = schedule.ordinary_at
                 return
         if identity.startswith(POSTMASTER_CHECK):
             finished = check_postmaster_result(identity)
@@ -15680,13 +15720,18 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
         elif parked:
             finished = transfer_parked_peer(identity)
         else:
-            # A new arrival can wake the mailbox before an older result is due.
-            delay = min(previous * 2 if previous else first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
-            expiry = at + delay
-            # A result must not inherit the backoff of earlier messages.
-            next_attempt = min(expiry, at + first_delay)
-            schedule = ResultRetrySchedule(owner, next_attempt, min(next_attempt, at + review_hold.batch_retry_seconds()))
-            token = _result_retries.set(schedule)
+            if not ready:
+                # Discard the unlocked observations if a row needs a claim.
+                probe = MailboxRetrySchedule(owner, at, ready, schedule.ordinary_at)
+                try:
+                    wake = probe.recover(check_turns=True)
+                except review_hold.BATCH_READ_ERRORS:
+                    wake = at
+                if at < wake < math.inf:
+                    if retries is not None:
+                        retries[identity] = wake
+                    return
+            token = _mailbox_retries.set(schedule)
             try:
                 delivery = deliver_kept(identity)
                 while schedule.due and time.monotonic() < worker_lifecycle.effective_deadline():
@@ -15697,7 +15742,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
                     if len(schedule.due) == remaining:
                         break
             finally:
-                _result_retries.reset(token)
+                _mailbox_retries.reset(token)
                 if schedule.due:
                     expiry = min(expiry, at + 1)
                 expiry = min(expiry, schedule.earliest_deferred)
@@ -15707,18 +15752,13 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             else:
                 finished = not delivery and not review_hold.kept_marker(identity).exists()
             if schedule.due or schedule.earliest_deferred < math.inf:
+                review_hold.mark_kept(identity)
                 finished = False
-            if not finished:
-                for entry in read_queue(queue_path(owner)):
-                    if result_message(entry) and needs_release(entry):
-                        expiry = min(expiry, schedule.deadline(entry))
-                    if owner.startswith(STAFF_PREFIX) and active_kept(entry) and entry["reason"] in (WORKER_UNCONFIRMED, RUN_RESULT, LOCAL_BROADCAST, REMOTE_BROADCAST):
-                        deadline = entry.get("kept_notice_at", 0)
-                        if deadline > at:
-                            expiry = min(expiry, deadline)
+            if not finished and not schedule.started:
+                _ = schedule.recover()
             if finished and peer and any(parked_peer(item) for item in read_queue(queue_path(identity))):
                 # The delivery timer ends. Start the transfer timer at its first interval.
-                previous = 0.0
+                schedule.delay = 0.0
                 finished = False
         if finished:
             path.unlink(missing_ok=True)
@@ -15727,16 +15767,24 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             return
     except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, subprocess.SubprocessError, SystemExit) as error:
         try:
-            if has_result():
-                expiry = min(expiry, at + first_delay)
-        except (OSError, ValueError):
-            expiry = min(expiry, at + first_delay)
+            _ = schedule.recover()
+        except (*review_hold.BATCH_READ_ERRORS, staff.StaffRefused, subprocess.SubprocessError, SystemExit):
+            schedule.ordinary = True
+            schedule.result_at = at + 30
         report_release_error(identity, f"kept release: {identity}: {error}")
     if retries is not None:
-        delay = min(previous * 2 if previous else first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
-        retries[identity] = min(now().timestamp() + delay, max(at + 1, expiry))
+        # Keep the two numbers on disk for main. Each result stores its own deadline in the claim.
+        if not schedule.due.isdisjoint(schedule.ordinary_ids):
+            # The release ended before an ordinary turn. Keep its delay for the next attempt.
+            schedule.ordinary_at = at + 1
+        elif not schedule.ordinary and schedule.result_at < math.inf:
+            schedule.ordinary_at, schedule.delay = schedule.result_at, 0.0
+        elif ready or schedule.ordinary_at <= at:
+            schedule.delay = min(schedule.delay * 2 or first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
+            schedule.ordinary_at = at + schedule.delay
+        retries[identity] = max(at + 1, min(schedule.ordinary_at, schedule.result_at, schedule.notice_at, expiry))
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_atomic(path, f"{retries[identity]} {delay}")
+        write_atomic(path, f"{schedule.ordinary_at} {schedule.delay}")
 
 
 def retry_busy_message_state(key: review_hold.BatchRecipientKey, result: Result, previous_session: str = "",

@@ -3085,6 +3085,70 @@ class SendTests(SendFixture):
             with self.subTest(case="turn", address=address):
                 self.assertIn("Detached run: B", attempts)
 
+        with self.subTest(case="release time ends after the result"):
+            self.session("cutoff", "cutoff")
+            cutoff = self.staff_rows["cutoff"].id
+            owner = send.staff_queue_key(cutoff)
+            send.queue_run_result(cutoff, "first", "Detached run: first")
+            send.enqueue(send.Message(owner, "fixture", "Report", "Next", "next"), "busy", at,
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+            turns: list[str] = []
+            next_turn: dict[staff.StaffId, float] = {}
+            deadline = send.worker_lifecycle.effective_deadline
+
+            def cutoff_deadline(limit: float = float("inf")) -> float:
+                return 0.0 if turns else deadline(limit)
+
+            def fail_first(entry: send.QueuedMessage, receipt: str) -> send.Result:
+                turns.append(entry["text"])
+                return send.Result("retry", "offline")
+
+            with mock.patch.object(send, "now", return_value=at) as clock, mock.patch.object(send, "send_kept", fail_first):
+                with mock.patch.object(send.worker_lifecycle, "effective_deadline", cutoff_deadline):
+                    send.release_kept(cutoff, next_turn)
+                self.assertEqual(turns, ["Detached run: first"])
+                self.assertEqual(next_turn[cutoff], at.timestamp() + 1)
+                for elapsed in (1, 61):
+                    clock.return_value = at + timedelta(seconds=elapsed)
+                    send.release_kept(cutoff, {})
+                    self.assertEqual(turns.count("Next"), 1 if elapsed == 1 else 2)
+
+        for address, interval in (("staff:recipient", 30), ("peer:" + "a" * 32, 60)):
+            with self.subTest(mailbox=address):
+                identity = staff.StaffId(address.removeprefix("staff:"))
+                host = "peer" if address.startswith("peer:") else ""
+                target = "session:remote" if host else address
+                send.enqueue(send.Message(target, "fixture", "Report", "Older", "older"), "busy", at,
+                             recipient=send.StableRecipient(address), kept_after_busy=True, peer_host=host)
+                if host:
+                    # A peer normally has one row per mailbox. Give the older row a separate claim.
+                    path = send.queue_path(address)
+                    older, = send.read_queue(path)
+                    older["kept_id"] = "b" * 32
+                    send._rewrite_queue(path, [send._new_queue_row(older)])
+                    send.enqueue(send.Message(target, "fixture", "Result", "Detached run: peer",
+                                              "kept-handoff:kept-attempt:peer"), "busy", at,
+                                 recipient=send.StableRecipient(address), kept_after_busy=True, peer_host=host)
+                else:
+                    send.queue_run_result(identity, "source", "Detached run: source")
+                ordinary: list[int] = []
+                results: list[int] = []
+
+                def busy(entry: send.QueuedMessage, receipt: str) -> send.Result:
+                    times = ordinary if entry["text"] == "Older" else results
+                    times.append(int((send.now() - at).total_seconds()))
+                    return send.Result("retry", "offline")
+
+                with mock.patch.object(send, "now", return_value=at) as clock, mock.patch.object(send, "send_kept", busy):
+                    for elapsed in range(0, 421, interval):
+                        clock.return_value = at + timedelta(seconds=elapsed)
+                        # A new release process has no in-memory deadlines.
+                        send.release_kept(identity, {})
+                    self.assertEqual(ordinary, [0, 60, 180, 420])
+                    self.assertEqual(results, list(range(0, 421, interval)))
+                    clock.return_value = at + timedelta(seconds=425)
+                    send.release_kept(identity, {}, ready=True)
+                    self.assertEqual(ordinary[-1], 425)
 
     def test_slow_transport_keeps_the_original_result_deadline(self) -> None:
         director = self.result_mailboxes()
@@ -3134,7 +3198,8 @@ class SendTests(SendFixture):
                         self.assertEqual(receipt["body_sha256"], expected["body_sha256"])
                         return received
 
-                    at += timedelta(seconds=45)
+                    self.assertLessEqual(retries[director] - at.timestamp(), 30)
+                    at += timedelta(seconds=30)
                     clock.return_value = at
                     self.outcome = send.Result("sent", "accepted")
                     with mock.patch.object(send, "relay_transcript_received", side_effect=scan):
@@ -3161,7 +3226,7 @@ class SendTests(SendFixture):
             row, = send.read_queue(send.queue_path("staff:recipient"))
             self.assertEqual(row["text"], body)
             self.assertIn("no recorded dispatch", row.get("resume_failure", ""))
-            self.assertLessEqual(retries[worker.id] - start, 60)
+            self.assertLessEqual(retries[worker.id] - start, 30)
 
     def test_worker_consumption_keeps_the_director_deadline(self) -> None:
         director = self.result_mailboxes()
@@ -3249,10 +3314,56 @@ class SendTests(SendFixture):
                     send.release_kept(director, retries)
                     clock.return_value = at + timedelta(seconds=60)
                     send.release_kept(director, retries)
+                attempts: list[str] = []
+
+                def offline(entry: send.QueuedMessage, receipt: str) -> send.Result:
+                    attempts.append(entry["text"])
+                    return send.Result("retry", "offline")
+
+                for mixed, next_time in ((False, 180), (True, 100)):
+                    with self.subTest(mixed=mixed):
+                        if mixed:
+                            clock.return_value = at + timedelta(seconds=70)
+                            send.queue_run_result(director, "prior", "Detached run: prior")
+                            with mock.patch.object(send, "send_kept", offline):
+                                send.release_kept(director, {})
+                            self.assertEqual(attempts, ["Detached run: prior"])
+                        clock.return_value = at + timedelta(seconds=72 if mixed else 65)
+                        fresh: dict[staff.StaffId, float] = {}
+                        with mock.patch.object(send, "deliver_kept", wraps=send.deliver_kept) as delivery, \
+                                mock.patch.object(send, "locked", wraps=send.locked) as lock:
+                            send.release_kept(director, fresh)
+                        self.assertEqual((delivery.call_count, lock.call_count), (0, 0))
+                        self.assertEqual(fresh[director], at.timestamp() + next_time)
                 send.queue_run_result(director, "wake", "Detached run: wake")
                 clock.return_value = at + timedelta(seconds=75)
                 send.release_kept(director, retries)
                 self.assertEqual([copy.text for copy in self.relayed].count("Detached run: wake"), 1)
+                self.assertFalse(any("Older" in copy.text for copy in self.relayed))
+
+        with self.subTest(case="main deadline and a result in another file"):
+            self.session("alternate", "alternate")
+            other = self.staff_rows["alternate"].id
+            owner = send.staff_queue_key(other)
+            send.queue_run_result(other, "moved", "Detached run: moved")
+            send.queue_path(owner).rename(send.queue_path("session:previous"))
+            send.enqueue(send.Message(owner, "fixture", "Wait", "Earlier", "earlier"), "busy", at,
+                         recipient=send.StableRecipient(owner), kept_after_busy=True)
+            retry = review_hold.kept_marker(other).with_suffix(".retry")
+            retry.write_text(f"{at.timestamp() + 240} 240")
+            with mock.patch.object(send, "now", return_value=at) as clock:
+                self.outcome = send.Result("retry", "offline")
+                schedule: dict[staff.StaffId, float] = {}
+                send.release_kept(other, schedule)
+                self.assertLessEqual(schedule[other], at.timestamp() + 30)
+                self.outcome = send.Result("sent", "accepted")
+                clock.return_value = at + timedelta(seconds=30)
+                send.release_kept(other, {})
+                self.assertIn("Detached run: moved", [copy.text for copy in self.relayed])
+                self.assertNotIn("Earlier", [copy.text for copy in self.relayed])
+                clock.return_value = at + timedelta(seconds=240)
+                send.release_kept(other, {})
+                self.assertIn("Earlier", [copy.text for copy in self.relayed])
 
     def test_uncertain_relay_before_record_copy_triggers_full_duty_delivery(self) -> None:
         self.check_uncertain_results(1, attempted=False)
