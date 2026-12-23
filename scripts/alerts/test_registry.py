@@ -90,11 +90,11 @@ class RegistryTests(unittest.TestCase):
         configs = registry.Configs()
         self.assertEqual(launch_problem.name, "AWS launch problem")
         self.assertEqual(registry.row_text(launch_problem.starts, configs),
-                         "A launch fails outside capacity, quota, or price limits")
+                         "AWS refuses a test run for a cause other than no capacity")
         self.assertEqual(registry.parts_text(launch_problem.threshold, configs), "—")
         self.assertEqual(launch_problem.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
-        self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Per region and type streak")
-        self.assertEqual(launch_problem.clears, "A confirmed launch in that region and type")
+        self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Once per open cause")
+        self.assertEqual(launch_problem.clears, "bob clears the line")
         self.assertEqual(launch_problem.program, "scripts/aws_target/launch_watch.py")
         self.assertIs(launch_problem.switch, registry.Switch.ON)
 
