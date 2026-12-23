@@ -5538,7 +5538,7 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   In a loop over the rows of a page, do not read random bytes from the system for each row. Take a form value from `form_nonce.take()`.
   Each such read gives the interpreter lock back for a short time, and each waiting thread then starts its wait again.
   The other requests then wait until the loop ends. With 5,000 items, that was up to 0.94 seconds.
-  Known limit: the step that puts the page text together holds the lock for 0.13 to 0.3 seconds.
+  Known limit: the steps that put the page text together hold the lock for 0.1 to 0.45 seconds each.
   In page code, do not write an inner function that calls itself. Its objects stay until a cleanup, and until a full cleanup if they are in use at one cleanup.
   Python 3.14.0 to 3.14.4 ignore the third value of `gc.set_threshold`, which stops the automatic full cleanup. Python 3.14.5 uses it again.
   After each Python update, run `test_no_full_cleanup_starts_by_itself`. It fails when that value has no effect.
