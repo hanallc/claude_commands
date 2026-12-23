@@ -21,6 +21,8 @@ class Overlap:
 
     paths: tuple[str, ...]
     holders: str
+    # The other paths of the same request. It claimed none of them, so they need a new check.
+    unclaimed: tuple[str, ...] = ()
 
 
 def holder_name(entry: berth_board.Reservation) -> str:
@@ -41,6 +43,15 @@ def holder_name(entry: berth_board.Reservation) -> str:
         unit = parts[1] if len(parts) == 3 else ""
     facts = f"branch {entry.holder_branch.removeprefix('refs/heads/')}, reservation {entry.reservation_id}"
     return f"unit {unit} ({facts})" if unit else f"{root} ({facts})"
+
+
+def _overlap(root: Path, scopes: list[str], holders: str) -> Overlap:
+    """Name only the paths that another worktree blocks. With no answer from the board, name each path."""
+    board = berth_board.read_board(root) if len(scopes) > 1 else None
+    entries = board.reservations() if isinstance(board, berth_board.Board) else ()
+    foreign = [entry for entry in entries if entry.holder_worktree_root.resolve() != root.resolve()]
+    blocked = tuple(scope for scope in scopes if any(entry.blocks_foreign(scope) for entry in foreign)) or tuple(scopes)
+    return Overlap(blocked, holders, tuple(scope for scope in scopes if scope not in blocked))
 
 
 @dataclass(frozen=True)
@@ -175,7 +186,7 @@ def _check_checkout(root: Path, scopes: list[str], session_dir: Path, session_id
         if bound and answer.status == phase_reservation.UNCONFIGURED:
             continue
         if answer.status == phase_reservation.ORDER_NEEDED or (not may_order and answer.status == "blocked_by_overlap"):
-            overlaps.append(Overlap(tuple(phase_scopes), answer.message))
+            overlaps.append(_overlap(root, phase_scopes, answer.message))
             continue
         if answer.status in phase_reservation.FAILS_OPEN:
             if bound:
