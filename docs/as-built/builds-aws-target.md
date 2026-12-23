@@ -1773,6 +1773,8 @@ It keeps the newest launch in the window for each attempt.
 If an append interrupts the read after the journal bytes match, startup timing keeps the last validated snapshot.
 Startup timing skips damaged rows. Spending checks still require valid rows.
 Before each launch send, it reserves test time, measured startup time, the AWS call timeout, and `result_margin_s`.
+The worker reads startup times, module times and run durations from the newest complete build log index (`_gate_history`).
+During the rebuild after a schema change, that is the older complete index.
 For each module, admission uses its slowest recent pass at the candidate vCPU count.
 The worker divides the sum of module times by the vCPU count to estimate the parallel work.
 The worker identifies full runs by the queue step (`test-all` or `test-nightly`).
