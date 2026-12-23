@@ -3004,6 +3004,8 @@ class SendTests(SendFixture):
                     messages.append(dict(item, key="detached-run:done", message_id="done"))
                 if case.endswith(":"):
                     item["key"] = case + "earlier"
+                    item["text"] = send.delay_notice_body("first reader", "Read the first report.", False,
+                                                          shown_sender="writer", message_id="3b0c6d1e-5f2a-4c7b-9d8e-1a2b3c4d5e6f")
                 saved = json.dumps({
                     "typed_at": None, "messages": messages, "releasing": None, "ready": False,
                     "timer": {"unit": timer.unit, "epoch": at.timestamp() + 60}, "paused": [],
@@ -3023,6 +3025,7 @@ class SendTests(SendFixture):
                         self.assertEqual(escalation.to, f"uds:{self.root / 'owner.sock'}")
                         self.assertEqual(escalation.key, f"group-delay:{case}")
                         self.assertTrue(send.once_accepted(f"group-delay:{case}"))
+                        self.assertIn(str(item["text"]), escalation.text)
                         continue
                     if case in ("one address", "three addresses"):
                         _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
@@ -3046,7 +3049,7 @@ class SendTests(SendFixture):
                             opening = " ".join(delivered_notice.text.split()[:10])
                             self.assertIn(f"({address})", opening)
                             self.assertIn(f"{address}-{index}", opening)
-                            self.assertIn("Contact the producer", opening)
+                            self.assertIn("Contact the owner", opening)
                             self.assertEqual(delivered_notice.to, f"uds:{self.root / 'fixture.sock'}")
                             self.assertIn(str(item["text"]), delivered_notice.text)
                             self.assertIn(repeat_guard.digest("literal-v2\0" + delivered_notice.text), guard.floods)
@@ -3181,6 +3184,79 @@ class SendTests(SendFixture):
                 self.assertTrue(send.once_accepted(delivered.key or ""))
                 self.assertFalse(review_hold.has_producer_batch(key))
                 del self.staff_rows["recipient"]
+
+    def test_removed_reader_reports_groups_after_the_release_starts(self) -> None:
+        at = self.producer_batch()
+        self.session("fixture", "fixture")
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        key = review_hold.BatchRecipientKey("recipient")
+        producer = self.staff_rows["recipient"]
+        for place in ("reservation", "pause transfer"):
+            for case, reader in (("notice", "owner"), ("removed sender", "owner"), ("sender", "fixture")):
+                with self.subTest(place=place, case=case):
+                    self.relayed.clear()
+                    receipt = f"{place} {case}"
+                    item: dict[str, object] = {
+                        "sender": "fixture", "sent": at.timestamp(), "text": f"Please read the {receipt}.",
+                        "native_id": "session:fixture", "key_recipient": "staff:recipient", "once_per_key": False,
+                        "key": "group-delay:earlier" if case == "notice" else "producer-handoff:first",
+                        "sender_staff_id": "fixture" if case == "sender" else "removed",
+                        "message_id": receipt, "release_by": at.timestamp() + 60, "notice_at": at.timestamp() + 120,
+                    }
+                    group: dict[str, object] = {"id": receipt, "messages": [item]}
+                    record: dict[str, object] = {
+                        "typed_at": None, "messages": [], "releasing": None, "ready": False, "timer": None,
+                        "paused": [], "wait": "group",
+                    }
+                    if place == "reservation":
+                        record["releasing"] = group
+                    else:
+                        record["paused"] = [{"receipt": f"producer-batch:{receipt}", "resume_key": "agents-resume:first",
+                                             "messages": [item]}]
+                    write_text_atomic(key.state_path, json.dumps(record))
+                    with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+                        if case == "notice" or place == "pause transfer":
+                            send.report_overdue_messages(key)
+                            self.assertEqual(self.relayed, [])
+                        with mock.patch.dict(self.staff_rows):
+                            del self.staff_rows["recipient"]
+                            send.report_overdue_messages(key)
+                            send.report_overdue_messages(key)
+                            notice, = self.relayed
+                            self.assertEqual(notice.to, f"uds:{self.root / (reader + '.sock')}")
+                            self.assertEqual(notice.key, f"group-delay:{receipt}")
+                            self.assertIn(str(item["text"]), notice.text)
+                            if case != "sender" or place == "pause transfer":
+                                self.assertIn("has no delivery receipt", notice.text)
+                            if case == "notice":
+                                item["message_id"] = f"accepted {receipt}"
+                                send.record_once(f"producer-batch:{receipt}")
+                                write_text_atomic(key.state_path, json.dumps(record))
+                                send.report_overdue_messages(key)
+                                self.assertEqual(len(self.relayed), 1)
+        self.assertEqual(self.staff_rows["recipient"], producer)
+
+    def test_late_notices_with_the_same_first_words_each_arrive(self) -> None:
+        at = self.producer_batch()
+        _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
+        self.session("fixture", "fixture")
+        key = review_hold.BatchRecipientKey("recipient")
+        messages: list[dict[str, object]] = [{
+            "sender": "fixture", "sent": at.timestamp(), "native_id": "session:fixture",
+            "text": f"One two three four five six seven eight nine ten {index}.",
+            "key": f"report:{index}", "key_recipient": "staff:recipient", "once_per_key": False,
+            "sender_staff_id": "fixture", "message_id": f"message-{index}",
+            "release_by": at.timestamp() + 60, "notice_at": at.timestamp() + 120} for index in range(3)]
+        write_text_atomic(key.state_path, json.dumps({
+            "typed_at": None, "messages": messages, "releasing": None, "ready": False, "timer": None,
+            "paused": [], "wait": "group"}))
+        with mock.patch.object(send, "now", return_value=at + timedelta(minutes=2)):
+            send.report_overdue_messages(key)
+        self.assertEqual(len(self.relayed), 3)
+        for index, notice in enumerate(self.relayed):
+            self.assertIn("missed the release time", notice.text)
+            self.assertIn(f"message-{index}", notice.text)
 
     @contextmanager
     def scheduled_sender(self) -> Generator[ScheduledSends]:

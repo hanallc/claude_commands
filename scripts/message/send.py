@@ -11588,10 +11588,14 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
     try:
         state, messages = review_hold.overdue_messages(key, now().timestamp())
         owner = state.director_owner
-        if not messages:
+        # No resume can release a pause transfer for a removed reader.
+        late = tuple(item for transfer in state.paused for item in transfer.messages
+                     if 0 < item.notice_at <= now().timestamp())
+        if not messages and not late:
             return
         membership = staff.authority_snapshot()
         missing = False
+        unconfirmed: set[int] = set()
         if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
             row = (membership.by_current_session(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX))
                    if isinstance(owner, review_hold.NoDirectorBatchOwner) else membership.by_id(owner))
@@ -11600,19 +11604,27 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
             missing = (row is None and membership.completeness is staff.StaffCompleteness.COMPLETE
                        and membership.by_current_session(key.value) is None
                        and state.wait is not review_hold.BatchWait.DIRECTOR)
+        if missing and state.committed:
+            states = read_key_states(require_readable=True)
+            unconfirmed = {id(item) for group in (*state.reservations, *state.paused)
+                           if not accepted_in_state(states, group.receipt) for item in group.messages}
+            messages = (*messages, *late)
         receiver = row.name if row else key.value
     except (OSError, ValueError, staff.StaffRefused):
         return
     waiting = {id(item) for item in state.messages}
+    paused = {id(item) for item in late}
     for message in messages:
         operation_deadline.check()
         notice = is_delivery_notice(message.key)
-        removed = (missing and id(message) in waiting and (notice or bool(message.message_id))
-                   and not message.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:")))
-        if notice and not removed:
-            continue
         recipients, _ = director_notice_recipients((message,), membership)
         recipients = [identity for identity in recipients if membership.by_id(identity) is not None]
+        started = id(message) in unconfirmed
+        removed = (missing and (id(message) in waiting and (notice or bool(message.message_id))
+                                or started and (notice or not recipients or id(message) in paused))
+                   and not message.key.startswith(("detached-run:", "worker-completion:", "kept-handoff:")))
+        if (notice or id(message) in paused) and not removed:
+            continue
         if (not recipients and row and message.message_id and message.native_id == "unavailable"
                 and message.key.startswith(("review:", "list-follower:"))):
             entry: KeyedMessage = {"time": now().isoformat(), "turn_order": 0, "to": staff_queue_key(row.id),
@@ -11634,7 +11646,7 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
                 f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
             with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
                 send_delay_notice(staff_queue_key(identity), receiver, message.text, f"group-delay:{receipt}",
-                                  shown_sender=shown_sender)
+                                  shown_sender=shown_sender, unconfirmed=started, whole=notice)
 
 
 def delay_notice_attempted(state: KeyState) -> bool:
@@ -11642,11 +11654,12 @@ def delay_notice_attempted(state: KeyState) -> bool:
 
 
 def delay_notice_body(receiver: str, text: str, succeeded: bool, *, shown_sender: str = "",
-                      message_id: str = "") -> str:
-    preview = " ".join(text.split()[:10])[:120]
+                      message_id: str = "", unconfirmed: bool = False, whole: bool = False) -> str:
+    preview = " ".join(text.split()) if whole else " ".join(text.split()[:10])[:120]
     if shown_sender:
-        return (f"A removed staff member ({receiver}) missed {message_id}. Contact the producer. "
-                f"“{preview}” The recipient has no staff record. The message from {shown_sender} was not delivered. "
+        result = "has no delivery receipt" if unconfirmed else "was not delivered"
+        return (f"A removed staff member ({receiver}) missed {message_id}. Contact the owner of the work. "
+                f"“{preview}” The recipient has no staff record. The message from {shown_sender} {result}. "
                 "It stays saved. The worker will send it if the recipient returns.")
     status = (f"The retry succeeded for {receiver}." if succeeded else
               f"Delivery to {receiver} missed the release time. The message entered recovery.")
@@ -11654,14 +11667,17 @@ def delay_notice_body(receiver: str, text: str, succeeded: bool, *, shown_sender
 
 
 def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succeeded: bool | None = None,
-                      shown_sender: str = "") -> None:
+                      shown_sender: str = "", unconfirmed: bool = False, whole: bool = False) -> None:
     timeout = operation_deadline.remaining(delivery_timeout())
     if succeeded is None:
         states = read_key_states(require_readable=True)
         if key in states and delay_notice_attempted(states[key]):
             return
     body = delay_notice_body(receiver, text, bool(succeeded), shown_sender=shown_sender,
-                             message_id=key.removeprefix("group-delay:"))
+                             message_id=key.removeprefix("group-delay:"), unconfirmed=unconfirmed, whole=whole)
+    if succeeded is None and not shown_sender:
+        # The repeat guard holds the third notice with the same text.
+        body += f" Message ID: {key.removeprefix('group-delay:').partition(':')[0]}."
     summary = ("Recipient has no staff record" if shown_sender else
                "Delivery retry succeeded" if succeeded else "Grouped message delivery failed")
     result = send(Options(RosterLookup(address), "send.py", summary,
@@ -16834,13 +16850,17 @@ def record_unread_failure(warning: Path, detail: str, notify: Callable[[str], No
         counts["last"] = receipt
     count = counts.get(receipt, 0)
     assert isinstance(count, int)
-    if count + 1 == limit:
+    count = min(count + 1, limit)
+    known = [value for value in counts.values() if isinstance(value, int)]
+    # An error text can contain a random name. Changing texts share the first notice.
+    if limit not in known and sum(known) + 1 >= limit or count == limit and counts.get(receipt) != limit:
         notify(detail)
-    counts[receipt] = min(count + 1, limit)
+        count = limit
+    counts[receipt] = count
     try:
         write_atomic(warning, json.dumps(counts))
     except OSError:
-        if count + 1 < limit:
+        if count < limit:
             notify(detail)
 
 
@@ -17014,11 +17034,15 @@ def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], 
             return True
         case ["--after-exit", str(detail)]:
             damage.append(detail)
-            ended = isinstance(sessions.session_liveness(previous), sessions.SessionNotLive)
+            liveness = sessions.session_liveness(previous)
         case [] | ["--after-exit"]:
-            ended = isinstance(sessions.session_liveness(previous), sessions.SessionNotLive)
+            liveness = sessions.session_liveness(previous)
         case _:
             raise InvalidUnreadRequest("Invalid unread message request.")
+    if len(args) > 4 and isinstance(liveness, sessions.SessionLivenessUnknown):
+        # The final read cannot start. Count this failure so that its notice goes out.
+        raise OSError(liveness.reason)
+    ended = isinstance(liveness, sessions.SessionNotLive)
     if ended or len(args) == 4:
         try:
             keep_unread(identity, previous, damage, checkpoint)

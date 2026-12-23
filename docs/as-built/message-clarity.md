@@ -128,25 +128,33 @@ The deadline is one interval after the release time.
 Director groups use `session_batch_minutes`. Producer groups use `producer_batch_minutes`.
 At each retry, the worker checks each message with a deadline.
 The worker delivers older messages without a deadline and sends no late notice for them.
-The worker skips saved delivery notices unless the recipient of an open group has no staff record.
+The worker skips saved delivery notices unless the recipient has no staff record.
 In that case, the worker sends one notice to the current holder of `MESSAGE_OWNER_NOTICES`.
 The worker records a separate receipt for each saved notice after acceptance.
+A usual late notice ends with the message ID, so the repeat guard does not hold notices for different messages.
 For a usual late notice, the worker records the attempt after the send ends.
 A refusal or hold ends that attempt.
 If a busy lock or an error stops the send, the worker tries the notice again on the next retry.
 The worker continues to retry the original message.
 If the sender has no staff row, the worker saves no attempt and checks again on the next retry.
 
-For an ordinary open message with an ID, the worker checks the complete staff list.
+For an ordinary message with an ID, the worker checks the complete staff list.
 If neither the staff ID nor the current session matches, the worker sends “Recipient has no staff record”.
-The notice starts with the recipient address, the message ID and the instruction to contact the producer.
+The notice starts with the recipient address, the message ID and the instruction to contact the owner of the work.
 The worker includes the first ten words of the message and names the sender.
+For a saved delivery notice, the worker includes the full text of that notice.
 The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 If the worker cannot find exactly one holder, it checks again on the next retry.
 The worker records this notice after acceptance. A stop before acceptance permits another attempt.
 The same receipt prevents a second notice when the recipient leaves or returns.
-Reservations, director groups, result messages and incomplete staff lists use the usual late notice.
+A reservation without a delivery receipt also gives this notice for a saved delivery notice or a message without a known sender.
+Its other messages use the usual late notice.
+A pause transfer gives this notice for each late message when a worker checks the group.
+The startup scan skips a group that has only a pause transfer and a saved pause file. That group gives no notice.
+For a reservation or a pause transfer, the notice says that the message has no delivery receipt.
+Director groups, result messages and incomplete staff lists use the usual late notice.
+They give no notice about a saved delivery notice.
 
 When a staff member changes Claude sessions, Staff saves a release request after it commits the change.
 The request names the staff ID and the previous session.
@@ -163,6 +171,7 @@ The release worker reads the previous transcript immediately.
 The worker marks the request for a final read if the registry cannot confirm that all previous processes ended.
 Each normal retry checks the registry for all processes of the previous session.
 The request stays open without another transcript read until the registry confirms that none remain.
+A retry that cannot read the registry counts as a failure and can give a notice. A live process does not.
 The worker then reads the transcript again to recover late messages.
 
 The worker matches each previous peer enqueue by Delivery ID, final batch receipt or a hash of the message body.
@@ -180,6 +189,7 @@ The pending reader shows the original Sent line and the ID beside the queue time
 A temporary failure leaves the request for the normal retry without a charge against the attempt limit.
 The worker prints a temporary error only when it starts or changes.
 At the attempt limit, the worker sends the pending reader one notice for each error text.
+Failures with different texts also count together until the first notice.
 The notice names the recipient and the previous session. The worker continues to retry.
 If the worker cannot read, validate or save the count, it requests a notice immediately.
 Before each scan, the worker records that it started the attempt.
