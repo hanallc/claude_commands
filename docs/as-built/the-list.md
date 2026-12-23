@@ -895,7 +895,7 @@ The result lists each item and its outcome.
   If the queue has no rank for the item, the result uses the configured word for Queued.
 - **No change** identifies an item already Working or an existing Queued item that **Add to queue** leaves in place.
 - **Did not start:** or **Not added:** gives the state as the page shows it or says the item has no owner.
-  For a New item, the text also names the button to press on the item. For a Scheduled item, it says that the item starts at its time.
+  For a New item that shows the button, the text also names the button to press on the item. For a Scheduled item, it says that the item starts at its time.
 
 The press reports unreadable lines, missing or repeated numbers, unresolved owners and problems with After entries to the producer.
 The first line with a repeated number controls its item.

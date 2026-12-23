@@ -108,6 +108,22 @@ class PlanApprovalTests(unittest.TestCase):
                     prefix + "it is Scheduled. It starts at its time.", prefix + "it is Answered.", prefix + "it is Closed.",
                 ])
 
+    def test_a_new_item_names_the_button_only_when_the_item_shows_it(self) -> None:
+        for button in BUTTONS:
+            with self.subTest(button=button), private_plan() as plan:
+                cases = ((ItemType.BUG, OWNER.id, f" Press {button} on the item."), (ItemType.QUESTION, OWNER.id, ""),
+                         (ItemType.PLAN, OWNER.id, ""), (ItemType.BUG, list_records.UnassignedOwner.NOT_RECORDED, ""))
+                items = [the_list.add(KEEPER, f"Check {place}", owner=owner, source="nate",
+                                      changes={"state": ItemState.NEW, "item_type": kind})
+                         for place, (kind, owner, _) in enumerate(cases)]
+                text = "".join(line(item.number, item.title) for item in items)
+                _ = plan_approval.approve(KEEPER, plan.id, text, button, REQUEST)
+                press = plan_press.read(KEEPER, plan.id)
+                assert isinstance(press, plan_press.CompletePress)
+                prefix = "Did not start" if button == "Work on now" else "Not added"
+                self.assertEqual([press.texts[item.number] for item in items],
+                                 [f"{prefix}: it is New.{end}" for _, _, end in cases])
+
     def test_work_on_now_starts_ready_tasks_questions_and_plans_and_moves_waiting_ones_first(self) -> None:
         for kind in (ItemType.TASK, ItemType.QUESTION, ItemType.PLAN):
             with self.subTest(kind=kind), private_plan() as plan:

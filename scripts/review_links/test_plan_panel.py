@@ -143,18 +143,22 @@ class PlanPanelTests(ListPageFixture):
             "states.delivered": "Ready for review", "states.new": "Fresh", "buttons.work_on_now": "Begin",
             "buttons.add_to_queue": "Line up"})
         _ = config.write_text(words, encoding="utf-8")
+        _ = self.add("Review", ItemState.NEW, number=4, item_type=ItemType.BUG)
+        items = {row.number: row.summary for row in the_list.list_folder_projections(MORTY.id).rows}
         lines = (plan_press.LineResult(2, "Draft", True, plan_press.Unchanged("No owner")),
                  plan_press.LineResult(3, "Publish", False, plan_press.Unchanged("Delivered")),
-                 plan_press.LineResult(4, "Review", False, plan_press.Unchanged("New")))
+                 plan_press.LineResult(4, "Review", False, plan_press.Unchanged("New")),
+                 plan_press.LineResult(5, "Unreadable", False, plan_press.Unchanged("New")))
         result = plan_press.PlanApprovalResult("b" * 64, lines, (), True)
         for button in BUTTONS:
             with self.subTest(button=button):
-                texts = plan_results.results(result, {}, staff.snapshot(), lambda item: item.title,
+                texts = plan_results.results(result, items, staff.snapshot(), lambda item: item.title,
                                              complete=True, definition=workflow.read(), button=button)
                 prefix = "Did not start: " if button == "Work on now" else "Not added: "
                 word = "Begin" if button == "Work on now" else "Line up"
                 self.assertEqual(texts, {2: prefix + "it has no owner.", 3: prefix + "it is Ready for review.",
-                                         4: prefix + f"it is Fresh. Press {word} on the item."})
+                                         4: prefix + f"it is Fresh. Press {word} on the item.",
+                                         5: prefix + "it is Fresh."})
 
     def test_only_the_press_changes_the_row_version_and_the_result_column(self) -> None:
         plan = self.add("Package", ItemState.NEW, item_type=ItemType.PLAN)

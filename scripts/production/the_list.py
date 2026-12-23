@@ -10592,7 +10592,7 @@ def choose_mockup(keeper: staff.StaffId, identity: str, choice: list_design.Mock
 QUEUE_BUTTON_TYPES = list_workflows.QUEUE_BUTTON_TYPES
 
 
-def allows_work_buttons(keeper: staff.StaffId, item: ListItem) -> bool:
+def allows_work_buttons(keeper: staff.StaffId, item: ListItem | ListSummary) -> bool:
     return (item_type(item) in QUEUE_BUTTON_TYPES
             and list_settings.read_model(list_records.folder(keeper)) is list_settings.Model.NEW)
 

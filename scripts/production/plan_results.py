@@ -6,7 +6,13 @@ from scripts.production import list_records, plan_press, staff, the_list, workfl
 from scripts.production.list_records import ItemState, ListSummary
 
 
-def _unchanged(reason: str, button: plan_press.ApprovalButton, definition: workflow.Definition) -> str:
+def _has_work_buttons(item: ListSummary) -> bool:
+    return (not isinstance(item.owner, list_records.UnassignedOwner)
+            and the_list.allows_work_buttons(item.keeper, item))
+
+
+def _unchanged(reason: str, item: ListSummary | None, button: plan_press.ApprovalButton,
+               definition: workflow.Definition) -> str:
     if reason in (ItemState.WORKING, ItemState.QUEUED):
         return "No change"
     prefix = "Did not start" if button == "Work on now" else "Not added"
@@ -14,7 +20,7 @@ def _unchanged(reason: str, button: plan_press.ApprovalButton, definition: workf
         return f"{prefix}: it has no owner."
     state = ItemState(reason)
     text = f"{prefix}: it is {definition.word(state)}."
-    if state is ItemState.NEW:
+    if state is ItemState.NEW and item is not None and _has_work_buttons(item):
         return f"{text} Press {definition.word(workflow.Button(button))} on the item."
     if state is ItemState.SCHEDULED:
         return f"{text} It starts at its time."
@@ -39,7 +45,7 @@ def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSum
                 rank = ranks.get(line.number)
                 word = f"Rank {rank}" + after(items[line.number]) if rank is not None else definition.word(ItemState.QUEUED)
             case plan_press.Unchanged(reason):
-                word = _unchanged(reason, button, definition)
+                word = _unchanged(reason, items.get(line.number), button, definition)
             case plan_press.Failed():
                 continue
         words[line.number] = word
