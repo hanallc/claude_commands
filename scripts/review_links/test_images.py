@@ -4118,10 +4118,13 @@ class ImagesServerTests(ImagesFixture):
    probe.answer = () => { window.fetch = original; resolve(new Response(null, {status:206})); };
  });
  button.click();
+ button.click();
+ const stopped = video.paused && !video.starting;
+ button.click();
  await failed;
  await refresh();
- return document.querySelector('video') === video;
-})()"""), True)
+ return [stopped, document.querySelector('video') === video];
+})()"""), [True, True])
         block()
         self.assertEqual(run("""(async () => {
  const {video, once, answer} = probe;
@@ -5882,7 +5885,7 @@ async function pasteImage(id, png, scenario) {
                                     (35, 5, 75), (75, 6, 155), (155, 7, 315),
                                     (315, 8, 615), (614, 8, 615), (615, 9, 915)):
                 clock.return_value = now
-                images.recover_answers(self.root, retries, maintenance)
+                self.assertFalse(images.recover_answers(self.root, retries, maintenance))
                 self.assertEqual(send.call_count, calls)
                 self.assertEqual(retries[address].due, due)
         self.assertFalse(first_index.exists())

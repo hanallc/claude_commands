@@ -1697,6 +1697,19 @@ def list_link_version(folder: Path) -> ListLinkVersion:
             _projection_allowance_stamp(), user_zone().key)
 
 
+@record_store.shared_record_folders()
+def list_index_version() -> tuple[ListLinkVersion, ...]:
+    """Stamp the List root, each List folder and each index folder."""
+    allowance, zone = _projection_allowance_stamp(), user_zone().key
+
+    def stamps(keeper: staff.StaffId) -> list[ListLinkVersion]:
+        path = list_folder_identity(keeper)
+        return [(record_store.file_stamp(path), record_store.file_stamp(_projection_folder(path)), allowance, zone)]
+
+    root = record_store.file_stamp(record_store.list_root())
+    return (root, record_store.MISSING_STAMP, allowance, zone), *_display_list_folders(stamps)
+
+
 @dataclass(frozen=True)
 class ListProjectionScan:
     rows: tuple[ListProjection, ...]

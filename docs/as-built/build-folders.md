@@ -141,6 +141,11 @@ A style production uses `worktree` as its main short name and `<style>-worktree`
   If a prior copy stopped before it recorded the stage identity, a retry reports that stage and makes a fresh copy.
   A managed unit rename uses `unit_folder_rename` to move the unit's source and build folders together.
   It removes the lease and lock files for the checkout and output names that it clears.
+  It removes the old source folder and the old build folder of the unit when both of these are true:
+  - The folder is empty.
+  - The folder is the one that this rename moved. The rename journal saves its device and inode at the first try.
+
+  Each other old folder stays, and the rename prints `kept for a manual removal list: …` for it.
 - `worktrees.py next-flat` lists one old path with its kind, staff owner, fix command, and the count of other items.
   It lists old links first, old flat checkouts second, and unused folders last. It sorts paths within each kind.
   A folder with no checkout, model path, staff location, or live session start path is unused.
@@ -467,9 +472,15 @@ For each output that stays whole, the sweep lists the target folder parts that n
 
 1. Kind 1: `deps/` and `.fingerprint/` of a profile whose newest build wrote `build/<package>/<hash>`. `examples/` stays.
 2. Kind 2: each finished incremental session older than the newest finished session of its crate folder. A `-working` session stays.
-3. Kind 3: each incremental crate folder and each `build/<package>/<hash>` unit whose newest mtime is older than the sweep cutoff (`folders.unused_days`).
+3. Kind 3: each incremental crate folder whose newest mtime is older than the sweep cutoff (`folders.unused_days`), and each `build/<package>/<hash>` unit that is also older and that Cargo must build again in any case (`target_leftovers.must_build_again`, L6129).
    The newest crate folder of each crate name and the newest unit of each package stay, also when old.
    The crate name is the crate folder name without its last `-<hash>`. A kind 3 crate folder gets no kind 2 rows.
+   Cargo does not change a unit that a build uses again, so an old unit can be a part of the last build.
+   Each fingerprint record of a unit names the hash of each dependency. The unit goes only when each record names a hash that no unit of the profile holds now.
+   A build with `--target` also uses the units of the host profile, so their hashes count too.
+   A unit with no record stays. A record that the sweep cannot read keeps each unit of the profile.
+   The first unit of a chain of dependencies has no dependency that can be gone, so it stays until the whole folder goes.
+   In a folder where no dependency is gone, no old unit goes.
 
 A held Cargo lock keeps the parts of its profile with no notice.
 Each part row passes `removal_guard.RemovalGuard.check_part`: the output matches a form, and the walk to the part opens no link and crosses no mount.
@@ -517,6 +528,7 @@ A part of a fixed folder holds only the folder's own lease (`form_folder_locks(c
 `FixedFolderPartProofTests` proves report mode, remove mode and a held build in bubblewrap.
 On the Mac, the use check reads only the Mac's own claims (`floor_claims.read_claims(local_only=True)`). The Mac sweep runs while natedev is offline.
 The sweep uses `finished_output.assess_whole_folder` to check finished folders and folders selected with `--target-dir`.
+Before the folder locks and the walks, `removal_guard.refuse_near_git` keeps a folder with `.git` at its top or below its `tmp` folder. The full walk checks each other place.
 `sweep.py hand-check <path>` runs the same checks on one path before a removal by hand, and removes nothing.
 For a kept target folder, it also lists the parts that no later build reads, from `target_leftovers` (`docs/as-built/removal-by-hand.md`, check 5).
 The removal guard, the worktree maker and the phase reservation read the approved repository names from `build_folders.verified_main_checkouts()`.
@@ -642,6 +654,12 @@ Rule A: an ended session folder goes whole. The session ended when all of these 
    The first line of the tag must be exactly `Signature: 8a477f597d28d172789f06886806bc55`.
    A cache exemption stops at a repository root. Only the metadata list applies inside Git directories.
    An invalid tag is loose. A Git ignored file is loose outside a valid cache.
+   The copy tool writes `<copy>.lock` and `<copy>.lease.json` beside each copy. The sweep exempts these two exact names
+   beside a saved copy when no process holds the lock (nate, Dec 23, List 6062). The removal holds the lock until the folder is gone.
+   It exempts also the record files in the root of that copy: `.scratch.json`, and `.copy-session`, `.mac-test-mirror` and
+   `.copy-record.json` when these three agree (`scratch.copy_record_files`).
+   It exempts the lock file `.git/.claude-busy` of that copy when the file is empty and no process holds the lock.
+   The removal holds this lock too. It takes both locks before it checks the work of the copy. A test makes a copy with the copy tool, so a new file of that tool fails the test first.
 8. No repository outside the folder uses its Git objects. The sweep runs the borrow check of `copies.md` when it lists the
    folder and again before the removal. A check that cannot read each candidate keeps the folder.
    The temporary sweep runs the same check before it removes a scratch or run folder.

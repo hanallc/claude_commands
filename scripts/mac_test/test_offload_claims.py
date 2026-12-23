@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -28,7 +28,7 @@ from scripts.lib.checkout_test_support import write_stdlib_tool
 from scripts.production.cli_fixture import invoke_cli
 from scripts.copies import copies
 from scripts.mac_test.offload_test_support import (
-    CLAIM_STUB, FIXED_FOLDER_HOLDER, FIXTURE_MIRROR_ROOT, HANA, write_mac_target_registry,
+    CLAIM_STUB, FIXED_FOLDER_HOLDER, FIXTURE_MIRROR_ROOT, HANA, claim_action, write_mac_target_registry,
 )
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.mac_test.offload_command_test_support import MacCommandFixture, RUN_SUBPROCESS
@@ -78,6 +78,59 @@ class OffloadCommandTests(MacCommandFixture):
         claim = cast(claim_state.RunRecord, json.loads(self.claim_file.read_text()))
         self.assertTrue(claim_state.claim_pending_start(
             claim_state.StatePaths(self.state_directory, "mac"), self.claim_file, claim).exists())
+
+    def refused_claim_release(self) -> AbstractContextManager[object]:
+        capture = offload.ProcessController.capture
+
+        def refuse(controller: offload.ProcessController, arguments: Sequence[str],
+                   deadline: command_capture.CommandDeadline = command_capture.NO_COMMAND_TIME_LIMIT
+                   ) -> command_capture.CapturedCommandResult:
+            if claim_action(arguments) == "release":
+                return offload.CommandOutput(12, "", f"cannot release: {mac_test.CLAIM_RELEASE_DEADLINE_EXPIRED}\n")
+            return capture(controller, arguments, deadline)
+
+        return mock.patch.object(offload.ProcessController, "capture", autospec=True, side_effect=refuse)
+
+    def test_refused_claim_release_keeps_the_test_result_and_the_claim(self) -> None:
+        for status, word in ((0, "passed"), (1, "failed")):
+            with self.subTest(word=word):
+                self.fixture["run_status_line"] = f"mac_exit={status}"
+                self.sync_fixture()
+
+                with self.refused_claim_release():
+                    result = self.command(separate_stderr=True)
+
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assert_wire(word, "")
+                self.assertEqual(result.stderr.count("mac_test: the provider did not confirm exact release: "
+                                                     + "cannot release: the claim release deadline expired\n"), 1, result.stderr)
+                self.assertTrue(self.claim_file.exists())
+                self.claim_file.unlink()
+
+    def test_refused_claim_release_after_no_matched_test_leaves_cleanup_unconfirmed(self) -> None:
+        self.fixture["run_status_line"] = "mac_exit=4"
+        self.sync_fixture()
+
+        with self.refused_claim_release():
+            result = self.command()
+
+        self.assertEqual(result.returncode, 75, result.stdout)
+        self.assert_wire("lost", "cleanup_unconfirmed")
+        self.assertTrue(self.claim_file.exists())
+
+    def test_claim_release_names_why_it_has_no_proof(self) -> None:
+        identity = claim_state.ClaimIdentity("claim", "episode", "attempt")
+        for reply, cause in ((offload.CommandOutput(12, "", "cannot release: busy\n"), "cannot release: busy"),
+                             (offload.CommandOutput(12, "", ""), "the release ended with status 12"),
+                             (command_capture.COMMAND_TIMED_OUT, "the release reached its time limit"),
+                             (command_capture.COMMAND_COULD_NOT_START, "the release could not start")):
+            with self.subTest(cause=cause):
+                controller = offload.ProcessController()
+                controller.claim_identity = identity
+                with mock.patch.object(controller, "capture", return_value=reply):
+                    self.assertEqual(offload.release_claim(controller), offload.ClaimReleaseUnconfirmed(
+                        f"the provider did not confirm exact release: {cause}"))
+                self.assertEqual(controller.claim_identity, identity)
 
     def test_busy_mirror_process_keeps_the_claim_when_clearance_is_unconfirmed(self) -> None:
         _, holder = self.install_fixed_folder_ssh(drop_clearance=True)

@@ -1465,6 +1465,15 @@ Without a change or failure, the worker keeps the current result.
 Startup builds, explicit invalidations and builds that a read needs start at once.
 Both workers check the configuration stamp before they reuse the settings.
 
+Three background repairs keep the List index, the refusal answer index and the Mockups answer files correct.
+The server checks for work every five seconds. A repair runs at once in these cases:
+
+- A folder that the repair reads changed after its last run started.
+- The last run left work, such as an unreadable record or an answer that waits for its next delivery attempt.
+- `page_idle_build_minutes` passed after the last complete run.
+
+A new, replaced or removed file changes its folder. A file changed in place does not, so the full check after `page_idle_build_minutes` finds it.
+
 With a reader, a source event wakes the worker to check stamps. A queue overflow signals both workers.
 The reader watches each symbolic link on a source path, including paths to missing targets.
 The workers use `source_link_scan_entries` in `review_links.conf` to limit a shared scan for symbolic links.
@@ -4598,7 +4607,7 @@ A showrunner or unit uses one command to register an image, a pair or a sequence
   A refresh keeps the video, its size and its playback state for the same card and file.
   A failed request pauses the video and keeps its place. **Play** loads the video again.
   If the first load fails or the file is missing, the next refresh loads the video again.
-  The error text shows for a missing file or a file that the browser cannot play. A refresh does not load this file again.
+  The error text shows for a missing file or a file that the browser cannot play. A refresh does not load a file again that the browser cannot play.
 - Use one nonempty line for the title and one for each point.
 - Use `--two-halves` for a single file with two halves other than before and after.
 - A sequence shows a workflow as two or more images in order. Give one `--name` for each `--image`, in the same order.
@@ -5508,14 +5517,22 @@ The Builds page reads these results at `page_refresh_seconds` intervals through 
   A failed process replacement or new start exits 1, and the service manager starts the service again.
 - The server percent-decodes the path and removes the query. A path with a `..` segment gets 404. The server resolves the path under the root and follows symlinks. The result must be a regular file under the root. Folders and targets outside the root get 404. Index names, the `.review-link-` prefix, and atomic temporary names get 404. The server never lists a folder.
 - The live server starts no automatic full memory cleanup (`full_cleanup.py`, List 6017).
-  A full cleanup of Python stops each thread while it reads each object of the process. The smaller cleanups stay automatic.
-  Every 0.5 s, the serve loop checks if a full cleanup is due. The interval constants are in `full_cleanup.py`.
-  - Quiet moment: no request and no page build is in progress, and the last one ended 2 seconds ago or earlier.
-    A cleanup then runs if the process holds 1.1 times the memory blocks that stayed after the last cleanup.
-  - No quiet moment: a cleanup runs at 2 times those memory blocks, so the memory has a limit.
-  Each full cleanup writes one journal line with its seconds, the number of removed objects and the memory blocks that stay.
-  The server does not use `gc.freeze`, because it does not make the smaller cleanups shorter.
-  In page code, do not write an inner function that calls itself. Its objects stay until a full cleanup.
+  A cleanup of Python stops each thread while it reads its objects. The smallest cleanups stay automatic.
+  Every 0.5 s, the serve loop checks if a cleanup is due. The interval constants are in `full_cleanup.py`.
+  - Cleanup of the new objects: it reads only the objects that came after the last cleanup.
+    `gc.freeze` then puts each object that stays out of the next one. An object with no reference still goes away at once.
+    It runs once at each quiet moment after a request or a page build.
+    At a quiet moment, no request and no build is in progress, and the last one ended 2 seconds ago or earlier.
+    With no quiet moment, it runs 5 seconds after the new work started, and then every 5 seconds.
+  - Full cleanup with no page open: it reads each object, also the old ones, so it removes loops of old objects.
+    It runs at a quiet moment when no request came for 60 seconds and the memory grew to 1.1 times its size after the last full cleanup.
+  - Full cleanup at the memory limit: it runs when the memory grew to 2 times that size, also while a page is open.
+    This cleanup can start during a request. A request that comes during any cleanup waits until it ends.
+  Before the first full cleanup, the size at the first quiet moment after the start counts.
+  With no quiet moment, the size at the first cleanup 60 seconds or more after the start counts.
+  Each full cleanup writes one journal line with its kind, its seconds, the number of removed objects and the memory blocks that stay.
+  A cleanup of the new objects writes a line only when it takes 0.1 s or more. One line each hour gives their number, their time together and the longest one.
+  In page code, do not write an inner function that calls itself. Its objects stay until a cleanup, and until a full cleanup if they are in use at one cleanup.
   Python 3.14.0 to 3.14.4 ignore the third value of `gc.set_threshold`, which stops the automatic full cleanup. Python 3.14.5 uses it again.
   After each Python update, run `test_no_full_cleanup_starts_by_itself`. It fails when that value has no effect.
 - `/console/` is rendered at each request, as [Hana console](#hana-console) states. Older console, browser and rebuild links get a 303 to the fixed address.

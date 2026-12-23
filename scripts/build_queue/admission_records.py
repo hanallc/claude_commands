@@ -216,6 +216,9 @@ TEST_BINARY_STEPS = frozenset({"nextest", "test", "t", "test-affected", "gate"})
 NO_GPU_TESTS = GpuTestSlots(1, frozenset())
 # A hand made run counts in the run limit of its machine and repository, as a gate does.
 REPOSITORY_GATE_STEPS = frozenset({"gate", "test-affected", HAND_MADE.step})
+# Each other step that counts in the run limit is a Cargo build command. `cargo run` does not count:
+# it keeps its place until its app closes (List 6096).
+REPOSITORY_RUN_STEPS = REPOSITORY_GATE_STEPS | parse.CARGO_BUILD_VERBS - {"run", "r"}
 
 
 class NoRepositoryRunLimit(_FieldlessTag):
@@ -260,9 +263,10 @@ class RepositoryRunLimits:
         return (self.enabled and self.configured and self._known_repository(repository)
                 and self.by_machine_and_repository.get(self.local_lane_key(repository)) == 0)
 
-    def for_step(self, machine: str, repository: str, step: str) -> RepositoryRunLimit | NoRepositoryRunLimit:
+    def for_step(self, machine: str, repository: str, step: str, *, ci_job: bool) -> RepositoryRunLimit | NoRepositoryRunLimit:
+        """Give the limit of a gate or a Cargo command. A CI job counts only against a closed lane."""
         limit = self.for_repository(machine, repository)
-        if step not in REPOSITORY_GATE_STEPS and (not isinstance(limit, RepositoryRunLimit) or limit.maximum != 0):
+        if (ci_job or step not in REPOSITORY_RUN_STEPS) and (not isinstance(limit, RepositoryRunLimit) or limit.maximum != 0):
             return NoRepositoryRunLimit()
         return limit
 
@@ -528,6 +532,8 @@ class Reservation(TypedDict):
     step_plan_ended: NotRequired[bool]
     job: NotRequired[StepJob]
     item: NotRequired[ItemRecord]
+    # The verify run slot counts this step in the run limit of its repository.
+    uses_verify_slot: NotRequired[bool]
 
 
 @dataclass(frozen=True)
@@ -1825,6 +1831,8 @@ class QueueInputs:
     build_space: BuildSpaceHold | NoBuildSpaceHold = field(default=NoBuildSpaceHold(), kw_only=True)
     local_machine: str = field(default="natedev", kw_only=True)
     run_limit_exempt_owners: frozenset[str] = field(default=frozenset(), kw_only=True)
+    # Commands that the user started. They count in the run limit and do not wait for it (List 6096).
+    user_command_owners: frozenset[str] = field(default=frozenset(), kw_only=True)
     verify_run_owners: Mapping[str, frozenset[str]] = field(default_factory=dict[str, frozenset[str]], kw_only=True)
     verify_slot_requests: Mapping[str, str] = field(default_factory=dict[str, str], kw_only=True)
     placement_candidates: dict[str, tuple[placement.CandidateEligibility, ...]] = field(

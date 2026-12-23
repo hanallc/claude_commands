@@ -307,6 +307,7 @@ List 5699. nate approved the shape on 2026-12-20. Each phase merges alone.
 **Spec:**
 - `move_to_unit_folder.py <staff id or unit name>` moves one unit. It refuses when the unit has an open pass, a running worker or a running command, and it names each open pass.
 - It refuses while a style ticket waits for a step that uses a saved folder of the run. So the style ledger does not change. No ticket waits now.
+- It refuses when a repository outside a moved folder uses the Git objects of that folder, and it names the repository. The check is `scratch.borrower_reason`.
 - A file claim does not stop the move. The claim record holds no path, and it moves with its work folder.
 - It moves the open work folders to their work names and the unit files to `unit/` in the owner's session folder. It changes the recorder state, the links of the workers' pass states and the staff run field. The history file keeps its path.
 - It writes `work.json` in each moved folder that has none.
