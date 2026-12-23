@@ -3227,7 +3227,7 @@ class ReviewWatchFixtureCache(review_page.ReviewSnapshotCache):
                 self._stop.set()
             return False
 
-        with patch.object(self._wake, 'wait', side_effect=wait):
+        with patch.object(self.readers.review.ready, 'wait', side_effect=wait):
             self._update()
         self._stop.clear()
 

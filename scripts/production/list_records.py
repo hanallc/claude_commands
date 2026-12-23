@@ -3488,16 +3488,58 @@ class ListSummary:
         return f"{self.keeper}/{self.id}"
 
 
+# The saved text of these keys is the key itself.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
+
+
+# The header that this module writes: one JSON string on each line. The match costs far less than a decode.
+_WRITTEN_HEADER = re.compile(
+    r'---\n(?:[a-z_]+: "(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"\n)++---\n\n')
+_LINK_FIELDS = ("reviews", "filed_exchanges", "later_reports")
+
+
+def _links_are_whole(store: record_store.NumberedRecords, identity: str, saved: bytes) -> bool:
+    """Check the header and the link fields of a row. Decode the full header only when it is not as written here."""
+    try:
+        text = saved.decode()
+        written = _WRITTEN_HEADER.match(text)
+        links: list[str] = []
+        if written is not None and f'\nid: "{identity}"\n' in written[0]:
+            header = written[0]
+            for name in _LINK_FIELDS:
+                _, found, rest = header.partition(f"\n{name}: ")
+                value = rest.partition("\n")[0]
+                if f"\n{name}: " in rest:
+                    return False
+                # Most rows have no link of this kind.
+                if found and value != '"[]"':
+                    links.append(cast(str, json.loads(value)))
+        else:
+            fields = store.parse_text(identity, text).fields
+            links.extend(fields.get(name, "") for name in _LINK_FIELDS)
+        for value in links:
+            _ = cast(object, json.loads(value or "[]"))
+    except (ValueError, ListError, RecursionError):
+        return False
+    return True
+
+
 def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                      naming: tuple[str, ...] = (),
                       skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
                       skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
+
+    With naming, read only the rows whose saved text holds one of these keys. The search is much faster than
+    the decode of each row. A key that JSON or the record header can escape selects every row.
+    A row with damaged links can have lost a key, so the scan reads it too and reports its damage.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
+    wanted = tuple(key.encode() for key in naming) if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
     rows: list[ScannedListRow] = []
     path = record_store.list_root()
     seen: set[Path] = set()
@@ -3527,6 +3569,13 @@ def scan_list_records(*, require_root: bool = False,
                         or only_items is not AllItems.INCLUDED and stem not in only_items):
                     continue
                 location = f"{keeper}/{stem}"
+                if wanted:
+                    row = path / name
+                    # The read below reports a row that this read cannot open.
+                    with suppress(OSError):
+                        saved = row.read_bytes()
+                        if not any(key in saved for key in wanted) and _links_are_whole(store, stem, saved):
+                            continue
                 try:
                     item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
                     rows.append(ScannedListRow(keeper, load(keeper, stem) if item is None else item))

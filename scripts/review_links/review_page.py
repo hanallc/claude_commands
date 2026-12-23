@@ -43,7 +43,7 @@ from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content
 from scripts.review_links import answer_sources, efficiency_reviews, image_store, pasted_image, reply_proofs, review_items, review_link
 from scripts.review_links import new_item_dialog, review_submissions
 from scripts.review_links import question_path, question_record, review_actions, review_events, review_save_bug, send_hold, settings_page, staff_names
-from scripts.review_links.studio_cache import SourceWatch, StampPolling
+from scripts.review_links.studio_cache import PageReaders, SourceWatch, StampPolling
 from scripts.review_links.review_items import ReviewItem, ReviewSourceStamps, ReviewState, ReviewType, guard_source
 from scripts.review_links.review_items import source_stamp as source_stamp
 
@@ -1779,6 +1779,30 @@ def assemble_snapshot(root: Path, prepared: PreparedReviewQuestions) -> ReviewSn
     return complete
 
 
+def saved_question_checks(checks: record_store.SourceChecks, question: Path,
+                          stamps: Mapping[Path, FileStamp]) -> record_store.SourceChecks:
+    """Account for atomic replacements that the saved Question read already includes."""
+    folders = dict(checks.entries)
+    receipts = state_root() / '.list-exchanges'
+    index = the_list.handoff_index_path()
+    for path, stamp in stamps.items():
+        if not stamp[2] or path.parent not in folders:
+            continue
+        receipt = path.parent == receipts and path.suffix == '.saved'
+        if path not in (question, index) and not receipt:
+            continue
+        replacements = {path.name: stamp[2]}
+        if receipt:
+            # Filing the receipt also creates its reservation and lock.
+            for sibling in (path.with_suffix(''), path.with_suffix('.lock')):
+                if inode := source_stamp(sibling)[2]:
+                    replacements[sibling.name] = inode
+        entries = dict(folders[path.parent])
+        entries.update(replacements)
+        folders[path.parent] = frozenset(entries.items())
+    return replace(checks, entries=folders)
+
+
 def list_handoff_path(path: Path, root: Path, index: Path) -> bool:
     if path == index:
         return True
@@ -1914,12 +1938,20 @@ class ReviewActionResult(NamedTuple):
     answer: str
 
 
+def _file_nothing() -> ReviewRecordNotPublished:
+    """The action has no answer to file on the List."""
+    return ReviewRecordNotPublished()
+
+
 @dataclass(frozen=True)
 class ReviewActionSave:
     """The action result before Review publishes the record."""
     delivery: ReviewActionDelivery
     answer: str
     words_saved: bool
+    # The caller files the answer on the List after it releases its locks. A repeated answer files it again.
+    # The result is the item that the caller publishes again.
+    file_answer: Callable[[], ReviewItem | ReviewRecordNotPublished] = field(default=_file_nothing, kw_only=True)
 
 
 class ResponseDeliveryReservation(Enum):
@@ -1975,9 +2007,14 @@ class ReviewSnapshotCache:
     _busy: bool = field(default=False,init=False)
     _initialization_requested: bool = field(default=False,init=False)
     _generation: int = field(default=0,init=False)
+    readers: PageReaders = field(default_factory=PageReaders, init=False)
+    _checked_saves: int = field(default=0, init=False)
+    _check_failed: bool = field(default=False, init=False)
+    _idle_build: bool = field(default=False, init=False)
     _thread: threading.Thread = field(init=False)
 
     def __post_init__(self) -> None:
+        self.readers.review.wake_watch = self._notify_watch
         if self.initialize_on_start:
             try:
                 with admission.operation(wait=False) as entered:
@@ -1991,6 +2028,7 @@ class ReviewSnapshotCache:
             self._initialization_requested = True
             try:
                 with self.staff_scope():
+                    self.readers.review.last_build = time.monotonic()
                     self._snapshot = self._build_from_stores()
             except Exception as error:
                 logging.getLogger(__name__).warning('Review snapshot: %s', error)
@@ -2006,10 +2044,76 @@ class ReviewSnapshotCache:
 
     def _request_check(self) -> None:
         self._wake.set()
+        self.wake_for_check()
+
+    def wake_for_check(self) -> None:
+        """Check the stamps without requesting a full build."""
+        self.readers.review.ready.set()
+        self._notify_watch()
+
+    def _notify_watch(self) -> None:
         if isinstance(self.watch, SourceWatch):
             self.watch.notify()
 
     def get(self) -> ReviewSnapshot:
+        """Read a card or link without waiting for a source check."""
+        self.readers.review.read()
+        return self.retained()
+
+    def read_news(self) -> None:
+        """Wait for the check that ends a quiet period."""
+        reader = self.readers.review
+        with self._condition:
+            reader.read()
+            resumed = reader.resumed
+            if reader.checked >= resumed or not self._thread.is_alive():
+                return
+            if not self._initialization_requested and isinstance(self._snapshot, SnapshotUnavailable):
+                self._initialization_requested = True
+                self._request_check()
+            _ = self._condition.wait_for(
+                lambda: reader.checked >= resumed or self._stop.is_set(), timeout=10)
+
+    def current(self) -> ReviewSnapshot:
+        """Wait for one source check after a save before listing open items."""
+        with self._condition:
+            snapshot = self.get()
+            saves = self.readers.saves
+            if self._checked_saves < saves and self._thread.is_alive():
+                self.wake_for_check()
+                _ = self._condition.wait_for(
+                    lambda: self._checked_saves >= saves or self._stop.is_set(), timeout=5)
+                return self.retained()
+            return snapshot
+
+    def check_pending(self, snapshot: ReviewSnapshot) -> bool:
+        with self._condition:
+            reader = self.readers.review
+            return (self._check_failed or self._checked_saves < self.readers.saves
+                    or reader.checked < reader.resumed or snapshot is not self._snapshot)
+
+    def defer_studio_comparison(self) -> bool:
+        """Skip the temporary disk inputs while Review checks a save for an active reader."""
+        with self._condition:
+            return (self._checked_saves < self.readers.saves and not self._check_failed
+                    and (self._initialization_requested or isinstance(self._snapshot, ReviewSnapshot))
+                    and self._thread.is_alive() and not self._stop.is_set() and self.readers.review.active())
+
+    def _finish_check(self, saves: int, resumed: int, *, failed: bool = False, published: bool = False) -> None:
+        """Wake Studio when a save check ends or Review recovers."""
+        if failed:
+            wake_studio = not self._check_failed and self._checked_saves < self.readers.saves
+        else:
+            wake_studio = published or self._checked_saves < saves or self._check_failed
+        self._checked_saves = saves
+        self._check_failed = failed
+        self.readers.review.checked = resumed
+        self._condition.notify_all()
+        if wake_studio:
+            self.on_review_publication()
+
+    def retained(self) -> ReviewSnapshot:
+        """Read without marking a reader. Only the first publication can delay this read."""
         view = record_store.list_view()
 
         def ready() -> bool:
@@ -2054,7 +2158,7 @@ class ReviewSnapshotCache:
             if refusal is None:
                 raise
             with self._save_lock, self.staff_scope():
-                current = self.get()
+                current = self.retained()
                 members = staff.snapshot()
                 sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
                 try:
@@ -2084,11 +2188,43 @@ class ReviewSnapshotCache:
     def save(self, body: str, status: change_page.DeliveryStatus, *, request: str = "",
              reserve_response_delivery: ReserveResponseDelivery = ResponseDeliveryReservation.NOT_TRACKED) -> ReviewSave:
         """Serialize Review writes and publish the saved record before returning."""
-        _ = self.get()
+        _ = self.retained()
         fields = review_fields(body)
+        saved, file_answer, selected = self._save_record(fields, status, request, reserve_response_delivery)
+        if file_answer is _file_nothing:
+            return saved
+        published = False
+        try:
+            # The other saves do not wait for the List filing.
+            filed = file_answer()
+            if isinstance(filed, ReviewRecordNotPublished):
+                return saved
+            with self._save_lock:
+                try:
+                    members = staff.snapshot()
+                    sources = ReviewSourceStamps(review_save_bug.file_source_failure, recover_failures=True)
+                    item = review_items.read_current(self.root, filed, members, sources=sources)
+                    version = self.publish_item(self.retained(), fields['row'][0], item, members, stamps=sources.before_read,
+                                                selected=selected).version
+                    published = True
+                    return replace(saved, version=version, item=item)
+                except Exception as error:
+                    logging.getLogger(__name__).warning('Review filed %s. Publication will retry: %s', filed.key, error)
+                    return saved
+        finally:
+            # A filing that fails can also change the page.
+            if published:
+                self.wake_for_check()
+            else:
+                self.invalidate()
+
+    def _save_record(self, fields: dict[str, list[str]], status: change_page.DeliveryStatus, request: str,
+                     reserve_response_delivery: ReserveResponseDelivery
+                     ) -> tuple[ReviewSave, Callable[[], ReviewItem | ReviewRecordNotPublished], ReviewItem | None]:
+        """Save and publish the record, and ask for a page build. Return the List filing for the caller."""
         key = fields['row'][0]
         with self._save_lock:
-            current = self.get()
+            current = self.retained()
             selected: ReviewItem | None = None
             try:
                 with suppress(review_items.ReviewRecordChanged):
@@ -2108,16 +2244,19 @@ class ReviewSnapshotCache:
             version = current.version
             if 'studio_item' in fields:
                 self.invalidate()
-                return ReviewSave(action.delivery, answer, version, ReviewRecordNotPublished(), ReviewType.CHANGE,
-                                  words_saved=action.words_saved, detail=ClosedReviewDetail())
+                return (ReviewSave(action.delivery, answer, version, ReviewRecordNotPublished(), ReviewType.CHANGE,
+                                   words_saved=action.words_saved, detail=ClosedReviewDetail()),
+                        action.file_answer, selected)
             detail: ReviewActionDetail = ReviewDetailUnavailable()
             item: ReviewItem | ReviewRecordNotPublished = ReviewRecordNotPublished()
             retained = selected or current.records.get(key)
             if retained is None:
                 # A delivery retry can succeed after the action removes the row.
+                self.invalidate()
                 kind = UnknownSubmittedReviewType()
-                return ReviewSave(action.delivery, answer, version, item, kind,
-                                  words_saved=action.words_saved, detail=ClosedReviewDetail())
+                return (ReviewSave(action.delivery, answer, version, item, kind,
+                                   words_saved=action.words_saved, detail=ClosedReviewDetail()),
+                        action.file_answer, selected)
             try:
                 if selected is None:
                     updated, item = self.publish_record(current, key)
@@ -2159,10 +2298,15 @@ class ReviewSnapshotCache:
                     answer = item.source.row.get('Verdict') or answer
             except Exception as error:
                 logging.getLogger(__name__).warning('Review saved %s. Publication will retry: %s', key, error)
-            finally:
                 self.invalidate()
-            return ReviewSave(action.delivery, answer, version, item, retained.type,
-                              words_saved=action.words_saved, detail=detail)
+            else:
+                if fields['outcome'][0] == 'answer':
+                    self.wake_for_check()
+                else:
+                    self.invalidate()
+            return (ReviewSave(action.delivery, answer, version, item, retained.type,
+                               words_saved=action.words_saved, detail=detail),
+                    action.file_answer, selected)
 
     def publish_delivery_result(self, key: str) -> None:
         """Publish the delivery result before reporting that delivery ended."""
@@ -2175,8 +2319,10 @@ class ReviewSnapshotCache:
                 return
             try:
                 _ = self.publish_record(current, key)
-            finally:
+            except Exception:
                 self.invalidate()
+                raise
+            self.wake_for_check()
 
     def publish_record(self, current: ReviewSnapshot, key: str, *,
                        members: staff.StaffSnapshot | None = None
@@ -2206,9 +2352,9 @@ class ReviewSnapshotCache:
         = review_submissions.NO_INITIAL_DELIVERY,
     ) -> PublishedSubmission:
         """File the new record and publish it from its exact native path."""
-        _ = self.get()
+        _ = self.retained()
         with self._save_lock:
-            current = self.get()
+            current = self.retained()
             remote_staff = not staff.is_owner()
             members = staff.snapshot()
             with (staff.supplied_snapshot(members) if remote_staff else nullcontext(), ExitStack() as filing):
@@ -2327,6 +2473,12 @@ class ReviewSnapshotCache:
             prior_list_records = {key: selected, **prior_list_records}
             if isinstance(scope := report_review_source(selected), ListReportReview):
                 prior_list_records = {scope: selected, **prior_list_records}
+        numbered = current.numbered_reviews
+        if isinstance(item, ReviewItem) and isinstance(item.source, review_items.QuestionSource):
+            path = review_items.source_path(item)
+            saved_question = item
+            numbered = tuple(saved_question if row.key == previous_key and review_items.source_path(row) == path else row
+                             for row in numbered)
         list_records, item = saved_list_reviews(self.root, current, prior_list_records, {key, previous_key},
                                                 item, members, current.zone, sources)
         saved_list_records = {identity: list_records[identity] for identity in current.saved_list_records
@@ -2369,9 +2521,12 @@ class ReviewSnapshotCache:
                 entries = [entry for entry in current.entries if entry['key'] not in (key, previous_key)]
             record_version = repr((item, tuple(assets.get(asset) for asset in asset_keys)))
         version = hashlib.sha256((current.version+record_version).encode()).hexdigest()[:20]
+        checks = current.source_checks.merged(sources.checks())
+        if stamps and previous is not None and isinstance(previous.source, review_items.QuestionSource):
+            checks = saved_question_checks(checks, review_items.source_path(previous), stamps)
         fresh = pack_snapshot(replace(current, version=version, members=members, names=names, records=records, assets=assets, entries=entries,
                                       source_stamps={**current.source_stamps, **(stamps or {}), **sources.before_read},
-                                      source_checks=current.source_checks.merged(sources.checks()),
+                                      source_checks=checks, numbered_reviews=numbered,
                                       unavailable_cards=current.unavailable_cards-{key, previous_key},
                                       submission_keys=submission_keys, partial=True, list_detail_records=list_records,
                                       saved_list_records=saved_list_records),
@@ -2389,13 +2544,18 @@ class ReviewSnapshotCache:
             _ = self._condition.wait_for(lambda:not self._busy and not self._wake.is_set(),timeout=30)
 
     def close(self) -> None:
-        self._stop.set()
-        self._request_check()
+        with self._condition:
+            self._stop.set()
+            self._condition.notify_all()
+        self.wake_for_check()
         if self._thread.ident is not None:
             self._thread.join(5)
 
     def _timed_build(self, cause: str, build: Callable[[], ReviewSnapshot]) -> ReviewSnapshot:
         started, cpu = time.monotonic(), time.thread_time()
+        self.readers.review.last_build = started
+        if self._idle_build:
+            cause = f"{self.readers.review.idle_cause()}, {cause}"
         fresh = build()
         self._builds += 1
         if self.report is not None:
@@ -2423,6 +2583,8 @@ class ReviewSnapshotCache:
             except Exception as error:
                 failure = ' '.join(str(error).splitlines())
                 logging.getLogger(__name__).warning('Review List handoff update (%s): %s', cause, failure)
+                if self._idle_build:
+                    raise
         return self._timed_build(cause, self._build_from_stores)
 
     def _update(self) -> None:
@@ -2430,7 +2592,15 @@ class ReviewSnapshotCache:
         retry_build = False
         full_build_requested = False
         watched: Mapping[Path, FileStamp] = {}
+        reader = self.readers.review
         while not self._stop.is_set():
+            delay = reader.idle_delay()
+            if delay and not self._wake.is_set():
+                # Leave source events queued until the deadline or a reader arrives.
+                _ = reader.ready.wait(delay)
+                reader.ready.clear()
+                if not self._wake.is_set() and reader.idle_delay():
+                    continue
             if isinstance(self.watch, SourceWatch):
                 with self._condition:
                     current = self._snapshot
@@ -2438,26 +2608,37 @@ class ReviewSnapshotCache:
                 if sources is not watched:
                     _ = self.watch.follow(sources)
                     watched = sources
-                else:
+                elif not delay and not self._wake.is_set():
                     if retry_build:
                         self.watch.pause(self.interval, limit=self.interval)
                     else:
                         self.watch.pause(self.interval)
                     if self.watch.needs_rearm():
                         _ = self.watch.follow(watched)
-            else:
-                _ = self._wake.wait(self.interval)
+            elif not delay:
+                _ = reader.ready.wait(self.interval)
+            reader.ready.clear()
             if self._stop.is_set():
                 return
+            with self._condition:
+                snapshot = self._snapshot
+                generation = self._generation
+                resumed = reader.resumed
+                checking_saves = self.readers.saves
             try:
-                with self._condition:
-                    snapshot = self._snapshot
-                    generation = self._generation
+                if not self._wake.is_set() and reader.idle_delay():
+                    continue
                 moved: dict[Path, FileStamp] = {}
                 if isinstance(snapshot, ReviewSnapshot) and snapshot.list_view != record_store.list_view():
                     full_build_requested = True
                 elif isinstance(snapshot, ReviewSnapshot):
                     moved = snapshot.source_watch.moved()
+                    if moved:
+                        # A writer can publish these changes while the worker checks the stamps.
+                        with self._save_lock, self._condition:
+                            if self._snapshot is not snapshot:
+                                self.wake_for_check()
+                                continue
                     # A moved stamp that leaves every read the same takes the new stamp and keeps the snapshot.
                     if (moved and not retry_build and moved.keys().isdisjoint(snapshot.list_detail_sources)
                             and snapshot.source_checks.same_read(moved)):
@@ -2465,14 +2646,19 @@ class ReviewSnapshotCache:
                             if (self._snapshot is snapshot and self._generation == generation
                                     and not self._wake.is_set()):
                                 self._snapshot = replace(snapshot, source_stamps={**snapshot.source_stamps, **moved})
-                                self._condition.notify_all()
+                                self._finish_check(checking_saves, resumed)
                                 continue
                 with self._condition:
+                    if self._stop.is_set():
+                        return
                     full_build_requested = full_build_requested or self._wake.is_set()
                     if isinstance(snapshot, SnapshotUnavailable) and not self._initialization_requested:
                         continue
                     if isinstance(snapshot, ReviewSnapshot) and not (moved or full_build_requested or retry_build):
+                        self._finish_check(checking_saves, resumed)
                         continue
+                    self._idle_build = not self._wake.is_set() and not reader.active()
+                    reader.last_build = time.monotonic()
                     self._wake.clear()
                     self._busy = True
                 retry_build = True
@@ -2489,10 +2675,14 @@ class ReviewSnapshotCache:
                     retry_build = False
                     full_build_requested = False
                     # The Review version excludes linked detail copies. Studio checks its own reads.
-                    self.on_review_publication()
-                    self._condition.notify_all()
+                    self._finish_check(checking_saves, resumed, published=True)
                 last_failure = None
             except Exception as error:
+                if retry_build and self._idle_build:
+                    # The next deadline must run the full scan that reports unreadable records.
+                    full_build_requested = True
+                with self._condition:
+                    self._finish_check(checking_saves, resumed, failed=True)
                 failure = ' '.join(str(error).splitlines())
                 if failure != last_failure:
                     logging.getLogger(__name__).warning('Review snapshot update: %s', failure)
@@ -3656,6 +3846,8 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         return ReviewActionSave(delivery, answer, words_saved=True)
     if 'feedback_retry' in fields:
         raise question_record.AnswerRefused('No saved Review words were found.')
+    if (later := review_actions.save_later_question_words(root, key, outcome, words, request, status)) is not None:
+        return ReviewActionSave(*later, words_saved=True)
     selected = selected or studio_action_review(root, snapshot, fields)
     retained = selected or snapshot.records.get(key)
     if retained is None:
@@ -3776,14 +3968,18 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                     with review_items.after_store_write(item.key):
                         delivery = review_actions.track_question(delivery, key, words, status)
                 return ReviewActionSave(delivery, 'question sent', words_saved=True)
-        if outcome == 'answer':
+
+        def file_answer() -> ReviewItem:
             with review_items.after_store_write(key):
                 members = staff.snapshot()
                 file_exchange = cast(Callable[[ReviewItem, staff.StaffSnapshot, Path], None],
                                      import_module("scripts.review_links.answer_sources").file_saved_review)
                 file_exchange(review_items.read_current(root, item, members), members, root)
+            return item
+
         return ReviewActionSave(delivery, 'feedback sent' if outcome == 'feedback' else answer,
-                            words_saved=bool(words.strip()))
+                                words_saved=bool(words.strip()),
+                                file_answer=file_answer if outcome == 'answer' else _file_nothing)
 
     members = staff.snapshot()
     item = review_items.read_current(root, retained, members)
@@ -3848,6 +4044,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
 
     if snapshot is not None or {'receiver', 'studio_item', 'list_copy'} & fields.keys():
         saved = submit_snapshot(root, snapshot if snapshot is not None else build_snapshot(root), fields, status)
+        _ = saved.file_answer()
         return ReviewActionResult(saved.delivery, saved.answer)
     browser = change_page.ReviewBrowser(*change_browser.browser_manifest(change_page.console_folder(root)))
     if not secrets.compare_digest(fields['token'][0],change_browser.row_token(browser,key)):
@@ -3864,6 +4061,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
                               if item.key == key), None)
         if question_item is not None and studio_question_open(question_item) and outcome in ('answer', 'question', 'later'):
             saved = submit_snapshot(root, build_snapshot(root), fields, status)
+            _ = saved.file_answer()
             return ReviewActionResult(saved.delivery, saved.answer)
         if question_item is not None and repeats_response_followup(question_item, outcome, words, status):
             raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED)
@@ -5705,7 +5903,14 @@ async function refresh(_supersede=false,current=()=>true,pauseForTyping=()=>{}){
  }catch(error){
   if(current() && view.openItem) view.itemError('Review could not refresh: '+error.message);
   throw error;
+ }finally{
+  if(current() && content.hasAttribute('data-checking')) checkReviewSoon();
  }
+}
+let reviewCheckTimer;
+function checkReviewSoon(){
+ clearTimeout(reviewCheckTimer);
+ reviewCheckTimer=setTimeout(()=>void pageRefresh.refresh(),1000);
 }
 async function refreshReview(current,pauseForTyping){
  const hasOpenDraft=()=>Boolean(recordDetails(view.openItem)?.querySelector(
@@ -5717,6 +5922,10 @@ async function refreshReview(current,pauseForTyping){
  const response=await reviewFetch(location.pathname+'?'+query,options);
  if(!response.ok) throw new Error('HTTP '+response.status);
  const version=await response.json();
+ if(current()){
+  clearTimeout(reviewCheckTimer);
+  content.toggleAttribute('data-checking',Boolean(version.checking));
+ }
  const pause=pauseForTyping();
  if(pause) await pause;
  if(!current()) return;
@@ -5827,6 +6036,7 @@ function applyReviewIndex(payload){
 }
 bind();
 const pageRefresh=createPageRefresh(refresh,()=>content.dataset.refreshSeconds);
+if(content.hasAttribute('data-checking')) checkReviewSoon();
 const draftArea=document.querySelector('.review-drafts');
 const draftList=draftArea.querySelector('ul'),draftToggle=draftArea.querySelector('button');
 const draftRows=new Map();
