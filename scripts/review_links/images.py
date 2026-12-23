@@ -2231,24 +2231,33 @@ function videoLength(video) {
   const ranges = video.seekable;
   return ranges.length ? ranges.end(ranges.length - 1) : 0;
 }
+function reloadVideo(video) {
+  const time = video.currentTime;
+  video.load();
+  video.currentTime = time;
+}
 async function videoFailed(video) {
-  const {error} = video;
-  // Code 4 is an unknown format or a failed request. A read of the address shows which one.
-  const unreadable = error.code === MediaError.MEDIA_ERR_DECODE ||
-    (error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED &&
-     await fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store'}).then(reply => reply.ok, () => false));
-  if (video.error !== error) return;
-  if (!unreadable) return video.pause();
+  const {error, reloaded} = video;
+  if (error.code !== MediaError.MEDIA_ERR_DECODE) {
+    // Code 4 is an unknown format or a failed request. A second load of a file that the server sends shows which one.
+    const readable = error.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED &&
+      await fetch(video.src, {headers: {Range: 'bytes=0-0'}, cache: 'no-store'}).then(reply => reply.ok, () => false);
+    if (video.error !== error) return;
+    if (!readable) return video.pause();
+    if (!reloaded) {
+      const playing = !video.paused;
+      video.reloaded = true;
+      reloadVideo(video);
+      if (playing) video.play().catch(() => {});
+      return;
+    }
+  }
   const player = video.parentElement;
   video.hidden = player.querySelector('.video-bar').hidden = true;
   player.querySelector('p').hidden = false;
 }
 function playVideo(video) {
-  if (video.error) {
-    const time = video.currentTime;
-    video.load();
-    video.currentTime = time;
-  }
+  if (video.error) reloadVideo(video);
   // The error event reports a failed load.
   video.play().catch(() => {});
 }
@@ -2277,6 +2286,7 @@ function bindVideo(player) {
   for (const event of ['durationchange','progress','loadeddata','play','pause','ended','seeked','timeupdate']) {
     video.addEventListener(event, update);
   }
+  video.addEventListener('loadedmetadata', () => { video.reloaded = false; });
   video.addEventListener('error', () => videoFailed(video));
   if (video.error) videoFailed(video);
   update();

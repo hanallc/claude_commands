@@ -4235,19 +4235,25 @@ class ImagesServerTests(ImagesFixture):
  return [video.hidden, text.hidden];
 })()"""), [False, True])
         self.assertEqual(run("""(async () => {
- const {video, player, refresh} = probe;
- const text = player.querySelector('p'), original = window.fetch;
+ const {video, player, once, refresh} = probe;
+ const text = player.querySelector('p'), original = window.fetch, source = video.src;
  const shown = new Promise(resolve => new MutationObserver((_, observer) => {
    observer.disconnect(); resolve();
  }).observe(text, {attributes:true}));
  let read;
  window.fetch = (url, options) => { read = [url, options.headers.Range]; return original(url, options); };
  Object.defineProperty(video, 'error', {value:{code:MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED}, configurable:true});
+ const loaded = once('loadedmetadata');
  video.dispatchEvent(new Event('error'));
- await shown;
+ await loaded;
+ delete video.error;
  window.fetch = original;
- if (read[0] !== video.src || read[1] !== 'bytes=0-0') return 'read';
+ if (read[0] !== source || read[1] !== 'bytes=0-0') return 'read';
+ if (video.hidden || !text.hidden) return 'The text shows after the server comes back';
+ video.src = location.pathname;
+ await shown;
  if (!video.hidden || text.hidden) return 'unknown format';
+ video.src = source;
  video.hidden = !(text.hidden = true);
  Object.defineProperty(video, 'error', {value:{code:MediaError.MEDIA_ERR_DECODE}, configurable:true});
  video.dispatchEvent(new Event('error'));
