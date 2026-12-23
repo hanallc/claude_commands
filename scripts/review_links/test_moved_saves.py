@@ -279,8 +279,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertEqual(status, 200, body)
             failed.assert_called_once()
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
-            self.server.retry_studio_notices()
-            self.server.retry_studio_notices()
+            self.server.resend_list_words()
+            self.server.resend_list_words()
             sent.assert_called_once()
         notice, = the_list.feedback_requests(list_records.load(row.keeper, row.item.id)).values()
         self.assertEqual(notice.state, "sent")

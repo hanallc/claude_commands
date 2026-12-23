@@ -7113,6 +7113,7 @@ addEventListener('DOMContentLoaded', async () => {
         self.addCleanup(cache.close)
         notices: list[staff.StaffId] = []
         attempts: list[tuple[staff.StaffId, str]] = []
+
         delivered: set[tuple[staff.StaffId, str]] = set()
         fail_notice_for = staff.StaffId("")
 
