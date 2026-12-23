@@ -1496,10 +1496,10 @@ def main(argv: list[str] | None = None) -> int:
             if arguments[0] == "promote":
                 from scripts.production import promote_showrunner
 
-                return promote_showrunner.main(arguments[1:], agents=True)
+                return promote_showrunner.main(arguments[1:])
             from scripts.production import demote_showrunner
 
-            return demote_showrunner.main(arguments[1:], agents=True)
+            return demote_showrunner.main(arguments[1:])
         except herdr.RebootLockBusy as error:
             print(error, file=sys.stderr)
             return 1
