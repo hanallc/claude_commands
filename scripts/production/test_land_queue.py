@@ -1584,6 +1584,7 @@ class LandQueueTests(unittest.TestCase):
             write_text_atomic(path, words)
 
         with (patch("sys.argv", ["merge_checkpoint.py", *command]), contextlib.redirect_stdout(io.StringIO()),
+              patch.object(merge_checkpoint, "request_from", side_effect=production_doc.Refusal("the change is refused")),
               patch.object(land_queue, "write_text_atomic", side_effect=stop_before_line_write)):
             with self.assertRaises(_ClaimInterrupted):
                 _ = merge_checkpoint.main()
@@ -1659,6 +1660,7 @@ class LandQueueTests(unittest.TestCase):
             write_text_atomic(path, words)
 
         with (patch("sys.argv", ["merge_checkpoint.py", *command]), contextlib.redirect_stdout(io.StringIO()),
+              patch.object(merge_checkpoint, "request_from", side_effect=production_doc.Refusal("the change is refused")),
               patch.object(land_queue, "write_text_atomic", side_effect=stop_before_release),
               self.assertRaises(_ClaimInterrupted)):
             _ = merge_checkpoint.main()
