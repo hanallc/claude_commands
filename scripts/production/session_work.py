@@ -46,14 +46,14 @@ class _QueueAnswer(TypedDict):
 
 
 def text(row: staff.StaffRow | None) -> str:
-    """Show the List work of a member at session start."""
+    """Show the List work of a member at session start. The Mac shows nothing when natedev is off."""
     if (row is None or base_kind(row.kind) == "worker" or isinstance(row.paused, staff.Paused)
             or row.awaits_legacy_removal):
         return ""
     try:
         return _text(row) if staff.is_owner() else _ask("text", row.id).rstrip("\n")
-    except NatedevSilent as error:
-        return f"{_one_line(error)}. Run the_list.py queue --owner {row.id} when natedev answers."
+    except NatedevSilent:
+        return ""
     except Exception as error:
         return f"Cannot read the List ({_one_line(error)}). Run the_list.py queue --owner {row.id}"
 

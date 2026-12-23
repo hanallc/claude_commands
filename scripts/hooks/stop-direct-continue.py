@@ -95,10 +95,8 @@ def direct_work_state(session_dir: Path, row: staff.StaffRow) -> UnitWorkState:
     queue = session_work.queue(row.id)
     if queue.evidence:
         return UnitWorkFound(queue.evidence)
-    if queue.source is session_work.QueueSource.SILENT:
-        # natedev can be off for hours. This is no anomaly of the run.
-        print(f"stop-direct-continue: {queue.error}", file=sys.stderr)
-    elif queue.error:
+    # natedev can be off for hours. This is no anomaly of the run.
+    if queue.error and queue.source is not session_work.QueueSource.SILENT:
         errors.append(queue.error)
 
     path = session_dir / recorder_state.STATE_FILENAME

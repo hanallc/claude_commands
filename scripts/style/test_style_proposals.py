@@ -742,6 +742,20 @@ class StyleProposalsTests(unittest.TestCase):
         self.assertEqual(fields["stage"], ["active"])
         self.assertNotIn("review_state", fields)
 
+    def test_mac_decision_writes_go_through_the_issue_command(self) -> None:
+        issue = Path.home() / "sample/issues/decision.md"
+        done = subprocess.CompletedProcess([], 0, "list-report decision.md: unchanged\n", "")
+        failed = subprocess.CompletedProcess([], 1, "", "natedev: timed out")
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(subprocess, "run", side_effect=[done, done, failed]) as run):
+            proposal_command("start", str(issue))
+            style_proposals.confirm_list_report(issue, issue.parent, owner=None)
+            with self.assertRaisesRegex(style_ledger.LedgerError, "timed out"):
+                style_proposals.confirm_list_report(issue, issue.parent, owner=None)
+        report = ["list-report", "~/sample/issues/decision.md", "--folder", "~/sample/issues"]
+        self.assertEqual([found.args[0][2:] for found in run.call_args_list],
+                         [["start", "~/sample/issues/decision.md"], report, report])
+
     def test_proposal_blob_git_failures_are_not_absence(self) -> None:
         with self.ledger() as ledger:
             reader = style_proposals.GitProposalReader(ledger)

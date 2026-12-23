@@ -16,6 +16,14 @@ If natedev does not answer, the command prints the error and exits with a nonzer
 After the time limit the result is not known. Read the record before you repeat the command.
 It leaves local records unchanged.
 The session start text, the stop hook, the units table and `plan_tool.py format` ask natedev for the work of an owner.
+When natedev is off, the session start text and the stop hook show nothing and use the short connect limit.
+A rename on the Mac changes the unit names in the List and the queues, and the name of the change list, on natedev.
+The Mac keeps the old name in its rename notice until natedev has the new name. The next rename run finishes the work.
+A wrap on the Mac first moves the open filings on natedev. Then it removes the local state.
+A fast track on the Mac saves its delivery and its changes on natedev before main moves. natedev gets the commit from the Mac copy.
+The style tools of the Mac send each decision write to natedev.
+A decision that natedev makes comes to the Mac with the notes. Until then the finding stays held, and the next run adds it.
+A production with its document on the Mac cannot ask a question, because natedev cannot read the document.
 See [Unit work queue](showrunner-automation.md#unit-work-queue).
 `item_steps.py` sends each step of a Mac unit to natedev. `style_item.py` sends the ticket count from the Mac ledger.
 If this send fails, the unit tool prints the error and continues.

@@ -89,8 +89,7 @@ class SessionWorkTests(unittest.TestCase):
                              session_work.QueueWork(session_work.QueueSource.LIST, f"{item.id} take"))
             self.assertEqual(sent(calls, "production/session_work.py"), ["queue", OWNER.id])
         with mac(root, "") as calls:
-            self.assertEqual(session_work.text(OWNER),
-                             f"{SILENT}. Run the_list.py queue --owner {OWNER.id} when natedev answers.")
+            self.assertEqual(session_work.text(OWNER), "")
             self.assertEqual(session_work.queue(OWNER.id),
                              session_work.QueueWork(session_work.QueueSource.SILENT, error=SILENT))
             calls.unlink()
@@ -104,7 +103,7 @@ class SessionWorkTests(unittest.TestCase):
             with mac(root, "") as calls:
                 self.assertEqual(session_work.queue(OWNER.id), silent)
                 self.assertEqual(session_work.queue(OWNER.id), silent)
-                self.assertIn(SILENT, session_work.text(OWNER))
+                self.assertEqual(session_work.text(OWNER), "")
                 self.assertEqual(len(calls.read_text().splitlines()), 1)
             (root / "reach/natedev.json").unlink()
             # A slow answer after the connection has the longer limit and leaves no record.

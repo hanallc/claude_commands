@@ -516,7 +516,7 @@ class DirectorStopTests(unittest.TestCase):
         unit_queue_map.map_path(OWNER.id).unlink()
         with test_session_work.mac(root, ""), redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(read(root, OWNER), idle())
-        self.assertEqual(errors.getvalue(), f"stop-direct-continue: {test_session_work.SILENT}\n")
+        self.assertEqual(errors.getvalue(), "")
 
     def test_direct_unit_with_a_pending_plan_phase_still_wakes(self) -> None:
         with director_stop_fixture() as fixture:

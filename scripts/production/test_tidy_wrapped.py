@@ -176,6 +176,38 @@ class TidyWrappedTests(unittest.TestCase):
             pass
         return identity, retained
 
+    def test_mac_wrap_sends_the_records_to_natedev_before_it_removes_state(self) -> None:
+        doc = self.doc("done", "wrapped")
+        own = self.state_files("done")
+        owner = self.owner("done")
+        unit = fixture_member("unit", name="done-unit", parent=owner.id)
+        with (mock.patch.object(staff, "is_owner", return_value=False),
+              mock.patch.object(staff, "record_command", side_effect=[1, 0]) as command):
+            refused = self.run_tidy(doc)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("natedev did not close the records", refused.stderr)
+            self.assertTrue(all(path.exists() for path in own))
+            result = self.run_tidy(doc)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertFalse(any(path.exists() for path in own))
+        self.assertEqual([found.args[1] for found in command.call_args_list], [["--owner", owner.id, unit.id]] * 2)
+
+    def test_natedev_closes_a_wrapped_production_without_its_document(self) -> None:
+        doc, child, parent = self.review_wrap_fixture()
+        saved = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.BUG, child.id))
+        doc.unlink()
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertEqual(tidy_wrapped.main(["--owner", child.id]), 1)
+        self.assertIn("not wrapped", errors.getvalue())
+        self.assertTrue(saved.path.exists())
+        wrapped = replace(child, doc=staff.WrappedDoc("mac", doc))
+        members = staff.StaffSnapshot(tuple(wrapped if row.id == child.id else row for row in staff.snapshot().rows))
+        with mock.patch.object(staff, "snapshot", return_value=members):
+            self.assertEqual(tidy_wrapped.main(["--owner", child.id]), 0)
+        self.assertEqual([item.id for item in investigation.records(parent.id)], [saved.id])
+        self.assertFalse(saved.path.exists())
+
     def test_wrap_moves_open_user_reports_and_their_receipts(self) -> None:
         doc, child, parent = self.review_wrap_fixture()
         requests = [self.user_request(kind, child.id) for kind in

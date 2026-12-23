@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import cast, final
 from unittest.mock import patch
@@ -11,10 +12,10 @@ import io
 import json
 import unittest
 
-from scripts.lib import conf
+from scripts.lib import conf, main_push_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.production import checkpoint_gate, fast_track, merge_checkpoint
+from scripts.production import checkpoint_gate, fast_track, merge_checkpoint, merge_records, production_doc, promotion, staff
 from scripts.production.checkpoint_run_test_support import FastTrackFixture
 from scripts.production.cli_fixture import process_boundary
 
@@ -151,6 +152,54 @@ class FastTrackTakeBackTests(unittest.TestCase):
                 else:
                     discard.assert_called_once_with(commit, commit)
                     self.assertIn("taken off: keeper/C1", output.getvalue())
+
+    def test_mac_records_go_to_natedev_and_a_failure_stops_the_push(self) -> None:
+        runner, commit, base = fast_track.GitRunner(), "a" * 40, "b" * 40
+        repo, copy = Path.home() / "sample/unit", Path("/build/copy")
+        steps = [lambda: fast_track.save_delivery(runner, repo, copy, commit, base, "message"),
+                 lambda: fast_track.add_changes(repo, copy, "fixture", commit)]
+        words = [["_records", "delivery", commit, base, "~/sample/main", f"mac:{copy}"],
+                 ["_records", "changes", commit, "fixture", "~/sample/main"]]
+        with (patch.object(staff, "is_owner", return_value=False),
+              patch.object(main_push_lock, "common_directory", return_value=Path.home() / "sample/main/.git"),
+              patch.object(staff, "record_command", side_effect=[0, 2, 0, 2, 2]) as command):
+            for step in steps:
+                step()
+                with self.assertRaisesRegex(fast_track.Refused, "natedev did not complete"):
+                    step()
+            errors = io.StringIO()
+            with redirect_stderr(errors):
+                fast_track.take_back(commit, "fixture")
+        self.assertIn("its record stays", errors.getvalue())
+        self.assertEqual([found.args[1] for found in command.call_args_list],
+                         [words[0], words[0], words[1], words[1], ["_records", "take-back", commit, "fixture"]])
+
+    def test_natedev_reads_the_commit_from_the_mac_copy(self) -> None:
+        with TemporaryDirectory() as folder:
+            source, checkout = Path(folder) / "source", Path(folder) / "checkout"
+            runner = fast_track.GitRunner()
+            source.mkdir()
+            _ = runner.git(source, "init", "-qb", "main")
+            identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid")
+            _ = runner.git(source, *identity, "commit", "-q", "--allow-empty", "-m", "Base")
+            base = runner.git(source, "rev-parse", "HEAD").strip()
+            _ = runner.git(source, "clone", "-q", str(source), str(checkout))
+            _ = runner.git(source, *identity, "commit", "-q", "--allow-empty", "-m", "Repair the page")
+            commit = runner.git(source, "rev-parse", "HEAD").strip()
+            with (patch.object(fast_track, "fetch_main"),
+                  patch.object(merge_records, "record_delivery", return_value=()) as record):
+                self.assertEqual(fast_track.main(["_records", "delivery", commit, base, str(checkout), str(source)]), 0)
+            record.assert_called_once_with(checkout, merge_records.DeliveryKind.FAST_TRACK, commit, base, commit, "main",
+                                           subject="Repair the page")
+            document = Path(folder) / "production.md"
+            with (patch.object(production_doc, "read_production", return_value=SimpleNamespace(doc=document)),
+                  patch.object(promotion, "add_changes") as changes):
+                self.assertEqual(fast_track.main(["_records", "changes", commit, "fixture", str(checkout)]), 0)
+            changes.assert_called_once_with(checkout, document, "main", commit)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            self.assertEqual(fast_track.main(["_records", "other"]), 2)
+        self.assertIn("invalid record step", errors.getvalue())
 
     def test_a_push_that_never_reached_main_is_taken_back_once_main_moves(self) -> None:
         """List 2607 tip 4: after a failed main read kept the entries, the next reconcile takes them back once."""

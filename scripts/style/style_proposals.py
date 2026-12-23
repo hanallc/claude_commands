@@ -77,7 +77,7 @@ def _ledger_plan(ledger: style_ledger.Ledger, payload: object, *arguments: str) 
 
 
 def proposal_command(*arguments: str) -> None:
-    if len(arguments) == 2 and arguments[0] == "start":
+    if len(arguments) == 2 and arguments[0] == "start" and staff.is_owner():
         path = Path(arguments[1]).expanduser()
         today = datetime.now(user_zone()).date()
         try:
@@ -85,12 +85,21 @@ def proposal_command(*arguments: str) -> None:
         except (ValueError, OSError, UnicodeError) as error:
             raise style_ledger.LedgerError(f"stderr: proposal_issue: {error}".rstrip()) from error
         return
+    _ = _proposal_changed(*arguments)
+
+
+def _proposal_changed(*arguments: str) -> bool:
+    """Run proposal_issue.py, which writes on natedev. Return true when its answer names a change."""
+    if not staff.is_owner():
+        # The notes have the same place in both home folders.
+        arguments = tuple(staff.natedev_path(Path(word)) if word.startswith("/") else word for word in arguments)
     result = subprocess.run(
         [str(SCRIPTS / "lib/py"), str(SCRIPTS / "production/proposal_issue.py"), *arguments],
         capture_output=True, text=True, check=False,
     )
     if result.returncode:
         raise style_ledger.LedgerError(failure_detail(result))
+    return not result.stdout.rstrip().endswith(": unchanged")
 
 
 def _ranking_inputs() -> str:
@@ -518,8 +527,11 @@ class DecisionWriter:
         approval = self.rule_approval(DecisionKey(rule, decision.value("style_crate"), decision.value("style_rule_blob")), {})
         if approval:
             # The answer is read again under the issue lock, so an approval written since the read above is kept.
-            if approve_unanswered(decision.path, {"unit": approval["unit"]},
-                                  approval["approved_by"], approval["approved_in"], datetime.now(user_zone()).date()):
+            if (approve_unanswered(decision.path, {"unit": approval["unit"]},
+                                   approval["approved_by"], approval["approved_in"], datetime.now(user_zone()).date())
+                    if staff.is_owner() else
+                    _proposal_changed("approve-unanswered", str(decision.path), "--unit", approval["unit"],
+                                      "--by", approval["approved_by"], "--approved-in", approval["approved_in"])):
                     print(f"approved {decision.path}: rule {rule} is always approved")
 
     def create(self, key: DecisionKey, findings: tuple[style_ledger.HeldFinding, ...],
@@ -537,14 +549,20 @@ class DecisionWriter:
             body = scratch / "body.md"
             _ = body.write_text(self.text(key, findings))
             filed_path = scratch / "filed-path"
+            files = (("--body-file", str(body), "--filed-path-file", str(filed_path)) if staff.is_owner()
+                     # natedev cannot read or write a file of the Mac.
+                     else (f"--body={body.read_text()}",))
             production = ("--production", self.owner) if self.owner is not None else ()
             proposal_command("create", str(issue), "--project", project.project, "--short", project.short,
                              "--proposed-by", proposed_by, *production, "--extra-tags", "style",
                              "--rule", key.rule, "--crate", key.crate, "--rule-blob", key.blob,
-                             "--count", str(len(findings)), "--body-file", str(body),
+                             "--count", str(len(findings)), *files,
                              "--proposed-ranking", ranking, "--initial-fields", json.dumps({**inherited, **approval}),
-                             "--rules", ",".join(self.linker.urls(findings)), "--filed-path-file", str(filed_path),
+                             "--rules", ",".join(self.linker.urls(findings)),
                              "--report-after-style-update")
+            if not staff.is_owner():
+                raise style_ledger.LedgerError(f"{issue.name}: natedev has the new decision. "
+                                               + "Run this command again when the note is on the Mac.")
             issue = Path(filed_path.read_text(encoding="utf-8"))
         if approval:
             print(f"approved {issue}: rule {key.rule} is always approved")
@@ -556,8 +574,12 @@ class DecisionWriter:
         findings = issue_findings(self.ledger, decision.path)
         ranking = proposed_ranking(decision_kind(findings, self.definitions), len(findings),
                                    self.goals.goal(plain(decision.value("project"))))
-        _ = refresh_decision(decision.path, len(findings), self.text(key, findings), ranking,
-                             datetime.now(user_zone()).date())
+        if staff.is_owner():
+            _ = refresh_decision(decision.path, len(findings), self.text(key, findings), ranking,
+                                 datetime.now(user_zone()).date())
+        else:
+            proposal_command("refresh", str(decision.path), "--count", str(len(findings)),
+                             f"--body={self.text(key, findings)}", f"--proposed-ranking={ranking}")
 
 
 def _style_owner(standing: StandingStyleProduction | NoStyleProduction) -> staff.StaffId | None:
@@ -928,6 +950,10 @@ class DecisionFiling:
 
 def confirm_list_report(issue: Path, folder: Path, *, owner: staff.StaffId | None) -> None:
     """Confirm the List report before any finding changes its state or destination."""
+    if not staff.is_owner():
+        proposal_command("list-report", str(issue), "--folder", staff.natedev_path(folder),
+                         *(("--production", owner) if owner is not None else ()))
+        return
     try:
         proposal_issue.ensure_decision_list_report(issue, folder, owner=owner)
     except (ValueError, OSError, UnicodeError) as error:
@@ -1119,7 +1145,8 @@ def rank_proposals(ledger: style_ledger.Ledger, proposals: Path) -> None:
                 raise style_ledger.LedgerError("findings do not form one proposal batch")
             ranking = proposed_ranking(decision_kind(findings, definitions), len(findings),
                                        goals.goal(plain(issue.value("project"))))
-            if fill_ranking(issue.path, ranking):
+            if (fill_ranking(issue.path, ranking) if staff.is_owner() else
+                    _proposal_changed("fill-ranking", str(issue.path), f"--proposed-ranking={ranking}")):
                 ranked += 1
                 print(f"ranked {issue.path}")
         except (style_ledger.LedgerError, Refusal, OSError, UnicodeError) as error:
