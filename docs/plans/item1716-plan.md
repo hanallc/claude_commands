@@ -86,7 +86,7 @@ In the Phase column, a bare number is a phase of this plan. A unit name with a n
 4. Start the members in this order. Run each command directly, never in a detached run.
    1. The producer `i1716-pilot-producer`.
    2. The showrunner `i1716-pilot-showrunner`. nate types the command in the tab of the test producer.
-   3. The merge unit: `add_unit.py --production i1716-pilot-showrunner --unit-type merge --code-mode i1716-pilot-merge`. A new production refuses other units before its merge unit serves (`scripts/production/add_unit.py:285`). Code Mode starts a Claude unit without remote control (`scripts/production/add_unit.py:1861`).
+   3. The merge unit: `add_unit.py --production i1716-pilot-showrunner --unit-type merge --code-mode i1716-pilot-merge`. A new production refuses other units before its merge unit serves (`scripts/production/add_unit.py:285`). Code Mode starts a Claude unit with Remote Control.
    4. The unit `i1716-pilot-director`, with a Codex profile and the Codex test account.
    5. The worker `i1716-pilot-worker`, with `worker.py add` from the pane of the unit `i1716-pilot-director`.
 5. After each start, record the staff ID. Staff IDs are UUIDs and contain no name (`scripts/production/staff.py:3877`). Before each later action, check the ID, the test kind and the ID of the parent. Use the ID as the target.

@@ -3776,7 +3776,7 @@ class ReportRefresh:
     def current(self, *, scheduled: bool) -> tuple[str, bool]:
         """Return the report and whether this call read it again."""
         try:
-            status = index.index_path().stat()
+            status = index.read_path_in(root()).stat()
             identity = status.st_dev, status.st_ino
             if self.page is None or identity != self.identity:
                 self.close()
