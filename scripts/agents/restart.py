@@ -330,9 +330,9 @@ def _claude_switch_launch(row: staff.StaffRow, role: registry_rows.RoleKind, rec
 def _other_machine_refusal(row: staff.StaffRow, settings: models_registry.LaunchSettings, label: str, machine: str) -> str:
     """Name the machine of the session and the command to run there."""
     role = row.role.value if isinstance(row.role, staff.KnownWorkerRole) else base_kind(row.kind)
-    command = shlex.join(["agents", "set-model", role, settings.model, *([settings.effort] if settings.effort else []),
+    command = shlex.join(["set-model", role, settings.model, *([settings.effort] if settings.effort else []),
                           "--member", row.id, "--account", label])
-    return f"{row.name}: its session runs on {machine}. On {machine}, run `{command}`."
+    return f"{row.name}: its session runs on {machine}. On {machine}, run `agents {command}`."
 
 
 def prepare_profile_switch(row: staff.StaffRow, record: staff.StaffSnapshot,

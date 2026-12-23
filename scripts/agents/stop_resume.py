@@ -61,7 +61,7 @@ from scripts.agents.profile_switch_journal import (
     ProfileSwitchStep as ProfileSwitchStep,
     legacy_destination_owner, saved_switch_pane, settings_from_profile,
 )
-from scripts.herdr import pane_launch
+from scripts.herdr import launch_records, pane_launch
 from scripts.production import staff
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.staff import member_machine as member_machine
@@ -1037,8 +1037,7 @@ def _producer_current_kind(row: StaffRow, entry: pane_record.PaneLaunch | None
     except ValueError:
         if entry is None or not entry.get("producer_binding", False):
             return ProducerFamilyUnavailable()
-        # A Codex launch records its policy even when it has no policy arguments.
-        return "codex" if "codex_policy" in entry else "claude"
+        return launch_records.launched_kind(entry)
 
 
 
@@ -1756,21 +1755,21 @@ def profile_switch_is_terminal(row: StaffRow, operation: str) -> bool:
 
 def open_move_refusal(row: StaffRow, request: moves.MemberMoveRequest) -> str:
     """Name the open move and the command that finishes it."""
-    command = ["agents", "move", row.name, request.account]
+    command = ["move", row.name, request.account]
     if request.driver is moves.ProfileFamilyMove.SWITCH:
-        command = ["agents", "resume", row.name]
+        command = ["resume", row.name]
         for saved in moves.profile_submissions():
             # A paused move has a result. Only a resume of the member continues it.
             if saved.operation_id != request.operation or saved.result:
                 continue
             scope, target = saved.request_target()
-            command = ["agents", "set-model", scope.role, *(word for word in (target.model, target.effort) if word)]
+            command = ["set-model", scope.role, *(word for word in (target.model, target.effort) if word)]
             for option, value in (("--member", scope.member), ("--account", target.account),
                                   ("--request-id", saved.request_id), ("--preview-id", saved.preview_id)):
                 command.extend((option, value) if value else ())
             if target.remove_override:
                 command.append("--remove-override")
-    return f"{row.name}: the move to {request.account} is still open. To finish it, run `{shlex.join(command)}`."
+    return f"{row.name}: the move to {request.account} is still open. To finish it, run `agents {shlex.join(command)}`."
 
 
 def _admit_profile_switch(row: StaffRow, request: moves.MemberMoveRequest) -> moves.MemberMoveClaim:

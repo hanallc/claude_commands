@@ -470,7 +470,9 @@ def restart_command_configuration() -> FixtureConfiguration:
         configuration = Path(directory) / "conf"
         restart_configuration().copy_to(configuration)
         _ = write_config_fixture(configuration / "staff.conf", "producer_workspace=producers\n")
-        _ = write_registry(configuration / "models.conf", {'roles': {'producer': 'claude:opus:max'}})
+        _ = write_registry(configuration / "models.conf", {'roles': {
+            'producer': 'claude:opus:max', 'unit': 'claude:opus:xhigh, codex:gpt-test:high',
+            'showrunner': 'claude:opus:high, codex:gpt-test:high'}})
         return FixtureConfiguration.capture(configuration)
 
 

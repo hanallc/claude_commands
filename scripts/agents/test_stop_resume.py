@@ -2980,6 +2980,7 @@ class StopResumeTests(unittest.TestCase):
             row = staff.pause(row.id, "review the change")
         fixture_session(identity, staff.CodexBackend(source))
         self.entry.update(kind="codex", environment={"CODEX_HOME": str(source)})
+        self.entry["codex_policy"] = []
         if missing_model:
             self.entry["model"] = "gpt-saved"
         pane_record.write("agents", self.entry)

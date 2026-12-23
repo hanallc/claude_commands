@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NewType, NotRequired, Protocol, TypedDict, cast
 
 from scripts.accounts import moves, role_map
+from scripts.herdr import launch_records
 from scripts.lib import atomic_file, claude_flags, models_registry
 from scripts.production import development_roles, staff
 from scripts.production.development_roles import base_kind, is_test_kind
@@ -455,8 +456,8 @@ def saved_launch_settings(row: staff.StaffRow, family: Family) -> models_registr
     session = str(row.current_session)
     publication = pane_record.publication_for_session(session, record=staff.StaffSnapshot((row,)))
     settings = models_registry.LaunchSettings(family, "", "", "")
-    # The newest launch of the member can belong to its session on the other program. Only Codex keeps a policy.
-    if publication is not None and ("codex_policy" in (entry := publication.entry)) == (family == "codex"):
+    # The newest launch of the member can belong to its session on the other program.
+    if publication is not None and launch_records.launched_kind(entry := publication.entry) == family:
         flags = ["--model", entry["model"]] if entry["model"] else []
         settings = worker_panes.kept_settings(settings, [*flags, *entry.get("codex_policy", [])])
     if family == "claude":
