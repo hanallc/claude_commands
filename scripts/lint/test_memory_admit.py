@@ -6191,11 +6191,18 @@ class StrictTargetLineTests(unittest.TestCase):
         for row in (rows[0], rows[2], rows[5]):
             self.assertIsInstance(row.admission, gate.ProposedAdmission)
 
-    def test_a_row_that_waits_for_memory_and_the_gpu_slot_holds_all_later_rows(self) -> None:
-        rows = self.plan(self.waiter(1, 20, repository_name="gpu-project"), self.waiter(2, 1))
+    def test_a_row_that_waits_for_memory_and_the_gpu_slot_holds_only_its_own_repository(self) -> None:
+        """List 5996: the row holds all later rows again when the slot is free and only memory is short."""
+        rows = self.plan(self.waiter(1, 20, repository_name="gpu-project"), self.waiter(2, 1),
+            self.waiter(3, 1, repository_name="gpu-project", step="build"))
         self.assertIsInstance(rows[0].admission, gate.NotAdmitted)
         self.assertFalse(rows[0].decision.free_passes)
-        self.assert_behind(rows[1], 1)
+        self.assertIsInstance(rows[1].admission, gate.ProposedAdmission)
+        self.assert_behind(rows[2], 1)
+        slot_free = self.plan(self.waiter(1, 20, repository_name="gpu-project", step="build"), self.waiter(2, 1))
+        self.assertEqual(slot_free[0].decision.gpu, admission_records.GpuSlotFree())
+        self.assertFalse(slot_free[0].decision.free_passes)
+        self.assert_behind(slot_free[1], 1)
 
     def test_continuation_switch_only_allows_a_step_within_its_claim_to_pass(self) -> None:
         run = LiveBuildRun(90, "90", NOW_EPOCH - 10)

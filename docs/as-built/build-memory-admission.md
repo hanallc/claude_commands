@@ -728,6 +728,7 @@ These readings never reduce a promise from history.
 
 Waiting steps follow the order of their group, arrival times, and PID before the service applies moves.
 A step that waits for memory holds back all later local steps, also a later step that fits in the room.
+A step that also waits for a GPU test slot holds back only its repository.
 The first step starts without sufficient room only when its need is above total memory less the safety reserve and nothing else runs.
 Readable host memory, clear readable pressure, and a current estimate remain necessary.
 New starts have five seconds of spacing through `recovery_start_seconds`.
@@ -1083,11 +1084,15 @@ There is no admission lock.
 Importing `build_hold` or `build_targets` does not load the admission service.
 `admission_state.py` defines `ServiceState` and `read_state`.
 The service imports `argparse` inside `main()` and the reading alert message helpers inside `deliver_reading_alert()`.
-After each pass, the service publishes `admission/queue.json` atomically through `scripts/build_queue/queue_snapshot.py`.
-Each publication of the view also replaces `admission/view.json` atomically.
+The service publishes `admission/queue.json` and `admission/view.json` atomically through `scripts/build_queue/queue_snapshot.py`.
+`SnapshotFile` writes each file at most one time in each `waiting_pass_seconds`.
+A state that comes sooner waits for the end of that time, and only the last waiting state is written.
+A stop or a reload writes a waiting state at once.
+No program decides a start or a release from the contents of these two files.
 The pass stores the current input event count with its placement waits before it replaces the view file.
 The file holds the publication time, `fresh_until`, and the encoded socket reply.
-`fresh_until` adds the longest configured pass interval or minimum pass gap to the publication time.
+`fresh_until` adds the longest configured pass interval or minimum pass gap, and one `waiting_pass_seconds`, to the publication time.
+The service makes the text of the view only for a file write or for a socket request.
 A socket `ViewRequest` returns the last published view without starting a pass.
 Consuming a Mac Linux permission advances the input event count and marks the pass stale.
 The next eligible pass publishes the guest row.
@@ -1150,7 +1155,7 @@ Each passed row has one cause. The first cause in this list that applies is the 
 1. `run_limit`: the row waits for its repository run limit, or waits behind such a row (rule 8).
 2. `cargo_token`: the row left to wait for the Cargo token.
 3. `other_machine`: the row is not routed to natedev, or a remote start is pending for it.
-4. `gpu`: the row waits for a GPU test slot, or waits behind a row that waits only for that slot (List 5996).
+4. `gpu`: the row waits for a GPU test slot, or waits behind a row that waits for that slot (List 5996).
 5. `folder`: the row waits for a busy Cargo folder.
 6. `memory`: any other held local row.
 
@@ -2232,8 +2237,9 @@ A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
 A run that waits for its repository limit holds back no step of another repository.
 This also applies when the run does not fit in memory or waits for a GPU test slot, and to each step of its repository behind it.
-A step that has its run place and waits only for a GPU test slot also holds back only the later steps of its repository.
-A step that waits for memory holds back all later steps.
+A step that has its run place and waits for a GPU test slot also holds back only the later steps of its repository.
+This also applies when the step does not fit in memory.
+A step that waits for memory while a GPU test slot is free, or that needs no slot, holds back all later steps.
 The service saves the resolved slot owner with each local grant.
 The service uses this owner after a child exits and restores the owner watches after restart.
 If an older grant has no saved owner, a local Verify grant for the same repository prevents remote release.
@@ -3139,6 +3145,10 @@ The reader applies no reservation policy.
 A reading does not find the build run or the account of each process.
 The pass finds them for the owners it checks, from the same process table.
 One pass reads the build target list once, through `target_config.command_configuration()`.
+It resolves each settings path, source folder and AWS gate path once.
+It reads the claims of each Mac target at most once, only when a waiting run can start there.
+`SampleReader` keeps the progress and memory samples of a run until their file has a new inode, change time or size.
+`ProfileHistory` lists the profile folders again only when the change time of their root folder changed.
 The loop combines the latest reading with its current reservations and waiters.
 A reading can be one pass cadence old.
 The reader uses `waiting_pass_seconds` while steps wait and `running_pass_seconds` otherwise.
@@ -3294,9 +3304,10 @@ The first two minutes use the same formula. Use and kept bytes never count the n
 The service selects the first eligible step in the queue order after moves.
 The walk reads the steps in that order. Each step that starts reduces the room for the later steps.
 A step that waits for memory holds back all later local steps, also a later step that fits in the room.
-Two cases differ:
+Three cases differ:
 
 - The step of a process that holds a live Hana GPU claim does not wait in this line (List 1142).
+- A step that also waits for a GPU test slot holds back only the later steps of its repository (List 5996).
 - A step whose queue client stopped keeps its place but holds back no later step (List 1188).
 
 Pressure or unreadable pressure holds new starts and extra memory only while it lasts.
