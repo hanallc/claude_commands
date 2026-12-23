@@ -39,7 +39,7 @@ from scripts.lib import conf, file_lock, models_registry, nix_env, operation_dea
 from scripts.lib.berth_bound import BOUND_PHASE_ENVIRONMENT
 from scripts.lib.transcripts import open_transcript, uncompressed_path
 from scripts.whoami import note_file, quota_state
-from scripts.production import development_roles, hold_registry, session_staff, staff, worker_admission
+from scripts.production import hold_registry, session_staff, staff, worker_admission
 from scripts.production.development_roles import base_kind, is_test_kind
 from scripts.production.production_doc import EnrolledPaths, ProductionPathsError, resolve_production_paths
 from scripts.production.staff import serving_merge_unit
@@ -1089,7 +1089,7 @@ def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnap
 def worker_run(member: staff.StaffRow, *,
                record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
                read: Callable[[Path], dict[str, object]] | None = None,
-               scanned: dict[str, list[str]] | None = None) -> Path:
+               scanned: dict[str, list[str]] | None = None, quiet: bool = False) -> Path:
     """Find dispatches by fixed worker id within the current parent's runs."""
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
     current = record.by_id(member.id)
@@ -1101,9 +1101,10 @@ def worker_run(member: staff.StaffRow, *,
         return unit_runs.staff_run_folder(member.id)
     if scanned is None:
         scanned = parent_run_index(record)
+    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned,
+                          read=read or unit_runs.read_run_fields, quiet=quiet)
     if read is None:
         read = cache(run_state)
-    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
     runs = _parent_runs(parent, held, read=read)
     if base_kind(member.kind) != "worker":
         return runs.default_run
@@ -1182,10 +1183,11 @@ def worker_passes(run: Path, record: staff.StaffSnapshot, *,
 
 
 def worker_pass(row: staff.StaffRow, run: Path, *,
-                record: staff.StaffSnapshot | None = None) -> dict[str, object]:
+                record: staff.StaffSnapshot | None = None,
+                read: Callable[[Path], dict[str, object]] = run_state) -> dict[str, object]:
     """Select the fixed participant after checking its current staff parent."""
     record = staff.local_snapshot() if record is None else record
-    return _pass_in(row, _run_state(run), record)
+    return _pass_in(row, _run_state(run, read), record)
 
 
 def _pass_in(row: staff.StaffRow, fields: dict[str, object], record: staff.StaffSnapshot) -> dict[str, object]:
@@ -1942,8 +1944,7 @@ def _configured_worker_profile(row: staff.StaffRow | None,
                                               member_launch.Effort(settings.effort))
     if row is not None:
         group = "workers" if settings.kind == "codex" else "showrunners"
-        test_pin = development_roles.is_test_kind(row.kind)
-        pin = moves.member_pin(row.id, group, test_pin=test_pin)
+        pin = moves.member_pin(row.id, group, test_member=is_test_kind(row.kind))
         if isinstance(pin, note_file.NumberedAccountLabel):
             return member_launch.ConfiguredLaunch(pin, member_launch.ModelId(settings.model),
                                                   member_launch.Effort(settings.effort))

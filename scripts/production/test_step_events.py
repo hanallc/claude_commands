@@ -9,7 +9,7 @@ from scripts.production.list_records import (
     EtaStatus, ItemChange, ItemState, ItemType, ListItem, NoItemType, NoStep, NoTimestamp,
     RequestedBy, StepStarted, WorkStep, shown_step,
 )
-from scripts.production.step_events import begin_again, first_step, record, return_step, working_count
+from scripts.production.step_events import begin_again, first_step, record, return_step, transition, working_count
 
 OWNER = staff.StaffId("00000000-0000-4000-8000-000000000001")
 START = datetime(2026, 12, 22, 2, tzinfo=UTC)
@@ -40,6 +40,14 @@ class StepEventTests(unittest.TestCase):
         ):
             with self.subTest(kind=kind):
                 self.assertIs(first_step(kind), expected)
+
+        with self.subTest(kind="keyless Question with a Bug report"):
+            question = replace(WORKING, item_type=NoItemType.ABSENT,
+                               report=list_records.ListReport(list_records.ReportKind.BUG, "key", "Bug"),
+                               keyless_question_kind=list_records.QuestionItemKind.TO_NATE)
+            before = replace(question, state=ItemState.NEW)
+            saved = transition(before, question, FIRST, "morty")
+            self.assertIs(shown_step(saved), NoStep.ABSENT)
 
     def test_return_step(self) -> None:
         for kind, current, found_kind, expected in (
