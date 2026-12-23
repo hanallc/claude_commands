@@ -317,7 +317,7 @@ The route validates source identity, attempt, modules, host, verdict, and final 
 It imports the explicit `gate_run` record once into the one AWS place, `aws`.
 The record keeps the box host name in `host`.
 The history counts an older file of cloud gate runs under a box name as `aws` too.
-Git's `cloud-gates/<attempt>` directory retains each request, bundle or pack, launch, result, log, and import marker.
+See `builds-aws-target.md` for the files that the caller keeps in `cloud-gates/<attempt>` after import.
 The AWS state folder retains `cloud-gate-launches.jsonl`.
 Each launch call records its time, attempt, instance type, vCPUs, zone, result, error code, and reason.
 The `cost_ledger_locks` field records each measured lock acquisition with `step`, `wait_s`, and `hold_s`.

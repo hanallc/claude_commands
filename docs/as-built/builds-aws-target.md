@@ -697,6 +697,10 @@ Queue recovery makes no AWS call.
 A booking without a saved launch request can close while the journal lock excludes workers.
 A request has one current AWS dispatch across worktrees.
 A second caller waits in its own process and uses the current caller's verified result.
+The claim file stores the absolute path to the result in the build log store.
+If the import fails or keeps no result, the claim file stores the full verdict.
+After the build log store keeps the result, the caller removes `source.bundle`, `guest.py` and `module_seconds.json` from its own run.
+Recovery and `--import-saved` keep these files.
 The caller waits at `result_poll_s` intervals for up to the gate request lifetime.
 It releases the request lock and waits outside the checkout controller lock.
 `cloud_gate_run.py --check-request JOURNAL CLAIM_ID` checks the holder identity and result in the saved dispatch.
