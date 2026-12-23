@@ -5438,6 +5438,9 @@ When the item or question changes, the server keeps the words and the button nam
 The message uses the request ID. It goes to the producer and leaves the item state and the current ask unchanged.
 The server keeps one note per request in `<root>/.review-link-unapplied/`. The item shows the newest note.
 The page gets its reply when the item has the words. An unconfirmed producer message goes again and does not delay a later save of the item.
+The server start puts each pending producer message into the same retry worker, so the message needs no second restart.
+When the Review record is gone, the message keeps the key of its first send. Without a first send, the server saves a delivery record that the start can repeat.
+Only a confirmed message or a message that the sender keeps durably is complete. An unknown result stays pending.
 The next answer to the changed ask removes its note. The words stay in the item.
 A `producer-assignment`, `owner-assignment`, `scheduled-assignment` or `start-assignment` message stays in the item until its delivery.
 The List shows no log entry for it. The server start sends it again with its own words.
