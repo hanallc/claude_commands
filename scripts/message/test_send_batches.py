@@ -71,6 +71,12 @@ class ScheduledSends:
     owner_send_fails: bool = False
 
 
+def required_notice_time(entry: send.QueuedMessage) -> float:
+    if "kept_notice_at" not in entry:
+        raise KeyError("kept_notice_at")
+    return entry["kept_notice_at"]
+
+
 class SendTests(SendFixture):
     def test_decision_refuses_missing_invalid_and_closed_questions_before_delivery(self) -> None:
         invalid = self.root / "ordinary.md"
@@ -2751,7 +2757,7 @@ class SendTests(SendFixture):
         send.deliver_kept(worker)
         removed = self.staff_rows.pop(worker)
         source, = send.read_queue(send.queue_path("staff:worker"))
-        at = datetime.fromtimestamp(source["kept_notice_at"] + 1, timezone.utc)
+        at = datetime.fromtimestamp(required_notice_time(source) + 1, timezone.utc)
         with mock.patch.object(send, "now", return_value=at):
             with mock.patch.object(send, "enqueue", side_effect=OSError("disk full")):
                 self.assertIsNotNone(send.next_kept_notice(send.restore_kept_notices()))
@@ -2786,7 +2792,7 @@ class SendTests(SendFixture):
             send.release_kept(worker.id, retries)
         row, = send.read_queue(send.queue_path("staff:director"))
         with self.subTest(case="deadline"):
-            deadline = datetime.fromtimestamp(row["kept_notice_at"], timezone.utc)
+            deadline = datetime.fromtimestamp(required_notice_time(row), timezone.utc)
             with mock.patch.object(send, "now", return_value=deadline - timedelta(seconds=1)) as clock:
                 _ = send.check_kept_notices(self.staff_rows["director"])
                 self.assertFalse(send.pending("staff:owner"))
@@ -2890,7 +2896,7 @@ class SendTests(SendFixture):
         source = send.queue_path("staff:recipient")
         row, = send.read_queue(source)
         retries: dict[staff.StaffId, float] = {}
-        with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(row["kept_notice_at"], timezone.utc)) as clock:
+        with mock.patch.object(send, "now", return_value=datetime.fromtimestamp(required_notice_time(row), timezone.utc)) as clock:
             with (mock.patch.object(send, "_send", self.busy_director),
                   mock.patch.object(review_hold, "request_kept_delivery", return_value=True)):
                 send.deliver_kept(worker.id)
@@ -2928,6 +2934,7 @@ class SendTests(SendFixture):
             send.deliver_kept(director)
         self.assertTrue(any(message.text in copy.text for copy in self.relayed))
 
+        assert "recipient_session" in row
         row["initial_receipt"] = send.relay_body_receipt(message, row["recipient_session"], send.now().isoformat())
         send._rewrite_queue(path, [send._new_queue_row(row)])
         start = current
@@ -3126,7 +3133,7 @@ class SendTests(SendFixture):
             send.queue_run_result(worker.id, body[-1], body)
         source = send.queue_path(send.staff_queue_key(worker.id))
         target = send.queue_path(send.staff_queue_key(director.id))
-        expiry = max(row["kept_notice_at"] for row in send.read_queue(source))
+        expiry = max(required_notice_time(row) for row in send.read_queue(source))
 
         def wake(identity: staff.StaffId) -> bool:
             review_hold.mark_kept(identity)
@@ -3265,7 +3272,7 @@ class SendTests(SendFixture):
                         self.assertEqual(send.send(remote).outcome, "retry")
                 send.restore_kept_notices()
                 row, = send.read_queue(send.queue_path(address))
-                with (mock.patch.object(send, "now", return_value=datetime.fromtimestamp(row["kept_notice_at"] + 1, timezone.utc)),
+                with (mock.patch.object(send, "now", return_value=datetime.fromtimestamp(required_notice_time(row) + 1, timezone.utc)),
                       mock.patch.object(send, "queued_reader", return_value="")):
                     send.check_kept_notices(self.staff_rows["director"])
                 duty = send.pending("staff:owner")
@@ -3441,6 +3448,7 @@ class SendTests(SendFixture):
                     expected = send.relay_body_receipt(original, "director", at.isoformat())
 
                     def scan(receipt: send.RelayTranscriptReceipt) -> bool:
+                        assert "body_sha256" in receipt and "body_sha256" in expected
                         self.assertEqual(receipt["body_sha256"], expected["body_sha256"])
                         return received
 
