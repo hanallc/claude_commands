@@ -12536,7 +12536,7 @@ class MailboxRetrySchedule:
     notice_at: float = math.inf
     earliest_deferred: float = math.inf
     due: set[str] = field(default_factory=set)
-    ordinary_ids: set[str] = field(default_factory=set)
+    retained: bool = False
     started: bool = False
     ordinary: bool = False
 
@@ -12565,6 +12565,13 @@ class MailboxRetrySchedule:
                 return False
         else:
             deadline = 0.0 if self.ready else self.ordinary_at
+            row_id = entry.get("kept_id", "")
+            missed = saved.get("retry:" + row_id)
+            if missed and row_id not in self.due:
+                with suppress(ValueError):
+                    earlier = float(missed)
+                    if math.isfinite(earlier):
+                        deadline = min(deadline, earlier)
         if deadline <= self.at:
             return False
         self.earliest_deferred = min(self.earliest_deferred, deadline)
@@ -12671,18 +12678,21 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
         entries.sort(key=turn_order)
         if schedule:
             if not schedule.started:
-                if any(map(result_message, entries)):
+                # A result can leave the mailbox before the missed ordinary turns.
+                if schedule.result_at < math.inf or any("retry:" + item["kept_id"] in saved for item in entries):
                     schedule.due.update(item["kept_id"] for item in entries)
-                    schedule.ordinary_ids.update(item["kept_id"] for item in entries if not result_message(item))
                 schedule.started = True
             else:
                 # Each due row has one turn in a mixed mailbox.
+                schedule.retained = False
                 for item in entries:
                     if item["kept_id"] not in schedule.due:
+                        schedule.retained = True
                         for key in (item["kept_id"], "retry:" + item["kept_id"]):
                             if key in saved:
                                 other_claims[key] = saved[key]
                 entries = [item for item in entries if item["kept_id"] in schedule.due]
+        candidates = entries
         if len(entries) > 1:
             def group(entry: QueuedMessage) -> tuple[int, str]:
                 key = kept_attempt_key(entry)
@@ -12726,6 +12736,11 @@ def claim_kept(member: KeptMember, *, delivery: ExitStack | None = None) -> tupl
             for item in sent:
                 log_kept_locked(item, "delivered", "recovered receipt")
         claim = {item["kept_id"]: receipt for item in entries if "kept_id" in item}
+        if schedule and schedule.due:
+            # Save missed turns with the selected group. A selected row drops its old retry key.
+            for item in candidates:
+                if item["kept_id"] not in claim and not result_message(item):
+                    other_claims["retry:" + item["kept_id"]] = str(schedule.at + 1)
         claim.update(other_claims)
         for item in sent:
             _ = claim.pop("turn:" + item["kept_id"], None)
@@ -15650,6 +15665,15 @@ def release_kept(identity: staff.StaffId, retries: dict[staff.StaffId, float] | 
         release_kept_mailbox(identity, retries, ready=ready)
 
 
+def mailbox_wake(owner: str, at: float, ordinary_at: float) -> float:
+    # Discard the unlocked observations if a row needs a claim.
+    probe = MailboxRetrySchedule(owner, at, ready=False, ordinary_at=ordinary_at)
+    try:
+        return probe.recover(check_turns=True)
+    except review_hold.BATCH_READ_ERRORS:
+        return at
+
+
 def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, float] | None, *, ready: bool) -> None:
     at = now().timestamp()
     first_delay = 60.0
@@ -15689,12 +15713,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
             finished = transfer_parked_peer(identity)
         else:
             if not ready:
-                # Discard the unlocked observations if a row needs a claim.
-                probe = MailboxRetrySchedule(owner, at, ready, schedule.ordinary_at)
-                try:
-                    wake = probe.recover(check_turns=True)
-                except review_hold.BATCH_READ_ERRORS:
-                    wake = at
+                wake = mailbox_wake(owner, at, schedule.ordinary_at)
                 if at < wake < math.inf:
                     if retries is not None:
                         retries[identity] = wake
@@ -15719,7 +15738,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
                 finished = False
             else:
                 finished = not delivery and not review_hold.kept_marker(identity).exists()
-            if schedule.due or schedule.earliest_deferred < math.inf:
+            if schedule.retained or schedule.due or schedule.earliest_deferred < math.inf:
                 review_hold.mark_kept(identity)
                 finished = False
             if not finished and not schedule.started:
@@ -15742,10 +15761,7 @@ def release_kept_mailbox(identity: staff.StaffId, retries: dict[staff.StaffId, f
         report_release_error(identity, f"kept release: {identity}: {error}")
     if retries is not None:
         # Keep the two numbers on disk for main. Each result stores its own deadline in the claim.
-        if not schedule.due.isdisjoint(schedule.ordinary_ids):
-            # The release ended before an ordinary turn. Keep its delay for the next attempt.
-            schedule.ordinary_at = at + 1
-        elif not schedule.ordinary and schedule.result_at < math.inf:
+        if not schedule.ordinary and schedule.result_at < math.inf:
             schedule.ordinary_at, schedule.delay = schedule.result_at, 0.0
         elif ready or schedule.ordinary_at <= at:
             schedule.delay = min(schedule.delay * 2 or first_delay, 240.0, conf.read("send").number("session_batch_minutes") * 60)
@@ -16717,7 +16733,7 @@ def check_reply_timers() -> None:
         for marker in (STATE / folder).glob("*.jsonl"):
             path = STATE / "queue" / marker.name if folder == "socket-reply-queues" else marker
             try:
-                rows = _read_queue_rows(path)
+                rows = _read_queue_rows(path, claims_needed=False)
             except (OSError, ValueError):
                 continue
             for row in rows:
@@ -16732,11 +16748,14 @@ def check_reply_timers() -> None:
                         continue
                     identity = staff.StaffId(owner.removeprefix(STAFF_PREFIX))
                 else:
+                    owner = ""
                     identity = staff.StaffId(RELAY_REPLY_PREFIX + path.stem)
                 try:
                     start = datetime.fromisoformat(entry["time"])
                     retry = review_hold.kept_marker(identity).with_suffix(".retry")
                     deadline = float(retry.read_text().split()[0]) if retry.exists() else start.timestamp() + 60
+                    if owner:
+                        deadline = mailbox_wake(owner, at.timestamp(), deadline)
                     if (at < start + timedelta(minutes=15) and deadline > at.timestamp()
                             and review_hold.kept_timer_active(identity, deadline)):
                         continue

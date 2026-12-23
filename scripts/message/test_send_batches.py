@@ -3085,6 +3085,12 @@ class SendTests(SendFixture):
             with self.subTest(case="turn", address=address):
                 self.assertIn("Detached run: B", attempts)
 
+        turns: list[str] = []
+        deadline = send.worker_lifecycle.effective_deadline
+
+        def cutoff_deadline(limit: float = float("inf")) -> float:
+            return 0.0 if turns else deadline(limit)
+
         with self.subTest(case="release time ends after the result"):
             self.session("cutoff", "cutoff")
             cutoff = self.staff_rows["cutoff"].id
@@ -3092,12 +3098,7 @@ class SendTests(SendFixture):
             send.queue_run_result(cutoff, "first", "Detached run: first")
             send.enqueue(send.Message(owner, "fixture", "Report", "Next", "next"), "busy", at,
                          recipient=send.StableRecipient(owner), kept_after_busy=True)
-            turns: list[str] = []
             next_turn: dict[staff.StaffId, float] = {}
-            deadline = send.worker_lifecycle.effective_deadline
-
-            def cutoff_deadline(limit: float = float("inf")) -> float:
-                return 0.0 if turns else deadline(limit)
 
             def fail_first(entry: send.QueuedMessage, receipt: str) -> send.Result:
                 turns.append(entry["text"])
@@ -3112,6 +3113,37 @@ class SendTests(SendFixture):
                     clock.return_value = at + timedelta(seconds=elapsed)
                     send.release_kept(cutoff, {})
                     self.assertEqual(turns.count("Next"), 1 if elapsed == 1 else 2)
+
+        with self.subTest(case="one ordinary group per release"):
+            self.session("split", "split")
+            split = self.staff_rows["split"].id
+            owner = send.staff_queue_key(split)
+            send.queue_run_result(split, "split", "Detached run: split")
+            for name in ("Left", "Right"):
+                send.enqueue(send.Message(owner, "fixture", "Report", name, name, socket_reply=True), "busy", at,
+                             recipient=send.StableRecipient(owner), kept_after_busy=True)
+            times_by_row: dict[str, list[int]] = {"Left": [], "Right": [], "Detached run: split": []}
+
+            def fail_group(entry: send.QueuedMessage, receipt: str) -> send.Result:
+                name = entry["text"]
+                times_by_row[name].append(int((send.now() - at).total_seconds()))
+                if name in ("Left", "Right"):
+                    turns.append(name)
+                return send.Result("retry", "offline")
+
+            with (mock.patch.object(send, "now", return_value=at) as clock,
+                  mock.patch.object(send, "send_kept", fail_group),
+                  mock.patch.object(send.worker_lifecycle, "effective_deadline", cutoff_deadline)):
+                # At 60 seconds both ordinary turns precede the source. Each takes the remaining time.
+                for elapsed in (0, 1, 2, 30, 60, 61, 62, 90, 92, 120, 121, 122, 152, 180, 181, 182):
+                    turns.clear()
+                    clock.return_value = at + timedelta(seconds=elapsed)
+                    wake: dict[staff.StaffId, float] = {}
+                    send.release_kept(split, wake)
+                    if elapsed in (0, 60, 61, 180):
+                        self.assertEqual(wake[split], at.timestamp() + elapsed + 1)
+            self.assertEqual(times_by_row, {"Left": [0, 60, 180], "Right": [1, 61, 181],
+                                            "Detached run: split": [0, 30, 62, 92, 122, 152, 182]})
 
         for address, interval in (("staff:recipient", 30), ("peer:" + "a" * 32, 60)):
             with self.subTest(mailbox=address):
@@ -3303,6 +3335,31 @@ class SendTests(SendFixture):
             send.deliver_kept(director)
         send.deliver_kept(director)
         self.assertTrue(any("Detached run: later" in copy.text for copy in self.relayed))
+
+        for fails in (True, False):
+            with self.subTest(case="turn end after result delivery", fails=fails):
+                name = "retry" if fails else "complete"
+                self.session(name, name)
+                member = self.staff_rows[name]
+                owner = send.staff_queue_key(member.id)
+                send.enqueue(send.Message(owner, "fixture", "Report", name, name), "busy", send.now(),
+                             recipient=send.StableRecipient(owner), kept_after_busy=True)
+                send.queue_run_result(member.id, name, "Detached run: " + name)
+                original = send.send_kept
+
+                def deliver(entry: send.QueuedMessage, receipt: str) -> send.Result:
+                    if fails and entry["text"] == name:
+                        return send.Result("retry", "offline")
+                    return original(entry, receipt)
+
+                with mock.patch.object(send, "send_kept", deliver):
+                    send.release_kept(member.id, {})
+                self.assertIn("Detached run: " + name, [copy.text for copy in self.relayed])
+                self.assertEqual(review_hold.kept_marker(member.id).exists(), fails)
+                with (mock.patch.object(staff, "local_by_current_session", return_value=member),
+                      mock.patch.object(review_hold, "start_kept_delivery") as wake):
+                    review_hold.wake_kept_at_turn_end("session:" + name)
+                self.assertEqual(wake.call_args_list, [mock.call(member.id)] if fails else [])
 
         with self.subTest(case="timer after a lost wake"):
             at = send.now()
