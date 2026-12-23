@@ -81,7 +81,8 @@ _ENTRY_MODULES: Final = frozenset({
     "scripts.accounts.accounts", "scripts.accounts.claude_login", "scripts.accounts.moves",
     "scripts.accounts.next_moves", "scripts.accounts.refusals", "scripts.accounts.role_map",
     "scripts.accounts.session_state", "scripts.accounts.status_note", "scripts.accounts.worker_names",
-    "scripts.agents", "scripts.agents.catch_up", "scripts.agents.code_mode", "scripts.agents.codex_trust",
+    "scripts.agents", "scripts.agents.catch_up", "scripts.agents.code_mode", "scripts.agents.codex_status_line",
+    "scripts.agents.codex_trust",
     "scripts.agents.detached_run_process", "scripts.agents.detached_run_record", "scripts.agents.detached_runs",
     "scripts.agents.member_launch",
     "scripts.agents.pane_record", "scripts.agents.remote", "scripts.agents.shutdown_record",
@@ -2596,6 +2597,20 @@ def command_start(args: argparse.Namespace) -> int:
                 print(f"detached_runs: the supervisor accepted Verify, but its PID could not be saved: {error}; see {supervisor_log}",
                       file=sys.stderr)
                 return PINNED_SUPERVISOR_PID_WRITE_FAILED
+        if isinstance(target, DirectorCaller):
+            from scripts.lib import build_steps
+
+            try:
+                argv = command[_command_program_index(command):]
+                tail = _scope_command_tail(argv) or argv
+                if build_steps.runs_tests(tail):
+                    from scripts.direct import item_steps
+
+                    phase = str(getattr(args, "phase_id", "") or environment.get("UNIT_PHASE_ID", ""))
+                    item_steps.gate_started(Path(session_dir), tail, phase, run_id, record["started_at"], name,
+                                            item=item.item if item is not None else "")
+            except (Exception, SystemExit) as error:
+                print(f"detached_runs: {run_id}: {' '.join(str(error).splitlines())}", file=sys.stderr)
         destination = ("the result goes directly to the director" if record.get("after_stop")
                        else "its result arrives as your next message")
         print(f"run {run_id} started detached for {name} (pid {supervisor.pid}, log {log_path}); {destination}", flush=True)
@@ -3474,6 +3489,7 @@ def main(argv: list[str] | None = None) -> int:
     start = verbs.add_parser("start", help="run a command detached and deliver its result when it finishes")
     _ = start.add_argument("--session-dir", default="")
     _ = start.add_argument("--to", default="")
+    _ = start.add_argument("--phase-id", default="")
     _ = start.add_argument("--director-dir", default="", help="the run folder whose director hears results")
     _ = start.add_argument("--label", default="")
     _ = start.add_argument("--kind", type=DetachedRunKind, choices=list(DetachedRunKind), default=DetachedRunKind.DETECT)

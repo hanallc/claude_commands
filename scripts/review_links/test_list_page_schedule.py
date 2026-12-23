@@ -2234,9 +2234,11 @@ window.fetch=(url,options)=>{
         with patch.object(change_page, "send_to_staff", return_value=None) as send:
             list_page.recover_pending(self.root / "reviews")
             list_page.recover_pending(self.root / "reviews")
-        send.assert_not_called()
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0], DWIGHT.id)
         saved = list_records.load(MORTY.id, item.id)
-        self.assertEqual(the_list.feedback_requests(saved)[fields["request"]], feedback)
+        notice = the_list.feedback_requests(saved)[fields["request"]]
+        self.assertEqual((notice.state, notice.failed_recipients), ("sent", ()))
 
     def test_unassigned_studio_notice_alerts_the_saved_recipients_team(self) -> None:
         item = self.add("Read the unassigned item", owner=list_records.UnassignedOwner.NATE)

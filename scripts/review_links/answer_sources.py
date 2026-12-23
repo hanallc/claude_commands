@@ -19,9 +19,9 @@ from zoneinfo import ZoneInfo
 
 from scripts.list_stop.admission import admitted
 from scripts.production import list_destination
-from scripts.production import list_records
+from scripts.production import list_records, list_settings
 from scripts.lib.user_zone import user_zone
-from scripts.production import change_routing, delivery_state, investigation, list_exchange, proposal_issue, record_store, staff, the_list, update_registration
+from scripts.production import change_routing, delivery_state, investigation, list_exchange, new_records, proposal_issue, record_store, staff, the_list, update_registration
 from scripts.production.list_exchange import (
     AnswerRead as AnswerRead, Direction as Direction, ExchangeAnswer as ExchangeAnswer, Nate as Nate,
     QuestionWithoutAnswer as QuestionWithoutAnswer, RecordedAnswerer as RecordedAnswerer, Source as Source,
@@ -416,7 +416,9 @@ class ExchangeVerifier:
         self.report = (source.source.record if not native and isinstance(source.source, review_items.InvestigationSource)
                        else None)
         self.legacy_bug = (self.report is not None and self.report.kind is investigation.InvestigationKind.BUG
-                           and not self.report.belongs_on_list)
+                           and (not self.report.belongs_on_list or (
+                               self.report.id.startswith("I") and self.report.purpose is investigation.InvestigationPurpose.INVESTIGATE
+                               and list_settings.is_moved(list_settings.Family.INVESTIGATIONS))))
         native_pairs = source.item.get("followups", []) if native else []
         self.prompts = _question_prompts(log)
         self.windows = _reply_windows(log, self.prompts)
@@ -1036,8 +1038,9 @@ class ExchangeVerifier:
         slot = self.slot
         history = self.history
         read_times = tuple(_read_times(log))
-        acknowledged = item.state is review_items.ReviewState.DONE
         record = self.report
+        acknowledged = item.state is review_items.ReviewState.DONE and not (
+            record is not None and record.answered_on_item and not record.read)
         if record is not None and record.read:
             read_times += (review_items.moment(record.read, zone),)
         legacy_bug = self.legacy_bug
@@ -1462,9 +1465,24 @@ def _reload_review(root: Path, item: review_items.ReviewItem, members: staff.Sta
         current = review_items.read_current(root, item, members, include_filed=True)
     except review_items.ReviewRecordMissing:
         return ()
-    links = _list_review_links(_strict_list_entries())
+    links = _list_review_links(list_records.scan_list_records(naming=_review_naming(current)))
     return _review_item_exchanges(current, links, zone, members, the_list.exchange_history(_review_source_key(current)),
                                   filing=filing)
+
+
+def _review_naming(item: review_items.ReviewItem) -> tuple[str, ...]:
+    """Name the source keys that can link this Review item to a List row."""
+    keys = [item.key, _review_source_key(item)]
+    source = item.source
+    if isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+        keys.append(review_items.question_record_key(source.record))
+        submission = review_submissions.native_origin(source.record)
+        if isinstance(submission, new_item_dialog.ReviewSubmission):
+            folder = review_submissions._request_folder(submission.request_id)  # pyright: ignore[reportPrivateUsage]
+            if (folder / "moved.json").exists():
+                # The first row of a moved question can name its old file.
+                return ()
+    return the_list.exchange_naming(*keys)
 
 
 def _review_source_key(item: review_items.ReviewItem, sources: list[Path] | None = None) -> str:
@@ -2232,6 +2250,23 @@ def saved_conversation_item(record: update_registration.QuestionRecord, sources:
     return None
 
 
+def filed_question_row(record: update_registration.QuestionRecord) -> list_records.ScannedListRow | None:
+    """Read the List row that holds this question."""
+    if update_registration.list_question_path(record.path):
+        if record.path.parent.name == "unallocated-list":
+            return None
+        destination = list_destination.ListDestination(staff.StaffId(record.path.parent.parent.name), int(record.path.stem[1:]))
+    else:
+        reservation = the_list.exchange_reservation(_native_question_origin(record).source_key)
+        if not isinstance(reservation, the_list.ExchangeDestination):
+            return None
+        destination = reservation.destination
+    try:
+        return list_records.ScannedListRow(destination.keeper, list_records.load(destination.keeper, f"L{destination.number}"))
+    except FileNotFoundError:
+        return None
+
+
 def saved_question_conversation(record: update_registration.QuestionRecord, sources: list[Path] | None
                                 ) -> list_exchange.Conversation | None:
     row = saved_conversation_item(record, sources)
@@ -2718,6 +2753,11 @@ def _moved_report(item: review_items.ReviewItem, candidates: Iterable[the_list.R
                 return shown
         return absent
 
+    if new_records.list_path(review_items.source_path(item)) or (
+            isinstance(source, review_items.ProposalSource) and source.record.value("record_key")):
+        # A moved record is its List item. Its history has no move event.
+        return next((entry.destination for entry in candidates
+                     if any(report.evidence_key == item.key for report in list_records.item_reports(entry.item))), absent)
     marker = next((event.words for event in reversed(item.log) if review_items.list_move_event(event)), "")
     ledger_proposal = isinstance(source, review_items.ProposalLedgerSource)
     if not marker and not ledger_proposal:
@@ -3033,7 +3073,8 @@ def migrate(inventory: ExchangeInventory, members: staff.StaffSnapshot, *, apply
                     if origin is list_records.NoQuestionItem.ORDINARY and not list_records.item_reports(item):
                         origin = _resolved_question_origin(destination, links, inventory.question_records,
                                                            list_records.native_question_origins(item.filed_exchanges))
-                    if the_list.project_question_migration(item, submission_question=origin) != item:
+                    model = list_settings.read_model(list_records.folder(entry.keeper))
+                    if the_list.project_question_migration(item, model=model, submission_question=origin) != item:
                         try:
                             the_list.migrate_question_item(entry.keeper, item.id, origin)
                         except (OSError, ValueError) as error:

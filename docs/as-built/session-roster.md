@@ -9,6 +9,8 @@ It includes showrunners, unit directors, workers and freestanding sessions.
 It finds the user's Codex sessions in Herdr panes and account daemons.
 `scripts/message/roster.py` only lists. `send.py` selects identity from staff and checks transport through the roster. It reaches a staff member on either machine. `broadcast.py` selects roles, a production's unit directors, or a unit's workers on both machines. Each kind of session lists its own kind natively where it can and uses the roster for the rest; the instruction texts say which tool to use. Every message to the user passes one gate, `scripts/notify/pushover.py`, which refuses a message that neither states the user's action (`--action`) nor says none is needed (`--no-action`). A headless reviewer then checks each push for clarity before it is posted (`docs/as-built/message-clarity.md`). Shutdown tests run under a guard that fails a test, instead of sending, when it reaches a real send.
 
+Outside tests, `session_send.send_argv` defaults to `~/.claude/scripts/message/send.py` when available. Tests and hosts without that file use the checkout sender.
+
 ### Data flow
 
 ```
@@ -396,9 +398,11 @@ It keeps the sender stamp, shown sender, message order and newest keyed copy.
 
 `scripts/hooks/codex-queue-drain.py` calls the same reader for Codex `SessionStart` and every `PostToolUse` event.
 The adapter uses the payload's `session_id`, so an inherited parent thread id cannot select the parent's queue.
-It prints `hookSpecificOutput.additionalContext` and flushes stdout while it holds the queue lock.
-It removes the selected rows only after that flush succeeds. A write or flush error leaves the rows for a retry.
-An unreadable queue stays in place. This rule also applies to Claude `pending`.
+The reader releases the queue and pause locks before the hook prints `hookSpecificOutput.additionalContext` and flushes stdout.
+After a successful flush, the reader takes the queue lock again and confirms each director result.
+It removes the delivered copies and preserves new arrivals and unread worker results.
+A write or flush error leaves the rows for a retry. An unreadable queue stays in place.
+Claude `pending` uses the same rules. A direct Python call without output confirms the results before it returns the text.
 Concurrent hook calls consume the selected rows once. An empty queue produces no hook output.
 A process exit after the flush and before removal can cause repeated output on retry.
 
@@ -820,8 +824,12 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   If the daemon reloads a thread from history, Codex schedules `SessionStart` for the next turn.
   The first eligible hook or the next scheduled delivery retry gives the conversation its saved messages.
   A retry also handles a message that Send saves after the hook or that another delivery holds during the hook.
-  The usual retry intervals are 60 seconds, 120 seconds and then 240 seconds.
-  Each interval also has a limit of `session_batch_minutes` minutes.
+  Send retries ordinary messages after 60 seconds, then 120 seconds, then every 240 seconds.
+  Send schedules each detached result retry within 60 seconds of the previous start.
+  Send retries the source within 30 seconds or `director_batch_retry_seconds`, whichever is shorter.
+  A result retry does not advance the ordinary retry schedule.
+  Send submits a prompt immediately to a worker with status `WORKING`. The prompt does not interrupt the turn.
+  The ordinary intervals also have a limit of `session_batch_minutes` minutes.
   Send issues a late notice after 15 minutes by default.
   A group retries every 30 seconds by default.
   If Send cannot save a sender notice after acceptance, it retries only the notice.

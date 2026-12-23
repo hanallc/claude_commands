@@ -186,7 +186,7 @@ class ConsoleTests(unittest.TestCase):
             payload = console.for_you_payload(delivery_status=change_page.DeliveryStatus(self.root / "reviews"))
         self.assertTrue(payload["available"])
         assert payload["available"] is True
-        self.assertEqual((payload["count"], [row["key"] for row in payload["entries"]]), (1, ["rebuild/natedev"]))
+        self.assertEqual(payload["count"], 1)
         self.assertEqual(payload.get("partial", False), not saved_mac_path)
         studio = console.ConsolePage("studio", "Studio", "clapperboard", "The Studio", console.AvailablePage("/page"))
         source = console.render((studio,), console.UnavailablePage())
@@ -1379,9 +1379,9 @@ class ForYouNotifierTests(unittest.TestCase):
     def action(key: str = "action/fixture", status: Literal["open", "done", "withdrawn", "unknown"] = "open") -> for_you.ForYouRow:
         return for_you.ForYouRow(key, "action", "Restore GitHub access", "github-warmup", "natedev",
                                  "/fixture", "sdlc", "Login needs your browser.", "Release check", "",
-                                 status, "manual", "")
+                                 status, "manual")
 
-    def test_notifier_counts_each_open_row_and_limits_the_panel_to_two_entries(self) -> None:
+    def test_notifier_counts_each_open_row_without_a_preview(self) -> None:
         rows = (self.action(), replace(self.action("rebuild/mac"), kind="rebuild", machine="mac"),
                 self.action("action/third"), replace(self.action("action/done"), status="done"))
         with patch.object(for_you, "read", return_value=for_you.ForYouSnapshot(rows, ())):
@@ -1389,16 +1389,14 @@ class ForYouNotifierTests(unittest.TestCase):
         self.assertTrue(result["available"])
         assert result["available"] is True
         self.assertEqual(result["count"], 3)
-        self.assertEqual(len(result["entries"]), 2)
-        self.assertEqual(result["entries"][1]["machine"], "mac")
-        self.assertEqual([entry["href"] for entry in result["entries"]], [FOR_YOU_QUERY] * 2)
+        self.assertNotIn("entries", result)
 
     def test_zero_and_unavailable_counts_have_distinct_answers(self) -> None:
         for failures, available in (((), True), ((for_you.UnavailableSource("fixture", "Read failed."),), False)):
             with self.subTest(available=available), patch.object(for_you, "read", return_value=for_you.ForYouSnapshot((), failures)):
                 answer = console.for_you_payload(delivery_status=self.delivery_status())
                 self.assertEqual(answer["available"], available)
-                expected: console.ForYouPayload = ({"available": True, "count": 0, "entries": []} if available
+                expected: console.ForYouPayload = ({"available": True, "count": 0} if available
                                                   else {"available": False, "unavailable": ["fixture"]})
                 self.assertEqual(answer, expected)
 
@@ -1434,13 +1432,13 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
  try{
   await flush();
   check(badge(document).hidden,'The first failed read leaves the count hidden.');
-  answer=Response.json({available:true,count:0,entries:[]});
+  answer=Response.json({available:true,count:0});
   dispatchEvent(new Event('focus'));await flush();
   check(badge(document).hidden,'A confirmed zero leaves the count hidden.');
-  answer=Response.json({available:true,count:3,entries:[]});
+  answer=Response.json({available:true,count:3});
   dispatchEvent(new Event('focus'));await flush();
   check(show(document,3),'A complete read shows the count.');
-  answer=Response.json({available:true,count:0,entries:[],stale:true,partial:true});
+  answer=Response.json({available:true,count:0,stale:true,partial:true});
   dispatchEvent(new Event('focus'));await flush();
   check(badge(document).hidden,'The count hides when the current count is zero.');
   const frame=document.createElement('iframe');
@@ -1459,25 +1457,20 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
 
     @unittest.skipUnless(WINDOW_BROWSERS, "A browser is required for the action badge.")
     def test_notifier_keeps_the_newest_complete_count_when_the_server_has_no_count(self) -> None:
-        rebuild: console.ForYouEntry = {
-            "key": "rebuild/natedev", "kind": "rebuild", "title": "Apply the new settings",
-            "command": "rebuild", "machine": "natedev", "requested_by": "watcher",
-            "href": "?page=review&at.review=%2Fconsole%2Freview.html",
-        }
         self.assert_notifier_count_fallback(0, {
-            "available": True, "count": 1, "entries": [rebuild], "stale": True,
+            "available": True, "count": 1, "stale": True,
             "kept_parts": (for_you.ForYouCountPart.REBUILD_COMPARISON,),
         }, "no count", 1)
 
     @unittest.skipUnless(WINDOW_BROWSERS, "A browser is required for the action badge.")
     def test_notifier_restores_the_complete_count_after_a_partial_count_and_transport_failure(self) -> None:
         self.assert_notifier_count_fallback(3, {
-            "available": True, "count": 0, "entries": [], "stale": True, "partial": True,
+            "available": True, "count": 0, "stale": True, "partial": True,
             "kept_parts": (for_you.ForYouCountPart.REBUILD_REQUESTS,),
         }, "transport", 3)
 
     def assert_notifier_count_fallback(
-        self, confirmed: int, interim: console.StaleForYouPayload | console.PartialForYouPayload,
+        self, confirmed: int, interim: console.StudioCount,
         failure: Literal["no count", "transport"], expected: int,
     ) -> None:
         settings = Path(__file__).resolve().parents[2] / "config"
@@ -1487,7 +1480,7 @@ window.fetch=(url,options)=>String(url).includes('for-you.json')
         fixture = json.dumps({"confirmed": confirmed, "interim": interim, "failure": failure, "expected": expected})
         setup = b"<script>const fixture=" + fixture.encode() + br""";
 const nativeFetch=window.fetch.bind(window);
-let answer={available:true,count:fixture.confirmed,entries:[]};
+let answer={available:true,count:fixture.confirmed};
 let finishRead;
 const nextRead=()=>new Promise(resolve=>{finishRead=resolve;});
 const firstRead=nextRead();
@@ -1558,7 +1551,7 @@ window.fetch=async(url,options)=>{
  if(String(url).includes('for-you.json')){reads++;if(mode==='failed') throw Error('Read failed.');
   const unavailable=mode==='unavailable' || mode==='http-unavailable';
   const payload=unavailable ? {available:false}
-   : {available:true,count:mode==='zero'?0:6,entries:[]};
+   : {available:true,count:mode==='zero'?0:6};
   payload.accounts_quota=accountsQuota;
   const status=mode==='http-unavailable' ? 503 : 200;
   const answer={status,ok:status===200,json:async()=>payload};
