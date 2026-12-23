@@ -999,8 +999,7 @@ class BuildCopiesTests(unittest.TestCase):
                     self.assertEqual(send.call_count, expected)
                 if check is not None:
                     assert send.call_args is not None
-                    self.assertEqual(send.call_args.args[0], path)
-                    self.assertEqual(send.call_args.args[2], f"{path}: {reason}")
+                    self.assertEqual(send.call_args.args[0], ((path, f"{path}: {reason}"),))
                 self.assertTrue(path.is_dir())
 
     def test_copies_remove_copy_refuses_another_units_copy(self) -> None:

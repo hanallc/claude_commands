@@ -408,6 +408,7 @@ If that record ends with the start of a known credential, it replaces that part 
 During nextest, it writes each complete stderr record to the log once.
 The parser reads the original output.
 One `cargo nextest run` tests the selection in private folders.
+The tests can use the systemd user session through D-Bus.
 Only the box reads `cargo_test.debug_info` in `cloud_gate.conf`.
 The default `off` sets `CARGO_PROFILE_DEV_DEBUG=0`. Set `on` to keep the project profile.
 
