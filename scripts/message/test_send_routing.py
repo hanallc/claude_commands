@@ -4538,7 +4538,9 @@ class PaneWorkerMessageTests(unittest.TestCase):
         self.assertNotIn(worker.id, send.restore_kept_notices())
         self.assertNotIn(worker.id, retries)
         self.assertFalse(any(cmd[:3] == ("agent", "prompt", pane) for cmd in world.commands))
-        retained = send.pending(send.staff_queue_key(self.fixture.parent.id))
+        # pending() confirms delivery. Inspect the queue before the director accepts the result.
+        director_queue = send.queue_path(send.staff_queue_key(self.fixture.parent.id))
+        retained = "\n".join(row["text"] for row in send.read_queue(director_queue))
         self.assertEqual(retained.count(body), 1)
         rows = [send.as_dict(send.loads(line)) for line in (self.state / "log.jsonl").read_text().splitlines()]
         handoff, = [row for row in rows if row.get("kept_id") == entry.get("kept_id") and row.get("kept_event") == "handoff"]
