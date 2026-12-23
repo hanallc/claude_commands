@@ -304,6 +304,7 @@ class RuleCounts:
     awaiting_merge: int
     held: int
     input_scope: InputScope
+    _complete: bool | None = field(default=None, compare=False, repr=False)
 
     @property
     def total(self) -> int:
@@ -311,6 +312,8 @@ class RuleCounts:
 
     @property
     def complete(self) -> bool:
+        if self._complete is not None:
+            return self._complete
         return self.current == self.total
 
 
@@ -2520,8 +2523,6 @@ def _ignored_paths(data: dict[str, object]) -> tuple[str, ...]:
 
 
 def _is_ignored(path: str, patterns: tuple[str, ...]) -> bool:
-    if style_config.ticket_source() is style_config.ReaderSource.RUST:
-        return bool(_decision(_inventory_writer(), "rule-tree-ignored", path, patterns))
     return _python_ignored(path, patterns)
 
 
@@ -4407,19 +4408,6 @@ class Ledger:
         if commit in self._synced_cell_ancestors:
             return self._synced_cell_ancestors[commit]
         key = (facts.object_store, commit)
-        if facts.rust and self._ticket_writer is not None:
-            answer, change = cast(tuple[bool, tuple[str, str] | None], self._history(self._ticket_writer, {
-                "ancestor": {"store": facts.object_store, "commit": commit, "tip": tip}}))
-            self._synced_cell_ancestors[commit] = answer
-            if change is not None:
-                action, witness = change
-                request = facts.rust
-
-                def save() -> None:
-                    _ = request(action, *key, witness)
-
-                facts.publish(save)
-            return answer
         stored = cast(tuple[str] | None, self._connection.execute(
             "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?", key).fetchone())
         if stored is not None and self._judgment_objects_available((commit, stored[0])):
@@ -6250,12 +6238,17 @@ class Ledger:
                 result = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True, check=False)
                 if result.returncode:
                     raise GitReadFailed(command, result.returncode, result.stderr.strip())
-                return cast(object, json.loads(result.stdout))
+                reply = {"result": cast(object, json.loads(result.stdout))}
         except (OSError, style_reader.ReaderError) as error:
             raise _reader_start_failure(command, error) from error
         if "refusal" in reply:
             raise GitReadFailed(command, 2, text(reply["refusal"]))
-        return reply["result"]
+        answer = reply["result"]
+        if isinstance(answer, dict):
+            failure = cast(dict[str, object], answer)
+            raise GitReadFailed(("git", "-C", str(self.repo), *cast(list[str], failure["git"])),
+                                cast(int, failure["status"]), text(failure["stderr"]))
+        return answer
 
     def _pipeline_snapshot(self, pair: dict[str, object]) -> None:
         """Capture local work only for a branch that the unit has checked out."""
@@ -9120,9 +9113,6 @@ class Ledger:
 
     def _anchor_candidates(self, finding: HeldFinding) -> tuple[str, ...]:
         history = self._finding_history(finding)
-        if self._ticket_writer is not None:
-            reply = self._anchor_read(self._ticket_writer, history.judging, "candidates", finding, history.anchor_commit)
-            return tuple(map(text, json_list(reply["candidates"])))
         candidates = ((finding.follow.commit,) if isinstance(finding.follow, FollowedDeclaration)
                       else (history.anchor_commit,) if history.anchor_commit else history.judging[0] if history.judging else ())
         return tuple(dict.fromkeys(resolved.commit for candidate in candidates if candidate
@@ -10311,12 +10301,8 @@ class Ledger:
     def _read_reference_names(self, commit: str, names: frozenset[str]) -> None:
         """Read known reservation names together. Dynamic searches share the word index."""
         specs = ("*.rs", "*.md")
-        if self._ticket_writer is not None:
-            missing = cast(list[str], _decision(self._ticket_writer, "search-references",
-                                                [(name, (commit, name, specs) in self._named_files) for name in names]))
-        else:
-            missing = sorted(name for name in names if (commit, name, specs) not in self._named_files
-                             and name.isascii() and re.fullmatch(r"\w+", name))
+        missing = sorted(name for name in names if (commit, name, specs) not in self._named_files
+                         and name.isascii() and re.fullmatch(r"\w+", name))
         if not missing:
             return
         reply = self._ticket_read("files_naming", commit=commit, files="rust_and_markdown",
@@ -13478,19 +13464,12 @@ class Ledger:
 
     def _refuse_open_build_ticket(self, finding: HeldFinding) -> None:
         if isinstance(finding.build_ticket, BuildTicket):
-            if self._ticket_writer is not None:
-                _ = _decision(self._ticket_writer, "finding-open-build", finding.finding_id, finding.build_ticket.ticket)
-                return
             ticket = self._ticket(finding.build_ticket.ticket)
             _refuse_open_ticket(finding.finding_id, ticket["id"], ticket["state"])
 
     def _linked_tickets(self, finding: HeldFinding) -> tuple[LinkedTicket, ...]:
         """The tickets that built or hold the finding: its build ticket and each ticket whose finding ids list it."""
         build_ticket = finding.build_ticket.ticket if isinstance(finding.build_ticket, BuildTicket) else ""
-        if self._ticket_writer is not None:
-            rows = json_list(_decision(self._ticket_writer, "finding-links", finding.finding_id, build_ticket))
-            return tuple((text(ticket), cast(TicketState, text(state)), text(checkpoint))
-                         for ticket, state, checkpoint in map(json_list, rows))
         return tuple(cast(list[LinkedTicket], self._connection.execute(
             "SELECT id,state,checkpoint FROM tickets "
             + "WHERE id=? OR EXISTS(SELECT 1 FROM json_each(finding_ids) WHERE value=?) ORDER BY id",
@@ -15123,7 +15102,7 @@ class Ledger:
                                  "judgment": component.judgment_identity})
         if cells.facts.rust:
             _ = cells.facts.rust("save-history", cells.facts.object_store, history["tip"], result["ancestors"],
-                                 cells.facts.catalog, publications)
+                                 cells.facts.catalog, JUDGMENT_READER_VERSION, publications)
         return answers
 
     def _locked_members(self, writer: style_reader.TicketWriter, tip: RepositoryTip, rule: str | None,
@@ -15170,7 +15149,7 @@ class Ledger:
             facts = cells.facts
             request = facts.rust
             if self._maintain_judgments and request and publications:
-                misses = request("lookup-lint", facts.catalog, facts.object_store, publications)
+                misses = request("lookup-lint", facts.catalog, facts.object_store, JUDGMENT_READER_VERSION, publications)
                 if misses:
                     versions = facts.source_versions()
                     def save() -> None:
@@ -15310,7 +15289,8 @@ class Ledger:
             return tuple(RuleCounts(style_reader.json_text(row["rule_id"]), cast(Tier, row["tier"]),
                                     style_reader.json_integer(row["current"]), style_reader.json_integer(row["stale"]),
                                     style_reader.json_integer(row["open"]), style_reader.json_integer(row["awaiting_merge"]),
-                                    style_reader.json_integer(row["held"]), input_scope=cast(InputScope, row["input_scope"]))
+                                    style_reader.json_integer(row["held"]), cast(InputScope, row["input_scope"]),
+                                    cast(bool, row["complete"]))
                          for row in cast(list[dict[str, object]], report["rules"]))
         return self._count_rows(self._coverage(rule_id, crate))
 
@@ -15320,7 +15300,7 @@ class Ledger:
             rules = [(rule.rule_id, rule.tier, rule.input_scope) for rule in self._catalog]
             result = _decision(self._ticket_writer, "coverage", {"counts": (rules, records)})
             return tuple(RuleCounts(*row) for row in cast(
-                list[tuple[str, Tier, int, int, int, int, int, InputScope]], result))
+                list[tuple[str, Tier, int, int, int, int, int, InputScope, bool]], result))
         states: dict[str, Counter[CellState]] = {}
         held: Counter[str] = Counter()
         for cell, verdict in coverage:
@@ -15832,6 +15812,34 @@ def _held_json(finding: HeldFinding) -> dict[str, object]:
 
 
 def _reopen_hint(ledger: Ledger, finding: HeldFinding) -> None:
+    writer = _inventory_writer() if style_config.ticket_source() is style_config.ReaderSource.RUST else None
+    if writer is not None:
+        try:
+            if not _decision(writer, "finding-reopen-check", held_state_name(finding.state),
+                             isinstance(finding.reading, ReadByPerson)):
+                return
+            tip = ledger.synced_commit()
+            check = ledger.applied_check(finding, tip)
+            match check:
+                case RenameNotApplied():
+                    proof = "not_applied"
+                case AppliedInCode():
+                    proof = "applied_in_code"
+                case NoAppliedCheck():
+                    proof = "no_applied_check"
+                case OuterBindingBlocked():
+                    proof = "blocked"
+                case OuterBindingUnproved():
+                    proof = "unproved"
+            proposal = cast(Built, finding.state).proposal
+            hint = _decision(writer, "finding-reopen-hint", proof, tip, str(proposal))
+        except GitReadFailed:
+            raise
+        except LedgerError:
+            return
+        if hint is not None:
+            print(hint, file=sys.stderr)
+        return
     # A repeated add leaves the built row unchanged. Reopen keeps a person's reading.
     # The add succeeded. Omit the hint if the ledger cannot check it.
     if not isinstance(finding.state, Built) or not isinstance(finding.reading, NotReadByPerson):
@@ -15851,16 +15859,34 @@ def _reopen_hint(ledger: Ledger, finding: HeldFinding) -> None:
 
 def _merge_command(ledger: Ledger, ticket: str) -> None:
     merged = ledger.ticket_merge(ticket)
-    if isinstance(merged, HeldReservationRelease):
-        print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
-        raise SystemExit(2)
+    rust = style_config.ticket_source() is style_config.ReaderSource.RUST
     pending_holder = ""
-    if isinstance(merged, MergedWithPendingHolderRelease):
-        pending_holder = merged.line
-        merged = merged.not_built
-    for item in merged:
-        print(not_built_line(ledger.repo, item))
-    releases = ledger.release_merged_reservations(ticket)
+    blocked = None
+    releases: tuple[HeldReservationRelease, ...] = ()
+    if isinstance(merged, HeldReservationRelease):
+        if not rust:
+            print(f"style_ledger: {merged.line}; rerun ticket merge", file=sys.stderr)
+            raise SystemExit(2)
+        blocked = merged.line
+    else:
+        if isinstance(merged, MergedWithPendingHolderRelease):
+            pending_holder = merged.line
+            merged = merged.not_built
+        for item in merged:
+            print(not_built_line(ledger.repo, item))
+        releases = ledger.release_merged_reservations(ticket)
+    if rust:
+        wake, lines, error = cast(tuple[bool, list[tuple[str, str]], str], _decision(
+            _inventory_writer(), "pipeline-merge-output", blocked, pending_holder,
+            [(r.line, r.still_held, r.holder_claim) for r in releases],
+            0 if blocked is not None else len(ledger.sync_waits())))
+        if wake:
+            _wake_sync_waiters(ledger.repo, ticket)
+        for stream, line in lines:
+            print(line, file=sys.stderr if stream == "stderr" else sys.stdout)
+        if error:
+            raise LedgerError(error)
+        return
     if ledger.sync_waits():
         _wake_sync_waiters(ledger.repo, ticket)
     release_errors: list[str] = []
@@ -16019,6 +16045,12 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     return parser
 
 
+def load_action_modules(*names: str) -> None:
+    """Load deferred imports before a long command can span a checkout update."""
+    for name in names:
+        _ = import_module(f"scripts.{name}")
+
+
 def main() -> None:
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(namespace=LedgerArguments())
@@ -16036,6 +16068,8 @@ def main() -> None:
             parser.error(f"held {args.action} --by requires a name")
     if args.command == "ticket" and args.action == "checkpoint" and bool(args.session_dir) != bool(args.phase):
         parser.error("ticket checkpoint takes --session-dir and --phase together")
+    if args.command == "held" and args.action in ("add", "replace", "built", "unbuilt", "recheck-merged"):
+        load_action_modules("lib.unit_runs", "production.unit_names")
     try:
         access = (LedgerAccess.HELD_CORRECTION_PREVIEW
                   if args.command == "correct-clean-to-held" and args.dry_run else LedgerAccess.READ_WRITE)

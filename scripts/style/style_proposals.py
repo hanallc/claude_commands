@@ -2565,6 +2565,13 @@ def main(argv: list[str]) -> int:
         parser.error("unwaive --id requires a finding id")
     if args.command == "unwaive" and not args.by.strip():
         parser.error("unwaive --by requires a name")
+    if args.command in ("file", "migrate", "reopen", "withdraw", "follow"):
+        style_ledger.load_action_modules("style.add_style", "style.coverage_report", "direct.phase_reservation",
+                                         "berth.work_name", "lib.scratch")
+    if args.command == "file" or (args.command in ("migrate", "reopen") and not args.dry_run):
+        style_ledger.load_action_modules("review_links.decision_items", "review_links.list_page")
+    if args.command == "complete":
+        style_ledger.load_action_modules("prioritize.renumber")
     times = FilingTimes(started) if args.command == "file" else None
     try:
         source = (style_ledger.preview_ledger(args.repo) if args.command in ("migrate", "reopen", "withdraw", "follow", "drop-duplicates")
