@@ -2006,12 +2006,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         report = case.investigation()
         key = f'investigation/{report.owner}/{report.id}'
         cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
-        request = case.card_body(cache.get(), key, 'read')
+        words = 'Which check failed?'
+        requests = (('Mark read', '', case.card_body(cache.get(), key, 'read')),
+                    ('Ask question', words, case.card_body(cache.get(), key, 'question', words)))
+        producer = record_store.list_keeper_row(conf.read('console'), staff.snapshot()).id
         (investigation.folder(report.owner)/(report.id+'.md')).unlink()
         with patch.object(self.server, 'review_cache', cache), patch.object(
                 serve, 'tailscale_ip', return_value='127.0.0.1'):
-            note = self.post_kept(review_page.PAGE_PATH, request, 'Mark read', '')
-            self.assertEqual(note.reason, 'This item is no longer on the list.')
+            for label, words, request in requests:
+                with self.subTest(label=label):
+                    note = self.post_kept(review_page.PAGE_PATH, request, label, words)
+                    self.assertEqual((note.reason, note.producer), ('This item is no longer on the list.', producer))
         self.assertNotIn(key, cache.get().records)
 
     def test_review_verdict_and_question_answer_read_only_the_selected_source(self) -> None:
@@ -2917,7 +2922,10 @@ const until=async(test,message)=>{
  const notice=stops().querySelector('[data-for-you-notice]');
  card.querySelector('[data-for-you-clear]').click();
  check(card.hidden && badge.hidden,'Clear hides the row and its count during the hold.');
+ let shown=false;
+ new MutationObserver(()=>{shown ||= !card.hidden;}).observe(card,{attributes:true,attributeFilter:['hidden']});
  await until(()=>!card.isConnected);
+ check(!shown && badge.hidden,'The card and its count stay hidden while the server repeats the save.');
  check(notice.hidden,'A repeated save shows no failure.');
 })();
 """)
