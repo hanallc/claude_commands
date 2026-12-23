@@ -70,7 +70,7 @@ from scripts.build_queue import approved_moves, cloud_progress, limits_view, pla
 from scripts.build_targets import build_targets, gate_targets, targets
 from scripts.build_targets.execution_transport import MAC_LINUX_TRANSFER_ALLOWANCE_SECONDS
 from scripts.build_queue.queue_evidence import service_activity_text, step_labels
-from scripts.build_queue import admission_alerts
+from scripts.build_queue import admission_alerts, aws_bill_categories
 from scripts.build_queue import admission_client, admission_protocol as wire, admission_state, kill_action, queue_view
 from scripts.build_queue.admission_wire import ReservedCloudSlot
 from scripts.build_queue.queue_lines import plain, step_owner_name, step_text
@@ -6476,6 +6476,14 @@ def notify_mac_script_sources(reading: queue_view.MacBuildReading) -> None:
             command=command, process=process, parent=parent)
         admission_alerts.start_source_refusal_alert(
             admission_state.SourceAlert(source.alert_key("", script.program), message))
+
+
+def refresh_aws_costs(instant: int, previous: aws_costs.AwsCosts | None) -> aws_costs.AwsCosts:
+    try:
+        return aws_bill_categories.read_report(instant)
+    except aws_costs.SPEND_READ_ERRORS as error:
+        print(f"Builds: cannot read AWS costs: {error}", file=sys.stderr)
+        return previous if previous is not None else aws_costs.empty_costs(instant)
 
 
 def check_mac_builds(notified: set[tuple[int, float]]) -> None:
