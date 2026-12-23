@@ -487,7 +487,6 @@ class DirectorStopTests(unittest.TestCase):
         read = cast(Callable[[Path, staff.StaffRow], object], hook.direct_work_state)
         found = cast(Callable[[str], object], hook.UnitWorkFound)
         idle = cast(Callable[[], object], hook.UnitIdle)
-        unknown = cast(Callable[[tuple[str, ...]], object], hook.UnitWorkUnknown)
         _ = (root / "plan.md").write_text("## Phase 2 — Check the result · status: todo\n")
         _ = (root / "progress_history_state.json").write_text(json.dumps({
             "working_dir": str(root), "open_phases": [], "pass": {}, "plan_doc": "plan.md"}))
@@ -515,8 +514,9 @@ class DirectorStopTests(unittest.TestCase):
 
         # The Mac holds an old queue and no map. Without natedev, neither the old queue nor the plan is work.
         unit_queue_map.map_path(OWNER.id).unlink()
-        with test_session_work.mac(root, ""):
-            self.assertEqual(read(root, OWNER), unknown((test_session_work.SILENT,)))
+        with test_session_work.mac(root, ""), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(read(root, OWNER), idle())
+        self.assertEqual(errors.getvalue(), f"stop-direct-continue: {test_session_work.SILENT}\n")
 
     def test_direct_unit_with_a_pending_plan_phase_still_wakes(self) -> None:
         with director_stop_fixture() as fixture:

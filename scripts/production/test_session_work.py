@@ -14,6 +14,7 @@ from unittest.mock import patch
 from scripts.production import display_cells, list_records, list_settings, owner_work, queue_order, session_work, staff
 from scripts.production import test_the_list, the_list, unit_phases, unit_queue, unit_queue_map
 from scripts.direct import plan_tool
+from scripts.lib import main_publish, peer_reach
 from scripts.production.staff_rows_test_support import OTHER, OWNER, RUNNER
 
 KEEPER = test_the_list.MORTY.id
@@ -42,13 +43,15 @@ def mac(root: Path, answer: str) -> Generator[Path]:
     _ = saved.write_text(answer)
     calls.unlink(missing_ok=True)
     _ = fake.write_text("""#!/bin/sh
-printf '%s\\n' "$4" >> "$CALLS"
+for word; do :; done
+printf '%s\\n' "$word" >> "$CALLS"
 if [ ! -s "$ANSWER" ]; then echo "ssh: connect to host natedev port 22: timed out" >&2; exit 255; fi
+if [ -n "$SLOW" ]; then exec sleep 60; fi
 cat "$ANSWER"
 """)
     fake.chmod(0o700)
     with patch.object(staff, "is_owner", return_value=False), patch.dict(os.environ, {
-            "ZONE_SSH": str(fake), "CALLS": str(calls), "ANSWER": str(saved)}):
+            "ZONE_SSH": str(fake), "CALLS": str(calls), "ANSWER": str(saved), "SLOW": ""}):
         yield calls
 
 
@@ -89,10 +92,29 @@ class SessionWorkTests(unittest.TestCase):
             self.assertEqual(session_work.text(OWNER),
                              f"{SILENT}. Run the_list.py queue --owner {OWNER.id} when natedev answers.")
             self.assertEqual(session_work.queue(OWNER.id),
-                             session_work.QueueWork(session_work.QueueSource.UNKNOWN, error=SILENT))
+                             session_work.QueueWork(session_work.QueueSource.SILENT, error=SILENT))
             calls.unlink()
             self.assertEqual(session_work.text(replace(OWNER, kind="worker")), "")
             self.assertFalse(calls.exists())
+
+    def test_mac_reads_skip_ssh_after_a_failed_connection(self) -> None:
+        root = temporary_list(self)
+        silent = session_work.QueueWork(session_work.QueueSource.SILENT, error=SILENT)
+        with patch.object(peer_reach, "_record_folder", return_value=root / "reach"):
+            with mac(root, "") as calls:
+                self.assertEqual(session_work.queue(OWNER.id), silent)
+                self.assertEqual(session_work.queue(OWNER.id), silent)
+                self.assertIn(SILENT, session_work.text(OWNER))
+                self.assertEqual(len(calls.read_text().splitlines()), 1)
+            (root / "reach/natedev.json").unlink()
+            # A slow answer after the connection has the longer limit and leaves no record.
+            with (mac(root, "late") as calls, patch.dict(os.environ, {"SLOW": "yes"}),
+                  patch.object(main_publish, "_natedev_limit", return_value=main_publish.CommandTimeLimit(1))):
+                for _ in range(2):
+                    self.assertEqual(session_work.queue(OWNER.id), session_work.QueueWork(
+                        session_work.QueueSource.SILENT, error="natedev does not answer (timed out after 1 seconds)"))
+                self.assertEqual(len(calls.read_text().splitlines()), 2)
+            self.assertFalse((root / "reach/natedev.json").exists())
 
     def test_mac_units_board_and_plan_format_come_from_natedev(self) -> None:
         root = temporary_list(self)

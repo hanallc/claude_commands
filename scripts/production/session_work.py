@@ -27,6 +27,7 @@ class QueueSource(StrEnum):
     OLD = "old queue"
     LIST = "List"
     UNKNOWN = "unknown"
+    SILENT = "natedev does not answer"
 
 
 @dataclass(frozen=True)
@@ -88,6 +89,8 @@ def queue(owner: staff.StaffId) -> QueueWork:
             return _queue(owner)
         answer = cast(_QueueAnswer, json.loads(_ask("queue", owner)))
         return QueueWork(QueueSource(answer["source"]), answer["evidence"], answer["error"])
+    except NatedevSilent as error:
+        return QueueWork(QueueSource.SILENT, error=_one_line(error))
     except (OSError, ValueError, KeyError, TypeError) as error:
         return QueueWork(QueueSource.UNKNOWN, error=_one_line(error))
 

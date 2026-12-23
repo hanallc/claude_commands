@@ -266,7 +266,10 @@ On the Mac, these reads run on natedev and carry the caller's session ID.
 4. `style_plan.next_phase` sends the ticket count before it returns a repair phase. natedev finds if the owner has a map.
 
 Without an answer, reads 1 to 3 say `natedev does not answer` with the cause. They never use the old queue or the plan of the Mac.
-The limit is `natedev_forward_seconds`. The stop hook then permits the stop and reports one anomaly line.
+`main_publish.read` sends them through `peer_reach.run`. A failed connection ends after `peer.connect_seconds`.
+Its record answers the next reads at once for `peer.not_reached_seconds`.
+`natedev_forward_seconds` limits an answer after the connection.
+The stop hook then permits the stop and prints the cause. It reports no anomaly.
 
 The take sets the first step. `scripts/direct/item_steps.py` links each tool event to the Working item.
 It uses the event ID and start time for `the_list.record_step` on each retry.
