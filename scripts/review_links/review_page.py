@@ -1449,7 +1449,7 @@ def read_linked_project_records(root: Path, kind: str, key: str, value: str, mem
     if not path.is_absolute():
         return []
     return review_items.project(root, members, (review_type,), review_items.REVIEW_STATES, None, sources,
-                                review_items.ReviewRecordPath(path, key), zone)
+                                review_items.ReviewRecordPaths({path: frozenset({key})}), zone)
 
 
 def read_requested_list_reviews(root: Path, keys: frozenset[str], members: staff.StaffSnapshot,

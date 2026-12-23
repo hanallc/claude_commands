@@ -3200,6 +3200,7 @@ const requests=[],wordsStatusRequests=[],itemSnapshots=new Map();
 const initialCards=new Map();
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
+let closedReviewsMarkup,closedReviewReads=0;
 function studioFixtureMarkup(node){
  node.querySelector('meta[data-studio-detail-complete]')?.remove();
  return node.outerHTML+''' + json.dumps(complete_studio_detail('')) + ''';
@@ -3211,6 +3212,11 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
    closedRowReads++;
    if(closedRowsMarkup===undefined) throw new Error('Fixture closed rows refused');
    return {ok:true,text:async()=>closedRowsMarkup};
+  }
+  if(query.has('closed-reviews')){
+   closedReviewReads++;
+   if(closedReviewsMarkup===undefined) throw new Error('Fixture closed reviews refused');
+   return {ok:true,text:async()=>closedReviewsMarkup};
   }
   if(query.get('detail')==='1'){
    const key=query.get('item');
