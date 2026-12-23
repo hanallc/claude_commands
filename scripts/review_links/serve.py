@@ -2852,16 +2852,16 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         super().flush_headers()
 
     @override
-    @full_cleanup.PAGE_SERVER.work()
+    @full_cleanup.PAGE_SERVER.request()
     def do_GET(self) -> None:
         super().do_GET()
 
     @override
-    @full_cleanup.PAGE_SERVER.work()
+    @full_cleanup.PAGE_SERVER.request()
     def do_HEAD(self) -> None:
         super().do_HEAD()
 
-    @full_cleanup.PAGE_SERVER.work()
+    @full_cleanup.PAGE_SERVER.request()
     def do_POST(self) -> None:
         route = urlsplit(self.path)
         request_id = ''
@@ -8458,8 +8458,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
         if isinstance(self.accounts_program, ReadyProgram):
             self.accounts_program.reap()
         cleaned = full_cleanup.PAGE_SERVER.run_if_due()
-        if cleaned is not None:
-            journal_line(cleaned.text())
+        for line in full_cleanup.PAGE_SERVER.journal_lines(cleaned) if cleaned is not None else ():
+            journal_line(line)
         now = time.monotonic()
         if self.mode is ServerMode.LIST_FIXTURE:
             try:
