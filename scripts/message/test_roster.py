@@ -43,7 +43,7 @@ from scripts.production.staff_test_support import (
 )
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.conf_fixture import write_session_retries_fixture
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.lint.memory_test_support import config_environment, write_config_fixture
 from scripts.message import review_hold, unit_labels
 
@@ -269,7 +269,7 @@ class RosterTests(unittest.TestCase):
         proc_start: str = "",
         entrypoint: str = "cli",
     ) -> None:
-        socket_path = Path(self.enterContext(short_socket_directory())) / f"{file_name}.sock"
+        socket_path = Path(self.enterContext(shared_socket_directory())) / f"{file_name}.sock"
         if with_socket:
             listener = socket.socket(socket.AF_UNIX)
             listener.bind(str(socket_path))
@@ -2404,7 +2404,7 @@ class RosterTests(unittest.TestCase):
                 "status": {"type": "idle"},
             }})
 
-        with short_socket_directory() as directory, ExitStack() as daemons:
+        with shared_socket_directory() as directory, ExitStack() as daemons:
             home = Path(directory)
             notes = home / "notes"
             homes = [home / ".codex", *(home / f".codex{number}" for number in range(1, 5))]
@@ -2685,9 +2685,7 @@ class RosterTests(unittest.TestCase):
 
     def test_a_stopped_codex_daemon_is_no_roster_problem(self) -> None:
         # L848: a stopped workers daemon refused agents add-producer, though it has no live sessions.
-        directory = short_socket_directory()
-        self.addCleanup(directory.cleanup)
-        path = Path(directory.name) / "app-server-control" / "app-server-control.sock"
+        path = Path(self.enterContext(shared_socket_directory())) / "app-server-control" / "app-server-control.sock"
         path.parent.mkdir()
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(str(path))
