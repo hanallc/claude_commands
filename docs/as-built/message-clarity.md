@@ -171,6 +171,7 @@ The release worker reads the previous transcript immediately.
 The worker marks the request for a final read if the registry cannot confirm that all previous processes ended.
 Each normal retry checks the registry for all processes of the previous session.
 The request stays open without another transcript read until the registry confirms that none remain.
+A retry that cannot read the registry counts as a failure and can give a notice. A live process does not.
 The worker then reads the transcript again to recover late messages.
 
 The worker matches each previous peer enqueue by Delivery ID, final batch receipt or a hash of the message body.

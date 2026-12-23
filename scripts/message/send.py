@@ -17026,11 +17026,15 @@ def recover_unread(identity: staff.StaffId, args: list[str], damage: list[str], 
             return True
         case ["--after-exit", str(detail)]:
             damage.append(detail)
-            ended = isinstance(sessions.session_liveness(previous), sessions.SessionNotLive)
+            liveness = sessions.session_liveness(previous)
         case [] | ["--after-exit"]:
-            ended = isinstance(sessions.session_liveness(previous), sessions.SessionNotLive)
+            liveness = sessions.session_liveness(previous)
         case _:
             raise InvalidUnreadRequest("Invalid unread message request.")
+    if len(args) > 4 and isinstance(liveness, sessions.SessionLivenessUnknown):
+        # The final read cannot start. Count this failure so that its notice goes out.
+        raise OSError(liveness.reason)
+    ended = isinstance(liveness, sessions.SessionNotLive)
     if ended or len(args) == 4:
         try:
             keep_unread(identity, previous, damage, checkpoint)

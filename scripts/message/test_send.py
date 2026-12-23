@@ -6974,6 +6974,36 @@ with open(sys.argv[1], "a") as log:
             self.assertEqual(send.loads(request.read_text()),
                              ["deliver-kept", identity, "--unread", previous, "--after-exit"])
 
+    def test_unread_request_reports_an_unreadable_registry_and_still_recovers(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
+        self.session("recipient", "Reader")
+        identity = self.staff_rows["recipient"].id
+        folder = review_hold.release_inbox()
+        previous = staff.native_id(str(uuid4()))
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        registry = self.root / "sessions/unreadable.json"
+        _ = registry.write_text("{")
+        pending_path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+        with (folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(identity, previous)
+            for attempt in range(1, 6):
+                _ = send.drain_release_requests(folder)
+                with self.subTest(attempt=attempt):
+                    # The first attempt reads the transcript. The next three attempts reach the limit.
+                    notices = send.read_queue(pending_path)
+                    self.assertEqual(len(notices), int(attempt >= 4))
+                    for notice in notices:
+                        for value in (previous, identity, str(registry)):
+                            self.assertIn(value, notice["text"])
+            text = '<cross-session-message from-name="relay/Writer">\nLate\n</cross-session-message>'
+            write_text_atomic(source, json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+            registry.unlink()
+            _ = send.drain_release_requests(folder)
+            self.assertEqual([item["summary"] for item in send.read_queue(send.queue_path(send.staff_queue_key(identity)))],
+                             ["Late"])
+
     def test_unread_worker_leaves_a_slow_scan_for_its_successor(self) -> None:
         _ = write_config_fixture(self.root / "config/send.conf", "release_worker_max_seconds=1")
         self.session("recipient", "Reader")
