@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
 from scripts.production.development_roles import base_kind
 from scripts.herdr.pane_launch import CODE_MODE_ENV as CODE_MODE_ENV
@@ -19,7 +19,7 @@ from scripts.production import staff
 
 SECTION = "code_mode"
 StartRole = Literal["unit", "showrunner"]
-START_ROLES: tuple[StartRole, ...] = ("unit", "showrunner")
+START_ROLES: tuple[StartRole, ...] = get_args(StartRole)
 START_SCREEN_KEYS = ("codeModeCaveatsAcceptedV1", "codeModeAutoModeCaveatAcceptedV1")
 
 

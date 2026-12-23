@@ -794,8 +794,10 @@ class PromoteShowrunnerTests(unittest.TestCase):
                         profile: models_registry.ResolvedProfile | None,
                         bind_recipient: Callable[[herdr.ClaimedPromptRecipient], None],
                         before_type: Callable[[], None],
-                        opening_receipt: herdr.PromptSubmitted | None) -> herdr.PromptSubmitted:
+                        opening_receipt: herdr.PromptSubmitted | None,
+                        mode: staff.CodeMode | staff.NoCodeMode) -> herdr.PromptSubmitted:
             _ = configuration, profile, bind_recipient, before_type
+            self.assertEqual(mode, staff.NoCodeMode())
             self.assertIsNone(opening_receipt)
             self.assertEqual((resume, cwd), (SESSION, self.worktree))
             self.assertEqual(identity.session_id, SESSION)
