@@ -1,33 +1,20 @@
-"""Store immutable source facts and replace candidate partitions with their dependencies."""
+"""Read and publish the facts that finding and coverage checks use."""
 
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import cast
 
-from scripts.style import candidate_generators as generators
-from scripts.style.refill_inputs import RefillInputs, UnstoredFact, input_identity
-
-# Increase this version when a scanner or a partition policy changes.
-CANDIDATE_READER_VERSION = 2
+from scripts.style.refill_inputs import UnstoredFact, input_identity
 
 
 def ignore_derived_writes(changes: int) -> None:
     """The caller does not use a connection-local source revision."""
     _ = changes
-
-
-@dataclass(frozen=True)
-class CandidatePartition:
-    """An ordered enumeration with all inputs that can change its result."""
-
-    key: str
-    dependencies: tuple[tuple[str, str, str], ...]
 
 
 @dataclass(frozen=True)
@@ -61,7 +48,7 @@ class RefillWriteBatch:
 
 
 class RefillFacts:
-    """Own source facts, candidate partitions, and candidate dependency edges."""
+    """Share input facts and source versions across ledger reads."""
 
     def __init__(self, connection: sqlite3.Connection, object_store: str, catalog: str, *,
                  on_derived_write: Callable[[int], None] = ignore_derived_writes,
@@ -69,9 +56,6 @@ class RefillFacts:
         self.connection: sqlite3.Connection = connection
         self.object_store: str = object_store
         self.catalog: str = catalog
-        self.used: dict[str, set[str]] = {}
-        self.failed_reads: int = 0
-        self.failed_blobs: set[str] = set()
         self.on_derived_write: Callable[[int], None] = on_derived_write
         self.writes: RefillWriteBatch | ImmediateRefillWrites = writes
         self._source_versions: tuple[tuple[str, int], ...] = ()
@@ -82,10 +66,6 @@ class RefillFacts:
         row = cast(tuple[str], self.connection.execute(
             "SELECT style_ticket_write(?,?)", (action, json.dumps(values))).fetchone())
         return cast(dict[str, object], json.loads(row[0]))["result"]
-
-    def _missing_sources(self, blobs: tuple[str, ...]) -> tuple[str, ...]:
-        return tuple(cast(list[str], self.rust("lookup-sources", self.object_store,
-                                                   CANDIDATE_READER_VERSION, blobs)))
 
     @contextmanager
     def publication(self) -> Generator[None]:
@@ -152,195 +132,3 @@ class RefillFacts:
 
     def store_input(self, kind: str, identities: object, version: int, result: str) -> None:
         _ = self.rust("save-input", self.object_store, kind, input_identity(identities), version, result)
-
-    def fact(self, object_id: str, kind: str, key: str = "") -> str | UnstoredFact:
-        result = self.rust("lookup-fact", self.object_store, object_id, CANDIDATE_READER_VERSION, kind, key)
-        return UnstoredFact() if result is None else cast(str, result)
-
-    def store_fact(self, object_id: str, kind: str, key: str, value: str) -> None:
-        _ = self.rust("save-fact", self.object_store, object_id, CANDIDATE_READER_VERSION, kind, key, value)
-
-    def masked(self, blob: str, text: Callable[[], str]) -> generators.MaskedSource:
-        stored = self.fact(blob, "masked_source")
-        if isinstance(stored, UnstoredFact):
-            masked = generators.mask_source(text())
-            self.store_fact(blob, "masked_source", "", json.dumps((masked.lines, [asdict(s) for s in masked.strings])))
-            return masked
-        lines, strings = cast(tuple[list[str], list[dict[str, str | int]]], json.loads(stored))
-        return generators.MaskedSource(lines, [generators.StringLiteral(
-            cast(int, item["line"]), cast(int, item["col"]), cast(str, item["text"]), cast(str, item["kind"]))
-            for item in strings])
-
-    def partition(self, rule: str, spec: object, partition: CandidatePartition,
-                  calculate: Callable[[], generators.Enumeration]) -> generators.Enumeration:
-        self.used.setdefault(rule, set()).add(partition.key)
-        identity = input_identity((spec, partition.dependencies, CANDIDATE_READER_VERSION))
-        failed = any(kind == "blob" and value in self.failed_blobs for kind, _, value in partition.dependencies)
-        saved = self.rust("lookup-partition", self.catalog, rule, partition.key, identity, CANDIDATE_READER_VERSION)
-        if not failed and isinstance(saved, str):
-            return decode_enumeration(saved)
-        before = self.failed_reads
-        result = calculate()
-        if failed or self.failed_reads != before:
-            return result
-        _ = self.rust("save-partition", self.catalog, rule, partition.key, identity,
-                          CANDIDATE_READER_VERSION, encode_enumeration(result), partition.dependencies)
-        return result
-
-    def finish(self) -> None:
-        _ = self.rust("save-membership", self.catalog, [(rule, key) for rule, keys in self.used.items() for key in keys])
-
-    def file_enumeration(self, spec: generators.CandidatesSpec, inputs: RefillInputs, path: str) -> generators.Enumeration:
-        blob = inputs.blobs[path]
-        key = input_identity((asdict(spec), path))
-        stored = self.fact(blob, "generator", key)
-        if isinstance(stored, UnstoredFact):
-            before = self.failed_reads
-            result = generators.enumerate_candidates(spec, inputs.root, inputs=inputs.view((path,)))
-            if self.failed_reads != before:
-                return result
-            self.store_fact(blob, "generator", key, encode_enumeration(result))
-            return result
-        return decode_enumeration(stored)
-
-    def enumerate(self, rule: str, spec: generators.CandidatesSpec, inputs: RefillInputs) -> generators.Enumeration:
-        if spec.kind == "regex":
-            return self.regex(rule, spec, inputs)
-        if spec.kind == "single_impl_traits":
-            return self.traits(rule, spec, inputs)
-        paths = inputs.rust_paths(inputs.root)
-        if spec.kind != "submodule_names":
-            inputs.prepare_text(paths, self._missing_sources)
-        manifests = tuple((path, blob) for path, blob in sorted(inputs.blobs.items()) if path.split("/")[-1] == "Cargo.toml")
-        cross: tuple[tuple[str, str, str], ...] = ()
-        if spec.kind in {"workspace_deps", "bevy_kana_usage"}:
-            # Membership includes absent and newly added manifests through the path-set identity.
-            cross = (("manifest_membership", ".", input_identity(manifests)),
-                     *(("manifest", path, blob) for path, blob in manifests))
-            view = inputs.view(tuple(inputs.blobs))
-            members = generators.member_manifests(inputs.root, view)
-            if spec.kind == "workspace_deps":
-                paths = tuple(dict.fromkeys(path.relative_to(inputs.root).as_posix() for path in members))
-            else:
-                manifest_paths = tuple(dict.fromkeys((inputs.root / "Cargo.toml", *members)))
-                sources = tuple(path for manifest in manifest_paths for path in inputs.rust_paths(manifest.parent / "src"))
-                paths = tuple(dict.fromkeys((*(path.relative_to(inputs.root).as_posix() for path in manifest_paths), *sources)))
-                paths = tuple(path for path in paths if path in inputs.blobs)
-                libraries = tuple(path for path in inputs.blobs.keys() | inputs.directories
-                                  if path.endswith("/src/lib.rs") or path == "src/lib.rs")
-                cross += (("library_membership", ".", input_identity(sorted(libraries))),)
-        if not paths:
-            return self.partition(rule, asdict(spec), CandidatePartition("@empty", cross),
-                                  lambda: generators.enumerate_candidates(spec, inputs.root, inputs=inputs.view(())))
-        results: list[generators.Candidate] = []
-        source = ""
-        for index, path in enumerate(paths):
-            dependencies = (("blob", path, inputs.blobs[path]), *cross)
-            partition = CandidatePartition(path if spec.kind != "workspace_deps" else f"{index}:{path}", dependencies)
-            def calculate(path: str = path) -> generators.Enumeration:
-                if cross:
-                    return generators.enumerate_candidates(spec, inputs.root, inputs=inputs.view((path,)))
-                return self.file_enumeration(spec, inputs, path)
-            result = self.partition(rule, asdict(spec), partition, calculate)
-            results.extend(result.candidates)
-            source = result.source
-        results.sort(key=lambda candidate: (candidate.file, candidate.line, candidate.text)
-                     if spec.kind in {"field_affixes", "test_allow_boilerplate"} else (candidate.file, candidate.line))
-        return generators.Enumeration(tuple(results), source)
-
-    def regex(self, rule: str, spec: generators.CandidatesSpec, inputs: RefillInputs) -> generators.Enumeration:
-        selection, ignores = inputs.regex_identity(spec)
-        dependencies = (("regex_selection", ".", selection), *(("ignore", path, blob) for path, blob in ignores))
-        if not inputs.blobs:
-            return self.partition(rule, asdict(spec), CandidatePartition("@empty", dependencies),
-                                  lambda: inputs.regex(spec, ()))
-        identities = {path: input_identity((asdict(spec), (("blob", path, blob), *dependencies), CANDIDATE_READER_VERSION))
-                      for path, blob in inputs.blobs.items()}
-        rows = dict(cast(list[tuple[str, str]], self.rust("lookup-partitions", self.catalog, rule)))
-        pending = tuple(path for path in sorted(inputs.blobs) if rows.get(path) != identities[path])
-        by_path: dict[str, list[generators.Candidate]] = {}
-        if pending:
-            enumeration = inputs.regex(spec, pending)
-            for candidate in enumeration.candidates:
-                by_path.setdefault(candidate.file, []).append(candidate)
-        result: list[generators.Candidate] = []
-        for path in sorted(inputs.blobs):
-            partition = CandidatePartition(path, (("blob", path, inputs.blobs[path]), *dependencies))
-            current = self.partition(rule, asdict(spec), partition,
-                                     lambda path=path: generators.Enumeration(tuple(by_path.get(path, ())), f"regex:{spec.pattern}"))
-            result.extend(current.candidates)
-        result.sort(key=lambda candidate: (candidate.file, candidate.line))
-        return generators.Enumeration(tuple(result), f"regex:{spec.pattern}")
-
-    def trait_declarations(self, blob: str, masked: Callable[[], generators.MaskedSource]) -> tuple[tuple[str, int], ...]:
-        saved = cast(list[tuple[str, int]] | None, self.rust(
-            "lookup-traits", self.object_store, blob, CANDIDATE_READER_VERSION))
-        if saved is not None:
-            return tuple((name, line) for name, line in saved)
-        declarations = generators.trait_declarations(masked())
-        if blob not in self.failed_blobs:
-            _ = self.rust("save-traits", self.object_store, blob, CANDIDATE_READER_VERSION, declarations)
-        return declarations
-
-    def traits(self, rule: str, spec: generators.CandidatesSpec, inputs: RefillInputs) -> generators.Enumeration:
-        paths = inputs.rust_paths(inputs.root)
-        inputs.prepare_text(paths, self._missing_sources)
-        declarations: dict[str, list[generators.Candidate]] = {}
-        for path in paths:
-            blob = inputs.blobs[path]
-            declared = self.trait_declarations(
-                blob, lambda path=path: generators.read_masked(inputs.root / path, inputs.view((path,))))
-            for name, line in declared:
-                declarations.setdefault(name, []).append(generators.Candidate(path, line, ""))
-        dependencies = (("rust_membership", ".", input_identity(paths)),
-                        *(("blob", path, inputs.blobs[path]) for path in paths))
-        if not declarations:
-            return self.partition(rule, asdict(spec), CandidatePartition("@empty", dependencies),
-                                  lambda: generators.Enumeration((), "parse:trait-decls-with-impl-count<=1"))
-        result: list[generators.Candidate] = []
-        for name, sites in declarations.items():
-            def calculate(name: str = name, sites: list[generators.Candidate] = sites) -> generators.Enumeration:
-                count = 0
-                for path in paths:
-                    blob = inputs.blobs[path]
-                    stored = self.fact(blob, "trait_impl_count", name)
-                    if isinstance(stored, UnstoredFact):
-                        masked = generators.read_masked(inputs.root / path, inputs.view((path,)))
-                        stored = str(generators.trait_impl_count(name, masked))
-                        if blob not in self.failed_blobs:
-                            self.store_fact(blob, "trait_impl_count", name, stored)
-                    count += int(stored)
-                return generators.Enumeration(tuple(
-                    generators.Candidate(site.file, site.line, f"trait {name}: {count} impl(s) project-wide")
-                    for site in sites if count <= 1), "parse:trait-decls-with-impl-count<=1")
-            result.extend(self.partition(rule, asdict(spec), CandidatePartition(name, dependencies), calculate).candidates)
-        result.sort(key=lambda candidate: (candidate.file, candidate.line))
-        return generators.Enumeration(tuple(result), "parse:trait-decls-with-impl-count<=1")
-
-    def pre_filter(self, rule: str, pattern: str, inputs: RefillInputs,
-                   paths: tuple[str, ...]) -> tuple[generators.Candidate, ...]:
-        compiled = re.compile(pattern)
-        if not paths:
-            return self.partition(rule, pattern, CandidatePartition("@empty", (("listed_membership", ".", "empty"),)),
-                                  lambda: generators.Enumeration((), "pre_filter:" + pattern)).candidates
-        inputs.prepare_text(paths, self._missing_sources)
-        result: list[generators.Candidate] = []
-        for path in paths:
-            partition = CandidatePartition(path, (("blob", path, inputs.blobs[path]), ("listed_membership", path, "present")))
-            def calculate(path: str = path) -> generators.Enumeration:
-                text = inputs.view((path,)).text(inputs.root / path)
-                return generators.Enumeration(tuple(generators.Candidate(path, line, text)
-                                                    for line, text in enumerate(text.splitlines(), 1) if compiled.search(text)),
-                                              "pre_filter:" + pattern)
-            result.extend(self.partition(rule, pattern, partition, calculate).candidates)
-        return tuple(result)
-
-
-def encode_enumeration(enumeration: generators.Enumeration) -> str:
-    return json.dumps((enumeration.source, [(site.file, site.line, site.text) for site in enumeration.candidates]),
-                      separators=(",", ":"))
-
-
-def decode_enumeration(value: str) -> generators.Enumeration:
-    source, sites = cast(tuple[str, list[tuple[str, int, str]]], json.loads(value))
-    return generators.Enumeration(tuple(generators.Candidate(*site) for site in sites), source)

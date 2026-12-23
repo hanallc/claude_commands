@@ -40,7 +40,6 @@ from scripts.lib.atomic_file import write_text_atomic
 from scripts.lib.file_lock import exclusive
 from scripts.lib.git_blob import git_blob_id
 from scripts.lib.recorder_snapshot import OldRecorderState
-from scripts.lib.user_zone import user_zone
 from scripts.production import staff, session_staff
 
 from scripts.style.git_process import (CheckCouldNotRun as CheckCouldNotRun, GitReadFailed as GitReadFailed,
@@ -64,7 +63,7 @@ from scripts.style.approved_renames import (AppliedCheck, AppliedInCode, Binding
                                             MissingFile, NoAppliedCheck, NoOuterBindingBlock,
                                             OuterBindingBlocked as OuterBindingBlocked,
                                             OuterBindingUnproved as OuterBindingUnproved, RenameNotApplied)
-from scripts.style.refill_inputs import RefillInputs, UnstoredFact, input_identity, regex_tool_identity
+from scripts.style.refill_inputs import UnstoredFact, input_identity, regex_tool_identity
 from scripts.style.refill_facts import RefillFacts, RefillWriteBatch, ImmediateRefillWrites
 from scripts.style import refill_findings
 from scripts.style.refill_findings import FindingFootprint, FindingResults, StoredFindingProof, encode_proof, decode_proof
@@ -111,9 +110,6 @@ BUSY_TIMEOUT_SECONDS = 30
 # Limit the source proofs held during a file step.
 FOLLOW_BATCH_SIZE = 32
 FOLLOW_BUILT_TREES = 4
-# Each refill records the site comparison beside the ledger.
-MEMBERSHIP_COMPARE = "membership_compare.log"
-MEMBERSHIP_DIFFERENCES = "membership_compare_differences.log"
 TICKET_NUMBER = re.compile(r"[1-9][0-9]*")
 FINDING_REPLACEMENT_GUIDANCE = (
     "The After text replaces the whole Before span. Supply the full replacement, never the old wording with a new line added. "
@@ -231,14 +227,6 @@ class ListedSite:
     crate: str
     line: int
     text: str
-
-
-def _site_order(site: ListedSite) -> tuple[str, str, int, str]:
-    return site.rule, site.path, site.line, site.text
-
-
-def _site_line(site: ListedSite) -> str:
-    return f"{site.rule} {site.path}:{site.line} {site.text!r}"
 
 
 @dataclass(frozen=True)
@@ -7058,10 +7046,8 @@ class Ledger:
             if retained == "legacy":
                 self._listed_site_observation = observation
             return
-        started = time.monotonic()
         revision = self.revision() if self._ticket_snapshot_available() else None
         listed = self._rust_listed_sites(tip, checkout, observation)
-        rust_seconds = time.monotonic() - started
         with self._connection:
             if revision is not None:
                 _ = self._connection.execute("BEGIN IMMEDIATE")
@@ -7072,86 +7058,6 @@ class Ledger:
                 return
             self._store_listed_sites(tip, definitions, listed)
         self._listed_site_observation = observation
-        self._compare_listed_sites(tip, definitions, catalog, listed, rust_seconds)
-
-    def _python_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], catalog: str) -> set[ListedSite]:
-        """Enumerate every listing rule's sites at `tip` in Python; the fact cache it fills is committed."""
-        # Pre-filter rules share the Rust and generator path universe.
-        sites: set[ListedSite] = set()
-        facts = RefillFacts(self._connection, str(self.git_common_directory(self.repo)), catalog)
-        with self._connection:
-            inputs = RefillInputs(self.repo, tip.tree, facts)
-            ignored: list[str] = []
-            for config in (".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"):
-                if config in tip.blobs:
-                    ignored.extend(_ignored_paths(_table(tomllib.loads(_git(self.repo, "show", f"{tip.commit}:{config}")))))
-            for definition in definitions:
-                if definition.candidates is None:
-                    continue
-                try:
-                    enumeration = facts.enumerate(definition.rule_id, definition.candidates, inputs)
-                except (SystemExit, re.error) as error:
-                    raise LedgerError(f"{definition.rule_id}: {error}") from error
-                reach = definition.reach.crate_dir.as_posix() if isinstance(definition.reach, MemberReach) else "."
-                rows = [(item.file, str(PurePosixPath(item.file))) for item in enumeration.candidates]
-                owners = json_list(_decision(self._ticket_writer, "record-site-paths",
-                                             [(raw, name, name in tip.blobs) for raw, name in rows],
-                                             ignored, tip.crate_dirs, reach))
-                for candidate, (_, path), owner in zip(enumeration.candidates, rows, owners, strict=True):
-                    if owner is not None:
-                        sites.add(ListedSite(definition.rule_id, path, text(owner), candidate.line, candidate.text))
-            universe = set(tip.rust_files) | {site.path for site in sites}
-            for definition in definitions:
-                if definition.candidates is not None or definition.pre_filter is None:
-                    continue
-                paths = tuple(path for path in sorted(universe)
-                              if not isinstance(definition.reach, MemberReach)
-                              or _under(path, definition.reach.crate_dir.as_posix()))
-                try:
-                    candidates = facts.pre_filter(definition.rule_id, definition.pre_filter, inputs, paths)
-                except re.error as error:
-                    raise LedgerError(f"{definition.rule_id}: invalid pre_filter: {error}") from error
-                for candidate in candidates:
-                    sites.add(ListedSite(definition.rule_id, candidate.file, tip.crate(candidate.file),
-                                         candidate.line, candidate.text))
-            facts.finish()
-        return sites
-
-    def _compare_listed_sites(self, tip: RepositoryTip, definitions: Sequence[Rule], catalog: str,
-                              listed: set[ListedSite], rust_seconds: float) -> None:
-        """Append one line that compares the stored Rust sites with the Python enumeration at the same tip.
-
-        nate, 2026-12-01, for membership=rust: "we should definitely measure and compare as we go".
-        """
-        started = time.monotonic()
-        try:
-            python = self._python_listed_sites(tip, definitions, catalog)
-        except LedgerError as error:
-            outcome = f"python failed: {error}"
-            python_part = "python failed"
-        else:
-            def rows(sites: set[ListedSite]) -> list[tuple[str, str, str, int, str]]:
-                return [(site.rule, site.path, site.crate, site.line, site.text) for site in sites]
-
-            request = RefillFacts(self._connection, "", catalog).rust
-            left, right = cast(list[list[tuple[str, str, str, int, str]]],
-                               request("lookup-membership", rows(python), rows(listed)))
-            python_only = {ListedSite(*row) for row in left}
-            rust_only = {ListedSite(*row) for row in right}
-            outcome = ("same" if not python_only and not rust_only
-                       else f"differ: {len(python_only)} only in python, {len(rust_only)} only in rust")
-            python_part = f"python {len(python)} sites"
-            if python_only or rust_only:
-                differences = [f"python only {_site_line(site)}" for site in sorted(python_only, key=_site_order)]
-                differences += [f"rust only {_site_line(site)}" for site in sorted(rust_only, key=_site_order)]
-                with (self.database.parent / MEMBERSHIP_DIFFERENCES).open("a", encoding="utf-8") as log:
-                    _ = log.write(f"tip {tip.commit}\n" + "".join(f"  {line}\n" for line in differences))
-        python_seconds = time.monotonic() - started
-        stamp = datetime.now(user_zone()).isoformat(timespec="seconds")
-        line = (f"{stamp} tip {tip.commit[:10]} {python_part} {python_seconds:.2f} s "
-                + f"rust {len(listed)} sites {rust_seconds:.2f} s {outcome}\n")
-        with (self.database.parent / MEMBERSHIP_COMPARE).open("a", encoding="utf-8") as log:
-            _ = log.write(line)
 
     def _rust_listed_sites(self, tip: RepositoryTip, checkout: Path,
                            observation: ListedSiteObservation) -> set[ListedSite] | None:

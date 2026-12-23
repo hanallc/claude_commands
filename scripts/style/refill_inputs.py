@@ -1,40 +1,18 @@
-"""Read immutable candidate inputs without a repository export."""
-
-from __future__ import annotations
+"""Identify refill inputs and the ripgrep configuration for site listings."""
 
 import hashlib
 import json
 import os
 import shutil
-import subprocess
-import tempfile
-import tomllib
-from collections.abc import Callable, Iterator
-from pathlib import Path, PurePosixPath
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
-from typing import Protocol
+from pathlib import Path
 
-from scripts.style import candidate_generators as generators
-from scripts.style import style_reader
-from scripts.style.git_process import CheckCouldNotRun
-from scripts.style.git_process import GitReadFailed, TreeEntry, blob_contents, run_git
 
 @dataclass(frozen=True)
 class UnstoredFact:
     """The immutable input has no completed fact for this reader."""
-
-
-class ImmutableCandidateFacts(Protocol):
-    """Supply verified source facts without coupling Git reads to SQLite."""
-
-    failed_reads: int
-    failed_blobs: set[str]
-
-    def fact(self, object_id: str, kind: str, key: str = "") -> str | UnstoredFact: ...
-    def store_fact(self, object_id: str, kind: str, key: str, value: str) -> None: ...
-    def masked(self, blob: str, text: Callable[[], str]) -> generators.MaskedSource: ...
 
 
 def input_identity(value: object) -> str:
@@ -96,177 +74,3 @@ def regex_tool_identity() -> str:
                      for path in config.ignore_files if Path(path).is_absolute())
     return input_identity((executable, tool, config.path, config.state.value,
                            hashlib.sha256(config.content).hexdigest(), external))
-
-
-def source_text(content: bytes) -> str:
-    """Match the decoding and newline conversion of Path.read_text."""
-    return content.decode().replace("\r\n", "\n").replace("\r", "\n")
-
-
-class RefillInputs:
-    """Share a verified Git tree and one current source blob among candidate partitions."""
-
-    root: Path = Path("/export")
-
-    def __init__(self, repo: Path, tree: str, facts: ImmutableCandidateFacts) -> None:
-        self.repo: Path = repo
-        self.tree: str = tree
-        self.facts: ImmutableCandidateFacts = facts
-        self.manifests: dict[str, dict[str, object]] = {}
-        try:
-            inventory = style_reader.read_trees(repo, (tree,))[tree]
-        except style_reader.ReaderError as error:
-            raise CheckCouldNotRun(str(error)) from error
-        self.trees: set[str] = {tree, *(entry.object for entry in inventory.entries.values() if entry.kind == "tree")}
-        self.entries: dict[str, TreeEntry] = {path: entry for path, entry in inventory.entries.items() if entry.kind != "tree"}
-        self.blobs: dict[str, str] = {path: entry.object for path, entry in self.entries.items() if entry.kind == "blob"}
-        self._verify()
-        self.directories: frozenset[str] = frozenset(
-            parent.as_posix() for path in self.blobs for parent in PurePosixPath(path).parents
-        )
-
-    def _verify(self) -> None:
-        required = {**dict.fromkeys(self.trees, "tree"), **dict.fromkeys(self.blobs.values(), "blob")}
-        command = ("git", "-C", str(self.repo), "cat-file", "--batch-check=%(objectname) %(objecttype)")
-        result = run_git(command, input="".join(name + "\n" for name in required).encode())
-        replies = result.stdout.decode(errors="replace").splitlines()
-        expected = [name + " " + kind for name, kind in required.items()]
-        if replies != expected:
-            raise GitReadFailed(command, 0, "candidate input object is unavailable")
-
-    def view(self, paths: tuple[str, ...]) -> IndexedCandidateInputs:
-        return IndexedCandidateInputs(self, frozenset(paths))
-
-    def rust_paths(self, root: Path) -> tuple[str, ...]:
-        prefix = root.relative_to(self.root).as_posix()
-        prefix = "" if prefix == "." else prefix + "/"
-        return tuple(path for path in sorted(self.blobs)
-                     if path.startswith(prefix) and path.endswith(".rs")
-                     and "target" not in PurePosixPath(path[len(prefix):]).parts
-                     and not any(part.startswith(".") for part in PurePosixPath(path[len(prefix):]).parts))
-
-    def prepare_text(self, paths: tuple[str, ...],
-                     missing: Callable[[tuple[str, ...]], tuple[str, ...]] | None = None) -> None:
-        unique = {self.blobs[path]: path for path in paths}
-        if missing is None:
-            unread = tuple(path for blob, path in unique.items()
-                           if isinstance(self.facts.fact(blob, "source_text"), UnstoredFact))
-        else:
-            unread = tuple(unique[blob] for blob in missing(tuple(unique)))
-        for path, content in self.sources(unread):
-            try:
-                text = source_text(content)
-            except UnicodeDecodeError:
-                self.facts.failed_blobs.add(self.blobs[path])
-                continue
-            self.facts.store_fact(self.blobs[path], "source_text", "", text)
-
-    def read(self, path: str) -> bytes:
-        blob = self.blobs.get(path, "")
-        if not blob:
-            raise FileNotFoundError(path)
-        return next(blob_contents(self.repo, {path: blob}))[1]
-
-    def sources(self, paths: tuple[str, ...]) -> Iterator[tuple[str, bytes]]:
-        if paths:
-            yield from blob_contents(self.repo, {path: self.blobs[path] for path in paths})
-
-    def regex_identity(self, spec: generators.CandidatesSpec) -> tuple[str, tuple[tuple[str, str], ...]]:
-        configured = regex_configuration().ignore_files
-        configured_paths = {Path(path).as_posix() for path in configured if not Path(path).is_absolute()}
-        ignores = tuple((path, blob) for path, blob in sorted(self.blobs.items())
-                        if PurePosixPath(path).name in {".ignore", ".gitignore", ".rgignore"} or path in configured_paths)
-        # Explicit file arguments can change ripgrep's filename prefix when membership changes.
-        explicit = tuple((path, path in self.blobs, path in self.directories) for path in spec.paths)
-        return input_identity((ignores, regex_tool_identity(), explicit)), ignores
-
-    def regex(self, spec: generators.CandidatesSpec, paths: tuple[str, ...]) -> generators.Enumeration:
-        """Give ripgrep its path topology, ignore files, and changed file contents."""
-        with tempfile.TemporaryDirectory(prefix="style-regex-") as temporary:
-            root = Path(temporary)
-            for path in self.blobs:
-                target = root / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.touch()
-            _, ignores = self.regex_identity(spec)
-            for path, content in self.sources(tuple(path for path, _ in ignores)):
-                _ = (root / path).write_bytes(content)
-            args = ["rg", "--files", "--null", "--glob", "!target/**"]
-            if spec.globs:
-                for glob in spec.globs:
-                    args += ["--glob", glob]
-            else:
-                args += ["--type", "rust"]
-            args += list(spec.paths) if spec.paths else ["."]
-            selected = subprocess.run(args, cwd=root, capture_output=True, check=False)
-            if selected.returncode not in (0, 1):
-                raise SystemExit(f"candidates regex for {spec.origin} failed (rg exit {selected.returncode}): "
-                                 + selected.stderr.decode(errors="replace").strip())
-            names = {name.removeprefix("./") for name in selected.stdout.decode().split("\0") if name}
-            for path, content in self.sources(tuple(path for path in paths if path in names)):
-                _ = (root / path).write_bytes(content)
-            return generators.enumerate_candidates(spec, root)
-
-
-class IndexedCandidateInputs:
-    """Limit enumeration to one partition while retaining its complete dependency domain."""
-
-    def __init__(self, source: RefillInputs, paths: frozenset[str]) -> None:
-        self.source: RefillInputs = source
-        self.paths: frozenset[str] = paths
-
-    def relative(self, path: Path) -> str:
-        return path.relative_to(self.source.root).as_posix()
-
-    def includes(self, path: Path) -> bool:
-        return self.relative(path) in self.paths
-
-    def rust_files(self, root: Path) -> list[Path]:
-        prefix = self.relative(root)
-        prefix = "" if prefix == "." else prefix + "/"
-        return [self.source.root / path for path in sorted(self.paths)
-                if path.startswith(prefix) and path.endswith(".rs")
-                and "target" not in PurePosixPath(path[len(prefix):]).parts
-                and not any(part.startswith(".") for part in PurePosixPath(path[len(prefix):]).parts)]
-
-    def text(self, path: Path) -> str:
-        relative = self.relative(path)
-        blob = self.source.blobs.get(relative, "")
-        stored = self.source.facts.fact(blob, "source_text")
-        if isinstance(stored, UnstoredFact):
-            try:
-                stored = source_text(self.source.read(relative))
-            except (OSError, UnicodeDecodeError):
-                self.source.facts.failed_reads += 1
-                self.source.facts.failed_blobs.add(blob)
-                raise
-            self.source.facts.store_fact(blob, "source_text", "", stored)
-        return stored
-
-    def masked(self, path: Path) -> generators.MaskedSource:
-        relative = self.relative(path)
-        return self.source.facts.masked(self.source.blobs[relative], lambda: self.text(path))
-
-    def manifest(self, path: Path) -> dict[str, object]:
-        relative = self.relative(path)
-        blob = self.source.blobs.get(relative, "")
-        if not blob:
-            raise FileNotFoundError(relative)
-        if blob not in self.source.manifests:
-            self.source.manifests[blob] = tomllib.loads(self.source.read(relative).decode("utf-8"))
-        return self.source.manifests[blob]
-
-    def exists(self, path: Path) -> bool:
-        relative = self.relative(path)
-        return relative in self.source.blobs or relative in self.source.directories
-
-    def glob(self, root: Path, pattern: str) -> list[Path]:
-        prefix = self.relative(root)
-        prefix = "" if prefix == "." else prefix + "/"
-        return [self.source.root / path for path in sorted(self.source.directories | self.source.blobs.keys())
-                if path.startswith(prefix) and PurePosixPath(path[len(prefix):]).full_match(pattern)]
-
-    def regex(self, spec: generators.CandidatesSpec, root: Path) -> list[generators.Candidate]:
-        _ = root
-        result = self.source.regex(spec, tuple(sorted(self.paths)))
-        return list(result.candidates)
