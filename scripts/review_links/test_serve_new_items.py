@@ -1528,10 +1528,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(len(captures), 1, screenshot.call_args_list)
             self.assertIn("<title>Settings</title>", captures[0].document)
 
-    @unittest.skipUnless(
-        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
-        "Chrome, Firefox and ImageMagick are required.")
-    def test_browser_new_item_capture_shows_the_open_for_you_panel(self) -> None:
+    def check_new_item_capture(self, *, width: int = 1440, zoom: bool = False, fallback: str | None = None) -> None:
         morty = fixture_member("producer", name="morty")
         _ = write_config_fixture(conf.path("console"), f"page.settings.owner={morty.id}\n")
         _ = write_config_fixture(conf.path("review_links"),
@@ -1561,13 +1558,10 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(console, "for_you_payload", return_value={"available": True, "count": 0}),
               patch.object(settings_page, "render", side_effect=settings_with_image),
               patch.object(serve.ReviewLinksHandler, "review_attachment", autospec=True, side_effect=attachment)):
-            for width, zoom, fallback in ((1440, False, None), (4200, False, "viewport"), (1440, True, None),
-                                          (1440, False, "document"), (1440, False, "compressed")):
-                with self.subTest(width=width, zoom=zoom, fallback=fallback):
-                    _ = browser.command("Emulation.setDeviceMetricsOverride",
-                                        {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
-                    browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
-                    expression = r"""
+            _ = browser.command("Emulation.setDeviceMetricsOverride",
+                                {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": False}, session)
+            browser.navigate(f"http://127.0.0.1:{self.port}/console/?page=settings")
+            expression = r"""
     (async (zoom, fallback) => {
      const check = (ok, message) => { if (!ok) throw new Error(message); };
      const frame = document.querySelector('iframe[data-console-page="settings"]');
@@ -1655,10 +1649,40 @@ addEventListener('DOMContentLoaded', async () => {
      dialog.querySelector('[data-cancel]').click();
     })
     """
-                    arguments = json.dumps([zoom, fallback])
-                    result = browser.command("Runtime.evaluate",
-                                             {"awaitPromise": True, "expression": f"{expression}(...{arguments})"}, session)
-                    self.assertNotIn("exceptionDetails", result, result)
+            arguments = json.dumps([zoom, fallback])
+            result = browser.command("Runtime.evaluate",
+                                     {"awaitPromise": True, "expression": f"{expression}(...{arguments})"}, session)
+            self.assertNotIn("exceptionDetails", result, result)
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_shows_the_open_for_you_panel(self) -> None:
+        self.check_new_item_capture()
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_of_a_wide_window_uses_the_page_viewport(self) -> None:
+        self.check_new_item_capture(width=4200, fallback="viewport")
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_shows_the_zoom_image(self) -> None:
+        self.check_new_item_capture(zoom=True)
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_of_a_large_document_uses_the_page_viewport(self) -> None:
+        self.check_new_item_capture(fallback="document")
+
+    @unittest.skipUnless(
+        shutil.which("google-chrome") and shutil.which("firefox") and shutil.which("magick"),
+        "Chrome, Firefox and ImageMagick are required.")
+    def test_browser_new_item_capture_of_a_large_compressed_document_uses_the_page_viewport(self) -> None:
+        self.check_new_item_capture(fallback="compressed")
 
     def test_settings_saves_at_once_and_changes_the_send_hold_time(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
@@ -2367,13 +2391,13 @@ addEventListener('DOMContentLoaded', async () => {
             hold_id = cast(str, fields["hold"])
             self.assertEqual(investigation.records(other.id), [])
             send.assert_not_called()
-            status, hold, fields = self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")
+            status, hold, fields = self.held_result(f"{send_hold.HOLD_PATH}/{hold_id}")
             self.assertEqual((status, hold), (200, ""), fields)
             send.assert_called_once_with(f"session:{other.current_session}", change_page.SENDER, ANY)
         self.assertIn(cast(str, fields["key"]), cache.get().records)
         self.assertEqual(len(investigation.records(other.id)), 1)
         # A browser that lost the answer reads the same result again; an Undo is now too late.
-        self.assertEqual(self.held_http("GET", f"{send_hold.HOLD_PATH}/{hold_id}")[::2], (200, fields))
+        self.assertEqual(self.held_result(f"{send_hold.HOLD_PATH}/{hold_id}")[::2], (200, fields))
         self.assertEqual(self.held_http("POST", f"{send_hold.HOLD_PATH}/{hold_id}/undo")[::2],
                          (409, {"outcome": "already sent"}))
         self.assertEqual(self.held_http("HEAD", f"{send_hold.HOLD_PATH}/{hold_id}")[0], 405)
@@ -2390,7 +2414,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(status, 202, fields)
             hold = f"{send_hold.HOLD_PATH}/{fields['hold']}"
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
-            status, _, fields = self.held_http("GET", hold)
+            status, _, fields = self.held_result(hold)
             self.assertEqual(status, 200, fields)
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 409)
             send.assert_called_once_with(f"session:{other.current_session}", change_page.SENDER, ANY)
@@ -2422,7 +2446,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(investigation.records(owner.id), [])
             send.assert_not_called()
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", hold)[0], 200)
+            self.assertEqual(self.held_result(hold)[0], 200)
             records = investigation.records(owner.id)
             self.assertEqual(len(records), 1)
             filed = self.new_item_http(query=query, headers=headers)
@@ -2432,9 +2456,13 @@ addEventListener('DOMContentLoaded', async () => {
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the New item browser test.")
     def test_browser_new_item_discards_retry_for_a_question_filed_on_page_close(self) -> None:
+        from scripts.review_links.test_review_submissions import PNG
+
         _ = self.review_fixture()
         keeper = self.configure_list_keeper()
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        # The opened form starts a page capture. A real Firefox waits its full limit when the server stops first.
+        _ = self.enterContext(patch.object(serve, "page_screenshot", return_value=base64.b64decode(PNG)))
         self.server.verified_tailscale_address = self.server.bound_address
         browser = shared_chrome(self)
         url = f"http://127.0.0.1:{self.port}{studio_page.PAGE_PATH}"
@@ -2485,7 +2513,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(the_list.records(keeper.id), [])
 
             browser.navigate("about:blank")
-            status, _, filed = self.held_http("GET", f"{send_hold.HOLD_PATH}/{draft['hold']}")
+            status, _, filed = self.held_result(f"{send_hold.HOLD_PATH}/{draft['hold']}")
             self.assertEqual(status, 200, filed)
             self.finish_new_item_posts()
             self.assertRegex(cast(str, filed["id"]), r"^Q[1-9][0-9]*$")
@@ -2556,7 +2584,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((repeated[0], repeated[1], repeated[2]["hold"]), (202, "held", request_id))
             self.assertEqual(self.hold_states(), ["pending"])
             self.assertEqual(self.held_http("POST", result + "/send")[0], 200)
-            self.assertEqual(self.held_http("GET", result)[0], 200)
+            self.assertEqual(self.held_result(result)[0], 200)
             _ = write_config_fixture(conf.path("review_links"), "undo_seconds=0\n")
             repeated = self.held_http("POST", review_page.NEW_ITEM_PATH, body, headers=headers)
             self.assertEqual((repeated[0], repeated[1], repeated[2]["hold"]), (202, "held", request_id))
@@ -2611,14 +2639,14 @@ addEventListener('DOMContentLoaded', async () => {
                         self.assertEqual(self.server.review_attempts.outcome(attempt, self.server.delivery_status),
                                          serve.ReviewSaveAttemptState.PENDING)
                     self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-                    status, _, reply = self.held_http("GET", endpoint)
+                    status, _, reply = self.held_result(endpoint)
                     self.assertEqual(status, 200, reply)
                     if path == review_page.PAGE_PATH:
                         self.assertEqual(reply["words_saved"], True)
                         self.assertTrue(self.review_posts.wait_until_none_run())
                         repeated = self.held_http("POST", path, bodies[keys.index(hold)], headers=headers)
                         self.assertEqual((repeated[0], repeated[2].get("hold")), (200, hold), repeated)
-                        self.assertEqual(self.held_http("GET", endpoint)[2], reply)
+                        self.assertEqual(self.held_result(endpoint)[2], reply)
         parked = the_list.feedback_requests(list_records.load(row.keeper, row.item.id))
         self.assertCountEqual([notice.form_words for notice in parked.values()], ["One.", "Two."])
         self.assertEqual(len(investigation.records(other.id)), 2)
@@ -2668,7 +2696,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(self.held_http("POST", undo)[::2], (200, {"outcome": "undone"}))
             result = f"{send_hold.HOLD_PATH}/{hold_id}"
             self.assertEqual(self.held_http("GET", result, headers={"Origin": "https://elsewhere.invalid"})[0], 403)
-            self.assertEqual(self.held_http("GET", result)[::2],
+            self.assertEqual(self.held_result(result)[::2],
                              (404, {"reason": "This send was undone.", "hold_state": "undone"}))
             self.assertEqual(self.request(result).headers.get("x-send-hold-outcome"), "undone")
             missing = self.request(f"{send_hold.HOLD_PATH}/{send_hold.new_hold_id()}")
@@ -2706,7 +2734,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(status, 202, fields)
             hold = f"{send_hold.HOLD_PATH}/{fields['hold']}"
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
-            status, _, saved = self.held_http("GET", hold)
+            status, _, saved = self.held_result(hold)
             self.assertEqual(status, 200, saved)
             row, = the_list.records(morty.id)
             assert isinstance(row.report, list_records.ListReport)
@@ -2813,7 +2841,7 @@ addEventListener('DOMContentLoaded', async () => {
         with patch.object(change_page, "send_question", return_value=question_outcome()) as send:
             endpoint = f"{send_hold.HOLD_PATH}/{hold_id}"
             self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-            status, _, result = self.held_http("GET", endpoint)
+            status, _, result = self.held_result(endpoint)
             self.assertEqual(status, 200, result)
             send.assert_called_once()
         question, = list_records.load(morty.id, item.id).questions
@@ -2888,7 +2916,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual((status, hold, fields["seconds"]), (202, "held", 1), fields)
             save.assert_not_called()
             self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
-            status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold), (200, ""), answer)
             self.assertTrue({"answer", "version", "delivery_pending"} <= answer.keys(), answer)
             self.assertIs(answer["words_saved"], True)
@@ -2912,7 +2940,7 @@ addEventListener('DOMContentLoaded', async () => {
               patch.object(change_page, "send_to_staff", side_effect=OSError("The owner is offline."))):
             status, hold, fields = self.held_http("POST", review_page.PAGE_PATH, form.encode(), headers=marked)
             self.assertEqual((status, hold), (202, "held"))
-            status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
+            status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer.get("answer")), (200, "", "not works: The proof failed."))
             self.assertEqual(answer.get("send_failure"), "Delivery failed: The owner is offline.")
             self.assertFalse(answer["delivery_pending"])
@@ -6787,11 +6815,11 @@ addEventListener('DOMContentLoaded', async () => {
                 pending = cast(send_hold.PendingFile, json.loads(saved.read_bytes()))
                 self.assertEqual(base64.b64decode(pending["body"]), body)
                 self.assertEqual(self.held_http("POST", endpoint + "/send")[0], 200)
-                status, _, result = self.held_http("GET", endpoint)
+                status, _, result = self.held_result(endpoint)
                 self.assertEqual((status, result), (400, json.loads(direct.body)))
                 for confirmation in range(2):
                     self.assertEqual(self.held_http("POST", endpoint + "/confirm")[0], 200, confirmation)
-                self.assertEqual(self.held_http("GET", endpoint)[0], 404)
+                self.assertEqual(self.held_result(endpoint)[0], 404)
         self.assertCountEqual(self.hold_states(), ["released", "released"] + ["confirmed"] * 4)
         body = json.dumps({**request, "words": "Check. Start 2099-01-01T12:00Z."}).encode()
         saved = self.new_item_http(body, finished=True)
@@ -6801,7 +6829,7 @@ addEventListener('DOMContentLoaded', async () => {
             self.assertEqual(status, 202, fields)
             hold = f"{send_hold.HOLD_PATH}/{fields['hold']}"
             self.assertEqual(self.held_http("POST", hold + "/send")[0], 200)
-            status, _, replay = self.held_http("GET", hold)
+            status, _, replay = self.held_result(hold)
             self.assertEqual((status, replay), (200, json.loads(saved.body)))
         self.assertEqual(len(the_list.records(keeper.id)), 1)
 

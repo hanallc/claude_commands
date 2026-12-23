@@ -635,6 +635,16 @@ class StaffKindTests(StaffTestCase):
         self.assertTrue(synced)
         self.assertEqual(self.staff_file.read_bytes(), before)
 
+    def test_production_unit_refuses_a_changed_process_generation(self) -> None:
+        runner = fixture_member("showrunner", name="process-parent")
+        before = self.staff_file.read_bytes()
+        process = staff.UnitProcess(199101, 123, local_probe=lambda: False)
+        with self.assertRaisesRegex(staff.StaffRefused, "generation changed"):
+            _ = staff.ensure("unit", name="process-director", parent=staff.ReportsTo(runner.id),
+                             worktree=staff.PresentWorktree(remote.local_machine(), self.root / "unit"),
+                             runtime_id=fixture_runtime_id("process-director"), unit_process=process)
+        self.assertEqual(self.staff_file.read_bytes(), before)
+
     def test_peer_unit_admission_proves_the_process_before_the_owner_lock(self) -> None:
         runner = fixture_member("test_showrunner", name="peer-process-owner")
         before = self.staff_file.read_bytes()
