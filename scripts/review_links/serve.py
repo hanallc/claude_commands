@@ -3057,7 +3057,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return
         self.apply_post(route)
 
-    @item_changes.session
+    @item_changes.press
     def apply_post(self, route: SplitResult) -> None:
         server = cast(ReviewLinksServer, self.server)
         if route.path == studio_page.PAGE_PATH and route.query == list_page.DELIVERED_SEEN_QUERY:

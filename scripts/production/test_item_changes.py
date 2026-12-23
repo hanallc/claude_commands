@@ -139,6 +139,24 @@ class ItemWrites(ListPageFixture):
             release()
             self.assertEqual(self.words(), "Words of the stop.")
 
+    def test_a_press_reads_the_list_again_after_another_writer(self) -> None:
+        @item_changes.press
+        def press() -> None:
+            first = item_changes.index()
+            self.assertIs(item_changes.index(), first)
+            store = records.item_store(MORTY.id)
+            with store.locked():
+                the_list.save_item(store, item_changes.route_change(self.saved(), KEY, OWNER.id))
+            second = item_changes.index()
+            self.assertEqual(second.items[self.identity].item, self.saved())
+            self.assertNotEqual(first.items[self.identity].item, self.saved())
+            # A change writer puts its own write in the index.
+            item_changes.edit_change(self.path, "C1", lambda item, key: item_changes.route_change(item, key, MORTY.id))
+            self.assertIs(item_changes.index(), second)
+            self.assertEqual(second.items[self.identity].item, self.saved())
+
+        press()
+
     def test_a_deleted_item_leaves_the_memory(self) -> None:
         other = self.add("Check the other switch")
         kept = weakref.ref(item_changes.index().items[other.id].item)

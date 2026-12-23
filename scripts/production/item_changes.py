@@ -253,7 +253,12 @@ class Index:
                     self.requests[request] = key
 
 
+@dataclass
 class _Request:
+    """The facts of one command. A press of the page server also reads the List again after a write of its process."""
+    follows_writes: bool = False
+    writes: int = -1
+
     @cached_property
     def moved(self) -> bool:
         return list_settings.is_moved(list_settings.Family.CHANGES)
@@ -267,11 +272,21 @@ _current = ContextVar[_Request | None]("change_request", default=None)
 
 
 def session[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Read the List once for one command."""
+    return _with_request(function, _Request)
+
+
+def press[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Read the List once for one press. Its other writers and the other presses also change the List."""
+    return _with_request(function, lambda: _Request(follows_writes=True))
+
+
+def _with_request[**P, R](function: Callable[P, R], request: Callable[[], _Request]) -> Callable[P, R]:
     @wraps(function)
     def run(*args: P.args, **kwargs: P.kwargs) -> R:
         if _current.get() is not None:
             return function(*args, **kwargs)
-        token = _current.set(_Request())
+        token = _current.set(request())
         try:
             return function(*args, **kwargs)
         finally:
@@ -296,7 +311,11 @@ def moved() -> bool:
 
 
 def index() -> Index:
-    return (_current.get() or _Request()).entries
+    request = _current.get() or _Request()
+    if request.follows_writes and request.writes != (writes := record_store.item_writes()):
+        drop_index()
+        request.writes = writes
+    return request.entries
 
 
 type ShownChanges = tuple[dict[str, str], dict[str, tuple[object, ...]]]
@@ -413,6 +432,10 @@ def _locked_items(identities: Collection[str], *, rollback: bool) -> Generator[d
         # Refresh the source before selecting the holder, even when the retry only removed the source copy.
         for name in (updates if rollback else reversed(items)):
             current.update(ScannedListRow(keepers[name], items[name]))
+        request = _current.get()
+        if request is not None and vars(request).get("entries") is current:
+            # The index has these writes.
+            request.writes += len(published)
 
 
 @contextmanager
