@@ -11641,7 +11641,7 @@ def report_overdue_messages(key: review_hold.BatchRecipientKey) -> None:
                 f"{key.value}:{message.native_id}:{message.sent}:{message.text}".encode()).hexdigest()
             with suppress(OSError, ValueError, RecipientResolutionFailed, staff.StaffRefused):
                 send_delay_notice(staff_queue_key(identity), receiver, message.text, f"group-delay:{receipt}",
-                                  shown_sender=shown_sender, unconfirmed=started)
+                                  shown_sender=shown_sender, unconfirmed=started, whole=notice)
 
 
 def delay_notice_attempted(state: KeyState) -> bool:
@@ -11649,11 +11649,11 @@ def delay_notice_attempted(state: KeyState) -> bool:
 
 
 def delay_notice_body(receiver: str, text: str, succeeded: bool, *, shown_sender: str = "",
-                      message_id: str = "", unconfirmed: bool = False) -> str:
-    preview = " ".join(text.split()[:10])[:120]
+                      message_id: str = "", unconfirmed: bool = False, whole: bool = False) -> str:
+    preview = " ".join(text.split()) if whole else " ".join(text.split()[:10])[:120]
     if shown_sender:
         result = "has no delivery receipt" if unconfirmed else "was not delivered"
-        return (f"A removed staff member ({receiver}) missed {message_id}. Contact the producer. "
+        return (f"A removed staff member ({receiver}) missed {message_id}. Contact the owner of the work. "
                 f"“{preview}” The recipient has no staff record. The message from {shown_sender} {result}. "
                 "It stays saved. The worker will send it if the recipient returns.")
     status = (f"The retry succeeded for {receiver}." if succeeded else
@@ -11662,14 +11662,14 @@ def delay_notice_body(receiver: str, text: str, succeeded: bool, *, shown_sender
 
 
 def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succeeded: bool | None = None,
-                      shown_sender: str = "", unconfirmed: bool = False) -> None:
+                      shown_sender: str = "", unconfirmed: bool = False, whole: bool = False) -> None:
     timeout = operation_deadline.remaining(delivery_timeout())
     if succeeded is None:
         states = read_key_states(require_readable=True)
         if key in states and delay_notice_attempted(states[key]):
             return
     body = delay_notice_body(receiver, text, bool(succeeded), shown_sender=shown_sender,
-                             message_id=key.removeprefix("group-delay:"), unconfirmed=unconfirmed)
+                             message_id=key.removeprefix("group-delay:"), unconfirmed=unconfirmed, whole=whole)
     summary = ("Recipient has no staff record" if shown_sender else
                "Delivery retry succeeded" if succeeded else "Grouped message delivery failed")
     result = send(Options(RosterLookup(address), "send.py", summary,

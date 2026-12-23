@@ -3004,6 +3004,8 @@ class SendTests(SendFixture):
                     messages.append(dict(item, key="detached-run:done", message_id="done"))
                 if case.endswith(":"):
                     item["key"] = case + "earlier"
+                    item["text"] = send.delay_notice_body("first reader", "Read the first report.", False,
+                                                          shown_sender="writer", message_id="3b0c6d1e-5f2a-4c7b-9d8e-1a2b3c4d5e6f")
                 saved = json.dumps({
                     "typed_at": None, "messages": messages, "releasing": None, "ready": False,
                     "timer": {"unit": timer.unit, "epoch": at.timestamp() + 60}, "paused": [],
@@ -3023,6 +3025,7 @@ class SendTests(SendFixture):
                         self.assertEqual(escalation.to, f"uds:{self.root / 'owner.sock'}")
                         self.assertEqual(escalation.key, f"group-delay:{case}")
                         self.assertTrue(send.once_accepted(f"group-delay:{case}"))
+                        self.assertIn(str(item["text"]), escalation.text)
                         continue
                     if case in ("one address", "three addresses"):
                         _ = write_config_fixture(self.root / "config/send_repeat_guard.conf", "repeat_count=3\n")
@@ -3046,7 +3049,7 @@ class SendTests(SendFixture):
                             opening = " ".join(delivered_notice.text.split()[:10])
                             self.assertIn(f"({address})", opening)
                             self.assertIn(f"{address}-{index}", opening)
-                            self.assertIn("Contact the producer", opening)
+                            self.assertIn("Contact the owner", opening)
                             self.assertEqual(delivered_notice.to, f"uds:{self.root / 'fixture.sock'}")
                             self.assertIn(str(item["text"]), delivered_notice.text)
                             self.assertIn(repeat_guard.digest("literal-v2\0" + delivered_notice.text), guard.floods)

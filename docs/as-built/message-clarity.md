@@ -139,8 +139,9 @@ If the sender has no staff row, the worker saves no attempt and checks again on 
 
 For an ordinary message with an ID, the worker checks the complete staff list.
 If neither the staff ID nor the current session matches, the worker sends “Recipient has no staff record”.
-The notice starts with the recipient address, the message ID and the instruction to contact the producer.
+The notice starts with the recipient address, the message ID and the instruction to contact the owner of the work.
 The worker includes the first ten words of the message and names the sender.
+For a saved delivery notice, the worker includes the full text of that notice.
 The message stays saved for delivery if the recipient returns.
 If the sender has no staff row, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
 If the worker cannot find exactly one holder, it checks again on the next retry.
