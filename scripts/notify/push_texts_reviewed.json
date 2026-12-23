@@ -11,6 +11,76 @@
       "time": "2026-12-15T03:46:43.050795-05:00"
     }
   },
+  "accounts.restart_failed": {
+    "one_long_name": {
+      "objections": [
+        {
+          "quote": "sdlc-account-migra\u2026 did not start on claude3",
+          "rule": "reader-starts-cold"
+        },
+        {
+          "quote": "did not start on claude3",
+          "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "/agents resume sdlc-account-migration-verification --to claude3",
+          "rule": "first-150-stand-alone"
+        },
+        {
+          "quote": "sdlc-account-migra\u2026 did not start on claude3",
+          "rule": "title-names-the-stake"
+        }
+      ],
+      "reviewer": "user-spec: nate, Dec 23 2026 14:47 +07 via linus, on the name only: \"messages like this shouldn't have a namespace of shutdown they should have a namespace of account or accounts\"; the words of the message are unchanged since his yes of Nov 24 11:41 PST (producer 01a19d07-c162-7b43-bb48-3ee6c913b3f0 adhoc review); reviewer: claude-opus-5-6",
+      "sha256": "7107c8538f0f929f0c95749b8f189ede01b8846583ea58476ba1358bf0f5ce13",
+      "time": "2026-12-23T03:10:59.088430-05:00"
+    },
+    "typical": {
+      "objections": [
+        {
+          "quote": "sdlc did not start on claude4",
+          "rule": "reader-starts-cold"
+        },
+        {
+          "quote": "sdlc did not start on claude4",
+          "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "/agents resume sdlc --to claude4",
+          "rule": "first-150-stand-alone"
+        }
+      ],
+      "reviewer": "user-spec: nate, Dec 23 2026 14:47 +07 via linus, on the name only: \"messages like this shouldn't have a namespace of shutdown they should have a namespace of account or accounts\"; the words of the message are unchanged since his yes of Nov 24 11:41 PST (producer 01a19d07-c162-7b43-bb48-3ee6c913b3f0 adhoc review); reviewer: claude-opus-5-6",
+      "sha256": "7107c8538f0f929f0c95749b8f189ede01b8846583ea58476ba1358bf0f5ce13",
+      "time": "2026-12-23T03:10:51.679186-05:00"
+    },
+    "unnamed": {
+      "objections": [
+        {
+          "quote": "A session did not start on codex2",
+          "rule": "reader-starts-cold"
+        },
+        {
+          "quote": "A session did not start on codex2",
+          "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "/agents resume 019b3a40-4250-7000-8000-000000000103 --to codex2",
+          "rule": "first-150-stand-alone"
+        }
+      ],
+      "reviewer": "user-spec: nate, Dec 23 2026 14:47 +07 via linus, on the name only: \"messages like this shouldn't have a namespace of shutdown they should have a namespace of account or accounts\"; the words of the message are unchanged since his yes of Nov 24 11:41 PST (producer 01a19d07-c162-7b43-bb48-3ee6c913b3f0 adhoc review); reviewer: claude-opus-5-6",
+      "sha256": "7107c8538f0f929f0c95749b8f189ede01b8846583ea58476ba1358bf0f5ce13",
+      "time": "2026-12-23T03:11:06.157064-05:00"
+    }
+  },
+  "accounts.restart_waits_for_quota": {
+    "typical": {
+      "reviewer": "claude-opus-5-6",
+      "sha256": "b1c25188f2ba7190d09c5c5bc524737e9d3c34c5d02526d0f31d8af9e93b7c0d",
+      "time": "2026-12-23T03:20:59.421349-05:00"
+    }
+  },
   "alert.blocked": {
     "typical": {
       "objections": [],
@@ -508,25 +578,6 @@
       "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:29.093981-05:00"
     },
-    "waiting": {
-      "objections": [
-        {
-          "quote": "codex2 is running on paid credits",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "2,114 credits left; the run-out time is unknown.",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "2,114 credits left; the run-out time is unknown.",
-          "rule": "push-only-what-the-user-must-do"
-        }
-      ],
-      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; reviewer: claude-opus-5-5",
-      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
-      "time": "2026-12-07T12:54:47.979291-05:00"
-    },
     "queued": {
       "objections": [
         {
@@ -587,6 +638,25 @@
       "reviewer": "user-spec: nate: Approved on the Images page (item 221 before/after pair), 11:14 PST Nov 24; reviewer: claude-opus-5-5",
       "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
       "time": "2026-11-24T14:20:45.212171-05:00"
+    },
+    "waiting": {
+      "objections": [
+        {
+          "quote": "codex2 is running on paid credits",
+          "rule": "reader-starts-cold"
+        },
+        {
+          "quote": "2,114 credits left; the run-out time is unknown.",
+          "rule": "what-happened-why-what-you-do"
+        },
+        {
+          "quote": "2,114 credits left; the run-out time is unknown.",
+          "rule": "push-only-what-the-user-must-do"
+        }
+      ],
+      "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 12; reviewer: claude-opus-5-5",
+      "sha256": "008269c667956fb31897b96fdaef62c1d6968d6fb58c67a057fe494342275fa9",
+      "time": "2026-12-07T12:54:47.979291-05:00"
     },
     "zero_use": {
       "objections": [
@@ -727,6 +797,21 @@
       "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
       "time": "2026-12-07T13:18:47.208956-05:00"
     },
+    "queued": {
+      "objections": [
+        {
+          "quote": "codex1 is empty; workers wait for their queued move",
+          "rule": "push-only-what-the-user-must-do"
+        },
+        {
+          "quote": "codex1",
+          "rule": "reader-starts-cold"
+        }
+      ],
+      "reviewer": "user-spec: nate typed in the accounts pane on 2026-11-22: approve push texts quota.codex_next_move, quota.codex_workers_stay and quota.claude_next_move; reviewer: claude-opus-5-5",
+      "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
+      "time": "2026-11-22T21:28:41.382725-05:00"
+    },
     "waiting": {
       "objections": [
         {
@@ -745,21 +830,6 @@
       "reviewer": "user-spec: item1716 wednesday plan Phase 6 spec 15; reviewer: claude-opus-5-5",
       "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
       "time": "2026-12-07T13:18:40.268862-05:00"
-    },
-    "queued": {
-      "objections": [
-        {
-          "quote": "codex1 is empty; workers wait for their queued move",
-          "rule": "push-only-what-the-user-must-do"
-        },
-        {
-          "quote": "codex1",
-          "rule": "reader-starts-cold"
-        }
-      ],
-      "reviewer": "user-spec: nate typed in the accounts pane on 2026-11-22: approve push texts quota.codex_next_move, quota.codex_workers_stay and quota.claude_next_move; reviewer: claude-opus-5-5",
-      "sha256": "7d8790903834a85ff42dcc135e1b4034c956267efe9894bd6439a5eb404c2167",
-      "time": "2026-11-22T21:28:41.382725-05:00"
     }
   },
   "quota.paid_credits": {
@@ -1134,77 +1204,6 @@
       "reviewer": "opus",
       "sha256": "2e17d7c3028fdd3491f34b3599cd2af20308e3ca5c7c9170fc6cee6c11086ff6",
       "time": "2026-10-26T20:42:04.292331-04:00"
-    }
-  },
-  "shutdown.restart_failed": {
-    "one_long_name": {
-      "objections": [
-        {
-          "quote": "account-migration… did not start on claude3",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "claude3",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "account-migration… did not start on claude3",
-          "rule": "title-names-the-stake"
-        },
-        {
-          "quote": "/agents resume account-migration-verification --to claude3",
-          "rule": "first-150-stand-alone"
-        }
-      ],
-      "reviewer": "user-spec: nate, producer 01a19d07-c162-7b43-bb48-3ee6c913b3f0 adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
-      "sha256": "4dfa5026c716183bebde25aedaca59c4da50acc519059caa22f44621bb88f57d",
-      "time": "2026-11-24T16:23:49.297665-05:00"
-    },
-    "typical": {
-      "objections": [
-        {
-          "quote": "trunk did not start on claude4",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "trunk did not start on claude4",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "trunk did not start on claude4",
-          "rule": "title-names-the-stake"
-        },
-        {
-          "quote": "the body names the trunk pane or session, which the Action line does not name",
-          "rule": "push-one-action"
-        }
-      ],
-      "reviewer": "user-spec: nate, producer 01a19d07-c162-7b43-bb48-3ee6c913b3f0 adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
-      "sha256": "4dfa5026c716183bebde25aedaca59c4da50acc519059caa22f44621bb88f57d",
-      "time": "2026-11-24T16:23:42.738478-05:00"
-    },
-    "unnamed": {
-      "objections": [
-        {
-          "quote": "codex2",
-          "rule": "reader-starts-cold"
-        },
-        {
-          "quote": "A session did not start on codex2",
-          "rule": "what-happened-why-what-you-do"
-        },
-        {
-          "quote": "A session did not start on codex2",
-          "rule": "title-names-the-stake"
-        },
-        {
-          "quote": "In the natedev session, run: /agents resume 019b3a40-4250-7000-8000-000000000103 --to codex2",
-          "rule": "first-150-stand-alone"
-        }
-      ],
-      "reviewer": "user-spec: nate, producer 01a19d07-c162-7b43-bb48-3ee6c913b3f0 adhoc review Nov 24 11:41 PST, \"yes\" to: title \"trunk did not start on claude4\"; action \"In the natedev session, run: /agents resume trunk --to claude4\"; no body; no message for a unit that its watchdog starts again; no-name case \"A session did not start on claude4\"; reviewer: claude-opus-5-5",
-      "sha256": "4dfa5026c716183bebde25aedaca59c4da50acc519059caa22f44621bb88f57d",
-      "time": "2026-11-24T16:23:56.264699-05:00"
     }
   },
   "silence.auto_off": {
