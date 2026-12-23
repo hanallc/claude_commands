@@ -36,7 +36,7 @@ A path that reports a refusal only in its result file needs a launch journal row
 
 | Number | Alerts page name | Starts | Repeats | Clears |
 | --- | --- | --- | --- | --- |
-| 70 | AWS launch problem | AWS refuses a test run for a cause other than no capacity | Once per open cause | bob clears the line |
+| 70 | AWS launch problem | AWS refuses a test run for a cause other than no capacity | Once per open cause | The receiver clears the line |
 | 73 | Cost read failed | Second consecutive failed AWS cost read | Once per streak | Next good cost read |
 | 77 | AWS service restarted | `NRestarts` increases | Once per observed increase | The service completes a tick |
 

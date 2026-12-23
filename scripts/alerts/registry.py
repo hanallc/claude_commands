@@ -383,7 +383,7 @@ SECTIONS: tuple[Section, ...] = (
               "scripts/alerts/aws_reads.py"),
         Alert(70, "AWS launch problem", "AWS refuses a test run for a cause other than no capacity",
               NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Once per open cause"),
-              "bob clears the line",
+              "The receiver clears the line",
               "scripts/aws_target/launch_watch.py"),
         Alert(77, "AWS service restarted", "The AWS service restarts after a failure", NONE,
               DutyRoute("aws_target", "notification_recipient"), _fixed("Per restart count increase"),

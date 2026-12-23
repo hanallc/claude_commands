@@ -303,7 +303,7 @@ def record_active(state: WatchState) -> None:
             active.record(ALERT, active.ActiveAlert(happened="AWS did not start a test run.",
                 since=min(cause["first_at"] for _, cause, _ in causes), action="Clear each cause after the fix.",
                 notice="\n".join(lines), sent_to="\n".join(dict.fromkeys(status for _, _, status in causes)),
-                clears="bob clears the line"))
+                clears="The receiver clears the line"))
     except OSError as error:
         print(f'AWS launch watch: cannot update the alert ({type(error).__name__})', file=sys.stderr)
 

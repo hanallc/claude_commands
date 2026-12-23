@@ -94,7 +94,7 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(registry.parts_text(launch_problem.threshold, configs), "—")
         self.assertEqual(launch_problem.goes_to, registry.DutyRoute("aws_target", "notification_recipient"))
         self.assertEqual(registry.parts_text(launch_problem.repeats, configs), "Once per open cause")
-        self.assertEqual(launch_problem.clears, "bob clears the line")
+        self.assertEqual(launch_problem.clears, "The receiver clears the line")
         self.assertEqual(launch_problem.program, "scripts/aws_target/launch_watch.py")
         self.assertIs(launch_problem.switch, registry.Switch.ON)
 
