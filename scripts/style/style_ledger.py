@@ -16040,6 +16040,12 @@ def _parser(prog: str) -> argparse.ArgumentParser:
     return parser
 
 
+def load_action_modules(*names: str) -> None:
+    """Load deferred imports before a long command can span a checkout update."""
+    for name in names:
+        _ = import_module(f"scripts.{name}")
+
+
 def main() -> None:
     parser = _parser(os.path.basename(sys.argv[0]))
     args = parser.parse_args(namespace=LedgerArguments())
@@ -16057,6 +16063,8 @@ def main() -> None:
             parser.error(f"held {args.action} --by requires a name")
     if args.command == "ticket" and args.action == "checkpoint" and bool(args.session_dir) != bool(args.phase):
         parser.error("ticket checkpoint takes --session-dir and --phase together")
+    if args.command == "held" and args.action in ("add", "replace", "built", "unbuilt", "recheck-merged"):
+        load_action_modules("lib.unit_runs", "production.unit_names")
     try:
         access = (LedgerAccess.HELD_CORRECTION_PREVIEW
                   if args.command == "correct-clean-to-held" and args.dry_run else LedgerAccess.READ_WRITE)

@@ -4851,6 +4851,14 @@ def main(argv: list[str]) -> int:
     _ = ticket_widen.add_argument("--by", required=True)
     _ = ticket_widen.add_argument("--session-dir", default="")
     args = cast(PlanArguments, parser.parse_args(argv))
+    if args.command in ("next-phase", "gate", "split"):
+        style_ledger.load_action_modules("style.coverage_report", "direct.phase_reservation", "berth.work_name", "lib.scratch")
+    if args.command == "next-phase":
+        style_ledger.load_action_modules("prioritize.renumber", "whoami.quota_state")
+    elif args.command == "gate":
+        style_ledger.load_action_modules("style.bulk_rename", "mac_test.claim_state")
+    elif args.command == "split":
+        style_ledger.load_action_modules("style.worker_group")
     if args.command in ("split", "next-phase"):
         _remove_stopped_splits(args.repo)
     if args.command == "split":
