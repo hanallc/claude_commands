@@ -554,6 +554,7 @@ agents_slice=app-agents.slice
     _ = (configuration / "script_prompts.conf").write_text("# whole: 1..\nmax_records=4096\n")
     with (configuration / "accounts.conf").open("a") as settings:
         _ = settings.write("# range: 0..300\nmove.stuck_seconds=75\n# whole: 1..10080\nmove.alert_repeat_minutes=1440\n")
+        _ = settings.write("# range: 1..\nmove.admitted_claim_lease_seconds=30\n")
     _ = (configuration / "shutdown.conf").write_text("""\
 # whole: 1..300
 stop_grace_seconds=2
