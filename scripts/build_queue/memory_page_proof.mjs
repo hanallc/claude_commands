@@ -5084,7 +5084,7 @@ try {
             const running=tokenReview.walk.find(row=>row.queued&&!row.ci);
             tokenReview.walk=[
               {...running,name:'hana nextest',unit:'queue',machine:'claude-aws',tokens:6,
-                machine_name:'c7a.4xlarge',started_at:tokenReview.read_at-3600,
+                machine_name:'c7a.4xlarge',aws_region:'eu-south-2',started_at:tokenReview.read_at-3600,
                 launch:{launch_id:'eu-south-2:i-original',elapsed_seconds:1800},
                 spot_price:{usd_per_hour:'0.60',source:'saved Spot price',zone:'eu-south-2b'}},
               {...running,name:'tools nextest',unit:'tests',machine:'natedev',machine_name:'natedev',pid:51},
@@ -5127,7 +5127,11 @@ try {
                 observer.observe(cell,{childList:true,subtree:true,characterData:true});
               });
               const cases={};
-              const result=(name,key)=>{cases[name]=[status.dataset.state,...pair(key)];};
+              const regions={};
+              const result=(name,key)=>{
+                cases[name]=[status.dataset.state,...pair(key)];
+                regions[name]=costCell(key).parentElement.querySelector('.machine-region').textContent;
+              };
               const afterCostTick=(name,key)=>{
                 refreshRunningCosts();
                 result(name,key);
@@ -5232,7 +5236,7 @@ try {
                 result('Late rate change');
                 const lateRate=value(costCell().dataset.tip,'Spot price');
                 hideTip();
-                const replacement=updateRow(priced(lower,'0.60'),{machine_name:'c7a.8xlarge',
+                const replacement=updateRow(priced(lower,'0.60'),{machine_name:'c7a.8xlarge',aws_region:'eu-west-1',
                   launch:{launch_id:'replacement',elapsed_seconds:1200}});
                 await read(updateRow(replacement,{spot_price:undefined}));
                 result('Late replacement without a price');
@@ -5313,7 +5317,7 @@ try {
                 await read(move);
                 if(!beginQueueDrag(members[1].row_id,null)) throw new Error('The Cost move did not start.');
                 try {
-                  await read(updateRow(priced(move,'1.20'),{machine_name:'c7a.12xlarge',
+                  await read(updateRow(priced(move,'1.20'),{machine_name:'c7a.12xlarge',aws_region:'us-east-2',
                     launch:{launch_id:'move-replacement',elapsed_seconds:900}}));
                   result('Live replacement during a move');
                   previewQueueMove(queueDrag.items[0]);
@@ -5349,7 +5353,7 @@ try {
                 result('cost rounds to three decimals','cost-precision');
                 result('cost rounds up at the midpoint','cost-rounding');
                 const box=${comparisonImages} ? document.querySelector('.walk-table').getBoundingClientRect() : null;
-                return {...columns,cases,initial,afterTick,afterClockChange,feedReads:tickFeedReads,lateRate,untimed,
+                return {...columns,cases,regions,initial,afterTick,afterClockChange,feedReads:tickFeedReads,lateRate,untimed,
                   clip:box ? {x:Math.floor(box.left)-4,y:Math.floor(box.top+scrollY)-4,
                     width:Math.ceil(box.width)+8,height:Math.ceil(box.height)+8,scale:1} : undefined};
               } finally {
@@ -5402,6 +5406,15 @@ try {
               ['cost rounds to three decimals','Live','c7a.4xlarge','$0.032'],
               ['cost rounds up at the midpoint','Live','c7a.4xlarge','$0.060'],
             ]) assert.deepEqual(runColumns.cases[name],[state,machine,cost],name);
+            for (const [name,region] of [
+              ['Late replacement without a price','eu-south-2'],
+              ['Late replacement','eu-south-2'],
+              ['first row while Late','eu-west-1'],
+              ['Live replacement at the same read_at','eu-west-1'],
+              ['Live replacement during a move','us-east-2'],
+              ['old queue preview','us-east-2'],
+              ['finished run after a preview redraw','us-east-2'],
+            ]) assert.equal(runColumns.regions[name],region,name);
             assert.equal(runColumns.lateRate,'$0.30 / hr');
             assert.equal(runColumns.untimed,'$0.60 / hr');
             assert.equal(runColumns.previewRate,'$1.20 / hr');

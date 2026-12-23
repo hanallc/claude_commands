@@ -716,6 +716,8 @@ class RunningMachineFields(TypedDict):
     machine_name: NotRequired[str]
     machine_place: NotRequired[str]
     machine_kind: NotRequired[AwsMachineKind]
+    # The AWS region from the launch record or the run's report.
+    aws_region: NotRequired[str]
     launch: NotRequired[RunningLaunch]
     spot_price: NotRequired[RunningSpotPrice]
     trial_wait: NotRequired[RunningTrialWait]
@@ -739,8 +741,6 @@ class RowQueueNotes(CallNotes):
     priority_lines: NotRequired[list[str]]
     ci_label: NotRequired[str]
     runs_on: NotRequired[str]
-    # The AWS region of a run on an AWS machine, as the box reported it.
-    aws_region: NotRequired[str]
     because: NotRequired[str]
     mac_text: NotRequired[str]
     targets: NotRequired[list[str]]
@@ -1276,6 +1276,7 @@ class RunningAwsPrices:
         fields: RunningMachineFields = {"machine_name": size} if size else {}
         if not region:
             return fields
+        fields["aws_region"] = region
         fields["launch"] = self.launch_timing(region, instance, launch.get("launched_at"))
         rate = self.zone_prices(directory).get((region, size, zone))
         if rate is not None:
@@ -5454,10 +5455,11 @@ def reading(configuration: FeedConfiguration | conf.UseConfiguredValue = conf.Us
                     "runs_on": CLOUD_RUNS_ON, "because": gate_reasons or "natedev when AWS cannot start",
                     "targets": ["aws"], "machine_waits": []}
             else:
+                running_cloud: CloudRunRow = {**values, "started_at": cloud.started_at or cloud.since,
+                                             "run_folder": RunFolderNotReported()}
                 if isinstance(cloud.progress, cloud_progress.CloudProgress) and cloud.progress.region:
-                    values["aws_region"] = cloud.progress.region
-                work_rows.append({**values, "started_at": cloud.started_at or cloud.since,
-                                  "run_folder": RunFolderNotReported(),
+                    running_cloud["aws_region"] = cloud.progress.region
+                work_rows.append({**running_cloud,
                                   **aws_prices.legacy(cloud, owner_arguments if isinstance(owner_arguments, list) else ())})
         work_rows.sort(key=lambda row: row["started_at"])
     visible_waits = limits_view.visible_waits(model, {place: row["name"] for place, row in waiters.items()},

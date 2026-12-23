@@ -2376,6 +2376,25 @@ document.getElementById("result").textContent =
         self.assertNotIn("launch", linked)
         self.assertEqual(unlinked.get("machine_name"), "—")
 
+    def test_priced_scaler_launch_reports_its_region_without_remote_use(self) -> None:
+        reading, dispatch = self.scaler_type_fixture()
+        now = reading.explanation.now
+        region, zone, size = "eu-south-2", "eu-south-2b", "c7a.4xlarge"
+        folder = self.root / "launched-gate"
+        folder.mkdir()
+        _ = (folder / "launch.json").write_text(json.dumps({"instance": "i-scaler", "region": region,
+            "zone": zone, "arguments": {"InstanceType": size}, "launched_at": now - 24}))
+        _ = dispatch.binding.journal.write_text(wire.encode_record(replace(dispatch, folders=(folder,))))
+        _ = write_config_fixture(self.root / "aws_target.conf", "price_max_age_seconds=3600\ncredentials_profile=fixture\n")
+        ledger.write_spot_prices(dispatch.binding.directory,
+                                 (ledger.RegionalSpotPrice(region, zone, size, Decimal("0.4"), int(now)),))
+
+        page = self.read_aws_rows_without_processes(reading)
+        linked, unlinked = (row for row in page["walk"] if row.get("scaler_run"))
+        self.assertEqual(linked.get("aws_region"), region)
+        self.assertEqual(linked.get("spot_price"), {"usd_per_hour": "0.4", "source": ledger.SAVED_SPOT_PRICE, "zone": zone})
+        self.assertNotIn("aws_region", unlinked)
+
     def test_running_prices_require_a_link_to_the_aws_launch(self) -> None:
         reading, dispatch = self.scaler_type_fixture()
         now = reading.explanation.now
@@ -3423,8 +3442,9 @@ process.stdout.write(JSON.stringify({
   tools:[tipText('tools',data)],
   table:$("walk").innerHTML}));
 """
-        executable = node_executable()
-        result = subprocess.run([executable, "-e", javascript], input=json.dumps(payload), text=True,
+        script_path = self.root / "render_assignment_table.cjs"
+        _ = script_path.write_text(javascript, encoding="utf-8")
+        result = subprocess.run([node_executable(), str(script_path)], input=json.dumps(payload), text=True,
             capture_output=True, timeout=test_hang_guard.TEST_HANG_GUARD_SECS, check=False)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         rendered = cast(dict[str, object], json.loads(result.stdout))
