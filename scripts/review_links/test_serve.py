@@ -470,14 +470,17 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
    if(entry.path==='{path}') saved.push(new URLSearchParams(entry.body).get('card'));
   }}
  }};
- window.addEventListener('storage',record);
+ // The top page stores each save, so its frame receives the storage event.
+ const view=page().defaultView;
+ view.addEventListener('storage',record);
  try{{
   const clear=card.querySelector('[data-for-you-clear]');
   clear.click();
   clear.click();
   await until(()=>stops().querySelector('[data-for-you-cards][data-count="{count}"]'));
+  await until(()=>saved.length);
   check(saved.length===1 && saved[0]===card.dataset.clearId,'Expected one stored Clear request. Got '+saved);
- }}finally{{window.removeEventListener('storage',record);}}
+ }}finally{{view.removeEventListener('storage',record);}}
  check(!stops().querySelector(selector),'The fresh read removes the cleared card.');
 }})();
 """)
