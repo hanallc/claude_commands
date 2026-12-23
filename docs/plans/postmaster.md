@@ -535,6 +535,7 @@ On main, a send can still fail and require manual recovery.
 1. Cut (postmaster-laterun-r1 8aab17f454, main 8ef48ad90c): a pane change during a resume is retried; restore defers worker anomalies; worker.end prints its close reason; one line for each unreadable pane.
 2. Second row (phase laterun2, postmaster-laterun2-r1 965d06f15d) is on main f7ea600960: each unmatched stopped run reports its reason and one director notice; worker results stay after staff read errors; one director attempt per drain.
 3. Third row (phases laterun3, laterun4 and laterun5, postmaster-laterun4-r2 2274d132b9) is on main c0cf95c44b: a run result goes to the worker first. After three copies or 15 minutes it goes to the director. A result after a stop goes only to the director. Old and new programs can run together.
+4. Fourth row (phase laterun6, postmaster-laterun6-r2 206fda5fed) is on main 070f5cdcd1: the repeat guard no longer holds the notice of a run result to the director. Five old results waited behind the guard.
 
 ## Phase retire — a message to a removed recipient reaches a person (List 5893)  · status: done (on main 2c878c230e)
 1. Cut (phase retire2, postmaster-retire2-r1 60da10732c, main 2c878c230e): when a saved group has no staff recipient, Send uses its late notice to tell the sender. A sender with no staff row gives the notice to the holder of `MESSAGE_OWNER_NOTICES`.
@@ -556,7 +557,7 @@ On main, a send can still fail and require manual recovery.
 1. Cut (postmaster-waittest-r1 0b3db76c3a, main 8ef48ad90c): log_release_wait writes under one lock; the test gives each thread its own clock.
 2. Second row (phase waittest2, postmaster-waittest2-r3 c2f9e3dc40) is on main d76c4ea928: each message log row is one os.write to an O_APPEND file with no lock and no time limit; a short write is completed and a broken row boundary repaired.
 
-## Phase keylog — a shorter wait for the message lock (List 3153)  · status: second part waits for its merge
+## Phase keylog — a shorter wait for the message lock (List 3153)  · status: second part done (on main 070f5cdcd1)
 1. First part (row 1a, main adb7ff9518): the key file has one line for each key, and the tools can also read a file of changes. No tool writes that file yet.
 2. Second part (postmaster-keylog-r10 963ea4d5a2): once each day the tool removes finished event keys that are more than 7 days old.
 3. The content of three saved groups of Dec 15 is not known. Their records have no delivery stage. No message was lost without a notice after Dec 17.
