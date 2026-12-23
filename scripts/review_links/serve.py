@@ -3108,7 +3108,9 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             try:
                 with change_page.file_change_actions(review_actions.file_change_work):
                     delivery, answer = change_browser.submit(browser, body, server.delivery_status)
-            except (review_items.ReviewRecordChanged, change_page.QuestionAnswerRefused, question_record.AnswerRefused):
+            except (review_items.ReviewRecordChanged, change_page.QuestionAnswerRefused, question_record.AnswerRefused) as error:
+                if isinstance(error, change_page.QuestionClosed) and self.repeated_answer(fields):
+                    return
                 if not moved:
                     raise
                 _ = self.moved_action(key, fields, self.moved_request(body), message_only=True)
@@ -3143,6 +3145,18 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 change_page.deliver(change_page.finish_verdict_cleanup(delivery, server.delivery_status), server.delivery_status)
             except OSError as error:
                 print(f"review-links delivery status: {error}", file=sys.stderr)
+
+    def repeated_answer(self, fields: dict[str, list[str]]) -> bool:
+        """Return the receipt when the closed question holds this same answer. The first save owns its message."""
+        server = cast(ReviewLinksServer, self.server)
+        read = cast(Callable[[Path, dict[str, str], float], send_hold.Receipt],
+                    import_module("scripts.review_links.save_receipts").browser_receipt)
+        with server.delivery_status.locked():
+            receipt = read(server.delivery_status.root, {name: values[0] for name, values in fields.items()}, 0.0)
+        if not isinstance(receipt, send_hold.Done):
+            return False
+        self.json_response(receipt.status, receipt.response)
+        return True
 
     def tailscale_refusal(self) -> str:
         server = cast(ReviewLinksServer, self.server)

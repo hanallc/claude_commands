@@ -807,7 +807,7 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
     if key.startswith(("question/", new_item_dialog.KEY_PREFIX)):
         question = next((item for item in prepared.questions if item.key == key), None)
         if question is None:
-            raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
+            raise change_page.QuestionClosed()
         if outcome not in ("answer", "followup", "skip", "question", "feedback"):
             raise question_record.AnswerRefused("use the answer form on this page")
         if outcome != "skip" and not fields["feedback"][0].strip():
@@ -821,7 +821,7 @@ def submit(browser: ReviewBrowser, body: str, status: change_page.DeliveryStatus
             try:
                 record = update_registration.current_open_question(question.record, "questions")
             except update_registration.RegistrationFailure as error:
-                raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page") from error
+                raise change_page.QuestionClosed() from error
             route = question_route(record, staff.snapshot())
             if (revision and revision != route.signature) or not receiver_matches(route.receivers()):
                 raise review_items.ReviewRecordChanged("This item changed. Check it again before saving.")
@@ -1143,7 +1143,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
     # The delivery lock prevents startup recovery from reading an answer during its save.
     with status.locked():
         if queue_save and update_registration.read_question_record(question.record.path, question.owner).status != "open":
-            raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page")
+            raise change_page.QuestionClosed()
         previous_page = status.metadata_page(page)
         previous_slots = status.slots(page, page.rows[0])
         attempt = secrets.token_hex()
@@ -1178,7 +1178,7 @@ def submit_question(question: WaitingQuestion, outcome: change_page.QuestionOutc
             finally:
                 _ = status.request_attempts.pop(attempt, None)
             if isinstance(error, update_registration.RegistrationFailure):
-                raise change_page.QuestionAnswerRefused("this question is no longer open; refresh the page") from error
+                raise change_page.QuestionClosed() from error
             raise
         intent = replace(intent, recipients=(recipient,))
         page = replace(page, saved={**saved, "saved": True})
