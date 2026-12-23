@@ -522,7 +522,9 @@ If a busy lock stops the first late notice, the author's mailbox keeps the notic
 After the worker confirms absence, it saves the reason and stops retries.
 If the shown name has the form `send.py in <session>`, the saved sender IDs select the reader of these notices.
 If the shown name is another name without an address, such as a program name, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
-If the sender has no staff row, or ends before its notice arrives, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
+If the sender has no staff row, or no receipt confirms its notice, the holder of `MESSAGE_OWNER_NOTICES` gets the notice.
+If Send refuses a late notice, the holder gets it. The worker saves the attempt after that.
+If the first delivery had no receipt, the retry notice for a program goes to the agent that started the program.
 The session can collect the saved messages when it returns.
 The worker delivers other older rows without `kept_notice_at` without a late notice.
 The worker checks the notice deadline even if the conversation lock stays busy.

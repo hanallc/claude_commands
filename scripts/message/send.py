@@ -2749,8 +2749,8 @@ def log_replaced_locked(original: list[QueueRow], kept: list[QueueRow]) -> None:
             log_kept_locked(row.message, "removed", "a newer send replaced the queued copy")
 
 
-def log_kept_locked(item: QueuedMessage, event: str, detail: str) -> None:
-    if not active_kept(item) or "kept_id" not in item:
+def log_kept_locked(item: QueuedMessage, event: str, detail: str, *, parked: bool = False) -> None:
+    if not (parked or active_kept(item)) or "kept_id" not in item:
         return
     outcome: Outcome = "sent" if event in ("delivered", "handoff") else "skipped" if event == "removed" else "kept"
     if event == "handoff" and item["reason"] == RUN_RESULT:
@@ -11727,6 +11727,10 @@ def send_delay_notice(address: str, receiver: str, text: str, key: str, *, succe
                      body, None, once_per_key=True))
     if succeeded is None and not shown_sender:
         # A busy lock can stop the send before delivery. Only a completed attempt counts.
+        if result.outcome in ("failed", "refused"):
+            # No mailbox has this notice. Its address can be an ended conversation.
+            result = keep_for_reader(address, "send.py", body, result.detail, key, staff.authority_snapshot(),
+                                     context=OrdinaryMessage.ORDINARY)
         if result.outcome in ("retry", "pending"):
             raise OSError(result.detail)
         with key_states(require_readable=True) as saved:
@@ -14155,8 +14159,8 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 alternate_key = "missing-recipient:alternate:" + notice_key.removeprefix("missing-recipient:owner:")
                 _ = queue_reader_notice(alternate, membership, alternate_key, owner, entry["from"], result.detail, entry["text"])
         park = not isinstance(result, (UncertainRelayDelivery, WorkerMessageUnconfirmed)) and result.outcome != "pending"
-        if park and not notice_key.startswith(READER_NOTICES):
-            # This notice was for a sender. The sender can end after the notice gets its address.
+        if not notice_key.startswith(READER_NOTICES):
+            # This notice was for a sender. No receipt proves that the sender has it.
             _ = keep_for_reader(entry["to"], entry["from"], entry["text"], result.detail,
                                 notice_key.removeprefix("missing-recipient:"), staff.authority_snapshot(),
                                 context=entry.get("result_context", OrdinaryMessage.ORDINARY))
@@ -17518,6 +17522,8 @@ def remove_results_without_readers(paths: set[Path]) -> None:
                 _rewrite_queue(path, [row for row in rows if not isinstance(row, ReadableQueueRow) or not unread(row.message)])
                 _forget_kept_receipts_locked([receipt for entry in removed
                                               for receipt in (entry.get("kept_receipt", ""), kept_attempt_key(entry)) if receipt])
+                for entry in removed:
+                    log_kept_locked(entry, "removed", "The director accepted the result. The worker left the staff.", parked=True)
         except (OSError, ValueError) as error:
             report_release_error(path.name, f"accepted result removal: {path}: {error}")
 
@@ -17527,13 +17533,14 @@ def check_result_timers() -> None:
     results: set[staff.StaffId] = set()
     accepted: set[Path] = set()
     _ = restore_kept_notices(result_mailboxes=results, accepted_results=accepted)
-    remove_results_without_readers(accepted)
     for identity in sorted(results):
         try:
             if not review_hold.start_kept_delivery(identity, timer=True):
                 report_release_error(identity, f"{identity}: wake failed; result remains queued")
         except OSError as error:
             report_release_error(identity, f"{identity}: wake failed; result remains queued. {error}")
+    # The removal can wait for a lock or for the other machine. No wake waits for it.
+    remove_results_without_readers(accepted)
 
 
 def check_reply_timers() -> None:

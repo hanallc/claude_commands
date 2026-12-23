@@ -813,6 +813,7 @@ The scan preserves converted rows, claims and unknown records.
 Completion, cancellation or replacement removes a parked result only if the director accepted a copy.
 After a worker leaves the staff, the result timer also removes each parked result that the director accepted.
 It keeps the result if the staff record is incomplete or the retirement of the worker is open.
+`log.jsonl` gets one `removed` row for each removed result.
 A failed handoff keeps the worker copy and the run record.
 A late handoff checks the pass again. The next prune can remove the finished run after the retention period.
 Restore opens a parked pane when the queue contains a matching result for a finished run.

@@ -5615,6 +5615,29 @@ with open(sys.argv[1], "a") as log:
             final, = send.read_queue(mailbox)
             self.assertIn("Second report.", final["text"])
             self.assertEqual(final["key"], "missing-recipient:owner:kept-attempt:" + "e" * 32)
+            mailbox.unlink()
+        with (self.subTest(case="the late notice is refused"),
+              mock.patch.object(roster, "roster", return_value=roster.Roster([], [])),
+              mock.patch.object(roster, "peer_roster", return_value=roster.Roster([], []))):
+            late_row: send.QueuedMessage = {
+                "time": "", "turn_order": 0, "to": "session:retired", "from": "codex:ended", "key": None, "summary": "",
+                "text": "Third report.", "reason": "", "kept_id": "d" * 32, "kept_notice_at": send.now().timestamp()}
+            _ = send.report_late_kept(send.ConversationRecipient("natedev", "retired"), [late_row])
+            refused, = send.read_queue(mailbox)
+            self.assertIn("Third report.", refused["text"])
+            self.assertTrue(send.read_key_states()["group-delay:" + "d" * 32].get("delay_notice_attempted"))
+            mailbox.unlink()
+        with (self.subTest(case="no receipt confirms the notice"),
+              mock.patch.object(send, "send_kept", return_value=send.UncertainRelayDelivery("failed", "timeout"))):
+            unconfirmed: send.QueuedMessage = {
+                "time": "", "turn_order": 0, "to": "session:retired", "from": "session:writer", "key": None,
+                "summary": "", "text": "Fourth report.", "reason": "", "kept_id": "c" * 32}
+            self.session("writer", "Writer")
+            send.queue_delivery_notice(unconfirmed, staff.snapshot(), "no longer exists")
+            for _ in range(send.delivery_copy_limit()):
+                _ = send.deliver_kept(staff.StaffId("session:writer"))
+            doubtful, = send.read_queue(mailbox)
+            self.assertIn("Fourth report.", doubtful["text"])
 
     def test_removed_staff_and_retired_session_notify_the_sender_once(self) -> None:
         self.session("origin", "Origin")

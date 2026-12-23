@@ -4670,6 +4670,10 @@ class PaneWorkerMessageTests(unittest.TestCase):
             send.check_result_timers()
         remaining, = send.read_queue(queue)
         self.assertIn("waiting", remaining["text"])
+        rows = [cast(dict[str, object], json.loads(line)) for line in (send.STATE / "log.jsonl").read_text().splitlines()]
+        gone, = (row for row in rows if row.get("kept_event") == "removed")
+        self.assertIn("accepted", str(gone["text"]))
+        self.assertIn("worker left the staff", str(gone["detail"]))
 
     def test_expired_run_result_logs_director_handoff_without_worker_delivery(self) -> None:
         worker, pane, observed = self.live_codex_worker()
