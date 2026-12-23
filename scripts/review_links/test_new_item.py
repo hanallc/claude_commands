@@ -1483,7 +1483,7 @@ class NewItemServerTests(unittest.TestCase):
             send.assert_not_called()
             hold_path = f"{send_hold.HOLD_PATH}/{held['hold']}"
             self.assertEqual(server.held_http("POST", hold_path + "/send")[0], 200)
-            status, _, filed = server.held_http("GET", hold_path)
+            status, _, filed = server.held_result(hold_path)
             self.assertEqual(status, 200, filed)
             number = filed["list_number"]
             item = list_records.load(keeper.id, f"L{number}")
