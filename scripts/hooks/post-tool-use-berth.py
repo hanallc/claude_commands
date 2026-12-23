@@ -47,6 +47,7 @@ a redirect) writes with no patch, so cargo-berth sees no path before it. This ho
    cargo-berth can then hold a claim that the run state does not record. docs/direct/phase_reservation.md states what follows.
 
 The hook adds no new refusal of its own: a fail-open status allows the command.
+It sets CARGO_BERTH_NO_REMOTE_READ=1 for each cargo-berth command that it starts, so none makes a network read.
 """
 from __future__ import annotations
 try:
@@ -589,6 +590,7 @@ def decide(raw: str) -> int:
 
 
 def main() -> int:
+    os.environ["CARGO_BERTH_NO_REMOTE_READ"] = "1"
     # Read the environment before stdin, so a session that is not a unit's worker costs nothing.
     return decide(sys.stdin.read()) if berth_bound.edits_for_a_unit() else 0
 

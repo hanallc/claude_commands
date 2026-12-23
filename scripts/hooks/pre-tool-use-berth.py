@@ -6,6 +6,8 @@ its steps and its start: 25 seconds for Codex, which ends the hook after 30 seco
 waits 600 seconds. At this limit it refuses the edit and gives the reason, and the agent makes the same edit again.
 
 A fault in the limit itself stops no edit: the check then runs with no limit, as before List 6170.
+
+The hook sets CARGO_BERTH_NO_REMOTE_READ=1 for each cargo-berth command that it starts, so none makes a network read.
 """
 from __future__ import annotations
 try:
@@ -109,6 +111,7 @@ def decide(raw: str, *, claude: bool = False, whole_process: bool = False) -> in
 
 
 def main() -> int:
+    os.environ["CARGO_BERTH_NO_REMOTE_READ"] = "1"
     return decide(sys.stdin.read(), claude=sys.argv[1:] == ["--claude"], whole_process=True)
 
 

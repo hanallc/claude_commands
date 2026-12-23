@@ -51,6 +51,8 @@ import json, os, sys, time
 if os.environ.get("FAKE_BERTH_WAITS") == sys.argv[1]:
     time.sleep(600)
 call = {"argv": sys.argv[1:], "cwd": os.getcwd(), "session": os.environ.get("CARGO_BERTH_SESSION_ID")}
+if os.environ.get("CARGO_BERTH_NO_REMOTE_READ") != "1":
+    call["remote_read"] = True
 if sys.argv[1] == "hook":
     call["payload_session"] = json.loads(sys.stdin.read())["session_id"]
 with open(os.environ["FAKE_BERTH_LOG"], "a") as log:
@@ -726,6 +728,33 @@ class BerthHookTests(unittest.TestCase):
         answer = cast(dict[str, dict[str, str]], json.loads(output.getvalue()))["hookSpecificOutput"]
         self.assertEqual((answer["hookEventName"], answer["permissionDecision"]), ("PreToolUse", "deny"))
         return answer["permissionDecisionReason"]
+
+    def test_no_cargo_berth_command_of_a_hook_makes_a_network_read(self) -> None:
+        # List 5687: a later cargo-berth reads the remote repository in board, claim and release without this variable.
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(self.repo, "HEAD") + "\n")
+        _ = (self.repo / "src" / "lib.rs").write_text("fn b() {}\n")
+        _ = (self.root / "answer.json.board").write_text(json.dumps(board_envelope(populated=False)))
+        # An answer with no stop field makes the shell hook check each changed file.
+        self.hook_reply({"continue": True})
+        edit = {"tool_name": "apply_patch", "cwd": str(self.repo), "tool_input": {
+            "command": patch_text("*** Update File: src/lib.rs")}}
+        shell = {"tool_name": "Bash", "session_id": "codex-thread-1", "cwd": str(self.repo)}
+        for script, payload, expected in ((HOOK, edit, {"claim", "check"}), (SHELL_HOOK, shell, {"hook", "board", "claim", "check"})):
+            with self.subTest(script=script.name):
+                before, verbs = len(self.berth_calls()), set[str]()
+                for explicit in (True, False):
+                    _ = self.state(AWAITING)
+                    self.forget_checked_files()
+                    main = cast(Callable[[], int], runpy.run_path(str(script))["main"])
+                    with (mock.patch.dict(os.environ, self.environment, clear=True), mock.patch("sys.argv", [str(script)]),
+                          mock.patch("sys.stdin", io.StringIO(json.dumps(payload))), contextlib.redirect_stdout(io.StringIO()),
+                          mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=explicit)):
+                        self.assertEqual(main(), 0)
+                for call in self.berth_calls()[before:]:
+                    verbs.add(cast(list[str], call["argv"])[0])
+                    self.assertNotIn("remote_read", call)
+                self.assertLessEqual(expected, verbs)
 
     def test_the_edit_hook_refuses_before_codex_allows_the_edit(self) -> None:
         # List 6170: Codex allows an edit when its hook does not end in time.
@@ -1827,7 +1856,8 @@ class BerthHookTests(unittest.TestCase):
         code, written = self.backstop()
         self.assertEqual(code, 0)
         self.assertIn(f"Active, reservation {RESERVATION}", written)
-        self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/added.rs", "--json"],
+        # List 5687: only a hook turns off the network read.
+        self.assertEqual(self.berth_calls(), [{"argv": ["check", "src/lib.rs", "src/added.rs", "--json"], "remote_read": True,
                                                "cwd": str(self.repo), "session": work_name.legacy_work_name(DIRECTOR, "15")}])
         self.assertEqual(cast(dict[str, str], self.state()["active_phase_reservation"])["phase"], "15")
 
