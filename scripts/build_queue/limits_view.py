@@ -1119,10 +1119,6 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
         owner = repository_run_owner(reservation)
         waiter = reservation.get("queue_waiter")
         word = gpu_test_repository(reservation)
-        key = lane_key(word)
-        if key in local_limits and reservation["step"] in records.REPOSITORY_GATE_STEPS:
-            # A lane counts its gate steps.
-            admitted_lanes.setdefault(owner, set()).add(key)
         if gpu_test_reservation(reservation, gpu):
             count_key = gpu.count_key(word)
             gpu_used[count_key] += 1

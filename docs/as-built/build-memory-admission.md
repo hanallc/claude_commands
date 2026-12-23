@@ -2259,7 +2259,7 @@ The service verifies each process in that chain by PID, start time, and parent P
 A run that never receives a local grant takes no natedev slot.
 The exempt unit takes no natedev slot.
 A run that waits for its repository limit holds back no step of another repository.
-This also applies when the run does not fit in memory or waits for a GPU test slot, and to each step of its repository behind it.
+This also applies when the run does not fit in memory, waits for a GPU test slot or waits for its Cargo folder, and to each step of its repository behind it.
 A step that has its run place and waits for a GPU test slot also holds back only the later steps of its repository.
 This also applies when the step does not fit in memory.
 A step that waits for memory while a GPU test slot is free, or that needs no slot, holds back all later steps.
@@ -2273,7 +2273,9 @@ A Cargo command below a Verify run that holds a slot uses that slot. It does not
 Cargo inside a step that the queue started makes no queue row, so the step counts one time.
 `lanes.natedev.claude_commands` applies the same rule to its repository.
 
-A command that nate starts himself counts and does not wait for the run limit (`named_machines.user_command`):
+A command that nate starts himself counts and does not wait for the run limit (`named_machines.user_command`).
+A limit of 0 closes the lane, and this command does not start either.
+nate starts a command in one of these ways:
 
 - At a terminal: the process chain passes the check of a user terminal, and no Claude or Codex process is above the command.
 - In the editor Zed: a process above the command runs the program file `ZED_PROGRAM`, with no Claude or Codex process between them.
@@ -2287,7 +2289,7 @@ Three commands of an agent look like commands of nate. bob accepted these gaps (
 - An agent that controls the screen or the keyboard types as nate does.
 
 The admission service uses the Git repository name when a gate profile supplies an absolute path.
-The unit in `lanes.exempt_unit` can start above the limit. Its gate reservations count toward the limit.
+The unit in `lanes.exempt_unit` can start above the limit. Each of its counted steps counts toward the limit, also a step of `verify.sh`.
 A value that matches no staff row, a name that matches more than one row, or an unreadable staff file gives no exempt unit.
 The configuration read then adds one warning that names `build_targets.conf`, the key, the value, the cause and the command that shows the rows.
 Builds, gates and gate cleanup continue; the merge unit runs with no exemption until the value is repaired.

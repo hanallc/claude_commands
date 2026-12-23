@@ -16351,7 +16351,7 @@ class VerifyRunSlotTests(unittest.TestCase):
             other = fixture.request(need=GIB)
             _ = self.start_direct(fixture, replace(other, profile=replace(other.profile, repo="other")))
             _ = self.direct_run_wait(fixture, peer)
-            # A start of the app builds nothing new that the limit must hold (cargo run), and a CI job has its own limit.
+            # cargo run does not count, because it keeps its place until its app closes.
             _ = self.start_direct(fixture, fixture.request(need=GIB, step="run"))
             self.assertNotIn(waiting.episode, fixture.server.reservations)
 
