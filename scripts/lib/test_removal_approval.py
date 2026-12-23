@@ -17,7 +17,7 @@ from unittest import mock
 
 from scripts.lib import finished_output, removal_approval, removal_guard, target_leftovers
 from scripts.lib.removal_approval import ApprovalPlace, RemovalKind
-from scripts.lint import session_sweep, sweep
+from scripts.lint import session_sweep, sweep, tmp_sweep
 
 DIGEST = "a" * 64
 
@@ -153,25 +153,31 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(self.first_run("session")[0], 1)
         self.assertEqual(self.first_run("outside")[0], 1)
 
-    def test_the_scratch_kinds_read_the_tmp_sweep_list_and_cannot_be_approved(self) -> None:
-        def tmp_row(tool: removal_guard.Tool, path: str) -> str:
+    def test_first_run_lists_only_ended_scratch_and_requires_its_proof(self) -> None:
+        def tmp_row(tool: removal_guard.Tool, path: str, reason: str = "idle entry") -> str:
             return removal_guard.ListedEntry(tool, Path(path), Path(path).parent, 1,
-                                             removal_guard.UnknownMaker.NO_EVIDENCE, "idle entry", "", 1).line()
+                                             removal_guard.UnknownMaker.NO_EVIDENCE, reason, "", 1).line()
 
-        scratch_row = tmp_row(removal_guard.Tool.TEMPORARY, "/tmp/claude/shots")
+        folder = "/tmp/claude/session/66666666-7777-8888-9999-000000000000"
+        scratch_row = tmp_row(removal_guard.Tool.TEMPORARY, folder, tmp_sweep.ENDED_SCRATCH_REASON)
+        idle_row = tmp_row(removal_guard.Tool.TEMPORARY, "/tmp/claude/shots")
         code_row = tmp_row(removal_guard.Tool.DATACLASS, "/var/tmp/dataclass-code-1000/cpython-313/a.py")
-        _ = (self.lists / "tmp_sweep-1a.jsonl").write_text(f"{scratch_row}\n{code_row}\n")
+        _ = (self.lists / "tmp_sweep-1a.jsonl").write_text(f"{scratch_row}\n{idle_row}\n{code_row}\n")
         _ = (self.lists / "sweep-1a.jsonl").write_text(row("/session/s1", session_sweep.ENDED_REASON, 5) + "\n")
         code, out = self.first_run("scratch")
         self.assertEqual(code, 0)
-        self.assertIn("/tmp/claude/shots\t", out)
+        self.assertIn(f"{folder}\t", out)
+        self.assertNotIn("/tmp/claude/shots", out)
         self.assertNotIn("dataclass-code-1000", out)
         code, out = self.first_run("dataclass-code")
         self.assertEqual(code, 0)
         self.assertIn("dataclass-code-1000/cpython-313/a.py\t", out)
         self.assertNotIn("/session/s1", out)
-        for kind in (RemovalKind.SCRATCH, RemovalKind.DATACLASS_CODE):
-            self.assertEqual(sweep.proof_state(kind), ("none: no removal exists for this kind yet", False))
+        self.assertEqual(sweep.proof_state(RemovalKind.DATACLASS_CODE),
+                         ("none: no removal exists for this kind yet", False))
+        with mock.patch.dict(os.environ, {"LINT_SWEEP_STATE_DIR": str(self.lists.parent)}):
+            self.assertEqual(sweep.proof_state(RemovalKind.SCRATCH),
+                             (str(self.lists.parent / "scratch-removal-proof.json"), False))
 
     def test_a_row_of_an_unknown_reason_has_no_kind(self) -> None:
         line = row("/build/a/target/debug/x", "a new class of row", 1)

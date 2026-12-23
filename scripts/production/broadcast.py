@@ -48,7 +48,7 @@ from scripts.message.review_hold import SessionMessageKind
 from scripts.production import investigation, staff
 from scripts.production.development_roles import TEST_KINDS, is_test_kind
 
-SEND = Path(os.environ.get("BROADCAST_SEND") or session_send.SEND_SCRIPT)
+SEND = session_send.sender_override("BROADCAST_SEND")
 AGENTS = Path(__file__).resolve().parents[1] / "agents/shutdown.py"
 UNPAUSE_WHY = "nate announced an unpause"
 RETRY_LINE = "Retry with: "
@@ -365,7 +365,8 @@ def _send_message(session: str, sender: str, text: str, *options: str) -> SendAt
         failed_before_submission = (done.returncode == send_result.EXIT["refused"]
                                     and f"send.py: no roster session has address {session}" in done.stderr.splitlines())
         return SendAttempt("not reached", f"{reason}: {detail}" if detail else reason, failed_before_submission)
-    if SEND != session_send.SEND_SCRIPT and done.returncode == 0 and not done.stdout.strip():
+    if (isinstance(SEND, Path) and SEND != session_send.default_send_script()
+            and done.returncode == 0 and not done.stdout.strip()):
         return SendAttempt("sent", "")
     return SendAttempt("NOT sent", (done.stdout or done.stderr).strip() or f"exit {done.returncode}", reader_notice=reader_notice)
 

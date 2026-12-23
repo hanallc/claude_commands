@@ -1,6 +1,7 @@
 """Build commands that send messages to sessions."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 from pathlib import Path
 import shlex
@@ -14,16 +15,37 @@ SEND_SCRIPT: Path = Path(__file__).resolve().with_name("send.py")
 PYTHON_LAUNCHER: Path = Path(__file__).resolve().parents[1] / "lib/py"
 
 
+def _test_environment(environment: Mapping[str, str]) -> bool:
+    from scripts.lib import build_folders
+
+    return any(marker in environment for marker in (
+        build_folders.GATE_MODULE_FOLDER_ENV, build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV))
+
+
+def sender_override(variable: str) -> Path | UseConfiguredValue:
+    """Keep an explicit sender and let send_argv resolve the default at each call."""
+    override = os.environ.get(variable)
+    return Path(override) if override else UseConfiguredValue.CURRENT
+
+
+def default_send_script(environment: Mapping[str, str] = os.environ) -> Path:
+    """Use the installed sender for live messages from build copies and worktrees."""
+    home = Path(environment["HOME"]) if "HOME" in environment else Path.home()
+    installed = home / ".claude/scripts/message/send.py"
+    if not _test_environment(environment) and installed.is_file():
+        return installed
+    return SEND_SCRIPT
+
+
 def notice_environment() -> dict[str, str]:
     """Keep test isolation and let live notices use the installed herdr."""
     from scripts.herdr.missing_binary import MISSING_HERDR_BIN
-    from scripts.lib import build_folders, file_lock
+    from scripts.lib import file_lock
 
     environment = os.environ.copy()
     _ = environment.pop(file_lock.HELD_FDS_ENV, None)
     # The merge command can set the test path before the gate creates any test modules.
-    if any(marker in environment for marker in (build_folders.GATE_MODULE_FOLDER_ENV,
-                                                build_folders.GATE_MODULE_TEMP_DIR, build_folders.TEST_RUN_FOLDER_ENV)):
+    if _test_environment(environment):
         if not environment.get("HERDR_BIN"):
             environment["HERDR_BIN"] = MISSING_HERDR_BIN
     elif environment.get("HERDR_BIN") == MISSING_HERDR_BIN:
@@ -39,7 +61,7 @@ def send_arguments(*arguments: str, urgent: bool) -> list[str]:
 def send_argv(*arguments: str, urgent: bool, send_script: Path | UseConfiguredValue = UseConfiguredValue.CURRENT,
               python_interpreter: str | Path = sys.executable) -> list[str]:
     """Build a sender command with the selected Python interpreter."""
-    script = SEND_SCRIPT if isinstance(send_script, UseConfiguredValue) else send_script
+    script = default_send_script() if isinstance(send_script, UseConfiguredValue) else send_script
     return [str(python_interpreter), str(script), *send_arguments(*arguments, urgent=urgent)]
 
 

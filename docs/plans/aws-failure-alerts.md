@@ -2,13 +2,9 @@
 
 ## Sources and current alerts
 
-1. **Launch problem, alert 70.** `GateWorker.record_launch` writes `result`, `error_code`, `region`, and `instance_type` in `scripts/aws_target/cloud_gate.py:1503–1523`.
-   The worker records replies and exceptions at `scripts/aws_target/cloud_gate.py:2063–2099`. It confirms recovered launches at lines 1687–1706.
-   The writer selects `cloud-gate-launches.jsonl` or `cpu-gate-trial-launches.jsonl` at lines 399–411.
-   Alert 70 reads the cloud gate journal from the existing minute sample. It sends once per open cause, which a person clears.
-   Its registry row is at `scripts/alerts/registry.py:407–410`. Its sender and manual cause workflow are documented at `docs/as-built/builds-aws-target.md:825–862`.
-   The installed `alerts.conf` showed `off=none` on Dec 15 HKT, so alert 70 was on.
-   When 70 is off, the watch still records causes and removes pending notices (`scripts/aws_target/launch_watch.py:266–282`).
+1. **Launch problem, alert 70.** The launch watch reads `cloud-gate-launches.jsonl` and `cpu-gate-trial-launches.jsonl`.
+   It sends one notice per open cause. The minute sample also starts the watch.
+   When alert 70 is off, the watch still records causes and cancels pending notices.
    Any change to turn alert 70 on requires nate's approval.
 2. **Cost read failed, alert 73.** The tick child writes `aws_target: account refresh unavailable: <exception type>` at `scripts/aws_target/aws_target.py:1159–1167`.
    That catch includes local errors. Use the actual Cost Explorer fetch outcome at `scripts/aws_target/ledger.py:6790–6827`.
@@ -25,35 +21,29 @@
 
 ### Launch classification
 
-Use `result=refused` with a region and instance type as evidence of a failed launch.
-Use the classification shared by the AWS page and `scripts/aws_target/launch_evidence.py:12–41, 63–86`.
-
-| Evidence | Rule |
-| --- | --- |
-| `GATE_ZONE_REFUSALS` at `scripts/aws_target/ledger.py:65` | Skip `InsufficientInstanceCapacity`, `InsufficientSpotCapacity`, and `SpotMaxPriceTooLow`. These describe offers the worker cannot use. |
-| `QUOTA_REFUSALS` at `scripts/aws_target/run_cost.py:87, 981` | Skip `MaxSpotInstanceCountExceeded` and `VcpuLimitExceeded`. The pool has no quota room. |
-| `OtherLaunchRefusal` or an unknown code on a `refused` row | Count `Blocked`, authorization errors, service errors, and the other codes in this category. A `refused` row with an empty code also counts. |
-| A confirmed launch for the same region and type | Clear the streak. Require a confirmed instance in the reply or during recovery. |
-| `fallback`, `finished`, `expired`, or `spot-interrupted` | Leave the streak open. These rows describe a route or a later outcome. |
-
-The launch worker can try another offer after `Unsupported` or an invalid instance type (`scripts/aws_target/cloud_gate.py:506–509`).
-These codes count because the AWS page classifies them as `OtherLaunchRefusal`.
-A switch that stops a launch before a request supplies no launch failure.
+Count refusals and fallbacks even when the row has no region or machine type.
+Skip capacity, quota, price and daily limits, disabled cloud gates and empty GPU trial fallbacks.
+Count refusals with an unknown code, `Unsupported` or an invalid instance type.
+Group AWS errors by operation and code.
+Skip the fallback that repeats a refusal by type, zone and code.
+Remove the `TimeoutExpired: ` prefix.
+Use an unknown code from `error_code` only when the reason is empty.
+Ignore counts and quoted values when you group other reasons.
+A successful launch leaves each cause open.
 A path that reports a refusal only in its result file needs a launch journal row to enter alert 70.
 
 ## Send points and text
 
 | Number | Alerts page name | Starts | Repeats | Clears |
 | --- | --- | --- | --- | --- |
-| 70 | AWS launch problem | First launch failure outside capacity, quota, or price limits | Once per region and type per streak | Confirmed launch in that region and type |
+| 70 | AWS launch problem | AWS refuses a test run for a cause other than no capacity | Once per open cause | The receiver clears the line |
 | 73 | Cost read failed | Second consecutive failed AWS cost read | Once per streak | Next good cost read |
 | 77 | AWS service restarted | `NRestarts` increases | Once per observed increase | The service completes a tick |
 
 1. **Alert 70.** After the journal append, start the existing launch watch to process the new row.
    Use its saved cursor to process rows in order. Use a cursor for each journal that supplies alert evidence.
-   Require `launch_confirmed` on a success row. The current writer can record `launched` before it validates the reply.
-   Send `AWS failed to launch <type> in <region> (<error code>). Check the launch log.`
-   Use a safe error code or `unknown code`. List the active region and type pairs in the one Alerts page row.
+   Send `AWS did not start a test run. Cause: <cause>. After the fix, run: <clear command>.`
+   Show the cause, count, last time, delivery and short key on one line per notice.
 2. **Alert 73.** Count one scheduled Cost Explorer fetch after its request attempts and pages end. Count a terminal failure only if a request started.
    Skipped, deferred, cached, and capped reads supply no outcome. A manual probe also supplies no outcome for this alert.
    Write the counter under the existing account refresh lock. Submit urgent delivery on the second failure in that tick.
@@ -72,10 +62,11 @@ Each new event starts from its source. The existing service and sample provide r
 
 ## Repeat and clear rules
 
-1. **Launch.** Save active streaks by region and type in the existing `aws-launch-problems.json`.
-   Open a streak only on the first failure. Later failures update it. A confirmed launch clears the matching entry.
-   Clear alert 70 when the last pair clears. Keep the manual cause list for mark and clear operations.
-   Replace the old per-cause sender with the streak sender. Start from the journal cursors at rollout and send for new streaks only.
+1. **Launch.** Save one line per cause in `aws-launch-problems.json`.
+   Merge old lines by cause once. Set the replay cutoff to the time of that change.
+   Send one notice on the next occurrence with alert 70 on if the cause has no notice.
+   Count repeats without another notice. Accept a unique key prefix for `mark` and `clear`.
+   Remove the line and pending notice on clear. Clear alert 70 when no cause with a notice remains.
 2. **Costs.** Save the consecutive failure count with the existing cost read notice state. Keep recording the failure history from the first failure.
    A fresh scheduled read clears the count and alert 73. A third failure in an open streak sends no new notice.
    Carry forward a confirmed delivery for a streak that was open at rollout. Count new scheduled outcomes for any unconfirmed legacy streak.
@@ -148,7 +139,7 @@ This option needs nate's approval and is outside this fix.
 ## New names for bob to review with nate
 
 1. Add alert 77, `AWS service restarted`. Reuse alerts 69, 70, and 73 and their switch numbers.
-2. Add `launch_confirmed` to success rows, `streaks` to the launch watch state, and `consecutive_failures` to the cost read notice state.
+2. Add delivery status to each open cause and `consecutive_failures` to the cost read notice state.
 3. Add `aws-service-restart-alert.json`, `aws-service-restart-alert.lock`, and `aws-service-restart-alert.send.lock` in the AWS state folder.
 4. Add `cost-read-notice.send.lock` and a `deliver-cost-read-notice` entry point in `aws_target.py`.
 5. Add the `notice_sender` argument and the `--notice-route` CLI option with values `private` and `live`.
@@ -157,7 +148,7 @@ This option needs nate's approval and is outside this fix.
 
 1. Exercise alert 70 with capacity and quota skips, non-capacity errors, different region and type pairs, and confirmed success.
    Check that the first failure sends, repeats do not, and a failure after clear sends again.
-   Check that the former per-cause sender does not deliver a second notice.
+   Check both journals, old causes, short keys and the two December failures.
 2. Exercise alert 73 with failed, skipped, and good scheduled reads. Restart the process between the first and second failures.
    Check that the second failure starts urgent delivery in that tick. Check a third failure, a clear, and a new streak.
 3. Exercise alert 77 with zero, an increase, the same count, a reset, and a failed property read.

@@ -70,8 +70,16 @@ class CodeDuty:
     before: str = ""
 
 
+@dataclass(frozen=True)
+class DutyProducer:
+    """The producer of the agent with this duty, with words before its name. The page gives no control for it."""
+
+    duty: Duty
+    before: str = ""
+
+
 # A text names a receiver with no duty. A text never names a duty: the page then has no holder and no control.
-Receiver = str | DutyRoute | CodeDuty
+Receiver = str | DutyRoute | CodeDuty | DutyProducer
 
 
 class Switch(enum.Enum):
@@ -93,7 +101,7 @@ class Alert:
     threshold: tuple[Part, ...]
     goes_to: Receiver | tuple[Receiver, ...]
     repeats: tuple[Part, ...]
-    clears: str
+    clears: str | Setting
     program: str
     switch: Switch = Switch.ON
     # The Locked tooltip explains why the alert has no switch.
@@ -137,9 +145,11 @@ class Configs:
         return next((entry.alias for entry in workstations if entry.platform == "linux"), "—")
 
 
-def row_text(value: str | LinuxAlias, configs: Configs) -> str:
+def row_text(value: str | LinuxAlias | Setting, configs: Configs) -> str:
     if isinstance(value, LinuxAlias):
         return value.before + configs.linux_alias + value.after
+    if isinstance(value, Setting):
+        return setting_text(value, configs)
     return value
 
 
@@ -344,8 +354,9 @@ SECTIONS: tuple[Section, ...] = (
               _fixed("Each failure"), "Next nightly", "scripts/lint/sweep.py"),
         Alert(64, "Kill notice", "A Builds row run is stopped", NONE, "Run owner", _fixed("Each kill"), "—",
               "scripts/build_queue/kill_action.py"),
-        Alert(65, "Build hold notices", "A hold starts or ends", NONE, "Holder", _fixed("Per hold"), "Hold released",
-              "scripts/build_hold/build_hold.py"),
+        Alert(65, "Build hold notices", "A hold starts or ends", NONE,
+              (DutyProducer(Duty.BUILD_QUEUE_ALERTS, "Clear: "), "End: holder and its producer", "Release: stopped agents or all agents"),
+              _fixed("Per hold"), "Hold released", "scripts/build_hold/build_hold.py"),
     )),
     Section("AWS", (
         Alert(21, "Spending limit", "Spend reaches a limit, and new work drains",
@@ -392,9 +403,9 @@ SECTIONS: tuple[Section, ...] = (
         Alert(69, "AWS page read failed", "An AWS read on the page fails", NONE,
               DutyRoute("aws_target", "notification_recipient"), _fixed("One group per publish"), "Next good read",
               "scripts/alerts/aws_reads.py"),
-        Alert(70, "AWS launch problem", "A launch fails outside capacity, quota, or price limits",
-              NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Per region and type streak"),
-              "A confirmed launch in that region and type",
+        Alert(70, "AWS launch problem", "AWS refuses a test run for a cause other than no capacity",
+              NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Once per open cause"),
+              "The receiver clears the line",
               "scripts/aws_target/launch_watch.py"),
         Alert(77, "AWS service restarted", "The AWS service restarts after a failure", NONE,
               DutyRoute("aws_target", "notification_recipient"), _fixed("Per restart count increase"),
@@ -421,7 +432,8 @@ SECTIONS: tuple[Section, ...] = (
         Alert(75, "Accounts fault", "An Accounts page fault stays",
               (_minutes("accounts", "fault_bug.after_minutes"),), CodeDuty(Duty.ACCOUNT_FAULTS),
               (Setting("accounts", "fault_bug.repeat_minutes", Unit.MINUTES, before="Every ", after=" while the fault stays"),),
-              "After fault_bug.clean_reads_to_close clean reads", "scripts/accounts/account_faults.py"),
+              Setting("accounts", "fault_bug.clean_reads_to_close", Unit.COUNT, before="After ", after=" account reads with no fault"),
+              "scripts/accounts/account_faults.py"),
     )),
     Section("Sessions", (
         Alert(37, "Permission prompt", "A session waits at a prompt",

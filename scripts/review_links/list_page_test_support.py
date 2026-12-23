@@ -409,10 +409,25 @@ class ListPageFixture(unittest.TestCase):
  const refreshPage=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const fetchPage=window.fetch;
  const titlePosts=[];
+ let replies=[],continued=0;
+ const words=()=>recordDetails(row(12)).querySelector('textarea[name="words"]');
+ let initialTag,original;
+ const statusLine=document.querySelector('[data-page-status]');
  let responseType,etag,requestedTag,requestedDelta,change,reportFirst;
  const firstResponse=new Promise(resolve=>reportFirst=resolve);
  window.fetch=async(path,options)=>{
   if(options?.method==='POST' && new URLSearchParams(options.body).get('action')==='edit-title') titlePosts.push(new URLSearchParams(options.body));
+  if(path===location.pathname && replies.length){
+   const status=replies.shift();
+   if(status===202) continued++;
+   check(statusLine.dataset.state!=='Failed','A pending read keeps its status.');
+   check(row(3)===original && document.activeElement===words() && words().value==='Keep this Studio draft.',
+    'A pending read keeps the rows and the focused draft.');
+   check(new Headers(options.headers).get('If-None-Match')===initialTag,'A pending read keeps the same base.');
+   check(new Headers(options.headers).get('X-Studio-Refresh')===(status===202 && continued<3 ? 'new' : 'next'),
+    'The first request starts a read, and the next request continues it.');
+   return new Response(null,{status,headers:{'X-Studio-Refresh':'next'}});
+  }
   const response=await fetchPage(path,options);
   if(path===location.pathname && options?.method!=='POST' && !options?.headers?.['X-Studio-Rows']){
    responseType=response.headers.get('Content-Type');
@@ -432,7 +447,7 @@ class ListPageFixture(unittest.TestCase):
    'The filters count all items before the other rows arrive.');
   await wait(()=>row(24));
   check(document.querySelectorAll('[data-list-item]').length===24,'All 24 rows arrive once.');
-  const card=()=>row(12),words=()=>recordDetails(card()).querySelector('textarea[name="words"]');
+  const card=()=>row(12);
   card().querySelector('.list-toggle').click();
   await wait(words);
   words().focus({preventScroll:true});words().value='Keep this Studio draft.';
@@ -443,10 +458,10 @@ class ListPageFixture(unittest.TestCase):
   const top=headTop();
   check(scrollY>0 && top>0 && top<innerHeight,'The open card is visible after scrolling.');
   const initial=document.querySelector('[data-list]');
-  const kept=row(4),original=row(3);
+  const kept=row(4);original=row(3);
   const nodes=()=>document.querySelectorAll('[data-list-item] *').length;
   const initialNodes=nodes();
-  const initialTag=document.querySelector('[data-page-status]').dataset.studioEtag;
+  initialTag=statusLine.dataset.studioEtag;
   refreshPage();
   const first=await firstResponse;
   await paint();
@@ -455,6 +470,14 @@ class ListPageFixture(unittest.TestCase):
   check(initial.isConnected && original===row(3),'The unchanged response keeps the page.');
   check(!performance.getEntriesByType('resource').some(entry=>entry.name.includes('?counts=1')),
    'The first render needs no counts request.');
+  replies=[202,503];
+  refreshPage();
+  await wait(()=>statusLine.dataset.state==='Failed');
+  check(statusLine.querySelector('[data-status-reason]').textContent==='HTTP 503' && continued===1,
+   'A real error after a pending read shows its reason.');
+  refreshPage();
+  await wait(()=>statusLine.dataset.state==='Live');
+  replies=[202,202];
   const {titleRequest,titleToken}=card().dataset;
   const tasks=[];
   const observer=PerformanceObserver.supportedEntryTypes.includes('longtask') ?
@@ -488,6 +511,7 @@ class ListPageFixture(unittest.TestCase):
    check(Math.abs(headTop()-top)<2,step+' keeps the open row at its scroll position.');
    check(row(4)===kept && !original.isConnected,step+' replaces only the changed rows.');
    if(step==='change'){
+    check(continued===3 && statusLine.dataset.state!=='Failed','Two pending reads precede the delta.');
     tasks.push(...(observer?.takeRecords() ?? []));
     observer?.disconnect();
     check(tasks.every(task=>task.duration<=100),'No changed refresh task exceeds 100 ms.');
@@ -3220,7 +3244,7 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
   }
   if(query.has('words-status')){
    wordsStatusRequests.push(query);
-   return new Promise(resolve=>{finishWordsStatus=result=>resolve({ok:true,json:async()=>result});});
+   return new Promise(resolve=>{finishWordsStatus=result=>resolve({ok:true,status:200,json:async()=>result});});
   }
   if(query.has('item-state')){
    const key=query.get('keeper')+'/'+query.get('item-state');
@@ -3559,8 +3583,8 @@ function until(condition,message,handled){
    const receipt=await fetch(firstDeliveryStatus);
    const first=await receipt.json();
    if(!receipt.ok || first.priority_request!==topRequests.at(-1) || first.priority_outcome!=='saved' ||
-      first.words_receipt!==true || first.words_delivery!=='unconfirmed')
-    throw new Error('The initial delivery did not leave saved words to retry.');
+      first.words_receipt!==true || first.words_delivery!=='failed' || !first.send_failure)
+    throw new Error('The initial delivery did not leave saved words to retry. Status: '+first.words_delivery);
   }
   function pressRetry(){
    const next=finishedRetries+1;

@@ -28,7 +28,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 
 from scripts.production.question_test_support import legacy_question_store
-from scripts.production import list_destination, list_records, list_settings
+from scripts.production import list_destination, list_records, list_settings, new_records
 from scripts.console_text.test_support import accepting_console_text
 from scripts.agents import pane_record
 from scripts.agents.remote import local_machine
@@ -2222,13 +2222,14 @@ class ReviewSubmissionTests(unittest.TestCase):
         occupied: list[Path] = []
 
         def file(folder: Path, owner: staff.StaffId, title: str, words: str, reason: str,
-                 details: submissions.ReviewSubmission, *, before_write: Callable[[str, Path], None]) -> Issue:
+                 details: submissions.ReviewSubmission, *, route: new_records.ListFilingRoute | None,
+                 before_write: Callable[[str, Path], None]) -> Issue:
             def sync_answer(identity: str, path: Path) -> None:
                 before_write(identity, path)
                 if not occupied:
                     occupied.append(path)
                     _ = first.path.rename(path)
-            return file_proposal(folder, owner, title, words, reason, details, before_write=sync_answer)
+            return file_proposal(folder, owner, title, words, reason, details, route=route, before_write=sync_answer)
 
         payload = replace(request(kind, "second"), words="Second proposal")
         with patch.object(proposal_issue, "file_review_proposal", side_effect=file):

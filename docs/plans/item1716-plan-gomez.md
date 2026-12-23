@@ -123,7 +123,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 **Files:** `scripts/agents/set_model.py`, `stop_resume.py`, `restart.py`, `shutdown.py`; `scripts/accounts/moves.py`, `accounts.py`, `pane_moves.py`; `scripts/direct/claude_worker.py`; `scripts/production/staff.py`, `worker_admission.py`; tests `test_set_model.py`, `test_shutdown_cli.py`, `test_moves.py`, `test_stop_move.py`, `test_stop_resume.py`, `test_worker_admission.py`, `test_staff_operation.py`.
 
-**Binds later work:** Phase 5 item 9 holds the rare-timing minors from the three review passes. The Accounts page adapter (`window.accountsMoveAdapter`) belongs to morticia phase 5.
+**Binds later work:** No later phase changes the rare-timing minors from the three review passes. The Accounts page adapter (`window.accountsMoveAdapter`) belongs to morticia phase 5.
 
 **Gotchas:** the base is wednesday-p6 8d8f100615 (wednesday-p5 join plus morticia-p2). Merge `familyplan-worktree` after it holds wednesday phase 5 and morticia phase 2; `staff.py` and `demote_showrunner.py` conflict between the two resolutions. Two live-path differences on the base belong to other units: wednesday phase 5 producer backend lookup (`stop_resume.py` near 4409) and pugsley phase 1 owner write (`worker_admission.py` near 600).
 
@@ -143,7 +143,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - `scripts/production/promote_showrunner.py`, `scripts/production/demote_showrunner.py`, `scripts/production/add_unit.py`, `scripts/production/add_showrunner.py` — parent operations with open reservations.
 - `scripts/direct/test_phase_reservation.py`, `scripts/production/test_unit_move.py`, `scripts/production/test_demote_showrunner.py` — two-phase switch, retry, reverse release, parent and lifecycle tests.
 
-**Binds later work:** Phase 5 item 9 holds the two Phase 3 review minors.
+**Binds later work:** No later phase changes the two Phase 3 review minors.
 
 ### Phase 4 — Confine move claims to test roles  · status: done
 
@@ -173,54 +173,34 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 
 **Ruled out:** hardening the claim path for every role (set aside at `refs/gomez/phase4-set-aside`), because development must not change how live roles work.
 
-### Phase 5 — Remove the test-role gate  · status: todo
+### Phase 5 — One move path for all roles  · status: done
 
 **Depends on:** Phase 2, Phase 3
-**Waits for:** morticia phase 7 on `familyplan-worktree` (the switch proved in the pilot windows) and nate's word that the family switch goes to all roles.
+**Merge waits for:** pilot run 3 and nate's word that live roles can use the move form.
 
 #### Work Order
 
-**Goal:** Run one move path for every role.
-
-**Test roles.** Use the Phase 4 base-sequence fixtures with live-named members.
+**Goal:** Run one account move path for every role. Nothing that a user sees changes. This is step 1 of List 2400.
 
 **Spec:**
 
-1. Remove `is_test_role` and `scripts/production/development_roles.py`. Remove every base path copy that Phase 4 kept for live members. No two paths stay (brain).
-2. Migrate live flat pins to family pins on the next locked write. The authority stores `member_pins` and `test_member_pins` separately, and the live reader expects a flat entry in `member_pins`. Preserve both families, the selections and the pins Phase 1 already nested. Keep a revert path that reads the flat shape and finds the active pin. Test the first locked write, an unrelated group edit, clearing one family and a launch after rollback.
-3. Name the authority revision that knows the claim commands, and require it before live claim traffic starts. Today a peer falls back to base when an old authority refuses a `test-role` command. Test both host upgrade orders for admission, pin writes, Retry and Clear. A hand move proceeds at once through the upgrade.
-4. Test live-named fixtures through pane and native moves, including a paused member. Verify that the packaged runtime has no reference to the predicate.
-5. Correct `docs/as-built/accounts.md` for the single path.
-6. Remove each `is_test_role` gate that pugsley's repair adds; pugsley names them in its as-built doc (brain). No second path stays.
-7. Before live claim traffic starts, remove each `member-move-claims` file of an `i1716-` row, and the folder when it is empty. Today no code removes a claim file or the folder: `finish_member_move` writes the file back with no admitted move.
-8. Own every `is_test_role` gate listed in `docs/as-built/staff-accessors.md`, including the gates pugsley phases 3-5 add. Remove the packaged predicate only after all callers are gone.
-9. Close three rare-timing minors from the Phase 2 code review, before the single path serves live members: a pane Retry resends when a delayed transcript write has not yet shown the receipt (`pane_moves.py` near 157 and 178); a profile edit between the last profile check and the source stop (`stop_resume.py` near 1520-1536); a same-account hand move removes a newer request whose target matches (`accounts.py` near 4704). Pass 2 added three more: a hand move clears a group start reservation after its last check (`moves.py` near 1805, `restart.py` near 1909); Retry of a saved account request checks only the native ID, not the owner generation (`set_model.py` near 982 and 1031); the Codex receipt path resends while a first receipt is late (`restart.py` near 423). Pass 3 added one: an exit between the idle pane close and the `scheduled` save leaves exact Retry pending with `nothing to move` (`set_model.py` near 1094, `pane_moves.py` near 327). Phase 8 review pass 3 added three bad-input or rare minors: a test member named by UUID takes the base path, so a model-only change publishes before the in-place switch (`set_model.py` near 1424 and 745); a saved UUID submission for a test member cannot be retried by name (`shutdown.py` near 913, `set_model.py` near 1189); rollback of an old checkpoint with no saved row deletes an explicit default-equal override when the old row has an inline comment (`set_model.py` near 1215). Phase 3 review added two: a Codex demotion restore Retry fails while an exited Codex leaves its shell open in the saved pane (`demote_showrunner.py` near 297, `herdr.py` near 4190); the reverse-release test calls `finish_checkpoint` directly, not the merge command (`test_phase_reservation.py` near 2346). Phase 9 review added three for the role-first keys: a 6a setting-less `[roles]` row for an instance named like a setting (`model`) reads as the role default (`registry_rows.py` near 113); a receipt saved before the migration names the old row address, so demotion restore refuses after it (`models_registry.py` near 812, `staff.py` near 5139); the migration refuses a partial 6a registry with a worker model override (`models_registry.py` near 1843).
+1. Read each `is_test_kind` check as one of two questions. Remove a check that selects the path of an account move. Keep a check that keeps a test member apart: the test account, group lists, page owners, message routes and broadcasts. `development_roles.py` and the test kinds stay.
+2. Every staff member gets the move claim, the crash recovery and one pin for each family.
+3. A `member_pins` entry keeps the flat fields of the pin that was written last, and holds one pin for each family in `families`. The old code reads the flat fields after a revert or on the other computer. No migration command exists.
+4. The wire word `test-role` names the claim form of an authority command. The authority accepts it for every staff member. When an old authority refuses it, the peer writes the pin with the base command and the hand move continues at once. Test both update orders for admission, pin writes, Retry and Clear.
+5. Test live names through the pane and native moves, a paused member included.
+6. Correct `docs/as-built/accounts.md` and `docs/as-built/staff-accessors.md`.
+7. `_local_member_pin` also reads the old Codex pin of a live worker from `test_member_pins` (`legacy_profile`). Step 3 of List 2400 removes this read and the matching clear in `pin_member`, when `test_member_pins` holds no live worker.
 
-**Files:**
+**Not in this phase:** the page and form refusals, the Claude/Codex switch, the role default and the timed moves. They are the later steps of List 2400. The rare race cases that the reviews of Phases 2, 3, 8 and 9 listed get no guard (nate).
 
-- `scripts/accounts/moves.py` — impl owns the single path.
-- `scripts/accounts/pane_moves.py` — impl owns the single path.
-- `scripts/accounts/accounts.py` — impl owns the single path.
-- `scripts/agents/stop_resume.py` — impl owns the single path.
-- `scripts/agents/member_account.py` — impl owns the single path.
-- `scripts/accounts/role_map.py` — impl owns pin migration.
-- `docs/as-built/accounts.md` — impl owns the as-built facts.
-- `scripts/accounts/test_moves.py` — test owns the single-path tests.
-- `scripts/aws_target/hana_runtime.files` — impl owns the removed predicate entry.
-- `scripts/production/test_development_roles.py` — test owns the removed predicate test.
-- `scripts/herdr/test_herdr.py` — test owns the runtime file list test.
-- `scripts/accounts/test_role_map.py` — test owns the pin migration tests.
-- `scripts/agents/test_stop_resume.py` — test owns the live-named hand move tests.
-- `docs/as-built/staff-accessors.md` — impl owns the gate list it names.
+**Workers:** 2 writers + 1 tester
 
-**Workers:** 2 writers
+- Part A: `moves.py`, `role_map.py`, `accounts.py`, their tests and the docs.
+- Part B: `stop_resume.py`, `pane_moves.py` and the other callers, with their tests.
+- Part C: `scripts/accounts/test_single_move_path.py`.
 
-- `impl` — hub: `scripts/accounts/moves.py`. Own the files marked impl.
-- `test` — opens as impl. Own the files marked test.
-
-**Constraints from prior phases:** Use the Phase 2 claim and recovery for every role.
-
-**Acceptance gate:** A live-named member moves through the claim path. No module references `is_test_role`. Run `./scripts/lib/py -m unittest scripts.accounts.test_moves scripts.accounts.test_role_map` and the affected gate. No caller of `is_test_role` remains in any file listed in `docs/as-built/staff-accessors.md` before the predicate is removed from the package.
+**Acceptance gate:** A live-named member moves through the claim path on each route. The affected gate passes.
 
 ### Phase 6 — Remove the live path differences  · status: done
 
@@ -275,7 +255,7 @@ On December 4, 33 account moves succeeded, with a 31.9-second median and a 116.1
 - `scripts/agents/set_model.py`, `scripts/agents/stop_resume.py`, `scripts/agents/restart.py`, `scripts/agents/shutdown.py`, `scripts/accounts/moves.py`, `scripts/accounts/accounts.py`, `scripts/accounts/pane_moves.py` — the repairs.
 - `scripts/agents/test_set_model.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/accounts/test_moves.py`, `scripts/agents/test_stop_resume.py` — live controls, crash points, UUID and named Retry, rollback row tests.
 
-**Binds later work:** Phase 5 item 9 holds the three pass 3 minors.
+**Binds later work:** No later phase changes the three pass 3 minors.
 
 ### Phase 9 — Role-first keys in the model registry  · status: done
 
@@ -297,7 +277,7 @@ nate, 18:43 EST Dec 7 (brain tab): "implement the showrunner setting and make th
 - `config/README.md`, `docs/as-built/agent-registry.md`, `docs/as-built/accounts.md`, `docs/as-built/shutdown-and-restart.md`, `commands/set_model.md`, `commands/default_models.md` — the role-first form.
 - Tests: `scripts/lib/test_models_registry.py`, `scripts/agents/test_models_config.sh`, `scripts/agents/test_sync_codex_catalog.sh`, `scripts/agents/test_models_conf_publish.py`, `scripts/agents/test_set_model.py`, `scripts/agents/test_member_launch.py`, `scripts/agents/test_shutdown_cli.py`, `scripts/agents/test_stop_resume.py`, `scripts/accounts/test_moves.py`, `scripts/review_links/test_accounts_page.py`, `scripts/whoami/test_quota_alert.py`, `scripts/production/test_add_unit_accounts.py`, `scripts/production/test_add_showrunner.py`, `scripts/production/test_unit_move.py`, `scripts/production/test_demote_showrunner.py`, `scripts/production/test_add_unit_rerun.py`, `scripts/production/test_transfer_unit.py`, `scripts/production/test_add_unit_staff_row.py`, `scripts/herdr/test_worker_panes.py`.
 
-**Binds later work:** the 6b publication runs the migration on the live file. Phase 5 item 9 holds the three Phase 9 minors.
+**Binds later work:** the 6b publication runs the migration on the live file. No later phase changes the three Phase 9 minors.
 
 ### Phase 10 — Restore evidence before a test-role switch publishes its owner  · status: done
 

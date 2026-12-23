@@ -21,7 +21,7 @@ from pathlib import Path
 from threading import Event, current_thread
 from typing import override
 from unittest.mock import patch
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 from scripts.production import list_destination
@@ -429,7 +429,7 @@ class AnswerSourceTests(unittest.TestCase):
                  ((prompt, followup), the_list.QuestionFiling.HISTORY, list_records.ItemState.CLOSED))
         for exchanges, filing, state in cases:
             with self.subTest(answer=type(exchanges[1].answer).__name__, filing=filing):
-                self.assertIs(the_list.question_filing_state(exchanges, filing), state)
+                self.assertIs(the_list.question_filing_state(exchanges, filing, model=list_settings.Model.OLD), state)
 
     def cut_native_question(self, name: str, *, waiting: bool = False, answered: bool = False
                             ) -> update_registration.QuestionRecord:
@@ -1652,6 +1652,34 @@ class AnswerSourceTests(unittest.TestCase):
                     assert isinstance(second, the_list.ExchangeDestination)
                     self.assertGreater(second.destination.number, fresh.number)
                     _ = write_config_fixture(config, f"page.list.owner={KEEPER.id}\n")
+
+    def test_the_source_scan_reads_only_its_own_rows(self) -> None:
+        key = self.native("own-source", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        linked = the_list.add(KEEPER.id, "Linked row", owner=OWNER.id, source="nate", changes={})
+        for title in ("Other row", "Last row"):
+            _ = the_list.add(KEEPER.id, title, owner=OWNER.id, source="nate", changes={})
+
+        def found(source: str, **options: list_destination.ListDestination) -> list[int]:
+            return sorted(row.item.number for row in the_list.scan_exchange_destinations(source, **options))
+
+        self.assertEqual(found(key), [1])
+        self.assertEqual(found(key, linked=list_destination.ListDestination(KEEPER.id, linked.number)), [1, linked.number])
+        # A row can hold this key in another encoding, so the scan reads each row.
+        self.assertEqual(the_list.exchange_naming("question/owner/a name.md"), ())
+        self.assertEqual(found("question/owner/a name.md"), [1, 2, 3, 4])
+
+    def test_the_source_scan_finds_a_key_in_an_encoded_link(self) -> None:
+        key = self.native("encoded-source", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
+        self.assertEqual(self.migrate(apply=True)[0], 0)
+        link = "https://console.example/console/review.html#jump=" + quote(key, safe="")
+        named = the_list.add(KEEPER.id, "Row with an encoded link", owner=OWNER.id, source="nate", changes={"evidence": link})
+        _ = the_list.add(KEEPER.id, "Other row", owner=OWNER.id, source="nate", changes={})
+        saved = list_records.item_store(KEEPER.id).path(f"L{named.number}").read_text()
+        self.assertNotIn(key, saved)
+        naming = the_list.exchange_naming(key)
+        self.assertEqual(naming, (key.rpartition("/")[2],))
+        self.assertEqual(sorted(row.item.number for row in list_records.scan_list_records(naming=naming)), [1, named.number])
 
     def test_corrected_list_batch_uses_the_sequence_recovered_by_another_call(self) -> None:
         key = self.native("interrupted-batch", {"since": FILED, "text": "Choose a plan", "question": "Which plan?"})
@@ -3687,7 +3715,7 @@ class AnswerSourceTests(unittest.TestCase):
         inventory = answer_sources.read_exchanges(self.review, members=MEMBERS)
         exchanges = tuple(list_exchange.FiledExchange.from_exchange(exchange) for exchange in inventory.exchanges)
         self.assertTrue(exchanges)
-        projected = the_list.project_question_migration(closed, exchanges,
+        projected = the_list.project_question_migration(closed, exchanges, model=list_settings.Model.OLD,
             submission_question=inventory.exchanges[0].question_origin)
         self.assertIs(projected.state, list_records.ItemState.ANSWERED)
         self.assertEqual(list_records.load(KEEPER.id, identity), closed)

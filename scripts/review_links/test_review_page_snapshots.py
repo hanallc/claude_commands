@@ -15,7 +15,7 @@ import time
 import threading
 import unittest
 from collections.abc import Buffer, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timedelta
 from functools import partial
 from http.server import BaseHTTPRequestHandler
@@ -27,15 +27,13 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo
-from scripts.for_you.action import PRICE_READ_REQUESTER
 from scripts.production.investigation import InvestigationKind
 from scripts.review_links import (
-    change_browser, change_page, console, for_you, record_table, review_items, review_page, image_store,
-    page_version, question_path, reply_proofs, studio_cache, review_later,
+    change_browser, change_page, console, record_table, review_items, review_page, image_store,
+    page_version, question_path, reply_proofs, serve, studio_cache, review_later,
 )
-from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links.browser_test_support import UNDO_ACTION_SCRIPT, newer_script_reload_results, wait_for_firefox_load
 from scripts.statusline import counts_row
 from scripts.review_links.review_links_test_support import (
@@ -244,6 +242,36 @@ class ReviewPageTests(ReviewPageFixture):
             self.assertEqual(cache.get().source_stamps[child], stamp(child))
             self.assertEqual(rebuild.call_count, 2)
 
+    def test_idle_review_builds_on_the_deadline_and_wakes_for_studio_or_invalidation(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "page_reader_minutes=5\npage_idle_build_minutes=15\n")
+        key = 'page-owner/C1'
+        path = self.fixture.review_list
+        original = path.read_text()
+        lines: list[str] = []
+        now = 0.0
+        with patch.object(time, 'monotonic', side_effect=lambda: now):
+            cache = ReviewWatchFixtureCache(self.root, start_worker=False, report=lines.append)
+            first = cache.retained()
+            for now, builds in ((1, 0), (300, 0), (899, 0), (900, 1)):
+                with self.subTest(second=now):
+                    _ = path.write_text(original.replace(first.records[key].title, f'Layout {now}?', 1))
+                    cache.check_once()
+                    self.assertEqual(len(lines), builds)
+            self.assertIn('no reader, 15 minutes', lines[-1])
+            self.assertEqual(cache.retained().records[key].title, 'Layout 900?')
+            now += 450
+            cache.invalidate()
+            cache.check_once()
+            self.assertEqual(len(lines), 2)
+            now += 900
+            cache.check_once()
+            self.assertEqual(len(lines), 2)
+            cache.readers.read_studio()
+            now += 299
+            _ = path.write_text(original)
+            cache.check_once()
+            self.assertEqual(cache.retained().records[key].title, first.records[key].title)
+
     def test_snapshot_checks_a_change_list_and_settings_in_the_next_pass(self) -> None:
         cache = ReviewWatchFixtureCache(self.root, start_worker=False)
         first = cache.get()
@@ -318,13 +346,16 @@ class ReviewPageTests(ReviewPageFixture):
         with patch.object(cache, "_build_from_stores", side_effect=build):
             cache.start()
             try:
-                self.assertTrue(retry.wait(TEST_HANG_GUARD_SECS))
+                with suppress(ValueError):
+                    cache.await_first_build()
+                self.assertTrue(retry.wait(TEST_HANG_GUARD_SECS), "A page read must start the next build.")
                 with self.assertRaisesRegex(ValueError, "The Review snapshot is not available"):
-                    _ = cache.for_page()
+                    cache.await_first_build()
             finally:
                 release.set()
             self.assertTrue(published.wait(TEST_HANG_GUARD_SECS))
-            self.assertIs(cache.for_page(), fresh)
+            cache.await_first_build()
+            self.assertIs(cache.get(), fresh)
 
     def test_review_retries_one_failed_build_without_a_second_request(self) -> None:
         reader = studio_cache.SourceWatcher.open()
@@ -355,6 +386,35 @@ class ReviewPageTests(ReviewPageFixture):
         self.assertEqual(rebuild.call_count, 2)
         self.assertIn('Transient error.', warnings.output[0])
         self.assertIs(cache.get(), fresh)
+
+    def test_failed_idle_handoff_uses_a_full_build_at_the_next_deadline(self) -> None:
+        keeper = self.prepare_list_handoff('C1', 'C2')
+        path = self.file_list_handoff(keeper)
+        _ = write_config_fixture(conf.path("review_links"), "page_idle_build_minutes=15\n")
+        now = 0.0
+        builds: list[float] = []
+
+        class IdleCache(review_page.ReviewSnapshotCache):
+            def two_deadlines(self) -> None:
+                def advance(delay: float) -> bool:
+                    nonlocal now
+                    if now >= 1800 or delay < 1:
+                        self._stop.set()
+                    now += delay
+                    return False
+
+                with patch.object(self.readers.review.ready, 'wait', side_effect=advance):
+                    self._update()
+
+        with patch.object(time, 'monotonic', side_effect=lambda: now):
+            cache = IdleCache(self.root, start_worker=False, report=lambda _line: builds.append(now))
+            atomic_file.write_bytes_atomic(path, path.read_bytes().replace(b'page-owner/C1', b'page-owner/C2'))
+            with (patch.object(review_page, 'refresh_list_handoffs', side_effect=OSError('Unreadable List row.')) as short,
+                  self.assertLogs(review_page.__name__, level='WARNING')):
+                cache.two_deadlines()
+            self.assertEqual(short.call_count, 1)
+            self.assertEqual(builds, [1800])
+            self.assertTrue(review_items.on_list(cache.retained().records['page-owner/C2']))
 
     def test_review_retries_a_requested_full_build_when_only_list_handoffs_change(self) -> None:
         keeper = self.prepare_list_handoff('C1', 'C2')
@@ -440,6 +500,98 @@ class ReviewPageTests(ReviewPageFixture):
         current = cache.get()
         self.assertNotEqual(current.version, previous.version)
         self.assertIn(key, current.records)
+
+    def test_first_read_checks_a_save_during_the_first_publication(self) -> None:
+        key = self.question()
+        path = self.question_path(key)
+
+        class StartupCache(review_page.ReviewSnapshotCache):
+            @override
+            def _build_from_stores(self) -> review_page.ReviewSnapshot:
+                snapshot = super()._build_from_stores()
+                if not self.readers.saves:
+                    _ = path.write_text(path.read_text().replace(snapshot.records[key].title, 'Saved during startup?'))
+                    self.readers.saves += 1
+                return snapshot
+
+            def first_read(self) -> review_page.ReviewSnapshot:
+                with self._condition:
+                    self.start()
+                    return self.current()
+
+        cache = StartupCache(self.root, initialize_on_start=True, start_worker=False)
+        self.addCleanup(cache.close)
+        self.assertEqual(cache.first_read().records[key].title, 'Saved during startup?')
+
+    def test_slow_check_returns_the_kept_snapshot_with_time_for_the_response(self) -> None:
+        limits: list[float] = []
+
+        class SlowCache(review_page.ReviewSnapshotCache):
+            def read_during_save(self) -> review_page.ReviewSnapshot:
+                def expire(predicate: Callable[[], bool], timeout: float) -> bool:
+                    limits.append(timeout)
+                    return predicate()
+
+                with self._save_lock, patch.object(self._condition, 'wait_for', side_effect=expire):
+                    self.readers.saves += 1
+                    return self.current()
+
+        cache = SlowCache(self.root, start_worker=False)
+        self.addCleanup(cache.close)
+        before = cache.retained()
+        _ = self.question()
+        cache.start()
+        kept = cache.read_during_save()
+        self.assertIs(kept, before)
+        self.assertTrue(cache.check_pending(kept))
+        self.assertEqual(limits, [5])
+
+    def test_review_checks_sources_after_a_save_before_serving_the_next_read(self) -> None:
+        # Establish the Question registry and List stores before the four saves.
+        initial = self.question('Initial layout?')
+        seed = review_page.ReviewSnapshotCache(self.root, start_worker=False)
+        _ = seed.save(self.card_body(seed.get(), initial, 'answer', 'Use the compact layout.'), self.status)
+        seed.close()
+        for change in ('unchanged', 'answer', 'another page', 'failed build'):
+            with self.subTest(change=change):
+                key = self.question(f'Layout for {change}?')
+                lines: list[str] = []
+                cache = serve.ConsoleReviewSnapshotCache(self.root, interval=30, start_worker=False, report=lines.append)
+                self.addCleanup(cache.close)
+                before = cache.get()
+                if change == 'answer':
+                    _ = cache.save(self.card_body(before, key, 'answer', 'Use the wide layout.'), self.status)
+                elif change in ('another page', 'failed build'):
+                    path = self.question_path(key)
+                    _ = path.write_text(path.read_text().replace(before.records[key].title, 'New layout?'))
+                cache.readers.saves += 1
+                if change == 'failed build':
+                    with (patch.object(cache, '_build_from_stores', side_effect=OSError('Cannot read the sources.')),
+                          self.assertLogs(review_page.__name__, level='WARNING')):
+                        started = time.monotonic()
+                        cache.start()
+                        for _ in range(2):
+                            kept = cache.current()
+                            self.assertIs(kept, before)
+                            self.assertTrue(cache.check_pending(kept))
+                        self.assertLess(time.monotonic() - started, 5)
+                        self.assertIs(cache.linked_records(), list_page.LinkedReviewRead.FROM_DISK)
+                        cache.close()
+                    continue
+                cache.start()
+                current = cache.current()
+                cache.close()
+                self.assertFalse(cache.check_pending(current))
+                if change == 'another page':
+                    self.assertEqual(current.records[key].title, 'New layout?')
+                else:
+                    self.assertEqual(lines, [])
+                    if change == 'answer':
+                        self.assertNotIn(key, {entry['key'] for entry in current.entries})
+                        self.assertTrue(current.saved_item_url(key))
+                        self.assertIsNotNone(current.stored_question(key))
+                    else:
+                        self.assertEqual(current.version, before.version)
 
     def test_a_rebuild_cannot_restore_a_record_from_before_a_save(self) -> None:
         key = self.question()
@@ -748,6 +900,7 @@ class ReviewPageTests(ReviewPageFixture):
         with patch.object(review_page, 'build_snapshot', side_effect=build):
             cache = review_page.ReviewSnapshotCache(self.root, interval=0.02)
             try:
+                _ = cache.get()
                 self.assertTrue(updated.wait(2), 'The worker notices the write during startup.')
                 cache.synchronize()
                 self.assertEqual(cache.get().records[key].title, 'Which layout fits?')
@@ -1584,7 +1737,7 @@ addEventListener('error',event=>window.coldErrors.push(event.message));
 addEventListener('unhandledrejection',event=>window.coldErrors.push(String(event.reason)));
 const measuredFetch=fetch;window.fetch=async(url,options)=>{
  const fields=new URL(url,location.href).searchParams;
- if(fields.has('index') && fields.get('for-you')!=='1') throw new Error('The Review index request must include For you.');
+ if(fields.has('index') && fields.has('for-you')) throw new Error('The Review index request must omit the for-you parameter.');
  if(fields.get('body')==='page-owner/C399' && window.coldBodyMounts===undefined){
   window.coldBodyMounts=document.querySelectorAll('[data-list-item]').length;
   const response=measuredFetch(url,options);
@@ -2663,39 +2816,6 @@ requestAnimationFrame(focusRow);
         _,answer = review_page.submit(self.root,self.body(key,'read'),self.status)
         self.assertEqual(answer,'marked read')
         self.assertEqual(investigation.load(ready.owner,ready.id).state,investigation.InvestigationState.READ)
-
-    def test_for_you_owner_resolves_only_a_unique_staff_reference(self) -> None:
-        owner = replace(self.fixture.unit, current_session=str(uuid4()))
-        first = replace(owner, id=staff.StaffId(str(uuid4())), name='shared-name', current_session=str(uuid4()))
-        second = replace(first, id=staff.StaffId(str(uuid4())), parent=staff.ReportsTo(staff.StaffId(str(uuid4()))),
-                         current_session=str(uuid4()))
-        retained = staff.StaffRow(staff.StaffId(str(uuid4())), 'producer', 'builds', staff.STAFF_ROOT,
-                                  current_session=staff.StaffId(str(uuid4())), retirement=staff.RetiredProducer('fixture'))
-        retained_collision = replace(retained, id=staff.StaffId(str(uuid4())), name=owner.name)
-        service_collision = replace(first, id=staff.StaffId(str(uuid4())), name=PRICE_READ_REQUESTER,
-                                    current_session=staff.StaffId(str(uuid4())))
-        members = staff.StaffSnapshot((owner, first, second, retained, service_collision))
-        shared_name = staff.StaffSnapshot((*members.all_rows, retained_collision))
-        action = ForYouRow(f'action/{uuid4()}', 'action', 'Check the path', 'pwd',
-            'natedev', '/fixture', owner.name, 'Confirm the folder.', 'The release check',
-            '2026-11-17T15:00:00+00:00', 'withdrawn', 'manual', '')
-
-        for roster, reference, label, expected in (
-            (members, owner.id, owner.name, owner.id),
-            (members, owner.current_session, owner.name, owner.id),
-            (members, owner.name, owner.name, owner.id),
-            (members, retained.id, retained.name, retained.id),
-            (members, retained.name, retained.name, retained.id),
-            (members, 'Builder-unit', 'Builder-unit', 'Builder-unit'),
-            (members, 'unknown-requester', 'unknown-requester', 'unknown-requester'),
-            (members, first.name, first.name, first.name),
-            (shared_name, owner.name, owner.name, owner.name),
-            (members, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER, PRICE_READ_REQUESTER),
-        ):
-            with self.subTest(reference=reference, retained_collision=roster is shared_name):
-                item = for_you.review_item(replace(action, requester_reference=reference, requested_by=label),
-                                                roster)
-                self.assertEqual((item.owner, item.source_unit), (expected, expected))
 
 
 if __name__ == '__main__':

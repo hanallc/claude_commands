@@ -23,7 +23,7 @@ from unittest import mock
 from scripts.agents import pane_record
 from scripts.lib.models_registry import LaunchModelConfiguration, LaunchSettings
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.production import staff
 from scripts.production.staff_test_support import fixture_runtime_id, isolated_staff_file
 from scripts.herdr import pane_reader, herdr, pane_launch
@@ -142,7 +142,7 @@ class PaneRecordTests(unittest.TestCase):
             return subprocess.run(command, input=payload, env=environment,
                                   capture_output=True, text=True, check=False, timeout=60)
 
-        with (short_socket_directory("h-") as config, socket.socket(socket.AF_UNIX) as listener,
+        with (shared_socket_directory() as config, socket.socket(socket.AF_UNIX) as listener,
               ThreadPoolExecutor(max_workers=1) as executor):
             environment["XDG_CONFIG_HOME"] = config
             session = environment["HERDR_SESSION"]
