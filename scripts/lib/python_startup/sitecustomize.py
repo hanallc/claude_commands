@@ -623,11 +623,9 @@ def _message_guard() -> _MessageGuard:
                 module = import_module("scripts.lib.python_startup.message_guard_test_support")
             except ModuleNotFoundError:
                 module = import_module(f"{runtime_test_proof.__package__}.message_guard_test_support")
-        if TYPE_CHECKING:
-            from typing import cast
+        from typing import cast
 
-            return cast("_MessageGuard", module)
-        return module
+        return cast("_MessageGuard", cast(object, module))
     finally:
         sys.dont_write_bytecode = previous
 
