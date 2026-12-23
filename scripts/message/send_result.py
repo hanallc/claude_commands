@@ -13,6 +13,7 @@ SEND_ABSENT_EXIT = 8
 EXIT: dict[Outcome, int] = {"sent": 0, "skipped": 0, "queued": 1, "failed": 3, "refused": 2, "held": 4, "replaced": 0, "kept": 0, "pending": 5, "retry": SEND_RETRY_EXIT, "closed": SEND_CLOSED_EXIT, "absent": SEND_ABSENT_EXIT}
 OUTCOME_HEADERS: dict[str, Outcome] = {outcome.upper(): outcome for outcome in EXIT}
 HANDOFF_HEADER = "SEND_HANDOFF: "
+NOT_ARRIVED_HEADER = "SEND_NOT_ARRIVED: "
 HANDOFF_UNREAD = "the earlier copy has durable acceptance but its handoff is unreadable"
 REPEAT_GUARD_DETAIL = "repeat guard: "
 
@@ -31,6 +32,7 @@ class OutcomeHeader:
     detail: str
     payload: str
     wait: HandoffWait | None = None
+    not_arrived: str = ""
 
 
 @dataclass(frozen=True)
@@ -51,7 +53,10 @@ def parse_outcome(stdout: str) -> OutcomeHeader | NoOutcomeHeader:
                 if kind in HandoffWait:
                     wait = HandoffWait(kind)
                     following = following[1:]
-            return OutcomeHeader(OUTCOME_HEADERS[word], detail, "\n".join(following), wait)
+            not_arrived = ""
+            if following and following[0].startswith(NOT_ARRIVED_HEADER):
+                not_arrived = following.pop(0).removeprefix(NOT_ARRIVED_HEADER)
+            return OutcomeHeader(OUTCOME_HEADERS[word], detail, "\n".join(following), wait, not_arrived)
     return NoOutcomeHeader()
 
 

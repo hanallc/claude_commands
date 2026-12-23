@@ -4059,7 +4059,7 @@ function installCardTransport(view){
         updates = (('new', lambda: self.file_list_handoff(keeper), {'page-owner/C1'}),
                    ('changed', change_handoff, {'page-owner/C2'}),
                    ('removed', path.unlink, set[str]()))
-        with (patch.object(cache, '_wake', ScanAfterWrite()),
+        with (patch.object(cache.readers.review, 'ready', ScanAfterWrite()),
               patch.object(review_page, 'build_snapshot', wraps=build) as full,
               ExitStack() as worker):
             _ = worker.callback(cache.close)
