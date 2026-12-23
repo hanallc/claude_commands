@@ -469,9 +469,9 @@ KEPT_PLACES: tuple[KeptPlace, ...] = (
     )),
     *kept_sites("scripts/production/test_merge_checkpoint.py", Access.PROCESS, Effect.READ,
                 "Read the process files of the gate and holder PIDs that the fixture caller reports.", (
-        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+        ("test_a_stop_of_the_caller_scope_leaves_the_after_merge_gate_running",
          'self.assertFalse(Path(f"/proc/{held_text}").exists())'),
-        ("test_a_stop_of_the_caller_scope_leaves_the_bump_gate_running",
+        ("test_a_stop_of_the_caller_scope_leaves_the_after_merge_gate_running",
          'self.assertIn(f"/{private}/{unit}", Path(f"/proc/{gate_text}/cgroup").read_text())'),
     )),
     *kept_sites("scripts/production/test_stall_watch.py", Access.PROCESS, Effect.READ,

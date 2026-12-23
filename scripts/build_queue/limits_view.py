@@ -1192,7 +1192,8 @@ def build_limits(reading: records.QueueRead, snapshots: target_availability.Snap
             gpu_word = word or (next(iter(gpu.repositories)) if len(gpu.repositories) == 1 else "")
             destination = hana_gpu_waits if target_config.lane_repository_name(gpu_word) == "hana" else local_waits
         elif (key := lane_key(word)) in row_lanes and (
-                step.step in records.REPOSITORY_GATE_STEPS or not isinstance(step.verify, records.NotVerifyCall)):
+                step.step in records.REPOSITORY_RUN_STEPS and not step.ci_runner
+                or not isinstance(step.verify, records.NotVerifyCall)):
             destination = rows[key].natedev.waits
         elif isinstance(reason, (records.BuildSpaceLow, records.BuildSpaceUnreadable)):
             destination = metric_waits.setdefault("disk", {})
