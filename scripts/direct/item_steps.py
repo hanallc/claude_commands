@@ -88,23 +88,10 @@ def proving(live: Mapping[Path, set[str]], read_rows: Callable[[Path], list[dict
     return failed
 
 
-def pass_started(run: Path, instance: str) -> None:
-    """Use the saved pass on the first launch and on a retry."""
-    from scripts.direct import pass_record
-
-    try:
-        state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
-        passed = next((p for p in pass_record.pass_slots(state).values() if p.get("instance_id") == instance), None)
-        if passed is None:
-            return
-        phases = recorder_state.open_phases(state)
-        phase = next((p for p in phases if p["instance_id"] == pass_record.pass_phase_instance(passed)), None)
-        if phase is not None:
-            step = WorkStep.REVIEWING if passed["kind"] in ("review", "astra-reviewer") else WorkStep.WRITING
-            worker = passed.get("worker_name") or passed.get("team_slot") or passed["kind"]
-            record(run, phases, phase, step, instance, pass_record.number(passed["started_at"]), "pass_record", str(worker))
-    except Exception as error:
-        print(f"pass_record: {instance}: {error}", file=sys.stderr)
+def pass_started(run: Path, phases: list[dict[str, object]], phase: dict[str, object], instance: str,
+                 kind: str, started: float, worker: str) -> None:
+    step = WorkStep.REVIEWING if kind in ("review", "astra-reviewer") else WorkStep.WRITING
+    record(run, phases, phase, step, instance, started, "pass_record", worker)
 
 
 def checkpoint(run: Path, event: dict[str, object]) -> None:
@@ -166,19 +153,9 @@ def gate_started(run: Path, command: Sequence[str], phase_id: str, run_id: str, 
                  *, item: str) -> None:
     """Use one detached run ID for the gate and its copy."""
     try:
-        copied = build_steps.copies_run_command(command)
-        inner = copied.arguments if isinstance(copied, build_steps.CopiesRunCommand) else command
-        job = build_steps.command_job(inner)
-        if not isinstance(job, build_steps.StepJob) or not any(
-                part in ("test", "test-all", "test-modules", "test-affected", "final", "example-test")
-                for part in job.step.split(",")):
-            return
-        try:
-            state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
-        except FileNotFoundError:
-            return
-        phases = recorder_state.open_phases(state)
-        if phases and isinstance(phase := _gate_phase(run, phases, phase_id, command, item), dict):
-            record(run, phases, phase, WorkStep.TESTING, run_id, started, "detached_runs", director)
-    except (Exception, SystemExit) as error:
-        print(f"detached_runs: {run_id}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+        state = recorder_state.read_state(run / recorder_state.STATE_FILENAME)
+    except FileNotFoundError:
+        return
+    phases = recorder_state.open_phases(state)
+    if phases and isinstance(phase := _gate_phase(run, phases, phase_id, command, item), dict):
+        record(run, phases, phase, WorkStep.TESTING, run_id, started, "detached_runs", director)
