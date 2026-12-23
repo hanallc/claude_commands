@@ -938,7 +938,16 @@ It uses an unknown code from `error_code` only when the reason is empty.
 For other faults, the watch groups reasons after it removes retry prefixes and replaces quoted values and counts.
 A cause needs no region or machine type.
 
-`aws-launch-problems.json` saves the journal positions, open causes, clear times and pending notices.
+`aws-launch-causes.json` saves the journal positions, open causes, clear times and pending notices.
+A run that finds a field or a value form that its code does not know prints one line and changes nothing in this file.
+Code that changes the form keeps the file name.
+Each watch also makes alert 70 agree with this file.
+
+Branches without `OLD_PROBLEMS` in `launch_watch.py` still write `aws-launch-problems.json` and can send their own notice.
+The watch reads that old file once, while `aws-launch-causes.json` does not exist, under `aws-launch-problems.lock`.
+The aws unit removes the old file by hand after the showrunner approves the exact path.
+The removal waits until no such branch can start an AWS run.
+The same change removes `OLD_PROBLEMS` from the code.
 If a cause lacks a delivery field, the watch merges matching causes and preserves their counts, times, steps and first mark.
 The first run and the upgrade save the current time in `replay_after`.
 The watch checks the journal inode and size.
