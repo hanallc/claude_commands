@@ -1271,7 +1271,8 @@ document.getElementById("result").textContent =
                                  [[memory_feed.MachineWait(machine="aws", place=place, reason=reason)]
                                   for _, place, reason in waits])
 
-        _ = write_config_fixture(self.root / "build_targets.conf", "enabled.claude-aws=off\n")
+        _ = write_config_fixture(self.root / "build_targets.conf",
+                                 "targets=claude-aws,mac,mac-linux,natedev\nenabled.claude-aws=off\n")
         rows = self.aws_slot_wait_page(reserve_first=True, include_placement=True)["waiters"]
         self.assertEqual([row["pid"] for row in rows], [8100, 700001, 700002, 700003, 8101])
         for row in rows:
