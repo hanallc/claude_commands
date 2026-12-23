@@ -693,15 +693,49 @@ class BerthHookTests(unittest.TestCase):
                 self.forget_checked_files()
                 _ = self.state(AWAITING)
 
-    def shell_hook_here(self, seconds: float = berth_bound.SHELL_HOOK_SECONDS) -> dict[str, object]:
+    def shell_hook_here(self, seconds: float = berth_bound.BERTH_HOOK_SECONDS) -> dict[str, object]:
         """Run the hook in this process, with this limit of Codex."""
         decide = cast(Callable[[str], int], runpy.run_path(str(SHELL_HOOK))["decide"])
         output = io.StringIO()
         with mock.patch.dict(os.environ, self.environment, clear=True), contextlib.redirect_stdout(output), \
-                mock.patch.object(berth_bound, "SHELL_HOOK_SECONDS", seconds):
+                mock.patch.object(berth_bound, "BERTH_HOOK_SECONDS", seconds):
             self.assertEqual(decide(json.dumps(
                 {"tool_name": "Bash", "session_id": "codex-thread-1", "cwd": str(self.repo)})), 0)
         return cast(dict[str, object], json.loads(output.getvalue() or "{}"))
+
+    def edit_hook_here(self, seconds: float) -> str:
+        """Run the edit hook in this process, with this limit of Codex. Return its reason for a refusal."""
+        decide = cast(Callable[[str], int], runpy.run_path(str(HOOK))["decide"])
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, self.environment, clear=True), contextlib.redirect_stdout(output), \
+                mock.patch.object(berth_bound, "BERTH_HOOK_SECONDS", seconds):
+            self.assertEqual(decide(json.dumps({"tool_name": "apply_patch", "cwd": str(self.repo), "tool_input": {
+                "command": patch_text("*** Update File: src/lib.rs")}})), 0)
+        answer = cast(dict[str, dict[str, str]], json.loads(output.getvalue()))["hookSpecificOutput"]
+        self.assertEqual((answer["hookEventName"], answer["permissionDecision"]), ("PreToolUse", "deny"))
+        return answer["permissionDecisionReason"]
+
+    def test_the_edit_hook_refuses_before_codex_allows_the_edit(self) -> None:
+        # List 6170: Codex allows an edit when its hook does not end in time.
+        self.environment["FAKE_BERTH_WAITS"] = "check"
+        self.assertIn("did not finish in 1 seconds, so this edit was not made", self.edit_hook_here(seconds=6))
+        self.assertEqual(self.state(), AWAITING)
+        del self.environment["FAKE_BERTH_WAITS"]
+        again = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+        self.assertEqual(self.state()["kind"], "active")
+
+    def test_the_same_edit_records_the_claim_that_the_time_limit_left_unrecorded(self) -> None:
+        directory = phase_reservation.phase_directory(self.session_dir, "15")
+        _ = (directory / phase_reservation.BASELINE_FILE).write_text(phase_reservation.commit_id(self.repo, "HEAD") + "\n")
+        with (mock.patch.object(phase_reservation, "_uses_explicit_claim", return_value=True),
+              mock.patch.object(phase_reservation, "_record_own_acquisition_locked", wait_for_the_limit)):
+            self.assertIn("did not finish", self.edit_hook_here(seconds=8))
+        self.assertEqual(self.state(), AWAITING)
+        self.hold_phase()
+        again = self.hook(patch_text("*** Update File: src/lib.rs"))
+        self.assertEqual((again.returncode, again.stdout), (0, ""), again.stderr)
+        self.assertEqual(cast(dict[str, str], self.state()["active_phase_reservation"])["reservation_id"], RESERVATION)
 
     def test_the_hook_ends_before_codex_ends_it(self) -> None:
         # List 6006: each step can wait. The hook says so, records nothing, and the next command checks the file.
@@ -920,8 +954,8 @@ class BerthHookTests(unittest.TestCase):
                 wait_for_the_limit()
             write(path, text)
 
-        def end_at_once(which: int, seconds: float) -> tuple[float, float]:
-            return timer(which, min(seconds, 0.000001))
+        def end_at_once(which: int, seconds: float, interval: float = 0) -> tuple[float, float]:
+            return timer(which, min(seconds, 0.000001), interval)
 
         fault = RuntimeError("the recorder state is old")
         unknown = f"{incursion(new)}\nNEW CAUSE: reservation own-1 has a new fault."

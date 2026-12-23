@@ -6,8 +6,15 @@ import os
 from scripts.herdr.pane_env import BERTH_SESSION_ENV
 
 BOUND_PHASE_ENVIRONMENT = "UNIT_BERTH_BOUND"
-# Codex ends the shell hook after this time. The hook ends its own steps a little earlier, so its answer arrives.
-SHELL_HOOK_SECONDS = 30
+# Codex ends each berth hook after this time.
+BERTH_HOOK_SECONDS = 30
+# The time that stays for the last answer before the caller ends the hook.
+ANSWER_SECONDS = 5
+
+
+def limit_seconds() -> float:
+    """Return the time that a berth hook has for its own steps. It ends them early, so its answer arrives."""
+    return BERTH_HOOK_SECONDS - ANSWER_SECONDS
 
 
 def edits_for_a_unit() -> bool:
