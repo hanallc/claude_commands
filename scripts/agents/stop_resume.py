@@ -4621,7 +4621,7 @@ def send_restart_failure(identity: str, notice: RestartFailureNotice) -> bool:
         return True
     try:
         return shutdown_failures.deliver(identity, notice, lambda key: _send_move_push(
-            render("shutdown.restart_failed", account=notice["account"], session=notice["session"],
+            render("accounts.restart_failed", account=notice["account"], session=notice["session"],
                    identity=identity, reference=notice["reference"]), key))
     except (OSError, ValueError) as error:
         print(f"{identity}: could not record the restart notice: {' '.join(str(error).splitlines())}", file=sys.stderr)

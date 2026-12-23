@@ -8638,7 +8638,7 @@ class StopResumeTests(unittest.TestCase):
                          + "/agents resume 019b3a40-4250-7000-8000-000000000102 --to claude3")
 
     def test_restart_failure_push_command_parses_a_dash_name_and_account_with_space(self) -> None:
-        push = render("shutdown.restart_failed", session="--help", identity=self.entry["session_id"], account="claude 4")
+        push = render("accounts.restart_failed", session="--help", identity=self.entry["session_id"], account="claude 4")
         arguments = shlex.split(push.message.partition("/agents ")[2])
         with patch.object(shutdown, "_lifecycle", return_value=0) as lifecycle:
             self.assertEqual(shutdown.main(arguments), 0)

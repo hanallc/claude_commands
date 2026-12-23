@@ -86,7 +86,7 @@ def snapshot_failure_values(given: dict[str, str]) -> TemplateValues:
                            "for_you_line": f"\nFor you: {url}" if url else ""}, dict(given))
 
 
-RESTART_FAILED_TEXT_ID = "shutdown.restart_failed"
+RESTART_FAILED_TEXT_ID = "accounts.restart_failed"
 _RESTART_FAILED_SUFFIX = " did not start on "
 
 
@@ -414,7 +414,7 @@ ENTRIES = (
         + "{producer} is not stuck at the permission prompt. It continues to work.",
         (PushExample("typical", {"producer": SAMPLE_AGENT, "agent": SAMPLE_AGENT}),),
         purpose="An unattended permission prompt refused a delegate call."),
-    PushText(RESTART_FAILED_TEXT_ID, "shutdown", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
+    PushText(RESTART_FAILED_TEXT_ID, "accounts", "decision", "{session}" + _RESTART_FAILED_SUFFIX + "{account}",
         ActionTemplate("In the natedev session, run: /agents resume {resume_arguments}"),
         "",
         (PushExample("typical", {"session": SAMPLE_AGENT, "identity": "019b3a40-4250-7000-8000-000000000101",
