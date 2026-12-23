@@ -7,7 +7,6 @@ import io
 import json
 import os
 import re
-import secrets
 import shutil
 import subprocess
 import tempfile
@@ -39,7 +38,7 @@ from scripts.review_links.test_page_question import question_outcome
 from scripts.production.staff_test_support import legacy_producer_fixture
 from scripts.production.change_review_test_support import registered_fixture_image
 from scripts.review_links import (
-    console, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
+    console, form_nonce, fuzzy_search, image_store, list_page, list_question_delivery, org_chart, page_frame, serve, settings_page, studio_page, answer_sources,
     change_browser, change_page, new_item_dialog, page_version, review_events, review_items, review_link,
     review_page,
 )
@@ -2347,7 +2346,7 @@ addEventListener('load',async()=>{
         status = change_page.DeliveryStatus(root)
         reviews = list_page.linked_reviews(root, staff.snapshot(), {}, entry.item)
         self.assertIn(key, reviews)
-        with patch.object(secrets, "token_hex", return_value="a" * 32):
+        with patch.object(form_nonce, "take", return_value="a" * 32):
             expected = list_page.render_item_detail(root, entry, status=status, review_records=reviews)
             with patch.object(investigation, "read_review_record", wraps=investigation.read_review_record) as read:
                 actual = list_page.render_item_detail(root, entry, status=status, review_records={})
