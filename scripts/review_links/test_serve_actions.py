@@ -5166,9 +5166,9 @@ const until=async(test,message)=>{
             recovered = threading.Event()
             recover = list_page.recover_pending
             def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                                   stopping: Callable[[], bool]) -> None:
+                                   stopping: Callable[[], bool], held: Callable[[str], bool]) -> None:
                 try:
-                    recover(ledger, send_notice=send_notice, stopping=stopping)
+                    recover(ledger, send_notice=send_notice, stopping=stopping, held=held)
                 finally:
                     recovered.set()
             with patch.object(list_page, "recover_pending", side_effect=recover_and_finish):

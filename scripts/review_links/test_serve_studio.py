@@ -3978,6 +3978,12 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         self.assertEqual(cache.get().records[key].state, review_items.ReviewState.OPEN)
         self.assertEqual(self.save_alerts, [])
 
+    @staticmethod
+    def stored_requests(write: Mock) -> list[str]:
+        """Return the ID of each new request that the server stored."""
+        calls = [cast(tuple[Path, str], call.args) for call in write.call_args_list]
+        return [path.stem for path, text in calls if cast(dict[str, object], json.loads(text))['state'] == 'pending']
+
     def test_review_retries_a_refused_hold_with_a_new_id(self) -> None:
         _, case, cache = self.review_save_fault_fixture()
         _ = write_config_fixture(conf.path('review_links'), 'undo_seconds=30\n')
@@ -4000,12 +4006,13 @@ saveListTag(key,edit,{},false).then(()=>submit('/results',{method:'POST',body:JS
         with patch.object(send_hold, 'write_text_atomic', wraps=atomic_file.write_text_atomic) as write:
             self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers),
                              (status, marker, reply))
-            write.assert_not_called()
+            # The result of the earlier report can still reach the disk after its reply.
+            self.assertEqual(self.stored_requests(write), [])
             headers[send_hold.REQUEST_HEADER] = next_hold
             headers[review_page.SAVE_ATTEMPT_HEADER] = next_attempt
             self.assertEqual(self.held_http('POST', review_page.PAGE_PATH, form.encode(), headers=headers),
                              (202, 'held', {'hold': next_hold, 'seconds': 30}))
-            write.assert_called_once()
+            self.assertEqual(self.stored_requests(write), [next_hold])
         with patch.object(change_page, 'send_to_staff'):
             self.assertTrue(self.server.send_holds.send_now(next_hold))
             self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{next_hold}')[0], 200)
