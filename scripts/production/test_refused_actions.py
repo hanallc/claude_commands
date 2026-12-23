@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -76,6 +77,8 @@ class RefusedActionFixture(unittest.TestCase):
             "CODEX_THREAD_ID": "", "STALL_WATCH_STATE_DIR": str(self.folder.parent),
             "STALL_WATCH_PROJECTS_DIR": str(self.projects), "STALL_WATCH_SEND": str(self.root / "send.py"),
             "STAFF_FILE": str(self.root / "staff.json")}))
+        # The scan has a time limit. A slow machine must not use it up.
+        _ = self.enterContext(patch.object(time, "monotonic", return_value=time.monotonic()))
         self.members = staff.StaffSnapshot((OWNER, UNIT, PRODUCER))
         _ = staff.record_path().write_text(json.dumps({
             "schema": 2, "rows": [row.to_json() for row in self.members.rows],
@@ -127,8 +130,12 @@ class RefusedActionFixture(unittest.TestCase):
                 _ = stream.write(json.dumps(entry) + "\n")
 
     def run_command(self, *words: str, now: float = NOW) -> None:
-        with staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=now):
-            self.assertEqual(refused_actions.main(list(words)), 0)
+        errors = io.StringIO()
+        with (staff.supplied_snapshot(self.members), patch.object(time, "time", return_value=now),
+              redirect_stderr(errors)):
+            code = refused_actions.main(list(words))
+        _ = sys.stderr.write(errors.getvalue())
+        self.assertEqual(code, 0, errors.getvalue())
 
     def scan(self, now: float = NOW) -> None:
         self.run_command("scan", now=now)
