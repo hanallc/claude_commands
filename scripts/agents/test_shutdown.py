@@ -960,7 +960,7 @@ class ProfileResumeTests(StaffTestCase):
         _ = checked_groups_file(role_map.groups_file())
         role_map.write_role_map(role_map.RoleMapChange("showrunners", "claude2", "Fixture account.", at))
         set_fixture_test_route(fixture.root / "home", claude="claude2")
-        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_pin=True))
+        self.assertTrue(moves.pin_member(member.id, "showrunners", "claude2", test_member=True))
         scope = (moves.ProfileMoveScope("impl") if legacy_group else
                  moves.ProfileMoveScope("worker", member.name if alternate_registry else member.id))
         if legacy_group or alternate_registry:
