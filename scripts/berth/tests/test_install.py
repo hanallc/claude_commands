@@ -24,7 +24,7 @@ from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 SOURCE = Path(__file__).resolve().parents[3]
 INSTALL_SCRIPT = SOURCE / "scripts/berth/install/install.sh"
 CHECK_FILES = ("scripts/berth/install/install.sh", "scripts/berth/tests/check_installed_hooks.py",
-               "scripts/berth/tests/installed_front_end.py")
+               "scripts/berth/tests/installed_front_end.py", "scripts/lib/berth_release.py")
 CHECK_CLASS = "scripts.berth.tests.check_installed_hooks.HookWrapperTests"
 FAKE_CARGO = """#!/usr/bin/env bash
 mkdir -p "$CARGO_TARGET_DIR/release"
