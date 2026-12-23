@@ -45,8 +45,8 @@ These fields do not change the recipient, reply name, or message key.
 
 A name can have no live session and no current staff row. If exactly one staff row has it as a former name, Send refuses the message.
 The refusal is `<old> is now <new>; send to <new>`, with exit 2. Send saves no text, because the sender still has it.
-This also applies when a machine does not answer or a session list is incomplete.
-At that moment, a session without a staff record on the other machine can have the old name. The staff record decides.
+Send reads only the staff rows and the names of the live sessions on this machine for this refusal. It does not read the other machine.
+A session without a staff record on the other machine can have the old name. The staff record decides.
 The sender can address that session with `--machine` or its session ID.
 A name that is a former name of two rows, or of no row, keeps the usual result of a missing or failed lookup.
 With `--machine`, the named machine does the lookup.

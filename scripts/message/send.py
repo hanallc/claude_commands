@@ -6307,6 +6307,12 @@ def _peer_has_live_session(host: str, address: str) -> bool:
     return reply.returncode == 0 and reply.stdout.strip() == address.removeprefix(SESSION_PREFIX)
 
 
+def _new_name(former: str, membership: staff.StaffSnapshot) -> str:
+    """Give the current name of the only staff row with this former name, or no text."""
+    renamed = [row for row in membership.rows if former in row.former_names]
+    return renamed[0].name if len(renamed) == 1 else ""
+
+
 def resolve_recipient(
     target: str | FixedStaffLookup, scope: RecipientResolutionScope, observed: roster.Roster, *,
     membership: staff.StaffSnapshot | None = None, records: list[sessions.SessionRecord] | None = None,
@@ -6371,6 +6377,14 @@ def resolve_recipient(
                 usage_error(fallback.reason)
             if isinstance(fallback, staff.StaffRow):
                 return resolve_recipient(str(fallback.id), scope, observed, membership=membership, records=records)
+        new_name = _new_name(to, membership) if isinstance(member, NoStaffRecipient) else ""
+        if new_name:
+            local = matching_recipients(to, LocalOnly(), observed, membership=membership)
+            if not isinstance(local, RecipientMatches) or not local.entries:
+                # The staff record decides without the peer, also when a session there can still show the old name.
+                reason = f"{to} is now {new_name}; send to {new_name}"
+                print(f"send.py: {reason}", file=sys.stderr)
+                raise RecipientNameMissing(reason)
         resolution_scope = LocalOnly() if native and sessions.addressed(to, records or []) is not None else scope
         result = matching_recipients(to, resolution_scope, observed, membership=membership, skip_closed=check_closed)
         if isinstance(result, (RecipientClosed, RecipientAbsent)):
@@ -6409,12 +6423,6 @@ def resolve_recipient(
             for workstation in machines.workstations():
                 if workstation.alias != here and _peer_has_live_session(workstation.alias, to):
                     return RemoteDelivery(workstation.alias, to, selected_conversation=True)
-        renamed = [row for row in membership.rows if to in row.former_names]
-        if len(renamed) == 1 and isinstance(member, NoStaffRecipient):
-            # The staff record decides, also when a machine did not answer and a session there can still show the old name.
-            reason = f"{to} is now {renamed[0].name}; send to {renamed[0].name}"
-            print(f"send.py: {reason}", file=sys.stderr)
-            raise RecipientNameMissing(reason)
         if isinstance(result, LocalRosterIncomplete) and not (ordinary_staff and isinstance(member, staff.StaffRow)):
             usage_error(f"absence of {to} here is not proven; use an address or --machine")
         if isinstance(result, RecipientSearchFailed):
@@ -14594,6 +14602,11 @@ def _review_route(options: Options, membership: staff.StaffSnapshot,
             evidence = cycle.evidence(membership)
             if not any(_native_address_matches(target, rows.entries) for rows in (evidence.local, evidence.peer)):
                 return KeptLookupMiss("retry", "no confirmed session route")
+    if (needs_recipient_roster and isinstance(owner, UnqualifiedStaffLookup) and not fixed and _new_name(target, membership)
+            and isinstance(resolve_staff_recipient(target, membership, records=records), NoStaffRecipient)
+            and all(record["name"].casefold() != target.casefold() for record in running)):
+        # The refusal of a former name needs only the staff rows and the names of the live sessions here.
+        needs_recipient_roster = needs_sender_roster = False
     observed, roster_worker = _message_roster(options, target, membership, registry, records, stamp,
                                               native=native, fixed=fixed, needs_recipient_roster=needs_recipient_roster,
                                               needs_sender_roster=needs_sender_roster)
