@@ -7,6 +7,7 @@ import secrets
 import signal
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlencode
@@ -99,6 +100,29 @@ def finish(client: ReviewLinksServerFixture, hold: str) -> dict[str, object]:
     return reply
 
 
+def sent_once(operations: Operations, text: str) -> None:
+    wait_for("The producer did not get the words.", lambda: bool(operations.sent(text)))
+    need(len(operations.sent(text)) == 1, "The producer got the words more than one time.")
+
+
+def kill_after_apply(server: PageServer, release: Callable[[], None], hold: str, item: Item, text: str) -> None:
+    """Kill the console after the List write, when only the receipt shows that the action ran."""
+    folder = stored(hold).parent
+    mode = folder.stat().st_mode & 0o777
+    try:
+        with list_records.item_store(item.keeper).locked():
+            release()
+            wait_for("The hold did not start.", lambda: state(hold) == "applying")
+            # The result cannot reach the disk, so the next server finds the state "applying".
+            folder.chmod(0o500)
+        wait_for("The words did not reach the item.", lambda: counts(item, [text]) == [1])
+        kill(server)
+        need(state(hold) == "applying", "The result reached the disk before the stop.")
+    finally:
+        folder.chmod(mode)
+    server.start()
+
+
 def save(server: PageServer, client: ReviewLinksServerFixture, operations: Operations,
          way: int, item: Item, texts: list[str]) -> None:
     record = item.record
@@ -138,6 +162,8 @@ def save(server: PageServer, client: ReviewLinksServerFixture, operations: Opera
             need(admission.is_stopped(), "The List did not stop.")
             hold = post()
             release(hold)
+            # Give the server several looks at the stop.
+            time.sleep(5 * admission.poll_seconds())
             need(state(hold) == "pending" and counts(item, texts) == [0], "The action ran during the stop.")
         need(not admission.is_stopped(), "The List did not resume.")
     else:
@@ -180,6 +206,14 @@ def save(server: PageServer, client: ReviewLinksServerFixture, operations: Opera
         need(second != hold, "The second text reused the first receipt.")
         release(second)
         _ = finish(client, second)
+    elif way == 4:
+        fields["words"] = texts[1]
+        second = post()
+        kill_after_apply(server, lambda: release(second), second, item, texts[1])
+        _ = finish(client, second)
+    if way not in (2, 7):
+        for text in texts:
+            sent_once(operations, text)
 
 
 def main() -> int:
@@ -200,8 +234,8 @@ def main() -> int:
             texts = [f"Check the layout for {operations.marker} case {way}."]
             if way == 1:
                 texts[0] += " Keep the complete request on the item." * 12
-            if way == 9:
-                texts.append(f"Keep the second message for {operations.marker}.")
+            if way in (4, 9):
+                texts.append(f"Keep the second message for {operations.marker} case {way}.")
             totals = [0] * len(texts)
             with checks.step(name):
                 if way in (1, 3):
