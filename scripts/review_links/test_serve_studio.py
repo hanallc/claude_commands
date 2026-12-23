@@ -264,7 +264,7 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         folder = self.root / "list"
         target = sequence_unlinks.SequenceUnlinkTarget(folder, staff.StaffId("keeper"), 1, 2, ())
         held = sequence_unlinks.HeldSequenceUnlink("hold", target, time.time() + 30)
-        sequence = sequence_view.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc), {})
+        sequence = sequence_view.SequenceGroup(((1,), (2,)), {}, {}, (), (), datetime.now(timezone.utc), {}, {})
 
         def render(_root: Path, *, held_unlinks: sequence_unlinks.HeldSequenceUnlinks, **_kwargs: object) -> bytes:
             holds = tuple(sequence_view.Hold(unlink.hold, unlink.target.number, unlink.undo_until)

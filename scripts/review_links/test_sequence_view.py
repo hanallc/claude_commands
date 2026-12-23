@@ -149,6 +149,41 @@ class SequenceViewTests(ListPageFixture):
 
         self.assertNotEqual(opened_plan(1103), opened_plan(1104))
 
+    def test_sequence_heading_counts_all_items_of_the_plan(self) -> None:
+        plan = self.add("Plan the checks", number=1, item_type=list_records.ItemType.PLAN)
+        first = self.add("Check the first item", number=2)
+        second = self.add("Check the second item", number=3)
+        outside = self.add("Check an item outside the Sequence", number=4)
+        alone = self.add("Check an item without a Plan", number=5)
+        self.add_after(second, first.number)
+        for item in (first, second, outside):
+            _ = the_list.update(MORTY.id, item.id, {"part_of": plan.number}, source="morty")
+
+        def shown(number: int) -> tuple[str, str, str]:
+            item = list_records.load(MORTY.id, f"L{number}")
+            section = sequence_section(self.render_sequence_detail(item))
+            heading = section.find("h3")
+            assert heading is not None
+            card = list_page.ListLinks.loaded(MORTY.id).sequence_version(item, NOW)
+            return "".join(heading.itertext()), section.attrib["data-sequence-version"], card
+
+        before = {number: shown(number) for number in (2, 4, 5)}
+        self.assertEqual([heading for heading, _, _ in before.values()], [
+            "Sequence · step 1 of 2 · part of plan #1 · 0 of 3 closed",
+            "Sequence · step 1 of 1 · part of plan #1 · 0 of 3 closed",
+            "Sequence · step 1 of 1"])
+        _ = the_list.close(MORTY.id, outside.id, "The check passed.", source="morty")
+        after = {number: shown(number) for number in (2, 4, 5)}
+        self.assertEqual([heading for heading, _, _ in after.values()], [
+            "Sequence · step 1 of 2 · part of plan #1 · 1 of 3 closed",
+            "Sequence · step 1 of 1 · part of plan #1 · 1 of 3 closed",
+            "Sequence · step 1 of 1"])
+        for number in (2, 4):
+            self.assertNotEqual(before[number][1], after[number][1])
+            self.assertNotEqual(before[number][2], after[number][2])
+        self.assertEqual(before[5], after[5])
+        self.assertEqual(alone.part_of, list_records.NoPlan.ABSENT)
+
     def test_sequence_version_tracks_the_local_eta_day(self) -> None:
         item = self.add("Publish the result")
         # The fixture uses New York time. Both sides of local midnight have the same UTC date.

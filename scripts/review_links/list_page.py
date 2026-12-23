@@ -31,7 +31,7 @@ from scripts.review_links import console_paths
 from scripts.lib import conf
 from scripts.lib.file_lock import exclusive
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange, new_item_answer, plan_approval, plan_press, plan_results, record_store
+from scripts.production import list_exchange, new_item_answer, plan_approval, plan_press, plan_results, plan_state, record_store
 from scripts.production import change_reasons, change_record_alert, old_changes
 from scripts.production import change_review, delivery_state, duty_alert, footer_counts, repeat_rule, staff, the_list, update_registration
 from scripts.production.development_roles import is_test_kind
@@ -2712,6 +2712,7 @@ class ListLinks:
     sources: Mapping[int, the_list.NewItemSource]
     held_unlinks: tuple[HeldSequenceUnlink, ...] = ()
     tags: frozenset[str] = frozenset()
+    rows: Collection[list_records.ListItem | list_records.ListSummary] = ()
     _sequences: dict[int | tuple[the_list.SequenceLink, ...], SequenceGroup] = field(default_factory=dict, init=False)
 
     @cached_property
@@ -2726,6 +2727,20 @@ class ListLinks:
     def _sequence_with_holds(self) -> the_list.SequenceLinkIndex:
         # Keep the removed links in the view until the server finishes the write.
         return self.sequence.with_links(self._held_by_edge) if self.held_unlinks else self.sequence
+
+    @cached_property
+    def plan_counts(self) -> Mapping[int, plan_state.PlanCount]:
+        return plan_state.part_counts(self.rows)
+
+    def plan_count(self, item: list_records.ListItem | list_records.ListSummary) -> str:
+        """Give the closed count of the Plan that has this item."""
+        if not isinstance(item.part_of, int) or (count := self.plan_counts.get(item.part_of)) is None:
+            return ""
+        return count.text
+
+    def sequence_version(self, item: list_records.ListItem | list_records.ListSummary, today: datetime) -> str:
+        """Change the card when its Sequence or the count of its Plan changes."""
+        return self.group(item, today).version if self.has_sequence(item.number) else self.plan_count(item)
 
     def group(self, item: list_records.ListItem | list_records.ListSummary, today: datetime) -> SequenceGroup:
         index = self._sequence_with_holds
@@ -2742,7 +2757,8 @@ class ListLinks:
                   for number, found in items.items() if state_pill_hidden(found)}
         holds = tuple(sequence_view.Hold(unlink.hold, unlink.target.number, unlink.undo_until) for unlink in held)
         group = SequenceGroup(steps, items, {number: waiting_befores(found, self) for number, found in items.items()},
-                              edges, holds, today, checks)
+                              edges, holds, today, checks,
+                              {found.part_of: self.plan_count(found) for found in items.values() if isinstance(found.part_of, int)})
         self._sequences[key] = group
         return group
 
@@ -2762,7 +2778,7 @@ class ListLinks:
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
                     () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ()),
-                    frozenset(tag.text for item in items.values() for tag in item.tags))
+                    frozenset(tag.text for item in items.values() for tag in item.tags), items.values())
                 for folder, items in folders.items()}
 
     @staticmethod
@@ -2779,7 +2795,8 @@ class ListLinks:
             if version := dict(scan.link_versions).get(folder):
                 with _link_lock:
                     _published_links[folder] = version, index
-        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags)
+        return ListLinks(index.sequence, index.references.get, index.sources, held_unlinks, index.tags,
+                         index.references.values())
 
 
 NO_LINKS = ListLinks(the_list.SequenceLinkIndex(()), lambda _: None, {})
@@ -4242,7 +4259,7 @@ def item_rows(entry: ListRecord, names: staff_names.StaffNames, today: datetime,
     prose_targets = resolve_prose_targets(entry.keeper, links, facts["prose_numbers"], facts["prose_tags"])
     prose_version = (hashlib.sha256(repr((prose_targets, inline_targets)).encode()).hexdigest()[:24]
                      if prose_targets or inline_targets else '')
-    sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
+    sequence = links.sequence_version(item, today)
     # The Late mark turns on when the producer order is sent, so the card version carries it.
     version_data = (facts["revision"], mark, visibility, parked, sequence, question_late,
                     linked_review_versions, replies.read_data(), change_versions,
@@ -6694,7 +6711,7 @@ def closed_row(row: the_list.ListProjection, display: the_list.ClosedRowDisplay,
              title + row_tags(row.tags), state, "—")
     targets = resolve_prose_targets(item.keeper, links, display["prose_numbers"], display["prose_tags"])
     prose_version = hashlib.sha256(repr((targets, ())).encode()).hexdigest()[:24] if targets else ""
-    sequence = links.group(item, today).version if links.has_sequence(item.number) else ""
+    sequence = links.sequence_version(item, today)
     version_data = (display["revision"], sequence, closed_picture_versions(pictures, display["picture_urls"]), prose_version)
     version = hmac.new(secret.encode(), repr(version_data).encode(), hashlib.sha256).hexdigest()[:24]
     return list_row_markup(attributes, panel, cells, version, prose_version, hidden=True)
@@ -6806,7 +6823,8 @@ def projected_folder_links(scan: the_list.ListProjectionScan,
         if folder in versions:
             published[folder] = versions[folder], index
         held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
-        links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
+        links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags,
+                                  index.references.values())
     with _link_lock:
         _published_links.clear()
         _published_links.update(published)

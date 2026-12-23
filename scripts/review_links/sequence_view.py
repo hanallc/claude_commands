@@ -35,13 +35,14 @@ class SequenceGroup:
     held_unlinks: tuple[Hold, ...]
     today: datetime
     checks: Mapping[int, str]
+    plan_counts: Mapping[int, str]
 
     @cached_property
     def version(self) -> str:
         fields = (self.today.date(), self.steps, self.links, tuple(unlink.hold for unlink in self.held_unlinks), tuple(
             (number, item.title, list_records.item_type(item), item.state, item.marks, item.eta, item.owner, item.next_check,
              item.parked_until, item.start_delay_hours, self.waits[number], self.checks.get(number, ''))
-            for number, item in sorted(self.items.items())))
+            for number, item in sorted(self.items.items())), sorted(self.plan_counts.items()))
         return hashlib.sha256(repr(fields).encode()).hexdigest()
 
 
@@ -150,6 +151,8 @@ def sequence_html(sequence: SequenceGroup, cards: Mapping[int, Card | MissingCar
     place = f'· step {current} of {len(shown)}' if current else ''
     plan_number = str(plan) if isinstance(plan, int) else ''
     parent = f' · part of plan #{plan_number}' if plan_number else ''
+    if isinstance(plan, int) and (count := sequence.plan_counts.get(plan)):
+        parent += f' · {count}'
     return (f'<section class="item-sequence" data-sequence{linked} data-sequence-links="{group}"'
             + f' data-sequence-holds="{holds}" data-sequence-version="{sequence.version}:{plan_number}"'
             + f' data-unlink-request="{html.escape(request)}" data-unlink-token="{token}">'

@@ -165,6 +165,7 @@ A repeat of close can handle a missed end without a second message.
 A failed follower edit does not stop the List from checking the other followers.
 
 When you open an item, Studio shows its Sequence. The heading gives the step number, the number of steps and the plan number, if any.
+For an item of a Plan, the heading also gives `PlanCount.text`, for example “14 of 31 closed”. It counts all items of the Plan, also those outside the Sequence.
 The frame scrolls in both directions. It opens at the current item and grows to a maximum height of 640 pixels.
 A refresh keeps the scroll position and the stack setting. A new opening starts at the current item.
 

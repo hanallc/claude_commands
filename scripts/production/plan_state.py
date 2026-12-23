@@ -1,6 +1,6 @@
 """Calculate the state and count that the List shows for a Plan."""
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import TypedDict, overload
 
@@ -88,3 +88,12 @@ def counted(plan: ListItem | ListSummary, items: Iterable[ListItem | ListSummary
     if any(was_delivered(item) for item in members):
         return PlanCount(ItemState.DELIVERED, False, closed, total)
     return PlanCount(ItemState.QUEUED, total > 0, closed, total)
+
+
+def part_counts(items: Collection[ListItem | ListSummary]) -> dict[int, PlanCount]:
+    """Count the members of each Plan that has members in one List folder."""
+    members: dict[int, list[ListItem | ListSummary]] = {}
+    for item in items:
+        if isinstance(item.part_of, int):
+            members.setdefault(item.part_of, []).append(item)
+    return {plan.number: counted(plan, members[plan.number]) for plan in items if plan.number in members}
