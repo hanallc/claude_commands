@@ -19,6 +19,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 from scripts.hooks import hook_dispatch
+from scripts.lib.bytecode_test_support import child_bytecode_environment
 from scripts.lib.in_process_test_support import call_main
 from scripts.lint.memory_test_support import write_config_fixture
 from scripts.lib.py_floor_test_support import interpreter_cache_environment
@@ -34,8 +35,8 @@ from scripts.copies.test_copy_guard import argv_policy_cases, repair_policy_case
 
 HOOKS = Path(__file__).resolve().parent
 DISPATCH = HOOKS / "hook_dispatch.py"
-# One bytecode folder serves every hook start in this module. A fresh copy has no
-# bytecode, so without it each start compiles every imported module again.
+# Without compiled files of the checkout, one bytecode folder serves every hook start in
+# this module, so that not each start compiles every imported module again.
 BYTECODE = tempfile.TemporaryDirectory(prefix="hook-dispatch-bytecode-")
 ROOT = HOOKS.parents[1]
 WATCH_TIMEOUT = 60
@@ -174,7 +175,7 @@ class IsolatedHookTests(unittest.TestCase):
             "FN_LENGTH_HOOK_STATE": str(self.root / "fn-length"),
             "STAFF_FILE": str(staff_file),
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-            "PYTHONPYCACHEPREFIX": BYTECODE.name,
+            **child_bytecode_environment(Path(BYTECODE.name)),
         })
 
     def run_python(self, arguments: list[str], payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
@@ -188,11 +189,11 @@ class IsolatedHookTests(unittest.TestCase):
                       payload: dict[str, object]) -> subprocess.CompletedProcess[str]:
         """Run the dispatcher main in this process with `hooks` as the event table.
 
-        The result is the result of a child start. Hook bytecode goes to the module bytecode folder,
+        The result is the result of a child start. Hook bytecode comes from the same folder
         as in a child start.
         """
         with (mock.patch.dict(hook_dispatch.EVENTS, {event: tuple(hooks)}),
-              mock.patch.object(sys, "pycache_prefix", BYTECODE.name)):
+              mock.patch.object(sys, "pycache_prefix", self.environment.get("PYTHONPYCACHEPREFIX"))):
             return call_main(hook_dispatch.main, [DISPATCH, event], env=self.environment, cwd=self.root,
                              input=json.dumps(payload))
 
