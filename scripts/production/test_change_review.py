@@ -4710,7 +4710,7 @@ class ActionTest(unittest.TestCase):
         saved = list_records.load(KEEPER_ID, work.id)
         self.assertEqual([item_changes.cells(saved, key)["Change"] for key in (base, base + "-2")],
                          ["Open the panel", "Hide the panel"])
-        self.assertEqual(list(folder.glob("*.json")), [journal])
+        self.assertEqual(set(folder.glob("*.json")) - earlier_journals, {journal})
         completed = cast(dict[str, object], json.loads(journal.read_text()))
         self.assertIs(completed.pop("complete"), True)
         self.assertEqual(completed["reported_warnings"], partial["reported_warnings"])
@@ -4719,7 +4719,7 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(publish([changed]), [])
         self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
         self.assertEqual(list(map(change_review.row_id, publish([first, second]))), [base, base + "-2"])
-        self.assertEqual(list(folder.glob("*.json")), [])
+        self.assertEqual(set(folder.glob("*.json")), earlier_journals)
 
     def test_withdrawn_publication_retry(self) -> None:
         work = self.moved_work()
