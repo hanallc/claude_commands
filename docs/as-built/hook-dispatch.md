@@ -11,9 +11,14 @@ import cost again.
 
 `scripts/hooks/hook_dispatch.py <event>` starts one Python interpreter for the event.
 Claude registers `pre_tool_use`, `post_tool_use`, and `stop`.
-Private Codex accounts also register `codex_pre_tool_use`, `codex_role_start`, `codex_role_prompt`, and `codex_stop`.
-The private Codex shell dispatcher checks Bash calls.
-The private Codex role handlers restore session context, apply pause and hold rules, and continue director runs.
+Codex registers `codex_pre_tool_use`, `codex_role_start`, `codex_role_prompt`, `codex_stop`, and `codex_session_end`.
+The Codex shell dispatcher checks Bash calls.
+The Codex role handlers restore session context, apply pause and hold rules, and continue director runs.
+A live Codex home adds the argument `directors` to each of these commands.
+With it, the dispatcher acts only when the staff row of the session is a live unit or a live showrunner.
+A worker, a test member and a session with no staff row get no output and no state change.
+A worker launch sets `UNIT_TEAM_ROLE`, so the shell command stops before Python starts.
+A private Codex home registers the commands without the argument. There the dispatcher does not check the staff row first.
 Document jobs use `codex_hooks.py job-tool <claude|codex>` for the PreToolUse check of their client family.
 The dispatcher reads stdin once and starts the matching hooks in table order.
 Each hook runs in a child process.

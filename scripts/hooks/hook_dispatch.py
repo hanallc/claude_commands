@@ -56,8 +56,11 @@ from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, NoReturn, TextIO, TypedDict, cast
-from scripts.production.development_roles import base_kind
+from typing import TYPE_CHECKING, BinaryIO, NoReturn, TextIO, TypedDict, cast
+from scripts.production.development_roles import base_kind, is_test_kind
+
+if TYPE_CHECKING:
+    from scripts.production import staff
 
 DISPATCH_OVERHEAD_SECONDS = 30
 HOOK_SETUP_SECONDS = DISPATCH_OVERHEAD_SECONDS / 3
@@ -618,6 +621,25 @@ def codex_start(fields: dict[str, object]) -> DispatchResult:
     return _run_hooks("session_start", CODEX_START, payload)
 
 
+def director_row(session: str) -> staff.StaffRow | None:
+    """Find the staff row of a session that directs work as a unit or a showrunner."""
+    from scripts.production import staff
+
+    row = staff.local_by_current_session(session)
+    return row if row is not None and base_kind(row.kind) in ("unit", "showrunner") else None
+
+
+def live_director(payload: str) -> bool:
+    """Check that a live unit or a live showrunner sent the hook input. A test member is not live."""
+    session = (hook_input_fields(payload) or {}).get("session_id")
+    try:
+        row = director_row(session) if isinstance(session, str) and session else None
+    except (OSError, ValueError) as error:
+        print(f"Codex role hook: {error}", file=sys.stderr)
+        return False
+    return row is not None and not is_test_kind(row.kind)
+
+
 def codex_role_prompt(fields: dict[str, object]) -> None:
     from scripts.hooks import conversation_pause as pause
     from scripts.production import staff
@@ -626,8 +648,8 @@ def codex_role_prompt(fields: dict[str, object]) -> None:
     if (fields.get("hook_event_name") != "UserPromptSubmit" or "agent_id" in fields
             or not isinstance(session, str) or not session or not isinstance(prompt, str)):
         return
-    row = staff.local_by_current_session(session)
-    if row is None or base_kind(row.kind) not in ("unit", "showrunner"):
+    row = director_row(session)
+    if row is None:
         return
     if isinstance(row.paused, staff.Paused):
         reply = pause.ContextOnly(pause.DIRECTOR_HOLD_CONTEXT)
@@ -752,6 +774,12 @@ def codex_stop(payload: str) -> DispatchResult:
 
 
 def main() -> NoReturn:
+    # The live Codex homes serve each session on the machine. Only a live director gets the role hooks.
+    if sys.argv[2:] == ["directors"]:
+        payload = sys.stdin.read()
+        if not live_director(payload):
+            raise SystemExit(0)
+        sys.argv, sys.stdin = sys.argv[:2], io.StringIO(payload)
     if sys.argv[1:] == ["codex_role_prompt"]:
         try:
             codex_role_prompt(_mapping(cast(object, json.load(sys.stdin))))

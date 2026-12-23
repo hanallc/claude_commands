@@ -35,7 +35,7 @@ Claude's `Edit|MultiEdit|Write` PostToolUse group runs basedpyright and fn-lengt
 
 ### Codex registration and trust
 
-`scripts/hooks/codex_hooks.py install|check` manages sixteen handlers.
+`scripts/hooks/codex_hooks.py install|check` manages twenty-two handlers.
 The `berth-shell` handler runs `post-tool-use-berth.py` at `PostToolUse` on `Bash`, with a 30-second timeout.
 The `queue-start` and `queue-tools` handlers run `codex-queue-drain.py` at `SessionStart` and `PostToolUse`.
 Both use matcher `*` and 10-second timeouts.
@@ -69,6 +69,17 @@ The handler never exits 2, which would request another Codex turn.
 The installer lists this event as `stop`, with a null matcher.
 See [worker completion](long-lived-workers.md#pane-submission-and-completion) for the completion rule and deployment steps.
 
+Five handlers run `hook_dispatch.py` and give a unit or a showrunner its role help:
+
+- `shell-checks` at `PreToolUse` on `Bash`
+- `role-start` at `SessionStart`
+- `role-prompt` at `UserPromptSubmit`
+- `role-stop` at `Stop`
+- `role-end` at `SessionEnd`
+
+See [hook dispatch](hook-dispatch.md#what-it-does) for the sessions that they act for.
+`install --private-continuing-home PATH` removes the live form of the five and adds the private form.
+
 The `ste` and `ste-subagent` handlers run `session-start-ste.py` through the shared Python launcher, with 10-second timeouts. They use `SessionStart` and `SubagentStart`, respectively. Both use `matcher: "*"`. For `SessionStart`, the matcher filters the session source, including startup, resume, clear and compact. For `SubagentStart`, it filters the subagent type. The wildcard covers every source and type. See the [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
 
 `session-start-ste.py` reads `config/simplified-technical-english.md` from its own checkout on each call. It prints the full text as `hookSpecificOutput.additionalContext`, with `hookEventName` set to the input event. Claude Code can use the same script for both events. A missing or unreadable file produces no output and exits 0. Invalid input also exits silently. The rule file is the single source; the hook does not copy its text into code.
@@ -82,7 +93,7 @@ Claude registration in `settings.json` and Codex installation are separate deplo
 Claude's `SessionStart` registration runs `session-start-ste.py` with matcher `startup|resume|clear|compact`.
 Its `SubagentStart` registration runs the same script.
 On natedev and the Mac, `~/.codex`, `~/.codex1`, and `~/.codex2` share one `hooks.json`.
-Each home must trust its sixteen handlers separately.
+Each home must trust its twenty-two handlers separately.
 
 Codex 0.167.0 requires integer `timeout` values in `hooks.json`. A floating value such as `10.0` rejects the whole file, including fn-length, STE, and queue handlers. The installer rounds configured timeouts up to whole seconds. It also rounds existing floating timeouts up to integers in every handler, including user handlers. It keeps every other field of a user handler unchanged. This preserves their groups and indexes. The listed `timeoutSec` is then an integer. No older-version matching rule is used.
 
