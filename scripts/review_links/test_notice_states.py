@@ -8,6 +8,7 @@ import subprocess
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -17,7 +18,7 @@ from scripts.message import review_hold, send, test_send_batches
 from scripts.message.send_test_support import write_send_config
 from scripts.production import list_records, staff, the_list, unrouted_alert
 from scripts.production.staff_test_support import duty_holder_fixture
-from scripts.review_links import change_page, list_page
+from scripts.review_links import change_page, list_page, serve
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture, setUpModule as setUpModule
 
 
@@ -27,6 +28,120 @@ class NoticeStates(ReviewLinksServerFixture):
         C and D have no drain or transport failure before release or resume.
         E has no open notice, send, drain, failure, stop, deadline or retry button.
         """
+        self.places(("C", "D", "B", "A", "lost", "B3"))
+
+    def test_retry_and_stop(self) -> None:
+        self.places(("B-stop", "C-stop", "D-stop", "B3-stop"))
+
+    def test_retry_after_stops(self) -> None:
+        self.places(("A-one", "A-three"))
+
+    def test_interruption_with_three_queued_copies(self) -> None:
+        self.places(("B3-queued-stop", "B3-queued-fail"))
+
+    def test_failure_and_new_session(self) -> None:
+        self.places(("B-fail", "B3-fail", "B3-session"))
+
+    def test_release_timer_reads_a_late_receipt(self) -> None:
+        fixture = test_send_batches.SendTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        _ = write_send_config(fixture.root / "config/send.conf", "director_batch_retry_seconds=1")
+        state = Path(os.environ["XDG_STATE_HOME"]) / "message"
+        address = staff.StaffId("session:" + uuid4().hex)
+        proof = uuid4().hex
+        with patch.object(send, "STATE", state), patch.object(review_hold, "message_state_directory", return_value=state):
+            message = send.Message(address, "fixture", "", "Check the timer.", "review:timer",
+                                   review_delivery=True, review_queue_recipient="owner")
+            send.enqueue(message, "busy", send.now(), recipient=send.StableRecipient(address), kept_after_busy=True)
+            path = send.queue_for(address)
+            entry, = send.read_queue(path)
+            session = address.removeprefix("session:")
+            _ = send.record_copy([send.kept_attempt_key(entry)], address, proof=send.RelayTranscriptReceipt(
+                session=session, text=message.text, delivery_id=proof))
+            self.receipt(proof, session)
+            self.assertTrue(review_hold.arm_kept_timer(address, send.now().timestamp()))
+            command = cast(list[str], json.loads((fixture.root / "producer-timers").read_text().splitlines()[-1]))
+            start = next(i for i, arg in enumerate(command[1:], 1) if not arg.startswith("--"))
+            self.assertEqual(command[start:], review_hold.timer_gate([*review_hold.kept_command(address), "timer"]))
+            env = dict(os.environ, XDG_RUNTIME_DIR=str(fixture.root), DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null",
+                       STAFF_FILE=str(fixture.root / "staff.json"))
+            _ = Path(env["STAFF_FILE"]).write_text('{"schema":2,"rows":[]}')
+            result = subprocess.run(command[start:], env=env, capture_output=True, text=True, timeout=25)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(send.read_queue(path), result.stderr)
+            self.assertIn('"sent"', (state / "log.jsonl").read_text())
+
+    @staticmethod
+    def receipt(proof: str, session: str) -> None:
+        path = send.STATE / "postmaster/results" / (proof + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text(json.dumps({"id": proof, "outcome": "delivered", "sha256": "a" * 64,
+            "detail": "Delivered.", "claimed_ms": 1, "finished_ms": 2, "session_id": session}))
+
+    def test_worker_deadlines(self) -> None:
+        from scripts.alerts import switch
+        from scripts.build_queue import kill_action
+
+        worker = staff.StaffRow(staff.StaffId(str(uuid4())), "worker", "impl", staff.ReportsTo(staff.StaffId("parent")),
+                                current_session=staff.StaffId(str(uuid4())))
+        keeper, _, item, _, body = self.go_fixture(target=worker)
+        config = {key: os.environ[key] for key in ("CONF_DIR", "REVIEW_LINKS_ROOT", "CHANGE_REVIEW_DIR", "SHOWRUNNER_STATE_DIR")}
+        go_id, _ = list_page.save_go(self.root, self.root, body, "192.0.2.2")
+        fixture = test_send_batches.SendTests()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        _ = cast(object, self.enterContext(patch.dict(os.environ, config)))
+        fixture.staff_rows[worker.id] = worker
+        fixture.staff_member("parent", "parent")
+        fixture.staff_rows[keeper.id] = keeper
+        _ = write_send_config(conf.path("send"), "session_batch_minutes=15\ndelivery_copy_limit=3")
+        address = send.staff_queue_key(worker.id)
+        kill_id = uuid4().hex
+        action = Mock(spec=kill_action.SavedKillAction, id=kill_id, recipient=worker.id, message="Build stopped.")
+        source = list_records.folder(keeper.id) / f"{item.id}.md"
+        for kind, key, person in (("Kill", "builds-kill:" + kill_id, address),
+                                  ("Go", change_page.review_delivery_key(source, item.id, go_id), worker.id)):
+            with (self.subTest(kind=kind), patch.object(review_hold, "request_kept_delivery"),
+                  patch.object(review_hold, "start_kept_delivery"),
+                  patch.object(send, "resolve_recipient", return_value=send.PaneWorkerRecipient(worker)),
+                  patch.object(send, "deliver_worker_text", return_value=send.WorkerMessageUnconfirmed("pending", "No receipt.")),
+                  patch.object(send, "send_director_handoff", return_value=send.DirectorHandoff.ACCEPTED) as parent,
+                  patch.object(send, "now", return_value=send.now()) as clock):
+                def bridge(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                    if key not in command or person not in command:
+                        return subprocess.CompletedProcess(command, 0, "SENT: ok", "")
+                    with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+                        code = send.main(command[2:])
+                    return subprocess.CompletedProcess(command, code, output.getvalue(), errors.getvalue())
+
+                wire = Mock(run=Mock(side_effect=bridge), TimeoutExpired=subprocess.TimeoutExpired)
+                if kind == "Kill":
+                    with patch.object(switch, "allowed", return_value=True), patch.object(kill_action, "subprocess", wire):
+                        _ = kill_action.deliver(action)
+                else:
+                    with patch.object(unrouted_alert, "subprocess", wire):
+                        _ = list_page.deliver_go(self.root, go_id)
+                entry, = send.read_queue(send.queue_path(address))
+                self.assertEqual(entry["reason"], send.WORKER_UNCONFIRMED)
+                self.assertEqual(entry["key"], key)
+                self.assertEqual(send.review_copies(key, person), 1)
+                proof = uuid4().hex
+                with send.key_states() as states:
+                    states[send.kept_attempt_key(entry)]["kept_receipts"] = [send.RelayTranscriptReceipt(
+                        session=worker.current_session, text=entry["text"], delivery_id=proof)]
+                for minute in range(32):
+                    if minute:
+                        clock.return_value = send.now() + timedelta(minutes=1)
+                    if minute >= 15:
+                        self.assertEqual(send.deliver_kept(worker.id), 0)
+                    self.assertEqual(parent.call_count, int(minute >= 15))
+                self.assertIn(person, send.read_key_states()[key].get("missed_reviews", {}))
+                self.receipt(proof, worker.current_session)
+                self.assertEqual(send.retry_missed_review(key, person, address, worker.current_session, retry_words=False), "")
+                self.assertNotIn(person, send.read_key_states()[key].get("missed_reviews", {}))
+
+    def places(self, places: tuple[str, ...]) -> None:
         morty, _ = self.list_keeper_item("List owner")
         config = {key: os.environ[key] for key in ("CONF_DIR", "REVIEW_LINKS_ROOT", "CHANGE_REVIEW_DIR")}
         fixture = test_send_batches.SendTests()
@@ -44,19 +159,21 @@ class NoticeStates(ReviewLinksServerFixture):
                          current_session=staff.StaffId("parent"))
         fixture.session(parent.current_session, parent.name)
         fixture.staff_rows["parent"] = parent
-        for place in ("C", "D", "B", "A", "B3"):
+        for place in places:
+            kind = place.partition("-")[0]
             with (self.subTest(place=place), patch.dict(os.environ, SHOWRUNNER_STATE_DIR=str(fixture.root / place))):
                 owner = replace(morty, id=staff.StaffId(str(uuid4())), name="owner" + place,
-                                current_session=staff.StaffId("recipient" if place == "D" else "session-" + place))
-                if place not in ("C", "B3"):
+                                current_session=staff.StaffId("recipient" if kind == "D" else "session-" + place))
+                if kind not in ("C", "B3"):
                     owner = replace(owner, kind="unit", unit_type=staff.UnitDetails("direct"), parent=staff.ReportsTo(parent.id))
-                if place == "B3":
+                if kind == "B3":
                     owner = replace(owner, kind="showrunner")
-                if place == "D":
+                if kind == "D":
                     fixture.session(owner.current_session, owner.name)
                     owner = replace(owner, paused=staff.Paused("2026-11-29T21:59:00-05:00", "operator", "maintenance"))
                 fixture.staff_rows[owner.current_session] = owner
                 fixture.relayed.clear()
+                fixture.outcome = send.Result("sent", "ok")
                 self.walk(fixture, place, morty, owner, reader)
 
     def walk(self, fixture: test_send_batches.SendTests, place: str, keeper: staff.StaffRow, owner: staff.StaffRow,
@@ -65,15 +182,34 @@ class NoticeStates(ReviewLinksServerFixture):
         request = uuid4().hex
         words = "Check the total and include every word after the first ten. Final word " + place
         _ = the_list.save_feedback(keeper.id, item.id, list_records.PageFeedback(request, words, recipient=owner.id))
-        at = datetime.now(timezone.utc)
+        at = datetime.now(timezone.utc).replace(second=0, microsecond=0)
         group = review_hold.BatchRecipientKey(owner.id)
         source = list_records.folder(keeper.id) / f"{item.id}.md"
         key = change_page.review_delivery_key(source, item.id, request)
         address = "session:" + owner.current_session
         responses: list[str] = []
-        stop = place == "A"
+        stop = place.startswith("A")
 
         refuse = place == "B"
+        kind, _, action = place.partition("-")
+        submission = list_page.ListFeedbackDelivery(keeper.id, item.id, request)
+
+        def retry() -> None:
+            with unrouted_alert.list_timer_sends(), change_page.retry_saved_words():
+                _ = list_page.deliver_with_outcome(submission, retry_words=True)
+
+        def interrupt() -> None:
+            nonlocal stop, refuse
+            stop = action.endswith("stop")
+            refuse = action.endswith("fail")
+            with unrouted_alert.list_timer_sends(), patch.object(send, "read_key_states", wraps=send.read_key_states) as reads:
+                list_page.deliver(submission)
+                if stop:
+                    self.assertEqual(reads.call_count, 1)
+            stop = refuse = False
+            saved = the_list.feedback_requests(list_records.load(keeper.id, item.id))[request]
+            missing = kind == "D" or place == "B3-stop" or action.endswith("fail")
+            self.assertEqual(saved.failed_recipients, (owner.id,) if missing else ())
 
         def bridge(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
             if stop and key in command:
@@ -97,40 +233,104 @@ class NoticeStates(ReviewLinksServerFixture):
         with (patch.object(unrouted_alert, "subprocess", Mock(run=bridge, TimeoutExpired=subprocess.TimeoutExpired)),
               patch.object(send, "now", return_value=at) as clock,
               patch.object(review_hold, "time", side_effect=lambda: send.now().timestamp())):
-            if place == "B3":
+            if kind == "B3":
                 with fixture.unconfirmed_review(owner.current_session) as (_, tick):
                     fixture.staff_rows[owner.current_session] = owner
                     self.server.resend_list_words()
                     check(False, 1, 1)
+                    if action.startswith("queued-"):
+                        entry, = send.read_queue(send.queue_for(address))
+                        attempt = send.kept_attempt_key(entry)
+                        for count in (2, 3):
+                            self.assertEqual(send.record_copy([attempt], address), count)
+                        interrupt()
+                        self.assertEqual(send.review_copies(key, owner.id), 3)
+                        self.assertTrue(send.read_queue(send.queue_for(address)))
+                        return
                     for count in (2, 3):
                         tick.return_value = send.now() + timedelta(minutes=1)
                         _ = send.deliver_kept(staff.StaffId(address))
                         self.server.resend_list_words()
                         check(count == 3, count if count < 3 else 0, count)
                     self.assertTrue(send.read_key_states()[key].get("missed_reviews", {})[owner.id].get("copies_exhausted"))
-                    notice, = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+                    notice, = [row for row in send.read_queue(send.queue_path(send.staff_queue_key(reader.id))) if words in row["text"]]
                     self.assertIn(words, notice["text"])
                     self.assertIn("Possibly delivered", notice["text"])
                     logs = [cast(dict[str, str], json.loads(line)) for line in (fixture.root / "log.jsonl").read_text().splitlines()]
                     self.assertEqual([r["outcome"] for r in logs if r["key"] == key and r.get("kept_event") == "handoff"], ["kept"])
                     proof = fixture.relayed[-1].delivery_id
+                    if action:
+                        if action == "session":
+                            session = staff.StaffId("new-owner-session")
+                            fixture.session(session, owner.name)
+                            del fixture.staff_rows[owner.current_session]
+                            fixture.staff_rows[session] = replace(owner, current_session=session)
+                            self.server.resend_list_words()
+                        else:
+                            interrupt()
+                            retry()
+                        self.assertEqual(send.review_copies(key, owner.id), 1, responses)
+                        self.assertEqual(len([m for m in fixture.relayed if words in m.text]), 4)
+                        self.assertNotIn(owner.id, send.read_key_states()[key].get("missed_reviews", {}))
+                        return
                     assert proof
-                    path = send.STATE / "postmaster/results" / (proof + ".json")
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    _ = path.write_text(json.dumps({"id": proof, "outcome": "delivered", "sha256": "a" * 64,
-                        "detail": "Delivered.", "claimed_ms": 1, "finished_ms": 2, "session_id": owner.current_session}))
+                    self.receipt(proof, owner.current_session)
                     self.server.resend_list_words()
                     check(False, 0, 3)
                 return
-            if place == "C":
+            if kind == "C":
                 self.assertEqual(send.main(["--here", "--to", address, "--from", "fixture", "--text", "Earlier."]), 0)
             self.server.resend_list_words()
-            check(place in ("A", "D", "B"), 0, int(refuse))
+            check(kind in ("A", "D") or refuse, 0, int(refuse))
+            if kind == "A" and action:
+                if action == "three":
+                    for minute in (1, 2):
+                        clock.return_value = at + timedelta(minutes=minute)
+                        self.server.resend_list_words()
+                        check(True, 0, int(minute == 2))
+                previous = int(action == "three")
+                with patch.dict(os.environ, CLAUDE_CODE_SESSION_ID=str(uuid4())):
+                    retry()
+                    check(True, 0, previous)
+                    for minute in (3, 4):
+                        clock.return_value = at + timedelta(minutes=minute)
+                        self.server.resend_list_words()
+                        check(True, 0, previous + int(minute == 4))
+                return
+            if action:
+                interrupt()
+                retry()
+                check(kind == "D" or action == "fail", 0, int(action == "fail"))
+                if kind == "C":
+                    fixture.session(owner.current_session, owner.name)
+                    fixture.staff_rows[owner.current_session] = owner
+                    clock.return_value = at + timedelta(minutes=16)
+                    result = send.release_producer_batch(group)
+                    self.assertEqual(result.outcome, "sent", result.detail)
+                    self.server.resend_list_words()
+                    check(False, 0, 1)
+                elif kind == "B":
+                    with (patch.object(serve, "loaded_module_stamps", return_value={}),
+                          patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
+                          serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted):
+                        restarted.resend_list_words()
+                    check(action == "fail", 0, int(action == "fail"))
+                return
             if refuse:
                 self.assertIn("List feedback needs attention", fixture.relayed[0].text)
                 refuse = False
                 self.server.resend_list_words()
                 check(True, 0, 1)
+            if place == "lost":
+                path = send.queue_for(address)
+                original, = send.read_queue(path)
+                path.unlink()
+                clock.return_value = at + timedelta(minutes=2)
+                self.server.resend_list_words()
+                replacement, = send.read_queue(path)
+                self.assertEqual(replacement.get("review_notice"), original.get("review_notice"))
+                self.assertEqual(replacement.get("kept_notice_at"), original.get("kept_notice_at"))
+                check(False, 0, 0)
             if place == "A":
                 for count in (2, 3, 4):
                     self.server.resend_list_words()
@@ -139,7 +339,18 @@ class NoticeStates(ReviewLinksServerFixture):
                 for _ in range(2):
                     self.server.resend_list_words()
                 check(True, 0, 1)
-            clock.return_value = at + timedelta(minutes=31)
+            if place in ("B", "C", "lost"):
+                for minute in range(3 if place == "lost" else 1, 32):
+                    clock.return_value = at + timedelta(minutes=minute)
+                    if place == "C":
+                        send.report_overdue_messages(group)
+                        alerts = send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))
+                        self.assertEqual(len(alerts), int(minute >= 30), minute)
+                    else:
+                        _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
+                        self.assertEqual(len(fixture.relayed), int(place == "B") + int(minute >= 15), minute)
+            else:
+                clock.return_value = at + timedelta(minutes=31)
             if place == "C":
                 self.assertTrue(group.state_path.exists(), responses)
                 send.report_overdue_messages(group)
@@ -148,7 +359,7 @@ class NoticeStates(ReviewLinksServerFixture):
                 self.assertIn(words, notice["text"])
                 self.assertIn("Not delivered yet", notice["text"])
                 self.assertIn(words, send.pending(send.staff_queue_key(reader.id)))
-            elif place in ("A", "B"):
+            elif place in ("A", "B", "lost"):
                 member = send.kept_member(staff.StaffId(address))
                 _ = send.check_kept_notices(member)
                 _ = send.check_kept_notices(member)
@@ -157,14 +368,32 @@ class NoticeStates(ReviewLinksServerFixture):
                 self.assertIn(words, alert.text)
                 self.assertIn("Not delivered yet", alert.text)
             self.server.resend_list_words()
-            check(True, 0, {"A": 2, "B": 2}.get(place, 0))
+            check(True, 0, {"A": 2, "B": 2, "lost": 1}.get(place, 0))
             logs = [cast(dict[str, str], json.loads(line)) for line in (fixture.root / "log.jsonl").read_text().splitlines()]
-            self.assertIn("queued" if place in ("A", "B") else "kept", [row["outcome"] for row in logs if row["key"] == key])
+            self.assertIn("queued" if place in ("A", "B", "lost") else "kept", [row["outcome"] for row in logs if row["key"] == key])
+            if place == "C":
+                _, overdue = review_hold.overdue_messages(group, send.now().timestamp())
+                saved, = [message for message in overdue if message.key == key]
+                self.assertTrue(send.once_accepted("kept-handoff:" + saved.message_id))
+                group.state_path.unlink()
+                with send.key_states() as states:
+                    states.setdefault(key, {"last": {}}).setdefault("review_notices", {})[owner.id] = saved.message_id
+                message = send.Message(address, saved.sender, "", saved.text, key,
+                                       review_delivery=True, review_queue_recipient=owner.id)
+                send.enqueue(message, send.REPEAT_KEPT, send.now(), recipient=send.StableRecipient(address),
+                             kept_after_busy=True)
+                clock.return_value = send.now() + timedelta(minutes=16)
+                with patch.object(send, "queued_review_arrived", side_effect=AssertionError("Repeated receipt scan")):
+                    _ = send.check_kept_notices(send.kept_member(staff.StaffId(address)))
+                self.assertTrue(send.review_delay(send.read_key_states(), saved.message_id))
+                self.server.resend_list_words()
+                check(True, 0, 0)
+                return
             if place == "D":
                 self.assertEqual(send.send(fixture.resume_recipient(owner)).outcome, "sent")
                 self.assertIn(words, fixture.continuation_file().read_text())
                 fixture.staff_rows[owner.current_session] = replace(owner, paused=staff.Active())
-            elif place in ("A", "B"):
+            elif place in ("A", "B", "lost"):
                 fixture.session(owner.current_session, owner.name)
                 fixture.staff_rows[owner.current_session] = owner
                 self.assertEqual(send.deliver_kept(staff.StaffId(address)), 0)

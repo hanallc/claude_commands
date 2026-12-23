@@ -1,6 +1,7 @@
 """Check receipt coverage across timer rounds."""
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -20,7 +21,7 @@ class ReceiptReaderTests(unittest.TestCase):
         proof = relay_transcript(body, now).rstrip() + "\n"
         history = relay_transcript("other", now) * 4
         for case in ("idle", "shared", "restart", "replace", "shorter", "regrow", "read error", "partial",
-                     "second", "older", "archive"):
+                     "second", "older", "archive", "broken", "duplicate", "damaged", "stop", "append stop"):
             with self.subTest(case=case), TemporaryDirectory() as folder:
                 root = Path(folder)
                 state = root / "state"
@@ -58,7 +59,7 @@ class ReceiptReaderTests(unittest.TestCase):
                         alias = root / ".claude2"
                         alias.mkdir()
                         (alias / "projects").symlink_to(project.parent, target_is_directory=True)
-                    if case == "read error":
+                    if case in ("read error", "broken", "duplicate", "damaged"):
                         other = project / "healthy.jsonl"
                         _ = other.write_text(history)
                         keys["review:healthy"] = {"last": {}, "missed_reviews": {"healthy": {
@@ -66,6 +67,46 @@ class ReceiptReaderTests(unittest.TestCase):
                             "receipts": [{**receipt, "session": "healthy", "delivery_id": "healthy"}]}}}
                         send.write_key_states(keys)
                         reader.requested.add("review:healthy")
+                    if case in ("broken", "duplicate", "damaged"):
+                        queue = send.queue_for("session:owner")
+                        queue.parent.mkdir()
+                        if case == "broken":
+                            (project.parent / "missing").symlink_to(root / "missing")
+                        elif case == "damaged":
+                            _ = queue.write_text("{\n")
+                        else:
+                            row = json.dumps({"from": "List", "to": "session:owner", "key": "review:key",
+                                "time": now.isoformat(), "text": body, "review_notice": "notice",
+                                "summary": body, "reason": "waiting", "turn_order": 0, "kept_id": "notice"})
+                            _ = queue.write_text((row + "\n") * 2)
+                        with patch("builtins.print") as report:
+                            for _ in range(2):
+                                reader.requested.add("review:healthy")
+                                waits = check().waits
+                                self.assertIn(("review:healthy", "healthy"), waits)
+                                self.assertEqual(("review:key", "owner") in waits, case == "broken")
+                            report.assert_called_once()
+                        continue
+                    if case in ("stop", "append stop"):
+                        if case == "append stop":
+                            self.assertTrue(check().waits)
+                        _ = path.write_text(history + proof + "x" * 300000)
+                        reader.requested.add("review:key")
+                        blocks = 0
+
+                        def stopping() -> bool:
+                            nonlocal blocks
+                            blocks += 1
+                            return blocks == 3
+
+                        with patch.object(waiting_notice, "paths_for", return_value={"owner": {path}}):
+                            self.assertFalse(reader.prepare(stopping).waits)
+                        self.assertEqual(blocks, 3)
+                        self.assertFalse(reader.files)
+                        self.assertFalse(reader.coverage)
+                        self.assertFalse(check().waits)
+                        self.assertIn("first", reader.matches)
+                        continue
                     with patch.object(waiting_notice, "scan", wraps=waiting_notice.scan) as scans:
                         self.assertIn(("review:key", "owner"), check().waits)
                         if case == "shared":

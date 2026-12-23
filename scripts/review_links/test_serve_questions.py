@@ -640,10 +640,11 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
             scan = waiting_notice.scan
 
             def hold(source: Path, receipts: list[send.RelayTranscriptReceipt],
-                     previous: waiting_notice.CheckedTranscript | None, matches: set[str]) -> waiting_notice.CheckedTranscript:
+                     previous: waiting_notice.CheckedTranscript | None, matches: set[str],
+                     checkpoint: Callable[[], None]) -> waiting_notice.CheckedTranscript:
                 entered.set()
                 self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
-                return scan(source, receipts, previous, matches)
+                return scan(source, receipts, previous, matches, checkpoint)
 
             with (patch.object(waiting_notice, "scan", side_effect=hold), ThreadPoolExecutor(1) as pool,
                   patch("scripts.production.unrouted_alert.subprocess", Mock(run=wire))):

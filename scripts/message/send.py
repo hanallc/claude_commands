@@ -719,6 +719,7 @@ class KeyState(CodexBatchReceiptTarget):
     delivery_copies: NotRequired[dict[str, int]]
     producer_receipts: NotRequired[list[RelayTranscriptReceipt]]
     kept_receipts: NotRequired[list[RelayTranscriptReceipt]]
+    kept_notice_at: NotRequired[float]
     notice_failures: NotRequired[int]
     absence_evidence: NotRequired[str]
     absence_start: NotRequired[float]
@@ -2275,6 +2276,9 @@ def enqueue(message: Message, reason: str, at: datetime, *,
                         if (isinstance(old, ReadableQueueRow) and old.message.get("review_notice") == entry["review_notice"]
                                 and "kept_notice_at" in old.message):
                             entry["kept_notice_at"] = old.message["kept_notice_at"]
+                attempt = states.setdefault(kept_attempt_key(entry), {"last": {}})
+                if "kept_notice_at" in entry:
+                    entry["kept_notice_at"] = attempt.setdefault("kept_notice_at", entry["kept_notice_at"])
                 write_key_states(states)
         # An identical keyed retry keeps its place in the queue.
         if (not kept_after_busy and len(kept) + 1 == len(queues[0][1])
@@ -3302,9 +3306,10 @@ def clear_review_claim(state: KeyState, mailbox: str, receipts: list[RelayTransc
     return False
 
 
-def review_copies(key: str, person: str) -> int:
+def review_copies(key: str, person: str, *, states: KeyStates | None = None) -> int:
     """Return the saved count for this person's current group."""
-    states = read_key_states(require_readable=True)
+    if states is None:
+        states = read_key_states(require_readable=True)
     state = states.get(key, {"last": {}})
     notice = state.get("review_notices", {}).get(person)
     if not notice:
@@ -3326,21 +3331,55 @@ class StoppedReview:
     mailbox: str
 
 
+@dataclass(frozen=True)
+class UnreadableReviewQueue:
+    notice: str
+    copies: int
+
+
+def review_row_exists(key: str, person: str, mailbox: str, notice: str) -> bool:
+    """The caller holds the key lock. Inactive rows still own the notice."""
+    folder = STATE / "queue"
+    for path in folder.iterdir() if folder.exists() else ():
+        if path.suffix != ".jsonl":
+            continue
+        for row in _read_queue_rows(path, claims_needed=False):
+            if not isinstance(row, ReadableQueueRow):
+                raise ValueError(f"Unreadable queue row in {path}")
+            entry = row.message
+            if entry.get("review_notice") == notice or (entry["key"] == key and (
+                    entry.get("review_recipient") == person or _saved_mailbox_key(entry) in (person, mailbox)
+                    or entry["to"] in (person, mailbox))):
+                return True
+    return False
+
+
+def drained_review(state: KeyState, key: str, slot: str, wait: HandoffWait | None) -> bool:
+    """Keep the drain result if it removed the row before the sender saved its wait."""
+    notice = state.get("review_notices", {}).get(slot)
+    if wait is HandoffWait.QUEUED and notice:
+        with suppress(OSError, ValueError):
+            return not review_row_exists(key, slot, slot, notice)
+    return False
+
+
 def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
-                        retry_words: bool) -> str | RepeatPending | StoppedReview:
+                        retry_words: bool) -> str | RepeatPending | StoppedReview | UnreadableReviewQueue:
     """Check late receipts outside the lock. Only one send can release the failed group."""
     saved = read_key_states()
     prior = saved.get(key, {"last": {}})
     snapshot = prior.get("missed_reviews", {}).get(address)
-    receipts = (snapshot.get("receipts", []) if snapshot else prior.get("review_receipts", {}).get(address, []))
     copies = prior.get("delivery_copies", {}).get(address, 0)
     notice_id = prior.get("review_notices", {}).get(address, "")
     attempt_key = "kept-attempt:" + notice_id
-    if copies and notice_id:
-        receipts = receipts + saved.get(attempt_key, {"last": {}}).get("kept_receipts", [])
+    attempt = saved.get(attempt_key, {"last": {}})
+    counts = attempt.get("delivery_copies", {})
+    receipts = saved_review_receipts(saved, key, address, attempt_key)
     arrived = bool(receipts) and review_arrived(receipts)
-    if not snapshot and not arrived and not (copies and notice_id):
-        counts = saved.get(attempt_key, {"last": {}}).get("delivery_copies", {})
+    stamp = prior["last"].get(address, "")
+    queued = (notice_id and stamp and not snapshot and not copies and not address.startswith("peer:")
+              and not mailbox.startswith("peer:") and accepted_wait(prior, address, stamp) is HandoffWait.QUEUED)
+    if not queued and not snapshot and not arrived and not (copies and notice_id):
         if counts and max(counts.values()) >= delivery_copy_limit():
             return "Delivery copy limit reached."
         return review_delay(saved, notice_id)
@@ -3351,10 +3390,40 @@ def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
         missed = state.get("missed_reviews", {}).get(address)
         if missed != snapshot:
             return RepeatPending(missed["reason"]) if missed else ""
-        if copies and notice_id:
-            if (state.get("review_notices", {}).get(address) != notice_id
-                    or state.get("delivery_copies", {}).get(address) != copies):
-                return ""
+        current = states.get(attempt_key, {"last": {}})
+        if (state.get("review_notices", {}).get(address, "") != notice_id
+                or state["last"].get(address, "") != stamp
+                or saved_review_receipts(states, key, address, attempt_key) != receipts
+                or current.get("delivery_copies", {}) != counts
+                or state.get("delivery_copies", {}).get(address, 0) != copies):
+            return review_delay(states, notice_id)
+        if queued and arrived:
+            # A lost row has no drain to remove its count after a late receipt.
+            with suppress(OSError, ValueError):
+                if not review_row_exists(key, address, mailbox, notice_id):
+                    _ = states.pop(attempt_key, None)
+        elif queued:
+            delay = review_delay(states, notice_id)
+            count = max(counts.values(), default=0)
+            if (accepted_wait(state, address, stamp) is not HandoffWait.QUEUED
+                    or state.get("batch_submission") or state.get("pause_acceptance")
+                    or state.get("pending") or current.get("pending")):
+                return delay
+            deadline = current.get("kept_notice_at")
+            if deadline is None:
+                deadline = datetime.fromisoformat(stamp).timestamp() + conf.read("send").number("session_batch_minutes") * 60
+            try:
+                if review_row_exists(key, address, mailbox, notice_id):
+                    return "Delivery copy limit reached." if count >= delivery_copy_limit() else delay
+            except (OSError, ValueError):
+                if now().timestamp() >= deadline:
+                    return UnreadableReviewQueue(notice_id, count)
+                return delay
+            _ = states.setdefault(attempt_key, {"last": {}}).setdefault("kept_notice_at", deadline)
+            print(f"Missing queue row for {key} and {address}. Retry notice {notice_id}.", file=sys.stderr)
+            if count >= delivery_copy_limit():
+                return StoppedReview(mailbox)
+        elif copies and notice_id:
             # A stopped direct send has no queue row to settle its claim.
             limit = delivery_copy_limit()
             finished = copies >= limit or arrived
@@ -3392,15 +3461,11 @@ def retry_missed_review(key: str, address: str, mailbox: str, session: str, *,
                     _ = states.pop("kept-attempt:" + notice, None)
                     _ = states.pop("group-delay:" + notice, None)
             _ = state.get("missed_reviews", {}).pop(address, None)
-        else:
-            if state.get("review_receipts", {}).get(address) != receipts:
-                return ""
-            stamp = prior["last"].get(address, "")
         if arrived:
             if notice_id:
                 _ = states.pop("group-delay:" + notice_id, None)
             _ = state.get("review_receipts", {}).pop(address, None)
-        elif receipts:
+        elif receipts and not queued:
             state.setdefault("review_receipts", {})[address] = receipts
         for slot in {address, mailbox}:
             if state["last"].get(slot) == stamp:
@@ -3503,6 +3568,8 @@ def record_acceptance(message: Message, at: datetime, *, push: PushIdentity | No
         with key_states() as states:
             state = states.setdefault(message.key, {"last": {}})
             slot = message.to if push is None else migrate_push_slot(state, push)
+            if drained_review(state, message.key, slot, wait):
+                return
             state["last"][slot] = at.isoformat()
             save_key_handoff(state, slot, at.isoformat(), wait, text_hash(message.text) if wait else "", resume_key=resume_key)
 
@@ -4825,7 +4892,8 @@ def accept_sent(key: str, to: str, at: datetime, *, delivered: bool = True, push
             return
         if delivered and "clearing" in owned:
             state.setdefault("clearings", {})[slot] = owned["clearing"]
-        save_key_handoff(state, slot, owned["started"], wait, owned.get("text_hash", ""))
+        if not drained_review(state, key, slot, wait):
+            save_key_handoff(state, slot, owned["started"], wait, owned.get("text_hash", ""))
         del pending[slot]
         if not pending:
             del state["pending"]
@@ -13825,7 +13893,7 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                 result = Result("failed", f"The director did not accept the message. {result.detail}")
             accepted = parent is DirectorHandoff.ACCEPTED
             event = "handoff"
-        if not accepted or ("review_notice" in entry and copies >= limit):
+        if not accepted or any("review_notice" in item for item in entries):
             not_arrived = ("Delivery copy limit reached. " if copies >= limit else "") + (
                 result.detail or "The recipient did not confirm delivery.")
         if not accepted:
@@ -13903,7 +13971,10 @@ def deliver_kept_group(member: KeptMember, paths: list[Path], entries: list[Queu
                     remaining.append(_new_queue_row(row.message))
             _rewrite_queue(path, remaining)
             for item in finished:
-                log_kept_locked(item, "parked" if park and not worker_result else event if accepted else "delivered-unconfirmed", result.detail)
+                row_event = "parked" if park and not worker_result else event if accepted else "delivered-unconfirmed"
+                if row_event == "delivered" and "review_notice" in item and result.outcome in ("kept", "queued"):
+                    row_event = "kept"
+                log_kept_locked(item, row_event, result.detail)
         sync_folder(paths[0].parent)
         remaining_claims = {key: value for key, value in claims.items()
                             if key in pending_turns or key.removeprefix("turn:").removeprefix("retry:") not in ids}
@@ -14086,6 +14157,10 @@ def report_late_kept(member: KeptMember, entries: list[QueuedMessage], *, succee
                 report_result_staff_error(entry, error)
                 raise
             if "review_notice" in entry:
+                if once_accepted("kept-handoff:" + receipt):
+                    if not review_delay(states, receipt):
+                        record_once(notice_key)
+                    continue
                 if queued_review_arrived(entry):
                     continue
                 if not review_delay(states, receipt):
@@ -14992,6 +15067,14 @@ def _send_review_text(options: Options, text: str, membership: staff.StaffSnapsh
         session = (conversation_recipient(mailbox).conversation
                    if isinstance(plan, RelayAttempt) and not isinstance(mailbox, NoRelayReplyMailbox) else "")
         missed = retry_missed_review(key, stable.value, attempt_recipient.value, session, retry_words=options.retry_words)
+        if isinstance(missed, UnreadableReviewQueue):
+            reason = "The retry deadline passed."
+            entry = _queue_entry(replace(message, to=attempt_recipient.value), reason, started)
+            entry["review_notice"] = missed.notice
+            target = kept_member(staff.StaffId(attempt_recipient.value.removeprefix(STAFF_PREFIX)))
+            record_once("group-delay:" + missed.notice)
+            _ = review_alert(target, entry, missed.copies)
+            return Result("retry", "Delivery remains unconfirmed.", not_arrived=reason)
         if isinstance(missed, StoppedReview):
             target = missed.mailbox
             enqueue(replace(message, to=target, review_queue_recipient=stable.value), REPEAT_KEPT, started,

@@ -63,10 +63,10 @@ def former_owner_received(key: str, person: staff.StaffId) -> bool:
         return False
 
 
-def sender_has_words(key: str, person: staff.StaffId, session: str) -> bool:
-    if send.review_copies(key, person) or send.review_copies(key, f"staff:{person}"):
+def sender_has_words(key: str, person: staff.StaffId, session: str, states: send.KeyStates) -> bool:
+    if send.review_copies(key, person, states=states) or send.review_copies(key, f"staff:{person}", states=states):
         return True
-    state = send.read_key_states(require_readable=True).get(key, {"last": {}})
+    state = states.get(key, {"last": {}})
     for slot in (person, f"staff:{person}", f"session:{session}"):
         stamp = state["last"].get(slot)
         if stamp and send.accepted_wait(state, slot, stamp) in (HandoffWait.QUEUED, HandoffWait.RESUME, HandoffWait.BATCH):
@@ -77,7 +77,7 @@ def sender_has_words(key: str, person: staff.StaffId, session: str) -> bool:
 
 def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
           failure: change_page.DeliveryFailure | None,
-          alert: Callable[[change_page.DeliveryFailure, int, str], bool]) -> bool:
+          alert: Callable[[change_page.DeliveryFailure, int, str], bool], *, held: bool = False) -> bool:
     """Save the group before the send. A retry uses the same alert key."""
     path = review_link.review_root() / FOLDER / filename(key, person)
     if failure is None:
@@ -93,7 +93,7 @@ def apply(key: str, person: staff.StaffId, members: staff.StaffSnapshot,
     if isinstance(failure, change_page.UnconfirmedDelivery):
         stops = group.stops
         if failure.stopped:
-            stops = 0 if sender_has_words(key, person, session) else stops + 1
+            stops = 0 if held else stops + 1
         elif failure.held or failure.not_arrived:
             stops = 0
         group = replace(group, stops=stops)

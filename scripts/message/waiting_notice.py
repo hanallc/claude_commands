@@ -2,15 +2,16 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path
 from stat import S_ISDIR
 
-from scripts.herdr.worker_panes import reverse_transcript_lines
+from scripts.herdr.worker_panes import TRANSCRIPT_TAIL_CHUNK, reverse_transcript_lines
 from scripts.lib import conf, transcripts
 from scripts.message import review_hold, send, send_result, sessions
 from scripts.production import staff, worker_admission
@@ -28,7 +29,11 @@ def generation(status: os.stat_result) -> tuple[int, ...]:
     return status.st_dev, status.st_ino, status.st_size, status.st_ctime_ns
 
 
-def paths_for(sessions: set[str]) -> dict[str, set[Path]]:
+class ScanStopped(Exception):
+    pass
+
+
+def paths_for(sessions: set[str], report: Callable[[Path], None], checkpoint: Callable[[], None]) -> dict[str, set[Path]]:
     """Scan all accounts once. A failed directory read cannot prove absence."""
     roots, error = transcripts.discover_claude_config_dirs()
     if error:
@@ -39,10 +44,23 @@ def paths_for(sessions: set[str]) -> dict[str, set[Path]]:
             projects = list(directory.iterdir())
         except FileNotFoundError:
             continue
+        except OSError:
+            report(directory)
+            raise
         for project in projects:
-            if not S_ISDIR(project.stat().st_mode):
+            checkpoint()
+            try:
+                mode = project.stat().st_mode
+            except FileNotFoundError:
+                report(project)
+                continue
+            except OSError:
+                report(project)
+                raise
+            if not S_ISDIR(mode):
                 continue
             for session in sessions:
+                checkpoint()
                 for suffix in (".jsonl", ".jsonl.zst"):
                     path = project / (session + suffix)
                     try:
@@ -57,7 +75,8 @@ def paths_for(sessions: set[str]) -> dict[str, set[Path]]:
 
 
 def scan(path: Path, receipts: list[send.RelayTranscriptReceipt],
-         previous: CheckedTranscript | None, matches: set[str]) -> CheckedTranscript:
+         previous: CheckedTranscript | None, matches: set[str],
+         checkpoint: Callable[[], None]) -> CheckedTranscript:
     """Read history backwards once. Resume at the first unchecked byte after an append."""
     with path.open("rb") as stream:
         status = os.fstat(stream.fileno())
@@ -75,15 +94,21 @@ def scan(path: Path, receipts: list[send.RelayTranscriptReceipt],
             _ = stream.seek(offset)
             while stream.tell() < status.st_size:
                 start = stream.tell()
-                line = stream.readline(status.st_size - start)
-                if not line:
-                    raise OSError("The transcript changed during the read.")
-                yield start, line
+                parts: list[bytes] = []
+                while stream.tell() < status.st_size:
+                    checkpoint()
+                    part = stream.readline(min(TRANSCRIPT_TAIL_CHUNK, status.st_size - stream.tell()))
+                    if not part:
+                        raise OSError("The transcript changed during the read.")
+                    parts.append(part)
+                    if part.endswith(b"\n"):
+                        break
+                yield start, b"".join(parts)
 
         candidates = [(datetime.fromisoformat(r.get("sent_at", "")), r) for r in receipts]
         oldest = min(at for at, _ in candidates)
         end = status.st_size
-        for start, line in appended() if offset else reverse_transcript_lines(stream, raw=True):
+        for start, line in appended() if offset else reverse_transcript_lines(stream, raw=True, checkpoint=checkpoint):
             if not line.endswith(b"\n"):
                 end = start
             record = worker_admission.transcript_record(line)
@@ -272,8 +297,18 @@ class ReceiptReader:
         self.files: dict[Path, CheckedTranscript] = {}
         self.matches: set[str] = set()
         self.missing: dict[tuple[str, str], MissingReceipt] = {}
+        self.reported: set[Path] = set()
 
-    def prepare(self) -> TimerRound:
+    def report(self, path: Path) -> None:
+        if path not in self.reported:
+            self.reported.add(path)
+            print(f"List receipt check could not use {path}", file=sys.stderr)
+
+    def prepare(self, stopping: Callable[[], bool] = lambda: False) -> TimerRound:
+        def checkpoint() -> None:
+            if stopping():
+                raise ScanStopped
+
         with self.lock:
             keys, self.requested = self.requested, set()
             former = FormerOwners(self.missing)
@@ -284,30 +319,54 @@ class ReceiptReader:
                 self.matches.clear()
                 return TimerRound(self.requested, {}, former)
             try:
-                return self._prepare(keys, former)
+                return self._prepare(keys, former, checkpoint)
+            except ScanStopped:
+                self.requested.update(keys)
+                self.coverage.clear()
+                self.files.clear()
+                self.matches.clear()
+                return TimerRound(self.requested, {}, former)
             except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, conf.Unusable):
                 self.files.clear()
                 return TimerRound(self.requested, {}, former)
 
-    def _prepare(self, keys: set[str], former: FormerOwners) -> TimerRound:
+    def _prepare(self, keys: set[str], former: FormerOwners, checkpoint: Callable[[], None]) -> TimerRound:
         folder = send.STATE / "queue"
         states = former.states
         queue: dict[str, tuple[str, send.QueuedMessage]] = {}
-        if folder.exists():
-            for path in folder.iterdir():
-                if path.suffix != ".jsonl":
-                    continue
+        sources_by_notice: dict[str, Path] = {}
+        damaged: set[Path] = set()
+        duplicates: set[str] = set()
+        for path in folder.iterdir() if folder.exists() else ():
+            checkpoint()
+            if path.suffix != ".jsonl":
+                continue
+            try:
                 for mailbox, entry in send.waiting_queue_entries(path):
                     notice = entry.get("review_notice", "")
                     if notice in queue:
-                        raise ValueError("Two rows have the same notice.")
+                        duplicates.add(notice)
+                        self.report(sources_by_notice[notice])
+                        self.report(path)
+                    sources_by_notice[notice] = path
                     queue[notice] = mailbox, entry
-        waits = dict(candidates(keys, states, queue, send.delivery_copy_limit()))
+            except (OSError, ValueError):
+                damaged.add(path)
+                self.report(path)
+        waits: dict[tuple[str, str], WaitingNotice] = {}
+        for pair, wait in candidates(keys, states, queue, send.delivery_copy_limit()):
+            notice = states[pair[0]].get("review_notices", {}).get(pair[1], "")
+            if notice in duplicates or sources_by_notice.get(notice) in damaged:
+                continue
+            mailbox = wait.mailbox
+            path = send.queue_for(mailbox) if mailbox.startswith("session:") else send.queue_path(mailbox)
+            if path not in damaged:
+                waits[pair] = wait
         groups: dict[str, list[send.RelayTranscriptReceipt]] = {}
         for wait in waits.values():
             for receipt in wait.receipts:
                 groups.setdefault(receipt["session"], []).append(receipt)
-        paths = paths_for(set(groups)) if groups else {}
+        paths = paths_for(set(groups), self.report, checkpoint) if groups else {}
         checked: dict[Path, CheckedTranscript] = {}
         uncertain: set[str] = set()
         self.matches.intersection_update(r.get("delivery_id", "") for wait in waits.values() for r in wait.receipts)
@@ -318,11 +377,15 @@ class ReceiptReader:
                 uncertain.add(session)
                 continue
             try:
-                complete = {path: scan(path, receipts, previous.get(path), self.matches) for path in sources}
+                complete: dict[Path, CheckedTranscript] = {}
+                for path in sources:
+                    checkpoint()
+                    complete[path] = scan(path, receipts, previous.get(path), self.matches, checkpoint)
             except (OSError, ValueError, RuntimeError, TypeError):
                 uncertain.add(session)
                 continue
             checked.update(complete)
+        checkpoint()
         self.coverage = groups
         self.files = checked
         safe_waits = {key: wait for key, wait in waits.items()

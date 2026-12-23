@@ -3277,6 +3277,7 @@ Each cell gives the page result, copy count, alert receiver and `log.jsonl` outc
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | List timer, fewer than three stops | Try / 0 / – / sent, queued or kept | No row | Only an older copy can arrive / 0 / – / – | Name / 0 / Showrunner once / failed | Name / 0 / Showrunner at stop three / – | Start a new group and try | Same / 0 / – / – | Three stops come first |
 | List timer, three or more stops | Try / 0 / retry an unaccepted alert / result | No row | Clear on an older receipt / 0 / – / – | Name / 0 / Showrunner once more after a stop alert / failed | Name / 0 / – / – | Start a new group and try | Same / 0 / – / – | Stop three triggers the alert |
+| Missing queue row | Send or queue again with the same ID and count | No row | Clear without another copy | Keep the name | Check the row again | Keep the copy limit | Keep the first deadline | Name and one parent alert if the queue stays unreadable |
 | Queue, zero to two copies | Same / n / – / – | Same / n or n+1 / – / kept | Clear / 0 / – / sent | Name / n / Showrunner once / failed | Same / n / – / – | Keep waiting copies | Same / n / – / – | Check receipts, then Name / n / Parent once / – |
 | Queue, three copies | Name / 3 / – / – | End row / 3 / Parent unless already accepted / kept | Clear / 0 / – / sent | Name / 3 / Showrunner once / failed | Same / 3 / – / – | Start at zero and keep old receipts valid | Same / 3 / – / – | The copy limit uses the same alert key |
 | Producer group | Same / 0 / – / – | Release moves words to the queue | Clear / 0 / – / sent | No send before release | Same / 0 / – / – | Keep the words in the group | Same / 0 / – / – | Name / 0 / Parent once / – |
@@ -3294,7 +3295,14 @@ The user or a showrunner sets a pause. A pause gives no alert because the resume
 The producer group alerts 15 minutes after its release time, at most about 30 minutes after the send.
 The sender reports a missing recipient with `SEND_NOT_ARRIVED`.
 A stop counts only while the sender has no queue row, copy, producer group or pause for the words.
-At `delivery_copy_limit`, the timer alerts the showrunner.
+After a stop, the List reads the keys once for the names and stop counts.
+If the List cannot read the keys, it shows the name and leaves the stop count unchanged.
+A fault in one alert file keeps the notice open. The timer continues with the other recipients.
+The timer reports the fault on stderr and tries again with the same saved alert key.
+For each review notice that a peer keeps or queues, the log says `kept` until a receipt arrives.
+If a worker misses a Builds Kill or Go notice, the parent can accept the alert.
+The worker's name stays until a receipt arrives.
+At `delivery_copy_limit` consecutive stops, the timer alerts the showrunner.
 The timer saves the group, session, stop count and accepted alert in `notice-alerts` beside the Go ledger.
 A digest of the notice key and staff ID names each file.
 The timer retries each unaccepted alert with the same key for that person and fact.
@@ -3329,7 +3337,16 @@ It checks the history again if the file shrinks, another file replaces it or the
 It can wait for the queue to send the first copy, for a receipt or for a late receipt after the copy limit.
 It starts the sender for a new key or session, a restart, a receipt, a due action, a status change or doubt.
 The receipt shortcut ignores claims and `.retry` files. Only a queued staff mailbox with its own `.kept` marker needs the sender to start delivery.
-One unreadable row in any queue file disables the shortcut for all notices until that row disappears. Only CPU use increases.
+An unreadable row disables the shortcut for its mailbox. A duplicate notice ID disables it for that notice.
+The reader ignores broken project links. An unreadable project folder can require the sender for all sessions.
+The reader reports each damaged path once. A stop discards the incomplete scan.
+The sender checks all queue files under the key lock before it replaces a missing row.
+It keeps the first deadline. For an older attempt without a deadline, it uses the acceptance time plus the normal interval.
+An unreadable queue blocks replacement. After the deadline, the sender reports the name and requests the same alert.
+At the copy limit, the producer archive alerts the sender or the duty holder. A parent in that role can receive both alerts.
+A second thread retries Studio notices. The List timer starts the sender for each retry when the owner uses another host.
+The server reads the key file once per round with open notices. The file on natedev measures 26 MB.
+A damaged Go record stops alert cleanup. The server reports the path once.
 Page actions use the sender directly.
 The command `send.py reopen KEY` clears the key for the next send.
 A saved question follows the same rule while its send is unconfirmed.

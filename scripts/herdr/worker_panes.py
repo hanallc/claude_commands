@@ -1573,13 +1573,15 @@ def worker_dispatch_state(row: staff.StaffRow, run: Path,
 TRANSCRIPT_TAIL_CHUNK = 1 << 16
 
 
-def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False) -> Generator[tuple[int, bytes]]:
+def reverse_transcript_lines(stream: BinaryIO, *, require_complete_tail: bool = False, raw: bool = False,
+                             checkpoint: Callable[[], None] = lambda: None) -> Generator[tuple[int, bytes]]:
     """Read complete lines from the end. Raw mode includes line endings and any unfinished line."""
     position = stream.seek(0, os.SEEK_END)
     end = position
     fragments: list[bytes] = []
     tail = True
     while position:
+        checkpoint()
         size = min(TRANSCRIPT_TAIL_CHUNK, position)
         position -= size
         _ = stream.seek(position)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from unittest.mock import patch
 from uuid import uuid4
 
 from scripts.production import list_records, staff, the_list
@@ -40,7 +41,11 @@ class NoticeAlerts(ListPageFixture):
         bad = root / go_ledger.LEDGER_FOLDER / (uuid4().hex + ".json")
         bad.parent.mkdir(parents=True, exist_ok=True)
         _ = bad.write_text("{")
-        list_page.clear_closed_alerts(root)
+        with patch("builtins.print") as report:
+            list_page.clear_closed_alerts(root)
+            list_page.clear_closed_alerts(root)
+            report.assert_called_once()
+            self.assertIn(str(bad), str(report.call_args))
         self.assertEqual(len(list(folder.iterdir())), 6)
         bad.unlink()
         list_page.clear_closed_alerts(root)

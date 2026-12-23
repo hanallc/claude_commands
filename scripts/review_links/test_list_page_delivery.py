@@ -2142,17 +2142,20 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
         wire = mock.Mock(side_effect=[stopped, stopped, stopped, exhausted, stopped, stopped, stopped, stopped, stopped,
                                       subprocess.CompletedProcess([], 0, "SENT: ok", "")])
         with (patch.object(unrouted_alert, "subprocess", mock.Mock(run=wire, TimeoutExpired=subprocess.TimeoutExpired)),
+              patch("scripts.message.send.read_key_states", return_value={}) as reads,
               patch("scripts.message.send.review_copies", side_effect=[1, 0, 2, 3] + [0] * 10) as copies,
               patch.object(change_page, "alert_delivery_failures", side_effect=[False, True]) as alert,
               unrouted_alert.list_timer_sends()):
-            for count, alerts in ((0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (2, 0), (3, 1), (4, 2), (5, 2)):
+            for turn, (count, alerts) in enumerate(((0, 0), (0, 0), (0, 0), (0, 0), (1, 0), (2, 0), (3, 1), (4, 2), (5, 2))):
+                reads.reset_mock()
                 the_list.deliver_start_notice(MORTY.id, item.id, notice)
                 saved = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[key]
-                self.assertEqual((saved.state, saved.failed_recipients), ("pending", (MORTY.id,)))
+                self.assertEqual((saved.state, saved.failed_recipients), ("pending", () if turn < 3 else (MORTY.id,)))
+                self.assertEqual(reads.call_count, int(turn != 3))
                 path = self.root / "reviews" / notice_alerts.FOLDER / notice_alerts.filename(key, MORTY.id)
                 self.assertEqual(notice_alerts.read(path).stops, count)
                 self.assertEqual(alert.call_count, alerts)
-            copies.assert_called_with(key, f"staff:{MORTY.id}")
+            copies.assert_called_with(key, f"staff:{MORTY.id}", states={})
             self.assertEqual(alert.call_args_list[0].kwargs["attempt"], alert.call_args_list[1].kwargs["attempt"])
             the_list.deliver_start_notice(MORTY.id, item.id, notice)
             self.assertNotIn(key, the_list.feedback_requests(list_records.load(MORTY.id, item.id)))
@@ -2306,6 +2309,64 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
                     self.assertEqual((notice.state, alerts), (state, alerted))
                 self.assertEqual(keys[1], keys[2])
                 self.assertNotEqual(keys[0], keys[1])
+
+    def test_alert_faults_keep_the_name_and_retry_the_same_alert(self) -> None:
+        _ = write_config_fixture(conf.path("send"), "delivery_copy_limit=3")
+        for stopped in (False, True):
+            for fault in ("keys", "folder", "accepted", "first stop"):
+                if not stopped and fault == "first stop":
+                    continue
+                with self.subTest(stopped=stopped, fault=fault):
+                    item = self.add("Check storage")
+                    request = uuid4().hex
+                    note = list_records.PageFeedback(request, "Check the total.", recipient=MORTY.id,
+                                                     additional_recipients=(DWIGHT.id,), typed_words=True)
+                    _ = the_list.save_feedback(MORTY.id, item.id, note)
+                    key = change_page.review_delivery_key(list_records.folder(MORTY.id) / f"{item.id}.md", item.id, request)
+                    name = notice_alerts.filename(key, MORTY.id)
+                    save = notice_alerts.Group.save
+                    accepted: set[str] = set()
+                    attempts: list[str] = []
+
+                    def write(group: notice_alerts.Group, path: Path) -> None:
+                        if path.name == name and (fault == "folder" or fault == "accepted" and
+                                                  group.accepted != notice_alerts.Accepted.NONE):
+                            raise PermissionError("Cannot write alert")
+                        save(group, path)
+
+                    def alert(*_args: object, attempt: str, **_kwargs: object) -> bool:
+                        attempts.append(attempt)
+                        accepted.add(attempt)
+                        return True
+
+                    def deliver() -> None:
+                        list_page.deliver(list_page.ListFeedbackDelivery(MORTY.id, item.id, request))
+
+                    with (patch.object(change_page, "send_to_staff", side_effect=(
+                            [change_page.DeliveryUnconfirmed(stopped=True)] * 20 if stopped else OSError("offline"))),
+                          patch.object(change_page, "alert_delivery_failures", side_effect=alert),
+                          patch("scripts.message.send.read_key_states", return_value={}) as reads):
+                        if stopped and fault != "first stop":
+                            deliver()
+                            deliver()
+                        reads.reset_mock()
+                        if fault in ("keys", "first stop"):
+                            reads.side_effect = ValueError("Unreadable keys")
+                        with patch.object(notice_alerts.Group, "save", write), redirect_stderr(io.StringIO()) as errors:
+                            deliver()
+                        self.assertEqual(reads.call_count, int(stopped))
+                        current = the_list.feedback_requests(list_records.load(MORTY.id, item.id))[request]
+                        self.assertEqual(set(current.failed_recipients), {MORTY.id, DWIGHT.id})
+                        self.assertNotEqual(current.state, "sent")
+                        if stopped or fault != "keys":
+                            self.assertIn("List notice", errors.getvalue())
+                        self.assertEqual(len(accepted), 0 if stopped and fault in ("keys", "first stop")
+                                         else 1 if fault == "folder" else 2)
+                        reads.side_effect = None
+                        for _ in range(5):
+                            deliver()
+                        self.assertEqual(len(accepted), 2)
+                        self.assertEqual(len(attempts), 3 if fault == "accepted" else 2)
 
     def test_timer_ends_replaced_notices_and_keeps_typed_words(self) -> None:
         root = self.root / "reviews"
