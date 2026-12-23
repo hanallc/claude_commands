@@ -19,6 +19,8 @@ from scripts.build_queue import kill_action
 from scripts.lib import conf
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
 from scripts.lint.memory_test_support import write_config_fixture
+from scripts.message import send
+from scripts.message.send_result import HandoffWait
 from scripts.production import change_review, list_records, staff, the_list
 from scripts.review_links import (
     change_page, console_tune, images, new_item_dialog, page_frame, receipt_alert,
@@ -505,6 +507,57 @@ class ReceiptAlertTests(ReviewLinksServerFixture):
                 clock.return_value = START + 3600
                 receipt_alert.check_messages(status)
                 alert.assert_called_once()
+
+    def check_sender_record(self, record: Callable[[str, staff.StaffId], None], alerts: int) -> None:
+        """Check a saved Review and a change message after the sender writes its record."""
+        set_alert_hour()
+        keeper = self.configure_list_keeper()
+        source = self.root / "changes"
+        _ = source.write_text("Change")
+        change = change_page.ReviewPage(source, self.root, ("C1",), "")
+        attempt = self.server.delivery_status.begin(change, "C1", "verdict", recipients=(keeper.id,))
+        review, _ = review_actions.save_unapplied_words(record.__name__, keeper.id, "Title", "Feedback", WORDS,
+                                                        lambda notice: "saved", self.server.delivery_status, revision="")
+        assert isinstance(review, change_page.MessageDelivery)
+        for kind, delivery in (("change", change_page.MessageDelivery(change, "C1", (keeper.id,), WORDS, attempt)),
+                               ("review", review)):
+            with (self.subTest(kind=kind), patch.object(send, "STATE", self.root / f"sender-{kind}"),
+                  patch.object(time, "time", return_value=START) as clock,
+                  patch.object(staff, "delivery_recorded", return_value=False),
+                  patch.object(change_page, "send_to_staff", return_value=replace(HELD, kept=True)),
+                  patch.object(receipt_alert, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as alert):
+                status = change_page.DeliveryStatus(self.root)
+                change_page.deliver(delivery, status)
+                send.STATE.mkdir(parents=True, exist_ok=True)
+                record(change_page.review_delivery_key(delivery.page.review_list, delivery.row, delivery.attempt), keeper.id)
+                clock.return_value = START + 3600
+                receipt_alert.check_messages(status)
+                self.assertEqual(alert.call_count, alerts)
+                # The mark ends the watch, so a later loss of the sender record gives no alert.
+                (send.STATE / "keys.json").unlink()
+                receipt_alert.check_messages(status)
+                self.assertEqual(alert.call_count, alerts)
+
+    def test_an_alert_of_the_sender_leaves_no_second_alert(self) -> None:
+        def ended(key: str, person: staff.StaffId) -> None:
+            with send.key_states() as states:
+                states[key] = {"last": {}, "review_notices": {person: "notice"}}
+                states["kept-handoff:notice"] = {"last": {}, "once_accepted": True}
+
+        self.check_sender_record(ended, 0)
+
+    def test_a_wait_without_a_sender_alert_gives_the_alert(self) -> None:
+        def paused(key: str, person: staff.StaffId) -> None:
+            with send.key_states() as states:
+                states[key] = {"last": {person: "2027-01-15T08:00:00+00:00"}, "review_notices": {person: "notice"},
+                               "handoffs": {person: {"accepted_at": "2027-01-15T08:00:00+00:00", "wait": HandoffWait.RESUME}}}
+
+        def damaged(key: str, person: staff.StaffId) -> None:
+            _ = (send.STATE / "keys.json").write_text(f"broken {key} {person}")
+
+        for record in (paused, damaged):
+            with self.subTest(record=record.__name__):
+                self.check_sender_record(record, 1)
 
     def test_a_failed_watch_write_keeps_the_immediate_alert(self) -> None:
         case = self.review_fixture(changes=1)

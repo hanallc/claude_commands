@@ -16,14 +16,16 @@ from typing import NotRequired, TypedDict, cast
 from urllib.parse import parse_qsl, urlsplit
 
 from scripts.lib import atomic_file, conf
+from scripts.message import review_hold, send
 from scripts.production import change_review, duty_alert, list_destination, list_records, producer_map, record_store, staff
-from scripts.review_links import change_page, new_item_dialog, review_submissions, save_log, send_hold
+from scripts.review_links import change_page, new_item_dialog, notice_alerts, review_submissions, save_log, send_hold
 from scripts.review_links.change_page import send_to_staff as send_to_staff
 from scripts.review_links.review_keys import review_delivery_key
 from scripts.review_links.send_hold import AlertRoute as AlertRoute
 
 MESSAGE_WAIT = ".review-link-message-receipt-"
 NEW_ITEM_PATHS = frozenset((new_item_dialog.NEW_ITEM_PATH, new_item_dialog.STUDIO_NEW_ITEM_PATH))
+SENDER_LOCK_SECONDS = 2
 _pending: set[Path] = set()
 _watch_lock = threading.RLock()
 _checks = threading.Lock()
@@ -63,6 +65,22 @@ def _notify(route: AlertRoute, text: str) -> bool:
         raise change_page.FinalSendFailure(f"The alert recipient {route['recipient']} has no staff row for alerts.")
     result = send_to_staff(target.id, change_page.SENDER, text, key=route["key"], purpose="alert")
     return isinstance(result, change_page.DeliveryConfirmed)
+
+
+def _without_sender_alert(key: str, recipients: list[staff.StaffId]) -> list[staff.StaffId]:
+    """Leave out each recipient whose delivery already gave an alert. A record that cannot be read proves no alert."""
+    try:
+        with review_hold.limit_message_wait(time.monotonic() + SENDER_LOCK_SECONDS):
+            states = send.read_key_states(require_readable=True)
+            members = staff.snapshot()
+            sessions = {row.id: str(row.current_session) for person in recipients if (row := members.by_id(person))}
+            return [person for person in recipients if not notice_alerts.stop_evidence(
+                key, person, sessions.get(person, ""), states, []).sender_alerted]
+    except review_hold.DirectorReleaseLockBusy:
+        # The next pass reads the record again.
+        raise
+    except (OSError, ValueError):
+        return recipients
 
 
 def _next_route(failed: AlertRoute) -> AlertRoute | None:
@@ -331,11 +349,13 @@ def _check_message(status: change_page.DeliveryStatus, path: Path) -> None:
         return
     if "receipt_alert" in held or not _late(held["held_at"]):
         return
-    text = _message("Change review delivery needs attention", source, row, waiting, change=change)
+    silent = _without_sender_alert(key, waiting)
+    text = _message("Change review delivery needs attention", source, row, silent, change=change) if silent else None
     _alert_watch(path, held, owner, source, text)
 
 
-def _alert_watch(path: Path, held: _HeldMessage, owner: _AlertOwner, source: Path, text: str) -> None:
+def _alert_watch(path: Path, held: _HeldMessage, owner: _AlertOwner, source: Path, text: str | None) -> None:
+    """Without text, the sender gave the alert. The file keeps only the mark."""
     route = held.get("alert_route") or _route(owner, review_delivery_key(
         source, held["row"], held["attempt"], purpose="receipt"))
     if route is None:
@@ -348,7 +368,7 @@ def _alert_watch(path: Path, held: _HeldMessage, owner: _AlertOwner, source: Pat
             _save_watch(path, held)
     failure: change_page.FinalSendFailure | None = None
     try:
-        if not _notify(route, text):
+        if text is not None and not _notify(route, text):
             return
     except change_page.FinalSendFailure as error:
         failure = error
@@ -401,10 +421,10 @@ def _check_dispatch(status: change_page.DeliveryStatus, path: Path) -> None:
                 return
             dispatch["alert_route"] = route
             status.write_closeout(path, fields)
-    text = _message("Change review delivery needs attention", source, row, waiting, change=change)
+    silent = _without_sender_alert(key, waiting)
     failure: change_page.FinalSendFailure | None = None
     try:
-        if not _notify(route, text):
+        if silent and not _notify(route, _message("Change review delivery needs attention", source, row, silent, change=change)):
             return
     except change_page.FinalSendFailure as error:
         failure = error

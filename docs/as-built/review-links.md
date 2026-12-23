@@ -6083,6 +6083,10 @@ The server reports the failed write and keeps the message for a retry.
 A notice that a List item holds, a Go included, has no receipt watch. The sender and the List timer give its alert.
 
 After `save.receipt_alert_minutes` (60 minutes), the server alerts the item producer once.
+For a held Review or change message, it first reads the sender record of the same key.
+If the sender already gave the alert for a recipient, the server leaves that recipient out.
+If no recipient remains, the watch gets the mark of a completed alert and sends nothing.
+A pause or an unreadable record proves no alert, so the server sends its own.
 Linked change feedback uses the producer of the linked List item.
 If the producer has no route, the server uses the holder of `unrouted_alert_recipient`.
 The server never sends this alert to nate.
