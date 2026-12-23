@@ -1,7 +1,7 @@
 """Test the accounts board columns, lines, and tones for the Hana console Accounts page."""
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import astuple, replace
 from collections import Counter
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -412,7 +412,8 @@ class StatusBoardTests(unittest.TestCase):
                     self.assertEqual(set(read_live.counts[active_home, "producers"]), {active_producer.current_session})
                     live_model = read_live.models[active_home, active_producer.current_session]
                     main_model = legacy.models[active_home, active_producer.current_session]
-                    self.assertEqual(live_model, main_model)
+                    self.assertIsInstance(live_model, accounts.ObservedSessionModel)
+                    self.assertEqual(astuple(live_model), astuple(main_model))
                     self.assertEqual(read(groups, include_models=True).counts, observed.counts)
                     designer_process = next((pid for pid, identity in codex_threads.items()
                                              if identity == closed_worker.current_session), None)
