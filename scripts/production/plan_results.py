@@ -12,7 +12,13 @@ def _unchanged(reason: str, button: plan_press.ApprovalButton, definition: workf
     prefix = "Did not start" if button == "Work on now" else "Not added"
     if reason == "No owner":
         return f"{prefix}: it has no owner."
-    return f"{prefix}: it is {definition.word(ItemState(reason))}."
+    state = ItemState(reason)
+    text = f"{prefix}: it is {definition.word(state)}."
+    if state is ItemState.NEW:
+        return f"{text} Press {definition.word(workflow.Button(button))} on the item."
+    if state is ItemState.SCHEDULED:
+        return f"{text} It starts at its time."
+    return text
 
 
 def results(approval: plan_press.PlanApprovalResult, items: Mapping[int, ListSummary],

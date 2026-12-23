@@ -104,8 +104,8 @@ class PlanApprovalTests(unittest.TestCase):
                 assert isinstance(press, plan_press.CompletePress)
                 prefix = "Did not start: " if button == "Work on now" else "Not added: "
                 self.assertEqual([press.texts[item.number] for item in items], [
-                    prefix + "it is New.", "No change", prefix + "it is Delivered.",
-                    prefix + "it is Scheduled.", prefix + "it is Answered.", prefix + "it is Closed.",
+                    prefix + f"it is New. Press {button} on the item.", "No change", prefix + "it is Delivered.",
+                    prefix + "it is Scheduled. It starts at its time.", prefix + "it is Answered.", prefix + "it is Closed.",
                 ])
 
     def test_work_on_now_starts_ready_tasks_questions_and_plans_and_moves_waiting_ones_first(self) -> None:
