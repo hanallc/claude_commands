@@ -686,9 +686,12 @@ def complete_gate_index_in(root: Path) -> Path | NoCompleteGateIndex:
 def _complete_index_in(root: Path, expected: Mapping[str, set[str]]) -> Path | NoCompleteGateIndex:
     """Prefer the current index, then the newest complete one. Each expected table must have one of its SQL forms."""
     current = index_path_in(root)
+    paths = tuple(root.glob(f"{INDEX_PREFIX}-*{INDEX_SUFFIX}"))
+    if not paths:
+        return NoCompleteGateIndex()
     candidates: list[tuple[float, Path]] = []
     read_wait = conf.read("buildlog").number("index_read_wait_seconds")
-    for path in root.glob(f"{INDEX_PREFIX}-*{INDEX_SUFFIX}"):
+    for path in paths:
         try:
             connection = sqlite3.connect(read_only_path_uri(path), uri=True, timeout=read_wait)
             try:
