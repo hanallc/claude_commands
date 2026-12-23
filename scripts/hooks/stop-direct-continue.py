@@ -254,11 +254,11 @@ def main() -> None:
         if record_turn_wait(session_dir, session_id, final_message):
             return
     # Measure first: the window is clamped to the model's own context window, and
-    # only the transcript names the model.
+    # only the transcript names the model or, for Codex, the window.
     measurement = measure(payload)
     if measurement is None:
         return
-    window = auto_compact_window(measurement["model"])
+    window = auto_compact_window(measurement["model"], recorded=measurement["window"])
     if window is None:
         return
     tokens = measurement["tokens"]

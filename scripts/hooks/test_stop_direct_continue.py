@@ -58,6 +58,24 @@ class DirectorStopFixture:
             },
         }) + "\n", encoding="utf-8")
 
+    def write_codex_usage(self, tokens: int, window: int | None, *, compacted: bool = False) -> None:
+        """Write the rows of a Codex rollout in the order that Codex writes them."""
+        at = "2026-01-01T00:00:00.000Z"
+        usage = {"input_tokens": tokens - 1_000, "cached_input_tokens": tokens - 2_000, "output_tokens": 1_000,
+                 "reasoning_output_tokens": 500, "total_tokens": tokens}
+        rows: list[tuple[str, dict[str, object]]] = [
+            ("session_meta", {"id": SESSION, "timestamp": at, "cwd": str(self.root), "cli_version": "0.180.0"}),
+            ("turn_context", {"model": "gpt-fixture", "cwd": str(self.root)}),
+            ("response_item", {"type": "message", "role": "assistant",
+                               "content": [{"type": "output_text", "text": "Fixture reply."}]}),
+            ("event_msg", {"type": "token_count", "info": {
+                "total_token_usage": usage, "last_token_usage": usage, "model_context_window": window}}),
+        ]
+        if compacted:
+            rows.append(("compacted", {"message": "Fixture summary."}))
+        _ = self.transcript.write_text("".join(
+            json.dumps({"timestamp": at, "type": kind, "payload": payload}) + "\n" for kind, payload in rows))
+
     def set_unit_type(self, unit_type: staff.UnitType) -> None:
         document = cast(dict[str, object], json.loads(self.staff_file.read_text()))
         rows = cast(list[dict[str, object]], document["rows"])
@@ -250,6 +268,21 @@ class DirectorStopTests(unittest.TestCase):
                 result = fixture.call_with_mocked_reads()
             self.assertEqual(result.returncode, 2)
             self.assertIn("/unit:merge run active", result.stderr)
+
+    def test_codex_rollout_wakes_a_director_near_the_context_limit(self) -> None:
+        # Each window reserves 33k for compaction and 25k for the handoff.
+        for tokens, window, compacted, code in (
+            (141_999, None, False, 0), (142_000, None, False, 2),
+            (41_999, 100_000, False, 0), (42_000, 100_000, False, 2),
+            (160_000, None, True, 0),
+        ):
+            with (self.subTest(tokens=tokens, window=window, compacted=compacted),
+                  director_stop_fixture() as fixture):
+                fixture.write_codex_usage(tokens, window, compacted=compacted)
+                result = fixture.call()
+                self.assertEqual((result.returncode, result.stdout), (code, ""), result.stderr)
+                if code == 2:
+                    self.assertIn(f"run active, {tokens:,} /", result.stderr)
 
     def test_stop_names_the_recorded_unit_command(self) -> None:
         for unit_type in staff.UNIT_TYPES:
