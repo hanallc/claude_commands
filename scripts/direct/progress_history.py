@@ -2161,9 +2161,7 @@ def begin_dispatch(session_dir: Path, *, slot: str, phase: str, role: staff.Work
             reconcile(worker_id)
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-    from scripts.direct import item_steps
-
-    item_steps.pass_started(session_dir, instance_id)
+    pass_recorder.record_pass_step(session_dir, instance_id)
     return instance_id
 
 
