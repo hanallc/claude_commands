@@ -259,6 +259,18 @@ class PromoteShowrunnerTests(unittest.TestCase):
         restore.assert_called_once_with(unit.id)
         self.assertEqual(staff.by_id(retained.id), retained)
 
+    def test_parent_without_a_timer_refuses_before_the_unit_stops(self) -> None:
+        unit = self.staff_unit()
+        parent = read_production("parent")
+        _ = (self.root / "notifier" / f"showrunner-{parent.owner.id}").rename(self.root / "removed-timer")
+        before = staff.snapshot().rows
+        code, output, errors = self.run_main()
+        self.assertEqual(code, 2, output + errors)
+        self.assertIn("parent has no update timer, so it has no showrunner to attach", errors)
+        self.assert_nothing_stopped()
+        self.assertEqual(staff.snapshot().rows, before)
+        self.assertFalse(promote_showrunner.promotion_record(parent, unit.name).exists())
+
     def test_remote_director_location_refuses_before_the_unit_stops(self) -> None:
         row = self.staff_unit()
         _ = staff.set_worktree(row.id, staff.PresentWorktree("mac", self.worktree), expected=row.worktree)

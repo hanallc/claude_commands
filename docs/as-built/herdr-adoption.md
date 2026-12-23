@@ -359,6 +359,7 @@ The launcher proves prompt submission before it completes the start.
 The command waits for the showrunner's registration before it attaches the child to its caller.
 
 **Promotion.** `agents promote UNIT [NEW_NAME]` checks the showrunner profile before it stops the unit.
+It also checks the parent's update timer and registration before the stop.
 It saves the conversation, document, account and unit type in `promotions/<unit>.json` in the parent's Git directory.
 The shared stop preserves workers. The child resumes the same conversation through `add_showrunner`.
 The tab check before the stop also finds another open shell of the same unit.

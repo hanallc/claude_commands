@@ -30,6 +30,7 @@ from scripts.lib.atomic_file import write_text_atomic
 
 from scripts.production import add_showrunner
 from scripts.production import showrunners
+from scripts.production import showrunner_tree
 from scripts.production import unit_effort
 from scripts.production import unit_lookup
 from scripts.production.development_roles import base_kind, is_test_kind
@@ -240,6 +241,8 @@ def checked(name: str, child_name: str, doc: Path, *, parent_name: str,
         raise
     check_director(name, marked, native, worktree,
                    retained_run=retained_director_run(selected.row, parent.owner, native.session_id))
+    # The attachment needs the parent's registration, so read it while the unit still runs.
+    showrunner_tree.check_registered((parent.name,), record=record, test=is_test_kind(parent.owner.kind))
     # Only the unit's herdr tab will end before the same-named destination starts.
     test_role = is_test_kind(selected.row.kind)
     directory = native.home if isinstance(native, BoundCodexDirector) else showrunner_account_directory(test_role=test_role, preview=preview)
