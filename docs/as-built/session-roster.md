@@ -396,9 +396,11 @@ It keeps the sender stamp, shown sender, message order and newest keyed copy.
 
 `scripts/hooks/codex-queue-drain.py` calls the same reader for Codex `SessionStart` and every `PostToolUse` event.
 The adapter uses the payload's `session_id`, so an inherited parent thread id cannot select the parent's queue.
-It prints `hookSpecificOutput.additionalContext` and flushes stdout while it holds the queue lock.
-It removes the selected rows only after that flush succeeds. A write or flush error leaves the rows for a retry.
-An unreadable queue stays in place. This rule also applies to Claude `pending`.
+The reader releases the queue and pause locks before the hook prints `hookSpecificOutput.additionalContext` and flushes stdout.
+After a successful flush, the reader takes the queue lock again and confirms each director result.
+It removes the delivered copies and preserves new arrivals and unread worker results.
+A write or flush error leaves the rows for a retry. An unreadable queue stays in place.
+Claude `pending` uses the same rules. A direct Python call without output confirms the results before it returns the text.
 Concurrent hook calls consume the selected rows once. An empty queue produces no hook output.
 A process exit after the flush and before removal can cause repeated output on retry.
 

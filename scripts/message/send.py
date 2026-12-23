@@ -5703,7 +5703,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             else:
                 unkeyed_or_legacy.append(entry)
         entries = sorted([*unkeyed_or_legacy, *newest.values()], key=lambda entry: entry["time"])
-        paused_results: set[str] = set()
+        confirmed_results: set[str] = set()
         if isinstance(hold, review_hold.DirectorPauseHold):
             held: list[review_hold.PauseHeldMessage] = []
             allowed: list[QueuedMessage] = []
@@ -5722,7 +5722,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             for entry in entries:
                 if result_transport(entry) and entry not in allowed:
                     confirm_result_transport_locked(entry)
-                    paused_results.add(entry["kept_id"])
+                    confirmed_results.add(entry["kept_id"])
             settle_queue_waits_locked(entries, queue_owner, wait=HandoffWait.RESUME,
                                       resume_key=hold.continuation_key, held=held)
             record_once_locked(entry["key"] for entry in entries
@@ -5737,6 +5737,9 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
             print(rendered, flush=True)
             _ = locks.enter_context(locked())
         for entry in entries:
+            if result_transport(entry):
+                confirm_result_transport_locked(entry)
+                confirmed_results.add(entry["kept_id"])
             if (batch_key := entry["key"]) and batch_key.startswith("producer-batch:"):
                 review_hold.batch_event(STATE, batch_key, "queue", entry["to"])
         settle_queue_waits_locked([*entries, *sent_kept], queue_owner)
@@ -5751,7 +5754,7 @@ def _pending(to: str | CodexQueueOwner | None, *, emit: bool = False,
                 kept = []
                 for row in consumed_rows:
                     if isinstance(row, ReadableQueueRow) and row.message.get("kept_id") in removed:
-                        if row.message["kept_id"] in paused_results:
+                        if row.message["kept_id"] in confirmed_results:
                             continue
                         if director_pending(row.message) or row.message.get("duty_due"):
                             if worker_result_unread(row.message):
