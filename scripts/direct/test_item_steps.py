@@ -217,3 +217,38 @@ class ItemStepTests(unittest.TestCase):
         self.assertEqual(len(proofs(trailer)), 1)
         for key in (early, ready, held, trailer):
             self.assertIs(shown_step(list_records.load(keeper, key)), WorkStep.PROVING)
+
+    def test_proving_starts_when_a_moved_change_is_live(self) -> None:
+        fixture = test_change_review.ReadyListTests()
+        self.addCleanup(fixture.doCleanups)
+        self.enterContext(patch.dict(os.environ, fixture_git_environment(self.session), clear=True))
+        with patch.object(test_change_review.ReadyListTests, "copies_fixture", False):
+            fixture.setUp()
+        keeper = test_change_review.KEEPER_ID
+        _ = (self.session.parent / ".claude/config/console.conf").write_text(f"page.list.owner={keeper}\n")
+        folder = list_records.folder(keeper)
+        list_settings.write_model(folder, list_settings.Model.NEW)
+        list_settings.write_routes(folder, {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        args = (fixture.repo, fixture.doc, "integration")
+
+        def proofs(identity: str) -> list[StepStarted]:
+            return [entry.what for entry in list_records.load(keeper, identity).log
+                    if isinstance(entry.what, StepStarted) and entry.what.step is WorkStep.PROVING]
+
+        early, merge = fixture.recorded_merge("Check the page")
+        added = the_list.add(keeper, "Check the chart", owner=fixture.unit.id, source="test",
+                             changes={"item_type": ItemType.BUG}).id
+        for key in (early, added):
+            _ = the_list.update(keeper, key, {"state": ItemState.WORKING}, source="test")
+        _ = change_review.add_changes(*args, merge)
+        self.assertEqual(proofs(early), [])
+        later = fixture.merge_change(f"Change-Review: Chart | Read | Chart opens | item {added}", branch="another")
+        fixture.promote()
+        for _ in range(2):
+            _ = change_review.list_ready(*args)
+            # The first change has its entry from before the push. The scan makes the entry of the second change.
+            for key, commit in ((early, merge), (added, later)):
+                item = list_records.load(keeper, key)
+                report, = [row.evidence_key for row in list_records.item_reports(item)]
+                self.assertEqual([step.event_id for step in proofs(key)], [f"change:{commit[:8]}:{report}"])
+                self.assertIs(shown_step(item), WorkStep.PROVING)

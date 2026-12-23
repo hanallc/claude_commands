@@ -1132,6 +1132,7 @@ def _prepare_role_move(scope: ProfileMoveScope, target: ProfileMoveTarget, reque
     role, _ = _profile_role(scope.role)
     configuration = models_registry.preview_snapshot({**os.environ, models_registry.OPERATION_ENVIRONMENT[1]: ""})
     settings = models_registry.requested_model(target.model, target.effort, configuration)
+    _refuse_codex_production(role.kind, settings.kind)
     owners, _ = _default_edit(role, target.model, settings, configuration)
     owner = owners[0]
     actual = models_registry.resolve_owned_profile(owner, configuration).settings
