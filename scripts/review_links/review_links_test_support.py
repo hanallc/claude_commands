@@ -3571,9 +3571,11 @@ class ReviewPageFixture(unittest.TestCase):
  let refused=false;
  window.fetch=(url,options)=>{
   if(String(url).endsWith('/'+'a'.repeat(24))){
-   if(refused) return Promise.resolve(Response.json({answer:'feedback sent',words_saved:true,detail_closed:true,state:'Done'}));
+   const headers={'X-Send-Hold-Outcome':'result'};
+   if(refused) return Promise.resolve(Response.json(
+    {answer:'feedback sent',words_saved:true,detail_closed:true,state:'Done'},{headers}));
    refused=true;
-   return Promise.resolve(Response.json({reason},{status:409}));
+   return Promise.resolve(Response.json({reason},{status:409,headers}));
   }
   const query=new URL(url,location.href).searchParams;
   if(refused && (query.has('index') || query.get('version')==='1')) return Promise.resolve(Response.json(fresh));
@@ -3583,6 +3585,7 @@ class ReviewPageFixture(unittest.TestCase):
   first.querySelector('.list-toggle').click();
   const form=await readyReviewCard(first),words='These words belong to the Response.';
   form.elements.feedback.value=words;
+  form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
   form.requestSubmit(form.querySelector('[value="read"]'));
   await until(()=>toast()?.getAnimations().length,'The Undo toast did not show.');
   other().querySelector('.list-toggle').click();
@@ -4354,7 +4357,13 @@ STEPS
                 _ = self.wfile.write(body)
 
             def do_POST(self) -> None:
-                payload = self.rfile.read(int(self.headers['Content-Length']))
+                payload = self.rfile.read(int(self.headers['Content-Length'] or 0))
+                if self.path.endswith('/confirm'):
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    _ = self.wfile.write(b'{}')
+                    return
                 results.append(cast(list[str], json.loads(payload)))
                 self.send_response(204)
                 self.end_headers()
@@ -4694,11 +4703,12 @@ const selection={owner:fixture.owner,type:fixture.matches?fixture.kind:'question
 history.replaceState(null,'','#'+new URLSearchParams(selection));
 window.fetch=async(url,options={})=>{
  const route=new URL(url,location.href);
+ if(route.pathname.endsWith('/confirm')) return Response.json({});
  if(route.pathname==='/send-hold/'+hold){
   filing.resolve();
   await confirmFiling.promise;
   sent=true;
-  return Response.json(fixture.receipt);
+  return Response.json(fixture.receipt,{headers:{'X-Send-Hold-Outcome':'result'}});
  }
  if(route.pathname==='/console/review/new-item'){
   if(options.method==='POST'){
@@ -4858,6 +4868,7 @@ let postCount=0;
 window.setInterval=()=>0;
 window.fetch=(url,options)=>{
  if(options?.method!=='POST') return realFetch(url,options);
+ if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
  postCount++;
  return new Promise(resolve=>posts.set(new URLSearchParams(options.body).get('row'),resolve));
 };

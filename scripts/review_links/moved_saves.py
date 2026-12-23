@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
 
@@ -138,11 +138,7 @@ def file_question(status: change_page.DeliveryStatus, key: str, request: str, me
     question = new_item_dialog.NewItemRequest(
         question_draft(request), new_item_dialog.SubmissionKind.QUESTION, owner, message,
         new_item_dialog.NoEvidence(), page="studio", page_recipient=new_item_dialog.PageRecipient.SELECTED)
-    # Keep the full form when the button and link take it past the dialog limit.
-    limits = new_item_dialog.read_new_item_limits()
-    saved = review_submissions.submit(question,
-                                      limits=replace(limits, words_chars=max(limits.words_chars, len(message))),
-                                      initial_delivery=review_submissions.MovedQuestionDelivery())
+    saved = review_submissions.submit(question, initial_delivery=review_submissions.MovedQuestionDelivery())
     members = staff.snapshot()
     review_actions.ensure_submission_list_item(saved.address)
     receipt = review_actions.submission_list_receipt(saved, members)

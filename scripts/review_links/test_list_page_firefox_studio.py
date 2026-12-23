@@ -47,7 +47,7 @@ class ListPageFirefoxTests(ListPageFixture):
  const posts=[],earlyReleases=[];
  const request=window.fetch;
  window.fetch=(path,options)=>{
-  if(options?.body?.get?.('action')==='sequence-unlink') posts.push(options);
+  if(new URLSearchParams(options?.body).get('action')==='sequence-unlink') posts.push(options);
   if(String(path).startsWith('/send-hold/') && String(path).endsWith('/send')) earlyReleases.push(path);
   return request(path,options);
  };
@@ -58,7 +58,7 @@ class ListPageFirefoxTests(ListPageFixture):
  await wait(notice);
  check(notice().textContent==='Unlinked #667. 5 seconds left.Undo' && notice().getAnimations()[0].effect.getTiming().duration===5000 &&
   notice().parentElement.hasAttribute('data-send-undo-stack'),'Undo uses the shared five-second notice.');
- check(posts.length===1 && posts[0].headers.get('X-Undo-Hold')==='1','The page sends the hold at once.');
+ check(posts.length===1 && new Headers(posts[0].headers).get('X-Undo-Hold')==='1','The page sends the hold at once.');
  check((await detail(325)).querySelector('[data-sequence-number="667"]').hidden,
   'Another member shows the held unlink.');
  check((await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
@@ -74,7 +74,7 @@ class ListPageFirefoxTests(ListPageFixture):
  check(earlyReleases.length===0 && (await detail(725)).querySelector('[data-sequence-number="667"]').hidden,
   'Closing the page leaves the timed server hold in place.');
  await wait(()=>!button() && !notice());
- check(posts.length===2 && JSON.parse(posts[1].body.get('words'))[0]===667 && heading()==='STEP 2',
+ check(posts.length===2 && JSON.parse(new URLSearchParams(posts[1].body).get('words'))[0]===667 && heading()==='STEP 2',
   'The server saves the removal once and the page keeps the new heading.');
  check(!(await detail(325)).querySelector('[data-sequence-number="667"]'),
   'The saved unlink is visible from another member.');
@@ -245,12 +245,13 @@ class ListPageFirefoxTests(ListPageFixture):
  let post,finishPost,failSnapshot,reads=0,posts=0;
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
+  if(confirmsSave(url)) return Promise.resolve(Response.json({}));
   if(options?.method==='POST'){
    posts++;
-   post=options.body;
-   return new Promise((resolve,reject)=>{
-    finishPost=()=>lostReply ? reject(new Error('The Remove reply was lost.')) :
-     resolve(Response.json({state:'saved',delivery_pending:false,detail_unavailable:true}));
+   post=new URLSearchParams(options.body);
+   return new Promise(resolve=>{
+    finishPost=()=>resolve(lostReply ? saveResultMissing() :
+     Response.json({state:'saved',delivery_pending:false,detail_unavailable:true}));
    });
   }
   const query=new URL(url,location.href).searchParams;

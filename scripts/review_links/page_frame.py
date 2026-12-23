@@ -1928,7 +1928,8 @@ function showSendUndo(request,seconds,receiver,{saved=false,reason='',resumable=
    done=true;
    removeUndo();toast.hidden=true;
    onExpiry?.();
-   resolve(reportResult);
+   // A pending result ends no send. The outbox reads it again.
+   resolve((response,pending)=>pending ? undefined : reportResult(response));
   },()=>{});
   if(!canUndo) return;
   const shrink=startSendCountdown(bar.animate([{transform:'scaleX(1)'},{transform:'scaleX(0)'}],timing),view);
@@ -2058,7 +2059,7 @@ async function heldFetch(url,{holdRequestId,filedReceipt,requestTimeoutSeconds,a
    return true;
   }),window);
   if(response.headers.get('X-Send-Hold-Outcome')==='undone') throw new SendUndone();
-  undoSeconds=heldSeconds;
+  if(allowUndo) undoSeconds=heldSeconds;
   if(typeof undo==='function') await undo(response);
   if(filedReceipt && !undo) await showImmediateReceipt(response,filedReceipt,()=>!request.closed);
   return response;

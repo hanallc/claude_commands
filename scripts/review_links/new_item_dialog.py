@@ -86,9 +86,9 @@ def _body_budget(total_image_bytes: int, page_data_bytes: int, bug_state_bytes: 
     return _base64_chars(total_image_bytes) + 256 * 1024 + page_data_bytes + bug_state_bytes
 
 
-def read_new_item_limits() -> NewItemLimits:
+def read_new_item_limits(settings: conf.ConfigRead | None = None) -> NewItemLimits:
     """Read the intake values and the bounds for reading requests."""
-    settings = conf.read("review_links")
+    settings = settings or conf.read("review_links")
 
     def limit(key: str) -> int:
         return min(settings.value(key, conf.positive_whole), settings.whole_upper_bound(key))

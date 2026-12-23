@@ -422,6 +422,7 @@ class ListPageDeliveryTests(ListPageFixture):
  const form=()=>recordDetails(item).querySelector('[data-studio-question-card] [data-review-form]');
  await until(form);
  form().elements.feedback.value='Use the wide layout.';
+ form().elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  form().querySelector('[value="answer"]').click();
  await until(()=>!recordIsOpen(item));
  const status=document.querySelector('[data-hidden-action-status]');
@@ -454,6 +455,7 @@ class ListPageDeliveryTests(ListPageFixture):
  await until(readForm);
  const answer=readForm();
  answer.elements.feedback.value='Use the wide layout.';
+ answer.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
  answer.querySelector('[value="answer"]').click();
  const undo=()=>document.querySelector('[data-send-undo] button');
  await until(undo);
@@ -643,8 +645,10 @@ class ListPageDeliveryTests(ListPageFixture):
 }})()""")
                     self.assertIsInstance(result, dict)
                     saved = cast(dict[str, object], result)
-                    self.assertEqual(saved["status"], 200, saved)
-                    self.assertIs(cast(dict[str, object], saved["result"])["words_saved"], True, saved)
+                    # The page can confirm the result before this read.
+                    if saved != {"status": 404, "result": {"hold_state": "confirmed"}}:
+                        self.assertEqual(saved["status"], 200, saved)
+                        self.assertIs(cast(dict[str, object], saved["result"])["words_saved"], True, saved)
 
                     if reload_during_undo:
                         self.open_studio_review_fixture(origin)
@@ -1768,14 +1772,14 @@ result.textContent=JSON.stringify(failures);document.body.append(result);
  const missing=snapshot.cloneNode(true);
  item(missing).remove();
  applyListSnapshot(missing);
- check(!document.querySelector('[data-record-inline-view]'),'The refresh closes the submitted panel.');
+ check(recordIsOpen(item(document)),'The refresh keeps the row until the server confirms its words.');
  const replacement=snapshot.cloneNode(true);
  item(replacement).dataset.detailRevision='replacement';
  if(readonly) item(replacement).querySelector('[data-feedback-form]').remove();
  applyListSnapshot(replacement);
- item(document).querySelector('.list-toggle').click();
- check(!form.isConnected && recordIsOpen(item(document)),
-  'The refresh replaces the submitted panel and its request.');
+ if(!recordIsOpen(item(document))) item(document).querySelector('.list-toggle').click();
+ check((!readonly || !form.isConnected) && recordIsOpen(item(document)),
+  'The refresh shows the replacement panel.');
  check((readonly ? copy() : words())?.value===sent,'The replacement shows the draft before the reply.');
  if(editAfter && !readonly) edit(words(),later);
  finishPost({item_state:'Working',unread:'false'});

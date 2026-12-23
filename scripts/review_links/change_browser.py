@@ -766,7 +766,7 @@ def render(browser: ReviewBrowser, status: change_page.DeliveryStatus) -> bytes:
                + '<script>const initial=' + json.dumps(browser.initial).replace('<', '\\u003c') + ';' + SCRIPT + '</script>')
     page = change_page.document(content, change_page.TITLES[kind])
     if kind == "changes":
-        page = pasted_image.with_assets(page)
+        page = pasted_image.with_assets(page, settings)
     return page_frame.complete_detail(page_frame.rendered(page, started, read_at))
 
 

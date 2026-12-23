@@ -31,15 +31,9 @@ from scripts.review_links import change_browser, change_page, new_item_dialog, r
 
 
 class MovedSubmissionTests(ReviewLinksServerFixture):
-    def test_question_keeps_the_form_at_the_dialog_limit(self) -> None:
+    def test_question_keeps_the_complete_form(self) -> None:
         case, key, row = self.filed_studio_team_question()
-        words = "a" * new_item_dialog.read_new_item_limits().words_chars
-        message = f"nate: Answer\n{review_page.card_url(key)}\n{words}"
-        request = new_item_dialog.NewItemRequest(f"r6-{uuid4().hex}", new_item_dialog.SubmissionKind.QUESTION, row.keeper, message,
-                                                new_item_dialog.NoEvidence(), page="studio",
-                                                page_recipient=new_item_dialog.PageRecipient.LIST_OWNER)
-        with self.assertRaisesRegex(review_submissions.SubmissionError, "Your words"):
-            _ = review_submissions.submit(request)
+        message = f"nate: Answer\n{review_page.card_url(key)}\n{'a' * 20_000}"
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
             url = moved_saves.file_question(case.status, key, uuid4().hex, message)
             sent.assert_called_once()
@@ -71,7 +65,7 @@ class MovedSubmissionTests(ReviewLinksServerFixture):
                 review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
             self.assertIn(first.address.request_id, errors.getvalue())
             self.assertIn("The item is busy.", errors.getvalue())
-            self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [first])
+            self.assertEqual(list(review_submissions.pending_initial_deliveries(case.root)), [first], errors.getvalue())
             sent.assert_called_once()
             review_submissions.recover_stored_question_messages(case.root, stopping=lambda: False)
             self.assertEqual(sent.call_count, 2)

@@ -447,7 +447,7 @@ PASTED_IMAGE_NAME = re.compile(r"[0-9a-f]{20}\.(?:png|jpeg|gif|webp)")
 def save_pasted_image(media_type: str, base64_data: str) -> Path:
     """Check one image pasted into a words box and save it under the start of its digest. Return the saved file."""
     upload, = _decode_images((PastedImage(media_type, base64_data),), new_item_dialog.read_new_item_limits())
-    return _store_pasted_image(upload)
+    return _store_checked_image(upload)
 
 
 def save_picture_bytes(media_type: str, data: bytes) -> Path:
@@ -460,10 +460,10 @@ def save_picture_bytes(media_type: str, data: bytes) -> Path:
         raise SubmissionError(f"The picture exceeds {limit} bytes.")
     if not data:
         raise SubmissionError("The browser could not read the picture.")
-    return _store_pasted_image(_ImageUpload(ImageReference("000000000001", f"image.{extension}"), extension, data))
+    return _store_checked_image(_ImageUpload(ImageReference("000000000001", f"image.{extension}"), extension, data))
 
 
-def _store_pasted_image(upload: _ImageUpload) -> Path:
+def _store_checked_image(upload: _ImageUpload) -> Path:
     _validate_image(upload)
     return _store_pasted_image(upload.data, upload.extension)
 

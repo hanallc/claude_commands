@@ -252,7 +252,7 @@ window.refreshChoice=snapshot=>{
   button.focus();button.click();finishPost(reply);await flush();await flush();
  };
  const cardUndo=recordDetails(row).querySelector(undo);
- await press(cardUndo,{status:503,reason:'Offline.'});
+ await press(cardUndo,{status:400,reason:'Offline.'});
  check(document.activeElement===cardUndo,'Restore card Undo.');
  const snapshot=listSnapshot();
  const next=new DOMParser().parseFromString(snapshot,'text/html');
@@ -261,7 +261,7 @@ window.refreshChoice=snapshot=>{
  incoming.querySelector('.wait-item').remove();
  row.querySelector('[data-wait-title]').click();await flush();
  const wide=row.querySelector('.wait-item '+undo);
- await press(wide,{status:503,reason:'Offline.'});
+ await press(wide,{status:400,reason:'Offline.'});
  check(document.activeElement===wide,'Restore row Undo.');
  const changed='This question changed. Your answer was not sent.';
  refreshMarkup=studioFixtureMarkup(next.documentElement);
@@ -379,7 +379,8 @@ window.refreshChoice=snapshot=>{
   let sent;
   window.fetch=(path,options)=>{
    if(options?.method!=='POST') return send(path,options);
-   check(path===form.action,'Wrong approval path.');
+   if(String(path).endsWith('/confirm')) return Promise.resolve(Response.json({}));
+   check(new URL(path,location.href).href===form.action,'Wrong approval path.');
    sent=send('/accounts',options);
    return sent;
   };

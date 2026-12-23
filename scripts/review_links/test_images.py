@@ -648,6 +648,7 @@ class ImagesTests(ImagesFixture):
   const previous = list();
   const form = previous.querySelector('form');
   form.elements.feedback.value = words;
+  form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
   form.requestSubmit(form.querySelector(`button[value="${action}"]`));
   for (let step = 0; step < 100 && list() === previous; step++) await wait(20);
   check(list() !== previous, action + ' refreshes the cards after the POST');
@@ -682,6 +683,7 @@ class ImagesTests(ImagesFixture):
  const submitFeedback = words => {
   const form = list().querySelector('form');
   form.elements.feedback.value = words;
+  form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
   form.requestSubmit(form.querySelector('button[value="feedback"]'));
  };
  submitFeedback('Retry after refresh fails.');
@@ -877,6 +879,7 @@ class ImagesTests(ImagesFixture):
   const status = form.querySelector('[data-image-status]');
   const group = () => document.querySelector('[data-image-groups] a[href="#' + card.id + '"]');
   form.elements.feedback.value = 'Too dark.';
+  form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
   const view = host.defaultView;
   check(view.innerWidth === 390 && view.matchMedia('(prefers-color-scheme: dark)').matches,
         'The browser uses the phone width and dark theme.');
@@ -991,7 +994,7 @@ class ImagesTests(ImagesFixture):
    posts++;
    if(posts>1){
     if(request!==new Headers(options.headers).get('X-Undo-Request')) failures.push('The retry changed the request ID.');
-    return Response.json({reason:'Missing'},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+    return Response.json({reason:'Missing',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
    }
    request=new Headers(options.headers).get('X-Undo-Request');
    options.signal.throwIfAborted();
@@ -1059,7 +1062,7 @@ class ImagesTests(ImagesFixture):
   if(String(path).startsWith('/send-hold/')){
    if(++results===2){
     check(!cardVisible() && document.querySelector('[value=approved]').disabled,'Keep the card hidden until the result arrives.');
-    return Response.json({reason:'Returned'},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+    return Response.json({reason:'Returned',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
    }
    const {signal}=options;
    signal.throwIfAborted();
@@ -1069,7 +1072,7 @@ class ImagesTests(ImagesFixture):
    posts++;
    if(posts===2){
     check(new Headers(options.headers).get('X-Undo-Request')===request,'A missing hold keeps its request ID.');
-    return Response.json({reason:'Returned'},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
+    return Response.json({reason:'Returned',keep_seconds:2592000},{status:404,headers:{'X-Send-Hold-Outcome':'missing'}});
    }
    request=new Headers(options.headers).get('X-Undo-Request');
    return Response.json({hold:'a'.repeat(24),seconds:30},{status:202,headers:{'X-Send-Hold':'held'}});
@@ -1082,6 +1085,7 @@ class ImagesTests(ImagesFixture):
   const first=list(),card=first.querySelector('article'),form=card.querySelector('form');
   first.dataset.requestTimeoutSeconds='0.05';
   form.elements.feedback.value='Keep my words.';
+  form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
   const approval=form.querySelector('[value="approved"]');
   approval.click();
   const end=performance.now()+8000;
@@ -1228,10 +1232,10 @@ class ImagesTests(ImagesFixture):
             + '<button data-send-receiver="shot-owner" aria-label="Approved, shot-owner"'
             + ' type="submit" name="action" value="approved">Approved</button>'
             + '<button data-send-receiver="shot-owner" aria-label="Send Feedback, shot-owner"'
-            + ' type="submit" name="action" value="feedback">Send Feedback</button>'
+            + ' type="submit" name="action" value="feedback" disabled>Send Feedback</button>'
             + '</div></div><div class="review-action-group"><span>The item returns to you</span><div>'
             + '<button data-send-receiver="shot-owner" aria-label="Ask question, shot-owner"'
-            + ' type="submit" name="action" value="question">Ask question</button></div></div></div>'
+            + ' type="submit" name="action" value="question" disabled>Ask question</button></div></div></div>'
             + '<span role="status" data-image-status hidden></span></form></article>'))
         with patch.dict(os.environ, {"USER_ZONE": "Europe/Berlin"}):
             self.assertIn(">Nov 15, 2026, 04:09<", images.card(record, "token", staff.snapshot(), 3))
@@ -1962,6 +1966,7 @@ window.fetch = async (url, options) => {
  const words = 'Keep the width.\nUse a darker border.';
  try {
    form().elements.feedback.value = words;
+   form().elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
    form().querySelector('[value=feedback]').click();
    await until('The first send starts.', () => release);
    check(!form()?.getClientRects().length, 'The card leaves at the press, before the send is confirmed.');
@@ -2182,7 +2187,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  window.fetch = (url, options) => {
    if (url !== location.pathname) return realFetch(url, options);
    if (options?.method !== 'POST') return Promise.resolve(new Response(FRESH));
-   return new Promise(resolve => posts.push({body: options.body, resolve}));
+   return new Promise(resolve => posts.push({body: new URLSearchParams(options.body), resolve}));
  };
  submit(first.querySelector('button[value=feedback]'));
  check([...first.querySelectorAll('button')].every(button => button.disabled), 'The picture controls are disabled.');
@@ -2228,6 +2233,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  };
  for (const [action, id] of Object.entries(IDS)) {
    form(id).elements.feedback.value = 'Keep the title.';
+   form(id).elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
    const button = form(id).querySelector('button[value=' + action + ']');
    button.form.dispatchEvent(new SubmitEvent('submit', {bubbles:true, cancelable:true, submitter:button}));
    check(!shown(id), 'The ' + action + ' card leaves at the press.');
@@ -3078,10 +3084,9 @@ async (find, whenPageShows, check) => {
  const count = () => document.querySelector('.group-count')?.textContent;
  const form = card().querySelector('form');
  check(count() === '2', 'The owner count includes both images.');
- form.requestSubmit(ask());
- check(form.querySelector('[data-image-status]').textContent === 'Enter a question first.',
-       'An empty question gives its reason.');
+ check(ask().disabled, 'An empty question cannot be sent.');
  form.elements.feedback.value = 'Which check passed?';
+ form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  form.requestSubmit(ask());
  check(form.isConnected, 'The card stays until the request saves.');
  await whenPageShows('the card removed', () => !card());
@@ -3097,10 +3102,11 @@ async (find, whenPageShows, check) => {
  check(!question.includes('waiting for an answer'), 'The returned card clears the waiting line.');
  check(card().querySelector('img') !== null, 'The image returns with the answer.');
  check(!card().querySelector('[data-question] [role="status"]'), 'The answer has no delivery notice.');
- const actions = [...card().querySelectorAll('button[name="action"]:enabled')].map(button => button.value);
+ const actions = [...card().querySelectorAll('button[name="action"]')].map(button => button.value);
  check(actions.join() === 'approved,feedback,question', 'All three answer buttons return.');
  check(count() === '2', 'The owner count includes the returned card.');
  card().querySelector('form').elements.feedback.value = 'Which check failed?';
+ card().querySelector('form').elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  card().querySelector('form').requestSubmit(ask());
  await whenPageShows('the card removed again', () => !card());
  check((await postFixture('/fixture-failure')).ok, 'The fixture records the delivery failure.');
@@ -3110,6 +3116,7 @@ async (find, whenPageShows, check) => {
  check(card().querySelector('[data-question="Q2"] [role="status"]').textContent ===
        'Question not delivered.', 'The card shows the delivery failure.');
  card().querySelector('form').elements.feedback.value = 'Which check failed?';
+ card().querySelector('form').elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  card().querySelector('form').requestSubmit(ask());
  await whenPageShows('the card removed after resend', () => !card());
  check((await postFixture('/fixture-resend')).ok, 'The fixture records the successful resend.');
@@ -3187,11 +3194,9 @@ async (find, whenPageShows, check) => {
  const first = form();
  const submit = () => form().requestSubmit(form().querySelector('button[value="question"]'));
  first.elements.feedback.value = 'Which check failed?';
+ first.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  submit();
- await whenPageShows('the reply', () => form()?.dataset.questionRound && form() !== first);
- check(form().elements.feedback.value === 'Which check failed?', 'Keep the draft.');
- submit();
- await whenPageShows('the retry', () => !form());
+ await whenPageShows('the removed card', () => !form());
 }'''
         keeper, _, item = self.list_item()
         picture = images.register(self.shot, 'Question fixture', self.owner_id(), 'Phase console-images', list_item=item.id)
@@ -3203,8 +3208,7 @@ async (find, whenPageShows, check) => {
         with patch.object(self, "register", return_value=picture):
             requests = self.run_question_browser(self.question_probe(probe), after_save=reply)
         self.assertEqual(len(requests), 2)
-        self.assertNotEqual(requests[0]["feedback_round"], requests[1]["feedback_round"])
-        self.assertEqual(requests[0]["question_request"], requests[1]["question_request"])
+        self.assertEqual(requests[0], requests[1])
         self.assertEqual(len(list_records.load(keeper.id, item.id).questions), 1)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
@@ -3213,6 +3217,7 @@ async (find, whenPageShows, check) => {
 async (find, whenPageShows, check) => {
  const form = find('Question fixture').querySelector('form');
  form.elements.feedback.value = 'Was the gate checked?';
+ form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  form.requestSubmit(form.querySelector('button[value="question"]'));
  await whenPageShows('the card removed', () => !find('Question fixture'));
  check(form.querySelector('[data-image-status]').textContent === '', 'The form had no error.');
@@ -3220,7 +3225,8 @@ async (find, whenPageShows, check) => {
 }'''
         requests = self.run_question_browser(self.question_probe(probe), response_body=b'{"state":')
         self.assertEqual([(request['action'], request['feedback']) for request in requests],
-                         [(['question'], ['Was the gate checked?'])])
+                         [(['question'], ['Was the gate checked?'])] * 2)
+        self.assertEqual(requests[0], requests[1])
         self.assertEqual(len(self.sent), 1)
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser questions')
@@ -3232,6 +3238,7 @@ async (find, whenPageShows, check, controlRefresh) => {
  const other = find('Feedback fixture');
  const question = find('Question fixture').querySelector('form');
  question.elements.feedback.value = 'Is this ready?';
+ question.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  question.requestSubmit(question.querySelector('button[value="question"]'));
  await whenPageShows('the refreshed list without the asked card', () => !other.isConnected && !find('Question fixture'));
  const draft = () => find('Feedback fixture').querySelector('textarea');
@@ -3271,6 +3278,7 @@ async (find, whenPageShows, check) => {
  const form = card().querySelector('form');
  const button = form.querySelector('button[value="question"]');
  form.elements.feedback.value = 'Is this ready?';
+ form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  const body = new URLSearchParams(new FormData(form, button));
  form.requestSubmit(button);
  await whenPageShows('the card removed', () => !card());
@@ -3296,6 +3304,7 @@ async (find, whenPageShows, check, controlRefresh) => {
  const form = card().querySelector('form');
  const status = () => document.querySelector('[data-page-status]').dataset.state;
  form.elements.feedback.value = 'Is this ready?';
+ form.elements.feedback.dispatchEvent(new Event('input', {bubbles: true}));
  form.requestSubmit(form.querySelector('button[value="question"]'));
  await whenPageShows('the first refresh error', () => status() === 'Failed');
  check(!card(), 'The refresh failure does not return a saved card.');
@@ -3500,14 +3509,17 @@ async (find, whenPageShows, check) => {
                     result = images.submit(root, payload, delivery_status)
                     if isinstance(result, change_page.MessageDelivery):
                         delivery = result
-                        body = response_body
                         is_first_delivery = len(requests) == 1
+                        if is_first_delivery:
+                            body = response_body
                         if is_first_delivery and after_save is not None:
                             after_save()
                             self.send_error(503, "Lost the save result.")
                             return
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
+                # The page reads the complete reply before the delivery ends.
+                self.send_header('Content-Length', str(len(body)))
                 self.end_headers()
                 try:
                     _ = self.wfile.write(body)
@@ -4676,7 +4688,9 @@ async function pasteImage(id, png, scenario) {
             finally:
                 finish.set()
             for hold in (first_hold, second_hold):
-                self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+                # The page confirms a result that it read, and the server then answers without that result.
+                status, _, reply = self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                self.assertTrue(status == 200 or json.loads(reply) == {"hold_state": "confirmed"}, reply)
 
         self.assertEqual(run("refreshImages()"), [])
         self.assertTrue(run(f"imageCard({json.dumps(first)}) === null"))
@@ -4709,7 +4723,7 @@ async function pasteImage(id, png, scenario) {
                 wait_for_delivery(picture_id)
                 feedback, picture = self.sent[before:]
                 self.assertEqual(feedback[:2], self.sent[0][:2])
-                self.assertEqual(picture[:2], feedback[:2])
+                self.assertEqual(picture[:2], (feedback[0], change_page.SENDER))
                 prefix = "Feedback: Image:" if scenario == "refresh" else "Feedback: Check the picture."
                 self.assertEqual(feedback[2].splitlines()[1], prefix)
                 self.assertEqual(picture[2].splitlines(), [picture_id, f"Picture 1 (feedback.png) {saved['path']}"])
@@ -4759,7 +4773,10 @@ async function pasteImage(id, png, scenario) {
   return response;
  };
  const button=document.querySelector('button[value="ACTION"]');
- if(button.form.elements.feedback) button.form.elements.feedback.value='Keep the title.';
+ if(button.form.elements.feedback){
+  button.form.elements.feedback.value='Keep the title.';
+  button.form.elements.feedback.dispatchEvent(new Event('input',{bubbles:true}));
+ }
  button.click();
  const {hold}=await held.promise;
  if(!BLOCK_REPLY) await new Promise(resolve=>requestAnimationFrame(resolve));
@@ -4822,11 +4839,12 @@ async function pasteImage(id, png, scenario) {
         wait_for_delivery = self.watch_deliveries(identity)
         hold = run(r"""(async()=>{
  const request=fetch, held=Promise.withResolvers();
+ let lose=LOSE_REPLY;
  window.fetch=async (...args)=>{
   const response=await request(...args);
   if(response.headers.get('X-Send-Hold')==='held'){
    held.resolve(await response.clone().json());
-   if(LOSE_REPLY) throw new TypeError('Failed to fetch');
+   if(lose){lose=false; throw new TypeError('Failed to fetch');}
   }
   return response;
  };
@@ -5163,7 +5181,7 @@ async function pasteImage(id, png, scenario) {
         self.assertEqual(cast(dict[str, object], result["result"]).get("value"),
                          ["Keep the title.", [[f"image-draft-{identity}", identity]],
                           [None, None, "Keep the border.", ""],
-                          ["Enter feedback first.", False, "Enter a question first.", False]])
+                          ["", False, "", False]])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_linked_sequence_keeps_one_set_of_controls_when_it_restores_a_retry_draft(self) -> None:

@@ -4321,20 +4321,16 @@ const until=async(test,message)=>{
                 'expression': r"""
 (async()=>{
  const originalFetch=window.fetch;
- let reply;
- window.fetch=async(url,options)=>{
-  const response=await originalFetch(url,options);
-  if(url===location.pathname && options?.method==='POST')
-   reply=[response.status,await response.clone().json()];
-  return response;
- };
+ // The page reloads after the item has the words, so the reply ends the probe.
  const settled=new Promise(resolve=>{
-  const observer=new MutationObserver(()=>{
-   if(selectedForm.dataset.sending || !reply) return;
-   observer.disconnect();
-   resolve([...reply,selectedForm.elements.feedback.value,selectedForm.isConnected]);
-  });
-  observer.observe(selectedForm,{attributes:true,attributeFilter:['data-sending']});
+  window.fetch=async(url,options)=>{
+   const response=await originalFetch(url,options);
+   if(url===location.pathname && options?.method==='POST'){
+    resolve([response.status,await response.clone().json()]);
+    return new Promise(()=>{});
+   }
+   return response;
+  };
  });
  selectedForm.querySelector('button[value="answer"]').click();
  return await settled;
@@ -4342,12 +4338,11 @@ const until=async(test,message)=>{
 """}, browser.session)
             self.assertNotIn('exceptionDetails', result, result)
             value = cast(dict[str, object], result['result']).get('value')
-            status, reply, draft, connected = cast(tuple[int, dict[str, object], str, bool], value)
+            status, reply = cast(tuple[int, dict[str, object]], value)
             self.assertEqual(status, 200)
             self.assertIs(reply['applied'], False)
             self.assertIs(reply['kept'], True)
-            self.assertEqual(draft, words)
-            self.assertTrue(connected)
+            self.assertIs(reply['words_saved'], True)
             self.assertEqual((current.path.read_bytes(), archive.read_bytes()), before)
             sent.assert_called_once()
             self.assertEqual(sent.call_args.args[0], list_records.load(keeper, identity).producer)
