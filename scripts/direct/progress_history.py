@@ -7548,10 +7548,10 @@ def _wait_file_version(path: Path) -> tuple[int, int, int] | None:
 def _finish_external_wait(args: argparse.Namespace) -> None:
     if os.environ.get(PROBE_ENV) == "1":
         return
-    finish_external_wait(pass_recorder.arg_string(args, "wait_id"))
+    _ = finish_external_wait(pass_recorder.arg_string(args, "wait_id"))
 
 
-def finish_external_wait(wait_id: str) -> None:
+def finish_external_wait(wait_id: str) -> str:
     path = _external_wait_file()
     version = _wait_file_version(path)
     wait = _waits_by_id(_external_wait_events()).get(wait_id)
@@ -7568,6 +7568,7 @@ def finish_external_wait(wait_id: str) -> None:
                 raise SystemExit("Cannot finish a wait before its start")
             _check_external_wait_run(wait)
             _end_wait({"history_file": str(path)}, wait, now, unclosed=False)
+    return wait_id
 
 
 def _showrunner_supplier(state: dict[str, object]) -> NamedSupplier | NoNamedSupplier:

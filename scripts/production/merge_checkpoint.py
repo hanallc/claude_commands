@@ -2787,23 +2787,24 @@ def notify_style(checkout: Path, branch: str, tip: str) -> bool:
         return False
 
 
-def _record_wait(action: Callable[[], str | None], fallback: str) -> str:
+def _record_wait(action: Callable[[], str], fallback: str) -> str:
     # Staff and configuration readers can write warnings to stderr.
     errors = StringIO()
     try:
         with redirect_stderr(errors):
             result = action()
-        if result is None or result:
-            return result or ""
+        if result:
+            return result
     except SystemExit as error:
         if error.code is not None and not isinstance(error.code, int):
             print(error.code, file=errors)
-    except (OSError, recorder_snapshot.OldRecorderState) as error:
+    except recorder_snapshot.OldRecorderState as error:
         print(error, file=errors)
     except Exception as error:
         import traceback
-        traceback.print_exception(error, file=errors)
-    checkpoint_gate.report("wait", "NotRecorded", errors.getvalue().strip() or fallback)
+        traceback.print_exception(error, file=errors, chain=False)
+    message = errors.getvalue().encode("utf-8", "backslashreplace").decode("utf-8")
+    checkpoint_gate.report("wait", "NotRecorded", message.strip() or fallback)
     return ""
 
 
