@@ -7726,7 +7726,7 @@ class ReviewLinksServer(ThreadingHTTPServer):
         for note in notes:
             try:
                 self.send_unapplied(note)
-            except (OSError, ValueError, KeyError) as error:
+            except (OSError, ValueError, KeyError, RuntimeError) as error:
                 print(f"review-links pending feedback {note.hold}: {error}", file=sys.stderr)
                 with self._item_delivery_lock:
                     self._unapplied_retries.add(note)
