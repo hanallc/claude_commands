@@ -1089,7 +1089,7 @@ def worker_pass_runs(row: staff.StaffRow, primary: Path, record: staff.StaffSnap
 def worker_run(member: staff.StaffRow, *,
                record: staff.StaffSnapshot | unit_runs.RunStaffAtUse = unit_runs.RunStaffAtUse.LOCAL,
                read: Callable[[Path], dict[str, object]] | None = None,
-               scanned: dict[str, list[str]] | None = None) -> Path:
+               scanned: dict[str, list[str]] | None = None, quiet: bool = False) -> Path:
     """Find dispatches by fixed worker id within the current parent's runs."""
     record = staff.local_snapshot() if isinstance(record, unit_runs.RunStaffAtUse) else record
     current = record.by_id(member.id)
@@ -1101,9 +1101,10 @@ def worker_run(member: staff.StaffRow, *,
         return unit_runs.staff_run_folder(member.id)
     if scanned is None:
         scanned = parent_run_index(record)
+    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned,
+                          read=read or unit_runs.read_run_fields, quiet=quiet)
     if read is None:
         read = cache(run_state)
-    held = unit_runs.held(str(parent.current_session), record=record, scanned=scanned)
     runs = _parent_runs(parent, held, read=read)
     if base_kind(member.kind) != "worker":
         return runs.default_run
@@ -1182,10 +1183,11 @@ def worker_passes(run: Path, record: staff.StaffSnapshot, *,
 
 
 def worker_pass(row: staff.StaffRow, run: Path, *,
-                record: staff.StaffSnapshot | None = None) -> dict[str, object]:
+                record: staff.StaffSnapshot | None = None,
+                read: Callable[[Path], dict[str, object]] = run_state) -> dict[str, object]:
     """Select the fixed participant after checking its current staff parent."""
     record = staff.local_snapshot() if record is None else record
-    return _pass_in(row, _run_state(run), record)
+    return _pass_in(row, _run_state(run, read), record)
 
 
 def _pass_in(row: staff.StaffRow, fields: dict[str, object], record: staff.StaffSnapshot) -> dict[str, object]:
@@ -2523,6 +2525,12 @@ def first_turn_session(client: herdr.Herdr, pane: str, terminal: str) -> str:
     settings = conf.read("direct")
     deadline = time.monotonic() + settings.number("worker_first_turn_seconds")
     with operation_deadline.within(deadline):
+        ready = client.wait_for_prompt_input(pane, int(operation_deadline.remaining() * 1000), codex=True)
+        if isinstance(ready, herdr.PromptInputTimedOut):
+            screen = ready.screen if isinstance(ready.screen, str) else "Herdr could not read the screen."
+            command = shlex.join(client.argv("pane", "list"))
+            raise herdr_types.HerdrFailure(
+                f"The Codex start screen has no empty input line. Run `{command}` to see the open panes.\n{screen}")
         client.prompt_terminal(pane, terminal, settings.text("worker_first_turn_text"))
         return wait_first_turn(client, pane, deadline)
 
@@ -2546,8 +2554,8 @@ def wait_first_turn(client: herdr.Herdr, pane: str, deadline: float, *, session:
     raise herdr_types.HerdrFailure(failure)
 
 
-def _codex_start_session(client: herdr.Herdr, pane: str, *,
-                         pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
+def codex_start_session(client: herdr.Herdr, pane: str, *,
+                        pane_row: Mapping[str, object] | pane_reader.PaneNotRead = pane_reader.PANE_NOT_READ) -> str:
     row = client.pane_row(pane) if isinstance(pane_row, pane_reader.PaneNotRead) else pane_row
     if isinstance(row, pane_reader.NoPane):
         raise herdr_types.HerdrFailure("Codex pane is missing")
@@ -2678,7 +2686,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
                         return AdmissionRefused(str(error))
                 recorder_lock.close()
                 try:
-                    native = (_codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
+                    native = (codex_start_session(client, identity, pane_row=pane) if policy.settings.kind == "codex" else
                               client.native_session(identity, policy.settings.kind, pane_reader.PROGRAM_TIMEOUT_SECONDS, pane_row=pane))
                     if policy.settings.kind == "codex":
                         entry = client.codex_launch(identity)
@@ -2917,7 +2925,7 @@ def _start_locked(owner: staff.StaffRow, name: WorkerName, role: WorkerRole, pol
         if not identity and policy.settings.kind == "codex":
             if isinstance(outcome, herdr.PromptNotSubmitted) and deferred_opening is None:
                 raise herdr_types.HerdrFailure(outcome.reason)
-            native = _codex_start_session(client, launched.pane)
+            native = codex_start_session(client, launched.pane)
             command = member_launch.codex_command(arguments, environment=prepared.env)
             entry = pane_launch.launch(launched.pane, native, str(prepared.directory),
                 command.environment, command.argv, kind="codex")

@@ -16,7 +16,6 @@ from scripts.production import duty_alert
 
 
 RECIPIENT_KEY = "simplify_report_recipient"
-SEND_SCRIPT = Path(__file__).resolve().parents[1] / "message" / "send.py"
 
 
 class ReportArguments(TypedDict):
@@ -67,7 +66,7 @@ def read_text(path: Path) -> str:
 
 
 def send_message(recipient: str, sender: str, message: str) -> None:
-    result = run(session_send.send_argv(f"--to={recipient}", f"--from={sender}", urgent=False, send_script=SEND_SCRIPT),
+    result = run(session_send.send_argv(f"--to={recipient}", f"--from={sender}", urgent=False),
                  input=message, encoding="utf-8", stdout=PIPE, stderr=DEVNULL, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.UnconfirmedSendOutcome):

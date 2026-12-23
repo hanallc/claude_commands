@@ -996,6 +996,13 @@ def _check_launch(args: argparse.Namespace) -> None:
         event.update(launch_check=launch_check, pass_kind=arg_string(args, "pass_kind"),
                      lens="ux", prompt_file=optional_arg(args, "prompt_file"))
         append_event(state, event)
+    if getattr(args, "print_run_owner", False):
+        try:
+            owner = unit_runs.run_owner(state, staff.local_snapshot())
+        except OSError as error:
+            raise SystemExit(f"Unable to read the review run owner: {error}") from error
+        if isinstance(owner, staff.StaffRow):
+            print(owner.name)
 
 
 @dataclass(frozen=True)
@@ -1268,7 +1275,7 @@ def start_pass(args: argparse.Namespace,
         if not state.get(unit_runs.OWNER_FIELD):
             state[unit_runs.OWNER_FIELD] = worker.parent.id
             inferred_owner = True
-    launcher_command = _launcher_arguments(optional_arg(args, "launcher_command"))
+    launcher_command = string_list(getattr(args, "launcher_arg", ())) or _launcher_arguments(optional_arg(args, "launcher_command"))
     if isinstance(selection, DispatchSelection):
         validate_dispatch_selection(state, selection, team_slot, optional_arg(args, "phase_id"))
     # Name the phase when more than one phase is open.
@@ -1380,10 +1387,11 @@ def start_pass(args: argparse.Namespace,
     return instance_id
 
 
-def _start_pass_command(args: argparse.Namespace) -> None:
+def _start_pass_command(args: argparse.Namespace) -> str:
     instance_id = start_pass(args)
     if getattr(args, "print_pass_id", False):
         print(instance_id)
+    return instance_id
 
 
 def _launcher_arguments(text: str) -> list[str]:
@@ -1627,12 +1635,15 @@ def _build_parser() -> argparse.ArgumentParser:
     _ = check_launch.add_argument("--prompt-file", default="")
     _ = check_launch.add_argument("--fix-cause", default="")
     _ = check_launch.add_argument("--lens", default="")
+    _ = check_launch.add_argument("--print-run-owner", action="store_true")
     check_launch.set_defaults(handler=_check_launch)
 
     start_pass_parser = subparsers.add_parser("start-pass")
     _ = start_pass_parser.add_argument("--session-dir", required=True)
     _ = start_pass_parser.add_argument("--pass-kind", choices=staff.WORKER_ROLES, required=True)
-    _ = start_pass_parser.add_argument("--launcher-command", default="", help="JSON list of launcher arguments for recovery")
+    launcher = start_pass_parser.add_mutually_exclusive_group()
+    _ = launcher.add_argument("--launcher-command", default="", help="JSON list of launcher arguments for recovery")
+    _ = launcher.add_argument("--launcher-arg", action="append", help="Repeat for each launcher argument in order")
     _ = start_pass_parser.add_argument("--launcher-pid", type=int, default=os.getppid())
     _ = start_pass_parser.add_argument("--fix-pass", type=int, default=0)
     _ = start_pass_parser.add_argument("--activity", required=True)
@@ -1720,6 +1731,26 @@ def require_ordinary_review_run(session_dir: Path) -> None:
             raise ValueError(f"{owner.name}: enrolled showrunners must use the assigned review launcher")
 
 
+def record_pass_step(run: Path, instance: str) -> None:
+    """Use the saved pass on the first launch and on a retry."""
+    try:
+        state = recorder_state.read_state(state_path(run))
+        passed = next((p for p in pass_slots(state).values() if p.get("instance_id") == instance), None)
+        if passed is None:
+            return
+        phases = recorder_state.open_phases(state)
+        phase_instance = pass_phase_instance(passed)
+        phase = next((p for p in phases if p["instance_id"] == phase_instance), None)
+        if phase is None:
+            return
+        worker = passed.get("worker_name") or passed.get("team_slot") or passed["kind"]
+        started = cast(Callable[[Path, list[dict[str, object]], dict[str, object], str, str, float, str], None],
+                       import_module("scripts.direct.item_steps").pass_started)
+        started(run, phases, phase, instance, str(passed["kind"]), number(passed["started_at"]), str(worker))
+    except Exception as error:
+        print(f"pass_record: {instance}: {' '.join(str(error).splitlines())}", file=sys.stderr)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = _build_parser().parse_args(argv)
     handler = cast(Callable[[argparse.Namespace], object], args.handler)
@@ -1736,6 +1767,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused) as error:
         raise SystemExit(str(error)) from error
 
+    if handler is _start_pass_command and isinstance(result, str):
+        record_pass_step(session_dir, result)
     if isinstance(result, CanceledWorkerPass):
         close = cast(Callable[[Path, staff.StaffId, str], None],
                      import_module("scripts.herdr.worker_panes").close_canceled_worker)

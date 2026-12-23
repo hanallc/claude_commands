@@ -37,7 +37,9 @@ Loop/verbose only:
    Order. Refuse the checkpoint if an earlier `done` phase still has a Work Order.
    Repair its shrink before the checkpoint.
 3. Formatting is covered by <PhaseChecks/>; do not rerun it here.
-4. Mark the phase `status: done`.
+4. For a sequenced plan, omit `status: done`. The List keeps the item state.
+   The checkpoint, `finish-phase` and the next start do not wait for delivery.
+   For a phased plan, mark the phase `status: done`.
 5. First record a first touch no hook recorded. When the state is still
    `EnrolledAwaitingFirstTouch`, this checks every path of this phase changed
    since `${PHASE_DIR}/phase_baseline` and writes `Active` from the clear
@@ -93,8 +95,11 @@ Loop/verbose only:
    says drift requires a live session mapping, active coordination-run marker,
    or `CARGO_BERTH_RUN`. Exit `6` has already spent the engine's single
    ten-second deadline: invoke no retry.
-6. Stage the phase, its plan doc, and `${NEXT_ITEMS_PATH}` when
-   approved and changed. Every code checkpoint uses this message:
+6. Stage the phase changes. For a plan inside the repository, stage the plan and any approved changes to `${NEXT_ITEMS_PATH}`.
+   For an outside plan, edit it in place.
+   Do not stage the outside plan or its `-next.md` file (`${NEXT_ITEMS_PATH}`).
+   Skip the shrink commit for an outside plan.
+   Every code checkpoint uses this message:
 
    ```
    checkpoint(<plan-slug>): phase N — <title>
@@ -315,6 +320,7 @@ Loop/verbose only:
 </CheckpointCommit>
 
 <ShrinkCommit>
+Skip this commit for a plan outside the repository.
 Style units apply <StyleStandingLifetime/> in `docs/direct/style_unit.md` instead of shrink.
 
 Loop/verbose only, after <RunPhaseShrink/> passes its structural check. The

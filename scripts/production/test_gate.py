@@ -380,16 +380,13 @@ class GateFolderGuardTests(unittest.TestCase):
             longest = max(len(os.fsencode(address)) + 1 for address in expected)
             self.assertLess(longest, 104)
 
-    def test_only_legacy_move_and_guest_isolation_name_the_old_roots(self) -> None:
+    def test_only_gate_storage_and_guest_isolation_name_the_old_roots(self) -> None:
         memory, gate_key, root_reader = _OLD_MEMORY_ROOT, _OLD_GATE_KEY, _OLD_ROOT_READER
         checkout = Path(__file__).resolve().parents[2]
-        # List 542 tip B removes these lines.
-        move_worker = {
+        gate_storage = {
             ("config/build_folders.conf", f"{gate_key}={memory}"),
             ("scripts/lib/build_folders.py", f"def {root_reader}() -> Path:"),
             ("scripts/lib/build_folders.py", f'return Path(folder_publication.folder_settings().text("{gate_key}"))'),
-            ("scripts/disks/cleanup_old_folders.py",
-             f"gate = build_folders.{root_reader}() if mode is CleanupMode.MOVE_GATE_GIT else gate_protection_root()"),
             ("scripts/disks/cleanup_old_folders.py",
              f'text = conf.read_or_repository("build_folders").value("{gate_key}", str, default="")'),
         }
@@ -409,6 +406,8 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lib/test_container.py", f'_PRIVATE_TEMP_PATHS = ("/tmp", "/var/tmp", "{memory}")'),
             ("scripts/build_targets/mac_linux.py",
              f"'--proc', '/proc', '--bind', str(tmp), str(TEMP), '--tmpfs', '{memory}',"),
+            ("scripts/direct/closed_copy.py",
+             f'binds = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "{memory}", "--tmpfs", "/tmp",'),
             ("scripts/build_targets/test_mac_linux.py",
              f"'--proc', '/proc', '--bind', os.environ['TMPDIR'], '/tmp', '--tmpfs', '{memory}',"),
             ("scripts/build_targets/test_mac_linux.py",
@@ -424,8 +423,7 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/lib/removal_bwrap_test_support.py",
              f'LINUX_PRIVATE_PATHS = tuple(Path(name) for name in ("/home", "/tmp", "/build", "/session", "{memory}", "/var/tmp"))'),
         }
-        # List 542 tip B removes these lines.
-        move_fixtures = {
+        cleanup_fixtures = {
             ("scripts/disks/test_cleanup_old_folders.py",
              r'f"roots.build={self.build}\n' + gate_key
              + r'={self.gate}\n# range: 0.001..1\nlocks.probe_retry_seconds=0.005\n"'),
@@ -497,7 +495,7 @@ class GateFolderGuardTests(unittest.TestCase):
             ("scripts/worktree/test_worktrees.py",
              '+ f"' + gate_key + '={self.root / \'gate\'}\\n"'),
         }
-        allowed = (move_worker | guest_parent | guest_isolation | removal_isolation | move_fixtures
+        allowed = (gate_storage | guest_parent | guest_isolation | removal_isolation | cleanup_fixtures
                    | main_fixtures | memory_mentions | aws_box | chrome_mentions | fixed_folders
                    | word_migration | gate_publication)
         self.assertCountEqual(old_root_references(checkout), allowed)
@@ -830,6 +828,12 @@ class GateFolderGuardTests(unittest.TestCase):
 
 
 class GateModuleOwnerTests(unittest.TestCase):
+    def test_aws_trial_uses_the_absolute_worktree_for_the_owner(self) -> None:
+        caller = admission_records.QueueCaller("", "impl", "tools")
+        with mock.patch.object(admission_records, "request_owner", return_value=caller) as owner:
+            self.assertEqual(gate.aws_run_unit(Path(".")), "tools")
+        owner.assert_called_once_with(str(Path.cwd().resolve()))
+
     def test_a_module_with_no_owner_names_the_gate_module(self) -> None:
         for inherited, owner in (({}, {"CLAUDE_SESSION_NAME": gate.GATE_MODULE_OWNER}),
                                  ({"BUILDLOG_OWNER_STAFF_ID": "impl-id"}, {"BUILDLOG_OWNER_STAFF_ID": "impl-id"})):
@@ -957,6 +961,25 @@ class GateProcessTreeTests(unittest.TestCase):
                 self.assertEqual(len(walked[fixture.pid]), 5)
                 self.assertLessEqual(walked[fixture.pid], walked[os.getpid()])
                 self.assertGreater(gate.process_memory_mib({fixture.pid})[fixture.pid], 0)
+                pss = gate.process_pss_mib(fixture.pid)
+                self.assertGreater(pss, 0)
+                self.assertLessEqual(pss, gate.process_memory_mib({fixture.pid})[fixture.pid])
+
+    def test_pss_counts_shared_swap_and_falls_back_only_for_an_unreadable_process(self) -> None:
+        def rollup(path: Path) -> str:
+            if path.parent.name == "1":
+                return "Pss: 1024 kB\nPss_Anon: 512 kB\nSwap: 2048 kB\nSwapPss: 256 kB\n"
+            if path.parent.name == "2":
+                raise PermissionError
+            raise FileNotFoundError
+
+        with (mock.patch.object(gate, "process_tree", return_value={1: {1, 2, 3}}),
+              mock.patch.object(Path, "read_text", rollup),
+              mock.patch.object(gate, "resident_pages", return_value=1) as resident,
+              mock.patch.object(gate, "swapped_kib", return_value=512) as swapped):
+            self.assertEqual(gate.process_pss_mib(1), 1.75 + os.sysconf("SC_PAGE_SIZE") / (1 << 20))
+        resident.assert_called_once_with(2)
+        swapped.assert_called_once_with(2)
 
     def test_readiness_failure_stops_the_children_of_an_exited_fixture(self) -> None:
         command = """
@@ -1553,7 +1576,7 @@ class DirectGatePlacementTests(unittest.TestCase):
             _ = (source / "edit.txt").write_text("Changed since placement.\n")
             with (mock.patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True),
                   mock.patch.object(admission_client, "placement_status", return_value=self.placement_status(admitted)),
-                  mock.patch.object(treekey, "tree_key", wraps=treekey.tree_key) as key,
+                  mock.patch.object(treekey, "read_tree_key", wraps=treekey.read_tree_key) as key,
                   mock.patch.object(gate, "run_tests_only", return_value=0) as run,
                   redirect_stderr(io.StringIO()) as errors):
                 admitted.handoff(source)

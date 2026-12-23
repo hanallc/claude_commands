@@ -249,13 +249,18 @@ When you have no text for nate, end the turn with `—` alone.
       Worker limits follow the holds registry and `quota_alert`.
   - **Hold or block a build target only on nate's explicit request; never reserve it with words.**
     This rule covers each `/build:hold` hold and each `/build:mac block`.
-    Put his quoted words, with the place and the time, in the reason.
+    Quote nate in the reason.
+    Only nate can order a clear of running work.
+    Give `--words '<quote>' --tab '<tab>' --time HH:MM` with each clear. Use the zone of `--zone`.
+    The command cannot prove that the words are real.
+    Release only your own holds. Ask a producer to end another agent's hold.
+    A producer must ask the other production's producer and supply the answer with `--words`.
     A go from nate for a Mac run means a normal queued run, not a Mac hold.
     Source: nate, in a producer session, 2026-11-23 about 12:14 PST: "yes a hold has
     to be explicitly requested by me - but i don't know how you are making
     that be invariant". This replaces the part of the 2026-10-18 rule that
     let a showrunner give the Mac to a unit with a hold.
-    On his request, run `/build:mac block <why> [hours N]` with his quoted
+    On his request, run `/build:mac block <why> hours N` with his quoted
     words in `<why>`, or direct the unit to run it.
     Tests skip a held Mac by themselves,
     `/build:status` shows the hold, and it ends at its expiry. Never tell
@@ -300,11 +305,17 @@ When you have no text for nate, end the turn with `—` alone.
 - **Designs and add-ons.**
   - Send design questions on a List item to its assigned producer when the producer is someone other than the List producer.
     Include design questions from Pending decisions and add-ons.
-  - Settle the other design choices and add-ons under `<DecisionEconomy/>`.
+  - Settle the other design choices, and the add-ons of an owner that did not move, under `<DecisionEconomy/>`.
     Tell the unit in one message and record the decision in **Log**.
-    For add-ons, give each number `current`, `next` or `drop`: build it in
+    For these add-ons, give each number `current`, `next` or `drop`: build it in
     this run, save it for later, or drop it. An add-on that fixes a wrong
     result is `current`.
+  - Do not settle an add-on of a moved owner. Nate answers its found-work question.
+    An owner has moved when `~/.local/state/unit-queue/<staff id>.list.json` exists. It then takes its work from the List.
+    Ask your own found-work question under “Found work” in `docs/direct_plan_format.md`.
+    Do not create the item or give the work before nate answers.
+    When an old add-on of a moved owner gets a late answer, send the answer to its director.
+    The director records it under the same section.
   - Style tools file one decision per rule and crate under one rule text.
     `/showrunner:proposals` lists decisions; `style_proposals.py sites` shows a
     decision's sites. Rule candidates are not proposals: `style_proposals.py
@@ -322,7 +333,6 @@ When you have no text for nate, end the turn with `—` alone.
 - **Open questions.** Add each new question to `open_for_user` (**Open-questions list** below).
   When nate writes, ask the first due question once in full, in the form above <Throughout/>; the List keeps the rest.
   While nate is away, the List carries the question; the turn ends with `—` alone.
-  The status line gives the count of `OUTSTANDING` items due now.
   Include steps that only the user can do.
   Count only this production's items. Child showrunners count their items (**Nested showrunners** above).
   Use the producer route in **Designs and add-ons** for design questions.
@@ -343,10 +353,8 @@ When you have no text for nate, end the turn with `—` alone.
   When the user's answer needs research before they can finish it, remove the
   item from `open_for_user` in that turn; it returns, in full, when the
   research reports (user, 2026-10-15).
-  The user sees the count at all times in the Claude Code status line's
-  `For you: …` row, under the quota row, with changes, efficiency and
-  proposals. Proposed plan-backlog lines count as proposals; accepted lines
-  do not count. Each kind is available through `/next`.
+  The user can check the console or use `/next` for questions, changes, efficiency items and proposals.
+  Proposed plan-backlog lines count as proposals. Accepted lines do not count.
   When the user asks for the next question, show only the current item
   (`/next question`).
   List the questions in full only when the user asks what they are: run
@@ -376,8 +384,7 @@ When you have no text for nate, end the turn with `—` alone.
   the command will not repeat the request. Report `none measured - requested`
   until it answers.
 - **No footer.** A reply carries no footer, no `Waiting on:` block and no
-  `For you: …` line. The user reads the counts in the status line (user,
-  2026-10-18: "i want footers gone for good").
+  `For you: …` line.
 - **Open-questions list.** When the user-facing open list changes, set
   `open_for_user` in `SHOWRUNNER_STATE` to the complete new list, starting
   from `OUTSTANDING`'s current items (`[]` clears it), and run `~/.claude/scripts/lib/py
@@ -538,7 +545,7 @@ Unit directors' messages and user input start turns. Use the table to handle eac
 | the user's words for a unit director | relay them (<Throughout/>) |
 | a unit waiting on another unit | <Dependencies/> |
 | a unit blocked on the showrunner | <LandingCall/> or answer it |
-| a unit director's design choice, Pending decision or add-ons | Use the producer route in <Throughout/> → Designs and add-ons. Settle the other choices and tell the unit. |
+| a unit director's design choice, Pending decision or add-ons | Follow <Throughout/> → Designs and add-ons. Tell the unit each choice that you settle. |
 | a unit director's decision only the user can settle | Use the producer route for design questions. File other decisions for the unit with `/showrunner:question`. Relay the answer to the unit that `answer` names. |
 | the user asks for a status | `/showrunner:units` |
 | the user asks which phase or task each unit is on | `/showrunner:units` |
@@ -1012,7 +1019,8 @@ Use `cargo-berth sequence` for merge order.
 5. **Two things still go to the user:** a wait that clears only by changing what
    ships, and an approval only the user can give in a unit director's own
    session (a permission prompt, an action that cannot be undone). A unit's
-   design choices and add-ons are yours (<Throughout/> → Designs and add-ons).
+   design choices are yours, and the add-ons of an owner that did not move
+   (<Throughout/> → Designs and add-ons).
 6. **A block on the user is still yours** (user, 2026-10-03, after a showrunner sat
    13 hours overnight on one refused command). The user may be asleep or away,
    and units must keep working without them. On the first status check that shows a
@@ -1262,8 +1270,12 @@ condition: wrap neither waits on it nor retires its worktree or branch.
   - Gates run side by side: review, live check, shots and design check run
     alongside the final lint and tests, with one repair round for all findings.
     A code change reruns lint and test before the checkpoint.
-  - New work goes to whichever unit can start it soonest, not to the owner's
-    queue, when its files can be fenced through berth.
+  - A moved owner takes its top ready item: the first row with `take` in
+    `the_list.py queue --owner <staff id>`. Do not give it other new work.
+    Items of different owners run side by side. A second ready item of one
+    owner starts beside the first when the two are independent.
+  - For an owner that did not move, new work goes to whichever unit can start
+    it soonest, not to the owner's queue, when its files can be fenced through berth.
   - A held checkpoint is fixed inside its own phase. Status reports name the oldest
     unmerged phase, with the others in `update`. If builds queue on the shared
     lock, run fewer at once, never none. User, 2026-10-06, replacing the

@@ -39,6 +39,7 @@ import time
 import unittest
 import urllib.request
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
+from contextvars import Context
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timedelta, timezone, tzinfo
 from functools import partial
@@ -54,7 +55,7 @@ from scripts.accounts.home_test_support import clear_notes_directory_cache, scra
 from scripts.accounts.move_test_support import write_claude_move_credentials
 from scripts.accounts import account_faults, accounts, next_moves, refusal_watch, refusals, role_map, session_state, status_note
 from scripts.accounts.nix_env_fake import FakeShellRefusal, fake_nix_loader, imports_with_nix_loader, installed_program
-from scripts.lib import atomic_file, conf, file_lock, process_start, session_folder, unit_runs
+from scripts.lib import atomic_file, conf, file_lock, folder_publication, process_start, session_folder, unit_runs
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import models_registry, peer_reach
@@ -312,6 +313,8 @@ class LaunchWarningTests(unittest.TestCase):
         "herdr agents:w16:p6BC: pane is starting",
         "herdr agents:w16:p6BC tab w16:t4: pane evidence is unknown: agent argv is unavailable; row placement retained",
         "anomaly: worker-1: pane evidence is incomplete; absence is unproved; correct the evidence and retry",
+        "session folder: publication name held",
+        "session folder: preparation failed",
     )
     account_notes = ("claude1: fixture account problem", "codex1: fixture account problem")
     start = datetime(2026, 11, 26, 23, 56, tzinfo=timezone.utc)
@@ -2228,7 +2231,7 @@ class AccountsTests(unittest.TestCase):
 
     def test_worker_model_uses_the_staff_pane_when_the_pane_list_has_no_session_id(self) -> None:
         self._check_worker_model(
-            screen="›\n\n  gpt-6.2-sol medium · fixture",
+            screen="›\n\n  gpt-6.2-sol medium | fixture",
             reported=False, expected=accounts.ObservedSessionModel("gpt-6.2-sol", "medium"))
 
     def test_worker_model_uses_launch_settings_when_the_narrow_pane_shows_the_draft(self) -> None:
@@ -2247,7 +2250,7 @@ class AccountsTests(unittest.TestCase):
         home = self.home / ".codex1"
         reader = accounts.SessionModelReader()
         arguments = ["codex", "--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="high"']
-        with (patch.object(reader, "_footer", side_effect=[("  gpt-6.2-sol high · fixture",), ()]),
+        with (patch.object(reader, "_footer", side_effect=[("  gpt-6.2-sol high | fixture",), ()]),
               patch.object(reader, "_worker_launch", return_value=accounts.WorkerModelLaunch(arguments, 42, "start"))):
             readings = (reader.worker(home, "footer-worker", "codex", staff_pane="fixture:footer"),
                         reader.worker(home, "launch-worker", "codex", staff_pane="fixture:launch"))
@@ -2266,6 +2269,42 @@ class AccountsTests(unittest.TestCase):
             flags=["--model", "gpt-6.2-sol", "-c", 'model_reasoning_effort="medium"'],
             changes=((1, "gpt-6.2-sol", "medium"), (2, "gpt-6.2-astra", "xhigh")))
 
+    def test_resumed_codex_model_before_the_first_session_report(self) -> None:
+        home = self.home / ".codex1"
+        pane = "w1:p1"
+        identity = "producer-session"
+        process = accounts.CodexRoleProcess(42, "idle", "fixture-start")
+        world = pane_move_fixture()
+        world.bind_process_root(self)
+        world.locations[pane] = {"pane_id": pane, "workspace_id": "w1", "terminal_id": "terminal"}
+        native = pane_reader.NativeAgentProcess(pane_reader.UnreportedResume(identity), process.started,
+            {"HERDR_PANE_ID": pane, "HERDR_SESSION": world.session})
+        world.processes[process.pid] = native
+        footer = "  gpt-6.2-sol medium | fixture"
+        unavailable = "  Status line unavailable"
+        cases = (
+            (identity, footer, accounts.ObservedSessionModel("gpt-6.2-sol", "medium")),
+            (identity, unavailable, accounts.ObservedSessionModel("gpt-6.2-astra", "xhigh")),
+            ("other-session", footer, accounts.SessionModelUnknown()),
+        )
+        for foreground, line, expected in cases:
+            pid = process.pid if foreground == identity else 43
+            world.processes[pid] = replace(native, identity=pane_reader.UnreportedResume(foreground))
+            world.foreground[pane] = (pid, "codex", ["codex", "resume", foreground, "--model", "gpt-6.2-astra",
+                                                     "-c", 'model_reasoning_effort="xhigh"'])
+            with (self.subTest(foreground=foreground, footer=line),
+                  patch.object(herdr, "Herdr", return_value=world),
+                  patch.object(pane_reader, "native_process", side_effect=world.native_process),
+                  patch.object(world, "run", return_value=f"›\n\n{line}")):
+                self.assertEqual(accounts.SessionModelReader().codex(home, identity, process=process), expected)
+
+    def _producer_pane(self, identity: str) -> PaneMoveFixture:
+        world = pane_move_fixture()
+        world.bind_process_root(self)
+        world.locations["w1:p1"] = {"pane_id": "w1:p1", "workspace_id": "w1", "agent_session": {"value": identity}}
+        _ = self.enterContext(patch.object(herdr, "Herdr", return_value=world))
+        return world
+
     def test_codex_producer_model_uses_upkeep_evidence_when_the_footer_is_cut(self) -> None:
         from scripts.lib import transcripts
 
@@ -2280,18 +2319,19 @@ class AccountsTests(unittest.TestCase):
         _ = path.write_text("".join(json.dumps({**row, "timestamp": started.isoformat()}) + "\n" for row in rows))
         recorder = accounts.WorkerModelRecorder(read_footers=True)
         upkeep = accounts.SessionModelReader(recorder)
-        footer = ("  long producer assignment | long folder…",)
+        world = self._producer_pane(identity)
         expected = accounts.ObservedSessionModel("gpt-6.2-sol", "high")
-        with (patch.object(upkeep, "_footer", return_value=footer),
+        with (patch.object(world, "run", return_value="›\n\n  long producer assignment | long folder…"),
               patch.object(accounts, "session_started_at", return_value=started)):
             self.assertEqual(upkeep.codex(home, identity, process=process), expected)
-        reader = accounts.SessionModelReader()
-        with (patch.object(reader, "_footer", return_value=footer),
-              patch.object(accounts, "_read_worker_models", return_value=recorder.models),
-              patch.object(transcripts, "open_transcript", side_effect=AssertionError("render read a rollout"))):
-            self.assertEqual(reader.codex(home, identity, process=process), expected)
-            changed = replace(process, started="replacement-start")
-            self.assertIsInstance(reader.codex(home, identity, process=changed), accounts.SessionModelUnknown)
+        for footer in ("long producer assignment | long folder…", "Status line unavailable"):
+            reader = accounts.SessionModelReader()
+            with (self.subTest(footer=footer), patch.object(world, "run", return_value=f"›\n\n  {footer}"),
+                  patch.object(accounts, "_read_worker_models", return_value=recorder.models),
+                  patch.object(transcripts, "open_transcript", side_effect=AssertionError("render read a rollout"))):
+                self.assertEqual(reader.codex(home, identity, process=process), expected)
+                changed = replace(process, started="replacement-start")
+                self.assertIsInstance(reader.codex(home, identity, process=changed), accounts.SessionModelUnknown)
 
     def test_codex_producer_model_rejects_unproved_rollouts(self) -> None:
         home = self.home / ".codex1"
@@ -2308,6 +2348,7 @@ class AccountsTests(unittest.TestCase):
             return "".join(json.dumps({**row, "timestamp": started.isoformat()}) + "\n" for row in rows)
 
         valid = rollout(identity)
+        world = self._producer_pane(identity)
         for case, contents in (("wrong header", rollout("other-session")), ("duplicate", valid),
                                ("incomplete record", valid + "{"), ("malformed record", valid + "{\n")):
             with self.subTest(case=case):
@@ -2317,7 +2358,7 @@ class AccountsTests(unittest.TestCase):
                 else:
                     duplicate.unlink(missing_ok=True)
                 reader = accounts.SessionModelReader(accounts.WorkerModelRecorder(read_footers=True))
-                with (patch.object(reader, "_footer", return_value=("long producer assignment…",)),
+                with (patch.object(world, "run", return_value="›\n\n  long producer assignment…"),
                       patch.object(accounts, "session_started_at", return_value=started)):
                     self.assertIsInstance(reader.codex(home, identity, process=process), accounts.SessionModelUnknown)
 
@@ -2327,10 +2368,11 @@ class AccountsTests(unittest.TestCase):
         process = accounts.CodexRoleProcess(42, "idle", "fixture-start")
         key = accounts.WorkerModelKey(str(home), identity, "codex", process.pid, process.started)
         saved = {key: accounts.ObservedSessionModel("gpt-6.2-sol", "high")}
-        for footer in ((), ("full assignment",), ("cut assignment…",)):
+        world = self._producer_pane(identity)
+        for footer in ("", "full assignment", "cut assignment…"):
             with self.subTest(footer=footer):
                 reader = accounts.SessionModelReader()
-                with (patch.object(reader, "_footer", return_value=footer),
+                with (patch.object(world, "run", return_value=f"›\n\n  {footer}"),
                       patch.object(accounts, "_read_worker_models", return_value=saved)):
                     self.assertIsInstance(reader.codex(home, identity, process=process), accounts.SessionModelUnknown)
 
@@ -3652,6 +3694,32 @@ class AccountsTests(unittest.TestCase):
                 self.assertEqual(child_environment["CLAUDE_CONFIG_DIR"], str(accounts.account_dir("claude3")))
                 self.assertEqual(child_environment["PRESERVED_MARKER"], "keep")
                 launch.assert_called_once()
+
+    def test_claude_records_a_missing_folder_without_private_details(self) -> None:
+        self.login_directory("claude2", "main@example.invalid", default=True)
+        root = self.root / "session"
+        warning = self.home / ".local/state/accounts/launch_warnings.json"
+        for name in (session_folder.HOLDS, session_folder.INDEX, session_folder.LOCK, Path.cwd().name):
+            names = folder_publication.path_change_names((root / name,))
+            self.assertTrue(names)
+            with (self.subTest(name=name), folder_publication.hold_publication_names(names),
+                  patch.object(session_folder, "_lock_wait_seconds", return_value=0),
+                  patch.object(os, "execvpe") as launch):
+                # The cleanup and the start have separate publication holds.
+                self.assertEqual(Context().run(self.run_cli, "exec", "claude2"), (0, "", ""))
+                environment = cast(dict[str, str], launch.call_args.args[2])
+                self.assertNotIn("CLAUDE_SESSION_FOLDER", environment)
+        (root / session_folder.LOCK).mkdir()
+        with patch.object(os, "execvpe"):
+            code, _, error = self.run_cli("exec", "claude2")
+            self.assertEqual(code, 0)
+            self.assertIn("session folder:", error)
+        text = warning.read_text()
+        self.assertNotIn(str(root), text)
+        self.assertNotIn("main@example.invalid", text)
+        warnings = cast(dict[str, dict[str, object]], json.loads(text)["warnings"])
+        self.assertEqual(warnings["SESSION_FOLDER_HELD"]["read_count"], 4)
+        self.assertEqual(warnings["SESSION_FOLDER_ERROR"]["reason"], "EISDIR")
 
     def test_exec_reports_an_unavailable_claude_executable_with_exit_two(self) -> None:
         self.login_directory("claude2", "main@example.invalid", default=True)
@@ -10925,18 +10993,6 @@ class PaneWorkerMoveTests(unittest.TestCase):
         from scripts.herdr import pane_launch
         from scripts.production import worker_admission
 
-        from collections.abc import Sequence
-        from scripts.herdr import foreground_test_support
-
-        # Concurrent pane reads must see a complete command line for each fixture process.
-        def write_process(root: Path, pid: int, argv: Sequence[str], *, parent: int = 1) -> None:
-            process = root / str(pid)
-            process.mkdir(parents=True, exist_ok=True)
-            if not (process / "stat").exists():
-                atomic_file.write_text_atomic(process / "stat", f"{pid} (fixture) S {parent} " + "0 " * 17 + "1\n")
-            atomic_file.write_bytes_atomic(process / "cmdline", b"\0".join(map(os.fsencode, argv)) + b"\0")
-
-        _ = self.enterContext(patch.object(foreground_test_support, "write_argv", side_effect=write_process))
         for index, (model, effort) in enumerate((("", ""), ("opus", "xhigh")), start=1):
             with self.subTest(model=model):
                 row = self.worker("implementer" if index == 1 else "reviewer", live=False)

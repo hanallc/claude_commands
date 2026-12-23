@@ -1108,6 +1108,7 @@ class SendTests(SendFixture):
                   mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
                   mock.patch.object(models_registry, "claude_model", return_value="fixture"),
                   mock.patch.object(session_folder, "configured_root", return_value=self.root),
+                  mock.patch.object(session_folder, "_lock_wait_seconds", return_value=0),
                   mock.patch.object(session_folder, "hold_folder_publication", side_effect=held) as publication,
                   mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
                   mock.patch.object(send, "run", return_value=(0, events, ""))):
@@ -3721,6 +3722,40 @@ class SendTests(SendFixture):
     def test_reply_without_a_notice_address_archives_the_body_and_tells_the_reader(self) -> None:
         self.check_socket_reply_without_notice(self.relay_record(42, "verify"))
 
+    def test_old_and_new_senders_retry_after_an_acceptance_clears(self) -> None:
+        self.session("id-1", "recipient")
+        base = send.STATE / "keys.json"
+        changes = send.STATE / "keys.changes"
+        _ = self.enterContext(mock.patch.object(review_hold, "LARGE_KEY_FILE", 512))
+        for old_sends in (True, False):
+            with self.subTest(old_sends=old_sends):
+                key = f"install-{old_sends}"
+                records = {key: {"last": {}, "once_accepted": True}, "padding": {"last": {"p": "x" * 1024}}}
+                review_hold.write_message_keys(send.STATE, records)
+                review_hold.prepare_message_keys(send.STATE, send.now())
+                if old_sends:
+                    with send.key_states(require_readable=True) as states:
+                        del states[key]["once_accepted"]
+                else:
+                    with send.key_states(require_readable=True) as states:
+                        states[key]["notice_failures"] = 1
+                self.assertFalse(changes.exists())
+                old = cast(send.KeyStates, json.loads(base.read_bytes()))
+                if not old_sends:
+                    del old[key]["once_accepted"]
+                old["unrelated"] = {"last": {}}
+                write_text_atomic(base, json.dumps(old))
+                with ExitStack() as stack:
+                    if old_sends:
+                        # The previous reader sees only the base. Use the real send decision.
+                        _ = stack.enter_context(mock.patch.object(review_hold, "read_message_keys", return_value=old))
+                    result = send.send(local_options([
+                        "--to", "session:id-1", "--from", "test", "--text", key, "--key", key, "--once-per-key",
+                    ]))
+                self.assertEqual(result.outcome, "sent", result.detail)
+                self.assertIn(key, [message.text for message in self.relayed])
+                self.assertFalse(changes.exists())
+
     def test_expired_reply_allows_a_resend_with_the_same_once_key(self) -> None:
         address = self.relay_record(42, "verify")
         key = "retry-expired-reply"
@@ -3818,13 +3853,13 @@ class SendTests(SendFixture):
                   membership: staff.StaffSnapshot | None = None,
                   mailbox: send.ClaudeMailbox | send.NoRelayReplyMailbox = send.NO_RELAY_REPLY_MAILBOX,
                   generation: session_staff.ProvedProcessGeneration | send.NoQueuedProcessGeneration = send.NO_QUEUED_PROCESS_GENERATION,
-                  kept_after_busy: bool = False, attempted: bool = False,
+                  kept_after_busy: bool = False, after_stop: bool = False, attempted: bool = False,
                   initial_receipt: send.RelayTranscriptReceipt | None = None) -> None:
             self.assertIsNone(initial_receipt)
             self.assertEqual(message.to, "session:recipient")
             (self.root / "sessions/recipient.json").unlink()
             enqueue(message, reason, at, recipient=recipient, order=order, membership=membership, mailbox=mailbox,
-                    generation=generation, kept_after_busy=kept_after_busy, attempted=attempted)
+                    generation=generation, kept_after_busy=kept_after_busy, after_stop=after_stop, attempted=attempted)
         with mock.patch.object(send, "enqueue", leave):
             result = send.send(local_options(["--to", address, "--from", "survey", "--text", "reply"]))
         self.assertEqual(result.outcome, "queued")
@@ -5478,6 +5513,41 @@ with open(sys.argv[1], "a") as log:
             self.assertTrue(notice.to.endswith("origin.sock"))
             self.assertEqual(notice.text, f"not delivered: {owner} no longer exists\nMessage: Old report.")
 
+        owners = {staff.StaffId(f"session:ended-{i}"): staff.StaffId(f"session:origin-{i}") for i in range(7)}
+        start = send.now()
+        with (mock.patch.object(review_hold, "start_kept_delivery"),
+              mock.patch.object(time, "monotonic", new=lambda: 100.0),
+              mock.patch.object(review_hold, "monotonic", new=lambda: 100.0),
+              mock.patch.object(send, "now", return_value=start) as clock,
+              mock.patch.object(roster, "roster", return_value=roster.Roster([], [])) as local,
+              mock.patch.object(roster, "peer_roster") as peer):
+            groups: send.ReleaseGroups = {}
+            for owner, sender in owners.items():
+                send.enqueue(send.Message(owner, sender, "", owner, None), "busy", start,
+                             recipient=send.StableRecipient(owner), kept_after_busy=True)
+                groups[owner] = [partial(send.release_kept, owner, {}, ready=True)]
+            for minute, checks in ((0, 0), (1, 1), (8, 2), (16, 3)):
+                clock.return_value = start + timedelta(minutes=minute)
+                peer.return_value = roster.Roster([], ["peer not reached"] if not checks else [])
+                local.reset_mock()
+                peer.reset_mock()
+                send.run_release_groups(groups)
+                self.assertEqual((local.call_count, peer.call_count), (1, 1))
+                events = {row["to"]: row["detail"] for row in self.log() if row.get("kept_event") == "absence"}
+                for owner, sender in owners.items():
+                    self.assertEqual(events[owner], f"ABSENT checks={checks}" if checks else "UNRESOLVED checks=0")
+                    item, = send.read_queue(send.queue_for(owner))
+                    self.assertEqual(send.active_kept(item), checks < 3)
+                    self.assertEqual(len(send.read_queue(send.queue_for(sender))), int(checks == 3))
+        for owner, sender in owners.items():
+            name = sender.removeprefix("session:")
+            self.session(name, name)
+            send.release_kept(sender, {})
+            notice, = self.relayed
+            self.relayed.clear()
+            self.assertTrue(notice.to.endswith(f"{name}.sock"))
+            self.assertEqual(notice.text, f"not delivered: {owner} no longer exists\nMessage: {owner}")
+
     def test_unreachable_sender_keeps_one_notice_after_the_timer_limit(self) -> None:
         owner = "staff:recipient"
         send.enqueue(send.Message(owner, "session:origin", "", "Report.", None), "busy", send.now(),
@@ -5969,6 +6039,22 @@ with open(sys.argv[1], "a") as log:
             remote_send.assert_called_once()
             self.assertEqual(cast(send.Message, remote_send.call_args.args[0]).text, "Peer report.")
             self.assertEqual(send.read_queue(send.queue_for(identity)), [])
+
+        del self.staff_rows["recipient"]
+        for live in (False, True):
+            with (self.subTest(live=live),
+                  mock.patch.object(review_hold, "start_kept_delivery"),
+                  mock.patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  mock.patch.object(roster, "peer_roster", side_effect=[
+                      roster.Roster([peer], []), roster.Roster([peer] if live else [], [])]) as lookup,
+                  mock.patch.object(send, "remote", return_value=send.Result("sent", "accepted")) as remote_send):
+                if not live:
+                    send.enqueue(send.Message(identity, "fixture", "", "Check again.", None), "busy", send.now(),
+                                 recipient=send.StableRecipient(identity), kept_after_busy=True)
+                _ = send.release_waiting_batches({})
+                self.assertEqual(lookup.call_count, 2)
+                self.assertEqual(remote_send.call_count, int(live))
+                self.assertEqual(len(send.read_queue(send.queue_for(identity))), int(not live))
 
     def test_send_excludes_other_client_warnings(self) -> None:
         other = roster.CodexClientWarning("Another window has no claim.")
@@ -6620,18 +6706,25 @@ with open(sys.argv[1], "a") as log:
                     print(json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}), file=stream)
                     if title == "Question":
                         print('{"type":"queue-operation","operation":"enqueue",', file=stream)
+                        print('{"type":"queue-operation","operation":"enqueue","content":"<cross-sess', file=stream)
                         print(json.dumps({"type": "queue-operation", "operation": "dequeue"}), file=stream)
                     if title == "Read":
                         print(json.dumps({"type": "user", "message": {"content": text}}), file=stream)
                     if title == "Attached":
                         print(json.dumps({"type": "attachment", "attachment": {"type": "queued_command",
                                                                               "prompt": text}}), file=stream)
+                print('{"type":"queue-operation","operation":"dequeue",', file=stream)
+            write_text_atomic(source.with_name(f"{current}.jsonl"), '{"type":"queue-operation","operation":"enqueue",')
             with redirect_stdout(io.StringIO()) as result:
                 self.assertEqual(staff.main(["update-current-session", reader.current_session, current, "--json"]), 0)
             self.staff_rows[current] = staff.StaffRow.from_json(cast(object, json.loads(result.getvalue())))
             with redirect_stderr(io.StringIO()) as errors:
                 _ = send.drain_release_requests(folder)
             self.assertIn(f"{source}:2", errors.getvalue())
+            with self.subTest(case="damaged enqueue"):
+                notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+                self.assertIn(f"{source}:2", notice["text"])
+                self.assertIn(f"{source}:3", notice["text"])
             for _ in range(3):
                 _ = send.drain_release_requests(folder)
             addresses = {"uds:" + row["messagingSocketPath"]: "session:" + row["sessionId"]
@@ -6655,8 +6748,17 @@ with open(sys.argv[1], "a") as log:
             projects.parent.mkdir()
             projects.symlink_to(projects)
             with redirect_stderr(io.StringIO()) as errors:
-                for _ in range(5):
+                pending_path = send.queue_path(send.staff_queue_key(send.PENDING_READER))
+                for attempt in range(1, 6):
                     _ = send.drain_release_requests(folder)
+                    with self.subTest(attempt=attempt):
+                        notices = send.read_queue(pending_path)
+                        self.assertEqual(len(notices), int(attempt >= 3))
+                        if notices:
+                            for value in (previous, member.id, str(projects)):
+                                self.assertIn(value, notices[0]["text"])
+            if pending_path.is_file():
+                _ = pending_path.rename(self.root / "search-notices.jsonl")
             projects.unlink()
             source = projects / "private" / source.name
             source.parent.mkdir(parents=True)
@@ -6676,6 +6778,303 @@ with open(sys.argv[1], "a") as log:
                     _ = send.drain_release_requests(folder)
             pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
             self.assertEqual([missing in item["text"] for item in pending], [True], report.getvalue())
+
+    def test_authority_forwards_unread_without_the_session_change_reply(self) -> None:
+        for received in (False, True):
+            with self.subTest(reply=received):
+                self.check_forwarded_delivery(received)
+
+    def check_forwarded_delivery(self, received: bool) -> None:
+        folder = review_hold.release_inbox()
+        current = str(uuid4())
+        self.session(current, "Reader")
+        with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            reader = fixture_member("producer", name=f"reader{int(received)}",
+                                    doc=staff.LiveDoc("mac", self.root / f"{current}.md"))
+            previous = reader.current_session
+            with redirect_stdout(io.StringIO()) as result:
+                self.assertEqual(staff.main(["update-current-session", previous, current, "--json"]), 0)
+            self.staff_rows[current] = replace(reader, current_session=staff.native_id(current))
+            source = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects/private" / f"{previous}.jsonl"
+            source.parent.mkdir(parents=True, exist_ok=True)
+            text = '<cross-session-message from-name="relay/Writer">\nForwarded\n</cross-session-message>'
+            write_text_atomic(source, json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+            if received:
+                with (mock.patch.dict(os.environ, {"SSH_SNAPSHOT": result.getvalue()}),
+                      mock.patch.object(remote, "is_staff_host", return_value=False),
+                      mock.patch.object(remote, "local_machine", return_value="mac")):
+                    changed = staff.update_current_session(previous, staff.native_id(current))
+                    self.assertEqual(changed.current_session, current)
+            with mock.patch.dict(os.environ, {"SSH_SNAPSHOT": "true"}):
+                _ = send.drain_release_requests(folder)
+                _ = send.drain_release_requests(folder)
+            commands = [cast(list[str], json.loads(line)) for line in (self.root / "ssh.jsonl").read_text().splitlines()]
+            command, = [args for args in commands if "request-unread" in args[-1] and previous in args[-1]]
+            self.assertEqual(command[-2], "mac")
+            with redirect_stdout(io.StringIO()) as reply:
+                self.assertEqual(staff.main(shlex.split(command[-1])[2:]), 0)
+            self.assertEqual(reply.getvalue().strip(), "true")
+            _ = send.drain_release_requests(folder)
+            self.assertEqual([item["summary"] for item in send.read_queue(send.queue_path(send.staff_queue_key(reader.id)))],
+                             ["Forwarded"])
+            _ = send.drain_release_requests(folder)
+            self.assertEqual([item.summary for item in self.relayed], ["Forwarded"])
+            self.relayed.clear()
+
+    def test_unread_notice_survives_a_failed_counter_or_archive(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
+        self.session("recipient", "Reader")
+        member = self.staff_rows["recipient"]
+        folder = review_hold.release_inbox()
+        projects = self.root / ".claude2/projects"
+        projects.parent.mkdir()
+        with (folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for counter in (False, True):
+                with self.subTest(counter=counter):
+                    previous = staff.native_id(str(uuid4()))
+                    source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+                    source.parent.mkdir(parents=True, exist_ok=True)
+                    source.touch()
+                    projects.symlink_to(projects)
+                    review_hold.request_unread_delivery(member.id, previous)
+                    request, _ = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])
+                    archive = self.root / "undelivered-messages"
+                    if counter:
+                        request.with_suffix(".warning").mkdir()
+                    else:
+                        archive.touch()
+                    for _ in range(4 if counter else 3):
+                        _ = send.drain_release_requests(folder)
+                    projects.unlink()
+                    if not counter:
+                        archive.unlink()
+                    _ = send.drain_release_requests(folder)
+                    pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+                    self.assertEqual(sum(previous in row["text"] for row in pending), 1)
+
+            wake, _ = review_hold.release_request(review_hold.kept_command(send.PENDING_READER))
+
+            def refuse_notice(path: Path, text: str, *, new_file_mode: int | None = None) -> None:
+                if path.parent == folder and path.suffix == ".json":
+                    raise OSError("inbox full")
+                write_text_atomic(path, text, new_file_mode=new_file_mode)
+
+            sessions_to_report: list[str] = []
+            for fault in ("delivery request", "archive and request", "write only", "invalid"):
+                with self.subTest(fault=fault), ExitStack() as faults:
+                    previous = staff.native_id(str(uuid4()))
+                    source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+                    source.touch()
+                    sessions_to_report.append(previous)
+                    projects.symlink_to(projects)
+                    review_hold.request_unread_delivery(member.id, previous)
+                    request, _ = review_hold.release_request([*review_hold.kept_command(member.id), "--unread", previous])
+                    warning = request.with_suffix(".warning")
+                    if fault in ("write only", "invalid"):
+                        if fault == "write only":
+                            digest = send.text_hash("Previous error")
+                            _ = warning.write_text(json.dumps({"last": digest, digest: 1}))
+                            warning.chmod(0o200)
+                        else:
+                            _ = warning.write_text("invalid")
+                    else:
+                        for _ in range(2):
+                            _ = send.drain_release_requests(folder)
+                        if fault == "archive and request":
+                            _ = faults.enter_context(mock.patch.object(send, "save_failed_message", side_effect=OSError()))
+                            _ = faults.enter_context(mock.patch.object(send, "write_atomic", side_effect=refuse_notice))
+                        else:
+                            wake.unlink(missing_ok=True)
+                            _ = faults.enter_context(mock.patch.object(review_hold, "write_text_atomic",
+                                                                       side_effect=refuse_notice))
+                    _ = send.drain_release_requests(folder)
+                    projects.unlink()
+                    if fault == "delivery request":
+                        _ = send.drain_release_requests(folder)
+                        with self.subTest(case="retry after recovery"):
+                            self.assertTrue(any(previous in path.read_text() for path in folder.glob("*.json")))
+                    faults.close()
+                    if fault in ("archive and request", "delivery request"):
+                        _ = send.drain_release_requests(folder)
+                    pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+                    self.assertTrue(any(previous in row["text"] for row in pending))
+                    self.assertEqual(send.loads(wake.read_text()), ["deliver-kept", send.PENDING_READER])
+                    _ = send.drain_release_requests(folder)
+
+            self.session("supervisor", "Supervisor")
+            holder = replace(self.staff_rows["supervisor"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+            self.staff_rows["supervisor"] = holder
+            for _ in send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER))):
+                self.assertEqual(send.deliver_kept(send.PENDING_READER), 0)
+            delivered = send.read_queue(send.queue_path(send.staff_queue_key(holder.id)))
+            for session in sessions_to_report:
+                self.assertTrue(any(session in row["text"] for row in delivered), session)
+
+    def test_unread_scan_retries_the_partial_last_record_after_timeout(self) -> None:
+        self.session("recipient", "Reader")
+        identity = self.staff_rows["recipient"].id
+        previous = staff.native_id(str(uuid4()))
+        self.session(previous, "Writer")
+        folder = review_hold.release_inbox()
+        request, _ = review_hold.release_request([*review_hold.kept_command(identity), "--unread", previous])
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        text = '<cross-session-message from-name="relay/Writer">\nQuestion\n</cross-session-message>'
+        record = json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text})
+        split = record.index("cross-session")
+        _ = source.write_text("{}\n" + record[:split])
+        read = transcripts.transcript_lines
+
+        def interrupted(path: Path) -> Generator[bytes]:
+            yield from read(path)
+            raise TimeoutError("The scan expired after the partial record.")
+
+        with (folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(identity, previous)
+            with mock.patch.object(transcripts, "transcript_lines", interrupted):
+                _ = send.drain_release_requests(folder)
+            with source.open("a") as stream:
+                _ = stream.write(record[split:])
+            _ = send.drain_release_requests(folder)
+            queued = send.read_queue(send.queue_path(send.staff_queue_key(identity)))
+            self.assertEqual([item["summary"] for item in queued], ["Question"])
+            self.assertEqual(send.loads(request.read_text()),
+                             ["deliver-kept", identity, "--unread", previous, "--after-exit"])
+
+    def test_unread_worker_leaves_a_slow_scan_for_its_successor(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_worker_max_seconds=1")
+        self.session("recipient", "Reader")
+        identity = self.staff_rows["recipient"].id
+        previous = staff.native_id(str(uuid4()))
+        folder = review_hold.release_inbox()
+        source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+        source.parent.mkdir(parents=True)
+        source.touch()
+        elapsed = 0.0
+
+        def slow_read(path: Path) -> Generator[bytes]:
+            nonlocal elapsed
+            self.assertEqual(path, source)
+            elapsed = 1.0
+            yield b'{}'
+            self.fail("The worker continued the scan after its lifetime.")
+
+        with ((folder / "owner").open("a") as lock,
+              mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(send, "hand_over_release_worker") as successor):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(identity, previous)
+            with mock.patch.object(transcripts, "transcript_lines", slow_read):
+                self.assertEqual(send.run_release_worker(folder, lock.fileno()), 0)
+            successor.assert_called_once_with(lock.fileno())
+            _ = send.drain_release_requests(folder)
+        self.assertFalse(list(folder.glob("*.json")))
+
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=1")
+        text = '<cross-session-message from-name="relay/Writer">\nLate\n</cross-session-message>'
+        _ = source.write_text('{}\n{}\n' + json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+        read = transcripts.transcript_lines
+
+        def timed_lines(path: Path, *, offset: int = 0) -> Generator[bytes]:
+            nonlocal elapsed
+            for line in read(path, offset=offset) if offset else read(path):
+                elapsed += 1
+                yield line
+
+        with ((folder / "owner").open("a") as lock, redirect_stderr(io.StringIO()),
+              mock.patch.object(time, "monotonic", side_effect=lambda: elapsed),
+              mock.patch.object(transcripts, "transcript_lines", timed_lines)):
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            review_hold.request_unread_delivery(identity, previous)
+            for attempt in range(5):
+                _ = send.drain_release_requests(folder, expires=elapsed + 1)
+                if attempt == 1:
+                    with self.subTest(case="notice before the next timeout"):
+                        pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+                        self.assertTrue(any(previous in row["text"] for row in pending))
+            with self.subTest(case="progress across timeouts"):
+                self.assertEqual([item.summary for item in self.relayed], ["Late"])
+
+    def test_notice_guard_refuses_an_invalid_request_outside_the_fixture(self) -> None:
+        from scripts.production.staff_test_support import guard_unread_notices
+
+        case = unittest.TestCase()
+        try:
+            guard_unread_notices(case, self.root / "narrow")
+            with self.assertRaisesRegex(AssertionError, "Unsafe unread notice path"):
+                _ = send.save_failed_message("request", "send.py", "Failed", "Check the release request.", "fixture")
+        finally:
+            self.assertFalse(case.doCleanups(), "The guard must fail cleanup if staff catches the error.")
+
+    def test_archive_failure_keeps_the_notice_retry_and_delivers_intact_messages(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
+        self.session("recipient", "Reader")
+        member = self.staff_rows["recipient"]
+        folder = review_hold.release_inbox()
+        with (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            previous = staff.native_id(str(uuid4()))
+            review_hold.request_unread_delivery(member.id, previous)
+            source = self.root / ".claude/projects/private" / f"{previous}.jsonl"
+            source.parent.mkdir(parents=True)
+            text = '<cross-session-message from-name="relay/Writer">\nIntact\n</cross-session-message>'
+            write_text_atomic(source, '{"type":"queue-operation","operation":"enqueue",\n' +
+                              json.dumps({"type": "queue-operation", "operation": "enqueue", "content": text}))
+            archive = self.root / "undelivered-messages"
+            archive.touch()
+            failed: dict[Path, tuple[int, int]] = {}
+            for _ in range(4):
+                deferred: dict[Path, send.DeferredRelease] = {}
+                _ = send.drain_release_requests(folder, failed=failed, deferred=deferred)
+            with self.subTest(case="intact message"):
+                self.assertEqual([item.summary for item in self.relayed], ["Intact"])
+            with self.subTest(case="retry"):
+                self.assertEqual(len(deferred), 1)
+            archive.unlink()
+            _ = send.drain_release_requests(folder, failed=failed)
+            notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+            self.assertIn(f"{source}:1", notice["text"])
+
+    def test_unknown_host_checks_local_codex_rollouts_and_reports_a_missing_session(self) -> None:
+        _ = write_config_fixture(self.root / "config/send.conf", "release_request_attempts=3")
+        folder = review_hold.release_inbox()
+        with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            runner = fixture_member("showrunner", name="runner")
+            rollout = self.root / ".codex2/archived_sessions" / f"rollout-{runner.current_session}.jsonl"
+            rollout.parent.mkdir(parents=True)
+            rollout.touch()
+            missing = staff.native_id(str(uuid4()))
+            row = staff.update_current_session(runner.current_session, missing)
+            self.staff_rows["runner"] = row
+            _ = send.drain_release_requests(folder)
+            rollout.unlink()
+            self.staff_rows["runner"] = staff.update_current_session(missing, staff.native_id(str(uuid4())))
+            for _ in range(3):
+                _ = send.drain_release_requests(folder)
+            pending = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+            self.assertEqual([missing in item["text"] for item in pending], [True])
+
+    def test_session_change_reports_a_request_that_cannot_be_saved(self) -> None:
+        folder = review_hold.release_inbox()
+        with isolated_staff_file(self.root / "staff.json", {}), (folder / "owner").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            row = fixture_member("producer", name="planner", doc=staff.LiveDoc("natedev", self.root / "plan.md"))
+            request, _ = review_hold.release_request([*review_hold.kept_command(row.id), "--unread", row.current_session])
+            request.mkdir()
+            current = staff.native_id(str(uuid4()))
+            self.assertEqual(staff.update_current_session(row.current_session, current).current_session, current)
+            notice, = send.read_queue(send.queue_path(send.staff_queue_key(send.PENDING_READER)))
+            self.assertIn(row.current_session, notice["text"])
+            self.assertIn(str(request), notice["text"])
+            holder = replace(self.staff_rows["recipient"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+            self.staff_rows["recipient"] = holder
+            self.assertEqual(send.deliver_kept(send.PENDING_READER), 0)
+            delivered, = send.read_queue(send.queue_path(send.staff_queue_key(holder.id)))
+            self.assertIn(notice["text"], delivered["text"])
 
     def test_release_reads_late_messages_after_the_previous_process_exits(self) -> None:
         previous = str(uuid4())
@@ -6909,6 +7308,27 @@ with open(sys.argv[1], "a") as log:
         remaining = send.pending(member.name)
         self.assertIn("New row.", remaining)
         self.assertNotIn("First row.", remaining)
+
+        worker = replace(self.staff_rows["id-1"], kind="worker", parent=staff.ReportsTo(member.id))
+        self.staff_rows[worker.id] = worker
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        for emit in (False, True):
+            with self.subTest(emit=emit), redirect_stdout(io.StringIO()) as printed:
+                body = f"Detached run: stopped-{emit}"
+                send.queue_run_result(worker.id, body, body, after_stop=True)
+                source = send.queue_path(send.staff_queue_key(worker.id))
+                entry, = send.read_queue(source)
+                with mock.patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept):
+                    send.report_result_staff_error(entry, staff.StaffUnreadable("offline"))
+                self.assertIn(body, send.pending(member.name, emit=emit))
+                self.assertEqual(printed.getvalue().count(body), int(emit))
+                self.assertEqual(send.pending(member.name), "")
+                self.assertFalse(send.read_queue(source))
+                send.deliver_kept(worker.id)
+                send.deliver_kept(member.id)
+                self.assertFalse(self.relayed)
+                self.assertFalse(send.pending("staff:owner"))
 
     def test_busy_kept_recipient_gets_a_notice_check_without_an_unlock(self) -> None:
         member = self.staff_rows["recipient"]

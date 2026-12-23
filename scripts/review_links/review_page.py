@@ -25,6 +25,8 @@ from urllib.parse import parse_qs, parse_qsl, urlencode
 from weakref import ref
 from zoneinfo import ZoneInfo
 
+from scripts.list_stop import admission
+
 from scripts.production.list_destination import ListDestination
 from scripts.production import list_records
 from scripts.lib import conf
@@ -37,6 +39,7 @@ from scripts.production.production_doc import Refusal as ProductionRefusal
 from scripts.production.record_store import FileStamp, state_root
 from scripts.rebuild import need
 from scripts.lib import urgency
+from scripts.review_links import family_routes
 from scripts.review_links import change_browser, change_page, console, for_you, item_links, page_frame, page_version, record_table
 from scripts.review_links.for_you_page import REFUSAL_STYLE, refusal_content, requester_fields
 from scripts.review_links.for_you_rows import ForYouRow
@@ -216,7 +219,7 @@ def list_review_copy(item: ReviewItem) -> ListReviewCopy:
 
 
 def list_review_copy_at(key: str, path: Path) -> ListReviewCopy:
-    return ListReviewCopy(hashlib.sha256(repr((key, path)).encode()).hexdigest()[:20])
+    return ListReviewCopy(hashlib.sha256(repr((key, record_store.live_list_folder(path))).encode()).hexdigest()[:20])
 
 
 def card_url(key: str, *, studio_question: bool = False) -> str:
@@ -258,6 +261,15 @@ def record_revision(item: ReviewItem, assets: Mapping[str, str],
                     studio_target: review_actions.StudioQuestionTarget | NoStudioQuestion = NoStudioQuestion.ABSENT) -> str:
     """Identify the complete retained record and its displayed assets."""
     source = item.source
+    if isinstance(record_store.list_view().backup, Path):
+        live = record_store.live_list_folder(review_items.source_path(item))
+        if isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+            source = replace(source, record=replace(source.record, path=live))
+        elif isinstance(source, review_items.ProposalSource):
+            source = replace(source, record=source.record._replace(path=live))
+        elif isinstance(source, (review_items.InvestigationSource, review_items.ColdQuestionSource)):
+            source = replace(source, path=live)
+        item = replace(item, source=source)
     if isinstance(source, review_items.ChangeSource):
         # A verdict follows the current production. The form checks any named recipient separately.
         record = (source.path, source.row, source.slots, item.times.later)
@@ -600,6 +612,7 @@ class ReviewSnapshot:
     saved_list_records: Mapping[ListReviewKey, ReviewItem] = field(default_factory=dict[ListReviewKey, ReviewItem])
     item_targets: Mapping[int, item_links.ItemLinkTarget] = field(default_factory=lambda: item_links.NO_ITEM_TARGETS)
     saved_links: Mapping[str, str] = field(default_factory=dict[str, str])
+    list_view: record_store.ListView = field(default_factory=record_store.list_view)
 
     def stored_question(self, key: str) -> ReviewItem | None:
         """Read only the requested closed question. Prefer a current open copy."""
@@ -712,6 +725,8 @@ class ReviewSnapshot:
         if not isinstance(source := item.source, review_items.ChangeSource):
             return ""
         if source.row.get("Verdict") != change_page.change_review.WITHDRAWN or item.key in self.saved_links:
+            return ""
+        if not family_routes.is_moved(item.key):
             return ""
         number = source.row.get(change_page.change_review.ITEM, "").removeprefix("L")
         target = self.item_targets.get(int(number)) if number.isdecimal() else None
@@ -1336,7 +1351,7 @@ def pack_complete_snapshot(snapshot: ReviewSnapshot, started: float) -> ReviewSn
 
 def track_list_folders(sources: ReviewSourceStamps) -> None:
     """Watch for handoffs in existing owners' List folders."""
-    root = state_root()
+    root = record_store.list_root()
     for name, _ in sorted(sources.entries.get(root, ())):
         owner = root / name
         if owner.is_dir() and not owner.is_symlink():
@@ -1570,7 +1585,7 @@ def publish_list_records(root: Path, records: Mapping[str, ReviewItem], members:
             pending[key] = review_items.read_cold_question(item, members, zone)
     items = answer_sources.apply_review_handoffs(
         list(pending.values()), zone, sources=inputs, members=members, index=handoff_index)
-    root_path = state_root()
+    root_path = record_store.list_root()
     _ = inputs.before_read.pop(root_path, None)
     _ = inputs.entries.pop(root_path, None)
     for path, stamp in inputs.before_read.items():
@@ -1653,10 +1668,12 @@ def prepare_review_questions(root: Path, *,
     started, read_at = time.perf_counter(), time.time()
     folder = root / change_page.CONSOLE_FOLDER
     sources = ReviewSourceStamps(partial(review_save_bug.file_source_failure, snapshot=True), recover_failures=True)
-    sources.extend((folder/change_browser.MANIFEST, staff.record_path(), state_root(),
+    if record_store.page_view_installed():
+        sources.append(state_root() / admission.STATE_FILE)
+    sources.extend((folder/change_browser.MANIFEST, staff.record_path(), record_store.list_root(),
                     change_review.lists_directory(), urgency.state_dir(), conf.path('review_links'), conf.path('production'), conf.path('statusline'),
                     conf.path('user_zone'), conf.path('change_review'), conf.path('console'), conf.path('machines'),
-                    conf.path(producer_map.STEM), reply_proofs.folder(), root / settings_page.SETTINGS_FILE))
+                    conf.path(producer_map.STEM), record_store.view_store_path(reply_proofs.folder()), root / settings_page.SETTINGS_FILE))
     zone = user_zone()
     sources.extend(for_you.source_paths())
     actions = for_you.read(skipped_action=lambda path, error: sources.skipped(path, '', error),
@@ -1812,7 +1829,7 @@ def list_handoff_path(path: Path, root: Path, index: Path) -> bool:
 def only_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileStamp]) -> bool:
     if not moved or snapshot.partial or isinstance(snapshot.list_handoffs, NoSnapshotListHandoffs):
         return False
-    root, index = state_root(), the_list.handoff_index_path()
+    root, index = record_store.list_root(), the_list.handoff_index_path()
     return all(list_handoff_path(path, root, index) or (path == root and index in moved) for path in moved)
 
 
@@ -1824,7 +1841,7 @@ def refresh_list_handoffs(snapshot: ReviewSnapshot, moved: Mapping[Path, FileSta
     assert isinstance(previous, SnapshotListHandoffs)
     sources = ReviewSourceStamps()
     sources.extend(moved)
-    root, index = state_root(), the_list.handoff_index_path()
+    root, index = record_store.list_root(), the_list.handoff_index_path()
     if root in moved:
         # The atomic handoff index write also changes the state folder stamp.
         before, after = snapshot.source_checks.entries.get(root), sources.entries.get(root)
@@ -2001,7 +2018,9 @@ class ReviewSnapshotCache:
     def __post_init__(self) -> None:
         if self.initialize_on_start:
             try:
-                _ = review_submissions.move_reply_proofs(review_submissions.LocalProofMove(self.root), dry_run=False)
+                with admission.operation(wait=False) as entered:
+                    if entered is admission.Admission.ADMITTED:
+                        _ = review_submissions.move_reply_proofs(review_submissions.LocalProofMove(self.root), dry_run=False)
             except (review_submissions.ProofMoveNoteFailure, record_store.ReviewScanRefusal) as error:
                 raise OSError(f"Cannot start Review links because the reply proof move failed. {error}") from None
             except (OSError, ValueError, update_registration.RegistrationFailure):
@@ -2029,22 +2048,28 @@ class ReviewSnapshotCache:
             self.watch.notify()
 
     def get(self) -> ReviewSnapshot:
+        view = record_store.list_view()
+
+        def ready() -> bool:
+            return isinstance(self._snapshot, ReviewSnapshot) and self._snapshot.list_view == view
+
         with self._condition:
-            if isinstance(self._snapshot, SnapshotUnavailable) and self._thread.is_alive():
-                if not self._busy and not self.initialize_on_start:
+            if not ready() and self._thread.is_alive():
+                if isinstance(self._snapshot, ReviewSnapshot) or (not self._busy and not self.initialize_on_start):
                     self._initialization_requested = True
                     self._request_check()
                 _ = self._condition.wait_for(
-                    lambda: not isinstance(self._snapshot, SnapshotUnavailable) or
-                    (not self._busy and not self._wake.is_set()), timeout=15)
+                    lambda: ready() or (not self._busy and not self._wake.is_set()), timeout=15)
             current = self._snapshot
-        if isinstance(current,SnapshotUnavailable):
+        if isinstance(current, SnapshotUnavailable) or current.list_view != view:
             raise ValueError('The Review snapshot is not available.')
         return current
 
     def published(self) -> ReviewSnapshot | SnapshotUnavailable:
         """Return the present snapshot at once. Use this under the save lock, because the worker publishes under it."""
         with self._condition:
+            if isinstance(self._snapshot, ReviewSnapshot) and self._snapshot.list_view != record_store.list_view():
+                return SnapshotUnavailable()
             return self._snapshot
 
     def invalidate(self) -> None:
@@ -2274,7 +2299,7 @@ class ReviewSnapshotCache:
                 item = review_items.read_current(self.root, projected, members, sources=sources)
                 origin = review_items.submission_origin(item)
                 if not isinstance(origin, new_item_dialog.ReviewSubmission) or origin.request_id != saved.request_id:
-                    raise review_items.ReviewRecordChanged('The saved Review item changed.')
+                    raise review_actions.ReviewActionChanged('The saved Review item changed.')
                 fresh = self.publish_item(current, item.key, item, members, stamps={**sources.before_read, **stamps},
                                           replaced_key=previous_key)
             finally:
@@ -2417,8 +2442,10 @@ class ReviewSnapshotCache:
             self.report(f"Review build {self._builds}: {seconds:.2f} s, CPU {cpu_seconds:.2f} s ({cause})")
         return fresh
 
-    @record_store.shared_record_folders()
     def _build_from_stores(self) -> ReviewSnapshot:
+        return record_store.stable_list_read(self._read_stores)
+
+    def _read_stores(self) -> ReviewSnapshot:
         try:
             prepared = prepare_review_questions(self.root, question_queue=self.question_queue)
         except record_store.ReviewSourceRevisionChanged:
@@ -2466,7 +2493,9 @@ class ReviewSnapshotCache:
                     snapshot = self._snapshot
                     generation = self._generation
                 moved: dict[Path, FileStamp] = {}
-                if isinstance(snapshot, ReviewSnapshot):
+                if isinstance(snapshot, ReviewSnapshot) and snapshot.list_view != record_store.list_view():
+                    full_build_requested = True
+                elif isinstance(snapshot, ReviewSnapshot):
                     moved = snapshot.source_watch.moved()
                     # A moved stamp that leaves every read the same takes the new stamp and keeps the snapshot.
                     if (moved and not retry_build and moved.keys().isdisjoint(snapshot.list_detail_sources)
@@ -2491,7 +2520,8 @@ class ReviewSnapshotCache:
                 with self.staff_scope():
                     fresh = self._rebuild(snapshot, moved, requested=full_build_requested)
                 with self._save_lock, self._condition:
-                    if self._snapshot is not snapshot or self._generation != generation:
+                    if (self._snapshot is not snapshot or self._generation != generation
+                            or fresh.list_view != record_store.current_list_view()):
                         self._request_check()
                         continue
                     self._snapshot = fresh
@@ -2676,6 +2706,33 @@ def words_field(identity: str, name: str, rows: int, *, placeholder: str = 'Type
             + f'placeholder="{html.escape(placeholder, quote=True)}"></textarea>')
 
 
+ACTION_LABELS = {'answer': 'Answer', 'validate': 'Ask showrunner to check',
+              'question': 'Ask question', 'feedback': 'Send feedback', 'read': 'Mark read',
+              'approve': 'Approve', 'decline': 'Decline', 'done': 'Done'}
+
+
+def submitted_button(fields: dict[str, list[str]]) -> str:
+    """Use the action label for older forms that did not send the button text."""
+    action = fields["outcome"][0]
+    if label := fields.get("button", [""])[0]:
+        return label
+    if action == "not works":
+        return "Does not work"
+    if action == "read":
+        key = fields.get("row", [""])[0]
+        if key.startswith(new_item_dialog.KEY_PREFIX + "question/"):
+            return "Got it"
+        if key.startswith("question/"):
+            owner, _, name = key.removeprefix("question/").partition("/")
+            if name.startswith(f"question-{owner}-review-"):
+                return "Got it"
+            if re.fullmatch(r"[LQ][1-9][0-9]*[.]md", name):
+                for path in update_registration.list_question_paths(staff.StaffId(owner)):
+                    if path.name == name and "review_submission" in update_registration.read_question_record(path, owner).item:
+                        return "Got it"
+    return ACTION_LABELS.get(action, action.capitalize())
+
+
 def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, revision: str, *,
          owner: str = '', validator: str = '', assignment: str = '',
          receivers: Mapping[str, page_frame.SendReceiver] = NO_SEND_RECEIVERS,
@@ -2719,9 +2776,7 @@ def form(item: ReviewItem, browser: change_page.ReviewBrowser, words_rows: int, 
                 + '<span role="status" data-send-status hidden></span></form>')
     closes: list[str] = []
     returns: list[str] = []
-    labels = {'answer': 'Answer', 'validate': 'Ask showrunner to check',
-              'question': 'Ask question', 'feedback': 'Send feedback', 'read': 'Mark read',
-              'approve': 'Approve', 'decline': 'Decline', 'done': 'Done'}
+    labels = ACTION_LABELS.copy()
     acknowledge = (page_frame.send_button('Mark read', page_frame.SendWithoutName.SAVE_ONLY,
                                           'name="outcome" value="read"')
                    if linked is None and can_acknowledge_answer(item) else '')
@@ -3577,7 +3632,7 @@ def render_shell(snapshot: ReviewSnapshot, index: str, started: float, read_at: 
 def review_fields(body: str) -> dict[str, list[str]]:
     fields = parse_qs(body, keep_blank_values=True, strict_parsing=True)
     required = {'row', 'token', 'outcome', 'feedback'}
-    optional = {'later', 'revision', 'assignee', 'receiver', 'request', 'retry_recipients', 'studio_item',
+    optional = {'button', 'later', 'revision', 'assignee', 'receiver', 'request', 'retry_recipients', 'studio_item',
                 'failure_attempt', 'feedback_retry', 'list_copy', 'list_item'}
     if (not required <= fields.keys() <= required | optional
             or any(len(values) != 1 for values in fields.values())):
@@ -3690,7 +3745,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         item = review_items.read_current(root, retained, current_members, include_filed=True)
         current_target = review_actions.read_linked_change_target(address, item)
         if revision != linked_change_revision(item, current_target):
-            raise review_items.ReviewRecordChanged('This change changed. Check it again before saving.')
+            raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')
         if outcome not in linked_change_actions(item):
             raise question_record.AnswerRefused('Choose an action on this change.')
         if outcome == 'not works':
@@ -3699,7 +3754,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
             receivers = linked_change_receivers(item, current_members, current_target)
             receiver = change_browser.action_receiver(receivers, outcome, words)
             if fields['receiver'][0] != change_browser.receiver_field(receiver):
-                raise review_items.ReviewRecordChanged('The recipient changed. Open the change again.')
+                raise review_actions.ReviewActionChanged('The recipient changed. Open the change again.')
         return item
 
     if outcome == 'feedback':
@@ -3722,7 +3777,7 @@ def studio_action_review(root: Path, snapshot: ReviewSnapshot, fields: dict[str,
     try:
         return snapshot.studio_list_review(root, link, fields.get('list_item', [''])[0])
     except LookupError as error:
-        raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED) from error
+        raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED) from error
 
 
 def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list[str]],
@@ -3770,19 +3825,19 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         if selected is not None:
             _ = studio_action_review(root, snapshot, fields)
         if review_items.pending_list_move(current) is not investigation.NoListMove.ABSENT:
-            raise review_items.ReviewRecordChanged(investigation.LIST_MOVE_PENDING)
+            raise OSError(investigation.LIST_MOVE_PENDING)
         studio_open = studio_question_open(current) and outcome in ('answer', 'question', 'later')
         if review_items.on_list(current) and not studio_open:
-            raise review_items.ReviewRecordChanged('Open the report on the List.')
+            raise review_actions.ReviewActionChanged('Open the report on the List.')
         if current.state == ReviewState.DONE:
-            raise review_items.ReviewRecordChanged('This item is already Done.')
+            raise review_actions.ReviewActionChanged('This item is already Done.')
         if checked_recipients is not None:
             routes = review_action_recipients(current, members)
             with_words = outcome+'-with-words'
             route = with_words if words.strip() and with_words in routes else outcome
             recipients = (staff.StaffId(assignee),) if outcome == 'approve' and assignee else routes.get(route)
             if recipients is None or list(recipients) != retry_recipients:
-                raise review_items.ReviewRecordChanged(REVIEW_DRAFT_CHOICE_CHANGED)
+                raise review_actions.ReviewActionChanged(REVIEW_DRAFT_CHOICE_CHANGED)
         assets: dict[str, str] = {}
         try:
             retain_asset(current, assets)
@@ -3795,7 +3850,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
         revision = fields.get('revision', [''])[0]
         if revision != record_revision(current, assets, members, question_route=question_route, studio_target=studio_target) and not (
                 outcome == 'feedback' and _matches_feedback_retry(current, assets, revision, token, words, members)):
-            raise review_items.ReviewRecordChanged(
+            raise review_actions.ReviewActionChanged(
                 'This item changed. Check it again before saving.' if studio_open else REVIEW_REVISION_CHANGED)
         shown = fields.get('receiver')
         if shown is not None and (outcome != 'later' or studio_open):
@@ -3807,7 +3862,7 @@ def submit_snapshot(root: Path, snapshot: ReviewSnapshot, fields: dict[str, list
                              else review_receivers(current, members, question_route=question_route))
                 receiver = change_browser.action_receiver(receivers, outcome, words)
             if shown[0] != change_browser.receiver_field(receiver):
-                raise review_items.ReviewRecordChanged('This item changed. Check it again before saving.')
+                raise review_actions.ReviewActionChanged('This item changed. Check it again before saving.')
         return studio_target
 
     def validate() -> ReviewItem:
@@ -3987,13 +4042,13 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
             saved = submit_snapshot(root, build_snapshot(root), fields, status)
             return ReviewActionResult(saved.delivery, saved.answer)
         if question_item is not None and repeats_response_followup(question_item, outcome, words, status):
-            raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED)
+            raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED)
         if (question_item is not None and question_item.type == ReviewType.RESPONSE
                 and not (outcome == 'read' and can_acknowledge_answer(question_item))):
             def validate_response() -> ReviewItem:
                 current = review_items.read_current(root, question_item, staff.snapshot())
                 if current != question_item:
-                    raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED)
+                    raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED)
                 return current
 
             saved = submit_response(question_item, outcome, words, status, validate_response)
@@ -4005,7 +4060,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
         if item is not None and can_acknowledge_answer(item):
             def verify_answer() -> None:
                 if review_items.read_current(root, item, staff.snapshot()) != item:
-                    raise review_items.ReviewRecordChanged(REVIEW_REVISION_CHANGED)
+                    raise review_actions.ReviewActionChanged(REVIEW_REVISION_CHANGED)
 
             saved = acknowledge_answer(root, item, verify_answer)
             return ReviewActionResult(saved.delivery, saved.answer)
@@ -4014,7 +4069,7 @@ def submit(root: Path, body: str, status: change_page.DeliveryStatus, *,
         if item is None:
             raise question_record.AnswerRefused('this item is not on the page')
         if review_items.pending_list_move(item) is not investigation.NoListMove.ABSENT:
-            raise review_items.ReviewRecordChanged(investigation.LIST_MOVE_PENDING)
+            raise OSError(investigation.LIST_MOVE_PENDING)
         if outcome == 'later':
             if isinstance(item.source, review_items.ChangeSource):
                 source = item.source
@@ -4246,6 +4301,7 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    if(!response.ok || (result?.outcome!=='pending' && (result?.outcome!=='saved' || typeof result.words_saved!=='boolean')))
     throw new Error(result?.reason || 'The saved delivery could not retry.');
   }catch(error){result={send_failure:error.message};}
+  showMovedItem(result);
   if(drafts.get(key)!==draft || draft.edit!==edit || draft.deliveryRetry!==body) return;
   const failure=reviewReplyDeliveryFailure(result);
   if(failure){
@@ -4277,6 +4333,10 @@ function createReviewSaveReports(drafts,requestSignal,changed){
    if(!response.ok) return;
    const result=await response.json().catch(()=>null);
    if(pending.get(attempt)!==report || !['saved','refused','missing','undone'].includes(result?.outcome)) return;
+   if(result.studio_url && !report.linkShown){
+    showMovedItem(result);
+    report.linkShown=true;
+   }
    const alertPending=result.alert_pending===true;
    if(!alertPending) removeReport(attempt);
    if(report.confirmItemWords){
@@ -4410,6 +4470,7 @@ let presentReviewSaveOutcome=()=>{};
 const blankReviewWords=/^[\u0009-\u000d\u001c-\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*$/;
 function reviewActionData(form,outcome,until,button){
  const data=new URLSearchParams(new FormData(form));data.set('outcome',outcome);
+ if(button) data.set('button',reviewActionLabel(button));
  if(outcome==='answer' && button?.hasAttribute('data-refusal-answer')){
   data.set('feedback',button.dataset.refusalAnswer);
  }else if(outcome==='answer' && blankReviewWords.test(data.get('feedback') ?? '')){
@@ -4644,7 +4705,6 @@ function confirmedReviewWords(data,result){
  return result.words_saved===true ? data.get('feedback') : '';
 }
 const reviewSaveAttemptHeader=''' + json.dumps(SAVE_ATTEMPT_HEADER) + r''';
-const reviewSaveUnconfirmed=''' + json.dumps(send_hold.MAY_HAVE_LEFT) + r''';
 const reviewHeldUndone=''' + json.dumps(send_hold.HoldState.UNDONE.value) + r''';
 const reviewHeldMissing=''' + json.dumps(send_hold.HoldState.MISSING.value) + r''';
 function reviewRequestSeconds(){
@@ -4708,7 +4768,7 @@ async function saveReviewAction(data,{
   const saveAction=saveOnly || action==='validate' || (later && !data.get('feedback').trim());
   sending?.();
   const options={method:'POST',body:data,headers:{[reviewSaveAttemptHeader]:attempt}};
-  response=retrying ? await fetch(url,{...options,signal:reviewRequestSignal()}) :
+  response=retrying ? await heldFetch(url,{...options,allowUndo:false,requestTimeoutSeconds:seconds}) :
    await hold.post(url,{...options,undoText,requestTimeoutSeconds:seconds},saveAction ? null : shownReceiver ?? receiver);
   void flushReviewSaveReports();
   conflict=response.status===409;
@@ -4738,6 +4798,7 @@ async function saveReviewAction(data,{
   confirmed=true;
   confirmItemWords?.();
   confirmedSave?.(result);
+  showMovedItem(result);
    if(retrying){
     if(draft) delete draft.feedbackRetry;
     form.querySelector('[data-review-feedback-retry]')?.remove();
@@ -4755,8 +4816,7 @@ async function saveReviewAction(data,{
   else if(confirmed) displayFailed(wasHeld);
   else{
    const lostReply=!response || !result || (response.status===404 && result.hold_state===reviewHeldMissing) ||
-    (response.status===503 &&
-    (error.message===reviewSaveUnconfirmed || error.message.startsWith('The held send failed: ')));
+    response.status===503;
    const refusedAttempt=typeof result?.failure_attempt==='string' ? result.failure_attempt : undefined;
    if(lostReply && !refusedAttempt){
     if(carriesOptionalWords && !draft?.deliveryRetry) offerFeedbackRetry();
@@ -5008,7 +5068,10 @@ function bindCard(row,zone,settings){
    receiver:sendActionReceiver(form,data,button),button,
    sending:hideForSend,
    confirmedSave:result=>confirmReviewDraft(key,submitted,confirmedReviewWords(data,result),form),
-   saved:result=>finishSave(result.detail_unavailable ? 'Saved; the item could not refresh.' : ''),
+   saved:result=>{
+    if(result.studio_url && !frame){saved=true;hold.restore();return;}
+    finishSave(result.applied!==false && result.detail_unavailable ? 'Saved; the item could not refresh.' : '');
+   },
    failed:reason=>report('Not saved: '+reason),
    unconfirmed:report,
    deliveryFailed:report,
@@ -5677,6 +5740,14 @@ function bindForm(row){
     confirmReviewDraft(key,draftAtSubmit,confirmedReviewWords(data,result),currentForm);
    },
    saved:async result=>{
+    if(result.applied===false){
+     hold.restore();
+     bodies.delete(key);
+     pending.departing=false;
+     pendingSaves.delete(key);
+     view.preserveRecordRowTop(()=>showResult({kind:'success',message:''}));
+     return;
+    }
     const showOwnDetail=view.currentItemRequest(request) && showDetail && !result.detail_closed;
     const savedMessage=result.detail_unavailable && !showOwnDetail
      ? {kind:'failure',message:'Saved; the item could not refresh.'}

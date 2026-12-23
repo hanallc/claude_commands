@@ -181,6 +181,7 @@ def write_page_proof_fixture(folder: Path) -> None:
     _ = (folder / "program_memory.json").write_text(json.dumps(program_memory_fixture(started=False, with_past=False)))
     page = folder / "memory_live.html"
     _ = write_config_fixture(folder / "review_links.conf")
+    _ = write_config_fixture(folder / "user_zone.conf")
     with patch.dict(os.environ, {"CONF_DIR": str(folder)}):
         _ = page.write_bytes(page_frame.with_owner(page.read_bytes(), "builds", page_frame.NoShownOwner(),
                                                    staff.StaffSnapshot(()), new_item_dialog.render))
@@ -1138,7 +1139,7 @@ class MemoryHoverTests(unittest.TestCase):
     def test_priority_tooltips_color_each_name_before_joining(self) -> None:
         entries = [{"unit": name} for name in ("builder", "helper", "<unknown>")]
         # One bump line for a unit entry and one for a run entry.
-        lines = ['builder (natemerge: "natemerge can bump at will")',
+        lines = ['builder (natemerge: "nate asked: bump this run.")',
                  'helper · nextest (one run) (nate (plain shell): "typed by nate in a plain shell")']
         data = {"unmatched_priority_entries": entries, "unmatched_priority_lines": lines,
                 "walk": [{"name": "Compile", "priority_entries": entries, "priority_lines": lines, "queued": True}]}
@@ -1169,6 +1170,23 @@ class MemoryHoverTests(unittest.TestCase):
         self.assertEqual("".join(notices[0].itertext()), "Bump for builder saved at 16:30 PST, waiting for the queue")
         self.assertEqual(notices[0][0].get("data-color-text"), "role.unit-director")
         self.assertEqual("".join(notices[1].itertext()), "Bumps not applied: <reason>")
+
+    def test_move_notices_use_the_unit_color_and_escape_the_detail(self) -> None:
+        data = {"total": 64, "cap": 48, "taken": 4, "read_at": 200, "move_notices": [
+            {"unit": "builder", "detail": "Move saved at 16:30 PST, waiting for the queue"},
+            {"unit": "", "detail": "Not applied: <reason>"},
+        ]}
+        body, shown, hidden = cast(tuple[str, bool, bool], self.page_expression("(() => {" + self.role_setup()
+            + "renderWalk(data);const notices = $('move-notices');"
+            + "const body = notices.innerHTML, shown = !notices.hidden;"
+            + "renderWalk({...data, move_notices: []});return [body, shown, notices.hidden];})()", data, walk=True))
+        self.assertTrue(shown)
+        self.assertTrue(hidden)
+        notices = ElementTree.fromstring(f"<root>{body}</root>")
+        self.assertEqual([notice.tag for notice in notices], ["div", "div"])
+        self.assertEqual("".join(notices[0].itertext()), "builder: Move saved at 16:30 PST, waiting for the queue")
+        self.assertEqual(notices[0][0].get("data-color-text"), "role.unit-director")
+        self.assertEqual("".join(notices[1].itertext()), "Not applied: <reason>")
 
     def test_the_tables_have_no_moved_column_even_for_a_row_with_a_saved_move(self) -> None:
         # nate, 11-30 (List 919): the Moved column is removed; a saved move shows nothing.

@@ -339,6 +339,7 @@ QuestionOutcome = Literal["answer", "followup", "skip", "question", "feedback"]
 
 class StoredUserAnswer(TypedDict):
     saved: bool
+    saved_at: NotRequired[float]
     source: str
     production: str
     owner: str
@@ -354,6 +355,8 @@ class StoredUserAnswer(TypedDict):
     studio_delivery: NotRequired[Literal[True]]
     studio_delivery_row: NotRequired[str]
     review_ask: NotRequired[str]
+    # The send that made this save. An older save has none, so no later send can claim it.
+    request: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -460,6 +463,13 @@ class ReviewMessagePage(ReviewPage):
 
 class QuestionAnswerRefused(question_record.AnswerRefused):
     """The browser can show this refusal to the user."""
+
+
+class QuestionClosed(QuestionAnswerRefused):
+    """The question accepts no answer. A repeat of the send that closed it gets the receipt."""
+
+    def __init__(self) -> None:
+        super().__init__("this question is no longer open; refresh the page")
 
 
 class ChangeHandoffRefused(QuestionAnswerRefused):
@@ -602,7 +612,8 @@ def list_question_target(path: Path, item: str, number: int, title: str,
                          alert_owner: staff.StaffId | None = None) -> QuestionDeliveryTarget:
     # The command names the record's folder, so a recipient never answers a same-number record in its own folder.
     command = _LIST_ANSWER_PREFIX + f"{{item}} --keeper {shlex.quote(keeper)}" + _LIST_ANSWER_SUFFIX
-    return QuestionDeliveryTarget(path, item, recipient, f"List item {number}", title, command, alert_owner, keeper=keeper)
+    return QuestionDeliveryTarget(record_store.live_list_folder(path), item, recipient, f"List item {number}",
+                                  title, command, alert_owner, keeper=keeper)
 
 
 def image_question_target(path: Path, image: image_store.ImageRecord) -> QuestionDeliveryTarget:
@@ -1835,7 +1846,7 @@ class DeliveryStatus:
                         self.write_closeout(path, fields)
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, TypeError, KeyError, RecursionError) as error:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
             retry = retry or isinstance(error, OSError)
             print(f"review-links delivery alert {path.name}: {error}", file=sys.stderr)
         finally:
@@ -4285,7 +4296,7 @@ def recover_verdict_cleanups(status: DeliveryStatus, intents: tuple[Path, ...],
                 print(f"review-links {line}", file=sys.stderr)
         except FileNotFoundError:
             continue
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, change_review.ChangeReviewError) as error:
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, change_review.ChangeReviewError) as error:
             print(f"review-links recovery {intent.name}: {error}", file=sys.stderr)
     return unready
 
@@ -4419,7 +4430,7 @@ def recover_pending(status: DeliveryStatus, *,
                     show_delivery_result = intent.kind == "verdict" and test_delivery_recipient(routing.record, recipients)
                     deliver(MessageDelivery(page, row["#"], recipients, message, intent.attempt, alerts,
                                             show_delivery_result=show_delivery_result), status)
-            except (OSError, ValueError, KeyError, TypeError, StopIteration, RecursionError) as error:
+            except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError) as error:
                 print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
             finally:
                 status.release_owned_claims(recovered_attempts)
@@ -4444,9 +4455,40 @@ def recover_deferred_studio_notices(status: DeliveryStatus, *, stopping: Callabl
             status.defer_studio_notice(path, delivery)
 
 
-def recover_review_messages(status: DeliveryStatus, *, stopping: Callable[[], bool] = lambda: False) -> None:
-    """Restore Review messages through the existing claims, retries and alerts."""
+def action_words_pending(status: DeliveryStatus, path: Path) -> bool:
+    """Return whether the recipient still waits for the saved words of a Review action."""
+    try:
+        fields = cast(StoredDeliverySlots, stored_record(path))
+        saved = fields.get("review_message")
+        if saved is None or "action_feedback" not in saved:
+            return False
+        source = Path(saved["source"])
+        page = ReviewMessagePage(source, source.parent, (saved.get("row", source.stem),), "", saved)
+        intent = decode_change_delivery(fields).verdict
+        if page.delivery_confirmed() or not isinstance(intent, DeliveryIntent):
+            return False
+        return status.review_save_state(page, page.rows[0], intent) is not ReviewMessageSaveState.UNKNOWN
+    except FileNotFoundError:
+        return False
+
+
+def pending_action_words(status: DeliveryStatus) -> set[Path]:
+    """Find the words that the server must send again without a restart. Keep an unreadable file for the next read."""
+    pending: set[Path] = set()
     for path in status.read_view().paths:
+        try:
+            if action_words_pending(status, path):
+                pending.add(path)
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
+            print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
+            pending.add(path)
+    return pending
+
+
+def recover_review_messages(status: DeliveryStatus, *, paths: Iterable[Path] | None = None,
+                            stopping: Callable[[], bool] = lambda: False) -> None:
+    """Restore Review messages through the existing claims, retries and alerts."""
+    for path in status.read_view().paths if paths is None else paths:
         if stopping():
             return
         claimed: tuple[str,...] = ()
@@ -4494,7 +4536,7 @@ def recover_review_messages(status: DeliveryStatus, *, stopping: Callable[[], bo
                     return
                 deliver(MessageDelivery(page,row,intent.recipients,saved['message'],intent.attempt,
                                         (staff.StaffId(saved['owner']),)), status)
-        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
             print(f'review-links recovery {path.name}: {error}',file=sys.stderr)
         finally:
             status.release_owned_claims(claimed)
@@ -4560,7 +4602,7 @@ def recover_question_answers(status: DeliveryStatus, *, stopping: Callable[[], b
                         raise
                     _question_error(row, error)
                     status.defer_studio_notice(path, delivery)
-        except (OSError, ValueError, KeyError, TypeError, RecursionError, update_registration.RegistrationFailure,
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, update_registration.RegistrationFailure,
                 update_registration.InputError) as error:
             print(f"review-links recovery {path.name}: {error}", file=sys.stderr)
         finally:

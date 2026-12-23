@@ -133,7 +133,8 @@ this and reports the doc edits as uncommitted.
    other file it deleted or relocated. A changed
    source file means something other than this step touched the tree: leave
    everything uncommitted, report it, and do not commit.
-3. Stage those paths and commit exactly once:
+3. For a plan outside the repository, exclude the plan and its `-next.md` file from staging.
+   Stage the remaining paths and commit exactly once:
 
    ```
    docs(<plan-slug>): as-built

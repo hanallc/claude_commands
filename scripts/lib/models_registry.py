@@ -263,14 +263,27 @@ def preview_snapshot(environment: Mapping[str, str] | None = None) -> ReadOnlyPr
                                               frozen_catalog=True))
 
 
+class CatalogPaths(NamedTuple):
+    config: Path
+    cache: Path
+    state: Path
+
+
+def catalog_paths(environment: Mapping[str, str]) -> CatalogPaths:
+    home = Path(environment.get("HOME", str(Path.home())))
+    return CatalogPaths(
+        Path(environment.get("CODEX_CONFIG_FILE") or home / ".codex/config.toml"),
+        Path(environment.get("CODEX_MODELS_CACHE_FILE") or home / ".codex/models_cache.json"),
+        Path(environment.get("CODEX_CATALOG_SYNC_STATE_FILE") or home / ".local/state/codex-agent-catalog-sync/last_success"),
+    )
+
+
 def _sync_catalog(path: Path, environment: Mapping[str, str]) -> None:
     if environment.get("MODELS_CONFIG_TIER_ONLY") == "1":
         return
-    home = Path(environment.get("HOME", str(Path.home())))
     script = Path(__file__).resolve().parents[1] / "agents/sync_codex_catalog.sh"
-    state = Path(environment.get("CODEX_CATALOG_SYNC_STATE_FILE") or home / ".local/state/codex-agent-catalog-sync/last_success")
-    sources = (Path(environment.get("CODEX_CONFIG_FILE") or home / ".codex/config.toml"),
-               Path(environment.get("CODEX_MODELS_CACHE_FILE") or home / ".codex/models_cache.json"))
+    config, cache, state = catalog_paths(environment)
+    sources = (config, cache)
     if not path.is_file() or not os.access(script, os.X_OK):
         return
     if state.is_file() and not any(source.exists() and source.stat().st_mtime > state.stat().st_mtime for source in sources):
@@ -1572,9 +1585,14 @@ def launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModel
         os.environ if environment is None else environment, OPERATION_ENVIRONMENT[0], registry_path(environment)))
 
 
+def registry_snapshot(path: Path) -> LaunchModelConfiguration:
+    """Read the specified registry and CLI settings without inherited rows or catalog sync."""
+    return LaunchModelConfiguration(*_snapshot(os.environ, "", path))
+
+
 def current_launch_snapshot() -> LaunchModelConfiguration:
     """Read the current registry from disk for a configured staff start."""
-    return LaunchModelConfiguration(*_snapshot(os.environ, "", registry_path()))
+    return registry_snapshot(registry_path())
 
 
 def optional_launch_snapshot(environment: Mapping[str, str] | None = None) -> LaunchModelConfiguration:
@@ -1943,19 +1961,49 @@ def check_agent_value(registry: Path, context: str, family: Literal["claude", "c
     _ = _resolve_settings(configuration, resolver, [context, family, value], context)
 
 
+class _ResolverInput(NamedTuple):
+    command: tuple[str, ...]
+    text: str
+    environment: frozenset[tuple[str, str]]
+
+
+_resolver_results = ContextVar[dict[_ResolverInput, subprocess.CompletedProcess[str]]]("resolver_results")
+
+
+@contextmanager
+def share_resolver_results() -> Generator[None]:
+    """Reuse each Bash result for one render."""
+    token = _resolver_results.set({})
+    try:
+        yield
+    finally:
+        _resolver_results.reset(token)
+
+
 def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase, resolver: str,
                       arguments: list[str], context: str, *, role_tier: str | None = None) -> LaunchSettings:
     environment = {**os.environ, "MODELS_CONFIG_TIER_ONLY": "1"}
     if role_tier is not None:
         environment["local_role_service_tier"] = role_tier
         environment["local_role_profile_checked"] = "1"
-    result = subprocess.run(
-        ["bash", "-c", 'source "$1" && { IFS= read -r -d "" table; _models_table_load "$table"; } && '
-         + '{ ' + resolver + '; } && '
-         + 'printf "%s\\n%s\\n%s\\n%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
-         "launch-settings", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), *arguments],
-        input=configuration_shell(configuration, project_roles=False), text=True, capture_output=True, check=False,
-        env=environment)
+    command = [
+        "bash", "-c", 'source "$1" && { IFS= read -r -d "" table; _models_table_load "$table"; } && '
+        + '{ ' + resolver + '; } && '
+        + 'printf "%s\\n%s\\n%s\\n%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
+        "launch-settings", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), *arguments]
+    text = configuration_shell(configuration, project_roles=False)
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(command, input=text, text=True, capture_output=True, check=False, env=environment)
+
+    results = _resolver_results.get(None)
+    if results is None:
+        result = run()
+    else:
+        key = _ResolverInput(tuple(command), text, frozenset(environment.items()))
+        if key not in results:
+            results[key] = run()
+        result = results[key]
     values = result.stdout.splitlines()
     kind = values[0] if values else ""
     if result.returncode or len(values) != 4 or kind not in ("claude", "codex") or not values[1]:
@@ -3018,7 +3066,7 @@ def main() -> int:
                 configuration = RegistryEditBase(*_snapshot(
                     os.environ, OPERATION_ENVIRONMENT[1], arguments.registry, synchronize=True))
             else:
-                configuration = RegistryEditBase(*_snapshot(os.environ, "", arguments.registry))
+                configuration = registry_snapshot(arguments.registry)
             print(configuration_shell(configuration), end="")
             return 0
         conf_reads.record("models")

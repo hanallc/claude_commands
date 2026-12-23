@@ -4,13 +4,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
 import re
 import stat
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Iterable, Iterator
-from contextlib import suppress
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field as data_field, fields as data_fields, is_dataclass, replace
 from datetime import UTC, date, datetime, timedelta, timezone
 from enum import Enum, StrEnum
@@ -24,8 +26,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from scripts.agents import staff_record
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
-from scripts.production import list_exchange
+from scripts.production import list_exchange, new_records
 from scripts.production import delivery_state, record_store, repeat_rule, staff
+from scripts.production.item_words import ItemMark as ItemMark, ItemState as ItemState, ItemType as ItemType
 from scripts.review_links import list_draft, new_item_dialog, page_frame, picture_links, question_path, question_record
 from scripts.review_links.validation_log import LegacyValidationLog, ValidationLogStart
 from scripts.production.list_destination import ListDestination
@@ -35,23 +38,11 @@ class ListError(ValueError):
     """The item cannot accept the requested operation."""
 
 
-class ItemState(StrEnum):
-    NEW = "New"
-    # List 1103: the item has an owner and a place in that owner's queue.
-    QUEUED = "Queued"
-    WORKING = "Working"
-    ANSWERED = "Answered"
-    SCHEDULED = "Scheduled"
-    DELIVERED = "Delivered"
-    CLOSED = "Closed"
+class ActionChanged(ListError, question_record.AnswerRefused):
+    """The item no longer permits the action on the signed form."""
 
 
-class ItemMark(StrEnum):
-    NEEDS_ME = "Needs me"
-    WAITING_ON_QUESTION = "Waiting on question"
-    NEW_ANSWER = "New answer"
-    BLOCKED = "Blocked"
-    PAUSED = "Paused"
+AFTER_CONDITION = "Delivered"
 
 
 MARKABLE_STATES = frozenset({ItemState.NEW, ItemState.QUEUED, ItemState.WORKING})
@@ -77,20 +68,6 @@ class ReportKind(StrEnum):
     PROPOSAL = "Proposal"
     EFFICIENCY = "Efficiency"
     TASK = "Task"
-
-
-class ItemType(StrEnum):
-    """Item 941: each item has exactly one type."""
-
-    BUG = "Bug"
-    ENHANCEMENT = "Enhancement"
-    FEATURE = "Feature"
-    INVESTIGATION = "Investigation"
-    PROPOSAL = "Proposal"
-    QUESTION = "Question"
-    TASK = "Task"
-    PLAN = "Plan"
-    SCHEDULED = "Scheduled"
 
 
 OFFERED_TYPES = tuple(kind for kind in ItemType if kind not in (ItemType.PLAN, ItemType.SCHEDULED))
@@ -415,7 +392,8 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
                     "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
@@ -487,7 +465,8 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -503,9 +482,13 @@ class PageFeedback:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
 
     @property
+    def assignment_notice(self) -> bool:
+        return self.action in ("producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment")
+
+    @property
     def studio_save_notice(self) -> bool:
         return ((self.action == "action-words" and self.origin is PageNoticeOrigin.CLI)
-                or (self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
+                or (self.action in ("park", "unpause", "moved-form") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -907,6 +890,12 @@ class AwaitingInstruction(StrEnum):
 
 
 @dataclass(frozen=True)
+class AwaitingArrival:
+    """The sender holds the instruction. The producer hears of it at the report time."""
+    report_at: datetime
+
+
+@dataclass(frozen=True)
 class AwaitingConfirmation:
     deadline: datetime
 
@@ -917,18 +906,24 @@ class RunResult(StrEnum):
     MANUALLY_SETTLED = "manually settled"
 
 
-RunConfirmation = AwaitingInstruction | AwaitingConfirmation | RunResult
+RunConfirmation = AwaitingInstruction | AwaitingArrival | AwaitingConfirmation | RunResult
 
 
 class RunNotice(StrEnum):
     OWNER_START = "owner start"
     PRODUCER_START = "producer start"
+    PRODUCER_HELD = "producer held"
     PRODUCER_TIMEOUT = "producer timeout"
     # Only older records hold this phone push; the List never sends it.
     USER_TIMEOUT = "user timeout"
 
 
 START_NOTICES = (RunNotice.OWNER_START, RunNotice.PRODUCER_START)
+
+
+def run_start_notices(owner: staff.StaffId, producer: staff.StaffId) -> tuple[RunNotice, ...]:
+    """One person who is the owner and the producer gets the instruction only."""
+    return (RunNotice.OWNER_START,) if owner == producer else START_NOTICES
 
 
 TIMEOUT_NOTICES = (RunNotice.PRODUCER_TIMEOUT,)
@@ -940,6 +935,7 @@ _OLDER_TIMEOUT_NOTICES = (RunNotice.USER_TIMEOUT, RunNotice.PRODUCER_TIMEOUT)
 class NoticeState(StrEnum):
     READY = "ready"
     SENDING = "sending"
+    HELD = "held"
     ACCEPTED = "accepted"
     UNCERTAIN = "uncertain"
 
@@ -950,7 +946,7 @@ class ScheduledNotice:
     state: NoticeState = NoticeState.READY
 
     def needs_check(self) -> bool:
-        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING)
+        return self.kind is not RunNotice.USER_TIMEOUT and self.state in (NoticeState.READY, NoticeState.SENDING, NoticeState.HELD)
 
 
 @dataclass(frozen=True)
@@ -964,6 +960,12 @@ class RunDelivery:
     confirmation: RunConfirmation
     notices: tuple[ScheduledNotice, ...]
 
+    def end_hold(self, state: NoticeState = NoticeState.ACCEPTED) -> RunDelivery:
+        """Settle the held instruction and drop a held message that the producer did not get yet."""
+        return replace(self, notices=tuple(
+            replace(notice, state=state) if notice.kind is RunNotice.OWNER_START else notice for notice in self.notices
+            if notice != ScheduledNotice(RunNotice.PRODUCER_HELD)))
+
     def log_text(self) -> str:
         due = schedule_time_text(self.run.start)
         match self.confirmation:
@@ -975,6 +977,8 @@ class RunDelivery:
                 status = "Settled by a manual state change."
             case AwaitingInstruction.OWNER:
                 status = "Sending the instruction."
+            case AwaitingArrival():
+                status = "Instruction held. Not delivered yet."
             case AwaitingConfirmation():
                 owner = next(notice for notice in self.notices if notice.kind is RunNotice.OWNER_START)
                 status = ("Instruction sent. Waiting for confirmation." if owner.state is NoticeState.ACCEPTED
@@ -1135,6 +1139,7 @@ class ListItem:
     eta_move_request: EtaMoveRequest = EtaMoveRequest.ABSENT
     closed_by: str = ""
     question_history: str = ""
+    record_details: new_records.RecordDetails = data_field(default_factory=dict)
     question_registration: str = ""
     conversation: list_exchange.Conversation | None = None
 
@@ -1674,6 +1679,8 @@ def read_run_delivery(raw: object) -> RunDelivery:
         name = field_text(fields["confirmation"], "confirmation")
         if name == "waiting for confirmation":
             confirmation: RunConfirmation = AwaitingConfirmation(required_time(confirm_by))
+        elif name == "waiting for arrival":
+            confirmation = AwaitingArrival(required_time(confirm_by))
         else:
             if confirm_by:
                 raise ListError("unexpected scheduled run confirmation deadline")
@@ -2277,9 +2284,14 @@ def validate_item(item: ListItem) -> None:
         confirmation = delivery.confirmation
         if isinstance(confirmation, AwaitingConfirmation):
             validate_time(confirmation.deadline)
+        if isinstance(confirmation, AwaitingArrival):
+            validate_time(confirmation.report_at)
         timeouts = (TIMEOUT_NOTICES, _OLDER_TIMEOUT_NOTICES) if confirmation is RunResult.NOT_CONFIRMED else ((),)
         kinds = {notice.kind for notice in delivery.notices}
-        if (len(delivery.notices) != len(kinds) or kinds not in [{*START_NOTICES, *timeout} for timeout in timeouts]
+        # An older run of one person has both start notices.
+        starts = (START_NOTICES, run_start_notices(delivery.owner, delivery.producer))
+        if (len(delivery.notices) != len(kinds)
+                or kinds - {RunNotice.PRODUCER_HELD} not in [{*start, *timeout} for start in starts for timeout in timeouts]
                 or not re.fullmatch("[a-f0-9]{32}", delivery.key)
                 or delivery.key in seen_runs or delivery.log_index in seen_logs
                 or not 0 <= delivery.log_index < len(item.log)
@@ -2287,7 +2299,9 @@ def validate_item(item: ListItem) -> None:
             raise ListError("invalid scheduled run delivery or log reference")
         owner = next(notice for notice in delivery.notices if notice.kind is RunNotice.OWNER_START)
         if (confirmation is AwaitingInstruction.OWNER and not owner.needs_check()
-                or isinstance(confirmation, AwaitingConfirmation) and owner.needs_check()):
+                or isinstance(confirmation, AwaitingConfirmation) and owner.needs_check()
+                or isinstance(confirmation, AwaitingArrival) != (owner.state is NoticeState.HELD)
+                or confirmation is AwaitingInstruction.OWNER and RunNotice.PRODUCER_HELD in kinds):
             raise ListError("invalid owner instruction state for confirmation")
         seen_runs.add(delivery.key)
         seen_logs.add(delivery.log_index)
@@ -2390,7 +2404,9 @@ def item_type(item: ListItem | ListSummary) -> ItemType | NoItemType:
     return kind
 
 
-def is_question_type(item: ListItem) -> bool:
+def is_question_type(item: ListItem | ListSummary) -> bool:
+    if isinstance(item, ListSummary):
+        return item.is_question
     return (item_type(item) is ItemType.QUESTION
             or not work_type(item) and item.keyless_question_kind is not NoQuestionItem.ORDINARY)
 
@@ -2466,7 +2482,9 @@ def change_verdicts(item: ListItem, key: str) -> tuple[ChangeVerdict, ...]:
                  if isinstance(entry.what, ChangeVerdict) and entry.what.evidence_key == key)
 
 
-def shown_step(item: ListItem) -> WorkStep | NoStep:
+def shown_step(item: ListItem | ListSummary) -> WorkStep | NoStep:
+    if isinstance(item, ListSummary):
+        return item.step
     if item.state is not ItemState.WORKING:
         return NoStep.ABSENT
     seen: set[str] = set()
@@ -3006,27 +3024,29 @@ def _detail_cache_limit() -> int:
     return conf.read_or_repository("the_list").value("detail_cache_bytes", conf.positive_whole)
 
 
+def _unseen_size(value: object, seen: set[int]) -> int:
+    if isinstance(value, Enum) or id(value) in seen:
+        return 0
+    seen.add(id(value))
+    total = sys.getsizeof(value)
+    if isinstance(value, (tuple, list, frozenset, set)):
+        return total + sum(_unseen_size(child, seen) for child in cast(Iterable[object], value))
+    if isinstance(value, dict):
+        return total + sum(_unseen_size(key, seen) + _unseen_size(child, seen)
+                           for key, child in cast(dict[object, object], value).items())
+    if is_dataclass(value) and not isinstance(value, type):
+        attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
+        if attributes is not None:
+            return total + _unseen_size(attributes, seen)
+        return total + sum(_unseen_size(cast(object, getattr(value, descriptor.name)), seen)
+                           for descriptor in data_fields(value))
+    return total
+
+
 def _decoded_size(text: str, item: ListItem) -> int:
     """Count the item data and the original text once per entry."""
     seen: set[int] = set()
-
-    def size(value: object) -> int:
-        if isinstance(value, Enum) or id(value) in seen:
-            return 0
-        seen.add(id(value))
-        total = sys.getsizeof(value)
-        if isinstance(value, (tuple, list, frozenset, set)):
-            return total + sum(size(child) for child in cast(Iterable[object], value))
-        if isinstance(value, dict):
-            return total + sum(size(key) + size(child) for key, child in cast(dict[object, object], value).items())
-        if is_dataclass(value) and not isinstance(value, type):
-            attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
-            if attributes is not None:
-                return total + size(attributes)
-            return total + sum(size(cast(object, getattr(value, descriptor.name))) for descriptor in data_fields(value))
-        return total
-
-    return size(text) + size(item)
+    return _unseen_size(text, seen) + _unseen_size(item, seen)
 
 
 def _forget_decoded_item(path: Path) -> None:
@@ -3048,6 +3068,50 @@ def _keep_decoded_item(path: Path, item: _DecodedItem, limit: int) -> None:
             _decoded_items[path] = item
             _decoded_items_bytes += item.size
         _trim_decoded_items(limit)
+
+
+@dataclass(frozen=True)
+class _HeldItem:
+    """An item with the file state and the user zone that it was read in."""
+    stamp: tuple[int, ...]
+    zone: ZoneInfo
+    item: ListItem
+
+
+_held_items: ContextVar[dict[str, _HeldItem] | None] = ContextVar("held List items", default=None)
+
+
+@contextmanager
+def held_list_items() -> Generator[None]:
+    """Read each List item once in this context, and again only when its file changed.
+
+    Each read still looks at the file, so a change by another process is always seen. The detail cache keeps a
+    part of the List only; a push that adds many entries reads the whole List several times for each entry.
+    """
+    if _held_items.get() is not None:
+        yield
+        return
+    token = _held_items.set({})
+    try:
+        yield
+    finally:
+        _held_items.reset(token)
+
+
+def _held_item(held: Mapping[str, _HeldItem], path: str, zone: ZoneInfo | None) -> ListItem | None:
+    """The held item, or None when the scan did not read it or its file or the user zone changed."""
+    if (saved := held.get(path)) is not None and saved.zone == zone and saved.stamp == _file_stamp(path):
+        return saved.item
+    return None
+
+
+def _file_stamp(path: str) -> tuple[int, ...] | None:
+    """The state of a file, or None when it cannot be read; the item read then gives the error."""
+    try:
+        state = os.stat(path)
+    except OSError:
+        return None
+    return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
 
 
 def forget_deleted_items(seen: set[Path]) -> None:
@@ -3089,6 +3153,13 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
                     sources: list[Path] | None = None, retain: bool = True) -> ListItem:
     """Decode a saved item again only when its text or the user zone changed."""
     path = store.path(identity)
+    held = _held_items.get()
+    if held is not None and (saved := _held_item(held, str(path), zone)) is not None:
+        if sources is not None:
+            sources.append(path)
+        return saved
+    # The state comes before the text: a write between them leaves an old state, so the next read reads the file.
+    stamp = _file_stamp(str(path)) if held is not None else None
     try:
         text = store.text(identity, sources=sources, path=path)
     except ListError:
@@ -3096,6 +3167,13 @@ def load_from_store(store: record_store.NumberedRecords, identity: str, zone: Zo
             with _list_cache_lock:
                 _forget_decoded_item(path)
         raise
+    if held is not None:
+        fields, body = store.parse_text(identity, text)
+        allowance = AllowanceRead()
+        item = read_item(store, identity, fields, body, allowance=allowance)
+        if stamp is not None and zone is not None and not allowance.read:
+            held[str(path)] = _HeldItem(stamp, zone, item)
+        return item
     limit = _detail_cache_limit() if retain or path in _decoded_items else None
     with _list_cache_lock:
         kept = _decoded_items.get(path)
@@ -3179,7 +3257,7 @@ KNOWN_HEADERS = frozenset("""
     id number title owner producer unit state next_check eta eta_kind unread_since parked_until blocked_by
     related_to reviews tags marks requested_by opened updated closed closing_words closed_by eta_move_request
     schedule description new_item_draft_id scheduled_check run_deliveries run_delivery questions question_history
-    question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
+    record_details question_registration conversation filed_exchanges question_kind question_source_key legacy_read_replies
     asks agent_questions item_type work_group start_delay_hours needs_me_sentence report report_review_key next_step_length
     latest_status_length evidence_length done_when_length part_of design working_count not_before later_reports later_report_review_keys
     proofs sections
@@ -3313,6 +3391,7 @@ def decode_item(store: record_store.NumberedRecords, fields: dict[str, str], bod
                     retired_eta=retired_eta, eta_move_request=EtaMoveRequest(fields.get("eta_move_request", "")),
                     closed_by=fields.get("closed_by", ""),
                     question_history=fields.get("question_history", ""),
+                    record_details=new_records.decode(fields.get("record_details", "")),
                     question_registration=fields.get("question_registration", ""),
                     conversation=list_exchange.decode_conversation(fields.get("conversation", "")),
                     part_of=_part_of(int(fields["part_of"]), number) if "part_of" in fields else NoPlan.ABSENT,
@@ -3410,6 +3489,15 @@ class ListSummary:
     news_time: Timestamp
     blocked_by: tuple[ItemDependency, ...]
     start_delay_hours: int
+    step: WorkStep | NoStep
+    part_of: int | NoPlan
+    # True only if the item names a Plan and reached Delivered at least once.
+    delivered_in_plan: bool
+    plan_approved: bool
+    design: Design | NoDesign
+    not_before: Timestamp
+    is_question: bool
+    tags: tuple[Tag, ...]
 
     @property
     def id(self) -> str:
@@ -3420,19 +3508,31 @@ class ListSummary:
         return f"{self.keeper}/{self.id}"
 
 
+# The saved text of these keys is the key itself.
+_PLAIN_KEY = re.compile(r"[A-Za-z0-9 ._:/#-]+")
+
+
 def scan_list_records(*, require_root: bool = False,
                       only_items: frozenset[str] | AllItems = AllItems.INCLUDED,
+                      naming: tuple[str, ...] = (),
                       skip_unreadable: Callable[[staff.StaffId, str], bool] | None = None,
                       skip_recursive_rows: bool = True) -> tuple[ScannedListRow, ...]:
     """Read List rows. Raise an error for unreadable rows unless the caller can skip them.
+
+    With naming, decode only the rows whose saved text holds one of these keys. The search is much faster than
+    the decode of each row. A key that JSON or the record header can escape selects every row. A row with no
+    valid header still raises an error, because the scan cannot tell which keys the row held.
 
     A missing root is an incomplete scan when the caller requires the root.
     """
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
+    wanted = naming if all(_PLAIN_KEY.fullmatch(key) for key in naming) else ()
     rows: list[ScannedListRow] = []
-    path = record_store.state_root()
+    path = record_store.list_root()
     seen: set[Path] = set()
+    held = _held_items.get()
+    zone = kept_zone() if held is not None else None
     location = str(path)
     try:
         if not require_root and not record_store.saved_path_exists(path):
@@ -3451,17 +3551,24 @@ def scan_list_records(*, require_root: bool = False,
             if physical in seen:
                 continue
             seen.add(physical)
-            for row in sorted(path.iterdir()):
-                if (row.suffix != ".md" or not store.valid_id(row.stem)
-                        or only_items is not AllItems.INCLUDED and row.stem not in only_items):
+            for name in sorted(os.listdir(path)):
+                stem, suffix = os.path.splitext(name)
+                if (suffix != ".md" or not store.valid_id(stem)
+                        or only_items is not AllItems.INCLUDED and stem not in only_items):
                     continue
-                location = f"{keeper}/{row.stem}"
+                location = f"{keeper}/{stem}"
                 try:
-                    rows.append(ScannedListRow(keeper, load(keeper, row.stem)))
+                    if wanted:
+                        text = store.text(stem)
+                        _ = store.parse_text(stem, text)
+                        if not any(key in text for key in wanted):
+                            continue
+                    item = _held_item(held, f"{path}/{name}", zone) if held is not None else None
+                    rows.append(ScannedListRow(keeper, load(keeper, stem) if item is None else item))
                 except (OSError, ListError, RecursionError) as error:
                     if isinstance(error, RecursionError) and not skip_recursive_rows:
                         raise
-                    if skip_unreadable is None or not skip_unreadable(keeper, row.stem):
+                    if skip_unreadable is None or not skip_unreadable(keeper, stem):
                         raise
                     detail = " ".join(str(error).splitlines())
                     print(f"List item {location}: {detail}", file=sys.stderr)
@@ -3724,7 +3831,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "not works")
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")

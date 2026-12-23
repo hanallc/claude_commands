@@ -44,7 +44,7 @@ from types import SimpleNamespace
 from scripts.review_links.test_page_question import question_outcome
 from unittest.mock import ANY, Mock, ThreadingMock, patch
 from typing import IO, BinaryIO, ClassVar, Literal, NamedTuple, TextIO, TypedDict, cast, override
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from scripts.aws_target import admin_secrets, aws_page, aws_target, config as aws_config, ledger_test_support, test_aws_page
@@ -57,7 +57,8 @@ from scripts.build_queue import admission_wire, kill_action, memory_files
 from scripts.message import send_result, session_send
 from scripts.review_links.browser_test_support import (
     Chrome, firefox_probe_results, shared_chrome, FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, firefox_start_failure,
-    firefox_test_environment, shared_firefox,
+    firefox_test_environment, shared_firefox, firefox_probe_failure, marionette_command, marionette_limit,
+    USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
 from scripts.review_links.server_test_support import started_review_server
 from scripts.review_links.setting_controls_test_support import (
@@ -66,9 +67,9 @@ from scripts.review_links.setting_controls_test_support import (
 from scripts.production.issues import Issue
 from scripts.review_links import (
     test_change_page, for_you_page, go_ledger, new_item_dialog, page_frame, record_table, reply_proofs,
-    reply_tokens, review_link, review_submissions, studio_cache, accounts_page, alerts_page, answer_sources,
+    reply_tokens, review_link, review_submissions, unapplied_saves, studio_cache, accounts_page, alerts_page, answer_sources,
     change_browser, change_page, console, for_you, image_store, images, list_page, new_item, refusal_answer_index,
-    review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
+    decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     settings_page, studio_page, staff_names,
 )
 from scripts.lib import atomic_file, conf, models_registry, conf_reads
@@ -486,6 +487,14 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
         class ReviewFixtureHandler(serve.ReviewLinksHandler):
             @override
+            def store_direct(self, route: SplitResult, apply: Callable[[], None], received: bytes | None = None) -> None:
+                # The next save of an item runs in its own request only after this call ends.
+                posts = (review_posts if route.path in serve.CARD_SAVE_PATHS else
+                         list_posts if route.path in serve.LIST_ACTION_PATHS else HandlerCalls())
+                with posts.running():
+                    super().store_direct(route, apply, received)
+
+            @override
             def review_post(self) -> None:
                 with review_posts.running():
                     super().review_post()
@@ -521,6 +530,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     @override
     def tearDown(self) -> None:
+        # A held send goes through this server, so each one finishes before the server stops, as in the live server.
+        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
         # Finish writes before test cleanups restore the state folders.
         self.server.shutdown()
         self.finish_background_writes()
@@ -1928,8 +1939,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             with reply_lock:
                 self.assertTrue(original_holds.stop_if_idle())
         folder = self.server.store_folder / send_hold.HOLD_FOLDER
-        guard = send_hold.released_file(send_hold.REPLAY_GUARD_RESPONSE)
-        atomic_file.write_text_atomic(folder / f'{held["hold"]}.json', json.dumps(guard))
+        legacy = send_hold.failed("The send may have left. Check before you send again.")
+        atomic_file.write_text_atomic(folder / f'{held["hold"]}.json', json.dumps(send_hold.released_file(legacy)))
         if list_saved:
             with capture_sender("send_to_staff") as send:
                 status, result = self.post(studio_page.PAGE_PATH, body, headers={send_hold.REPLAY_HEADER: "1"})
@@ -1939,7 +1950,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         attempts_folder = self.server.review_attempts.folder
         reopened = serve.ReviewSaveAttempts(attempts_folder)
         replay = Mock()
-        holds = send_hold.Holds(folder, replay, record_replay=reopened.record_hold_replay)
+        holds = serve.StudioSendHolds(folder, replay, attempts=reopened)
         self.addCleanup(holds.stop_if_idle)
         holds.recover()
         replay.assert_not_called()
@@ -1976,26 +1987,61 @@ class ReviewLinksServerFixture(unittest.TestCase):
 
     def assert_stale_review_actions(self, case: ReviewPageFixture,
                                     scenarios: tuple[tuple[str, str], ...]) -> None:
+        for key in dict.fromkeys(key for key, _ in scenarios):
+            review_actions.record_action(review_items.read_reply_target(case.root, key, staff.snapshot()), 'Earlier words.')
         for key, outcome in scenarios:
             with self.subTest(key=key, outcome=outcome):
                 cache = review_page.ReviewSnapshotCache(case.root, start_worker=False)
                 try:
-                    self.assert_conflict_after_a_new_later_time(case, cache, key, outcome)
+                    self.assert_kept_after_a_new_later_time(case, cache, key, outcome)
                 finally:
                     cache.close()
                     review_later.path().unlink(missing_ok=True)
 
-    def assert_conflict_after_a_new_later_time(self, case: ReviewPageFixture,
-                                               cache: review_page.ReviewSnapshotCache, key: str, outcome: str) -> None:
+    def source_without_log(self, item: review_items.ReviewItem) -> tuple[object, tuple[review_events.ReviewLog, ...]]:
+        """Return all other saved data of the source, and its log."""
+        path = review_items.source_path(item)
+        text = path.read_text()
+        if isinstance(item.source, review_items.EfficiencySource):
+            reviews = efficiency_reviews.stored_reviews(efficiency_reviews.path(path))
+            review = cast(dict[str, object], reviews[decision_store.efficiency_identity(item)])
+            return (text, reviews), review_events.from_rows(cast(list[review_events.StoredReviewLog], review.pop('log')))
+        saved, = cast(list[str], re.findall(r'"\[\{\\"time\\": (?:[^"\\]|\\.)*"|\[\{"time": .*\}\]', text))
+        log = cast(str, json.loads(saved)) if saved.startswith('"') else saved
+        return text.replace(saved, ''), review_events.decode(log)
+
+    def assert_only_the_words_are_new(self, item: review_items.ReviewItem, note: unapplied_saves.Note,
+                                      source: tuple[object, tuple[review_events.ReviewLog, ...]],
+                                      listed: list_records.ListItem | investigation.NoListDestination) -> None:
+        fields, log = self.source_without_log(item)
+        self.assertEqual(fields, source[0])
+        if not note.keeper:
+            self.assertEqual(log[:-1], source[1])
+            self.assertTrue(note.reason)
+            message = (f'nate pressed {note.action} on {note.identity}. The action was not applied.\n'
+                       + f'Reason: {note.reason}\n{note.words}')
+            self.assertEqual((log[-1].who, log[-1].words, log[-1].feedback_request_id), ('nate', message, ''))
+            return
+        self.assertEqual(log, source[1])
+        current = list_records.load(note.keeper, note.identity)
+        self.assertEqual(current.log[-1].what, replace(note.feedback(), state='sent'))
+        if isinstance(listed, list_records.ListItem):
+            self.assertEqual(replace(current, updated=listed.updated, log=current.log[:-1]), listed)
+
+    def assert_kept_after_a_new_later_time(self, case: ReviewPageFixture,
+                                           cache: review_page.ReviewSnapshotCache, key: str, outcome: str) -> None:
         read = review_items.read_current
         until = datetime.fromisoformat('2031-12-01T18:30:00-05:00')
         snapshot = cache.get()
-        request = case.card_body(snapshot, key, outcome, 'These words must stay unsaved.')
+        words = 'These words stay on the item.'
+        request = case.card_body(snapshot, key, outcome, words)
         if outcome == 'later':
             request += '&later=2099-01-01T12%3A00'
+        source = self.source_without_log(snapshot.records[key])
+        listed = review_actions.review_destination(snapshot.records[key])
+        if isinstance(listed, list_destination.ListDestination):
+            listed = list_records.load(listed.keeper, f'L{listed.number}')
         changed = False
-        path = review_items.source_path(snapshot.records[key])
-        before = path.read_bytes()
 
         def insert_later_after_read(root: Path, item: review_items.ReviewItem,
                                     members: staff.StaffSnapshot, *, include_filed: bool = False,
@@ -2008,15 +2054,12 @@ class ReviewLinksServerFixture(unittest.TestCase):
             return current
 
         with patch.object(self.server, 'review_cache', cache), patch.object(
-                self.server, 'delivery_status', case.status), patch.object(change_page, 'send_to_staff') as sent, patch.object(
+                self.server, 'delivery_status', case.status), patch.object(
                 review_items, 'read_current', side_effect=insert_later_after_read):
-            status, reply = self.post(review_page.PAGE_PATH, request)
-            if status == 200:
-                self.assertTrue(case.fixture.delivery_done.wait(TEST_HANG_GUARD_SECS))
-            self.assertEqual(status, 409, reply)
-            sent.assert_not_called()
+            label = unapplied_saves.button_name(review_page.PAGE_PATH, parse_qs(request))
+            note = self.post_kept(review_page.PAGE_PATH, request, label, words)
         self.assertTrue(changed)
-        self.assertEqual(path.read_bytes(), before)
+        self.assert_only_the_words_are_new(snapshot.records[key], note, source, listed)
         self.assertEqual(review_later.times().get(key), until)
         self.assertEqual(cache.get().records[key].state, snapshot.records[key].state)
 
@@ -2028,6 +2071,40 @@ class ReviewLinksServerFixture(unittest.TestCase):
             return response.status, {name.lower(): value for name, value in response.getheaders()}, response.read()
         finally:
             connection.close()
+
+    def post_kept(self, path: str, form: str, label: str, words: str, *, attempt: str = "") -> unapplied_saves.Note:
+        """Check the reply, the saved words and the one message to the producer."""
+        hold = send_hold.new_hold_id()
+        headers = {send_hold.REQUEST_HEADER: hold}
+        if attempt:
+            headers[review_page.SAVE_ATTEMPT_HEADER] = attempt
+        server = self.server
+        root = server.review_cache.root if path in serve.CARD_SAVE_PATHS else server.store_folder
+        with (patch.object(server, "store_folder", root), patch.object(review_link, "review_root", return_value=root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            status, body = self.post(path, form, origin=f"http://127.0.0.1:{self.port}", headers=headers)
+            if status == 202:
+                # The page reads the result of a Not fixed save from its hold.
+                saved = server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(saved, send_hold.HeldResponse), saved
+                status, body = saved.status, saved.body
+            self.assertEqual(status, 200, body[:400])
+            result = cast(dict[str, object], json.loads(body))
+            self.assertIs(result.get("applied"), False, result)
+            self.assertEqual(result["action"], label)
+            note = unapplied_saves.find(root, hold)
+            assert isinstance(note, unapplied_saves.Note)
+            self.assertEqual(note.words, words)
+            sent.assert_called_once()
+            recipient, _, message = cast(tuple[str, str, str], sent.call_args.args)
+            self.assertEqual(recipient, note.producer)
+            self.assertIn(label, message)
+            self.assertIn(words, message)
+            if note.keeper:
+                item = list_records.load(note.keeper, note.identity)
+                feedback = the_list.feedback_requests(item)[note.request]
+                self.assertEqual((feedback.action, feedback.form_words, feedback.state), ("not-applied", words, "sent"))
+            return note
 
     def post(self, path: str, body: str, *, origin: str = "", headers: Mapping[str, str] | None = None,
              wait_for_delivery: bool = True) -> tuple[int, bytes]:
@@ -2199,8 +2276,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
 
         def check_routes(message: bytes, count: int, *, expect_partial: bool = False,
                          measure_index: bool = False) -> None:
-            for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console",
-                          "/console/for-you.json?view=count"):
+            for route in (for_you_page.PAGE_PATH, "/console/for-you.json?view=console"):
                 reads: dict[str, int] = {}
                 index_reads: dict[str, int] = {}
                 with self.subTest(route=route, count=count), ExitStack() as probes:
@@ -2241,17 +2317,9 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                         self.assertIn(message, reply.body)
                     else:
                         result = cast(dict[str, object], json.loads(reply.body))
-                        if route.endswith("view=console"):
-                            parts = cast(list[str], result.get("kept_parts", []))
-                            self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, expect_partial, result)
-                            self.assertEqual(result["count"], count)
-                        elif expect_partial:
-                            self.assertIs(result.get("partial"), True)
-                            self.assertIs(result["available"], False)
-                            self.assertEqual(result["other_count"], count)
-                        else:
-                            self.assertIs(result["available"], True)
-                            self.assertEqual(result["count"], count)
+                        parts = cast(list[str], result.get("kept_parts", []))
+                        self.assertEqual(for_you.ForYouCountPart.REFUSAL_QUESTIONS in parts, expect_partial, result)
+                        self.assertEqual(result["count"], count)
 
         rebuild = rebuild_row.RebuildAnswer((), False, needs=())
         with (patch.dict(os.environ, {"REVIEW_LINKS_ROOT": str(case.root)}),
@@ -2874,7 +2942,7 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
         record = kill_action.SavedKillAction("a" * 32, run, saved, staff.StaffId("fixture"), "fixture",
                                               kill_action.FinishedStop(1000), kill_action.OutsideCommandTree())
         folder = self.root / ".review-link-build-kill"
-        folder.mkdir()
+        folder.mkdir(exist_ok=True)
         _ = (folder / f"{run.reference}.json").write_text(admission_wire.encode_record(record))
         self.publish_kill_rows(run.reference)
         actions = kill_action.KillActions(self.root)
@@ -3239,6 +3307,15 @@ class ReviewWatchFixtureCache(review_page.ReviewSnapshotCache):
         with patch.object(self._wake, 'wait', side_effect=wait):
             self._update()
         self._stop.clear()
+
+
+@dataclass(frozen=True)
+class ReviewFirefox:
+    send: Callable[..., object]
+    page_load_strategy: str
+
+    def __call__(self, name: str, **parameters: object) -> object:
+        return self.send(name, **parameters)
 
 
 class ReviewPageFixture(unittest.TestCase):
@@ -4059,7 +4136,7 @@ STEPS
 
     @classmethod
     @contextmanager
-    def start_firefox(cls) -> Generator[Callable[..., object]]:
+    def start_firefox(cls) -> Generator[ReviewFirefox]:
         with tempfile.TemporaryDirectory(prefix='review-firefox-') as temporary:
             profile = Path(temporary)
             _ = (profile / 'user.js').write_text(FIREFOX_TEST_PREFS)
@@ -4078,7 +4155,7 @@ STEPS
 
     @staticmethod
     @contextmanager
-    def marionette_commands(browser: ManagedProcess[bytes]) -> Generator[Callable[..., object]]:
+    def marionette_commands(browser: ManagedProcess[bytes]) -> Generator[ReviewFirefox]:
         output = browser.stdout
         assert output is not None
         descriptor = output.fileno()
@@ -4123,12 +4200,13 @@ STEPS
 
             sequence = 0
 
-            def command(name: str, **parameters: object) -> object:
+            def command(name: str, *, timeout: float = USE_SESSION_TIMEOUT, **parameters: object) -> object:
                 nonlocal sequence
                 sequence += 1
                 payload = json.dumps([0, sequence, name, parameters]).encode()
-                connection.sendall(str(len(payload)).encode() + b':' + payload)
-                message = receive()
+                with marionette_limit(connection, timeout), marionette_command(browser, name):
+                    connection.sendall(str(len(payload)).encode() + b':' + payload)
+                    message = receive()
                 if not isinstance(message, list):
                     raise AssertionError(f'{name}: {message}')
                 fields = cast(list[object], message)
@@ -4137,10 +4215,10 @@ STEPS
                 return fields[3]
 
             _ = receive()
-            _ = command('WebDriver:NewSession', capabilities={})
-            _ = command('WebDriver:SetTimeouts', pageLoad=30000, script=30000)
+            session = cast(dict[str, dict[str, str]], command('WebDriver:NewSession', pageLoadStrategy='none'))
+            _ = command('WebDriver:SetTimeouts', script=30000)
             connection.settimeout(45)
-            yield command
+            yield ReviewFirefox(command, session['capabilities']['pageLoadStrategy'])
 
     @contextmanager
     def firefox_commands(self, url: str) -> Generator[Callable[..., object]]:
@@ -4173,15 +4251,25 @@ STEPS
             send = self.firefox()
             if send is not opened[0]:
                 opened = send, open_tab(send)
+                wait_for_firefox_load(send, url)
             return send(name, **parameters)
 
-        try:
-            yield command
-        finally:
+        def close_tab() -> None:
             send, original = opened
             if self.browser_session is not None and send is self.browser_session[0]:
                 _ = send('WebDriver:CloseWindow')
                 _ = send('WebDriver:SwitchToWindow', handle=original)
+
+        try:
+            yield command
+        except BaseException as error:
+            try:
+                close_tab()
+            except Exception as cleanup_error:
+                error.add_note(f"Firefox tab cleanup failed: {cleanup_error}")
+            raise
+        else:
+            close_tab()
 
     def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                           route: str = '/') -> None:
@@ -4192,18 +4280,15 @@ STEPS
     def open_single_origin_tab(destination: str) -> Generator[Callable[..., object]]:
         browser = shared_firefox()
         with browser.single_origin_page(destination, 1600, 1100):
-            def command(name: str, **parameters: object) -> object:
-                return browser.command(name, parameters)
-
-            yield command
+            yield browser.send
 
     def run_single_origin_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                                 route: str) -> None:
-        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab)
+        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab, shared_firefox().log)
 
     def run_probe_with_tab(
         self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, route: str,
-        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]],
+        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]], log: Path | None = None,
     ) -> None:
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
@@ -4211,12 +4296,7 @@ STEPS
             try:
                 with open_tab(f'http://127.0.0.1:{server.server_port}{route}') as command:
                     if not complete.wait(TEST_HANG_GUARD_SECS):
-                        try:
-                            state = command('WebDriver:ExecuteScript', args=[], script=
-                                'return {visibilityState:document.visibilityState, hasFocus:document.hasFocus()};')
-                        except (AssertionError, OSError, RuntimeError) as error:
-                            state = f'unavailable ({error})'
-                        self.fail(f'The browser did not post the probe result. Page state {state!r}.')
+                        self.fail(firefox_probe_failure('The browser did not post the probe result.', command, log))
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)

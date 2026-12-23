@@ -378,11 +378,17 @@ def consume_launch_permission(launch: GuestLaunchRecovery, dispatch: GuestGateDi
     gate_holder, = launch.holders
     assignment, reference = dispatch.assignment, dispatch.claim
     holder = placement.ClaimHolderIdentity(store.host_name(), gate_holder.pid, gate_holder.start)
-    try:
-        permission = admission_client.consume_permission(
-            wire.ConsumePermission(admission_client.request_id(), assignment, reference, holder, guest_proof_required=True))
-    except wire.AdmissionUnavailable as error:
-        raise GuestPermissionUnknown(f'the launch permission is unavailable: {error}', reference) from error
+    while True:
+        try:
+            permission = admission_client.consume_permission(
+                wire.ConsumePermission(admission_client.request_id(), assignment, reference, holder, guest_proof_required=True))
+        except wire.AdmissionUnavailable as error:
+            raise GuestPermissionUnknown(f'the launch permission is unavailable: {error}', reference) from error
+        if not (isinstance(permission, wire.DispatchStatus)
+                and permission.permission == placement.NoLaunchPermission(placement.TARGET_HOLD_CHANGING)):
+            break
+        # Another command holds a hold or claim lock for a moment. The run keeps its place and asks again.
+        sleep(conf.read_or_repository('build_admission', missing_keys_from_repository=True).number('waiting_pass_seconds'))
     if isinstance(permission, wire.DispatchStatus):
         reason = f'the queue refused the launch permission: {permission.reason}'
         if isinstance(permission.permission, placement.PermissionConsumed):

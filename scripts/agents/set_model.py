@@ -228,7 +228,7 @@ def _codex_model_labels(home: Path, model: str) -> set[str]:
 
 
 def _codex_footer_matches(footer: tuple[str, ...], labels: set[str], effort: str) -> bool:
-    fields = {field.strip() for line in footer for field in line.split(" · ")}
+    fields = {field.strip() for line in footer for field in line.split("|")}
     return any(f"{label} {effort}{tier}" in fields for label in labels for tier in ("", " fast", " standard", " flex"))
 
 

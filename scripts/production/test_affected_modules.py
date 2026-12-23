@@ -34,7 +34,7 @@ from scripts.production.extraction_worker_test_support import (
     block_extraction_worker, fail_extraction_worker, kill_extraction_worker_for_new_test,
 )
 from scripts.test_times import module_run
-from scripts.test_times.gate_record import module_read_record
+from scripts.test_times.gate_record import ModuleReadRecord, module_read_record
 from scripts.test_times.gate_record_test_support import gate_run
 
 # Pooled tests use three spawn workers: more than two slices, and a fixed
@@ -493,6 +493,49 @@ class AffectedModulesTests(unittest.TestCase):
             "scripts/checks/test_a.py": module_read_record(["baseline"], ["baseline"], ["baseline"]),
             "scripts/checks/test_b.py": module_read_record(["later"], ["later"], ["later"]),
         })
+
+    def test_an_early_selection_is_used_only_while_its_inputs_are_the_same(self) -> None:
+        self.write("scripts/shared.py", "VALUE = 1\n")
+        self.add_test("checks/test_shared.py", "from scripts import shared\n")
+        self.add_test("checks/test_reader.py", "VALUE = 1\n")
+        self.certify()
+        self.write("assets/input", "first\n")
+        middle = self.commit()
+        self.write("scripts/shared.py", "VALUE = 2\n")
+        _ = self.commit()
+        path = self.repo / ".git/early-selection"
+        self.assertEqual(affected.read_early_selection(path), affected.NO_EARLY_SELECTION)
+        fresh = affected.RecordsFresh(datetime.now(UTC), 48)
+        reads = {module.relative_to(self.repo).as_posix(): module_read_record([], [], []) for module in self.modules}
+        changed_reads = {**reads, "scripts/checks/test_reader.py": module_read_record([], [], ["assets/input"])}
+
+        def select(records: dict[str, ModuleReadRecord], *, graph: bool) -> affected.AffectedSelection:
+            no_graph = AssertionError("The early selection needs no graph")
+            with (mock.patch.object(affected, "latest_module_reads", return_value=affected.LatestReads(records, fresh)),
+                  mock.patch.object(affected, "worktree_files", wraps=affected.worktree_files,
+                                    side_effect=None if graph else no_graph) as files):
+                result = affected.select_affected(self.repo, self.base, self.modules, affected.dirty_paths(self.repo),
+                                                  early=affected.read_early_selection(path))
+            assert isinstance(result, affected.AffectedSelection), result
+            self.assertEqual(files.call_count, int(graph))
+            return result
+
+        early = select(reads, graph=True)
+        self.assertEqual([module.name for module in early.modules], ["test_shared.py"])
+        affected.write_early_selection(path, self.repo, early)
+        self.assertEqual(select(reads, graph=False), early)
+
+        with self.subTest(change="new test records name one more module"):
+            self.assertEqual([module.name for module in select(changed_reads, graph=True).modules],
+                             ["test_shared.py", "test_reader.py"])
+        with self.subTest(change="main moved"):
+            _ = self.git("update-ref", "refs/remotes/origin/main", middle)
+            self.assertEqual(select(reads, graph=True).base.commit, middle)
+            _ = self.git("update-ref", "-d", "refs/remotes/origin/main")
+            self.assertEqual(select(reads, graph=False), early)
+        with self.subTest(change="the checkout has an uncommitted change"):
+            self.write("scripts/checks/test_reader.py", "VALUE = 2\n")
+            self.assertIn("test_reader.py", [module.name for module in select(reads, graph=True).modules])
 
     def test_no_recent_ancestor_requires_all_modules(self) -> None:
         log = self.repo / ".git/buildlog/mac/fixture.jsonl"
@@ -2055,6 +2098,41 @@ def shadow(root):
                                       [self.repo / "scripts" / path for path in
                                        ("checks/test_direct.py", "component/test_named.py",
                                         "component/test_plain.py", "component/test_comment.py")])
+
+    def test_loaded_modules_selects_only_checks_of_the_stated_modules(self) -> None:
+        changed = "scripts/component/subject.py"
+        script = "scripts/tools/command.py"
+        self.write(changed, "VALUE = 1\n")
+        self.write("scripts/adapters/adapter.py", "import scripts.component.subject\n")
+        self.write(script, "import scripts.adapters.adapter\nMODULES = ['scripts.component.subject']\n")
+        self.write("scripts/lib/module_budget.py", "")
+        command = "from scripts.tools import command\n"
+        budget = command + "from scripts.lib import module_budget\n"
+        self.add_test("checks/test_loaded.py", budget + "module_budget.loaded_modules(command.__file__, [], {})\n")
+        self.write("scripts/checks/load_test_support.py", command
+                   + "from scripts.lib.module_budget import loaded_modules\nloaded_modules(command.__file__, [], {})\n")
+        self.add_test("checks/test_fixture.py", "from scripts.checks import load_test_support\n")
+        self.add_test("checks/test_alias.py", command + "from scripts.lib import module_budget as budget\n"
+                      + "budget.loaded_modules(command.__file__, [], {})\n")
+        self.add_test("checks/test_memory.py", budget + "module_budget.process_memory(1)\n")
+        self.add_test("checks/test_command.py", command)
+        self.certify()
+        self.write(changed, "VALUE = 2\n")
+        _ = self.commit()
+        plain = self.selection()
+        loading = ["test_loaded.py", "test_fixture.py", "test_alias.py"]
+        self.assertCountEqual([module.name for module in plain.modules], loading)
+        explained = affected.select_affected(self.repo, self.base, self.modules, set(), explain=True)
+        assert isinstance(explained, affected.AffectedSelection)
+        self.assertEqual(explained.modules, plain.modules)
+        self.assertCountEqual([row.module for row in explained.evidence], plain.modules)
+        for row in explained.evidence:
+            self.assertIn(affected.SelectionMatch(affected.EvidenceKind.NAMED_PATH, changed, script,
+                                                  "scripts.component.subject"), row.matches)
+        self.certify()
+        self.write("scripts/component/__init__.py", "import json\n")
+        _ = self.commit()
+        self.assertCountEqual([module.name for module in self.selection().modules], loading)
 
     def test_complete_path_tokens_select_only_the_test_that_names_the_path(self) -> None:
         self.write("config/custom.json", "{}\n")

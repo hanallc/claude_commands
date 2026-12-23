@@ -1804,6 +1804,44 @@ print('two homes isolated; recorder lock retained; caller restored')
             at=at,
         )
 
+    def test_start_run_saves_an_outside_plan_only_if_the_file_exists(self) -> None:
+        unit = recorded_unit("Example", "unit-a", self.working_dir,
+                             self.root / "example-production.md", plan="docs/old.md")
+        plan = self.root / "outside.md"
+        arguments = ("start-run", "--session-dir", str(unit_runs.RUN_ROOT / "outside-plan"),
+                     "--working-dir", str(self.working_dir), "--plan-doc", str(plan),
+                     "--main-family", "codex", "--main-model", "gpt-main", "--main-effort", "xhigh",
+                     "--main-session-id", str(unit.current_session))
+        refused = self.run_failing_command(*arguments, at=1_700_000_000)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(str(plan), refused.stderr)
+        target = self.root / "target.md"
+        _ = target.write_text("# Outside plan\n\n## Delegation Context\n\n- **Project:** Example\n")
+        plan.symlink_to(target)
+        relative = tuple(os.path.relpath(plan, self.working_dir) if arg == str(plan) else arg for arg in arguments)
+        refused = self.run_failing_command(*relative, at=1_700_000_001)
+        self.assertIn("inside the working directory", refused.stderr)
+        _ = self.run_command(*arguments, at=1_700_000_001)
+        state = self.read_state(unit_runs.RUN_ROOT / "outside-plan")
+        self.assertEqual(state["project_plan_doc"], str(target.resolve()))
+        config = unit_config.read(self.working_dir)
+        assert isinstance(config, unit_config.UnitConfig)
+        self.assertEqual(config.plan, unit_config.PlanFile(plan))
+        plan.unlink()
+        refused = self.run_failing_command(*arguments, at=1_700_000_002)
+        self.assertIn(f"Missing plan file: {plan}", refused.stderr)
+
+    def test_start_run_reuses_a_relative_outside_plan_for_a_run_without_a_unit(self) -> None:
+        plan = self.root / "outside.md"
+        _ = plan.write_text("# Outside plan\n\n## Delegation Context\n\n- **Project:** Example\n")
+        session_dir = self.root / "run-without-unit"
+        for at in (1_700_000_000, 1_700_000_001):
+            _ = self.run_command(
+                "start-run", "--session-dir", str(session_dir), "--working-dir", str(self.working_dir),
+                "--plan-doc", os.path.relpath(plan, self.working_dir),
+                "--main-family", "codex", "--main-model", "gpt-main", "--main-effort", "xhigh", at=at)
+        self.assertEqual(self.read_state(session_dir)["project_plan_doc"], str(plan.resolve()))
+
     def test_start_run_assigns_its_plan_to_the_registered_unit(self) -> None:
         unit = recorded_unit("Example", "unit-a", self.working_dir,
                              self.root / "example-production.md", plan="docs/old.md")
@@ -9779,6 +9817,60 @@ with patch.object(fcntl, "flock", admission):
         finished = self.phase_events("finish-older-phase", "phase_finished")[-1]
         self.assertEqual(finished.get("phase_id"), "6")
         self.assertNotIn("pass_instance_id", finished)
+
+    def test_item_checkpoint_and_next_start_before_delivery(self) -> None:
+        from scripts.production import list_records, list_settings, the_list
+        from scripts.production.staff_test_support import fixture_list_producer
+
+        self.enterContext(patch.dict(os.environ, {"CONF_DIR": str(self.root)}))
+        keeper = fixture_list_producer().id
+        owner = fixture_member("showrunner", name="item-owner").id
+        list_settings.write_model(list_records.folder(keeper), list_settings.Model.NEW)
+        item = the_list.add(keeper, "Fix the page", owner=owner, source="nate",
+                            changes={"item_type": list_records.ItemType.BUG, "state": list_records.ItemState.WORKING})
+        assert isinstance(item.opened, datetime)
+        start = int(item.opened.timestamp()) + 1
+        run = self.start_run("item-checkpoint", start, unit_owned=True)
+        plan = self.working_dir / "docs" / "item-checkpoint.md"
+        text = plan.read_text() + "\n## Phases\n\n### Phase 99 — Other work  · status: todo\n"
+        _ = plan.write_text(text)
+        phase = str(item.number)
+        self.start_numbered_phase(run, phase, start + 1, "--item", item.id)
+        self.start_numbered_phase(run, phase, start + 2, "--item", item.id)
+        store = list_records.item_store(keeper)
+        lock = store.lock_path()
+        lock.unlink()
+        lock.mkdir()
+        try:
+            self.start_slot_pass(run, "review", "review", start + 3)
+            self.assertIn(item.id, self.last_recorder_stderr)
+            self.assertEqual(self.pass_slots(run)["review"]["kind"], "review")
+        finally:
+            lock.rmdir()
+        self.finish_slot_pass(run, "review", "completed", start + 4)
+        commit = self.fixture_commit("Item checkpoint")
+        command = ("checkpoint", "--session-dir", str(run), "--phase-id", phase, "--commit", commit)
+        event = self.run_command(*command, at=start + 5)
+        self.assertEqual(self.run_command(*command, at=start + 6), event)
+        self.finish_numbered_phase(run, start + 7, "--phase-id", phase)
+        self.start_numbered_phase(run, "2", start + 8, "--item", "L2")
+        late = self.run_command(*command[:-1], self.fixture_commit("Late checkpoint"), "--closed", at=start + 9)
+        saved = list_records.load(keeper, item.id)
+        self.assertIs(saved.state, list_records.ItemState.WORKING)
+        self.assertIs(list_records.shown_step(saved), list_records.WorkStep.MERGING)
+        self.assertEqual([entry.what.event_id for entry in saved.log if isinstance(entry.what, list_records.StepStarted)
+                          and entry.what.step is list_records.WorkStep.MERGING], [event, late])
+        self.assertEqual(recorder_state.open_phase_ids(self.read_state(run)), ["2"])
+        self.assertEqual(plan.read_text(), text)
+        self.finish_numbered_phase(run, start + 10, "--phase-id", "2")
+        rejected = self.run_failing_command("start-phase", "--session-dir", str(run), "--phase-id", "98",
+                                            "--phase-title", "Missing phase", "--item", item.id, at=start + 11)
+        self.assertIn("Phase 98 has no heading in", rejected.stderr)
+        self.start_numbered_phase(run, "99", start + 12, "--item", item.id)
+        self.start_numbered_phase(run, "99", start + 13, "--item", item.id)
+        planned = work_record.read(phase_paths.phase_directory(run, "99"))
+        self.assertEqual(planned, work_record.WorkRecord(work_record.WorkKind.PHASE, "99", item.id,
+                                                        pass_recorder.iso_time(start + 12)))
 
     def test_a_phase_records_its_work_and_its_end(self) -> None:
         started_at = 42_000

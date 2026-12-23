@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, cast
@@ -85,9 +86,26 @@ def read_model(folder: Path) -> Model:
     return Model(_read(folder / MODEL_FILE).get("model", Model.OLD))
 
 
+def now() -> datetime:
+    return datetime.now(UTC)
+
+
+def read_since(folder: Path) -> list_records.Timestamp:
+    fields = _read(folder / MODEL_FILE)
+    since = fields.get("since")
+    if fields.get("model") == Model.NEW and isinstance(since, str):
+        return list_records.time_value(since)
+    return list_records.NoTimestamp.UNSET
+
+
 def write_model(folder: Path, model: Model) -> None:
     path = folder / MODEL_FILE
-    _write(path, {**_read(path), "model": Model(model)})
+    fields = _read(path)
+    if model is Model.NEW and fields.get("model") != Model.NEW:
+        fields["since"] = now().isoformat()
+    elif model is Model.OLD:
+        _ = fields.pop("since", None)
+    _write(path, {**fields, "model": Model(model)})
 
 
 def read_routes(folder: Path) -> dict[Family, Route]:
@@ -95,12 +113,20 @@ def read_routes(folder: Path) -> dict[Family, Route]:
     return {family: Route(fields.get(family, Route.SOURCE)) for family in Family}
 
 
-def is_moved(family: Family, *, sources: list[Path] | None = None) -> bool:
+def active_keeper() -> staff.StaffRow | None:
+    """Find the List whose routes Studio reads."""
+    return record_store.list_keeper(conf.read("console"), staff.snapshot())
+
+
+def is_moved(family: Family, *, sources: list[Path] | None = None, writing: bool = False) -> bool:
     """Tell if the List items hold the records of this family. Read the setting again for each call."""
-    keeper = record_store.list_keeper(conf.read("console"), staff.snapshot())
-    if keeper is None:
+    try:
+        keeper = staff.list_keeper_id()
+    except staff.ListKeeperUnset as error:
+        if writing:
+            raise conf.Unusable(str(error)) from error
         return False
-    folder = list_records.folder(keeper.id)
+    folder = list_records.folder(keeper)
     if sources is not None:
         sources.append(folder / ROUTES_FILE)
     return read_routes(folder)[family] is Route.MOVED

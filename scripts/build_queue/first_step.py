@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from functools import partial
 from importlib import import_module
 from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
@@ -18,7 +19,7 @@ from scripts.build_queue import admission_client as client, admission_protocol a
 from scripts.build_queue import admission_records as records
 from scripts.build_queue import execution_identity, placement, queue_place
 from scripts.buildlog import store, treekey
-from scripts.lib import build_folders, conf
+from scripts.lib import build_folders, cancellation, conf
 from scripts.lib.build_copies import CopyQueuePosition
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, FirstStepRefused as FirstStepRefused, StepJob
 from scripts.build_queue.admission_wire import (
@@ -660,7 +661,7 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
                                      run_kind=run_kind).refresh(), sidecar=str(sidecar),
                     trace_sampling=wire.ProcessTreeTraceSampling())
     # A placement with no source key always ends in the gate's source check refusal, so refuse before placement.
-    tree_key = treekey.read_tree_key(str(source))
+    tree_key = read_source_key(source)
     if isinstance(tree_key, treekey.KeyUnread):
         raise FirstStepRefused(f'The source tree key cannot be read: {tree_key.reason}')
     source_key = execution_identity.SourceKeyKnown(tree_key)
@@ -685,19 +686,31 @@ def _gate_request(command: Sequence[str], source: Path, targets: placement.GateT
         local=queue_place.local_context(local))
 
 
-def source_mismatch(assignment: placement.PlacementAssignment, source: Path) -> str | None:
-    """Check the current checkout against the assignment source key.
+def read_source_key(source: Path) -> str | treekey.KeyUnread:
+    """The key of the checkout, or the two reasons when a second read fails too.
 
-    A mismatch gives both keys and the read result, so the refusal saves them; a match gives None.
+    A failed read says nothing about the files: git can pass its time limit while the disk is busy.
     """
-    key = treekey.tree_key(str(source))
-    if key is not None and assignment.source_key == execution_identity.SourceKeyKnown(key):
-        return None
+    first = treekey.read_tree_key(str(source))
+    if not isinstance(first, treekey.KeyUnread):
+        return first
+    second = treekey.read_tree_key(str(source))
+    if not isinstance(second, treekey.KeyUnread):
+        return second
+    return treekey.KeyUnread(f'first read: {first.reason}; second read: {second.reason}')
+
+
+def source_refusal(assignment: placement.PlacementAssignment, source: Path) -> str | None:
+    """Why the current checkout cannot use the assignment, or None when its key is the assignment source key."""
+    key = read_source_key(source)
+    if isinstance(key, treekey.KeyUnread):
+        return f'The source tree key cannot be read: {key.reason}'
     placed = assignment.source_key
+    if placed == execution_identity.SourceKeyKnown(key):
+        return None
     placed_text = (f'placement key {placed.key}' if isinstance(placed, execution_identity.SourceKeyKnown)
                    else f'placement key unavailable ({placed.reason})')
-    read_text = f'checkout key {key}' if key is not None else 'checkout key read failed'
-    return f'{placed_text}, {read_text}'
+    return f'The requested source does not match the placement source: {placed_text}, checkout key {key}'
 
 
 def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, targets: tuple[str, ...]
@@ -719,13 +732,34 @@ def checked_gate_assignment(command: Sequence[str], source: Path, file: Path, ta
         raise FirstStepRefused('the placement owner has a different gate job')
     if targets and assignment.destination.target not in targets:
         raise FirstStepRefused('the placement target is outside the caller target list')
-    if (mismatch := source_mismatch(assignment, source)) is not None:
-        raise FirstStepRefused(f'the requested source does not match the placement source: {mismatch}')
+    if (refusal := source_refusal(assignment, source)) is not None:
+        raise FirstStepRefused(refusal)
     status = client.placement_status(assignment.episode, assignment.attempt).status
     if (not isinstance(status, KnownPlacementStatus) or status.assignment != assignment
             or not isinstance(status.state, placement.CurrentAssignment)):
         raise FirstStepRefused('the placement assignment is no longer current')
     return grant
+
+
+def early_selection_file(assignment_file: Path) -> Path:
+    """Name the file that holds the test modules selected before the place request."""
+    return assignment_file.with_name(assignment_file.name + '.early-selection')
+
+
+def _select_early(command: Sequence[str], source: Path, assignment_file: Path) -> None:
+    """Select the test modules with the code of the source, so that a gate holds no place during the selection.
+
+    The process ends before the request, so the wait holds none of its memory.
+    After a failure, or with a source that has no early selection, the gate selects after the grant.
+    """
+    if ('--affected' not in command or '--full' in command
+            or not (source / 'scripts/production/early_selection.py').is_file()):
+        return
+    argv = [str(source / 'scripts/lib/py'), '-m', 'scripts.production.early_selection', str(source), str(assignment_file)]
+    result = cancellation.interruptible(partial(subprocess.run, argv, cwd=source, check=False))
+    if result.returncode:
+        print(f'The early test selection ended with status {result.returncode}. The gate selects after the grant.',
+              file=sys.stderr, flush=True)
 
 
 @contextmanager
@@ -796,6 +830,7 @@ def admitted_run(command: Sequence[str], source: Path, *,
                 request = replace(request, identity=replace(request.identity, replaces=replaces))
                 grant = _placement_grant(request)
             elif selection is not None and selection.names:
+                _select_early(command, source, assignment_file)
                 gate_request = _gate_request(command, source, selection, owner, position, run,
                                              folder / 'placement.cgroup', replaces, no_handoff=no_handoff,
                                              run_kind=run_kind)

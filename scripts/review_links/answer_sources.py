@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
@@ -2155,7 +2155,7 @@ def _saved_question_reload(record: update_registration.QuestionRecord, members: 
 
 
 def create_question(record: update_registration.QuestionRecord, members: staff.StaffSnapshot) -> None:
-    key = (f"submission/question/{new_item_dialog.read_submission(record.item['review_submission']).request_id}"
+    key = (update_registration.question_form_key(record)
            if "review_submission" in record.item else update_registration.staff_question_source_key(record))
     opening, = ExchangeVerifier(record, user_zone(), members).resolve(key, ())
     exchange = list_exchange.FiledExchange.from_exchange(opening)
@@ -2286,59 +2286,249 @@ def conversation_source(
     return ConversationSource(destination, exchanges, conversation)
 
 
+@dataclass(frozen=True)
+class SourceTurn:
+    """Identify the two sides of a source exchange before conversion."""
+    identity: str
+    question: str
+    asked_at: datetime | TimeNotRecorded
+    asker: staff.StaffId | Nate
+    answerer: staff.StaffId | Nate | RecordedAnswerer
+    answer: ExchangeAnswer | QuestionWithoutAnswer
+    binding: ExchangeBinding
+
+    @property
+    def direction(self) -> Direction:
+        return Direction.ANSWER_TO_NATE if self.asker is Nate.USER else Direction.QUESTION_TO_NATE
+
+
+def _source_time(stamp: str | datetime, log: tuple[ReviewLog, ...],
+                 held: datetime | TimeNotRecorded = TimeNotRecorded.ABSENT) -> datetime | TimeNotRecorded:
+    if not stamp:
+        return TimeNotRecorded.ABSENT
+    value = datetime.fromisoformat(stamp) if isinstance(stamp, str) else stamp
+    if value.tzinfo is not None:
+        return value
+    # A program can write the first event later in UTC, so UTC does not prove the zone of a local time.
+    if log and log[0].time.utcoffset():
+        return value.replace(tzinfo=log[0].time.tzinfo)
+    if isinstance(held, datetime) and held.replace(tzinfo=None) == value:
+        return held
+    return TimeNotRecorded.ABSENT
+
+
+def _question_time(stamp: str, opened: list_records.Timestamp) -> str:
+    """Add the zone to the local time of a question, when the item was opened 0 to 3 minutes after it."""
+    if not stamp or not isinstance(opened, datetime) or datetime.fromisoformat(stamp).tzinfo is not None:
+        return stamp
+    value = datetime.fromisoformat(stamp)
+    for hours in range(-12, 15):
+        placed = value.replace(tzinfo=timezone(timedelta(hours=hours)))
+        if timedelta() <= opened - placed <= timedelta(minutes=3):
+            return placed.isoformat()
+    return stamp
+
+
+@dataclass(frozen=True)
+class SourceHistory:
+    turns: tuple[SourceTurn, ...]
+    prompts: int
+    replies: int
+    answers: int
+
+
+def source_messages(record: update_registration.QuestionRecord, members: staff.StaffSnapshot,
+                    previous: tuple[list_exchange.FiledExchange, ...], opened: list_records.Timestamp) -> SourceHistory:
+    """Read the old fields and log independently of ExchangeVerifier and the List converter."""
+    fields = record.item
+    log = review_events.decode(fields.get("review_log", ""))
+    prompts = _question_prompts(log)
+    used_prompts: set[int] = set()
+    replies = {i: event for i, event in enumerate(log) if _answer_event(event)}
+    answers = {i: event for i, event in enumerate(log) if event.who == Nate.USER and event.words.startswith("answer: ")}
+    current = update_registration.staff_question_exchange_id(fields)
+    episodes: dict[str, list[int]] = defaultdict(list)
+    saved = {entry.exchange_id: entry for entry in previous}
+    turns: list[SourceTurn] = []
+    initial = fields.get("question", fields["text"])
+    submission = "review_submission" in fields
+    pairs = fields.get("followups", [])
+    pending = fields.get("followup")
+    first = pairs[0]["followup"] if pairs else pending["text"] if pending else ""
+    positions_by_pair = fields.get("reply_log_positions", {})
+    reserved = set(positions_by_pair.values())
+    if len(reserved) != len(positions_by_pair):
+        raise list_records.ListError(f"{record.path.name}: repeated reply position.")
+    since = _question_time(fields["since"], opened)
+    initial_time = _source_time(since, log)
+    initial_pair = submission and first == initial and bool(pairs or pending)
+    if initial_pair and pairs:
+        # A separate logged ask precedes its own reply. It is not the submission.
+        first_reply = positions_by_pair.get("0", min(replies, default=len(log)))
+        initial_pair = not any(i < first_reply and _same_prompt(prompt.text, initial)
+                               and _source_time(prompt.time, log) != initial_time for i, prompt in prompts.items())
+    elif initial_pair and pending:
+        initial_pair = datetime.fromisoformat(fields["since"]) == datetime.fromisoformat(pending["sent"])
+    staff_replies = len(replies)
+    feedback = {i: event for i, event in enumerate(log) if event.words.startswith("feedback sent: ")}
+    last_prompt = -1
+    closed = record.status == "closed"
+    unanswered = QuestionWithoutAnswer.CLOSED if closed else QuestionWithoutAnswer.OPEN
+
+    def asked(identity: str, stamp: str | datetime) -> datetime | TimeNotRecorded:
+        held = saved.get(identity)
+        return _source_time(stamp, log, held.asked_at if held else TimeNotRecorded.ABSENT)
+
+    def add_answer(identity: str, position: int, event: ReviewLog) -> None:
+        old = saved.get(identity)
+        held = old.answer.time if old and isinstance(old.answer, ExchangeAnswer) else TimeNotRecorded.ABSENT
+        reply = ExchangeAnswer(event.words[8:], _source_time(event.time, log, held), AnswerRead.NOT_TRACKED)
+        turns.append(SourceTurn(identity, initial, asked(identity, since), record.asker, Nate.USER,
+                                reply, ExchangeBinding(QuestionRecord(identity), LoggedReply(position, event_digest(event)))))
+
+    if not submission:
+        for position, event in answers.items():
+            episode = (update_registration.staff_question_episode_id(event.feedback_request_id)
+                       if "permission_refusals" in fields else "initial")
+            episodes[episode].append(position)
+        for identity, positions in episodes.items():
+            for position in positions[:-1]:
+                add_answer(f"{identity}:answer:{position}", position, answers[position])
+            add_answer(identity, positions[-1], answers[positions[-1]])
+        if current not in episodes:
+            turns.append(SourceTurn(current, initial, asked(current, since), record.asker, Nate.USER,
+                                    unanswered, ExchangeBinding(QuestionRecord(current), ReplyWithoutEvent.NO_ANSWER)))
+    elif not initial_pair:
+        # A different first pair does not contain the original submission.
+        identity = "initial" if first else "followup:1"
+        turns.append(SourceTurn(identity, initial, asked(identity, since), Nate.USER, record.owner,
+                                QuestionWithoutAnswer.CLOSED if first else unanswered,
+                                ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER)))
+
+    for index, pair in enumerate(pairs):
+        identity = f"followup:{index + 1}"
+        tag = pair.get("question_id", "")
+        stamp = pair.get("replied_at", "") or (fields.get("answered_at", "") if index == len(pairs) - 1 else "")
+        located = positions_by_pair.get(str(index))
+        matches = [i for i, event in replies.items() if event.words[8:] == pair["reply"]
+                   and (i == located if located is not None else i not in reserved)
+                   and (not tag or not event.feedback_request_id or event.feedback_request_id.removeprefix("answer:") == tag)
+                   and (not stamp or _source_time(stamp, log) == _source_time(event.time, log))]
+        if located is not None and not matches:
+            raise list_records.ListError(f"{record.path.name}: invalid reply position for {identity}.")
+        original = initial_pair and index == 0
+        starts = [i for i, prompt in prompts.items() if i > last_prompt and _same_prompt(prompt.text, pair["followup"])
+                  and (not tag or not log[i].feedback_request_id or log[i].feedback_request_id == tag)]
+        tagged = [i for i in starts if tag and log[i].feedback_request_id == tag]
+        if tagged:
+            starts = tagged
+        if original:
+            starts = [i for i in starts if _source_time(log[i].time, log) == initial_time]
+        if starts and matches:
+            ordered = [(i, j) for i in starts for j in matches if i < j and log[i].time <= log[j].time]
+            if len(ordered) != 1:
+                raise list_records.ListError(f"{record.path.name}: no unique prompt before the reply for {identity}.")
+            starts, matches = [ordered[0][0]], [ordered[0][1]]
+        if len(starts) > 1:
+            raise list_records.ListError(f"{record.path.name}: ambiguous prompt for {identity}.")
+        if starts:
+            last_prompt = starts[0]
+            used_prompts.add(last_prompt)
+        start = since if original else prompts[starts[0]].time if starts else ""
+        old = saved.get(identity)
+        old_time = old.answer.time if old and isinstance(old.answer, ExchangeAnswer) else TimeNotRecorded.ABSENT
+        author: staff.StaffId | RecordedAnswerer = list_exchange.UNRECORDED_ANSWERER
+        evidence: ReplyOrigin = ReplyWithoutEvent.NATIVE_RECORD
+        when = _source_time(stamp, log, old_time)
+        if len(matches) == 1:
+            position = matches[0]
+            event = replies.pop(position)
+            author = _answerer(event.who, members)
+            evidence = _reply_origin(position, event)
+            when = _source_time(event.time, log, old_time)
+        elif matches:
+            raise list_records.ListError(f"{record.path.name}: ambiguous reply for {identity}.")
+        sent = asked(identity, start)
+        if isinstance(sent, datetime) and isinstance(when, datetime) and when < sent:
+            raise list_records.ListError(f"{record.path.name}: reply precedes {identity}.")
+        reply = ExchangeAnswer(pair["reply"], when, _read_state(when, _read_times(log), acknowledged=closed))
+        turns.append(SourceTurn(identity, pair["followup"], sent, Nate.USER, author, reply,
+                                ExchangeBinding(QuestionRecord(identity, tag), evidence)))
+
+    if pending:
+        identity = f"followup:{len(pairs) + 1}"
+        turns.append(SourceTurn(identity, pending["text"], asked(identity, since if initial_pair and not pairs else pending["sent"]), Nate.USER,
+                                pending.get("recipient", record.owner), unanswered,
+                                ExchangeBinding(QuestionRecord(identity), ReplyWithoutEvent.NO_ANSWER)))
+        matches = [i for i, prompt in prompts.items() if i > last_prompt and _same_prompt(prompt.text, pending["text"])
+                   and _source_time(prompt.time, log) == _source_time(pending["sent"], log)]
+        if len(matches) > 1:
+            raise list_records.ListError(f"{record.path.name}: ambiguous pending prompt.")
+        if len(matches) == 1:
+            used_prompts.add(matches[0])
+
+    # Keep superseded prompts. A log copy of a paired prompt is evidence for the pair.
+    for position, prompt in prompts.items():
+        if position in used_prompts:
+            continue
+        identity = f"log:{position}"
+        turns.append(SourceTurn(identity, prompt.text, asked(identity, prompt.time), Nate.USER, record.owner,
+                                QuestionWithoutAnswer.CLOSED, ExchangeBinding(prompt.origin, ReplyWithoutEvent.NO_ANSWER)))
+    if submission:
+        # The user asked the initial question, so a later answer event is one more message of the user.
+        for position, event in answers.items():
+            turns.append(SourceTurn(f"log:{position}", event.words[8:], _source_time(event.time, log), Nate.USER, record.owner,
+                                    QuestionWithoutAnswer.CLOSED,
+                                    ExchangeBinding(QuestionEvent(position), ReplyWithoutEvent.NO_ANSWER)))
+    if replies and not pairs and not submission and len(prompts) == len(replies) == 1:
+        position, event = next(iter(replies.items()))
+        start, prompt = next(iter(prompts.items()))
+        if start < position and _same_prompt(prompt.text, fields.get("waiting_why", "")) and start not in used_prompts:
+            turns[-1] = SourceTurn("legacy-followup", prompt.text, _source_time(prompt.time, log), Nate.USER,
+                                   _answerer(event.who, members), ExchangeAnswer(event.words[8:], _source_time(event.time, log),
+                                   AnswerRead.READ), ExchangeBinding(prompt.origin, _reply_origin(position, event)))
+            replies.clear()
+    if replies:
+        raise list_records.ListError(f"{record.path.name}: no question for reply events {sorted(replies)}.")
+    if len({turn.identity for turn in turns}) != len(turns):
+        raise list_records.ListError(f"{record.path.name}: repeated exchange identity.")
+    for position, event in feedback.items():
+        turns.append(SourceTurn(f"feedback:{position}", event.words.removeprefix("feedback sent: "),
+                                _source_time(event.time, log), Nate.USER, record.owner, QuestionWithoutAnswer.CLOSED,
+                                ExchangeBinding(QuestionEvent(position), ReplyWithoutEvent.NO_ANSWER)))
+    questions = len(pairs) + int(bool(pending)) + len(prompts) - len(used_prompts) + len(feedback)
+    if submission:
+        questions += int(not initial_pair) + len(answers)
+    else:
+        questions += len(answers) + int(current not in episodes)
+    return SourceHistory(tuple(turns), questions, max(staff_replies, len(pairs)), 0 if submission else len(answers))
+
+
 def moved_question(record: update_registration.QuestionRecord, item: list_records.ListItem,
                    destination: list_destination.ListDestination, members: staff.StaffSnapshot, *, was_open: bool
                    ) -> the_list.MovedQuestion:
-    """Read the question history with the status from the plan."""
-    # The moved route reports every old file as closed. Keep the original status for the history check.
+    """Use the original status even when the route reports every old file as closed."""
     record = replace(record, status="open" if was_open else "closed")
     origin = _native_question_origin(record)
-    saved = tuple(row for row in item.filed_exchanges if row.source_key == origin.source_key)
-    verified = ExchangeVerifier(record, user_zone(), members, saved).resolve(origin.source_key, (destination,))
-    held = {row.exchange_id: row.asked_at for row in saved}
-    current = tuple(_with_source_zone(list_exchange.FiledExchange.from_exchange(exchange), record, held.get(exchange.exchange_id))
-                    for exchange in verified)
-    # A closed submission can keep the original question without a reply pair.
-    fields = record.item
-    if (not was_open and "review_submission" in fields and not fields.get("followups")
-            and not current):
-        initial = list_exchange.FiledExchange(
-            Source.SCOPED_REPLY, origin.source_key, "followup:1", Direction.ANSWER_TO_NATE,
-            fields.get("question", fields["text"]), datetime.fromisoformat(fields["since"]),
-            Nate.USER, record.owner, QuestionWithoutAnswer.CLOSED,
-            binding=ExchangeBinding(QuestionRecord("followup:1"), ReplyWithoutEvent.NO_ANSWER))
-        current = (_with_source_zone(initial, record, held.get(initial.exchange_id)),)
-    words = {entry.answer.text for entry in (*saved, *current) if isinstance(entry.answer, ExchangeAnswer)}
-    if lost := [entry for entry in review_events.decode(record.item.get("review_log", ""))
-                if _answer_event(entry) and entry.words.partition(": ")[2] not in words]:
-        raise list_records.ListError(f"{origin.source_key}: {len(lost)} replies have no question.")
-    return the_list.MovedQuestion(current, _moved_registration(record, origin, item, destination, current) if was_open else None)
-
-
-def _with_source_zone(entry: list_exchange.FiledExchange, record: update_registration.QuestionRecord,
-                      held: datetime | list_exchange.TimeNotRecorded | None) -> list_exchange.FiledExchange:
-    """An old question saved its first time with no zone. Read it in the zone of that day, not in the zone of now."""
-    since = datetime.fromisoformat(record.item["since"])
-    if since.tzinfo is not None or not isinstance(entry.asked_at, datetime) or entry.asked_at.replace(tzinfo=None) != since:
-        return entry
-    if isinstance(held, datetime) and held.replace(tzinfo=None) == since:
-        return replace(entry, asked_at=held)
-    first = next(iter(review_events.decode(record.item.get("review_log", ""))), None)
-    if first is None or first.time.tzinfo is None:
-        return replace(entry, asked_at=TimeNotRecorded.ABSENT)
-    return replace(entry, asked_at=since.replace(tzinfo=first.time.tzinfo))
-
-
-def _moved_registration(record: update_registration.QuestionRecord, origin: list_records.NativeQuestionItem,
-                        item: list_records.ListItem, destination: list_destination.ListDestination,
-                        current: tuple[list_exchange.FiledExchange, ...]) -> the_list.MovedRegistration | None:
-    if (item.native_question != origin or item.state is list_records.ItemState.CLOSED or list_records.work_type(item)):
-        return None
-    exchanges = the_list.combine_exchange_history(the_list.question_item_exchanges(item), current)
-    conversation = the_list.message_conversation(item, destination.keeper, source=exchanges)
-    if conversation is None:
-        raise list_records.ListError(f"{origin.source_key}: the order of the messages is not clear.")
-    return the_list.MovedRegistration(record, conversation)
+    exchange_key = origin.source_key
+    saved = tuple(row for row in item.filed_exchanges if row.source_key == exchange_key)
+    messages = source_messages(record, members, saved, item.opened).turns
+    verified = ExchangeVerifier(record, ZoneInfo("UTC"), members).resolve(exchange_key, (destination,))
+    if verified.conflicting_ids:
+        raise list_records.ListError(f"{item.id}: conflicting exchanges {sorted(verified.conflicting_ids)}.")
+    source = Source.SCOPED_REPLY if "review_submission" in record.item else Source.STAFF_QUESTION
+    current = tuple(list_exchange.FiledExchange(source, exchange_key, turn.identity, turn.direction, turn.question,
+                    turn.asked_at, turn.asker, turn.answerer, turn.answer, binding=turn.binding) for turn in messages)
+    if conflicts := list_exchange.conflicting_reply_ids(current, members):
+        raise list_records.ListError(f"{item.id}: conflicting replies {sorted(conflicts)}.")
+    moved = the_list.MovedQuestion(current)
+    merged = tuple(row for row in moved.merged(item) if row.source_key == exchange_key)
+    if not was_open or item.native_question != origin or item.state is list_records.ItemState.CLOSED or list_records.work_type(item):
+        return moved
+    conversation = the_list.message_conversation(replace(item, conversation=None), destination.keeper, source=merged)
+    if conversation is None or not conversation.messages:
+        raise list_records.ListError(f"{item.id}: the source has no usable conversation.")
+    return replace(moved, registration=the_list.MovedRegistration(record, conversation.cancel_closed(merged)))
 
 
 def save_source_reply(record: update_registration.QuestionRecord, members: staff.StaffSnapshot, *,

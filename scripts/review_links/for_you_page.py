@@ -15,7 +15,7 @@ from scripts.for_you.action import ActionListItem
 from scripts.lib import conf
 from scripts.lib.user_zone import user_zone
 from scripts.production import refused_actions, staff, the_list, update_registration
-from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, staff_names
+from scripts.review_links import change_browser, change_page, for_you, go_ledger, item_links, new_item_dialog, page_frame, staff_names, unapplied_saves
 from scripts.review_links.for_you_rows import ActionRequesterName, ForYouRow, Requesters, machine_location
 from scripts.review_links.refusal_answer_index import RefusalAnswerFailed, RefusalAnswerSending
 
@@ -317,6 +317,8 @@ def card(row: ForYouRow, *,
         controls = f'<div class="stop-controls">{group}{tools}</div>{parts.detail}{status}'
     elif go_fields:
         reason = f'<p>{html.escape(row.reason)}</p>' if row.reason else ''
+        if (target := row.question_target) is not None:
+            reason += unapplied_saves.note_html(target.keeper, f"L{target.number}")
         controls = go_controls(row, go_fields)
     elif row.is_question_card:
         legacy = _refusal_body(row.reason)
@@ -486,6 +488,7 @@ STOPS_STYLE = REFUSAL_STYLE + '''
 .stop-row :is(button,a):focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .stop-main p,.stop-main .for-you-question{margin:7px 0 0;color:var(--ink-2)}
 .stop-main .for-you-notice{color:var(--error)}
+.stop-main .unapplied-save{color:var(--ink-2);font-size:14px;line-height:21px}
 .stop-pill{border-radius:6px;padding:2px 9px;font-size:12px;line-height:19px;font-weight:700;
  background:color-mix(in srgb,currentColor 16%,transparent)}
 .stop-go,.stop-row a{color:var(--accent)}
@@ -541,7 +544,8 @@ async function sendGoAnswer(path,data,hide,restore,notice){
  hide();
  let response,result;
  try{
-  response=await fetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'}});
+  response=await heldFetch(path,{method:'POST',body:data,headers:{'X-Review-Delivery-Result':'go'},
+   repeatable:true,requestTimeoutSeconds:listRequestSeconds()});
   result=await response.json();
   if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
  }catch(error){
@@ -572,7 +576,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
  function drawUnavailable(){
   unavailable.hidden=readError.hidden && sources.hidden && partial.hidden;
  }
- // A row leaves at the press. It comes back only when its action fails.
+ // Hide the row during the save. Keep it open if the action did not apply.
  function held(card){
   const id=card.dataset.clearId;
   return pending.has(card.dataset.action) || cleared.has(card.dataset.action) || card.dataset.refusalDelivery==='sending' ||
@@ -679,6 +683,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
     const reply=await response.json().catch(()=>null);
     throw new Error(reply?.reason || (closing ? 'The close failed.' : 'The clear failed.'));
    }
+   if(closing) showMovedItem(await response.json());
    cleared.add(id);
    void refresh();
   }catch(error){
@@ -724,6 +729,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    if(!answer.ok) throw new Error(result?.reason || 'The answer failed.');
    if(!result?.words_saved) throw new Error('Could not confirm that the answer saved.');
    saved=true;
+   showMovedItem(result);
    card.setAttribute('data-refusal-delivery','sending');
   }catch(error){
    status.textContent=error.message || 'The answer failed.';status.hidden=false;
@@ -776,7 +782,7 @@ function createStopsNow({section,openItem,itemRoot,dialog,seconds,changed,savedG
    report(failure,'Not sent: '+reason);
   },message=>report(notice,message));
   pending.delete(key);
-  if(result){
+  if(result && result.applied!==false){
    cleared.add(key);
    if(card.dataset.listKey) savedGo(card.dataset.listKey,result);
   }

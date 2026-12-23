@@ -122,6 +122,7 @@ class ConsoleTests(unittest.TestCase):
         for stem in ("console", "review_links", "change_review"):
             _ = copy_config_file_fixture(Path(__file__).resolve().parents[2] / f"config/{stem}.conf",
                                          self.configuration / f"{stem}.conf")
+        _ = write_config_fixture(self.configuration / "user_zone.conf")
         _ = write_config_fixture(self.configuration / "console.conf",
             "page.accounts.label=Accounts\npage.accounts.title=Accounts\npage.accounts.icon=users\n"
             + "page.accounts.url=python:scripts.review_links.accounts_page:page_url\n"
@@ -1710,10 +1711,9 @@ await nativeFetch('/results',{method:'POST',body:JSON.stringify(failures)});
         thread.start()
         try:
             # Keep the shared Firefox tab open until the probe posts its results.
-            shown = firefox_until_complete(
+            firefox_until_complete(
                 f'http://127.0.0.1:{server.server_port}/?page=studio&at.studio=%2Fpage%3Ffilter%3Dmine&extra=kept',
                 complete, window_size=(width, 800), dark=True, timeout=40)
-            case.assertTrue(shown, 'Firefox did not post the probe result.')
         finally:
             server.shutdown()
             thread.join(5)
