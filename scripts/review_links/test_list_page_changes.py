@@ -3026,6 +3026,7 @@ class ListPageTests(ListPageFixture):
  const posts=[];
  window.fetch=(url,options)=>{
   if(options?.method!=='POST') return fetchPage(url,options);
+  if(String(url).endsWith('/confirm')) return Promise.resolve(Response.json({}));
   posts.push(new URLSearchParams(options.body).get('feedback'));
   return Promise.resolve(new Response(JSON.stringify({reason:"Retry this answer."}),{status:400}));
  };

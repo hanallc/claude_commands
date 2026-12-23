@@ -84,6 +84,8 @@ CARD_SAVE_PATHS = frozenset((review_page.PAGE_PATH, list_page.STUDIO_CARD_PATH))
 ATTACHMENT_PATHS = frozenset((review_page.ATTACHMENT_PATH, review_page.SAVED_ATTACHMENT_PATH))
 HELD_SEND_PATHS = CARD_SAVE_PATHS | NEW_ITEM_PATHS | frozenset((
     list_page.PAGE_PATH, studio_page.PAGE_PATH, images.PAGE_PATH, for_you_page.CLEAR_PATH, console_tune.PAGE_PATH))
+# These forms carry the console token in a field. Their stored sends replay with no other token check.
+CONSOLE_TOKEN_FORMS = frozenset((kill_action.PATH, for_you_page.CLEAR_PATH, console_tune.PAGE_PATH))
 SCREENSHOT_RELOAD = "Reload the page to send the screenshot."
 STALE_NEW_ITEM_TOKEN = "The New item token expired. Try Send again."
 ATTACHMENT_MEDIA = {f"image.{extension}": media for media, extension in new_item_dialog.IMAGE_FORMATS.items()}
@@ -6691,7 +6693,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if route.path in NEW_ITEM_PATHS and self.capture_operation(body):
                 apply()
                 return
-            token = self.json_token(body)
+            token = self.console_token(route.path, body)
             if route.path in SETTING_PATHS:
                 fields = parse_qs(body.decode(errors="replace"), keep_blank_values=True)
                 if (route.query or self.headers.get_content_type() != "application/x-www-form-urlencoded"
@@ -6705,8 +6707,6 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                         apply()
                         return
                     token = tokens[0]
-            if route.path == kill_action.PATH:
-                token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
             if token is not None and not self.valid_request_token(token):
                 apply()
                 return
@@ -6837,7 +6837,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             if route.path in NEW_ITEM_PATHS and self.capture_operation(body):
                 self.apply_capture(body)
                 return
-            token = self.json_token(body)
+            token = self.console_token(route.path, body)
             if token is not None and not self.valid_request_token(token):
                 if route.path in NEW_ITEM_PATHS:
                     self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})
@@ -6903,8 +6903,10 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             return False
         return isinstance(fields, dict) and ("page_capture" in fields or "discard_capture" in fields)
 
-    def json_token(self, body: bytes) -> object:
-        """Read the console token of a JSON send. A send of another form has none."""
+    def console_token(self, path: str, body: bytes) -> object:
+        """Read the console token of a send. A form whose records carry their own signature has none."""
+        if path in CONSOLE_TOKEN_FORMS:
+            return parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [""])[0]
         if self.headers.get_content_type() != "application/json":
             return None
         try:
@@ -6956,9 +6958,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         if route.path in NEW_ITEM_PATHS and self.capture_operation(body):
             self.apply_capture(body)
             return
-        token = self.json_token(body)
-        if route.path == kill_action.PATH:
-            token = parse_qs(body.decode(errors="replace"), keep_blank_values=True).get("token", [None])[0]
+        token = self.console_token(route.path, body)
         if token is not None and not self.valid_request_token(token):
             if route.path in NEW_ITEM_PATHS:
                 self.json_response(403, {"code": "stale_token", "error": STALE_NEW_ITEM_TOKEN})

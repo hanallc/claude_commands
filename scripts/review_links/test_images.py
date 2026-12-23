@@ -4688,7 +4688,9 @@ async function pasteImage(id, png, scenario) {
             finally:
                 finish.set()
             for hold in (first_hold, second_hold):
-                self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 200)
+                # The page confirms a result that it read, and the server then answers without that result.
+                status, _, reply = self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+                self.assertTrue(status == 200 or json.loads(reply) == {"hold_state": "confirmed"}, reply)
 
         self.assertEqual(run("refreshImages()"), [])
         self.assertTrue(run(f"imageCard({json.dumps(first)}) === null"))

@@ -1586,9 +1586,10 @@ window.fetch=async (path,options={})=>{
   const row=()=>document.querySelector('[data-list-item][data-key="'+CSS.escape(savedKey)+'"]');
   await until(document.body,()=>row() && !row().hidden,'the saved row');
   await frame();
-  check(captures.length===1 && captures[0] && sends[0]?.capture_key===captures[0] &&
+  // The screenshot goes in its own request. The words do not wait for it.
+  check(captures.length && captures.every(Boolean) &&
         sends.length===3 && sends.every(send=>JSON.stringify(send)===JSON.stringify(sends[0])),
-        'Both repeated sends use the original draft and capture key.');
+        'Both repeated sends use the original draft.');
   check(!dialog.open && !recordIsOpen(row()),'The save closes the dialog and keeps the row closed.');
   check(location.href===address && scrollY===top,'The refresh keeps the List address and scroll position.');
  }catch(error){failures.push(String(error));}

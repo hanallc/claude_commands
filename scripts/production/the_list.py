@@ -11724,9 +11724,9 @@ def _settle_priority_words(store: record_store.NumberedRecords, item: ListItem, 
     try:
         outcome = staff.settle_priority_request(priority.delivery_key, command)
     except OSError:
-        if (command is staff.RefuseUnappliedPriority.REQUEST
+        if (command is staff.RefuseUnappliedPriority.REQUEST or notice.origin is PageNoticeOrigin.LIST_PAGE
                 or has_priority_start(item, notice.request.removesuffix("-words"))):
-            # A repeated start request can finish this write with the same staff receipt.
+            # A page save and a start request are repeated. The repeat finishes this write with the same staff receipt.
             raise
         # Resolve a lost writer reply under the same staff transaction lock.
         outcome = staff.settle_priority_request(priority.delivery_key, staff.RefuseUnappliedPriority.REQUEST)

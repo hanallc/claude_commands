@@ -210,7 +210,7 @@ window.fetch=async(url)=>{
  window.bodyRequests.push(key);
  if(!key.startsWith('proposal/')) return response(cards[key]);
  return new Promise(resolve=>window.pendingBodies.set(key,body=>{
-  if(body===null){resolve({ok:false,status:503,headers:new Headers(),text:async()=>''});return;}
+  if(body===null){resolve(new Response('',{status:503}));return;}
   const panel=document.createElement('div');panel.innerHTML=cards[key];
   panel.querySelector('[data-proposal-body]').innerHTML=body;
   resolve(response(panel.innerHTML));
@@ -2335,6 +2335,8 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
   // The picker adds the suggestion list ID when it binds the form.
   rendered.querySelector('[data-later-time]').removeAttribute('aria-controls');
   rendered.querySelector('[data-later-times]').removeAttribute('id');
+  // The page disables the buttons that need words while their box is blank.
+  for(const button of rendered.querySelectorAll('button:disabled')) button.disabled=false;
   for(const selector of ['[data-review-body]','.list-log','.review-actions']){
    if(rendered.querySelector(selector).innerHTML!==template.content.querySelector(selector).innerHTML)
     failures.push('Review and the single card draw different '+selector+'.');

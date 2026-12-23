@@ -2100,7 +2100,9 @@ addEventListener('DOMContentLoaded', async () => {
         def sync(folder: Path) -> None:
             nonlocal elapsed
             sync_folder(folder)
-            elapsed += 2_000_000_000
+            # The save of the choice is slow. The records of the send have their own folder.
+            if folder == self.root:
+                elapsed += 2_000_000_000
 
         def undo_clock() -> int:
             return time.time_ns() + elapsed

@@ -4354,7 +4354,13 @@ STEPS
                 _ = self.wfile.write(body)
 
             def do_POST(self) -> None:
-                payload = self.rfile.read(int(self.headers['Content-Length']))
+                payload = self.rfile.read(int(self.headers['Content-Length'] or 0))
+                if self.path.endswith('/confirm'):
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    _ = self.wfile.write(b'{}')
+                    return
                 results.append(cast(list[str], json.loads(payload)))
                 self.send_response(204)
                 self.end_headers()
@@ -4694,11 +4700,12 @@ const selection={owner:fixture.owner,type:fixture.matches?fixture.kind:'question
 history.replaceState(null,'','#'+new URLSearchParams(selection));
 window.fetch=async(url,options={})=>{
  const route=new URL(url,location.href);
+ if(route.pathname.endsWith('/confirm')) return Response.json({});
  if(route.pathname==='/send-hold/'+hold){
   filing.resolve();
   await confirmFiling.promise;
   sent=true;
-  return Response.json(fixture.receipt);
+  return Response.json(fixture.receipt,{headers:{'X-Send-Hold-Outcome':'result'}});
  }
  if(route.pathname==='/console/review/new-item'){
   if(options.method==='POST'){

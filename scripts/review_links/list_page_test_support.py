@@ -962,12 +962,11 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
  const saved={item_state:closed ? 'Closed' : testCase==='scoped' ? 'Scheduled' : 'New'};
  if(lost) saved.remove_request_saved=!noReceipt;
  const form=()=>recordDetails(row).querySelector('[data-feedback-form]');
- let post,reply,snapshot,reads=0,posts=0;
+ let post,reply,snapshot,reads=0;
  window.fetch=(url,options)=>{
   if(url==='/results') return serverFetch(url,options);
   if(confirmsSave(url)) return Promise.resolve(Response.json({}));
   if(options?.method==='POST'){
-   posts++;
    post=new URLSearchParams(options.body);
    if(lost) return Promise.resolve(saveResultMissing());
    if(closed) return new Promise(resolve=>{reply=()=>resolve(Response.json(saved));});
@@ -1037,13 +1036,13 @@ window.titleWait=ready=>new Promise((resolve,reject)=>{
    if(!tell.disabled) failures.push('Closure keeps Tell disabled after cleanup.');
    reopened.elements.words.value='Words after closure.';
    reopened.elements.words.dispatchEvent(new Event('input',{bubbles:true}));
-   if(!tell.disabled) failures.push('New words cannot enable Tell after closure.');
+   if(tell.disabled) failures.push('New words can go to the staff after closure.');
+   if(reopened.querySelector('[value="question"]:enabled')) failures.push('A closed item takes no question.');
    toggle.click();
    toggle.click();
-   if(row.dataset.state!=='Closed' || !tell.disabled)
-    failures.push('Opening the panel again cannot restore the old state or controls.');
-   reopened.dispatchEvent(new SubmitEvent('submit',{bubbles:true,cancelable:true,submitter:tell}));
-   if(posts!==1) failures.push('The closed item sends no Tell request.');
+   if(row.dataset.state!=='Closed' || form().querySelector('[value="tell"]').disabled ||
+      form().querySelector('[value="question"]:enabled'))
+    failures.push('The panel opens again as Closed and keeps the new words ready to send.');
   }
  }catch(error){failures.push(String(error));}
  await serverFetch('/results',{method:'POST',body:JSON.stringify(failures)});
@@ -2306,7 +2305,9 @@ window.fixtureRefreshList=async()=>{
  await until(()=>!form.dataset.sending);
  check(followupPosts.length===3 && lostReplies===0 && new Set(followupPosts.map(String)).size===1,
   'The page repeats the same follow-up until a reply arrives.');
- check(recordDetails(row(1)).querySelector('[data-question-read]')?.elements.words.value==='','The confirmed follow-up clears its words.');
+ // The form of a question that waits for an answer has no Mark read button.
+ const next=recordDetails(row(1)).querySelector('[data-feedback-form]');
+ check(next && !next.elements.words?.value,'The confirmed follow-up clears its words.');
 """.replace("FOLLOWUP_WORDS", json.dumps(words)))
             saved = list_records.load(MORTY.id, item.id)
             self.assertEqual([(question.question_id, question.words) for question in saved.questions

@@ -1093,7 +1093,8 @@ window.fetch=async(url,options={})=>{
  };
  const shown=()=>dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,data:'console-shown'}));
  const requestTimer=()=>[...intervals.values()].find(timer=>timer.ms===expectedPeriod);
- const clock=()=>[...intervals.values()].find(timer=>timer.ms===1000);
+ // The paste script has a timer of the same length.
+ const clock=()=>({run:()=>[...intervals.values()].filter(timer=>timer.ms===1000).forEach(timer=>timer.run())});
  const read=async()=>{if(expectedPeriod){perf+=expectedPeriod+1;requestTimer().run();}else shown();await flush();};
  try{
   checkMeasure();

@@ -855,8 +855,8 @@ OWNER_OPTIONS_PROBE = r"""
     const again = new Promise(resolve => { started = resolve; });
     release(Response.json({error:'The Send failed.'}, {status:503}));
     await again;
-    check(dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').hidden &&
-          send.disabled && send.textContent === 'Sending…', 'A failed Send keeps the words and goes again by itself.');
+    check(!dialog.open && words.value === originalWords && dialog.querySelector('.new-item-error').hidden &&
+          send.disabled && send.textContent === 'Sending…', 'A failed Send keeps the words, stays closed and goes again by itself.');
    }
    const receipt = 'Scheduled → cargo-liner. Producer: morty. List item 12.';
    const readback = ['Starts: Fri Jan 15 2027 13:00 PST', 'Repeats: Daily'];
@@ -986,7 +986,10 @@ RESTORED_SEND_PROBE = r"""
     words.dispatchEvent(event);
    }
    if (captureChoice) await ready(() => !dialog.querySelector('[data-shot]').hidden);
-   if (deferred) await ready(() => !dialog.querySelector('[data-capture-slot]').hidden);
+   if (deferred) {
+    await ready(() => !dialog.querySelector('[data-capture-slot]').hidden);
+    await dialog.waitForPageSnapshotForTest();
+   }
    if (kind === 'scheduled') {
     const repeat = dialog.querySelector('[data-repeat]');
     repeat.value = 'daily';
@@ -1111,7 +1114,7 @@ def fixture_page(width: int, *, photo: bool, script: str = PROBE) -> bytes:
             f'<style>{console_theme.CSS}</style></head><body>{SHELL}</body></html>').encode()
     owner = staff.StaffRow(OWNER, "producer", "builds", staff.StaffRoot(), current_session=OWNER)
     rendered = page_frame.with_owner(page, "builds", owner, staff.StaffSnapshot((owner,)), new_item_dialog.render)
-    if script == PROBE:
+    if "waitForPageSnapshotForTest" in script:
         rendered = rendered.replace(b" return draft;", SNAPSHOT_READY_HOOK, 1)
     return rendered.replace(b"</body>", b"<script>" + probe.encode() + b"</script></body>")
 
@@ -3954,7 +3957,9 @@ window.fetch = (path, options = {}) => {
         fixtures = {width: DialogFixture(temporary / str(width), owner_reason=OWNER_REASON) for width in probes}
         capture_dialogs(fixtures,
                         pages={width: fixture_page(width, photo=False, script=probe) for width, probe in probes.items()})
-        self.assertEqual({width: fixture.results for width, fixture in fixtures.items()}, {1440: [], 390: [], 1280: [], 412: [], 1152: [], 1120: [], 1100: [], 1090: [], 1080: [], 1040: [], 1000: []})
+        for width, fixture in fixtures.items():
+            with self.subTest(width=width):
+                self.assertEqual(fixture.results, [])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for dialog behavior")
     def test_send_after_undo_posts_the_edited_words(self) -> None:
