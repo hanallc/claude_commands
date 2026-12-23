@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -254,6 +255,19 @@ class ClaudeBerthTests(unittest.TestCase):
             self.assertEqual(self.decide(self.payload(), claude=True), 0)
         self.assertEqual(output.getvalue(), "")
         self.assertEqual([call[0][0] for call in self.calls], ["claim", "check"])
+
+    def test_a_check_with_no_alarm_has_no_limit(self) -> None:
+        # List 6170: the check must also run when the system refuses the handler or the timer.
+        before = signal.getsignal(signal.SIGALRM)
+        for name in ("signal", "setitimer"):
+            with self.subTest(name=name):
+                self.calls.clear()
+                with (redirect_stdout(io.StringIO()) as output,
+                      mock.patch.object(signal, name, side_effect=ValueError("fixture"))):
+                    self.assertEqual(self.decide(self.payload(), claude=True), 0)
+                self.assertEqual(output.getvalue(), "")
+                self.assertEqual(self.calls[-1][0][0], "check")
+                self.assertEqual(signal.getsignal(signal.SIGALRM), before)
 
     def test_a_producer_uses_the_native_hook_after_an_import_or_staff_error(self) -> None:
         self.native_status = 7

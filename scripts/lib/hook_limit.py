@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import signal
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 TYPE_CHECKING = False
 
@@ -25,21 +25,30 @@ class OutOfTime(BaseException):
 
 @contextmanager
 def time_limit(ends: float) -> Generator[None]:
-    """Raise OutOfTime in this work when `time.monotonic()` gets to `ends`."""
+    """Raise OutOfTime in this work when `time.monotonic()` gets to `ends`. When the alarm does not start, there is no limit."""
     def end(_signal: int, _frame: object) -> None:
         raise OutOfTime
 
-    previous = signal.signal(signal.SIGALRM, end)
+    def set_timer(seconds: float, repeat: float = 0) -> None:
+        with suppress(Exception):
+            _ = signal.setitimer(signal.ITIMER_REAL, seconds, repeat)
+
     try:
-        _ = signal.setitimer(signal.ITIMER_REAL, max(ends - time.monotonic(), SHORTEST_SECONDS), REPEAT_SECONDS)
+        previous = signal.signal(signal.SIGALRM, end)
+    except Exception:
+        yield
+        return
+    try:
+        set_timer(max(ends - time.monotonic(), SHORTEST_SECONDS), REPEAT_SECONDS)
         try:
             yield
         finally:
-            _ = signal.setitimer(signal.ITIMER_REAL, 0)
+            set_timer(0)
     finally:
         # An alarm can come just before the timer stops above. The next one is a second later.
-        _ = signal.setitimer(signal.ITIMER_REAL, 0)
-        _ = signal.signal(signal.SIGALRM, previous)
+        set_timer(0)
+        with suppress(Exception):
+            _ = signal.signal(signal.SIGALRM, previous)
 
 
 def process_age() -> float:
