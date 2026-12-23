@@ -133,19 +133,22 @@ class CutoverTests(unittest.TestCase):
         self.assertEqual(self.fixture.notices, [])
 
     def test_report_lists_items_that_lose_blocked(self) -> None:
-        link = list_records.ItemDependency(int(self.path.stem[1:]), list_records.AFTER_CONDITION)
-        for number, title, step in ((374, "Publish both changes", ""),
-                                    (422, "Check memory use", "Read the report.\nCheck the limit.")):
+        first = int(self.path.stem[1:])
+        for number, title, after, step in (
+            (374, "Publish both changes", (first,), ""),
+            (422, "Check memory use", (first, 374), "Read the report.\nCheck the limit."),
+        ):
+            links = tuple(list_records.ItemDependency(before, list_records.AFTER_CONDITION) for before in after)
             _ = self.fixture.add(title, number=number, changes={
-                "state": ItemState.QUEUED, "item_type": ItemType.BUG, "blocked_by": (link,),
+                "state": ItemState.QUEUED, "item_type": ItemType.BUG, "blocked_by": links,
                 "marks": frozenset({list_records.ItemMark.BLOCKED}), "next_step": step,
             })
         _ = self.command()
         report = (self.report / "report.md").read_text()
         section = report.split("## Items that lose Blocked\n", 1)[1].split("\n\n", 1)[0]
         self.assertEqual(section.splitlines(), [
-            "- Item 374 | Publish both changes | Next step: None.",
-            "- Item 422 | Check memory use | Next step: Read the report. Check the limit.",
+            f"- Item 374 | Publish both changes | After: {first} | Next step: None.",
+            f"- Item 422 | Check memory use | After: {first}, 374 | Next step: Read the report. Check the limit.",
         ])
         _ = self.command("release")
 

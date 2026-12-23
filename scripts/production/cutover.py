@@ -216,7 +216,8 @@ class Report:
                        key=lambda item: item.number)
         for item in items:
             step = " ".join(item.next_step.split()) or "None."
-            lines.append(f"- Item {item.number} | {item.title} | Next step: {step}")
+            links = ", ".join(map(str, the_list.after_numbers(item)))
+            lines.append(f"- Item {item.number} | {item.title} | After: {links} | Next step: {step}")
         if not items:
             lines.append("None.")
         lines.extend(["", "The save writes no files outside the List stores."])

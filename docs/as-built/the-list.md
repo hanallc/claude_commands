@@ -496,7 +496,8 @@ An Updated entry with Blocked and `next_step` since the mark began identifies ot
 The List keeps the mark for that work. It keeps all links and other marks.
 For `LINK_MARK`, the log records the remaining marks, the cutover time and the source.
 The cutover report lists these items in number order under **Items that lose Blocked**.
-Each line gives the number, title and next step. An empty section or next step reads **None.**
+Each line gives the number, title, After links and next step.
+An empty section or next step reads **None.**
 
 The queue map keeps rows in queue order.
 Each row holds the row ID, words, item number or “not moved”, and the made and pending flags.
