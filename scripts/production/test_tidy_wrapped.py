@@ -444,7 +444,7 @@ class TidyWrappedTests(unittest.TestCase):
         reply_tokens.path().unlink()
 
         def cards(number: int) -> tuple[str, ...]:
-            page = for_you.read(read_only=True, include_running_revision=False)
+            page = for_you.read(members=staff.local_snapshot())
             return tuple(row.tab for row in page.open_rows if row.item == ActionListItem(number))
 
         before = [update_registration.read_review_question(saved.path) for saved in (numbered, native)]

@@ -525,7 +525,7 @@ Sync refuses incoming paths that overlap the live document, LOG, or notes.
      Local promotion fast-forwards each main checkout to the pushed tip and keeps its waiting setting rows live.
      Before it moves the checkout that the running code imports from, `code_pin.pin_before_move` pins later `scripts` imports to that checkout's start commit.
      So a step after the promotion never imports a new module beside old modules in memory. A checkout with local changes under `scripts` is not pinned.
-     A group run (`land_queue.py run-group`, and each code reload of it) pins its imports at its start under the shared code lock, so a merge by another run cannot move its code (List 5884).
+     A group run (`land_queue.py run-group`, and each code reload of it) pins its imports at its start under the shared code lock, so a merge by another run cannot move its code (List 5884). A fast track and its check process do the same, also when the call does not push (List 6098).
      It pushes main only when main holds no foreign commits outside origin main and the production merge branch.
      A merge does nothing for the Mac (nate, Dec 11). The Mac's own 15 minute `claude-sync` job (nixos `modules/common/claude-sync.nix`) pulls main from GitHub.
      A `mac` entry in the Promote line is read and ignored.
@@ -1397,6 +1397,11 @@ Pane labels do not identify a consultation.
   The registration uses `/run/current-system/sw/bin/python3 -I -B -S` to skip startup hooks and bytecode writes.
   The launcher puts the selected checkout first on `sys.path` and uses its module as the entry point.
   It passes `-c 'import runpy, sys; sys.path.insert(0, sys.argv[1]); runpy.run_module("scripts.statusline.codex_footer", run_name="__main__", alter_sys=True)'` and the selected checkout path.
+  Codex reads `.codex/config.toml` in the launch folder as project settings, and refuses this server if a field comes from a project.
+  In the home folder, `~/.codex/config.toml` is such a project file for `codex1` and `codex2` (List 6054).
+  `accounts.py exec` then passes the full server table of the selected Codex home as one `-c mcp_servers.local-statusline=...` option.
+  `scripts/agents/codex_status_line.py` adds the option only if the launch folder holds another Codex home that defines the server.
+  Other starts get no option, because the read-only proof of a worker pane accepts no extra setting.
   Merge the provider to main, then check the footer in a fresh Codex session.
   After the check passes, remove the worktree fallback from `~/.codex/config.toml` and `~/.chatgpt-app/codex/config.toml`.
   Codex draws its own shortcut hints and limits the space for status rows.

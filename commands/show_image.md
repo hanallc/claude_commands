@@ -44,6 +44,7 @@ Check the light mode and phone width yourself when the change needs them.
    - An answer from an open card can still reach the recipients after the owner deletes the picture.
    - Use `--change` for a change review row. Use `--phase` for phase work.
    - The command accepts `.png`, `.jpg`, `.jpeg`, `.gif` and `.webp` files.
+   - Use `--image` alone for one `.mp4` or `.webm` video.
    - It copies the images, so you can delete the source files after it prints `registered`.
 7. Give the user the full URL that the command prints as `Image link:`.
    It opens the Mockups page at that image.

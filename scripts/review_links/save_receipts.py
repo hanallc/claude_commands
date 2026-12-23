@@ -476,7 +476,7 @@ def _list_action(root: Path, fields: dict[str, str], request_id: str) -> Receipt
         reply["not_fixed_receipt"] = {"request": request, "state": "delivered"}
     if action == "top" and words:
         reply.update(priority_request=fields["request"], priority_outcome="saved")
-    if isinstance(extra, list_records.PageFeedback) and not named and action != "work-on-now":
+    if isinstance(extra, list_records.PageFeedback) and not named and action not in ("work-on-now", "not works"):
         reply.update(serve.words_delivery_result(change_page.DeliveryConfirmed()))
     return Done(reply)
 

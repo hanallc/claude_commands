@@ -824,8 +824,12 @@ The module reads `PROCESS_TABLE_PS` at import and uses only the standard library
   If the daemon reloads a thread from history, Codex schedules `SessionStart` for the next turn.
   The first eligible hook or the next scheduled delivery retry gives the conversation its saved messages.
   A retry also handles a message that Send saves after the hook or that another delivery holds during the hook.
-  The usual retry intervals are 60 seconds, 120 seconds and then 240 seconds.
-  Each interval also has a limit of `session_batch_minutes` minutes.
+  Send retries ordinary messages after 60 seconds, then 120 seconds, then every 240 seconds.
+  Send schedules each detached result retry within 60 seconds of the previous start.
+  Send retries the source within 30 seconds or `director_batch_retry_seconds`, whichever is shorter.
+  A result retry does not advance the ordinary retry schedule.
+  Send submits a prompt immediately to a worker with status `WORKING`. The prompt does not interrupt the turn.
+  The ordinary intervals also have a limit of `session_batch_minutes` minutes.
   Send issues a late notice after 15 minutes by default.
   A group retries every 30 seconds by default.
   If Send cannot save a sender notice after acceptance, it retries only the notice.

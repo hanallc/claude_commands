@@ -70,8 +70,16 @@ class CodeDuty:
     before: str = ""
 
 
+@dataclass(frozen=True)
+class DutyProducer:
+    """The producer of the agent with this duty, with words before its name. The page gives no control for it."""
+
+    duty: Duty
+    before: str = ""
+
+
 # A text names a receiver with no duty. A text never names a duty: the page then has no holder and no control.
-Receiver = str | DutyRoute | CodeDuty
+Receiver = str | DutyRoute | CodeDuty | DutyProducer
 
 
 class Switch(enum.Enum):
@@ -346,8 +354,9 @@ SECTIONS: tuple[Section, ...] = (
               _fixed("Each failure"), "Next nightly", "scripts/lint/sweep.py"),
         Alert(64, "Kill notice", "A Builds row run is stopped", NONE, "Run owner", _fixed("Each kill"), "—",
               "scripts/build_queue/kill_action.py"),
-        Alert(65, "Build hold notices", "A hold starts or ends", NONE, "Holder", _fixed("Per hold"), "Hold released",
-              "scripts/build_hold/build_hold.py"),
+        Alert(65, "Build hold notices", "A hold starts or ends", NONE,
+              (DutyProducer(Duty.BUILD_QUEUE_ALERTS, "Clear: "), "End: holder and its producer", "Release: stopped agents or all agents"),
+              _fixed("Per hold"), "Hold released", "scripts/build_hold/build_hold.py"),
     )),
     Section("AWS", (
         Alert(21, "Spending limit", "Spend reaches a limit, and new work drains",
@@ -394,9 +403,9 @@ SECTIONS: tuple[Section, ...] = (
         Alert(69, "AWS page read failed", "An AWS read on the page fails", NONE,
               DutyRoute("aws_target", "notification_recipient"), _fixed("One group per publish"), "Next good read",
               "scripts/alerts/aws_reads.py"),
-        Alert(70, "AWS launch problem", "A launch fails outside capacity, quota, or price limits",
-              NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Per region and type streak"),
-              "A confirmed launch in that region and type",
+        Alert(70, "AWS launch problem", "AWS refuses a test run for a cause other than no capacity",
+              NONE, DutyRoute("aws_target", "notification_recipient"), _fixed("Once per open cause"),
+              "The receiver clears the line",
               "scripts/aws_target/launch_watch.py"),
         Alert(77, "AWS service restarted", "The AWS service restarts after a failure", NONE,
               DutyRoute("aws_target", "notification_recipient"), _fixed("Per restart count increase"),

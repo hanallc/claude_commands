@@ -689,6 +689,13 @@ def _split_messages(source: ListItem, key: str) -> tuple[ListItem, set[str]]:
     return replace(source, conversation=kept), ids
 
 
+def without_change_messages(item: ListItem) -> ListItem:
+    """Keep only the conversation that has no part in a change. Its turn does not count a question on a change."""
+    for key in item.record_details:
+        item, _ = _split_messages(item, key)
+    return item
+
+
 def _move_messages(source: ListItem, target: ListItem, key: str) -> tuple[ListItem, ListItem]:
     thread = source.conversation
     source, ids = _split_messages(source, key)

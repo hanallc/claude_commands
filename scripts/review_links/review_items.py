@@ -37,13 +37,11 @@ from scripts.production.issues import Issue, PROPOSAL_TAG, source_paths
 from scripts.production.proposal_issue import DeclinedDecision, InProgress, decision_answer, proposal_progress
 from scripts.production.proposal_issue import REVIEW_MARK_FIELD, review_log, review_mark
 from scripts.production.production_doc import production_field, Refusal
-from scripts.for_you.action import ActionStore
 from scripts.review_links.question_path import NoLaterTime as NoLaterTime
 from scripts.review_links import question_path, efficiency_reviews, new_item_dialog, review_events, review_later, review_submissions
 from scripts.review_links import refusal_answer_index, reply_proofs, review_save_bug
 from scripts.review_links.efficiency_reviews import EFFICIENCY_LINE, split_efficiency_line as split_efficiency_line
 from scripts.review_links.review_keys import split_row_key
-from scripts.review_links.for_you_rows import ForYouRow
 from scripts.review_links.review_events import ReviewLog as ReviewLog, ReviewMark
 from scripts.review_links.validation_log import (
     LegacyValidationLog as LegacyValidationLog, ValidationLogStart as ValidationLogStart,
@@ -330,7 +328,6 @@ class ReviewType(StrEnum):
     EFFICIENCY = 'efficiency'
     BUG = 'bug'
     RESPONSE = 'response'
-    FOR_YOU = 'for-you'
 
 
 class ReviewState(StrEnum):
@@ -340,7 +337,7 @@ class ReviewState(StrEnum):
     DONE = 'Done'
 
 
-REVIEW_TYPES = tuple(kind for kind in ReviewType if kind != ReviewType.FOR_YOU)
+REVIEW_TYPES = tuple(ReviewType)
 QUESTION_TYPES = (ReviewType.QUESTION, ReviewType.RESPONSE)
 INVESTIGATION_TYPES = (ReviewType.INVESTIGATION, ReviewType.BUG)
 REVIEW_STATES = tuple(ReviewState)
@@ -568,14 +565,8 @@ class EfficiencySource:
     line: str
 
 
-@dataclass(frozen=True)
-class ForYouSource:
-    row: ForYouRow
-    reread: Callable[[str, ForYouRow, staff.StaffSnapshot], ReviewItem] = field(compare=False, repr=False)
-
-
 type ReviewSource = (ChangeSource | QuestionSource | UnownedQuestionSource | InvestigationSource
-                     | ProposalSource | ProposalLedgerSource | EfficiencySource | ForYouSource | ColdQuestionSource)
+                     | ProposalSource | ProposalLedgerSource | EfficiencySource | ColdQuestionSource)
 
 
 class AnswerTimeFromLog(StrEnum):
@@ -715,8 +706,6 @@ def source_path(item: ReviewItem) -> Path:
     source = item.source
     if isinstance(source, (ProposalSource, QuestionSource, UnownedQuestionSource)):
         return source.record.path
-    if isinstance(source, ForYouSource):
-        return ActionStore().folder
     return source.path
 
 
@@ -1766,7 +1755,7 @@ def pending_list_move(item: ReviewItem) -> investigation.ListFilingMode | invest
 
 
 def can_move_wait(item: ReviewItem) -> bool:
-    return (item.type != ReviewType.FOR_YOU and item.state in (ReviewState.WAITING, ReviewState.VALIDATING)
+    return (item.state in (ReviewState.WAITING, ReviewState.VALIDATING)
             and not on_list(item) and pending_list_move(item) is investigation.NoListMove.ABSENT)
 
 
@@ -2511,8 +2500,6 @@ def read_current(root: Path, item: ReviewItem, members: staff.StaffSnapshot, *,
                  include_filed: bool = False, sources: list[Path] | None = None) -> ReviewItem:
     """Reread the exact record. Use the snapshot owner for an Efficiency ledger."""
     source = item.source
-    if isinstance(source, ForYouSource):
-        return source.reread(item.key, source.row, members)
     prerequisite = Path(item.queue_after) if isinstance(source, ProposalSource) and item.queue_after else None
     selection = ExactReviewRecord(source_path(item), item.key, item.owner, prerequisite)
     zone = user_zone()

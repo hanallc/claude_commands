@@ -168,14 +168,13 @@ def title(fault: Fault) -> str:
     return f"Accounts page: {words.rstrip(':')} on {machine(fault.key)}"
 
 
-def _fault_line(key: str, entry: Entry, zone: tzinfo) -> str:
+def _fault_line(key: str, entry: Entry, first: str) -> str:
     reads = "1 read" if entry.count == 1 else f"{entry.count} reads"
-    first = shown_time(entry.first, zone, labeled=True)
     return f"Accounts fault on {machine(key)} since {first}, {reads}: {entry.note}"
 
 
 def _notice(key: str, entry: Entry, repeat: timedelta, zone: tzinfo) -> str:
-    line = _fault_line(key, entry, zone)
+    line = _fault_line(key, entry, shown_time(entry.first, zone, labeled=True))
     interval = registry.shown_value(registry.Unit.MINUTES, repeat.total_seconds() / 60)
     cadence = f"Alert 75 (Accounts fault). It repeats every {interval} while the fault stays."
     if entry.last_alert is not None:
@@ -185,7 +184,7 @@ def _notice(key: str, entry: Entry, repeat: timedelta, zone: tzinfo) -> str:
     return "\n".join((line, lookup + " If one is open, add this read to it.", FIRST_ACTION, cadence))
 
 
-def _sync_active(entries: dict[str, Entry], close_after: int, zone: tzinfo, *, enabled: bool) -> None:
+def _sync_active(entries: dict[str, Entry], close_after: int, *, enabled: bool) -> None:
     sent = [(key, entry) for key, entry in entries.items() if entry.last_alert is not None]
     if not enabled or not sent:
         alert_state.clear(ACCOUNT_FAULT_ALERT)
@@ -194,7 +193,7 @@ def _sync_active(entries: dict[str, Entry], close_after: int, zone: tzinfo, *, e
         happened=f"{len(sent)} Accounts fault{'s' if len(sent) != 1 else ''}",
         since=min(entry.first.timestamp() for _, entry in sent),
         action="Find the open List item for each fault. " + FIRST_ACTION,
-        notice="\n".join(_fault_line(key, entry, zone) for key, entry in sent),
+        notice="\n".join(_fault_line(key, entry, alert_state.time_mark(entry.first.timestamp())) for key, entry in sent),
         sent_to="account-faults duty", clears=f"{close_after} clean reads."))
 
 
@@ -256,7 +255,7 @@ def watch(found: Iterable[Fault], now: datetime, send: Callable[[str], None], *,
                 entry = replace(entry, last_alert=now)
             entries[key] = entry
         _write_state(path, now, entries)
-        _sync_active(entries, close_after, zone, enabled=enabled)
+        _sync_active(entries, close_after, enabled=enabled)
     return lines
 
 

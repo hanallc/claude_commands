@@ -1465,9 +1465,24 @@ def _reload_review(root: Path, item: review_items.ReviewItem, members: staff.Sta
         current = review_items.read_current(root, item, members, include_filed=True)
     except review_items.ReviewRecordMissing:
         return ()
-    links = _list_review_links(_strict_list_entries())
+    links = _list_review_links(list_records.scan_list_records(naming=_review_naming(current)))
     return _review_item_exchanges(current, links, zone, members, the_list.exchange_history(_review_source_key(current)),
                                   filing=filing)
+
+
+def _review_naming(item: review_items.ReviewItem) -> tuple[str, ...]:
+    """Name the source keys that can link this Review item to a List row."""
+    keys = [item.key, _review_source_key(item)]
+    source = item.source
+    if isinstance(source, (review_items.QuestionSource, review_items.UnownedQuestionSource)):
+        keys.append(review_items.question_record_key(source.record))
+        submission = review_submissions.native_origin(source.record)
+        if isinstance(submission, new_item_dialog.ReviewSubmission):
+            folder = review_submissions._request_folder(submission.request_id)  # pyright: ignore[reportPrivateUsage]
+            if (folder / "moved.json").exists():
+                # The first row of a moved question can name its old file.
+                return ()
+    return the_list.exchange_naming(*keys)
 
 
 def _review_source_key(item: review_items.ReviewItem, sources: list[Path] | None = None) -> str:
@@ -2233,6 +2248,23 @@ def saved_conversation_item(record: update_registration.QuestionRecord, sources:
     if item.native_question == origin and item.conversation is not None:
         return list_records.ScannedListRow(destination.keeper, item)
     return None
+
+
+def filed_question_row(record: update_registration.QuestionRecord) -> list_records.ScannedListRow | None:
+    """Read the List row that holds this question."""
+    if update_registration.list_question_path(record.path):
+        if record.path.parent.name == "unallocated-list":
+            return None
+        destination = list_destination.ListDestination(staff.StaffId(record.path.parent.parent.name), int(record.path.stem[1:]))
+    else:
+        reservation = the_list.exchange_reservation(_native_question_origin(record).source_key)
+        if not isinstance(reservation, the_list.ExchangeDestination):
+            return None
+        destination = reservation.destination
+    try:
+        return list_records.ScannedListRow(destination.keeper, list_records.load(destination.keeper, f"L{destination.number}"))
+    except FileNotFoundError:
+        return None
 
 
 def saved_question_conversation(record: update_registration.QuestionRecord, sources: list[Path] | None

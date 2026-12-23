@@ -191,7 +191,8 @@ def forked_bump_gate() -> Generator[None]:
         _fork_gate.reset(token)
 
 
-def _bump_gate_child() -> int:
+def _run_as_program(main: Callable[[], int]) -> int:
+    """Start from the production functions, with no saved reads of the parent process."""
     _reset_publisher()
     _restore_bindings(_GATE_BINDINGS)
     for module, name in (
@@ -201,8 +202,23 @@ def _bump_gate_child() -> int:
     ):
         cast(dict[object, object] | set[object], vars(module)[name]).clear()
     with production_paths(os.environ):
-        # The parent still holds the record lock. A fresh context makes the gate take its own lock.
-        return Context().run(bump_gate.main)
+        # The parent can hold a lock. A fresh context makes the program take its own lock.
+        return Context().run(main)
+
+
+def _bump_gate_child() -> int:
+    return _run_as_program(bump_gate.main)
+
+
+def _checkpoint_child() -> int:
+    return _run_as_program(merge_checkpoint.main)
+
+
+def fork_checkpoint(arguments: Sequence[str], environment: Mapping[str, str],
+                    folder: Path) -> subprocess.CompletedProcess[str]:
+    """Run the checkpoint in its own process that a signal can end, without a second import of its modules."""
+    return forked_main(_checkpoint_child, [merge_checkpoint.__file__, *arguments], environment, folder,
+                       timeout=TEST_HANG_GUARD_SECS)
 
 
 def fork_bump_gate(record: Path, environment: Mapping[str, str], folder: Path, output: TextIO) -> ForkedCheck:

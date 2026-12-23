@@ -33,7 +33,7 @@ from scripts.lib import file_lock
 from scripts.lib.atomic_file import write_text_atomic
 from scripts.hooks import conversation_pause
 from scripts.lib.stop_injection_test_support import stop_in_child
-from scripts.lib.socket_test_support import short_socket_directory
+from scripts.lib.socket_test_support import shared_socket_directory
 from scripts.message import escalate, review_hold, send
 from scripts.message import failed_lookup
 from scripts.message.relay_test_support import write_relay_record
@@ -381,9 +381,7 @@ class SendFixture(RecipientStaffFixture, ShutdownTestCase):
             _ = self.enterContext(mock.patch.object(staff, reader, side_effect=read_membership))
         for identity in ("absent", "gone", "id-1", "id-2", "restarted", "remote-thread", "missing", "recipient"):
             self.staff_member(identity, identity)
-        directory = short_socket_directory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(self.enterContext(shared_socket_directory()))
         # No test opens a real rca.py case: it would write the machine's cases and message its owner.
         _ = self.enterContext(mock.patch.object(rca, "open_case", self.open_case))
         # Use a fake review for the waits clause.

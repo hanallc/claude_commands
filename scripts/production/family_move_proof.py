@@ -1,6 +1,6 @@
 """The proof of a family move on the real data of a sealed copy. It runs only in the box:
 
-`list_copy.py run -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/family_move_proof.py questions`
+`list_copy.py run --new-base -- ~/.claude/scripts/lib/py ~/.claude/scripts/production/family_move_proof.py questions`
 
 It ends a move with SIGKILL and recovers it, makes the full move, and proves that the check finds each kind of fault.
 Exit 0 only when each check passes.
@@ -601,7 +601,7 @@ def faults(family: Family, proof: Proof) -> None:
 def question_place(keeper: staff.StaffId) -> tuple[str, str, tuple[str, ...]]:
     item = list_records.load(keeper, "L2528")
     page = list_page.action_state(keeper, item)
-    tabs = tuple(row.tab for row in for_you.read(read_only=True, include_running_revision=False).open_rows
+    tabs = tuple(row.tab for row in for_you.read(members=staff.local_snapshot()).open_rows
                  if row.item == ActionListItem(item.number))
     return page.get("reply_chip", ""), page.get("needs_me", ""), tabs
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -653,6 +654,38 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 opening, = item.conversation.messages
                 self.assertEqual(opening.words.count(words), 1)
 
+    def test_result_waits_until_the_save_fault_is_cleared(self) -> None:
+        case, key, row = self.filed_studio_team_question()
+        list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=30\n")
+        clear_fault = review_save_bug.save_succeeded
+        clearing, release = threading.Event(), threading.Event()
+
+        def held_clear(page: review_save_bug.SavePage) -> None:
+            clearing.set()
+            _ = release.wait(TEST_HANG_GUARD_SECS)
+            clear_fault(page)
+
+        request = send_hold.new_hold_id()
+        headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: request,
+                   review_page.SAVE_ATTEMPT_HEADER: send_hold.action_id(request),
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        with (patch.object(review_save_bug, "save_succeeded", held_clear),
+              patch.object(send_hold, "HANDLER_EXIT_SECONDS", TEST_HANG_GUARD_SECS),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed())):
+            try:
+                status, _, reply = self.held_http("POST", review_page.PAGE_PATH,
+                                                  case.body(key, "answer", "Use blue.").encode(), headers=headers)
+                self.assertEqual(status, 202, reply)
+                self.assertTrue(self.server.send_holds.send_now(request))
+                self.assertTrue(clearing.wait(TEST_HANG_GUARD_SECS))
+                self.assertIs(self.server.send_holds.result(request, wait=0.2), send_hold.HoldState.PENDING)
+            finally:
+                release.set()
+            result = self.server.send_holds.result(request, wait=TEST_HANG_GUARD_SECS)
+            assert isinstance(result, send_hold.HeldResponse)
+            self.assertEqual(result.status, 200)
+
     def test_failed_message_enters_the_server_retry(self) -> None:
         case, key, row = self.filed_studio_team_question()
         list_settings.write_routes(list_records.folder(row.keeper), {Family.QUESTIONS: Route.MOVED})
@@ -661,8 +694,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
             self.assertEqual(status, 200, body)
             failed.assert_called_once()
         with patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent:
-            self.server.retry_studio_notices()
-            self.server.retry_studio_notices()
+            self.server.resend_list_words()
+            self.server.resend_list_words()
             sent.assert_called_once()
         notice, = the_list.feedback_requests(list_records.load(row.keeper, row.item.id)).values()
         self.assertEqual(notice.state, "sent")
