@@ -561,6 +561,7 @@ class PlanPanelTests(ListPageFixture):
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for this browser test")
     def test_held_approval_stays_open_in_new_and_refreshes_the_changed_document(self) -> None:
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=10\n")
         plan = self.add("Prepare the release", ItemState.NEW, item_type=ItemType.PLAN)
         _ = self.member(plan, ItemState.QUEUED)
         outside = self.add("Existing work", item_type=ItemType.BUG)
@@ -588,6 +589,7 @@ class PlanPanelTests(ListPageFixture):
  const reply=new Promise(resolve=>{received=resolve;});
  window.fetch=async(url,options={})=>{
   const approval=options.method==='POST' && new URLSearchParams(options.body).get('action')==='approve-plan';
+  if(approval) check(!new Headers(options.headers).has('X-Undo-Hold'),'A Plan press must have no Undo time.');
   if(approval && !lost){lost++;throw new TypeError('The request is lost.');}
   if(String(url).includes('/send-hold/')) reads++;
   const response=await send(url,options);
@@ -641,6 +643,8 @@ class PlanPanelTests(ListPageFixture):
    received(await response.clone().json());
   return response;
  };
+ // Close item saves at once here. Only the Plan press needs the Undo setting.
+ document.querySelector('[data-list]').dataset.undoEnabled='false';
  try{
   recordDetails(item).querySelector('[value="remove"]').click();
   check((await saved).item_state==='Closed','Close item must save the Closed state.');
