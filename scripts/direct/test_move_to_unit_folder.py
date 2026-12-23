@@ -6,7 +6,9 @@ import io
 import itertools
 import json
 import os
+import shutil
 import sqlite3
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast, final, override
@@ -163,6 +165,26 @@ class MoveToUnitFolderTests(AssignLauncherFixture):
             _ = connection.execute("INSERT INTO tickets VALUES ('style-8', ?)", (str(self.old),))
         code, output = self.move()
         self.assertEqual((code, output), (2, "move_to_unit_folder: style tickets wait for a step in this run: style-8\n"))
+
+    def test_a_copy_that_uses_the_git_objects_of_a_moved_folder_refuses(self) -> None:
+        copy = self.root / "other" / "copy"
+        copy.parent.mkdir()
+        for name in ("phases/7", "bulk"):
+            source = self.old / name / "repository"
+            source.parent.mkdir(exist_ok=True)
+            for command in (("init", "-q", str(source)), ("-C", str(source), "commit", "--allow-empty", "-qm", "source"),
+                            ("clone", "-q", "--shared", str(source), str(copy))):
+                _ = subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", *command], check=True)
+            refusal = f"{self.old / name}: borrowed: {copy} still uses its git objects"
+            for options in ((), ("--dry-run",)):
+                with self.subTest(name=name, options=options):
+                    self.assertEqual(self.move(*options), (2, f"move_to_unit_folder: {refusal}\n"))
+                    self.assertEqual(self.owner().run, staff.OpenRun(self.old))
+                    self.assertTrue(source.is_dir())
+            shutil.rmtree(copy)
+        code, output = self.move()
+        self.assertEqual(code, 0, output)
+        self.assert_moved()
 
     def test_an_existing_unit_file_refuses(self) -> None:
         other = self.root / "fixture" / session_folder.UNIT / unit_runs.STATE_FILE
