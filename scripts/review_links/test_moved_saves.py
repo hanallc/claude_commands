@@ -341,6 +341,54 @@ class MovedSaveTests(ReviewLinksServerFixture):
         self.assertEqual(the_list.feedback_requests(list_records.load(row.keeper, row.item.id)), {})
         self.assertEqual(path.read_bytes(), original)
 
+    def test_held_press_waits_for_the_page_build_after_the_release(self) -> None:
+        """The first build after a List stop can take longer than one send of the hold."""
+        kinds = ("review", "studio")
+        case, row, keys = self.filed_changes(len(kinds))
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.retry_seconds=1\n")
+        row = self.link_changes(case, row, keys[1:])
+        words = "The page is empty."
+        forms = {key: self.old_form(case, row, kind, key, "not works", words) for key, kind in zip(keys, kinds, strict=True)}
+        holds = {key: send_hold.new_hold_id() for key in keys}
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent,
+              patch.object(change_page, "feature_review_id", return_value=""),
+              patch.object(change_review, "end_row_scratch", return_value=[])):
+            with self.list_stop():
+                for index, key in enumerate(keys):
+                    headers = {send_hold.HOLD_HEADER: "1", send_hold.REQUEST_HEADER: holds[key],
+                               review_page.SAVE_ATTEMPT_HEADER: f"{index:032x}"}
+                    status, body = self.post(*forms[key], origin=f"http://127.0.0.1:{self.port}", headers=headers)
+                    self.assertEqual(status, 202, body)
+            self.move_change(case, row, keys)
+            cache = self.server.review_cache
+            old = replace(cache.get(), list_view=record_store.ListView(released=case.root))
+            retained = cache.retained
+            for key, kind in zip(keys, kinds, strict=True):
+                with self.subTest(form=kind):
+                    refused = threading.Semaphore(0)
+
+                    def read() -> review_page.ReviewSnapshot:
+                        try:
+                            return retained()
+                        except review_page.SnapshotNotReady:
+                            refused.release()
+                            raise
+
+                    with patch.object(cache, "_snapshot", old), patch.object(cache, "retained", read):
+                        self.assertTrue(self.server.send_holds.send_now(holds[key]))
+                        for _ in range(2):
+                            self.assertTrue(refused.acquire(timeout=TEST_HANG_GUARD_SECS), "The hold did not send again.")
+                    sent.assert_not_called()
+                    status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{holds[key]}")
+                    self.assertEqual(status, 200, result)
+                    item = list_records.load(row.keeper, row.item.id)
+                    self.assertEqual(change_review.current_verdict(item_changes.cells(item, key)).words, "not works: " + words)
+                    told = Counter(cast(str, call.args[0]) for call in sent.call_args_list)
+                    self.assertEqual(set(told.values()), {1})
+                    sent.reset_mock()
+        self.assertEqual(the_list.feedback_requests(list_records.load(row.keeper, row.item.id)), {})
+
     def test_old_verdict_on_a_changed_row_is_not_applied(self) -> None:
         case, row, (*keys, other) = self.filed_changes(5)
         path = case.fixture.review_list
