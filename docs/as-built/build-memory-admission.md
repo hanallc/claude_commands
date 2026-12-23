@@ -332,6 +332,14 @@ Each AWS decline before launch has a kind (`placement.DeclineKind`):
 2. `aws_closed`: AWS is at fault, for example the main switch or the registry target is off, the stack or image is absent, AWS refused the launch, or a retry limit is reached. AWS is closed to the run for good. The run takes the next machine, and ends only when no machine is left.
 3. `run_ends`: the request or the tested tree is at fault, for example a run word that the worker cannot read or a tree that must merge main first. The run ends at once.
 
+A Hana step on `hana-gpu` or `cargo-aws` that `daily_limit` or `monthly_limit` refused asks AWS again after `remote_decline_wait_seconds`.
+The step keeps its place in the natedev line and can start there at any time.
+After the wait, the queue asks its own spending check, which adds the booking of one Hana run.
+All such steps share one answer, and a refused answer stays for the same wait.
+The step goes to AWS only when the check has room, so a retry prepares and sends nothing while the limit is reached.
+Each other refusal of these targets is final, except a busy target, a hold and a full Hana lane.
+A step that names AWS as its only machine ends with the reason.
+
 The AWS worker saves `aws closed` or `run word refused` as the status in its `outcome.json`. The queue reads that status through the claim journal, so a decline from an old tree that sends only text gets the same kind.
 A settlement that the queue asks for is not an AWS decline: the run places again at once, with no wait.
 When a run ends, the gate prints `Gate placement blocked.` and the reason. An old tree prints no reason; the queue record holds it.
