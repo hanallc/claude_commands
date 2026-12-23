@@ -46,9 +46,13 @@ class NotReached:
     reason: str
 
 
-def _seconds(key: str) -> float:
+def _configured() -> conf.ConfigRead:
     # A fixture folder without these keys uses the repository values; a peer call never fails on them.
-    return conf.read_or_repository("machines", missing_keys_from_repository=True).number(key)
+    return conf.read_or_repository("machines", missing_keys_from_repository=True)
+
+
+def _seconds(key: str) -> float:
+    return _configured().number(key)
 
 
 def ssh_options() -> list[str]:
@@ -110,7 +114,7 @@ def _ends_with_zero(host: str) -> bool:
     name = host.rpartition("@")[2].casefold()
     return any(workstation.platform == "darwin"
                and name in {value.casefold() for value in (workstation.alias, *workstation.host_names)}
-               for workstation in machines.workstations())
+               for workstation in machines.workstations(_configured()))
 
 
 def confirmed(host: str, ssh: Sequence[str], work: str, call: Callable[[list[str]], Reply]) -> Reply:
@@ -141,7 +145,7 @@ def confirmed_process(host: str, ssh: Sequence[str], work: str,
     """Run work on host through start, and return the process result with the exit code of the work."""
     def call(command: list[str]) -> Reply:
         done = start(command)
-        return done.returncode, done.stdout, done.stderr
+        return done.returncode, done.stdout, done.stderr or ""
 
     code, output, errors = confirmed(host, ssh, work, call)
     assert code is not None

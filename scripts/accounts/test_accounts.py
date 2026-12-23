@@ -59,6 +59,7 @@ from scripts.lib import atomic_file, conf, file_lock, folder_publication, proces
 from scripts.lib.process_stop import ProcessLifetime
 from scripts.lib.test_models_registry import write_registry
 from scripts.lib import models_registry, peer_reach
+from scripts.mac_test.mac_ssh_test_support import answer, hidden_exit_codes, real_exit_codes
 from scripts.production import codex_hard_stop, showrunners, staff
 from scripts.production.staff_test_support import (
     StaffTestCase, fixture_member, fixture_runtime_id, fixture_worker, isolated_staff_file, private_publication_peer,
@@ -3821,7 +3822,7 @@ class AccountsTests(unittest.TestCase):
                       patch.object(accounts, "role_account") as role,
                       patch.object(accounts, "check_codex_target") as target,
                       patch.object(remote, "local_machine", return_value=machine),
-                      patch.object(remote, "other_machine", return_value=peer),
+                      patch.object(remote, "other_machine", return_value=peer), real_exit_codes(),
                       patch.object(os, "execvpe") as launch,
                       patch.object(subprocess, "run", side_effect=[
                           subprocess.CompletedProcess[str]([], 0),
@@ -3856,11 +3857,25 @@ class AccountsTests(unittest.TestCase):
                   patch.object(accounts, "launch_shell_environment", return_value={}),
                   patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
                   patch.object(remote, "local_machine", return_value="natedev"),
-                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(remote, "other_machine", return_value="mac"), real_exit_codes(),
                   patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess[str]([], 0),
                       subprocess.CompletedProcess[str]([], 0, "codex-cli 0.166.0\n", ""), failure])):
                 self.assertEqual(self.run_cli("exec", "workers", "update"),
                     (1, f"natedev: codex-cli 0.166.0\nmac: {detail}\n", ""))
+
+    def test_codex_update_that_fails_on_the_mac_or_gives_no_exit_code_reports_it(self) -> None:
+        version = "codex-cli 0.166.0\n"
+        for reply, status, detail in ((answer(0, version), 0, version), (answer(7, version), 1, "update failed (exit 7)\n"),
+                                      (subprocess.CompletedProcess[str]([], 0, version), 1,
+                                       "the update result is not known; run codex update there\n")):
+            with (self.subTest(detail=detail), hidden_exit_codes(),
+                  patch.object(accounts, "launch_shell_environment", return_value={}),
+                  patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
+                  patch.object(remote, "local_machine", return_value="natedev"),
+                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(subprocess, "run", side_effect=[
+                      subprocess.CompletedProcess[str]([], 0), subprocess.CompletedProcess[str]([], 0, version, ""), reply])):
+                self.assertEqual(self.run_cli("exec", "workers", "update"), (status, f"natedev: {version}mac: {detail}", ""))
 
     def test_codex_update_still_updates_the_peer_after_a_local_failure(self) -> None:
         for failure, detail in ((subprocess.CompletedProcess[str]([], 9), "update failed (exit 9)"),
@@ -3869,7 +3884,7 @@ class AccountsTests(unittest.TestCase):
                   patch.object(accounts, "launch_shell_environment", return_value={}),
                   patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
                   patch.object(remote, "local_machine", return_value="natedev"),
-                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(remote, "other_machine", return_value="mac"), real_exit_codes(),
                   patch.object(subprocess, "run", side_effect=[failure,
                       subprocess.CompletedProcess[str]([], 0, "codex-cli 0.166.0\n")]) as run):
                 self.assertEqual(self.run_cli("exec", "codex1", "update"),
@@ -3887,7 +3902,7 @@ class AccountsTests(unittest.TestCase):
                   patch.object(accounts, "launch_shell_environment", return_value={}),
                   patch.object(accounts, "resolve_program", return_value="/fixture/codex"),
                   patch.object(remote, "local_machine", return_value="natedev"),
-                  patch.object(remote, "other_machine", return_value="mac"),
+                  patch.object(remote, "other_machine", return_value="mac"), real_exit_codes(),
                   patch.object(subprocess, "run", side_effect=[subprocess.CompletedProcess[str]([], 0), failure,
                       subprocess.CompletedProcess[str]([], 0, "codex-cli 0.166.0\n")])):
                 self.assertEqual(self.run_cli("exec", "codex2", "update"),

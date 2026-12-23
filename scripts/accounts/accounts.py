@@ -1668,13 +1668,14 @@ def _update_codex(options: list[str], *, account_config: conf.ConfigRead | ReadC
     machine = remote.other_machine()
     command = 'CODEX_HOME="$HOME/.codex" "$HOME/.local/bin/codex" update >&2 && "$HOME/.local/bin/codex" --version'
     try:
-        updated = subprocess.run(["ssh", "-o", "BatchMode=yes", machine, command],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=account_config.whole("codex_update_timeout_seconds"), check=False)
+        updated = peer_reach.confirmed_process(machine, ("ssh", "-o", "BatchMode=yes", machine), command, lambda argv: subprocess.run(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=account_config.whole("codex_update_timeout_seconds"), check=False))
     except (subprocess.TimeoutExpired, OSError):
         print(f"{machine}: unreachable; run codex update there")
         return 1
-    if updated.returncode == 255:
-        print(f"{machine}: unreachable; run codex update there")
+    if updated.returncode == peer_reach.SSH_NOT_CONNECTED:
+        reason = "the update result is not known" if peer_reach.NO_EXIT_CODE in updated.stderr else "unreachable"
+        print(f"{machine}: {reason}; run codex update there")
         return 1
     if updated.returncode:
         print(f"{machine}: update failed (exit {updated.returncode})")

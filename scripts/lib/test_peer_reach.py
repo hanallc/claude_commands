@@ -94,7 +94,7 @@ class PeerReachTests(unittest.TestCase):
                 self.assertEqual(peer_reach.run("mac", [work], ssh), reply)
 
     def test_an_answer_with_no_exit_code_is_a_lost_connection(self) -> None:
-        for reply, expected in (((0, "SENT: x\n", "why\n"), (255, "SENT: x\n", "why\n" + peer_reach.NO_EXIT_CODE)),
+        for reply, expected in (((0, "SENT: x\n", "why\n"), (255, "SENT: x\n", peer_reach.NO_EXIT_CODE + "\nwhy")),
                                 ((255, "", "closed\n"), (255, "", "closed\n")), ((None, "", ""), (None, "", ""))):
             with self.subTest(reply=reply):
                 self.assertEqual(peer_reach.run("mac", ["work"], lambda _command, reply=reply: reply), expected)
@@ -103,7 +103,9 @@ class PeerReachTests(unittest.TestCase):
     def test_an_accounts_command_that_fails_on_the_mac_raises_its_reason(self) -> None:
         mac = machines.workstations()
         for reply, refused, reason in ((answer(1, "", "the group is busy\n"), True, "the group is busy"),
-                                       (subprocess.CompletedProcess(["ssh"], 0, "{}", ""), False, peer_reach.NO_EXIT_CODE)):
+                                       (subprocess.CompletedProcess(["ssh"], 0, "{}", ""), False, peer_reach.NO_EXIT_CODE),
+                                       (subprocess.CompletedProcess(["ssh"], 0, "{}", "first\nlast\n"), False,
+                                        peer_reach.NO_EXIT_CODE + " last")):
             with (self.subTest(reason=reason), patch.object(subprocess, "run", return_value=reply),
                   patch.object(conf, "read", return_value=Mock(whole=Mock(return_value=30))),
                   patch.object(machines, "workstations", return_value=mac),

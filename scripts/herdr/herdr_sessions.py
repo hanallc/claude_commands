@@ -74,11 +74,10 @@ def _remote_list(host: RemoteHost) -> int:
 def _attach_remote(host: RemoteHost, name: str) -> int:
     """Restore the server if needed, focus the tab, and attach with the local client."""
     try:
-        result = subprocess.run(
-            ["ssh", host.target, "~/.claude/scripts/lib/py",
-             "~/.claude/scripts/herdr/herdr_sessions.py", "focus", shlex.quote(name)],
-            capture_output=True, text=True, check=False, timeout=REMOTE_FOCUS_TIMEOUT,
-        )
+        result = peer_reach.confirmed_process(
+            host.target, ("ssh", host.target),
+            "~/.claude/scripts/lib/py ~/.claude/scripts/herdr/herdr_sessions.py focus " + shlex.quote(name),
+            lambda argv: subprocess.run(argv, capture_output=True, text=True, check=False, timeout=REMOTE_FOCUS_TIMEOUT))
     except subprocess.TimeoutExpired:
         print(f"herdr_sessions: {host.target}: remote focus timed out after {REMOTE_FOCUS_TIMEOUT} seconds",
               file=sys.stderr)

@@ -32,7 +32,7 @@ from scripts.agents import remote
 from scripts.herdr import herdr
 from scripts.herdr.place import HerdrPlace
 from scripts.lint.memory_test_support import write_config_fixture
-from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, real_exit_codes
+from scripts.mac_test.mac_ssh_test_support import hidden_exit_codes, printed, real_exit_codes
 from scripts.message import codex_daemon, review_hold, send, test_roster
 from scripts.message import process_table
 from scripts.message import roster
@@ -564,6 +564,9 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(broadcast.main(["--read-notices", identifier]), 1)
         with patch.object(peer_reach, "run", return_value=(1, "", "")):
             self.assertEqual(send.recover_broadcast_notice(pending).outcome, "retry")
+        for reply in (printed(1, "[]"), "[]"):
+            with self.subTest(reply=reply), hidden_exit_codes(), patch.object(send, "run", return_value=(0, reply, "")):
+                self.assertEqual(send.recover_broadcast_notice(pending).outcome, "retry")
         self.assertEqual(send.read_queue(path), [pending])
         _ = broadcast.save_peer_notices(identifier, [], complete=True)
         with redirect_stdout(io.StringIO()) as report:

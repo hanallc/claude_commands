@@ -583,10 +583,10 @@ class HerdrSessionsTests(unittest.TestCase):
                 return fixture_run(command, capture_output=capture_output, text=True, check=check, timeout=timeout, env=env)
             self.assertTrue(text)
             self.assertGreater(timeout, herdr_sessions.SERVER_RESTORE_TIMEOUT_MS / 1000)
-            self.assertEqual(command, ["ssh", "user@mac", "~/.claude/scripts/lib/py",
-                "~/.claude/scripts/herdr/herdr_sessions.py", "focus", "'writing tools'"])
+            self.assertEqual(command[:-1], ["ssh", "user@mac"])
+            self.assertIn("~/.claude/scripts/lib/py ~/.claude/scripts/herdr/herdr_sessions.py focus 'writing tools'", command[-1])
             code, output, errors = self.call("focus", name)
-            return subprocess.CompletedProcess(command, code, output, errors)
+            return answer(code, output, errors)
 
         def attach(_binary: str, _arguments: list[str]) -> None:
             self.assertEqual(self.commands()[-3:], self.focused("w1:t1"))
@@ -605,15 +605,16 @@ class HerdrSessionsTests(unittest.TestCase):
 
     def test_remote_attach_stops_when_the_remote_reboot_lock_refuses_focus(self) -> None:
         diagnostic = "A reboot is running; wait for it to end.\n"
-        with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 1, "", diagnostic)),
-              patch.object(os, "execvp") as execute):
-            self.assertEqual(self.call("attach-remote", "mac", "writing"),
-                             (1, "", f"herdr_sessions: mac: {diagnostic}"))
-        execute.assert_not_called()
+        for reply, reason in ((answer(1, "", diagnostic), diagnostic),
+                              (subprocess.CompletedProcess(["ssh"], 0, "agents\n", ""), peer_reach.NO_EXIT_CODE + "\n")):
+            with (self.subTest(reason=reason), patch.object(subprocess, "run", return_value=reply),
+                  patch.object(os, "execvp") as execute):
+                self.assertEqual(self.call("attach-remote", "mac", "writing"), (1, "", f"herdr_sessions: mac: {reason}"))
+            execute.assert_not_called()
         self.assertEqual(self.commands(), [])
 
     def test_remote_attach_exec_failure_names_its_host(self) -> None:
-        with (patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(["ssh"], 0, "agents\n", "")),
+        with (patch.object(subprocess, "run", return_value=answer(0, "agents\n")),
               patch.object(os, "execvp", side_effect=OSError("attach failed"))):
             self.assertEqual(self.call("attach-remote", "mac", "writing"),
                              (1, "", "herdr_sessions: mac: attach failed: attach failed\n"))

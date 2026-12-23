@@ -995,6 +995,7 @@ def adopt_head_branch(path: Path, record: WorktreeRecord, *, discard: bool = Fal
 def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
     """Read the saved branches from the machine that holds the worktrees."""
     from scripts.agents import remote
+    from scripts.lib import peer_reach
 
     if machine != remote.other_machine():
         raise OSError(f"machine {machine} has no configured connection")
@@ -1004,10 +1005,10 @@ def remote_saved_branches(machine: str, paths: list[Path]) -> list[str]:
         "print(json.dumps([record.branch if (record := checkout_record(Path(path))) else '' "
         "for path in json.load(sys.stdin)]))"
     )
-    result = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", machine, "~/.claude/scripts/lib/py -B -c " + shlex.quote(code)],
-        input=json.dumps([str(path) for path in paths]), capture_output=True, text=True, check=False, timeout=30,
-    )
+    result = peer_reach.confirmed_process(
+        machine, ("ssh", "-o", "BatchMode=yes", machine), "~/.claude/scripts/lib/py -B -c " + shlex.quote(code),
+        lambda argv: subprocess.run(argv, input=json.dumps([str(path) for path in paths]), capture_output=True,
+                                    text=True, check=False, timeout=30))
     if result.returncode:
         raise OSError(failure_detail(result))
     branches = cast(object, json.loads(result.stdout))
