@@ -26,7 +26,7 @@ from io import StringIO
 from pathlib import Path
 from typing import ClassVar, Literal, cast, override
 from unittest.mock import patch
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
 
 from scripts.production import list_design, list_records, list_settings, record_store
 from scripts.console_text import check as console_text
@@ -365,6 +365,26 @@ class ImagesTests(ImagesFixture):
  await fetch('/results',{method:'POST',body:JSON.stringify(failures)});
 })();</script>'''
         self.assertEqual(firefox_probe_results(page.replace(b'</body>', probe + b'</body>')), [[]])
+
+    def test_only_single_mockups_accept_videos(self) -> None:
+        for suffix in (".webm", ".mp4"):
+            video = self.temporary / ("demo" + suffix)
+            _ = video.write_bytes(b"video")
+            owner = self.owner_id()
+            with redirect_stdout(StringIO()):
+                self.assertEqual(images.main(["register", "--image", str(video), "--title", "Watch the wire",
+                                              "--owner", owner, "--phase", "example"]), 0)
+            self.assertTrue(list(images.images_root(self.root).glob("*/image" + suffix)))
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(self.shot, "Pair", owner, "Example", before=video)
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(video, "Pair", owner, "Example", before=self.shot)
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(self.shot, "Sequence", owner, "Example", sequence=((self.shot, "One"), (video, "Two")))
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = images.register(video, "Halves", owner, "Example", two_halves=True)
+            with self.assertRaisesRegex(ValueError, "single Mockups"):
+                _ = image_store.register_change(video)
 
     def test_register_copies_the_image_into_a_folder_that_the_record_owns(self) -> None:
         record = self.register()
@@ -798,7 +818,8 @@ class ImagesTests(ImagesFixture):
                 self.send_response(503 if refused else 200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                receipt = {"reason": "The owner is unavailable."} if refused else {"state": "done"}
+                receipt = ({"reason": "The owner is unavailable.", "code": send_hold.StoreError.code} if refused
+                           else {"state": "done"})
                 _ = self.wfile.write(json.dumps(receipt).encode())
 
             @override
@@ -1919,7 +1940,7 @@ window.fetch = async (url, options) => {
       posts.push(options.body.toString());
       if (posts.length === 1) {
         await new Promise(resolve => { release = resolve; });
-        return new Response(JSON.stringify({reason:'The producer is offline.'}), {status:503});
+        return new Response(JSON.stringify({reason:'The producer is offline.', code:'console_down'}), {status:503});
       }
       return new Response(JSON.stringify({state:'done', notice:'This picture was removed.'}));
     }
@@ -2084,7 +2105,8 @@ if (sessionStorage.getItem('probe-phase')) document.querySelector('#image-SECOND
         self.assertIn(b'Earlier questions', ordinary.split(b'</article>', 1)[0])
         page = images.render(self.status, linked_image=saved["id"]).replace(b"<head>", b"<head>" + seed)
         self.assertEqual(firefox_probe_results(page.replace(b"</body>", probe.encode() + b"</body>"),
-                                               post_page=lambda _: (503, b'{"reason":"The owner is offline."}')), [[]])
+                                               post_page=lambda _: (
+                                                   503, b'{"reason":"The owner is offline.","code":"console_down"}')), [[]])
 
     @unittest.skipUnless(shutil.which("firefox"), "Firefox is required for the picture form")
     def test_grouped_feedback_keeps_the_older_saved_words_when_refresh_fails(self) -> None:
@@ -2164,7 +2186,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
  submit(second.querySelector('button[value=feedback]'));
  check(posts.length === 2, 'Another picture can submit.');
  for (const [index, post] of posts.entries()) {
-   post.resolve(new Response(JSON.stringify({reason:'Fixture failure ' + index}), {status:503}));
+   post.resolve(new Response(JSON.stringify({reason:'Fixture failure ' + index, code:'console_down'}), {status:503}));
  }
  for (let step = 0; step < 80 && first.isConnected; step++) {
    await new Promise(resolve => setTimeout(resolve, 25));
@@ -2202,7 +2224,7 @@ sessionStorage.setItem('images.answer-drafts:'+location.pathname, JSON.stringify
    check(!shown(id), 'The ' + action + ' card leaves at the press.');
  }
  check(posts.length === 3, 'Each press sends its answer.');
- for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure'}), {status:503}));
+ for (const resolve of posts) resolve(new Response(JSON.stringify({reason:'Fixture failure', code:'console_down'}), {status:503}));
  for (let step = 0; step < 80 && !Object.values(IDS).every(shown); step++) {
    await new Promise(resolve => setTimeout(resolve, 25));
  }
@@ -4004,7 +4026,7 @@ class ImagesServerTests(ImagesFixture):
             connection.close()
 
     def legacy_answer_post(self, body: str) -> tuple[int, str, bytes]:
-        """Create a delivery state from before the server replied after the save."""
+        """Create a delivery state from before the server stored the request and replied after the save."""
         submit = images.submit
 
         def submit_legacy(root: Path, data: str, status: change_page.DeliveryStatus, *, save_only: bool
@@ -4012,7 +4034,11 @@ class ImagesServerTests(ImagesFixture):
             self.assertTrue(save_only)
             return submit(root, data, status)
 
-        with patch.object(images, "submit", side_effect=submit_legacy):
+        def apply_at_once(_handler: serve.ReviewLinksHandler, _route: SplitResult, apply: Callable[[], None]) -> None:
+            apply()
+
+        with (patch.object(images, "submit", side_effect=submit_legacy),
+              patch.object(serve.ReviewLinksHandler, "store_direct", apply_at_once)):
             return self.http("POST", images.PAGE_PATH, body)
 
     def watch_deliveries(self, *identities: str) -> Callable[[str], None]:
@@ -4030,6 +4056,173 @@ class ImagesServerTests(ImagesFixture):
 
         _ = self.enterContext(patch.object(images, "deliver_saved_answer", side_effect=deliver))
         return wait_for_delivery
+
+    @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
+    def test_mockups_video_controls_and_refresh(self) -> None:
+        video = Path(__file__).parent / "fixtures/mockup-video.webm"
+        record = images.register(video, "Watch the signal", self.owner_id(), "Sample")
+        browser = shared_chrome(self)
+        browser.navigate(f"http://127.0.0.1:{self.port}{images.PAGE_PATH}#image={record['id']}")
+
+        def run(expression: str) -> object:
+            result = browser.command("Runtime.evaluate", {"expression": expression, "awaitPromise": True,
+                                     "returnByValue": True, "userGesture": True}, browser.session)
+            self.assertNotIn("exceptionDetails", result, result)
+            return cast(dict[str, object], result["result"]).get("value")
+
+        self.assertEqual(run("""(async () => {
+ const video = document.querySelector('video'), player = video.parentElement;
+ const button = player.querySelector('button'), bar = player.querySelector('input');
+ const once = name => new Promise((resolve, reject) => {
+   const timer = setTimeout(() => reject(Error('No ' + name + ': ' + player.innerText)), 5000);
+   video.addEventListener(name, () => { clearTimeout(timer); resolve(); }, {once:true});
+ });
+ if (video.readyState < 2 && !video.error) await once('loadeddata');
+ const refresh = async () => {
+   const list = document.querySelector('[data-images]');
+   const changed = new Promise(resolve => {
+     const observer = new MutationObserver(() => {
+       if (!list.isConnected) { observer.disconnect(); resolve(); }
+     });
+     observer.observe(list.parentElement, {childList:true});
+   });
+   dispatchEvent(new MessageEvent('message', {source:window, origin:location.origin, data:'console-shown'}));
+   await changed;
+ };
+ window.probe = {video, player, button, bar, once, refresh};
+ return [video.paused, video.currentTime, video.readyState >= 2, button.ariaLabel, bar.ariaLabel,
+         player.querySelector('time:last-child').textContent, !!document.querySelector('a[data-image-zoom]')];
+})()"""), [True, 0, True, "Play", "Video time", "0:02", False])
+        self.assertEqual(run("""(async () => {
+ const {video, player, button, bar, once, refresh} = probe;
+ if (video.preload !== 'metadata') return 'preload';
+ Object.defineProperty(video, 'duration', {value:Infinity, configurable:true});
+ for (const ends of [[], [1], [1, 4]]) {
+   Object.defineProperty(video, 'seekable', {value:{length:ends.length, end:i=>ends[i]}, configurable:true});
+   video.dispatchEvent(new Event('progress'));
+   const last = ends.at(-1) || 0;
+   if (Number(bar.max) !== last || player.querySelector('time:last-child').textContent !== '0:0'+last) return 'length';
+ }
+ delete video.duration;
+ delete video.seekable;
+ video.dispatchEvent(new Event('durationchange'));
+ const seek = once('seeked');
+ bar.value = 0.5;
+ bar.dispatchEvent(new Event('input'));
+ await seek;
+ if (!video.paused || video.currentTime !== 0.5) return 'seek';
+ video.playbackRate = 0.25;
+ const playing = once('playing');
+ button.click();
+ await playing;
+ video.click();
+ const start = video.currentTime;
+ let reset = false;
+ video.addEventListener('emptied', () => reset = true);
+ await refresh();
+ return [document.querySelector('video') === video, !reset, video.currentTime >= start,
+         !video.paused, button.ariaLabel, player.matches(':popover-open')];
+})()"""), [True, True, True, True, "Pause", True])
+        for event in ("keyDown", "keyUp"):
+            _ = browser.command("Input.dispatchKeyEvent", {"type": event, "key": "Escape", "code": "Escape",
+                                "windowsVirtualKeyCode": 27}, browser.session)
+        self.assertEqual(run("""(async () => {
+ const {video, player, button, bar, once, refresh} = probe;
+ if (player.matches(':popover-open') || video.paused) return 'Escape';
+ const paused = once('pause');
+ button.click();
+ await paused;
+ const place = video.currentTime;
+ await refresh();
+ if (!video.paused || video.currentTime !== place || button.ariaLabel !== 'Play') return 'pause';
+ video.click();
+ video.click();
+ const ended = once('ended'), playing = once('playing');
+ button.click();
+ await playing;
+ const moved = once('seeked');
+ bar.value = 1.9;
+ bar.dispatchEvent(new Event('input'));
+ await moved;
+ if (video.currentTime < 1.89 || video.paused || video.ended) return 'seek during play';
+ video.playbackRate = 1;
+ await ended;
+ if (button.ariaLabel !== 'Play') return 'end';
+ const replay = once('playing');
+ button.click();
+ await replay;
+ return [video.currentTime < 1, !player.matches(':popover-open'), button.ariaLabel];
+})()"""), [True, True, "Pause"])
+
+        self.assertEqual(run("""(async () => {
+ const {video} = probe;
+ const card = video.closest('article'), original = window.fetch;
+ const when = check => new Promise(resolve => {
+   const observer = new MutationObserver(() => {
+     if (check()) { observer.disconnect(); resolve(); }
+   });
+   observer.observe(document.body, {subtree:true, childList:true, attributes:true});
+ });
+ window.fetch = async (url, options) => {
+   if (String(url).endsWith('/undo')) return Response.json({outcome:'undone'});
+   if (options?.method === 'POST') return Response.json({hold:'a'.repeat(24), seconds:30},
+       {status:202, headers:{'X-Send-Hold':'held'}});
+   return original(url, options);
+ };
+ const toast = when(() => document.querySelector('[data-send-undo] button'));
+ card.querySelector('button[value="approved"]').click();
+ const place = video.currentTime;
+ await toast;
+ if (!video.paused || card.getClientRects().length) return 'hidden';
+ const restored = when(() => !card.isConnected);
+ document.querySelector('[data-send-undo] button').click();
+ await restored;
+ window.fetch = original;
+ return [video.paused, video.currentTime === place, !!video.getClientRects().length];
+})()"""), [True, True, True])
+        self.assertEqual(run("""(async () => {
+ const {video, button, bar, player, refresh} = probe;
+ delete Element.prototype.moveBefore;
+ for (const key of ['popover','showPopover','hidePopover','togglePopover']) delete HTMLElement.prototype[key];
+ const matches = Element.prototype.matches;
+ Element.prototype.matches = function(selector) {
+   if (selector === ':popover-open') throw new SyntaxError(selector);
+   return matches.call(this, selector);
+ };
+ const errors = [];
+ window.addEventListener('error', event => errors.push(event.message));
+ video.click();
+ if (player.hasAttribute('popover')) return 'popover';
+ for (const field of [button, bar, video]) {
+   field.focus();
+   await refresh();
+   if (document.querySelectorAll('[data-images]').length !== 1) return 'duplicate lists';
+   if (!field.id.includes(field.closest('article').dataset.image) || document.activeElement !== field) return 'focus';
+   if (document.querySelectorAll('#'+field.id).length !== 1) return 'duplicate controls';
+ }
+ return errors;
+})()"""), [])
+        self.assertEqual(run("""(async () => {
+ const {video, player, refresh} = probe;
+ video.dispatchEvent(new Event('error'));
+ if (!video.hidden || player.querySelector('p').hidden) return 'failure';
+ await refresh();
+ const fresh = document.querySelector('video');
+ if (fresh === video) return 'old player';
+ if (fresh.readyState < 2) await new Promise(resolve => fresh.addEventListener('loadeddata', resolve, {once:true}));
+ const feedback = document.querySelector('textarea');
+ feedback.value = 'Keep the signal.';
+ feedback.dispatchEvent(new Event('input', {bubbles:true}));
+ return [fresh.src === video.src, !fresh.hidden, fresh.readyState >= 2];
+})()"""), [True, True, True])
+        images.delete(self.root, record["id"])
+        self.assertEqual(run("""(async () => {
+ const video = document.querySelector('video');
+ await probe.refresh();
+ const draft = document.querySelector('[data-image-draft]');
+ return [document.querySelector('[data-linked-picture] video') === video, !!draft.querySelector('video'),
+         draft.querySelector('textarea').value, document.querySelectorAll('video').length];
+})()"""), [True, False, "Keep the signal.", 1])
 
     def test_held_approval_replies_before_a_slow_recipient_and_deduplicates_replays(self) -> None:
         _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
@@ -4225,7 +4418,7 @@ class ImagesServerTests(ImagesFixture):
                 self.assertEqual(marker in self.http("GET", images.PAGE_PATH)[2], action == "undo")
 
     def test_lost_replay_response_keeps_the_saved_image_hidden(self) -> None:
-        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\n")
+        _ = write_config_fixture(conf.path("review_links"), "undo_seconds=60\nsave.retry_seconds=1\n")
         identity = self.register()["id"]
         marker = f'data-image="{identity}"'.encode()
         token = images.request_token(images.console_token(self.root), identity)
@@ -4255,9 +4448,15 @@ class ImagesServerTests(ImagesFixture):
         with (patch.object(HTTPConnection, "getresponse", wait_for_replay),
               patch.object(serve.ReviewLinksHandler, "do_POST", handle)):
             self.assertEqual(self.http("POST", f"{send_hold.HOLD_PATH}/{hold}/send")[0], 200)
-            self.assertEqual(self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")[0], 503)
+            # The server repeats the request until its record shows the saved answer.
+            deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+            status, reply = 202, b""
+            while status == 202 and time.monotonic() < deadline:
+                status, _, reply = self.http("GET", f"{send_hold.HOLD_PATH}/{hold}")
+            self.assertEqual(status, 200, reply)
             self.assertTrue(handled.wait(TEST_HANG_GUARD_SECS))
             self.assertNotIn(marker, self.http("GET", images.PAGE_PATH)[2])
+        self.assertEqual(len(self.sent), 1)
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for browser checks")
     def test_approval_in_another_tab_preserves_unsent_feedback(self) -> None:
@@ -4762,7 +4961,7 @@ async function pasteImage(id, png, scenario) {
             self.assertEqual(self.http("GET", path)[0], 200)
             # The replay handler keeps the hold active for a short time after its reply, and expire skips an active hold.
             deadline = time.monotonic() + 5
-            with patch.object(send_hold, "RESULT_KEEP_SECONDS", -1.0):
+            with patch.object(send_hold, "result_keep_seconds", return_value=-1):
                 assert self.holds is not None
                 while self.http("GET", path)[0] != 404 and time.monotonic() < deadline:
                     self.holds.expire()

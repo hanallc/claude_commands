@@ -381,21 +381,98 @@ class TidyWrappedTests(unittest.TestCase):
             else:
                 self.assertEqual(kept.answer, "Destination reply")
 
-    @legacy_question_store()
+    def test_wrap_allocates_a_private_question_once(self) -> None:
+        from scripts.production import the_list
+        from scripts.production.staff_test_support import fixture_list_producer
+
+        _, child, parent = self.review_wrap_fixture()
+        saved = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id))
+        self.assertEqual(saved.path.parent.name, "unallocated-list")
+        tidy_wrapped.transfer_list_questions(child.id, parent.id)
+        record = update_registration.read_review_question(saved.path)
+        self.assertEqual(record.owner, parent.id)
+        _ = fixture_list_producer()
+        members = staff.snapshot()
+        the_list.allocate_saved_question(record, members)
+        public, = update_registration.list_question_paths(parent.id)
+        self.assertEqual(update_registration.read_review_question(public).owner, parent.id)
+        self.assertTrue(public.stem.startswith("L"))
+        the_list.allocate_saved_question(record, members)
+        self.assertEqual(list(update_registration.list_question_paths(parent.id)), [public])
+
+    def test_reply_before_wrap_retry_removes_the_staged_link(self) -> None:
+        from scripts.production import list_records
+
+        _, child, parent = self.review_wrap_fixture()
+        saved = review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id))
+        with (mock.patch.object(list_records.UnallocatedQuestions, "write", side_effect=InterruptedError),
+              self.assertRaises(InterruptedError)):
+            tidy_wrapped.transfer_list_questions(child.id, parent.id)
+        self.assertIn(saved.path, update_registration.list_question_paths(parent.id))
+        self.assertTrue(review_submissions.answer(saved.key, "Reply before retry", saved.reply_token))
+        tidy_wrapped.transfer_list_questions(child.id, parent.id)
+        self.assertNotIn(saved.path, update_registration.list_question_paths(parent.id))
+        self.assertIn(saved.path, update_registration.list_question_paths(child.id))
+
     def test_wrap_preserves_a_pending_scoped_question_reply(self) -> None:
         doc, child, parent = self.review_wrap_fixture()
         request = self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id)
-        sent = review_submissions.submit(request)
+        from scripts.for_you.action import ActionListItem
+        from scripts.production import list_records, the_list
+        from scripts.production.staff_test_support import fixture_list_producer
+        from scripts.review_links import for_you
+
+        with legacy_question_store():
+            sent = review_submissions.submit(request)
         token = sent.reply_token
         identity, expected_proof = self.store_hash_only_proof(sent)
         original = sent.path.read_bytes()
         self.assertFalse(any(name.encode() in original for name in reply_proofs.SUBMISSION_FIELDS))
         expected = original.replace(f"production_id: {child.id}\n".encode(), f"production_id: {parent.id}\n".encode(), 1)
+        _ = fixture_list_producer()
+        numbered, native = [review_submissions.submit(self.user_request(new_item_dialog.SubmissionKind.QUESTION, child.id, n)) for n in (2, 3)]
+        numbered_token = numbered.reply_token
+        _ = self.store_hash_only_proof(numbered)
+        # Reproduce a List registration with no separate Q number.
+        record = update_registration.read_review_question(native.path)
+        old_link = update_registration.question_link(record)
+        proof = reply_proofs.read(native.details.proof_identity(native.id))
+        del record.item["review_id"]
+        with reply_proofs.publishing(native.details.proof_identity(native.path.stem), proof):
+            the_list.save_question_registration(record)
+            _ = old_link.rename(update_registration.question_link(record))
         reply_tokens.path().unlink()
 
+        def cards(number: int) -> tuple[str, ...]:
+            page = for_you.read(members=staff.local_snapshot())
+            return tuple(row.tab for row in page.open_rows if row.item == ActionListItem(number))
+
+        before = [update_registration.read_review_question(saved.path) for saved in (numbered, native)]
+        items = [list_records.load_question_item(row.path) for row in before]
+        tabs = [cards(item.number) for item in items]
+        proofs = [update_registration.review_submission(row).reply_proof for row in before]
+
         _ = self.write(doc, doc.read_text().replace("— running.**", "— wrapped.**"))
+        with (mock.patch.object(the_list, "publish_list_replacements", side_effect=InterruptedError),
+              self.assertRaises(InterruptedError)):
+            tidy_wrapped.keep_open_review_items(child, (), doc, update_registration.QuestionStaff.read())
+        visible = [row.path for owner in (child, parent)
+                   for row in update_registration.question_records_for_owner(owner.id, strict=True)]
+        for row in before:
+            self.assertEqual(visible.count(row.path), 1)
         result = self.run_tidy(doc)
         self.assertEqual(result.returncode, 0, result.stderr)
+        for row, item, expected_tabs, expected_reply in zip(before, items, tabs, proofs, strict=True):
+            with self.subTest(identity=row.item.get("review_id")):
+                current = update_registration.read_review_question(row.path)
+                self.assertEqual(current, replace(row, owner=parent.id))
+                self.assertEqual(update_registration.review_submission(current).reply_proof, expected_reply)
+                self.assertNotIn(row.path, update_registration.list_question_paths(child.id))
+                self.assertIn(row.path, update_registration.list_question_paths(parent.id))
+                after = list_records.load_question_item(row.path)
+                self.assertEqual(after, replace(item, question_registration=after.question_registration))
+                self.assertEqual(cards(item.number), expected_tabs)
+        self.assertTrue(review_submissions.answer(numbered.key, "The List reply", numbered_token))
         moved = review_submissions.submit(request)
         self.assertEqual((moved.key, moved.owner, moved.original_path), (sent.key, parent.id, sent.path))
         self.assertFalse(sent.path.exists())

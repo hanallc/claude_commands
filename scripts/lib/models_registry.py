@@ -1094,11 +1094,16 @@ def member_family(row: staff.StaffRow) -> ProfileFamily:
     if isinstance(row.ownership, staff.RecordedOwnership):
         return row.ownership.family
     if isinstance(row.home, staff.SessionHome):
-        name = row.home.path.name.removeprefix(".")
-        if re.fullmatch(r"claude[0-9]*", name):
+        from scripts.whoami import note_file
+
+        name = row.home.path.name
+        if name == ".claude":
             return "claude"
-        if re.fullmatch(r"codex[0-9]*", name):
+        if name == ".codex":
             return "codex"
+        label = note_file.parse_account_label(name.removeprefix("."))
+        if isinstance(label, note_file.NumberedAccountLabel):
+            return label.tool
     return "assigned"
 
 
@@ -2016,19 +2021,49 @@ def check_agent_value(registry: Path, context: str, family: Literal["claude", "c
     _ = _resolve_settings(configuration, resolver, [context, family, value], context)
 
 
+class _ResolverInput(NamedTuple):
+    command: tuple[str, ...]
+    text: str
+    environment: frozenset[tuple[str, str]]
+
+
+_resolver_results = ContextVar[dict[_ResolverInput, subprocess.CompletedProcess[str]]]("resolver_results")
+
+
+@contextmanager
+def share_resolver_results() -> Generator[None]:
+    """Reuse each Bash result for one render."""
+    token = _resolver_results.set({})
+    try:
+        yield
+    finally:
+        _resolver_results.reset(token)
+
+
 def _resolve_settings(configuration: LaunchModelConfiguration | RegistryEditBase, resolver: str,
                       arguments: list[str], context: str, *, role_tier: str | None = None) -> LaunchSettings:
     environment = {**os.environ, "MODELS_CONFIG_TIER_ONLY": "1"}
     if role_tier is not None:
         environment["local_role_service_tier"] = role_tier
         environment["local_role_profile_checked"] = "1"
-    result = subprocess.run(
-        ["bash", "-c", 'source "$1" && { IFS= read -r -d "" table; _models_table_load "$table"; } && '
-         + '{ ' + resolver + '; } && '
-         + 'printf "%s\\n%s\\n%s\\n%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
-         "launch-settings", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), *arguments],
-        input=configuration_shell(configuration, project_roles=False), text=True, capture_output=True, check=False,
-        env=environment)
+    command = [
+        "bash", "-c", 'source "$1" && { IFS= read -r -d "" table; _models_table_load "$table"; } && '
+        + '{ ' + resolver + '; } && '
+        + 'printf "%s\\n%s\\n%s\\n%s\\n" "$AGENT_FAMILY" "$AGENT_MODEL" "$AGENT_EFFORT" "$AGENT_SERVICE_TIER"',
+        "launch-settings", str(Path(__file__).resolve().parents[1] / "agents/models_config.sh"), *arguments]
+    text = configuration_shell(configuration, project_roles=False)
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(command, input=text, text=True, capture_output=True, check=False, env=environment)
+
+    results = _resolver_results.get(None)
+    if results is None:
+        result = run()
+    else:
+        key = _ResolverInput(tuple(command), text, frozenset(environment.items()))
+        if key not in results:
+            results[key] = run()
+        result = results[key]
     values = result.stdout.splitlines()
     kind = values[0] if values else ""
     if result.returncode or len(values) != 4 or kind not in ("claude", "codex") or not values[1]:

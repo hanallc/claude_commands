@@ -71,7 +71,7 @@ from scripts.accounts.refusals import (  # noqa: E402
 )
 
 from scripts.accounts import next_moves
-from scripts.agents import member_launch, remote, stop_results, worker_lifecycle
+from scripts.agents import codex_status_line, member_launch, remote, stop_results, worker_lifecycle
 from scripts.message import send_result, session_send
 from scripts.accounts.role_map import (  # noqa: E402
     RoleMap as RoleMap, RoleMapChange as RoleMapChange,
@@ -2077,6 +2077,13 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                   ) -> int:
     from scripts.production import development_roles, staff
 
+    held_folder = ""
+
+    def publication_held(line: str) -> None:
+        nonlocal held_folder
+        held_folder = line
+        _record_folder_warning(LaunchWarningKind.SESSION_FOLDER_HELD)
+
     try:
         environment = environment.copy()
         codex_settings: member_launch.ConfiguredLaunch | member_launch.LaunchWithoutStaff = member_launch.LAUNCH_WITHOUT_STAFF
@@ -2172,7 +2179,9 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
             if (tool == "claude" and not isinstance(source, BackgroundClaudeWorker)
                     and session_folder.claude_starts_session(arguments)):
                 launch = session_folder.claude_launch(arguments)
-                environment = scope.enter_context(session_folder.prepare_launch(launch, environment, Path.cwd(), member=member))
+                environment = scope.enter_context(session_folder.prepare_launch(
+                    launch, environment, Path.cwd(), member=member,
+                    on_publication_held=publication_held, on_error=_record_folder_error))
                 arguments = launch.arguments
                 if (prepared_pane or member != session_folder.FolderOwner.LOOK_UP_SESSION
                         or isinstance(configured, member_launch.ConfiguredLaunch)
@@ -2185,6 +2194,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                     except herdr_types.HerdrFailure as error:
                         raise AccountsError(str(error)) from error
             if tool == "codex":
+                codex_home = Path(environment.get("CODEX_HOME") or Path.home() / ".codex")
+                arguments = [*codex_status_line.options(Path.cwd(), codex_home), *arguments]
                 command = member_launch.codex_command(arguments, program=program, settings=codex_settings,
                     operation="interactive",
                     environment=environment)
@@ -2193,6 +2204,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                 argv = [program, *arguments]
             os.execvpe(program, argv, environment)
     except (OSError, member_launch.LaunchConfigurationRefused) as error:
+        if held_folder:
+            print(f"session folder: {held_folder}", file=sys.stderr)
         raise AccountsError(f"accounts: could not start {tool}: {' '.join(str(error).splitlines())}") from error
 
 
@@ -2623,22 +2636,74 @@ def account_quota_available(family: member_launch.Family, label: str, home: Path
         not isinstance(reading.five_hour, ReadingWindow) or reading.five_hour.left > 0)
 
 
+@dataclass(frozen=True)
+class ExhaustedAccount:
+    """The account has 0% of its weekly usage left and uses no paid credits."""
+    label: str
+    reset: datetime
+
+    @property
+    def until(self) -> str:
+        return self.reset.astimezone(user_zone()).strftime("%a %Y-%m-%d %H:%M %Z")
+
+    @property
+    def reason(self) -> str:
+        return f"{self.label} has 0% left until {self.until}"
+
+
+class AccountHasQuota:
+    """No reading proves that the weekly usage is used up."""
+
+
 def quota_stop_account(family: member_launch.Family, home: Path | agent_accounts.ClaudeConfigHome,
                        now: datetime) -> str:
     """Return the numbered account when the quota reading permits a stop."""
+    exhausted = _exhausted_home(family, home, now)
+    return exhausted.label if isinstance(exhausted, ExhaustedAccount) else ""
+
+
+def _exhausted_home(family: member_launch.Family, home: Path | agent_accounts.ClaudeConfigHome,
+                    now: datetime) -> ExhaustedAccount | AccountHasQuota:
     if family == "claude":
         identity = account_identity(home)
-        if isinstance(identity, agent_accounts.NumberedAccount) and isinstance(refusals.claude_weekly_credit_block(
+        if isinstance(identity, agent_accounts.NumberedAccount):
+            reset = refusals.claude_weekly_credit_block(
                 agent_accounts.claude_credits_setting(identity.label),
-                refusals.stored_reading("claude", identity.login, now), now), KnownReset):
-            return identity.label
+                refusals.stored_reading("claude", identity.login, now), now)
+            if isinstance(reset, KnownReset):
+                return ExhaustedAccount(identity.label, reset.at)
     elif isinstance(home, Path) and isinstance(identity := agent_accounts.codex_account(home), agent_accounts.KnownCodexAccount):
         reading = refusals.stored_reading("codex", identity.login, now)
         if (isinstance(agent_accounts.codex_credits_setting(identity.label), agent_accounts.CreditsOff)
                 and isinstance(reading, (FreshReading, StaleReading)) and isinstance(reading.weekly, ReadingWindow)
                 and reading.weekly.left == 0 and isinstance(reading.weekly.reset, KnownReset) and now < reading.weekly.reset.at):
-            return identity.label
-    return ""
+            return ExhaustedAccount(identity.label, reading.weekly.reset.at)
+    return AccountHasQuota()
+
+
+def exhausted_account(label: str, now: datetime) -> ExhaustedAccount | AccountHasQuota:
+    """Read the weekly usage of a numbered account. An unreadable reading proves nothing."""
+    parsed = note_file.parse_account_label(label)
+    if not isinstance(parsed, note_file.NumberedAccountLabel):
+        return AccountHasQuota()
+    try:
+        home = account_dir(label) if parsed.tool == "claude" else _codex_account_home(label)
+        return _exhausted_home(parsed.tool, home, now)
+    except (OSError, ValueError) as error:
+        account_anomaly(f"{label}: could not read the weekly usage: {error}")
+        return AccountHasQuota()
+
+
+def exhausted_start_account(member: staff.StaffId, now: datetime, *,
+                            worker_family: member_launch.Family | Literal["assigned"] = "assigned"
+                            ) -> ExhaustedAccount | AccountHasQuota:
+    """Read the weekly usage of the account that an automatic start of this member uses."""
+    try:
+        launch = member_launch.configured_launch(member, worker_family=worker_family)
+    except member_launch.LaunchConfigurationRefused as error:
+        account_anomaly(f"could not read the start account: {error}")
+        return AccountHasQuota()
+    return exhausted_account(launch.account.label, now)
 
 
 def select_unit_codex_account(requested: str = "", *, test_role: bool = False) -> SelectableCodexAccount:
@@ -9416,6 +9481,9 @@ class LaunchWarningKind(Enum):
         "pane evidence is incomplete; absence is unproved; correct the evidence and retry",
     )
 
+    SESSION_FOLDER_HELD = ("session folder: publication name held", "session folder: publication name held")
+    SESSION_FOLDER_ERROR = ("session folder: preparation failed", "session folder: preparation failed")
+
     def __init__(self, pattern: str, message: str) -> None:
         self.pattern = re.compile(pattern)
         self.message = message
@@ -9434,6 +9502,10 @@ class LaunchWarningKind(Enum):
     def local_reason(self, value: object) -> str:
         if not isinstance(value, str):
             return ""
+        if self is LaunchWarningKind.SESSION_FOLDER_ERROR:
+            return value if value in errno.errorcode.values() or value in {
+                "lock or selection timeout", "lock busy", "invalid folder or session", "file operation failed",
+            } else ""
         # Error text can contain local data. Keep only fixed reasons from the pane scan.
         if self is not LaunchWarningKind.ROW_PANE_STARTING and _PANE_SCAN_TIMEOUT_REASON.fullmatch(value):
             return value
@@ -9556,6 +9628,26 @@ class LaunchWarningStream(DiagnosticStream):
             return
 
 
+def _record_folder_warning(kind: LaunchWarningKind, reason: str = "") -> None:
+    try:
+        _record_launch_warning(_launch_warning_record(), kind, kind.message, reason, _launch_warning_now(), set())
+    except OSError as error:
+        _launch_warning_error("could not record the session folder warning", error)
+
+
+def _record_folder_error(error: OSError | ValueError) -> None:
+    # Paths and process arguments can contain private data.
+    if isinstance(error, TimeoutError):
+        reason = "lock or selection timeout"
+    elif isinstance(error, BlockingIOError):
+        reason = "lock busy"
+    elif isinstance(error, ValueError):
+        reason = "invalid folder or session"
+    else:
+        reason = errno.errorcode.get(error.errno or 0, "file operation failed")
+    _record_folder_warning(LaunchWarningKind.SESSION_FOLDER_ERROR, reason)
+
+
 def _launch_warning_record() -> Path:
     return _accounts_state_dir() / "launch_warnings.json"
 
@@ -9653,7 +9745,7 @@ def _send_launch_warning(report: LaunchWarningReport) -> None:
     result = subprocess.run(session_send.send_argv("--to", recipient.address, "--from", "accounts",
                                                    "--key", report.key.delivery_key(), "--once-per-key",
                                                    "--text", recipient.message(report.text),
-                                                   urgent=False, send_script=SCRIPTS / "message/send.py"),
+                                                   urgent=False),
                             stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False)
     outcome = send_result.send_outcome(result.returncode, result.stdout)
     if isinstance(outcome, send_result.ConfirmedSendOutcome):
@@ -9667,6 +9759,10 @@ def _send_launch_warning(report: LaunchWarningReport) -> None:
 def _launch_warning_report(key: LaunchWarningReportKey, item: DailyLaunchWarning) -> LaunchWarningReport:
     name = key.kind.name.lower().replace("_", " ")
     stamp = item.first_seen.astimezone(user_zone()).strftime("%Y-%m-%d %H:%M:%S %Z")
+    if key.kind in (LaunchWarningKind.SESSION_FOLDER_HELD, LaunchWarningKind.SESSION_FOLDER_ERROR):
+        detail = f" ({item.reason})" if item.reason else ""
+        return LaunchWarningReport(key, f"Claude launch without a session folder. {key.kind.message}{detail}. "
+                                   + f"First seen {stamp}. Count {item.read_count}.")
     reads = "read" if item.read_count == 1 else "reads"
     timing = f"{item.reason} " if _PANE_SCAN_TIMEOUT_REASON.fullmatch(item.reason) else ""
     return LaunchWarningReport(key,
@@ -10625,12 +10721,14 @@ class CodexRoleProcesses(dict[str | int, CodexRoleProcess]):
 
     unreadable: set[int]
     duplicates: set[str]
+    unproved_launch_ids: set[str]
     complete: bool
 
     def __init__(self) -> None:
         super().__init__()
         self.unreadable = set()
         self.duplicates = set()
+        self.unproved_launch_ids = set()
         self.complete = True
 
 
@@ -10686,6 +10784,7 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
                     if observed.setdefault(identity, current) != current:
                         observed.duplicates.add(identity)
                     continue
+                observed.unproved_launch_ids.add(native.identity.id)
             except pane_reader.CodexPaneStarting:
                 pass
             except (herdr_types.HerdrFailure, OSError, ValueError, subprocess.SubprocessError):
@@ -10698,7 +10797,9 @@ def _local_codex_processes() -> dict[str | int, CodexRoleProcess]:
                     if (launch.reason.endswith(": unsupported subcommand")
                             or arguments[offset:] in (["--help"], ["-h"], ["--version"], ["-V"])):
                         observed.unreadable.remove(pid)
-                if not isinstance(launch, (pane_reader.LaunchArgument, pane_reader.StartingCodexPane)):
+                if isinstance(launch, pane_reader.LaunchArgument):
+                    observed.unproved_launch_ids.add(launch.id)
+                elif not isinstance(launch, pane_reader.StartingCodexPane):
                     continue
             if isinstance(started, process_start.Started):
                 observed[pid] = CodexRoleProcess(pid, "idle", started.start)
@@ -10954,10 +11055,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     running = sessions.running_sessions(registry=registry)
     settings_by_pid = {pid: _session_config_dir(pid) for pid in dict.fromkeys(session["pid"] for session in running)}
     live = {session["sessionId"]: session for session in running}
-    directors = (*staff.active(membership, "unit"), *staff.active(membership, "showrunner"))
     producers = [member for member in staff.active(membership, "producer") if local_member(member)]
-    test_directors = (*staff.active(membership, "test_unit"), *staff.active(membership, "test_showrunner"),
-                      *staff.active(membership, "test_producer")) if include_activity else ()
 
     @cache
     def legacy_producer_family() -> str:
@@ -10970,7 +11068,6 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
     def read_codex_processes() -> dict[str | int, CodexRoleProcess]:
         return _local_codex_processes()
 
-    codex_processes: dict[str | int, CodexRoleProcess] = {}
     default_codex_home = accounts_home() / ".codex"
 
     @cache
@@ -10987,6 +11084,7 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         return local_member(member)
 
     def codex_process_verified(identity: str, process: CodexRoleProcess) -> bool:
+        codex_processes = read_codex_processes()
         return (not isinstance(codex_processes, CodexRoleProcesses) or identity not in codex_processes.duplicates) and (
             not process.started or process_start.process_start(process.pid) == process_start.Started(process.started))
 
@@ -11066,24 +11164,8 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
                 record_claude_model(directory, identity)
     if not include_activity:
         return LocalRoleSessions({}, members, (), tuple(session_lines), (), bool(registry.unreadable), frozenset(live),
-                                 staff_unreadable=staff_unreadable)
-    stopped_producers = producers if producer_family == "claude" else []
-    for member in (*directors, *stopped_producers):
-        if not local_member(member) or member.current_session in live:
-            continue
-        stopped_group: ClaudeGroup = ("units" if member.kind == "unit" else
-                             "producers" if member.kind == "producer" else "showrunners")
-        selected = group_label(groups, stopped_group)
-        if not isinstance(selected, str):
-            continue
-        if registry.unreadable:
-            session_lines.append(f"session {member.current_session} ({member.name}): {selected}; unknown")
-            continue
-        directory = account_dir(selected)
-        state = session_state.classify(member, session_state.NoLiveSession(), detached=detached)
-        counts.setdefault((directory, stopped_group), {})[member.current_session] = state
-        record_name(directory, member.current_session, member.name)
-        session_lines.append(f"session {member.current_session} ({member.name}): {selected}; {state}")
+                                 live_claude_accounts=live_claude_accounts, staff_unreadable=staff_unreadable)
+
     observed_workers = set(live)
     if include_workers and (parents := session_staff.pane_parents(membership)):
         worker_panes = cast(AccountPaneReader, cast(object, import_module("scripts.herdr.worker_panes")))
@@ -11113,59 +11195,75 @@ def _observed_role_sessions(groups: GroupAccounts, *, include_workers: bool, inc
         member for member in (*staff.active(membership, "worker"), *staff.active(membership, "test_worker"))
         if include_workers and member.current_session not in observed_workers
         and isinstance(membership.backends.get(member.id), staff.CodexBackend) and local_member(member)]
-    codex_producers = producers if producer_family == "codex" else []
-    if include_session_starts or unobserved_workers or codex_producers or test_directors:
-        codex_processes = read_codex_processes()
-        if include_session_starts:
-            for (directory, _), start in _codex_loaded_starts.read().items():
-                record_start(directory, start)
-            for identity, process in codex_processes.items():
-                directory = codex_directory(process)
-                if (isinstance(directory, Path) and (isinstance(identity, str)
-                        or process_start.process_start(process.pid) == process_start.Started(process.started))):
-                    record_start(directory, session_started_at(process.pid, process.started))
-        for member in unobserved_workers:
-            if process := codex_processes.get(member.current_session):
-                if member.kind == "test_worker" and not codex_process_verified(member.current_session, process):
-                    continue
-                directory = codex_directory(process)
-                if isinstance(directory, account.ProcessEnvironmentUnread):
-                    continue
-                record_worker_activity(member, directory, process.activity, "codex", pid=process.pid)
-        for member in test_directors:
-            identity = member.current_session
-            process = codex_processes.get(identity)
-            if (identity in live or process is None or not native_owner(member, "codex")
-                    or not codex_process_verified(identity, process)):
+    if include_session_starts:
+        for (directory, _), start in _codex_loaded_starts.read().items():
+            record_start(directory, start)
+        for identity, process in read_codex_processes().items():
+            directory = codex_directory(process)
+            if (isinstance(directory, Path) and (isinstance(identity, str)
+                    or process_start.process_start(process.pid) == process_start.Started(process.started))):
+                record_start(directory, session_started_at(process.pid, process.started))
+    for member in unobserved_workers:
+        if process := read_codex_processes().get(member.current_session):
+            if member.kind == "test_worker" and not codex_process_verified(member.current_session, process):
                 continue
             directory = codex_directory(process)
             if isinstance(directory, account.ProcessEnvironmentUnread):
                 continue
-            counts.setdefault((directory, member.kind), {})[identity] = session_state.classify(
-                member, session_state.LiveActivity(process.activity), detached=detached)
+            record_worker_activity(member, directory, process.activity, "codex", pid=process.pid)
+
+    directors = (*staff.active(membership, "unit"), *staff.active(membership, "showrunner"), *producers)
+    test_directors = (*staff.active(membership, "test_unit"), *staff.active(membership, "test_showrunner"),
+                      *staff.active(membership, "test_producer"))
+    for member in (*directors, *test_directors):
+        identity = member.current_session
+        if identity in live:
+            continue
+        test = development_roles.is_test_kind(member.kind)
+        if test:
+            if not native_owner(member, "codex"):
+                continue
+        elif not local_member(member):
+            continue
+        kind = base_kind(member.kind)
+        group: ClaudeGroup = "units" if kind == "unit" else "producers" if kind == "producer" else "showrunners"
+        codex_processes = read_codex_processes()
+        process = codex_processes.get(identity)
+        if process is not None:
+            if test and not codex_process_verified(identity, process):
+                continue
+            directory = codex_directory(process)
+            if isinstance(directory, account.ProcessEnvironmentUnread):
+                continue
+        elif test or (isinstance(codex_processes, CodexRoleProcesses) and identity in codex_processes.unproved_launch_ids):
+            continue
+        elif member.kind == "producer" and producer_family == "codex":
+            home = member.home.path if isinstance(member.home, staff.SessionHome) else agent_accounts.observe_workers_home()
+            if isinstance(home, agent_accounts.NoWorkersHome):
+                session_lines.append(f"producer {member.name}: {home.reason}")
+                continue
+            directory = home
+        else:
+            if member.kind == "producer" and producer_family != "claude":
+                continue
+            selected = group_label(groups, group)
+            if not isinstance(selected, str):
+                continue
+            if registry.unreadable:
+                session_lines.append(f"session {identity} ({member.name}): {selected}; unknown")
+                continue
+            directory = account_dir(selected)
+            state = session_state.classify(member, session_state.NoLiveSession(), detached=detached)
+            counts.setdefault((directory, group), {})[identity] = state
             record_name(directory, identity, member.name)
-            if include_models and isinstance(model := model_reader.codex(directory, identity, process=process), ObservedSessionModel):
-                models[directory, identity] = model
-        for member in codex_producers:
-            activity: session_state.LiveActivity | session_state.NoLiveSession = session_state.NoLiveSession()
-            process = codex_processes.get(member.current_session)
-            if process is not None:
-                directory = codex_directory(process)
-                if isinstance(directory, account.ProcessEnvironmentUnread):
-                    continue
-                activity = session_state.LiveActivity(process.activity)
-            else:
-                home = member.home.path if isinstance(member.home, staff.SessionHome) else agent_accounts.observe_workers_home()
-                if isinstance(home, agent_accounts.NoWorkersHome):
-                    session_lines.append(f"producer {member.name}: {home.reason}")
-                    continue
-                directory = home
-            counts.setdefault((directory, "producers"), {})[member.current_session] = session_state.classify(
-                member, activity, detached=detached)
-            record_name(directory, member.current_session, member.name)
-            if (include_models and isinstance(model := model_reader.codex(directory, member.current_session,
-                                                                         process=process), ObservedSessionModel)):
-                models[directory, member.current_session] = model
+            session_lines.append(f"session {identity} ({member.name}): {selected}; {state}")
+            continue
+        activity = session_state.LiveActivity(process.activity) if process else session_state.NoLiveSession()
+        counts.setdefault((directory, member.kind if test else group), {})[identity] = session_state.classify(
+            member, activity, detached=detached)
+        record_name(directory, identity, member.name)
+        if include_models and isinstance(model := model_reader.codex(directory, identity, process=process), ObservedSessionModel):
+            models[directory, identity] = model
     return LocalRoleSessions(counts, members, tuple(str(path) for path in sorted(inputs)),
                              tuple(session_lines), (), bool(registry.unreadable), frozenset(live), models, names,
                              frozenset(running_claude_folders), live_claude_accounts, running_since,
@@ -11603,7 +11701,7 @@ def _group_move_command(options: CommandLine, account_config: conf.ConfigRead) -
                    initiator=moves.MoveInitiator.CONSOLE)
         return 0
     if action == "group-move-retry-start":
-        observed = _read_local_role_sessions(GroupAccounts(), include_workers=False)
+        observed = _read_local_role_sessions(GroupAccounts(), include_workers=False, include_activity=False)
         if observed.claude_registry_unreadable:
             raise AccountsError(moves.MoveRetryRefusal.STATE_UNAVAILABLE.value)
         checks = moves.local_move_retry_checks(moves.read_move_progress(), observed.live_claude_accounts, {options.batch})

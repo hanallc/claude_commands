@@ -132,6 +132,12 @@ def remove_retired_test_pins(members: Collection[staff.StaffId], *,
         return
     if not role_map.is_role_map_host():
         raise ValueError("remove test pins on the account authority")
+    if not members:
+        path = role_map.groups_file()
+        document = _member_pin_document(path)
+        if not any(_member_pins(path, document, key).keys() & live_members
+                   for key in (role_map.LIVE_MEMBER_PINS, role_map.TEST_MEMBER_PINS, _PAUSED_PROFILE_PINS)):
+            return
     with _member_selection_lock() as path:
         record = staff.authority_snapshot()
         if record.completeness is not staff.StaffCompleteness.COMPLETE:
@@ -1779,7 +1785,11 @@ class MoveStep(Enum):
     WORKER_RECOVERY = "worker_recovery"
     CODE_MODE = "code_mode"
     TRANSCRIPT_OFFSETS = "transcript_offsets"
+    RESUME_SETUP = "resume_setup"
+    PANE_OPEN = "pane_open"
+    COMMAND_BUILD = "command_build"
     EXIT_TO_SUBMIT = "exit_to_submit"
+    EXIT_TO_SUBMIT_GAP = "exit_to_submit_gap"
     LAUNCH_NAMES = "launch_names"
     PROMPT_RETIRE = "prompt_retire"
     PANE_PROOF = "pane_proof"

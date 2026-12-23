@@ -166,7 +166,7 @@ class AccountFaultsTest(unittest.TestCase):
             "If none is open, make one List item to fix the bug, and assign it.",
             "Alert 75 (Accounts fault). It repeats every 24 h while the fault stays.",
         ))])
-        self.assertIn("Nov 30, 2026, 09:00 EST", active.active()[75].notice)
+        self.assertIn(f"since {active.time_mark(AT.timestamp())}, 6 reads", active.active()[75].notice)
         for minutes in (13, 30, 1449):
             self.assertEqual(self.watch((WARNING,), minutes), [])
         self.assertEqual(self.watch((WARNING,), 1450), ["account faults: sent alert 75"])

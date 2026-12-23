@@ -235,7 +235,8 @@ def run(source: Path, task: dict[str, object], log: Path, *, debug: bool, second
     next_sample = 0.
     private = {name: str(root / name) for name in ('HOME', 'RUSTUP_HOME', 'CARGO_HOME', 'CARGO_TARGET_DIR', 'TMPDIR')}
     env = {name: os.environ[name] for name in ('PATH', 'LANG', 'LC_ALL', 'LOCALE_ARCHIVE', 'USER', 'LOGNAME',
-           'XDG_RUNTIME_DIR', 'NIX_PATH', 'NIX_REMOTE', 'NIX_SSL_CERT_FILE', 'SSL_CERT_FILE', 'TZDIR') if name in os.environ}
+           'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'NIX_PATH', 'NIX_REMOTE', 'NIX_SSL_CERT_FILE',
+           'SSL_CERT_FILE', 'TZDIR') if name in os.environ}
     env.update(private)
     env['PATH'] = os.pathsep.join(path for path in env['PATH'].split(os.pathsep)
                                   if path and Path(path).name != 'build-tool-tripwires')

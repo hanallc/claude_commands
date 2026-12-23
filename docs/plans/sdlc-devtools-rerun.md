@@ -71,7 +71,7 @@ Q1 stop-and-rerun finishes · Q2 live check, not stored status · Q3 failure kee
   - `scripts/lib/scratch.py` — scratch folders and the safe worktree removal
   - `docs/plans/sdlc-rerun-sweep.md` — the per-site rows and their owners
 - **Test:** each module's own suite, `python3 -m unittest discover -s scripts/<folder> -p '<test file>'`, from the worktree root.
-  Targeted test: `env HERDR_BIN=/nonexistent/herdr python3 scripts/production/targeted_test.py --repo . --full`.
+  Targeted test: `env HERDR_BIN=/nonexistent/herdr python3 scripts/production/gate.py --repo . --tests-only --full`.
   Run it from the worktree root after `build_hold.py status` shows no natedev hold that is not ours.
 - **Lint:** `basedpyright <changed Python files and every caller module>` passes when its output has the `0 errors, 0 warnings, 0 notes` line; the exit status says nothing.
 - **Invariants:**

@@ -867,6 +867,12 @@ class GroupMoveLockTests(unittest.TestCase):
                 moves.remove_retired_test_pins((), live_members=(member,))
             self.assertEqual(moves.member_pin(member, "units", test_member=False), moves.FollowMemberGroup())
             self.assertEqual(moves.member_pin(other, "units", test_member=False), note_file.NumberedAccountLabel("claude", 2))
+            lock = role_map.groups_file().with_suffix(".lock")
+            lock.unlink()
+            with self.subTest(pin="absent"):
+                moves.remove_retired_test_pins((), live_members=(member,))
+                self.assertFalse(lock.exists())
+                self.assertEqual(moves.member_pin(other, "units", test_member=False), note_file.NumberedAccountLabel("claude", 2))
 
     def test_live_codex_director_keeps_a_hand_move_until_the_workers_account_changes(self) -> None:
         identity = self.add_director("director")
@@ -1042,7 +1048,9 @@ class MoveRegistryTests(unittest.TestCase):
                         pass
         finally:
             moves.member_step_times.reset(timing)
-        member_times[moves.MoveStep.EXIT_TO_SUBMIT] = 3.25
+        member_times.update({moves.MoveStep.EXIT_TO_SUBMIT: 3.25, moves.MoveStep.RESUME_SETUP: 0.25,
+                             moves.MoveStep.PANE_OPEN: 1.0, moves.MoveStep.COMMAND_BUILD: 0.75,
+                             moves.MoveStep.EXIT_TO_SUBMIT_GAP: 0.5})
         timed = replace(legacy, progress=replace(progress, step_times=batch_times,
                         members=(replace(row, step_times=member_times),)))
         moves.write_move_progress(timed)
@@ -1052,7 +1060,8 @@ class MoveRegistryTests(unittest.TestCase):
         member_data, = cast(list[dict[str, object]], data["members"])
         self.assertEqual(member_data["step_times"], {"row_lock": 0.015625, "claim": 0.03125,
             "source_read": 0.0625, "first_signal": 0.5, "confirmed_exit": 0.0,
-            "registry_read": 0.75, "exit_to_submit": 3.25})
+            "registry_read": 0.75, "exit_to_submit": 3.25, "resume_setup": 0.25,
+            "pane_open": 1.0, "command_build": 0.75, "exit_to_submit_gap": 0.5})
         self.assertEqual(moves.read_tracked_move(batch), timed)
 
     def test_hand_move_retry_keeps_the_queue_format_when_it_transfers(self) -> None:

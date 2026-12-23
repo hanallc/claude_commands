@@ -42,7 +42,7 @@ from scripts.herdr import pane_reader, herdr, herdr_types
 from scripts.herdr.place import HerdrPlace
 from scripts.lib import file_lock, folder_publication, operation_deadline, session_folder, transcripts
 from scripts.lib.atomic_file import write_text_atomic
-from scripts.lib.socket_test_support import ShortUnixSocket, short_socket_directory
+from scripts.lib.socket_test_support import ShortUnixSocket, shared_socket_directory, short_socket_directory
 from scripts.message import review_hold, send
 from scripts.message import repeat_guard
 from scripts.message.relay_identity import publish_relay_identity, relay_session_name
@@ -1108,6 +1108,7 @@ class SendTests(SendFixture):
                   mock.patch.object(accounts, "account_for_unscoped_launch", return_value=accounts.LegacyHomeLaunch()),
                   mock.patch.object(models_registry, "claude_model", return_value="fixture"),
                   mock.patch.object(session_folder, "configured_root", return_value=self.root),
+                  mock.patch.object(session_folder, "_lock_wait_seconds", return_value=0),
                   mock.patch.object(session_folder, "hold_folder_publication", side_effect=held) as publication,
                   mock.patch.object(send, "_bound_relay", side_effect=run_bound_fixture),
                   mock.patch.object(send, "run", return_value=(0, events, ""))):
@@ -3582,6 +3583,36 @@ class SendTests(SendFixture):
         self.assertEqual(send.read_queue(archive)[0]["text"], "Busy reply")
 
     def test_offline_reply_waits_for_the_retry_deadline_without_a_timer_service(self) -> None:
+        with self.subTest(case="an active result timer lets the next reply start"):
+            at = send.now()
+            mailboxes: dict[str, staff.StaffId] = {}
+            for name in ("mixed", "later"):
+                self.session(name, name)
+                member = self.staff_rows[name].id
+                owner_key = send.staff_queue_key(member)
+                mailboxes[send.queue_path(owner_key).name] = member
+                send.enqueue(send.Message(owner_key, "fixture", "Reply", name, name, socket_reply=True), "busy", at,
+                             recipient=send.StableRecipient(owner_key), kept_after_busy=True)
+            markers = send.STATE / "socket-reply-queues"
+            first, second = [mailboxes[path.name] for path in markers.glob("*.jsonl")]
+            times: dict[staff.StaffId, float] = {}
+            with mock.patch.object(send, "now", return_value=at):
+                send.queue_run_result(first, "mixed", "Detached run: mixed")
+                with mock.patch.object(send, "send_kept", return_value=send.Result("retry", "offline")):
+                    send.release_kept(first, times)
+                self.assertEqual(times[first], at.timestamp() + 30)
+
+                def active(target: staff.StaffId, due: float) -> bool:
+                    return target == first and due == times[first]
+
+                with (mock.patch.object(review_hold, "kept_timer_active", active),
+                      mock.patch.object(review_hold, "start_kept_delivery") as start):
+                    send.check_reply_timers()
+                start.assert_called_once_with(second, timer=True)
+            for member in (first, second):
+                send._rewrite_queue(send.queue_path(send.staff_queue_key(member)), [])
+                review_hold.clear_kept_mark(member)
+
         address = self.relay_record(42, "verify")
         folder = review_hold.release_inbox()
         identity = staff.StaffId("session:original")
@@ -7025,8 +7056,9 @@ with open(sys.argv[1], "a") as log:
             archive = self.root / "undelivered-messages"
             archive.touch()
             failed: dict[Path, tuple[int, int]] = {}
+            deferred: dict[Path, send.DeferredRelease] = {}
             for _ in range(4):
-                deferred: dict[Path, send.DeferredRelease] = {}
+                deferred = {}
                 _ = send.drain_release_requests(folder, failed=failed, deferred=deferred)
             with self.subTest(case="intact message"):
                 self.assertEqual([item.summary for item in self.relayed], ["Intact"])
@@ -7307,6 +7339,27 @@ with open(sys.argv[1], "a") as log:
         remaining = send.pending(member.name)
         self.assertIn("New row.", remaining)
         self.assertNotIn("First row.", remaining)
+
+        worker = replace(self.staff_rows["id-1"], kind="worker", parent=staff.ReportsTo(member.id))
+        self.staff_rows[worker.id] = worker
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        for emit in (False, True):
+            with self.subTest(emit=emit), redirect_stdout(io.StringIO()) as printed:
+                body = f"Detached run: stopped-{emit}"
+                send.queue_run_result(worker.id, body, body, after_stop=True)
+                source = send.queue_path(send.staff_queue_key(worker.id))
+                entry, = send.read_queue(source)
+                with mock.patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept):
+                    send.report_result_staff_error(entry, staff.StaffUnreadable("offline"))
+                self.assertIn(body, send.pending(member.name, emit=emit))
+                self.assertEqual(printed.getvalue().count(body), int(emit))
+                self.assertEqual(send.pending(member.name), "")
+                self.assertFalse(send.read_queue(source))
+                send.deliver_kept(worker.id)
+                send.deliver_kept(member.id)
+                self.assertFalse(self.relayed)
+                self.assertFalse(send.pending("staff:owner"))
 
     def test_busy_kept_recipient_gets_a_notice_check_without_an_unlock(self) -> None:
         member = self.staff_rows["recipient"]
@@ -8575,7 +8628,7 @@ class AccountDaemonRoutingTests(unittest.TestCase):
 
     @override
     def setUp(self) -> None:
-        self.root = Path(self.enterContext(short_socket_directory()))
+        self.root = Path(self.enterContext(shared_socket_directory()))
         self.homes = (self.root / ".codex", self.root / ".codex2")
         notes = self.root / "agents"
         self.queue_contents, self.queued = {}, []

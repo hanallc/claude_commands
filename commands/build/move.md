@@ -26,7 +26,8 @@ A merge test run stays in the merge test group, and other runs stay behind that 
 The command prints `recorded` and the record id.
 The queue applies the record on its next pass.
 The Builds page shows the move on its row, with who asked and nate's words.
-A move that the queue refuses shows on the page with its reason.
+The page shows a refusal only while the run or kept place waits.
+A later record that the queue applies for the same actor also clears the refusal.
 A new move of the same run replaces its earlier move.
 An unmatched selector exits 3 with a refusal.
 A bare `/build:move` prints the usage and the Builds page link.

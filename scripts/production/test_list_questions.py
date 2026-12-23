@@ -68,6 +68,8 @@ class QuestionTests(unittest.TestCase):
         changed = the_list.withdraw_question(*key, RUNNER, first.question_id, "I found the page.")
         self.assertIn(mark, changed.marks)
         self.assertEqual(changed.unread_since, START)
+        with self.assertRaises(the_list.ActionChanged):
+            _ = the_list.answer_question(*key, first.question_id, r.WordsOnly.ANSWER, "Home", "late")
         list_settings.write_model(self.store.folder(), list_settings.Model.OLD)
         changed = the_list.answer_question(*key, second.question_id, r.WordsOnly.ANSWER, "Home", "reply")
         self.assertNotIn(mark, changed.marks)
@@ -91,6 +93,7 @@ class QuestionTests(unittest.TestCase):
                 args = (*key, q.question_id, choice, "Use Studio.", "answer")
                 changed = the_list.answer_question(*args)
                 self.assertEqual(the_list.answer_question(*args), changed)
+                self.assertEqual(the_list.answer_question(*key, q.question_id, choice, "", "repeat"), changed)
                 self.assertEqual(r.load(*key), changed)
                 message = the_list.feedback_requests(changed)["answer"]
                 self.assertEqual(message.recipient, RUNNER.id)
@@ -236,7 +239,9 @@ done_when_length: "0"
                 elif route == "close":
                     self.assertEqual(the_list.close(*key, "Done.", source="nate").state, r.ItemState.CLOSED)
                 elif route == "same":
-                    args = *key, q.question_id, choice, "Changed words.", "new-request"
+                    with self.assertRaises(the_list.ActionChanged):
+                        _ = the_list.answer_question(*key, q.question_id, choice, "Changed words.", "new-request")
+                    args = *key, q.question_id, choice, "", "repeat"
                     saved = the_list.answer_question(*args)
                     self.assertEqual(the_list.answer_question(*args), saved)
                 elif route == "restart":
@@ -308,6 +313,9 @@ done_when_length: "0"
             args = row.keeper, item.id, target, request
             saved = the_list.turn_into(*args, assignment=assignment)
             self.assertEqual(the_list.turn_into(*args, assignment=assignment), saved)
+            if not task:
+                with self.assertRaises(the_list.ActionChanged):
+                    _ = the_list.turn_into(row.keeper, item.id, target, "later")
             self.assertEqual((saved.number, saved.item_type, saved.tags), (item.number, target, item.tags))
             self.assertEqual(saved.state, r.ItemState.WORKING if task else r.ItemState.NEW)
             self.assertEqual(saved.owner, BOB.id if task else item.producer if target is r.ItemType.PLAN else item.owner)

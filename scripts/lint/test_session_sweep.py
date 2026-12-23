@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import final, override
 from unittest import mock
 
-from scripts.lib import cargo_output, finished_output, removal_guard, scratch
+from scripts.lib import cargo_output, finished_output, removal_guard, scratch, session_folder
 from scripts.lib.removal_bwrap_test_support import LINUX_CHECKOUT, RemovalSandbox
 from scripts.lint import session_sweep, sweep, tmp_sweep
 from scripts.lint.test_removal_bwrap import CANARY
@@ -257,6 +257,8 @@ class EndedFolderTests(unittest.TestCase):
         self.folder.mkdir()
         self.cutoff = time.time()
         _ = self.enterContext(mock.patch.object(session_sweep.SessionOwners, "keep", return_value=None))
+        self.enterContext(mock.patch.dict(os.environ, {
+            session_folder.ROOT_ENV: str(self.root), session_folder.FORMER_ROOT_ENV: str(self.root / "former")}))
 
     def write(self, name: str, text: str = CANARY) -> Path:
         path = self.folder / name
@@ -299,6 +301,16 @@ class EndedFolderTests(unittest.TestCase):
         self.saved_repo()
         path = self.write("ignored")
         self.assert_kept(REASON.LOOSE_FILE, path)
+
+    def test_folder_stays_while_another_session_folder_borrows_its_objects(self) -> None:
+        self.saved_repo()
+        borrower = self.root / "other/deep/clone"
+        borrower.parent.mkdir(parents=True)
+        self.git("clone", "--shared", "-q", str(self.folder), str(borrower))
+        reason = f"borrowed: {borrower} still uses its git objects"
+        self.assertEqual(self.ended(), reason)
+        self.assertEqual(self.remove(), reason)
+        self.assertTrue((self.folder / "tracked").is_file())
 
     def test_removal_keeps_the_target_of_a_link_outside_the_folder(self) -> None:
         outside = self.root / "keep.txt"
@@ -438,6 +450,14 @@ class EndedFolderTests(unittest.TestCase):
         _ = self.write("cache/CACHEDIR.TAG", scratch.CACHE_TAG_SIGNATURE + "\nThe cache tag\n")
         _ = self.write("cache/objects/output")
         self.assertIsInstance(self.ended(), int)
+
+    def test_two_clones_that_only_name_each_other_keep_the_session(self) -> None:
+        first, second = self.folder / "first", self.folder / "second"
+        self.git("init", "-q", "--initial-branch=main", str(first))
+        self.git("-C", str(first), "commit", "-qm", "only in session", "--allow-empty")
+        self.git("clone", "-q", str(first), str(second))
+        self.git("-C", str(first), "remote", "add", "origin", str(second))
+        self.assertIn(self.ended(), [f"{REASON.GIT_WORK.value} ({repo})" for repo in (first, second)])
 
     def test_a_clean_repo_with_all_commits_on_origin_main_can_go(self) -> None:
         self.saved_repo()

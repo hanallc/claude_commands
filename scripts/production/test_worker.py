@@ -1577,6 +1577,70 @@ class WorkerCommandTests(unittest.TestCase):
                                              PaneWorkerResume(idle.row.id, IdleWorker())])
         self.assertEqual(result.results, [])
 
+    def test_move_worker_reads_use_the_state_at_exit(self) -> None:
+        from scripts.lib.resume_message import BusyPass, PaneWorkerResume, ResumeWorkers, resume_message
+
+        row = self.fixture.worker("impl", family="codex")
+        parent = self.fixture.parent.id
+        record = staff.snapshot()
+        source = worker_admission.transcript_source(row, staff.CodexBackend(Path(os.environ["CODEX_HOME"])))
+        path = self.run_dir / unit_runs.STATE_FILE
+        active = json.dumps({"owner_staff_id": parent, "pass": {"impl": {
+            "worker_id": row.id, "status": "active", "instance_id": "dispatch-impl",
+            "launcher_command": ["assign.sh", "same command"]}}})
+        idle = json.dumps({"owner_staff_id": parent, "pass": {}})
+        busy = json.dumps({"type": "event_msg", "payload": {"type": "user_message",
+                           "message": "End your final reply with DONE dispatch-impl."}}) + "\n"
+        done = busy + json.dumps({"type": "event_msg", "payload": {"type": "agent_message",
+                                  "message": "DONE dispatch-impl"}}) + "\n"
+        working = [PaneWorkerResume(row.id, BusyPass("dispatch-impl"))]
+        for name, state, before, after, expected in (
+                ("busy to done", active, busy, done, []),
+                ("idle to busy", idle, busy, busy, working),
+                ("submitted after read", active, "", busy, working),
+                ("unchanged", active, busy, busy, working)):
+            with self.subTest(name=name), patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(path.parent.parent), "UNIT_RUN_DIR": str(self.run_dir)}):
+                atomic_file.write_text_atomic(path, state)
+                atomic_file.write_text_atomic(source, before)
+                reads = worker.MoveWorkerReads()
+                with (patch.object(json, "loads", wraps=json.loads) as parse,
+                      patch.object(worker, "transcript_receipt", wraps=worker.transcript_receipt) as receipt):
+                    reads.prepare([parent], record)
+                    self.assertIn(path, reads.states)
+                    self.assertEqual(receipt.call_count, int(state == active))
+                    parse.reset_mock()
+                    if state != active:
+                        atomic_file.write_text_atomic(path, active)
+                    if before != after:
+                        atomic_file.write_text_atomic(source, after)
+                    result = worker.resume_workers(parent, record, reads=reads)
+                    self.assertEqual(result.panes, expected)
+                    self.assertEqual(receipt.call_count, 1 + int(before != after))
+                    self.assertEqual(sum(item.args == (active,) for item in parse.call_args_list), int(state != active))
+                    self.assertEqual(resume_message("move", workers=result),
+                                     resume_message("move", workers=ResumeWorkers(panes=expected)))
+
+    def test_move_worker_reads_recover_after_a_failure_or_an_early_exit(self) -> None:
+        from scripts.lib.resume_message import IdleWorker, PaneWorkerResume
+
+        row = self.fixture.worker("impl", family="codex")
+        parent = self.fixture.parent.id
+        record = staff.snapshot()
+        path = self.run_dir / unit_runs.STATE_FILE
+        atomic_file.write_text_atomic(path, json.dumps({"owner_staff_id": parent, "pass": {}}))
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped), patch.dict(os.environ, {"ROSTER_RUN_ROOT": str(path.parent.parent), "UNIT_RUN_DIR": str(self.run_dir)}):
+                reads = worker.MoveWorkerReads()
+                if stopped:
+                    reads.stopped.add(parent)
+                with (patch.object(reads, "state", side_effect=RuntimeError("read failed")) as read,
+                      redirect_stderr(io.StringIO()) as errors):
+                    reads.prepare([parent], record)
+                self.assertEqual(read.call_count, int(not stopped))
+                self.assertEqual(errors.getvalue(), "" if stopped else f"anomaly: {parent}: early worker read: read failed\n")
+                result = worker.resume_workers(parent, record, reads=reads)
+                self.assertEqual(result.panes, [PaneWorkerResume(row.id, IdleWorker())])
+
     def test_resume_workers_keeps_a_claude_child_launcher_without_a_native_pass(self) -> None:
         from scripts.lib.resume_message import BusyPass, IdleWorker, PaneWorkerResume, Resumable, Unavailable, resume_message
 
@@ -4505,6 +4569,34 @@ class WorkerCommandTests(unittest.TestCase):
 
     def test_stopped_run_restores_the_worker_after_park_close(self) -> None:
         self.check_stopped_parked_worker(prior_done=False, close_pending=True)
+
+    def test_run_result_does_not_start_a_parked_worker_on_an_account_without_quota(self) -> None:
+        self.agent.finish_after = 1
+        self.assertIs(self.dispatch(), worker.DispatchSubmission.SUBMITTED)
+        pane, _ = self.agent.submitted[-1]
+        row = self.agent.row(pane)
+        path, _ = self.detached_record(row, row.name)
+        with pane_fixtures.live_detached_run(self.run_dir, row):
+            record = worker_lifecycle.read_json_object(path)
+            record.update(pane_dispatch_id=str(worker_panes.worker_pass(row, self.run_dir)["instance_id"]))
+            atomic_file.write_text_atomic(path, json.dumps(record))
+            self.agent.complete(pane)
+            self.assertEqual(self.finish(), turn_end.TurnOutcome.WAITING_ON_RUNS)
+        self.assertNotIn(pane, self.fixture.world.locations)
+        parent = self.fixture.parent.id
+        empty = accounts.ExhaustedAccount("codex2", datetime.now(timezone.utc) + timedelta(days=2))
+        request = worker.ParkedRestoreRequest(frozenset({row.id}), worker_panes.ConfiguredWorkerAccount.CURRENT,
+                                              {}, herdr.CodexLaunchRead.CURRENT)
+        with (worker_panes.worker_lock(parent, staff.WorkerName.parse(row.name)) as hold,
+              patch.object(accounts, "exhausted_start_account", return_value=empty) as read,
+              patch.object(worker_panes, "start_or_resume", side_effect=RuntimeError("started")) as start):
+            assert isinstance(hold, worker_panes.WorkerLockHold)
+            self.assertEqual(worker.restore_parked_worker(row, parent, hold), empty.reason)
+            self.assertEqual(read.call_args.kwargs, {"worker_family": "codex"})
+            start.assert_not_called()
+            # A restore command starts the worker on the account that it names.
+            with self.assertRaisesRegex(RuntimeError, "started"):
+                _ = worker.restore_parked_worker(row, parent, hold, request=request)
 
     def test_park_retry_accepts_a_closed_worker_from_before_terminal_ids(self) -> None:
         row, pane, park = self.worker_ready_to_park()

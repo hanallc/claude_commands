@@ -41,6 +41,18 @@ The prefix also applies after leading spaces. Generated stamp lines keep their o
 Queue records and logs keep the raw caller text.
 These fields do not change the recipient, reply name, or message key.
 
+### A send to a former name
+
+A name can have no live session and no current staff row. If exactly one staff row has it as a former name, Send refuses the message.
+The refusal is `<old> is now <new>; send to <new>`, with exit 2. Send saves no text, because the sender still has it.
+Send reads only the staff rows and the names of the live sessions on this machine for this refusal. It does not read the other machine.
+A session without a staff record on the other machine can have the old name. The staff record decides.
+The sender can address that session with `--machine` or its session ID.
+A name that is a former name of two rows, or of no row, keeps the usual result of a missing or failed lookup.
+With `--machine`, the named machine does the lookup.
+A kept message uses the staff ID, so a rename does not change its recipient.
+Send saves no queue row for a name without a staff row.
+
 ### Shared ad hoc reviews
 
 `/adhoc_review join <staff name>` opens the owner's review on the same machine.
@@ -70,7 +82,7 @@ Joined sessions apply the count after `join`, `next`, and `record`.
 A refusal during release keeps the group in its reservation.
 The log records `kept` and the refusal reason. The release still returns the refusal.
 The stable staff ID identifies the batch when the producer's session changes.
-The release delay is `producer_batch_minutes` in `config/send.conf` and defaults to 15 minutes.
+The normal release delay is `producer_batch_minutes` in `config/send.conf` and defaults to 15 minutes.
 The delay starts at the first saved message or nate's last typed input in the producer's tab, whichever is later.
 Prompts from peers leave the release time unchanged.
 The same timing applies during an ad hoc review.
@@ -212,8 +224,11 @@ Each retry reads the current reservations. The timer handles any remaining work.
 An urgent producer send checks the key and assigns the queue order without waiting under the conversation lock.
 If shared state is busy, Send releases the conversation lock before it waits.
 Send checks the group again if the shared lock becomes available within the remaining delivery timeout.
-If the wait expires before acceptance, Send checks the key again and saves the urgent message in the normal producer group.
-Send reports `KEPT` after the save. The group timer controls delivery.
+If the wait expires before acceptance, Send checks the saved key and marks the producer group ready.
+Send returns `KEPT` after the save. The release worker handles delivery.
+The worker uses `director_batch_retry_seconds` or an earlier group timer.
+The release time in `KEPT` rounds the scheduled time up to the next whole minute.
+The worker allows one more producer interval before a late notice.
 Send never repeats a relay that can already have accepted the message.
 Send copies each key record on first access to detect changes, including changes to nested fields.
 Send includes all changes in each full write of `keys.json`.
@@ -245,7 +260,7 @@ Send records a completed check even if no key expires or the data is unreadable.
 It leaves `keys.json` intact unless it removes a key or converts the layout.
 The normal reader reports damaged data. Readers still use the latest edit in `keys.changes`.
 
-After Send saves an urgent producer message, it releases the conversation lock.
+For an immediate release, Send saves the urgent producer message and releases the conversation lock.
 It waits up to `delivery_timeout` for the shared lock before it takes the conversation lock again.
 If the wait expires, the producer keeps the group for retry.
 The producer release holds the conversation lock during the relay.
@@ -379,7 +394,7 @@ When no daemon listens on the saved socket, the release reads the thread transcr
 A submission whose owner process is still alive stays pending.
 For immediate delivery, an urgent message joins a saved group only when the group can go at once.
 Otherwise Send tries to deliver the urgent message alone.
-If the shared lock wait expires before acceptance, Send saves the message for the next group release.
+If the shared lock wait expires before acceptance, Send saves the urgent message for the short retry interval.
 Send checks the key for earlier delivery before it waits for the conversation lock.
 For an ordinary keyed relay, Send reports failure at the attempt limit and blocks further sends for that key.
 Send matches the exact relay body inside the Claude peer notice in the recipient transcript.
@@ -438,7 +453,12 @@ For the first director copy, Send builds the Sent line from the queue timestamp.
 The receipt uses the relay start time to search the transcript. Each retry has its own start time.
 Send checks the deadline before each scan. The scan gets one third of the remaining operation time.
 After the deadline, Send skips the scan and permits another copy. The copy limit still applies.
-Each delay doubles up to four minutes or the batch interval, whichever is shorter.
+For ordinary messages, each delay doubles up to four minutes or the batch interval, whichever is shorter.
+For detached results, Send limits the retry delay to one minute from the start of the attempt.
+Send retries the source within 30 seconds or `director_batch_retry_seconds`, whichever is shorter.
+A result wake leaves the ordinary delay unchanged until the ordinary deadline.
+The same timer serves both deadlines.
+Send checks the original delivery ID and body even if the relay stopped before it saved the receipt.
 An idle Codex thread needs no new turn for the timer to submit the queued message.
 Only submitted copies count toward `delivery_copy_limit` for each message and recipient.
 Send forwards a stopped or closed worker's message to its director on the first retry.
@@ -920,10 +940,10 @@ New escalate holds retain their registered template and values.
     With no holder, `show`, `texts` and `texts --ask` exit 2 before any review with: "No showrunner holds sample-alert-message-agent, so the examples have no agent name. Run: agents duty move sample-alert-message-agent --to <showrunner>".
   - `listing(entries)` gives one line per entry, sorted by id: the id in one column, then its purpose. `shown(entry)` gives the entry's purpose, its template with the `{placeholders}` (Title, Session, Action, body, as the phone lays them out) and its first example filled through `render_entry`. `review.py list` and `review.py show <id>` print them with no network and no reviewer; an unknown id prints `No template named <id>.` and the list, and exits 1. `/nate`, `/nate help` and `/nate usage` print the `adhoc`, `silence` and `show` lines and then `review.py list`; `/nate show <id>` prints `review.py show <id>` (user request, 2026-10-21).
   - `REVIEWED_FILE` and `catalog()`, which loads `push_catalog.ENTRIES` and checks for unique ids and named examples.
-- `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `shutdown.*`, `quota.*`, `rust.*`, `sweep.disk_floor` and `nixos.{gpu_stopped,ups_battery,ups_shutdown}`.
+- `scripts/notify/push_catalog.py` holds every fixed phone text, from scripts and from nixos, each with realistic examples. A comment says where the examples come from. Entry ids include `accounts.*`, `quota.*`, `rust.*`, `sweep.disk_floor` and `nixos.{gpu_stopped,ups_battery,ups_shutdown}`.
 - The `aws.snapshot_failed` push ends with a **For you** link to the console.
   It uses the Review Links host and `server_port` setting.
-- `shutdown.restart_failed` uses the title `{session} did not start on {account}`.
+- `accounts.restart_failed` uses the title `{session} did not start on {account}`.
   The title uses an ellipsis when it shortens a long name or account.
   The title fits 44 characters.
   An unnamed session appears as `A session` in the title.
@@ -931,8 +951,8 @@ New escalate holds retain their registered template and values.
   The command uses the full name when it is unique.
   The command uses the session ID when the name is missing or shared.
   The push has no body.
-  At silence release, Pushover reads the session and account from the old saved text and renders the current push.
-  Pushover drops an old push with one log entry if the saved text lacks either value.
+- `accounts.restart_waits_for_quota` uses the title `{session} did not start: account used up`.
+  The body names the account and the reset time. The action names a move to another account or a resume after the reset.
 - `nixos.gpu_stopped`: sender `gpu`, need `decision` (priority 0 without an in-window `--due`), values `xid`, `meaning`, and `time` as `HH:MM <zone>` in the user's zone; wording lives in `push_catalog.py`. `scripts/notify/gpu_xid.py` owns the code-to-meaning table and CLI: `gpu_xid.py <code>` prints the meaning and exits 0; an unknown code exits 2.
 - The gate assigns failed scheduled type checks on `main` to a unit.
   It sends `nightly.unassigned` only if it cannot assign a unit within `nightly_assign_minutes`.

@@ -1423,11 +1423,17 @@ class StaffSnapshot:
         return self.rows
 
     def published_folders(self, machine: str) -> Iterator[Path]:
+        yield from self.staff_homes(machine)
+        yield from self.open_retirement_folders(machine)
+
+    def staff_homes(self, machine: str) -> Iterator[Path]:
         for row in self.rows:
             for location in (row.worktree, row.launch_folder):
                 if (isinstance(location, (PresentWorktree, SessionLaunchFolder))
                         and same_worktree_host(location.machine, machine)):
                     yield location.path
+
+    def open_retirement_folders(self, machine: str) -> Iterator[Path]:
         for claim in self.retirement_cleanup.values():
             if isinstance(claim, RetirementCheckoutClaim) and same_worktree_host(claim.machine, machine):
                 yield claim.path
@@ -3290,9 +3296,10 @@ def _request_unread(identity: StaffId, previous: StaffId, host: str) -> None:
     except (Exception, SystemExit) as error:
         # The staff handoff already committed.
         try:
-            from scripts.message import send
-
-            send.report_unread_failure(send.staff_queue_key(identity), previous, f"Cannot save the request. {error}")
+            send = import_module("scripts.message.send")
+            queue_key = cast(Callable[[StaffId], str], send.staff_queue_key)
+            report = cast(Callable[[str, str, str], None], send.report_unread_failure)
+            report(queue_key(identity), previous, f"Cannot save the request. {error}")
         except (Exception, SystemExit) as failure:
             print(f"Cannot request unread messages for {identity} from {previous}: {error}. "
                   + f"Cannot complete the notice: {failure}", file=sys.stderr)
@@ -5891,7 +5898,7 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         before = _required(rows, identity)
         named_role = base_kind(before.kind) in ("unit", "showrunner", "producer")
         approved_rename = named_role and isinstance(destination, ProfileRename)
-        if not named_role:
+        if not named_role or (isinstance(destination, ProfileMove) and before.kind == "showrunner"):
             legacy = True
             return edit(rows)
         proposed = list(rows)
@@ -5903,9 +5910,8 @@ def _profile_edit(identity: StaffId, destination: ProfileDestination,
         if not approved_rename:
             test = is_test_kind(before.kind)
             directors = tuple(row for row in rows if row.id in member_ids)
-            if any(is_test_kind(row.kind) != test for row in (*directors, *parents)):
-                raise StaffRefused("cannot move a director between live and test productions")
-            if not test and not operation and not has_director_profile(original, directors):
+            mixed = any(is_test_kind(row.kind) != test for row in (*directors, *parents))
+            if mixed or (not test and not operation and not has_director_profile(original, directors)):
                 legacy = True
                 rows[:] = proposed
                 return after
@@ -6060,6 +6066,16 @@ def test_director_group(record: StaffSnapshot, source: StaffRow, parent: StaffId
         (row := record.by_id(identity)) is not None and is_test_kind(row.kind) for identity in (source.id, parent, *children))
 
 
+def live_director_profile(record: StaffSnapshot, source: StaffRow, parent: StaffId,
+                          children: Sequence[StaffId]) -> bool:
+    """Only a live group with a named profile needs a profile operation."""
+    directors = (source, *(row for row in record.rows if row.id in children))
+    return (not is_test_kind(source.kind)
+            and all((row := record.by_id(identity)) is not None and not is_test_kind(row.kind)
+                    for identity in (parent, *children))
+            and has_director_profile(record, directors))
+
+
 def restore_profile_directors(operation: str, source: StaffRow, children: tuple[StaffId, ...], *,
                               validate_only: bool = False) -> StaffRow:
     """Validate or restore the saved director group and its saved profile rows."""
@@ -6184,7 +6200,8 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
             arguments.extend((f"--profile-id={profile_operation}", f"--profile-children={','.join(profile_children)}"))
     elif isinstance(destination.log, ShowrunnerLog):
         arguments.append(f"--showrunner-log={destination.log.path.as_posix()}")
-    current = initial_snapshot().by_id(identity)
+    record = initial_snapshot()
+    current = record.by_id(identity)
     if isinstance(previous, WorktreeUnfilled) and current is not None and isinstance(current.worktree, PresentWorktree):
         previous = current.worktree
     peer = _peer_staff_publication.get()
@@ -6227,15 +6244,21 @@ def change_director(identity: StaffId, destination: ShowrunnerRole | UnitRole, *
         return _profile_edit(identity, ProfileConversion(destination), edit, operation=profile_operation,
                              expected_children=profile_children, publication=publication)
 
+    local_write = None
+    if current is not None:
+        children = tuple(row.id for row in record.rows if not promoting and row.reports_to(identity)
+                         and base_kind(row.kind) in ("unit", "showrunner"))
+        if is_test_kind(current.kind) or profile_operation or live_director_profile(record, current, destination.parent, children):
+            local_write = convert_profile
     if isinstance(destination, UnitRole):
         return _publish_staff_location(arguments, destination.worktree, edit, previous=previous, prepare=prepare,
-                                       local_write=convert_profile)
+                                       local_write=local_write)
     if isinstance(previous, PresentWorktree):
-        return _publish_staff_location(arguments, previous, edit, prepare=prepare,
-                                       local_write=convert_profile)
+        return _publish_staff_location(arguments, previous, edit, prepare=prepare if local_write else None,
+                                       local_write=local_write)
     if not is_owner():
         return _remote_row(arguments)
-    return convert_profile()
+    return convert_profile() if local_write else _transaction(edit)
 
 
 def promote_unit(identity: StaffId, *, name: str, parent: StaffId, doc: LiveDoc,

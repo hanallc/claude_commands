@@ -406,37 +406,51 @@ def _current(row: staff.StaffRow) -> staff.StaffRow:
     return current
 
 
-def old_name_files(name: str) -> tuple[str, ...]:
-    """List the tracked files that hold the name as a whole word."""
-    result = subprocess.run(["git", "-C", str(REPOSITORY), "grep", "-l", "-w", "-F", "-e", name],
+def _git_grep(directory: Path, *options: str) -> str:
+    result = subprocess.run(["git", "-C", str(directory), "grep", "-l", "--no-color", "--no-full-name",
+                             "--no-recurse-submodules", *options],
                             check=False, capture_output=True, text=True)
     if result.returncode not in (0, 1):
-        raise ValueError(f"{REPOSITORY}: git grep failed: {result.stderr.strip()}")
-    return tuple(result.stdout.splitlines())
+        raise ValueError(f"{directory}: git grep failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def old_name_files(name: str) -> tuple[str, ...]:
+    """List the tracked files that hold the name as a whole word."""
+    return tuple(_git_grep(REPOSITORY, "-w", "-F", "-e", name).splitlines())
 
 
 _ERE_SPECIAL = re.compile(r"[.\[\]()*+?{}|^$\\]")
 
 
-def _vault(destination: Path) -> Path | None:
-    top = subprocess.run(["git", "-C", str(destination.parent), "rev-parse", "--show-toplevel"],
+def _vault(directory: Path) -> Path | None:
+    top = subprocess.run(["git", "-C", str(directory), "rev-parse", "--show-toplevel"],
                          check=False, capture_output=True, text=True)
     return None if top.returncode else Path(top.stdout.strip())
+
+
+def _text_files(directory: Path, pattern: str, *options: str) -> tuple[Path, ...]:
+    names = _git_grep(directory, "-z", "-I", *options, "-E", "-e", pattern)
+    return tuple(directory / name for name in names.split("\0") if name)
 
 
 def _vault_files(vault: Path, text: str, *options: str) -> tuple[Path, ...]:
     """List the vault files that hold the text at the start of a path part."""
     pattern = r"(^|[^[:alnum:]_.-])" + _ERE_SPECIAL.sub(r"\\\g<0>", text)
-    result = subprocess.run(["git", "-C", str(vault), "grep", "-l", "-z", "-I", *options, "-E", "-e", pattern],
-                            check=False, capture_output=True, text=True)
-    if result.returncode not in (0, 1):
-        raise ValueError(f"{vault}: git grep failed: {result.stderr.strip()}")
-    return tuple(vault / name for name in result.stdout.split("\0") if name)
+    return _text_files(vault, pattern, *options)
+
+
+def _document_files(destination: Path, previous: str) -> tuple[Path, ...]:
+    """Find the whole name only in the producer's document folder."""
+    if _vault(destination) is None:
+        return ()
+    name = _ERE_SPECIAL.sub(r"\\\g<0>", previous)
+    return _text_files(destination, rf"(^|[^[:alnum:]_-]){name}([^[:alnum:]_-]|$)", "--untracked")
 
 
 def old_folder_files(folder: Path, destination: Path) -> tuple[str, ...]:
     """List the tracked vault files that link to the old document folder by its vault path."""
-    vault = _vault(destination)
+    vault = _vault(destination.parent)
     if vault is None or not folder.is_relative_to(vault):
         return ()
     return tuple(map(str, _vault_files(vault, folder.relative_to(vault).as_posix() + "/")))
@@ -448,7 +462,7 @@ def _full_path_text(folder: Path) -> str:
 
 
 def _old_path_files(folder: Path, destination: Path) -> tuple[Path, ...]:
-    vault = _vault(destination)
+    vault = _vault(destination.parent)
     return () if vault is None else _vault_files(vault, _full_path_text(folder), "--untracked")
 
 
@@ -499,12 +513,19 @@ def _notify_rename(row: staff.StaffRow, path: Path, saved: dict[str, object], pr
     if saved.get("listed") is not True:
         folder = Path(_text(saved, "folder"))
         files = old_name_files(previous)
-        links = old_folder_files(folder, destination) if folder != destination else ()
-        lines = ([f"These tracked files still name {previous}:", *files] if files else []) + (
-            [f"These tracked vault files link to {folder}/:", *links] if links else [])
+        documents = _document_files(destination, previous)
+        lines = [f"These tracked files still name {previous}:", *files] if files else []
+        if documents:
+            lines.append(f"These files in {destination} still name {previous}:")
+            lines.extend(str(file.relative_to(destination)) for file in documents)
+        if folder != destination:
+            listed = set(map(str, documents))
+            links = [link for link in old_folder_files(folder, destination) if link not in listed]
+            if links:
+                lines.extend((f"These tracked vault files link to {folder}/:", *links))
         if lines:
             _send(_address(row), "\n".join((f"{previous} is now {row.name}. {lines[0]}", *lines[1:],
-                                            "Correct them in your own commit.")),
+                                            "Correct them in your own commit. Do not change a file that records history.")),
                   f"producer-rename-files:{notice}", summary="producer rename")
         saved["listed"] = True
         _write(path, saved)

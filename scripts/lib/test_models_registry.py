@@ -153,6 +153,49 @@ def write_registry(path: Path, overrides: RegistryOverrides = NO_OVERRIDES, *,
     return path
 
 
+@contextmanager
+def unchanged_profile(test: unittest.TestCase, registry: Path, *, rename: bool = False,
+                      locked_member: str = "", demotion: bool = False) -> Generator[None]:
+    """Observe registry writes, receipt scans, lock files and child commands during a staff edit."""
+    from scripts.accounts import role_map
+
+    record = staff.record_path()
+    folder = record.with_name(record.name + "-profiles")
+
+    def snapshot() -> tuple[int, int, int, int, bytes, dict[Path, bytes]]:
+        info = registry.stat()
+        receipts = {path: path.read_bytes() for path in folder.glob("*.json")}
+        return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, registry.read_bytes(), receipts
+
+    before = snapshot()
+    selection = role_map.groups_file().with_suffix(".lock")
+    with (patch.object(Path, "open", autospec=True, side_effect=Path.open) as opened,
+          patch.object(Path, "glob", autospec=True, side_effect=Path.glob) as scans,
+          patch.object(subprocess, "run", wraps=subprocess.run) as commands):
+        yield
+    test.assertEqual(snapshot(), before)
+    paths = [cast(Path, call.args[0]) for call in opened.call_args_list]
+    staff_lock = record.with_name(record.name + ".lock")
+    test.assertIn(staff_lock, paths)
+    if locked_member:
+        row_lock = record.parent / "rows" / f"{locked_member}.lock"
+        test.assertLess(paths.index(row_lock), paths.index(staff_lock))
+    elif demotion:
+        test.assertLess(paths.index(record.with_name("operation.lock")), paths.index(staff_lock))
+        test.assertEqual(paths.count(staff_lock), 2)
+    else:
+        test.assertEqual(paths.count(staff_lock), 1)
+    test.assertNotIn(selection, paths)
+    test.assertNotIn(registry.with_name(registry.name + ".lock"), paths)
+    test.assertNotIn("models-config.publish.lock", [path.name for path in paths])
+    test.assertEqual(any(call.args[0] == folder for call in scans.call_args_list), rename)
+    for call in commands.call_args_list:
+        args = cast(Sequence[str], call.args[0])
+        test.assertNotIn("fetch", args)
+        test.assertNotEqual(Path(args[0]).name, "gh")
+        test.assertNotIn("github.com", str(args))
+
+
 def claude_catalog_environment(directory: Path, targets: Mapping[str, str]) -> dict[str, str]:
     """Create a catalog and CLI fixture for a Claude account."""
     catalog = directory / "cache/model-catalog/fixture-cc.json"
@@ -610,6 +653,11 @@ mac.hosts=mac-fixture.local
                            current_session=worker_id, role=staff.KnownWorkerRole("impl"),
                            home=staff.SessionHome(self.root / ".claude2")),
         ))
+        for folder, family in ((".claude", "claude"), (".codex", "codex"), (".codex3", "codex"),
+                               (".claude0", "assigned"), ("other", "assigned")):
+            with self.subTest(folder=folder):
+                member = replace(record.rows[-1], home=staff.SessionHome(self.root / folder))
+                self.assertEqual(models_registry.member_family(member), family)
         for key, role in (("unit.fixture-i1716-unit.model", "unit"),
                           ("unit.i1716-test-parent/fixture-i1716-unit.model", "unit"),
                           ("producer.i1716-live-producer.model", "producer"),
@@ -1708,6 +1756,30 @@ class LaunchSettingsTests(unittest.TestCase):
                         tiers[role] = tier or ("flex" if section != "direct" else "")
                         _ = write_registry(self.path, {"roles": {role: profile}, "service_tiers": tiers})
                         self.assertEqual(tuple(self.settings(section, task)), self.shell_settings(section, task))
+
+    def test_resolver_shares_only_identical_inputs_for_one_scope(self) -> None:
+        from scripts.lib import models_registry
+
+        calls = self.root / "calls"
+        startup = self.root / "startup"
+        _ = startup.write_text('if [[ $0 == launch-settings ]]; then echo run >> "$CONF_DIR/calls"; fi\n')
+        _ = write_registry(self.path, {"roles": {"worker.implement": "codex:gpt-test:high",
+                                                 "worker.review": "claude:opus:high"}})
+        with patch.dict(os.environ, {"BASH_ENV": str(startup), "MODELS_CONFIG_FILE": str(self.path)}):
+            with models_registry.share_resolver_results():
+                first = self.settings("direct", "impl")
+                self.assertEqual(self.settings("direct", "impl"), first)
+                self.assertEqual(calls.read_text().splitlines(), ["run"])
+                self.assertNotEqual(self.settings("direct", "review"), first)
+                self.assertEqual(len(calls.read_text().splitlines()), 2)
+                for _attempt in range(2):
+                    with self.assertRaises(ValueError):
+                        models_registry.check_agent_value(self.path, "test", "codex", "unknown:bad")
+                self.assertEqual(len(calls.read_text().splitlines()), 3)
+            self.assertEqual(self.settings("direct", "impl"), first)
+            _ = write_registry(self.path, {"roles": {"worker.implement": "claude:sonnet:max"}})
+            self.assertEqual(self.settings("direct", "impl").model, "sonnet")
+            self.assertEqual(len(calls.read_text().splitlines()), 5)
 
     def test_registry_changes_affect_the_next_launch(self) -> None:
         from scripts.lib import models_registry

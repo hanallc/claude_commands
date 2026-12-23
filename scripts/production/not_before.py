@@ -23,7 +23,7 @@ def pending(item: ListItem) -> Timestamp:
 
 
 def wake(store: record_store.NumberedRecords, item: ListItem, moment: datetime, *,
-         send: Callable[[staff.StaffRow, str, str], None], save: Callable[[record_store.NumberedRecords, ListItem], None],
+         send: Callable[[staff.StaffRow, str, str], object], save: Callable[[record_store.NumberedRecords, ListItem], None],
          clock: Callable[[], datetime]) -> None:
     """Send outside the lock. A retry after a lost receipt uses the same key."""
     due = pending(item)
@@ -34,7 +34,7 @@ def wake(store: record_store.NumberedRecords, item: ListItem, moment: datetime, 
     if owner is None:
         raise ListError("the owner has no staff row")
     operation_deadline.check()
-    send(owner, f"Item {item.number} can start: {item.title}", f"not-before:{item.number}:{due.isoformat()}")
+    _ = send(owner, f"Item {item.number} can start: {item.title}", f"not-before:{item.number}:{due.isoformat()}")
     with exclusive(store.lock_path(), wait=False) as lock:
         if lock is LockResult.BUSY:
             return

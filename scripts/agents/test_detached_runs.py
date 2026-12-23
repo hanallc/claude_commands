@@ -8,6 +8,7 @@ from scripts.lib.fixture_test_support import set_up_fixture
 from scripts.lint.memory_test_support import copy_config_file_fixture, write_config_fixture
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import io
@@ -3031,6 +3032,16 @@ sys.exit(1)
             bottom /= "d"
             bottom.mkdir()
         (bottom / "data").touch()
+        closed = private / "closed"
+        closed.mkdir()
+        for mode in (0, 0o100, 0o300, 0o400):
+            inner = closed / f"inner-{mode:o}"
+            inner.mkdir()
+            (inner / "data").touch()
+            self.addCleanup(restore, inner)
+            inner.chmod(mode)
+        self.addCleanup(restore, closed)
+        closed.chmod(0)
         for folder in (bottom, nested, backup, private, outside):
             self.addCleanup(restore, folder)
             folder.chmod(0o500)
@@ -3058,6 +3069,15 @@ sys.exit(1)
         target = self.reserve_temp(mounted) / "mount"
         target.mkdir()
         self.assertEqual(source.stat().st_dev, target.stat().st_dev)
+        closed = external / "closed"
+        closed.mkdir()
+        _ = (closed / "keep").write_text("original")
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        blocked = self.finished_run("blocked", pid=DEAD_PID)
+        mount = self.reserve_temp(blocked) / "mount"
+        mount.mkdir()
+        self.assertEqual(closed.stat().st_dev, mount.stat().st_dev)
         linked = self.finished_run("linked", pid=DEAD_PID)
         link = self.reserve_temp(linked)
         link.rmdir()
@@ -3088,7 +3108,7 @@ print(detached_runs.prune_finished(path.parent))
             if log := os.environ.get(name):
                 folder = str(Path(log).absolute().parent)
                 command.extend(["--bind", folder, folder])
-        command.extend(["--bind", str(source), str(target)])
+        command.extend(["--bind", str(source), str(target), "--bind", str(closed), str(mount)])
         result = subprocess.run([*command, "--", sys.executable, "-c", script, str(child)],
                                 capture_output=True, text=True, timeout=TEST_HANG_GUARD_SECS)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -3096,6 +3116,10 @@ print(detached_runs.prune_finished(path.parent))
         self.assertEqual(source.stat().st_mode & 0o7777, 0o500)
         self.assertEqual((source / "keep").read_text(), "original")
         self.assertIn(str(mounted), result.stderr)
+        self.assertEqual(closed.stat().st_mode & 0o7777, 0)
+        closed.chmod(0o700)
+        self.assertEqual((closed / "keep").read_text(), "original")
+        self.assertIn(f"kept {blocked}: [Errno {errno.EXDEV}]", result.stderr)
         self.assertIn(str(linked), result.stderr)
         self.assertIn(str(changed), result.stderr)
         self.assertTrue(link.is_symlink())
@@ -3672,7 +3696,7 @@ with patch.object(review_hold, "request_kept_delivery", side_effect=accept):
         with patch.object(detached_runs, "_send_result", side_effect=InterruptedError("lost finisher")):
             self.assertEqual(finish(path, 0), detached_runs.FINISH_RETRY)
         repeated, = send.read_queue(queue)
-        self.assertEqual(repeated["kept_id"], first["kept_id"])
+        self.assertEqual(send.required_kept_id(repeated), send.required_kept_id(first))
         self.assertEqual(send.deliver_kept(self.worker_id), 0)
         self.assertEqual(len(self.sent), 1)
 
@@ -4217,6 +4241,8 @@ class PaneRunDeliveryTests(unittest.TestCase):
     interrupt_after_input: bool = False
     defer_transcript: bool = False
     pending_transcripts: list[tuple[Path, str]] = []
+    real_request: staticmethod[[staff.StaffId], bool] = staticmethod(review_hold.request_kept_delivery)
+    real_start: staticmethod[[staff.StaffId], bool] = staticmethod(review_hold.start_kept_delivery)
 
     @override
     def setUp(self) -> None:
@@ -4275,8 +4301,6 @@ class PaneRunDeliveryTests(unittest.TestCase):
 
         _ = self.enterContext(patch.object(self.fixture.world, "run", input_line))
         _ = self.enterContext(patch.object(send, "STATE", self.fixture.root / "messages"))
-        self.real_request = review_hold.request_kept_delivery
-        self.real_start = review_hold.start_kept_delivery
         _ = self.enterContext(patch.object(review_hold, "request_kept_delivery", side_effect=send.deliver_kept))
         _ = self.enterContext(patch.object(review_hold, "start_kept_delivery"))
         self.transport = self.enterContext(contextlib.ExitStack())
@@ -4663,7 +4687,10 @@ class PaneRunDeliveryTests(unittest.TestCase):
             queue = send.queue_path(send.staff_queue_key(row.id))
             if case in ("write-error", "parked-queue"):
                 original = queue.read_bytes()
-                with (patch.object(review_hold, "request_kept_delivery", self.real_request),
+                # Keep the timer retry after the simulated write failure ends.
+                with (patch.object(send, "now", return_value=send.now()),
+                      patch.object(review_hold, "arm_kept_timer", return_value=True),
+                      patch.object(review_hold, "request_kept_delivery", self.real_request),
                       patch.object(review_hold, "start_kept_delivery", self.real_start),
                       patch.object(review_hold, "release_inbox", return_value=self.fixture.root / "failed-inbox"),
                       patch.object(review_hold, "write_text_atomic", side_effect=OSError("request write failed"))):
@@ -4763,11 +4790,11 @@ class PaneRunDeliveryTests(unittest.TestCase):
                       patch.object(review_hold, "release_inbox", return_value=inbox),
                       process_stop.run_file_lock(path, inbox / "owner") as held):
                     self.assertTrue(held)
-                    request, _ = review_hold.release_request(review_hold.kept_command(director))
-                    request.mkdir()
+                    request_folder, _ = review_hold.release_request(review_hold.kept_command(director))
+                    request_folder.mkdir()
                     with self.assertRaises(staff.StaffUnreadable):
                         send.deliver_kept(row.id)
-                    request.rmdir()
+                    request_folder.rmdir()
                     self.assertFalse(send.take_kept_request(director))
                     with self.assertRaises(staff.StaffUnreadable):
                         send.deliver_kept(row.id)

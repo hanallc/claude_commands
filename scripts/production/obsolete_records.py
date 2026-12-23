@@ -23,7 +23,7 @@ import sys
 from typing import TypedDict, cast
 
 from scripts.list_stop.admission import admitted
-from scripts.lib import atomic_file
+from scripts.lib import atomic_file, conf
 from scripts.production import change_review as tables
 from scripts.production import investigation, issues, list_records, proposal_issue, record_store, staff, the_list
 from scripts.production import update_registration
@@ -607,14 +607,24 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
     for path in sorted([*root.glob("*/proposals/*.md"), *docs.glob("issues/*.md")]):
         if issues.issue_text_header(path.read_text()).decoded_fields().get("proposal_id"):
             sources[f"proposal/{path}"] = OldSource("proposal", path)
-    for path in sorted(docs.glob(f"change-review/{tables.PREFIX}*.md")):
+    withdrawn: dict[str, list_records.ScannedListRow] = {}
+    try:
+        reviews = tables.lists_directory()
+    except conf.Unusable:
+        reviews = docs / "change-review"
+    for path in sorted(reviews.glob(f"{tables.PREFIX}*.md")):
         owner = path.stem.removeprefix(tables.PREFIX)
         lines = path.read_text().splitlines(True)
         for section in (tables.SECTION, tables.REVIEWED):
             columns, start, end = _table(path, lines, section)
             for line in lines[start:end]:
-                identity = _table_cells(line, columns)[columns.index("#")]
-                sources[f"{owner}/{identity}"] = OldSource("change", path)
+                change = dict(zip(columns, _table_cells(line, columns), strict=True))
+                key = owner + "/" + change["#"]
+                sources[key] = OldSource("change", path)
+                if change.get("Verdict") == tables.WITHDRAWN:
+                    number = change.get(tables.ITEM, "").removeprefix("L")
+                    if number.isdecimal() and (target := rows.get("L" + number)):
+                        withdrawn[key] = target
     ledger = Path.home() / ".local/state/nightly-review/ledger.md"
     if ledger.is_file():
         for index, line in enumerate(ledger.read_text().splitlines()):
@@ -622,7 +632,17 @@ def _old_records(scanned: tuple[list_records.ScannedListRow, ...]) -> OldRecords
                 sources[f"efficiency/{ledger}/{index}"] = OldSource("efficiency", ledger)
     for key, alias in aliases:
         _ = sources.setdefault(alias, sources[key])
-    return OldRecords(sources, rows, item_links.old_item_targets(rows.values(), aliases, destinations))
+    for row in scanned:
+        origin = row.item.native_question
+        if (isinstance(origin, list_records.NativeQuestionItem) and origin.source_key.startswith("submission/question/")
+                and row.item.question_registration):
+            metadata = update_registration.read_question_metadata(row.item.id, row.item.question_registration)
+            request = origin.source_key.rsplit("/", 1)[1]
+            aliases.append((origin.source_key, f"question/{metadata.owner}/{row.item.id}.md"))
+            aliases.append((origin.source_key, new_item_dialog.submission_key(new_item_dialog.SubmissionKind.QUESTION,
+                metadata.owner, str(metadata.fields.get("review_id", "")), request)))
+    targets = item_links.old_item_targets(rows.values(), aliases, destinations)
+    return OldRecords(sources, rows, withdrawn | targets)
 
 
 def destination_map(records: OldRecords) -> str:

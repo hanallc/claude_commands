@@ -135,7 +135,7 @@ def holder_list(holder: staff.StaffRow, proposals: Sequence[OwnerProposal], memb
 
 
 def producers_list(mismatches: Sequence[ProducerMismatch], members: staff.StaffSnapshot) -> str:
-    """The open items whose producer field disagrees with the producer map. The List producer settles each one."""
+    """The open items whose producer field disagrees with the producer map. The producer of each item settles it."""
     lines = ["# Producer field and producer map", "",
              f"Dry run: {len(mismatches)} open items. The owner is the owner after the move. No record changed.", "",
              "| Item | Owner | Producer field | Map | Title |", "| --- | --- | --- | --- | --- |"]

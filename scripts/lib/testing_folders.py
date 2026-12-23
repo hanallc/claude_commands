@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import atexit
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 import contextvars
 import os
 from pathlib import Path
@@ -30,6 +30,8 @@ class SelectParentFromCheckout:
 SELECT_PARENT_FROM_CHECKOUT = SelectParentFromCheckout()
 # Create this value after the caller prepares its parent.
 PreparedTestRunsParent = NewType("PreparedTestRunsParent", Path)
+# A multiprocessing child clears its exit callbacks. This reference keeps the run folder and its environment there.
+run_lifetimes: list[AbstractContextManager[Path]] = []
 _prepared_parent: PreparedTestRunsParent | SelectParentFromCheckout = SELECT_PARENT_FROM_CHECKOUT
 
 
@@ -166,6 +168,7 @@ def start_test_run() -> None:
     parent = _prepared_parent
     lifetime = test_run_folder() if isinstance(parent, SelectParentFromCheckout) else _test_run_folder(parent)
     path = lifetime.__enter__()
+    run_lifetimes.append(lifetime)
     if not caller_log:
         os.environ[BUILDLOG_ENV] = str(path / "buildlog")
 

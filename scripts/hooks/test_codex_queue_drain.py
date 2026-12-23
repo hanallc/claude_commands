@@ -159,7 +159,18 @@ class CodexQueueDrainTests(StaffTestCase):
 
     def test_read_or_output_failure_keeps_every_message_for_a_retry(self) -> None:
         for operation in ("write", "flush", "read_text"):
-            with self.subTest(operation=operation):
+            with self.subTest(operation=operation), mock.patch.object(staff, "authority_snapshot", staff.local_snapshot):
+                director = staff.StaffId(THREAD)
+                worker = staff.StaffId("worker-" + operation)
+                body = "Detached run: " + operation
+                send.queue_run_result(worker, operation, body)
+                source = send.queue_path(send.staff_queue_key(worker))
+                result, = send.read_queue(source)
+                result["director_id"] = director
+                with mock.patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept):
+                    send.report_result_staff_error(result, staff.StaffUnreadable("offline"))
+                send.save_result_attempt(result, due=True)
+                transport = send.queue_path(send.staff_queue_key(director))
                 queue = self.keep(THREAD, "First review.")
                 _ = self.keep(THREAD, "Second review.")
                 other = self.keep("inherited-thread", "Another review.")
@@ -172,10 +183,23 @@ class CodexQueueDrainTests(StaffTestCase):
                       self.assertRaises(OSError)):
                     _ = HOOK_MAIN()
                 self.assertEqual({path: path.read_bytes() for path in before}, before)
+                waiting, = send.read_queue(transport)
+                self.assertIn(body, waiting["text"])
+                pending, = send.read_queue(source)
+                self.assertFalse(send.result_director_accepted(pending))
+                self.assertIs(pending.get("duty_due"), True)
                 retried = self.invoke("PostToolUse")
+                self.assertEqual(retried.count(body), 1)
+                with self.subTest(check="source"):
+                    accepted, = send.read_queue(source)
+                    self.assertTrue(send.result_director_accepted(accepted))
+                    self.assertIs(accepted.get("duty_due"), False)
                 self.assertEqual(retried.count("First review."), 1)
                 self.assertEqual(retried.count("Second review."), 1)
                 self.assertEqual(self.invoke("PostToolUse"), "")
+                self.assertFalse(send.read_queue(transport))
+                self.assertEqual(send.deliver_kept(director), 0)
+                self.assertFalse(self.invoke("PostToolUse"))
 
     def test_concurrent_hook_processes_consume_the_queue_once(self) -> None:
         _ = self.keep(THREAD, "One review.")
