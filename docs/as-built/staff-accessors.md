@@ -118,11 +118,11 @@ The `i1716-` prefix selects the test kind for a new producer without a parent.
 
 | File | Function | Gate |
 |---|---|---|
-| `scripts/production/update_registration.py` | `register` | Accept Codex identity for a test showrunner. Store its kind in the timer. Require `CLAUDE_CODE_SESSION_ID` for a live showrunner. |
+| `scripts/production/update_registration.py` | `register` | Accept `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID` for each showrunner. Record the owner of a Codex showrunner. Store the kind of a test showrunner in the timer. |
 | `scripts/hooks/staff_start.py` | `record_hook_start` | Collect start evidence for a test producer, including on Stop. |
-| `scripts/production/staff.py` | `StaffRow.from_json`, `_resolve_owner` | Read and resolve ownership for test roles and live document workers. A live producer, showrunner or unit holds recorded ownership only during a switch between Claude and Codex. Preserve incomplete ownership fields on other live rows. |
+| `scripts/production/staff.py` | `StaffRow.from_json`, `_resolve_owner` | Read and resolve ownership for test roles and live document workers. A live producer, showrunner or unit holds recorded ownership after a start on Codex and during a switch between Claude and Codex. Its unfenced row resolves to `LegacyOwner`. Preserve incomplete ownership fields on other live rows. |
 | `scripts/production/staff.py` | `record_switch_source`, `fence_switch_owner`, `publish_switch_owner`, `end_live_switch` | Record the proved owner of a live producer, showrunner or unit at the start of a switch. Fence it, publish the new session, and remove the recorded ownership at the end. Refuse a live worker. |
-| `scripts/production/staff.py` | `publish_owner` | Publish owner proof for a stored test kind. |
+| `scripts/production/staff.py` | `publish_owner` | Publish owner proof for a stored test kind. For a live producer, showrunner or unit, publish the family and host only for a start on Codex. |
 | `scripts/production/staff.py` | `ensure`, `_ensure_row`, `admit_producer_clone`, `transfer_producer` | Use owner observations and probe for start evidence for test producers. |
 | `scripts/production/staff.py` | `ensure`, `update_current_session` | Include `--recover-committed` in the peer command only when the caller supplies an expected owner and requests recovery. |
 | `scripts/production/staff.py` | `_check_handoff_owner`, `_changed_native_session`, `_found_backends` | Use recorded proof to check handoffs, change generations, and select worker backends. Refuse a handoff if a test role or live document worker lacks owner proof. |
@@ -142,8 +142,8 @@ The `i1716-` prefix selects the test kind for a new producer without a parent.
 | `scripts/production/broadcast.py` | `_recorded_test_recipient`, `_broadcast`, `_orchestrate`, `_remote_broadcast`, `_retry_delivery_id`, `main` | Use a delivery ID for recorded test recipients. Share it with the peer for a selected test recipient or a retry. |
 | `scripts/accounts/accounts.py` | `_member_pin_command`, `move`, `quota_recovery_target` | Use the staff kind to select permitted accounts. Limit test pin expiry to test members. |
 | `scripts/accounts/moves.py` | `move_member`, `development_move_member` | Read local staff on the authority. Use the stored kind for account routes, paused profile pins and test pin expiry. |
-| `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Check the recorded owner. Match the native claim to the pending request for a live or test unit. |
-| `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `_watch_pass` | Track test stalls by the recorded owner generation. Skip live Codex panes before unit lookup. |
+| `scripts/accounts/unit_watchdog.py` | `_sources`, `_restart` | Check the recorded owner. Match the native claim to the pending request for a live or test unit. Read the program with `conversation_family`. |
+| `scripts/production/stall_watch.py` | `watched_staff_unit`, `_showrunner_route`, `showrunner_prompt_work`, `watch_showrunner_prompt`, `_watch_pass` | Track test stalls by the recorded owner generation. Check live Claude and Codex units. Skip a Codex pane that has no staff row. |
 | `scripts/herdr/turn_end.py` | `_native_sender`, `_document_job_turn` | Check recorded sender evidence and the native owner of a live or test document job. |
 
 `publish_owner` writes the proved owner and generation.

@@ -498,7 +498,8 @@ The command prints `100 percent` only after the default save and all required pa
 | `agent_exec.sh`, `cli_agent.sh` | Resolve task values before removing the operation snapshot. |
 | `unit_effort.py` | Shares one editor base through its command. |
 | `progress_history.py` | Reads the [configuration digest](unit-progress-history.md#configuration-digest) without publication. |
-| `add_unit.py` | Resolves `production.director` and requires Claude. |
+| `add_unit.py` | Resolves `production.director` for a Claude start. A Codex start uses the resolved profile of the unit. The role selects the program only for a new unit. An enrolled unit and a pending start keep their program. If the role has no model for that program, an enrolled unit keeps the settings of its pending start or its saved launch. |
+| `add_showrunner.py` | Resolves the showrunner profile. The role selects the program for a new conversation. A resumed conversation and a pending Codex start keep their program. If the role has no model for that program, the saved launch supplies the settings of a resumed conversation. |
 | `worker_panes.launch_policy`, `assign.pane_policy` | Call `launch_settings`. Each catches `OSError` and `ValueError` and refuses the invalid role configuration. |
 
 [Long-lived workers](long-lived-workers.md) owns worker launch, handoff, and recovery behavior.

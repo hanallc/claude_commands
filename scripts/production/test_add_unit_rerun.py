@@ -53,17 +53,24 @@ def setUpModule() -> None:
 
 class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
     def test_codex_showrunner_saves_its_pane_before_identity_is_available(self) -> None:
+        from scripts.production.staff_test_support import use_test_tree
+
         prefix = f"i1716-{uuid4().hex[:12]}-9-showrunner"
+
+        parent = staff.by_path("top")
+        assert parent is not None
+        _ = staff.rename(use_test_tree(parent).id, prefix + "-parent")
+        self.check_pending_codex_showrunner(prefix)
+
+    def test_live_codex_showrunner_continues_its_first_start(self) -> None:
+        self.check_pending_codex_showrunner("live-showrunner")
+
+    def check_pending_codex_showrunner(self, prefix: str) -> None:
         cases = {
             "same-foreground": ("pilot-terminal", False),
             "stopped-after-opening": ("pilot-terminal", False),
             "replacement-foreground": ("", True),
         }
-        from scripts.production.staff_test_support import use_test_tree
-
-        parent = staff.by_path("top")
-        assert parent is not None
-        _ = staff.rename(use_test_tree(parent).id, prefix + "-parent")
         home, _, _ = write_pilot_account(self.env)
 
         def pilot_login(directory: Path | None = None) -> str | None:
@@ -72,9 +79,7 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         _ = self.enterContext(patch.object(agent_accounts, "codex_email_on_disk", side_effect=pilot_login))
         _ = self.enterContext(patch.object(add_showrunner, "local_machine", return_value="natedev"))
         self.env.update(config_environment(self.root / "config"))
-        registry = write_registry(self.root / "pilot-models.conf", {
-            "roles": {f"showrunner.{prefix}-{case}": PILOT_PROFILE for case in cases},
-        })
+        registry = self.root / "pilot-models.conf"
         cache = self.root / "pilot-models-cache.json"
         _ = cache.write_text(json.dumps({"models": [{"slug": "gpt-6-astra", "visibility": "list",
                                                      "supported_reasoning_levels": [{"effort": "xhigh"}]}]}) + "\n")
@@ -82,10 +87,12 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         self.env["CODEX_MODELS_CACHE_FILE"] = str(cache)
         for case, (saved_terminal, replacement_foreground) in cases.items():
             with self.subTest(case=case):
-                self.assert_pending_codex_recovery(f"{prefix}-{case}", home, saved_terminal, replacement_foreground)
+                self.assert_pending_codex_recovery(f"{prefix}-{case}", home, saved_terminal, replacement_foreground, registry)
 
     def assert_pending_codex_recovery(self, name: str, home: Path, saved_terminal: str,
-                                      replacement_foreground: bool) -> None:
+                                      replacement_foreground: bool, registry: Path) -> None:
+        role = f"showrunner.{name}"
+        _ = write_registry(registry, {"roles": {role: PILOT_PROFILE}})
         identity, pane, pid = fixture_runtime_id(name), "w1:p1", 199101
         doc = self.doc(name)
         environment: dict[str, str] = {}
@@ -174,7 +181,10 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
                 foreground_identity = fixture_runtime_id(name + "-replacement")
                 foreground_pid = pid + 1
                 foreground_started = "replacement-start"
+            # The role can change to Claude while the Codex process runs.
+            _ = write_registry(registry, {"roles": {role: f"claude:opus:high, {PILOT_PROFILE}"}})
             retry = self.run_command(name)
+            _ = write_registry(registry, {"roles": {role: PILOT_PROFILE}})
             started.assert_called_once()
             if replacement_foreground:
                 self.assertEqual(retry.returncode, 2, retry.stdout + retry.stderr)
@@ -223,6 +233,8 @@ class PendingShowrunnerTests(add_showrunner_test_support.AddShowrunnerFixture):
         owner = staff.by_path(name)
         assert owner is not None
         self.assertEqual((owner.current_session, owner.home), (identity, staff.SessionHome(home)))
+        self.assertEqual(owner.kind, "showrunner" if name.startswith("live-") else "test_showrunner")
+        self.assertEqual(owner.ownership, staff.RecordedOwnership(1, "codex", "natedev"))
 
 
 class AddUnitRerunTests(AddUnitTestCase):

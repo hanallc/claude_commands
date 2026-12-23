@@ -21,7 +21,7 @@ This document describes the implementation and its constraints.
 | `scripts/accounts/login_sittings.py` | Scheduled and safety reminders from stored Claude login end dates. |
 | `scripts/accounts/refusals.py` | Provider refusals and the freshness of usage readings. |
 | `scripts/accounts/moves.py` | Move outcomes, waits, assignment routing, and replay evidence. |
-| `scripts/accounts/unit_watchdog.py` | Recovery on the units group account from fresh session liveness. |
+| `scripts/accounts/unit_watchdog.py` | Recovery on the configured account of the unit's program, Claude or Codex, from fresh session liveness. |
 | `scripts/accounts/outage_alerts.py` | Durable alert claims for retained record-driven restart paths. |
 | `scripts/whoami/agent_accounts.py` | Account identity, Codex homes, worker selection, and credit policy. |
 | `scripts/whoami/note_file.py` | Numbered account notes and the shared notes-folder resolver. |

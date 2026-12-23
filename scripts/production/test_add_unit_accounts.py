@@ -10,7 +10,7 @@ import tomllib
 import unittest
 from contextlib import redirect_stderr
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import cast, final, override
 from unittest.mock import patch
@@ -35,7 +35,7 @@ from scripts.production.add_unit_test_support import AddUnitTestCase, configure_
 from scripts.production import staff
 from scripts.production.cli_fixture import ImmutableGitSeed, invoke_cli
 from scripts.production.production_doc import Production, read_production
-from scripts.production.staff_test_support import fixture_runtime_id, unit_membership
+from scripts.production.staff_test_support import fixture_member, fixture_runtime_id, unit_membership
 
 
 def setUpModule() -> None:
@@ -153,7 +153,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
                 with (staff.supplied_snapshot(record), patch.dict(os.environ, {"MODELS_CONFIG_FILE": str(registry)}),
                       patch.object(accounts, "account_for_group_launch", return_value=accounts.NamedAccount("claude1", self.root)) as select):
                     snapshot = models_registry.preview_snapshot()
-                    selected = add_unit.unit_profile_owner(request, record, "fixture-intent")
+                    selected = add_unit.unit_profile_owner(request.production, request.unit_id, record, "fixture-intent")
                     assert isinstance(selected, models_registry.EnrolledProfileOwner)
                     self.assertEqual(selected.kind, kind)
                     is_test = kind == "test_unit"
@@ -514,7 +514,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
 
     def test_unit_accepts_explicit_account_matching_configured_units(self) -> None:
         """F004: matching --account selects no alternative account."""
-        _ = write_registry(self.agent_config, {'roles': {'unit.alpha': 'codex:gpt-test:medium', 'unit': 'claude:sonnet:high'}})
+        _ = write_registry(self.agent_config, {'roles': {'unit.beta': 'codex:gpt-test:medium', 'unit': 'claude:sonnet:high'}})
         directory = self.prepare_unit_account("claude1")
         flags = ["alpha", "docs/plans/given.md", "--account", "claude1"]
         arguments = ["--production", self.production_name, *flags, "--profile", "codex:gpt-test:medium"]
@@ -551,19 +551,51 @@ class AddUnitAccountsTests(AddUnitTestCase):
         head = self.git("rev-parse", "HEAD")
         result = self.cli("alpha", "docs/plans/given.md")
         self.assertEqual(result.returncode, 2)
-        self.assertEqual(result.stderr.strip(), "add_unit: ERROR: expected <family>:<model>:<effort>")
+        self.assertEqual(result.stderr.strip(), "add_unit: ERROR: expected <family>:<model>:<effort>. "
+                         + "Run agents set-model units <model> <effort> to set the model.")
         self.assert_no_launch_change(document, head)
 
-    def test_codex_director_refused_before_any_change(self) -> None:
-        self.write_agent_config(family="codex")
-        document = self.doc.read_text()
-        head = self.git("rev-parse", "HEAD")
-        result = self.cli("alpha", "docs/plans/given.md")
-        self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
-        self.assertEqual(result.stdout, "")
-        self.assertEqual(result.stderr.strip().splitlines(), [
-            "add_unit: unit directors launch only on claude; production.director resolves to codex (gpt-test)"])
-        self.assert_no_launch_change(document, head)
+    def test_a_unit_with_its_own_claude_model_starts_on_claude_when_the_role_names_codex(self) -> None:
+        _ = write_registry(self.agent_config, {'roles': {'unit': 'codex:gpt-test:high', 'unit.alpha': 'claude:sonnet:xhigh'}})
+        _ = self.successful("alpha", "docs/plans/given.md")
+        self.assert_director_flags("sonnet", "xhigh")
+
+    def test_live_codex_unit_continues_one_start_and_resumes(self) -> None:
+        starts: tuple[tuple[staff.UnitType, str], ...] = (("direct", "unit"), ("merge", "unit.live-codex-merge"))
+        for unit_type, row in starts:
+            with self.subTest(row=row):
+                self.check_named_codex_unit_account(unit_type, live_row=row)
+
+    def test_live_start_program_comes_from_the_unit_before_its_role(self) -> None:
+        name, claude, codex = "live-program", "claude:opus:high", "codex:gpt-test:high"
+        with patch.dict(os.environ, self.env):
+            production = read_production(self.production_name)
+        opening_file = add_unit.opening_record(production, name)
+        opening_file.parent.mkdir(parents=True, exist_ok=True)
+
+        def codex_start(role: str, opening: dict[str, str], native: str = "") -> bool:
+            _ = write_registry(self.agent_config, {'roles': {'unit': role}})
+            _ = opening_file.write_text(json.dumps(opening))
+            with patch.dict(os.environ, self.env):
+                return add_unit.live_codex_start(production, name, staff.initial_snapshot(), native)
+
+        native = fixture_runtime_id(name)
+        # An interrupted Codex start can have no session ID yet.
+        for field in ("terminal", "launch_marker"):
+            with self.subTest(opening=field):
+                self.assertTrue(codex_start(claude, {"session_id": "", field: "saved"}))
+        self.assertTrue(codex_start(claude, {"session_id": native, "terminal": "saved"}, native))
+        self.assertFalse(codex_start(codex, {"session_id": native}))
+        opening_file.unlink()
+
+        row = fixture_member("unit", name=name, parent=staff.ReportsTo(production.owner.id), runtime_id=native)
+        with self.subTest(enrolled="claude"):
+            self.assertFalse(codex_start(codex, {}))
+            self.assertFalse(codex_start(codex, {}, native))
+        _ = staff.publish_owner(row, row.current_session, "codex", "natedev", started_at=datetime.now(timezone.utc))
+        with self.subTest(enrolled="codex"):
+            self.assertTrue(codex_start(claude, {}))
+            self.assertTrue(codex_start(claude, {}, native))
 
     def test_pilot_refuses_three_unfit_accounts_before_writing_or_starting(self) -> None:
         pilot = prepare_pilot_launch(self)
@@ -628,10 +660,12 @@ class AddUnitAccountsTests(AddUnitTestCase):
             with self.subTest(unit_type=unit_type):
                 self.check_named_codex_unit_account(unit_type)
 
-    def check_named_codex_unit_account(self, unit_type: staff.UnitType) -> None:
-        name = f"i1716-00e4a339-5-codex-{unit_type}"
+    def check_named_codex_unit_account(self, unit_type: staff.UnitType, *, live_row: str = "") -> None:
+        live = bool(live_row)
+        name = f"live-codex-{unit_type}" if live else f"i1716-00e4a339-5-codex-{unit_type}"
         identity = fixture_runtime_id(name)
-        _ = write_registry(self.agent_config, {'roles': {'unit': 'claude:opus:high', f'unit.{name}': 'codex:gpt-test:high'}})
+        roles = {'unit': 'claude:opus:high', live_row or f'unit.{name}': 'codex:gpt-test:high'}
+        _ = write_registry(self.agent_config, {'roles': roles})
         home = Path(self.env["HOME"])
         codex = home / ".codex2"
         codex.mkdir(exist_ok=True)
@@ -640,8 +674,15 @@ class AddUnitAccountsTests(AddUnitTestCase):
             "---\nlogin: pilot@example.invalid\nsessions: 1\n---\n")
         workers = worker_names.migrated_accounts_state(home).file
         workers.parent.mkdir(parents=True, exist_ok=True)
+
+        def select_account(label: str) -> None:
+            if live:
+                _ = workers.write_text(json.dumps({"workers": label}))
+            else:
+                write_test_codex_route(workers, label)
+
         _ = workers.write_text('{"workers":"codex1"}')
-        write_test_codex_route(workers, "codex2")
+        select_account("codex2")
         attempts: list[list[str]] = []
         prompts: list[bool] = []
         native_arguments: list[str] = []
@@ -730,15 +771,32 @@ class AddUnitAccountsTests(AddUnitTestCase):
             with (patch.object(role_map, "is_role_map_host", return_value=False),
                   patch.object(role_map, "ssh_role_map", side_effect=OSError("fixture authority is offline"))):
                 self.assertIn("fixture authority is offline", self.cli(*command).stderr)
-            write_test_codex_route(workers, "codex3")
+            select_account("codex3")
             changed = self.cli(*command)
             self.assertNotEqual(changed.returncode, 0)
             self.assertEqual(intent_file.read_bytes(), saved)
             self.assertEqual(self.staff.staff_file.read_bytes(), roster)
             self.assertEqual(len(attempts), 1)
-            write_test_codex_route(workers, "codex2")
+            select_account("codex2")
+            if live:
+                # The program of the role can change before the repeat. The repeat must not start a Claude session.
+                _ = write_registry(self.agent_config, {'roles': {'unit': 'claude:opus:high'}})
+                refused = self.cli(*command)
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+                self.assertIn("Run agents set-model units <model> <effort> to set the model.", refused.stderr)
+                self.assertEqual((intent_file.read_bytes(), self.staff.staff_file.read_bytes()), (saved, roster))
+                _ = write_registry(self.agent_config, {'roles': {
+                    'unit': 'claude:opus:high', live_row: 'claude:opus:high, codex:gpt-test:high'}})
             failure = self.cli(*command)
             self.assertIn("destination never became ready", failure.stderr)
+            if live:
+                # The repeat continues the Codex process without a Codex model in the role.
+                _ = write_registry(self.agent_config, {'roles': {'unit': 'claude:opus:high'}})
+            if live and unit_type == "direct":
+                # It also continues when the saved intent is gone.
+                drop = ["--production", self.production_name, name, "--drop-launch-intent"]
+                dropped = invoke_cli(add_unit, lambda: add_unit.main(drop), drop, self.env, self.checkout, production_state=True)
+                self.assertEqual(dropped.returncode, 0, dropped.stderr)
             recovered = self.cli(*command)
             self.assertEqual(recovered.returncode, 0, recovered.stderr)
             self.assertEqual(len(attempts), 1)
@@ -748,6 +806,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
             first_owner = staff.authority_snapshot().by_current_session(identity)
             assert first_owner is not None
             running = False
+            # The role of the live unit names only Claude now. The conversation keeps its program.
             resumed = self.cli(*command, "--resume", identity, "--cwd", str(self.unit_tree(name)))
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
         self.assertEqual(len(attempts), 2)
@@ -767,7 +826,7 @@ class AddUnitAccountsTests(AddUnitTestCase):
         assert owner is not None
         self.assertEqual(owner.id, first_owner.id)
         self.assertEqual((owner.name, owner.home), (name, staff.SessionHome(codex)))
-        self.assertEqual((owner.kind, owner.unit_type), ("test_unit", staff.UnitDetails(unit_type)))
+        self.assertEqual((owner.kind, owner.unit_type), ("unit" if live else "test_unit", staff.UnitDetails(unit_type)))
         self.assertEqual(owner.ownership, staff.RecordedOwnership(1, "codex", "natedev"))
 
     def test_missing_claude_director_set_returns_resolver_error_before_change(self) -> None:
@@ -778,7 +837,8 @@ class AddUnitAccountsTests(AddUnitTestCase):
         self.assertEqual(result.returncode, 2, (result.stdout, result.stderr))
         self.assertEqual(result.stdout, "")
         self.assertEqual(result.stderr.strip().splitlines(), [
-            "add_unit: ERROR: production.director: no configured assigned model"])
+            "add_unit: ERROR: production.director: no configured assigned model. "
+            + "Run agents set-model units <model> <effort> to set the model."])
         self.assert_no_launch_change(document, head)
 
     def test_names_without_table_rows_keep_the_staff_name_across_productions(self) -> None:

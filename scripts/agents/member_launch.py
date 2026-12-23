@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -449,6 +449,21 @@ def staff_launch_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
         return saved_settings
 
 
+def profile_or_saved_launch(resolve: Callable[[], models_registry.ResolvedProfile], row: staff.StaffRow | None,
+                            family: models_registry.ProfileFamily, key: str, revision: str) -> models_registry.ResolvedProfile:
+    """Use the saved launch of the row when the role has no model for the program of its conversation."""
+    try:
+        return resolve()
+    except models_registry.MissingRoleModel:
+        if row is None or family == "assigned":
+            raise
+        settings = saved_launch_settings(row, family)
+        if isinstance(settings, NoSavedSettings):
+            raise
+        return models_registry.ResolvedProfile(models_registry.role_profile(family, settings.model, settings.effort),
+                                               key, settings.model, revision, settings)
+
+
 def saved_launch_settings(row: staff.StaffRow, family: Family) -> models_registry.LaunchSettings | NoSavedSettings:
     """Read the model and effort that the current conversation started with."""
     pane_record = cast(SavedLaunchReader, cast(object, import_module("scripts.agents.pane_record")))
@@ -498,11 +513,12 @@ def _configured_settings(row: staff.StaffRow, record: staff.StaffSnapshot,
     raise LaunchConfigurationRefused("the session has no configured role")
 
 
-def director_launch(role: DirectorRole, *, test_role: bool = False) -> ConfiguredLaunch:
-    """Read the role settings for a director before staff admission."""
+def director_launch(role: DirectorRole, *, test_role: bool = False,
+                    settings: models_registry.LaunchSettings | None = None) -> ConfiguredLaunch:
+    """Read the role settings for a director before staff admission. A caller can give the settings of the member."""
     try:
-        configuration = models_registry.current_launch_snapshot()
-        settings = director_launch_settings(role, configuration)
+        if settings is None:
+            settings = director_launch_settings(role, models_registry.current_launch_snapshot())
         tier = settings.service_tier
         if test_role:
             account = role_map.read_authoritative_role_map().test.account(settings.kind)

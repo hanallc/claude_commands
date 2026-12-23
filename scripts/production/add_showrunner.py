@@ -335,17 +335,11 @@ def launch(child: ProductionDocument, model: str, effort: str, resume: str | Non
                 "terminal": terminal,
             }) + "\n")
 
-        owner = child.owner if isinstance(child, Production) else retained_owner
-        if owner is None:
-            record = staff.initial_snapshot()
-            owner = record.by_doc(local_machine(), child.doc) or _recorded_showrunner(child.name, record)
-        if owner is not None:
-            test_role = development_roles.is_test_kind(owner.kind)
         return add_unit.launch_codex_director(child.name, child.name, child.name, cwd,
             opening_prompt(child.doc, "codex", bool(resume)), selected.home, settings,
             configuration.environment(retained_environment), configured, 90_000, publish,
             resume=session_id if opening_receipt is not None else resume or "",
-            remember_pending=remember_pending if test_role else None,
+            remember_pending=remember_pending,
             bind_recipient=bind_recipient, before_type=before_type, opening_receipt=opening_receipt)
     transcript = herdr.SessionTranscript(selected.dir, session_id)
     resuming = bool(resume) or (isinstance(identity, ShowrunnerLaunch)
@@ -401,12 +395,21 @@ def _recorded_showrunner(name: str, record: staff.StaffSnapshot) -> staff.StaffR
 
 
 def showrunner_profile(name: str, owner: staff.StaffRow | None, record: staff.StaffSnapshot,
-                       configuration: models_registry.LaunchModelConfiguration) -> models_registry.ResolvedProfile:
+                       configuration: models_registry.LaunchModelConfiguration, *,
+                       family: models_registry.ProfileFamily = "assigned",
+                       member: staff.StaffRow | None = None) -> models_registry.ResolvedProfile:
+    """Read the profile of a showrunner. `member` is the row of a resumed conversation."""
     owner = owner if owner is not None else _recorded_showrunner(name, record)
     if owner is None:
-        return models_registry.resolve_profile("showrunner", name, "", "", "", configuration)
-    return models_registry.resolve_owned_profile(
-        models_registry.resolve_profile_owner("showrunner", owner.id, record), configuration)
+        with add_unit.model_errors("showrunners"):
+            return member_launch.profile_or_saved_launch(
+                lambda: models_registry.resolve_profile("showrunner", name, "", "", "", configuration, requested_family=family),
+                member, family, "showrunner.model", configuration.revision)
+    profile_owner = models_registry.resolve_profile_owner("showrunner", owner.id, record)
+    with add_unit.model_errors("showrunners"):
+        return member_launch.profile_or_saved_launch(
+            lambda: models_registry.resolve_owned_profile(profile_owner, configuration, requested_family=family),
+            member, family, profile_owner.key, configuration.revision)
 
 
 def showrunner_appeared(production_name: str) -> bool:
@@ -485,7 +488,12 @@ def _main(argv: list[str], parent_source: Parent) -> int:
                           and development_roles.base_kind(parent.kind) == "showrunner"
                           else _recorded_showrunner(caller, record))
         test_role = role_owner is not None and development_roles.is_test_kind(role_owner.kind)
-        profile = showrunner_profile(child.name, owner, record, configuration)
+        member = record.by_current_session(resume) if resume else None
+        # A conversation and a pending Codex start keep their program. The role selects it for other starts.
+        requested: models_registry.ProfileFamily = (
+            models_registry.conversation_family(member) if member is not None
+            else "codex" if pending_codex_claim(child).exists() else "assigned")
+        profile = showrunner_profile(child.name, owner, record, configuration, family=requested, member=member)
         family = profile.settings.kind
         mode = (code_mode.start_mode("showrunner", configuration) if family == "claude" and resume is None
                 else NO_CODE_MODE)
@@ -557,7 +565,7 @@ def _main(argv: list[str], parent_source: Parent) -> int:
                         and herdr.Herdr(place.session).native_session(place.pane, family, 90) != identity.session_id):
                     raise Refusal(f"session {identity.session_id} does not own {child.name}'s tab")
         if (isinstance(place, pane_reader.NotInHerdr) and family == "codex"
-                and test_role and not cast(bool, args.check)):
+                and not cast(bool, args.check)):
             pending = recover_pending_codex(child, receipt_caller, resume or "", home, profile, where)
             if not isinstance(pending, pane_reader.NotInHerdr):
                 pane, started_at, terminal = pending
@@ -634,7 +642,7 @@ def _main(argv: list[str], parent_source: Parent) -> int:
         fields.update({"doc": str(child.doc), "config_dir": str(transcript.config_dir),
                        "showrunner_log": child.log_binding.path.as_posix()})
         completion_receipt.write_receipt(path, owner, fields)
-        if family == "codex" and test_role:
+        if family == "codex":
             pending_codex_claim(child).unlink(missing_ok=True)
         try:
             admitted = ensure_staff_showrunner(child, receipt_caller, runtime_id=native)

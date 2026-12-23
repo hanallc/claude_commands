@@ -640,7 +640,8 @@ The command refuses when it has no usable saved map.
 New units and showrunners retain account and model information in their herdr pane launch records.
 Group launch resolution accepts `--account` or `--config-dir` only when it agrees with the selected account.
 Promoting a unit uses the configured showrunners account.
-The watchdog resumes the conversation on its pane launch account.
+The watchdog resumes a Claude unit on the units group account.
+It resumes a Codex unit on its pinned account, or on the workers account when it has no pin.
 A record-driven unit recovery can use its source account when the selected destination cannot launch.
 The recovery records the fallback reason.
 
@@ -1030,12 +1031,12 @@ Stop and resume failures print one reason.
 Account preparation anomalies print one line and do not block the move.
 
 The watchdog reads current unit names, parents, sessions, and folders from staff.
-It checks process liveness before recovery.
+It checks the liveness of the unit's program, Claude or Codex, before recovery.
 Recovery starts after one observation pass.
 Unknown liveness prevents a second session copy.
 The watchdog saves the pending job before it starts a detached recovery service.
 The child reads the current staff session before it calls `stop_resume.resume`.
-It uses the pane launch record for the account.
+The child keeps the program of the unit, Claude or Codex, and uses the configured account for that program.
 A later pass reads the result and reports a failed resume.
 The watchdog keeps the result until a fresh observation confirms the session state.
 Live sessions receive nothing.

@@ -9,8 +9,8 @@ except FileNotFoundError:
 
 import argparse
 import json
-from collections.abc import Callable, Mapping
-from contextlib import ExitStack, chdir, nullcontext
+from collections.abc import Callable, Generator, Mapping
+from contextlib import ExitStack, chdir, contextmanager, nullcontext
 import os
 import shlex
 import subprocess
@@ -20,7 +20,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple, TypedDict, cast, override
+from typing import TYPE_CHECKING, Literal, NamedTuple, TypedDict, cast, override
 from uuid import uuid4
 
 from scripts.production import development_roles, production_log, staff, unit_lookup, staff_sources, unit_config, session_staff
@@ -562,6 +562,34 @@ def worktree_on_branch(request: UnitLaunch) -> bool:
     return True
 
 
+def _first_error_line(error: Exception) -> str:
+    return str(error).partition("\n")[0].removeprefix("ERROR: ")
+
+
+@contextmanager
+def model_errors(role: Literal["units", "showrunners"]) -> Generator[None]:
+    """Name the command that sets the role model when the role has no usable model."""
+    try:
+        yield
+    except models_registry.ProfileChangePending:
+        raise
+    except ValueError as error:
+        raise Refusal(f"ERROR: {_first_error_line(error)}. "
+                      + f"Run agents set-model {role} <model> <effort> to set the model.") from error
+
+
+def _claude_unit_settings(request: UnitLaunchConfiguration,
+                          configuration: models_registry.LaunchModelConfiguration) -> models_registry.LaunchSettings:
+    """Read the model of a Claude unit. Its role can name Codex."""
+    record = staff.initial_snapshot()
+    member = _unit_member(request.production, request.unit_id, record,
+                          request.session.session_id if isinstance(request.session, ResumedSession) else "")
+    if member is not None and development_roles.base_kind(member.kind) == "unit":
+        return member_launch.staff_launch_settings(member, record, configuration, resume_family="claude")
+    owner = unit_profile_owner(request.production, request.unit_id, record, "program")
+    return models_registry.resolve_owned_profile(owner, configuration, requested_family="claude").settings
+
+
 def director_agent(request: UnitLaunchConfiguration, *,
                    intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent =
                    member_launch.NO_UNIT_LAUNCH_INTENT) -> DirectorAgent:
@@ -569,14 +597,11 @@ def director_agent(request: UnitLaunchConfiguration, *,
     if isinstance(intent, member_launch.UnitLaunchIntent):
         return verify_unit_profile(request, intent, check_capacity=True)
     try:
-        with chdir(request.production.checkout):
+        with chdir(request.production.checkout), model_errors("units"):
             configuration = models_registry.current_launch_snapshot()
-            settings = models_registry.launch_settings("production", "director", configuration=configuration)
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-        first_line = str(error).partition("\n")[0]
-        raise Refusal("ERROR: " + first_line.removeprefix("ERROR: ")) from error
-    if settings.kind != "claude":
-        raise Refusal(f"unit directors launch only on claude; production.director resolves to {settings.kind} ({settings.model})")
+            settings = _claude_unit_settings(request, configuration)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refusal(f"ERROR: {_first_error_line(error)}") from error
     return DirectorAgent(settings.model, Effort(settings.effort), configuration)
 
 
@@ -663,24 +688,73 @@ def pilot_intent_text(intent: member_launch.UnitLaunchIntent, publication: Saved
     return json.dumps(fields, sort_keys=True) + "\n"
 
 
-def unit_profile_owner(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
+def unit_profile_owner(production: Production, unit: str, record: staff.StaffSnapshot,
                        intent_id: str) -> models_registry.EnrolledProfileOwner | models_registry.ProspectiveUnitOwner:
-    parent_id = request.production.owner.id
-    kind = _unit_admission_kind(request.production, request.unit_id, record)
+    parent_id = production.owner.id
+    kind = _unit_admission_kind(production, unit, record)
     member = next((row for row in staff.active(record, kind)
-                   if row.name == request.unit_id and row.parent == staff.ReportsTo(parent_id)), None)
+                   if row.name == unit and row.parent == staff.ReportsTo(parent_id)), None)
     if member is not None:
         owner = models_registry.resolve_profile_owner("unit", member.id, record)
         if isinstance(owner, models_registry.EnrolledProfileOwner):
             return owner
-    return models_registry.prospective_unit_owner(request.unit_id, parent_id, intent_id, record)
+    return models_registry.prospective_unit_owner(unit, parent_id, intent_id, record)
+
+
+def _unit_member(production: Production, unit: str, record: staff.StaffSnapshot, native: str) -> staff.StaffRow | None:
+    """Find the staff row of a resumed conversation or of an enrolled unit."""
+    if native:
+        return record.by_current_session(native)
+    owner = unit_profile_owner(production, unit, record, "program")
+    return record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
+
+
+def live_codex_start(production: Production, unit: str, record: staff.StaffSnapshot, native: str) -> bool:
+    """Tell whether this start of a live unit uses Codex. The role selects the program only for a new unit."""
+    member = _unit_member(production, unit, record, native)
+    if member is not None and models_registry.conversation_family(member) == "codex":
+        return True
+    # An earlier attempt can still run. Continue it when the role has another program now.
+    opening = read_opening(opening_record(production, unit, unit_kind=_unit_admission_kind(production, unit, record, native)))
+    codex_opening = "terminal" in opening or "launch_marker" in opening
+    if native:
+        return codex_opening and native in (opening.get("session_id"), opening.get("resume"))
+    intent = member_launch.read_unit_launch_intent(unit_intent_path(production, unit))
+    if codex_opening or (isinstance(intent, member_launch.UnitLaunchIntent) and intent.account.tool == "codex"):
+        return True
+    if opening or member is not None:
+        return False
+    owner = unit_profile_owner(production, unit, record, "program")
+    try:
+        with model_errors("units"):
+            return models_registry.resolve_owned_profile(owner, models_registry.current_launch_snapshot()).settings.kind == "codex"
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise Refusal(f"ERROR: {_first_error_line(error)}") from error
+
+
+def enrolled_unit_profile(owner: models_registry.EnrolledProfileOwner, record: staff.StaffSnapshot,
+                          snapshot: models_registry.RegistryEditBase, family: models_registry.ProfileFamily,
+                          intent: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
+                          ) -> models_registry.ResolvedProfile:
+    """Keep the settings of the pending start or the saved launch when the role has no model for the program."""
+    def resolve() -> models_registry.ResolvedProfile:
+        try:
+            return models_registry.resolve_owned_profile(owner, snapshot, requested_family=family)
+        except models_registry.MissingRoleModel:
+            if isinstance(intent, member_launch.UnitLaunchIntent) and intent.account.tool == family:
+                return intent.profile
+            raise
+
+    return member_launch.profile_or_saved_launch(
+        resolve, record.by_id(staff.StaffId(owner.staff_id)), family, owner.key, snapshot.revision)
 
 
 def prepare_unit_profile(request: UnitLaunchConfiguration, record: staff.StaffSnapshot,
                          snapshot: models_registry.RegistryEditBase | None, intent_id: str,
                          candidate: str, prior: member_launch.UnitLaunchIntent | member_launch.NoUnitLaunchIntent,
-                         pilot: PilotLaunch | NoPilotLaunch) -> UnitProfilePreparation:
-    owner = unit_profile_owner(request, record, intent_id)
+                         pilot: PilotLaunch | NoPilotLaunch, *,
+                         family: models_registry.ProfileFamily = "assigned") -> UnitProfilePreparation:
+    owner = unit_profile_owner(request.production, request.unit_id, record, intent_id)
     if not isinstance(pilot, NoPilotLaunch):
         if (not isinstance(request.session, NewSession)
                 or not (development_roles.is_test_kind(_unit_admission_kind(request.production, request.unit_id, record))
@@ -699,10 +773,12 @@ def prepare_unit_profile(request: UnitLaunchConfiguration, record: staff.StaffSn
         change = models_registry.prepare_pilot_profile_edit(owner, snapshot, triple)
         return UnitProfilePreparation(owner, change.result, change)
     assert snapshot is not None
-    if isinstance(owner, models_registry.ProspectiveUnitOwner):
-        rekey = models_registry.prepare_unit_rekey(owner, snapshot)
-        return UnitProfilePreparation(owner, rekey.result, rekey)
-    return UnitProfilePreparation(owner, models_registry.resolve_owned_profile(owner, snapshot), NoUnitProfileEdit())
+    with model_errors("units"):
+        if isinstance(owner, models_registry.ProspectiveUnitOwner):
+            rekey = models_registry.prepare_unit_rekey(owner, snapshot, requested_family=family)
+            return UnitProfilePreparation(owner, rekey.result, rekey)
+        profile = enrolled_unit_profile(owner, record, snapshot, family, prior)
+    return UnitProfilePreparation(owner, profile, NoUnitProfileEdit())
 
 
 def _located_pilot_intent(parent: staff.StaffId, unit: str) -> Path | None:
@@ -1102,7 +1178,7 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
     record = staff.authority_snapshot()
     if not isinstance(pilot, NoPilotLaunch) and record.completeness is staff.StaffCompleteness.INCOMPLETE:
         raise Refusal(f"{request.unit_id}: the staff authority is unverified")
-    owner = unit_profile_owner(request, record, intent.intent_id)
+    owner = unit_profile_owner(request.production, request.unit_id, record, intent.intent_id)
     if owner.enrollment_revision != intent.enrollment_revision:
         if not (isinstance(owner, models_registry.EnrolledProfileOwner)
                 and (row := record.by_id(staff.StaffId(owner.staff_id))) is not None
@@ -1117,7 +1193,11 @@ def verify_unit_profile(request: UnitLaunchConfiguration, intent: member_launch.
         if (not isinstance(pilot, ConfirmedPilotPublication)
                 or installed_pilot_commit(snapshot.path, intent) != pilot.receipt):
             raise Refusal(f"{request.unit_id}: profile publication is pending on this host")
-    profile = models_registry.resolve_owned_profile(owner, snapshot)
+    test_unit = development_roles.is_test_kind(_unit_admission_kind(request.production, request.unit_id, record))
+    family: models_registry.ProfileFamily = "assigned" if test_unit else intent.account.tool
+    profile = (enrolled_unit_profile(owner, record, snapshot, family, intent)
+               if isinstance(owner, models_registry.EnrolledProfileOwner)
+               else models_registry.resolve_owned_profile(owner, snapshot, requested_family=family))
     if (profile.key, profile.triple, profile.settings, profile.expanded_model) != (
             intent.profile.key, intent.profile.triple, intent.profile.settings, intent.profile.expanded_model):
         raise Refusal(f"{request.unit_id}: the published profile differs from the launch intent")
@@ -1894,10 +1974,10 @@ def launch_session(
         if owner is None and isinstance(request.session, ResumedSession) and not test_role:
             owner = record.by_current_session(request.session.session_id)
     configured = (intent.launch() if isinstance(intent, member_launch.UnitLaunchIntent) else
-                  member_launch.configured_launch(
-                      owner.id, resume_family="claude" if isinstance(request.session, ResumedSession) else "assigned")
+                  member_launch.configured_launch(owner.id, resume_family="claude")
                   if owner is not None and development_roles.base_kind(owner.kind) == "unit"
-                  else member_launch.director_launch("unit", test_role=test_role))
+                  else member_launch.director_launch("unit", test_role=test_role, settings=_claude_unit_settings(
+                      request, models_registry.current_launch_snapshot())))
     if model and model != configured.model:
         print(f"{request.identity.unit}: configured {configured.account.label}, {configured.model}, {configured.effort}. "
               + "Use /set_model, then restart to change the model or effort.", file=sys.stderr)
@@ -1907,7 +1987,7 @@ def launch_session(
         arguments.extend(["--resume", session_id])
     else:
         session_id = ""
-    window_owner = unit_profile_owner(request, staff.initial_snapshot(), "compact-window")
+    window_owner = unit_profile_owner(request.production, request.unit_id, staff.initial_snapshot(), "compact-window")
     arguments.extend(models_registry.compact_window_arguments(
         "unit", configuration=configuration, unit_window=autocompact_window, profile_owner=window_owner))
     saved_name = request.identity.session
@@ -2034,8 +2114,6 @@ def require_stopped_codex_unit(unit: str, enrolled: staff.StaffRow) -> None:
     detail = f"{unit}: the enrolled Codex conversation still runs as {identity}."
     if len(observed.pids) > 1:
         raise EnrolledCodexConversationRunning(f"{detail} More than one process hosts this conversation.")
-    if enrolled.kind != "test_unit":
-        raise EnrolledCodexConversationRunning(detail)
     if not observed.pids:
         raise EnrolledCodexConversationRunning(
             f"{unit}: the Codex account daemon still holds conversation {identity}. "
@@ -2174,7 +2252,7 @@ def recover_codex_unit(request: UnitLaunch, intent: member_launch.UnitLaunchInte
     pending = request.opening
     fields = read_opening(pending)
     record = staff.authority_snapshot()
-    owner = unit_profile_owner(request, record, intent.intent_id)
+    owner = unit_profile_owner(request.production, request.unit_id, record, intent.intent_id)
     enrolled = record.by_id(staff.StaffId(owner.staff_id)) if isinstance(owner, models_registry.EnrolledProfileOwner) else None
     identity = fields.get("session_id", "")
     if (enrolled is not None and not fields.get("pane")
@@ -2957,11 +3035,6 @@ def _retry_without_profile(argv: list[str]) -> str:
     return shlex.join(retry)
 
 
-def _retry_drop_intent(production: str) -> str:
-    return shlex.join([str(SCRIPTS / "lib/py"), str(Path(__file__).resolve()),
-                       "--production", production, "TEST_UNIT", "--drop-launch-intent"])
-
-
 def _retry_command(script: Path, argv: list[str]) -> str:
     return shlex.join([str(SCRIPTS / "lib/py"), str(script.resolve()), *argv])
 
@@ -3004,7 +3077,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
     _ = parser.add_argument("--account", default="")
     _ = parser.add_argument("--profile", default="", metavar="FAMILY:MODEL:EFFORT")
     _ = parser.add_argument("--drop-launch-intent", action="store_true",
-                            help="clear a failed test unit launch intent and exit")
+                            help="clear a failed unit launch intent and exit")
     _ = parser.add_argument("--source-fallback", action="store_true", help=argparse.SUPPRESS)
     _ = parser.add_argument("--model", default="")
     _ = parser.add_argument("--autocompact", default="", help="auto or 100k-1M; kept for every relaunch of --resume; a listed unit only records it")
@@ -3030,31 +3103,20 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
         test_role = development_roles.is_test_kind(_unit_admission_kind(production, unit, initial, native))
         candidate = cast(str, args.profile)
         drop_intent = cast(bool, args.drop_launch_intent)
-        if not test_role and (candidate or drop_intent):
+        if not test_role and candidate:
             live_parent = not development_roles.is_test_kind(production.owner.kind)
             reason = (f"The production {production.owner.name} is live." if live_parent
                       else f"The staff record classifies {unit} as a live unit.")
-            if drop_intent:
-                target = "TEST_PRODUCTION" if live_parent else cast(str, args.production)
-                retry = _retry_drop_intent(target)
-                names = ("a test production and unit for TEST_PRODUCTION and TEST_UNIT"
-                         if live_parent else "a test unit name for TEST_UNIT")
-                raise Refusal(f"{reason} Substitute {names} and run {retry}.")
             raise Refusal(f"{reason} Run {_retry_without_profile(argv)}.")
         if candidate and (cast(str | None, args.resume) is not None or cast(str | None, args.attach) is not None):
             raise Refusal("--profile requires a new unit")
-        claim = sha256(unit.encode()).hexdigest() if test_role or casting else ""
+        claim = sha256(unit.encode()).hexdigest()
         if drop_intent:
             try:
                 _ = unit_names.name(unit)
             except unit_names.BadName as error:
                 raise Refusal(str(error)) from error
             with staff.slot_operation(claim, unit):
-                locked_record = staff.authority_snapshot()
-                if not development_roles.is_test_kind(_unit_admission_kind(production, unit, locked_record, native)):
-                    retry = _retry_drop_intent(cast(str, args.production))
-                    raise Refusal(f"The staff record classifies {unit} as a live unit. "
-                                  + f"Substitute a test unit name for TEST_UNIT and run {retry}.")
                 path = unit_intent_path(production, unit)
                 if isinstance(read_pilot_approval(path), ConfirmedPilotPublication):
                     raise Refusal(f"{unit}: cannot drop a launch intent with a confirmed pilot publication")
@@ -3062,6 +3124,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
             print(f"{unit}: launch intent cleared")
             return 0
         snapshot = None
+        codex_start = False
         if test_role:
             pilot_retry = not isinstance(read_pilot_approval(unit_intent_path(production, unit)), NoPilotLaunch)
             if not pilot_retry:
@@ -3069,7 +3132,10 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
             request = launch_request(args, record=initial, allow_namesakes=pilot_retry, profile_snapshot=snapshot)
         else:
             request = launch_request(args, record=initial)
-        named_launch = request.allow_namesakes or casting
+            codex_start = not casting and live_codex_start(production, unit, initial, native)
+        # These starts save their profile in an intent and hold the claim of the unit name.
+        saves_intent = casting or codex_start
+        named_launch = request.allow_namesakes or saves_intent
         session = request.session
         names = admission_names(request, initial, preflight=True)
         with (nullcontext() if preview else build_folders.hold_publication_names(names, wait=True),
@@ -3092,7 +3158,7 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
             if named_launch and not preview:
                 _clear_retired_pilot_intent(request.production, request.unit_id, identity_record)
             request = replace(launch_request(args, record=identity_record, allow_namesakes=named_launch), source=source_cast)
-            named_launch = request.allow_namesakes or casting
+            named_launch = request.allow_namesakes or saves_intent
             explicit_autocompact = cast(str, args.autocompact)
             if (explicit_autocompact and isinstance(request.session, ResumedSession)
                     and isinstance(request.session.handoff, ResumeStoppedSession)
@@ -3141,7 +3207,8 @@ def _main(argv: list[str], source_cast: LaunchSource = ORDINARY_LAUNCH) -> int:
                 change = source_cast.model_row(key)
                 cast_edit = models_registry.prepare_cast_profile(models_registry.LaunchModelConfiguration(*snapshot), change)
                 snapshot = models_registry.ReadOnlyProfileSnapshot(*models_registry.proposed_profile_configuration(cast_edit))
-            preparation = (prepare_unit_profile(request, identity_record, snapshot, intent_id, candidate, prior_intent, pilot)
+            preparation = (prepare_unit_profile(request, identity_record, snapshot, intent_id, candidate, prior_intent, pilot,
+                                                family="codex" if codex_start else "assigned")
                            if named_launch else None)
             director = None
             if preparation is not None:

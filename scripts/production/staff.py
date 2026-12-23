@@ -744,7 +744,8 @@ class LegacyOwnership:
     """The member uses its existing route."""
 
 
-# These live rows hold a recorded owner only during a profile switch.
+# These live rows hold a recorded owner after a start on Codex and during a profile switch.
+# A switch ends with LegacyOwnership. After it, `member_family` reads the program from the account home.
 LIVE_SWITCH_KINDS: tuple[Kind, ...] = ("producer", "showrunner", "unit")
 
 
@@ -5074,6 +5075,9 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
             return row
         if owner.fenced:
             raise StaffRefused(f"{row.id}: owner transfer is fenced")
+        if isinstance(start, NativeOwnerStart) and _records_start_owner(row.kind, start.family):
+            return replace(row, current_session=native_session,
+                           ownership=RecordedOwnership(owner.generation + 1, start.family, start.host))
         # The recorded proof names the previous session only.
         return replace(row, current_session=native_session, ownership=LegacyOwnership())
     if (native_session == row.current_session and (not isinstance(start, NativeOwnerStart)
@@ -5092,18 +5096,23 @@ def _changed_native_session(row: StaffRow, native_session: StaffId,
     return _with_owner_receipt(changed, start.family, start.host, start.started_at) if base_kind(row.kind) == "producer" else changed
 
 
+def _records_start_owner(kind: Kind, family: NativeFamily) -> bool:
+    """Tell whether a start records its owner. A live row keeps no owner for a Claude start."""
+    return is_test_kind(kind) or (kind in LIVE_SWITCH_KINDS and family == "codex")
+
+
 def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFamily, host: str, *,
                   started_at: datetime, unit_process: UnitProcess | None = None) -> StaffRow:
     """Publish the proved native owner only if the expected version still holds."""
-    if not is_test_kind(expected.kind):
+    if not _records_start_owner(expected.kind, family):
         return expected
     _ = native_id(native_session)
     if not host or host != host.strip() or started_at.utcoffset() is None:
         raise StaffRefused(f"{expected.id}: incomplete native owner proof")
     before_replace = None
     if unit_process is not None:
-        if expected.kind != "test_unit" or family != "codex" or not isinstance(expected.worktree, PresentWorktree):
-            raise StaffRefused("unit process proof requires a Codex test unit with a present worktree")
+        if base_kind(expected.kind) != "unit" or family != "codex" or not isinstance(expected.worktree, PresentWorktree):
+            raise StaffRefused("unit process proof requires a Codex unit with a present worktree")
         if not same_worktree_host(host, expected.worktree.machine):
             raise StaffRefused("the Codex owner host differs from the worktree host")
     if not is_owner():
@@ -5117,7 +5126,7 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
             _check_unit_owner(row, expected)
             if row.worktree != expected.worktree:
                 raise StaffRefused(f"{row.id}: worktree changed")
-        elif not is_test_kind(row.kind):
+        elif not _records_start_owner(row.kind, family):
             return row
         else:
             _check_owner_version(row, expected)
@@ -5141,7 +5150,7 @@ def publish_owner(expected: StaffRow, native_session: StaffId, family: NativeFam
                               exited=Active())
         if base_kind(row.kind) == "producer":
             changed = _with_owner_receipt(changed, family, host, started_at)
-        elif unit_process is not None:
+        elif unit_process is not None and is_test_kind(row.kind):
             receipt = OwnerReceipt(row.id, native_session, family, host, started_at, unit_process)
             if receipt not in row.owner_receipts:
                 changed = replace(changed, owner_receipts=(*row.owner_receipts, receipt))

@@ -870,6 +870,43 @@ class StaffKindTests(StaffTestCase):
                         _ = staff.set_worktree(unit.id, location, expected=unit.worktree, unit_process=process)
                 self.assertEqual(staff.local_snapshot().by_id(unit.id), replace(unit, current_session=replacement))
 
+    def test_a_live_codex_start_records_its_owner_and_can_switch_program(self) -> None:
+        from scripts.lib import models_registry
+
+        machine, started = remote.local_machine(), datetime.now(timezone.utc)
+        runner = fixture_member("showrunner", name="live-runner")
+        worktree = staff.PresentWorktree(machine, self.root / "live-unit")
+        members = (fixture_member("producer", name="live-producer"), runner,
+                   fixture_member("unit", name="live-unit", parent=runner.id, worktree=worktree))
+        for member in members:
+            with self.subTest(kind=member.kind):
+                before = self.staff_file.read_bytes()
+                self.assertEqual(staff.publish_owner(member, member.current_session, "claude", machine, started_at=started), member)
+                self.assertEqual(self.staff_file.read_bytes(), before)
+
+                process = staff.UnitProcess(199101, 123, local_probe=lambda: True) if member.kind == "unit" else None
+                saved = staff.publish_owner(member, member.current_session, "codex", machine,
+                                            started_at=started, unit_process=process)
+                self.assertEqual(saved, replace(member, ownership=staff.RecordedOwnership(1, "codex", machine)))
+                self.assertEqual(staff.publish_owner(saved, saved.current_session, "codex", machine,
+                                                     started_at=started, unit_process=process), saved)
+                self.assertEqual(models_registry.member_family(saved), "codex")
+                self.assertEqual(staff.resolve_owner(staff.local_snapshot(), saved.id), staff.LegacyOwner(saved))
+
+                replacement = staff.native_id(fixture_runtime_id(f"{member.name}-codex"))
+                changed = staff.update_current_session(saved.current_session, replacement, expected_owner=saved,
+                                                       owner_start=staff.NativeOwnerStart("codex", machine, started))
+                self.assertEqual(changed.ownership, staff.RecordedOwnership(2, "codex", machine))
+                saved = changed
+
+                fenced = staff.fence_switch_owner(staff.record_switch_source(saved, "codex", machine, started_at=started))
+                session = staff.native_id(fixture_runtime_id(f"{member.name}-claude"))
+                switched = staff.publish_switch_owner(fenced, session, staff.NativeOwnerStart("claude", machine, started),
+                                                      home=staff.SessionHome(self.root / ".claude2"))
+                ended = staff.end_live_switch(switched)
+                self.assertEqual((ended.current_session, ended.ownership), (session, staff.LegacyOwnership()))
+                self.assertEqual(models_registry.member_family(ended), "claude")
+
     def test_unit_owner_publication_rechecks_after_admission(self) -> None:
         runner = fixture_member("test_showrunner", name="pending-process-owner")
         machine = remote.local_machine()

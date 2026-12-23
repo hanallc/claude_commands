@@ -144,6 +144,44 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         self.assertEqual(add_showrunner.opening_prompt(doc, "codex", False), f"$showrunner-produce {doc}")
         self.assertEqual(add_showrunner.opening_prompt(doc, "codex", True), f"$showrunner-produce {doc} resume")
 
+    def test_a_role_without_a_usable_model_names_the_command_that_sets_it(self) -> None:
+        registry = write_registry(self.root / "showrunner-models.conf", {"roles": {"showrunner": "codex:gpt-test"}})
+        self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
+        refused = self.run_command("modelless")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("Run agents set-model showrunners <model> <effort> to set the model.", refused.stderr)
+        self.assertIsNone(staff.by_path("modelless"))
+
+    def test_a_resumed_conversation_keeps_its_program_when_the_role_names_the_other(self) -> None:
+        home = Path(self.env["HOME"])
+        codex = home / ".codex2"
+        codex.mkdir()
+        write_codex_auth(codex, "showrunner@example.invalid")
+        _ = (Path(self.env["AGENT_NOTES_DIR"]) / "codex2.md").write_text(
+            "---\nlogin: showrunner@example.invalid\nsessions: 1\n---\n")
+        workers = worker_names.migrated_accounts_state(home).file
+        workers.parent.mkdir(parents=True, exist_ok=True)
+        _ = workers.write_text('{"workers":"codex2"}')
+        cases: tuple[tuple[staff.NativeFamily, str, Path], ...] = (
+            ("claude", "codex:gpt-test:high", home / ".claude2"), ("codex", "claude:opus:high", codex))
+        for family, role, account in cases:
+            with self.subTest(family=family):
+                name = f"resumed-{family}"
+                row = fixture_member("showrunner", name=name, doc=staff.LiveDoc("natedev", self.doc(name)))
+                _ = staff.publish_owner(row, row.current_session, family, "natedev", started_at=datetime.now(timezone.utc))
+                registry = write_registry(self.root / f"{name}.conf", {"roles": {"showrunner": role}})
+                self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
+                saved = models_registry.LaunchSettings(family, "saved-model", "low", "")
+                with (patch.object(member_launch, "saved_launch_settings", return_value=saved),
+                      patch.object(herdr, "read_conversation", return_value=herdr.StoppedConversation()),
+                      patch.object(add_showrunner, "launch", side_effect=OSError("fixture launch")) as launch):
+                    result = self.run_command(name, "--resume", row.current_session, "--cwd", str(self.root))
+                self.assertIn("fixture launch", result.stderr)
+                selected = cast(accounts.NamedAccount | accounts.CodexWorkersAccount, launch.call_args.args[5])
+                self.assertEqual(selected.home if isinstance(selected, accounts.CodexWorkersAccount) else selected.dir, account)
+                profile = cast(models_registry.ResolvedProfile, launch.call_args.kwargs["profile"])
+                self.assertEqual(profile.settings, saved)
+
     def test_a_named_codex_child_uses_its_native_home_and_profile(self) -> None:
         from scripts.production.staff_test_support import use_test_tree
 
