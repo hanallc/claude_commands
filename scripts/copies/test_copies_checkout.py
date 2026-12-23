@@ -1392,8 +1392,9 @@ class StandingTests(StandingCopyFixture):
                 mirror = copies.local_clone_registration(tree, self.owner_id)
                 self.assertEqual(mirror.repository.name, name)
                 self.assertIn(mirror, copies.owned_remote_mirrors(self.owner_id, copies.SelectedRepository(name)))
-                removed = self.cli("mirror-remove", "--host", "localhost", "--path", mirror.path,
-                                   "--owner", mirror.owner, "--repository", name, "--session", mirror.session)
+                with mock.patch.object(floor_claims, "claim_reader_reply", return_value={"repositories": [], "mirrors": []}):
+                    removed = self.cli("mirror-remove", "--host", "localhost", "--path", mirror.path,
+                                       "--owner", mirror.owner, "--repository", name, "--session", mirror.session)
                 self.assertEqual(removed.returncode, 0, removed.stderr)
                 self.assertFalse(tree.exists())
                 copies.unregister_remote(mirror.host, mirror.path)

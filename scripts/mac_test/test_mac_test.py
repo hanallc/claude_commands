@@ -3725,7 +3725,8 @@ fi
             self.assertEqual(floor_claims.serve(), 0)
         self.assertEqual(cast(object, json.loads(output.getvalue())), {
             "repositories": ["hana"], "mirrors": [],
-            "holders": {"hana": {"session": "holder-session", "what": "alpha tests"}}})
+            "holders": {"hana": {"session": "holder-session", "what": "alpha tests"}},
+            "worktrees": [{"path": str(self.root), "session": "holder-session", "what": "alpha tests"}] * 2})
         self.assertEqual(claim_state.read_claims(self.paths), (claim,))
         self.assertEqual(claim_state.read_lost_mac_fences(self.paths), (saved,))
         with (mock.patch.object(process_identity, "process_start", return_value=process_identity.Gone()),
@@ -3793,7 +3794,9 @@ fi
             return cast(object, json.loads(output.getvalue()))
 
         self.assertEqual(reply(), {"repositories": ["hana"], "mirrors": [],
-                                   "holders": {"hana": {"session": "holder-session", "what": "alpha tests"}}})
+                                   "holders": {"hana": {"session": "holder-session", "what": "alpha tests"}},
+                                   "worktrees": [{"path": str(self.root), "session": "holder-session",
+                                                  "what": "alpha tests"}]})
         observed = (f"dispatch_mac_id={self.machine_id}\n"
                     + f"dispatch_start_settled={claim_state.pending_start_key(identity)}\nleftovers=0\nrc=0\n")
         with (mock.patch.object(offload, "mac_cleanup_lease"),
