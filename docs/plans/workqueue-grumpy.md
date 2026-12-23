@@ -115,106 +115,50 @@ The table "Receipts for held saves" in `docs/as-built/review-links.md` names the
 
 **Gotchas:** A tag, a setting, a top priority and a work item conversion have only the present value as proof, so a later request can remove it. The live handlers refuse some repeats, for example a second work item conversion. Review and Studio saves use an attempt ID that can differ from the ID of the held request.
 
-### Phase 4 — The server stores the words first  · status: todo
+### Phase 4 — The server stores the words first  · status: done
 
-**Depends on:** Phase 3
+#### As-built
 
-#### Work Order
+The server writes each save to the disk before it checks the text or the item. `Holds` in `send_hold.py` is the one store, in the folder `.review-link-holds`. A request file stays until the record shows the action. After a restart, `recover()` asks `save_receipts.check` for each request, then gives the saved result, completes the missing step, or applies the action one time.
 
-**Goal:** The server answers "saved" after the request is on the disk, and a server stop loses no request.
+Requests for the same item or the same shared value apply in the order of their due times. Shared values are the queue order of an owner, the top priority of a producer and one setting. A List stop holds only the List requests. The same request ID with other words makes a second request with a derived ID. A result stays until the page confirms it, or for `save.result_keep_days` (30) without a confirmation. Go, No, a save with no Undo time, the Kill of the Builds page and the change browser use the same store.
 
-**Spec:** Rules 1, 2, 4 and 10 of the save design, verbatim:
-
-> 1. **The server stores first.** A save writes the request id, the item, the action and the words to disk before any check of the text or the item. The server answers "saved" only after the file and its folder are synced to the disk. This stops ways 1, 2, 9 and 10.
-> 2. **The action follows.** The server applies each stored request in order, once for each request id. A List stop delays only this part.
-> 4. **A restart loses nothing.** The request file stays until the action is recorded as done. After a restart, the server checks the request id in the record, then completes the action. This stops way 4.
-> 10. **Each case leaves a record.** The server records each stored request, its result and each time that rule 3 applied. The page reports each delay after it connects again.
-
-1. The store is `send_hold.Holds` with the folder `.review-link-holds` (agreed with code-off, Dec 22). Do not make a second store.
-2. `hold_post` (`serve.py:6095`) stores the request before `validate_list`, the scheduled item check and each other check of the text or the item. The address check, the page token check and the size limit stay before the store. A stale token from another server start does not occur (`38bfb5d2af`).
-3. `_send` (`send_hold.py`) writes `REPLAY_GUARD_RESPONSE` over the request before the replay today. Replace this. Write a new state `applying` that keeps the path, headers, body, request id and due time. Write the result only after the action is recorded.
-4. `recover()` reads each `applying` file, asks `save_receipts` (Phase 3), and then gives the saved result, completes the missing part, or applies the action. The missing part includes the owner message of steps 19 and 20 of sdlc. It is sent one time. `recover()` makes one attempt for every `applying` file before the server applies any other request of the same group (List paths, or `OTHER_POST_PATHS`): some receipts are the present value, and a later request must not run before the repeat. A request that still fails holds only its own item, and a List stop does not hold the paths outside the List. `MAY_HAVE_LEFT` and `HoldReplayInterrupted` have no use after this. Remove them. A file of the old guard form can exist at the first start: read it as today.
-5. Order: requests apply in the order of their due times for each item and for each shared value. The shared values are the queue order of an owner, the top priority of a producer, and one setting. An interrupted request completes before a later request changes the same value. Other requests continue. `_drain_list` keeps its order after a List stop. A path in `OTHER_POST_PATHS` takes no List admission.
-6. The same request id with other words: keep the first request and store the other words as a second request with a derived id. The second request has its own action ID too, because the receipt uses the action ID. This applies to a List form, a Review attempt and a New item draft. A repeat of each request finds its own result.
-7. A result stays until the page confirms that it has it. A result that no page confirms stays for `save.result_keep_days` (new key in `config/review_links.conf`, value 30). It replaces `RESULT_KEEP_SECONDS`. A read of a result does not confirm it. A repeated confirmation changes nothing.
-8. A request during a server restart (`HoldsStopped`) is stored, and the new process applies it. The answer "The console is restarting. Send again." is not used.
-9. Write one line for each request to a record file in the server store folder: time with zone, request id, item, action, state (stored, applied, kept by rule 3, undone), and delay in seconds. Do not write the words or the page token.
-10. A failed write of the request file gives status 503 with the code `console_down`. Phase 9 uses this code.
-11. Three commands save an item and then send its owner messages, so a stop between the two loses the messages. The facts are gaps B, C and D of `/home/natepiano/rust/hanadocs/showrunners/workqueue/lost-owner-messages.md`. Gap A belongs to sneezy.
-    - B: `the_list.py add` loses "You are the producer of item N", the producer name to the item owner, and "Start L<n>". The message "Start L<n>" comes with step 20 of sdlc (`17e9ce2c35`), which is not on main on Dec 22. Include it when step 20 is on main.
-    - C: `the_list.py update` with a new producer loses the first two messages of B. A repeat finds no change and sends nothing.
-    - D: `new_item.py` loses the assignment messages of a Scheduled item (`_save_scheduled`). The page form is safe.
-12. For each of the three, use the pattern of `deliver_start_notice`: save each message as `PageFeedback` in the same write as the item, send it with its request as the key, then mark it sent. `list_page.recover_pending` sends each unsent message again at the server start. Keep the words, the recipients and the urgent mark of today. Add only new values of `PageFeedback.action`, and no record field. Show no entry for these messages to nate that he does not see today.
-13. A save with no Undo time goes into the store too, and Go and No also. The server applies it at once and gives the page the response of today. The form, the headers and the query stay as they are.
-14. The Kill of the Builds page (`build_kill_hold`) and the change browser also use the holds. `save_receipts.check` gives an answer for both. A Kill that is done is not done again. The rights and the Undo stay as they are.
+`the_list.py add`, `the_list.py update` and a Scheduled item of `new_item.py` save their owner messages as `PageFeedback` in the same write as the item. `list_page.recover_pending` sends each unsent message at the server start.
 
 **Files:**
-- `scripts/production/the_list.py`, `scripts/production/list_records.py`, `scripts/review_links/new_item.py` — the saved messages of `add`, `update` and a Scheduled item
-- `scripts/review_links/list_page.py` — `recover_pending` sends them again
-- `scripts/production/test_assignment_messages.py` — new: tests of gaps B, C and D
-- `scripts/review_links/send_hold.py` — states, store, recovery, result time, and the receipt types `Done`, `NotDone`, `Partly`
-- `scripts/review_links/save_receipts.py` — uses the receipt types of `send_hold.py`
-- `scripts/review_links/save_log.py` — new: the record of each request
-- `scripts/review_links/serve.py` — `hold_post`, `save_for_list_release`, `hold_admission_refusal`, `hold_result`, `held_response`, start recovery
-- `config/review_links.conf`, `scripts/review_links/test_review_links_conf.py` — the new key
-- `scripts/review_links/images.py`, `review_page.py`, `test_images.py`, `test_serve_studio.py`, `review_links_test_support.py` — remove the uses of `MAY_HAVE_LEFT` and the old guard names
-- `scripts/review_links/test_send_hold.py`, `scripts/review_links/test_serve_actions.py` — tests
-- `scripts/review_links/go_ledger.py`, `change_browser.py`, `change_page.py`, `scripts/build_queue/kill_action.py` — the request ID and the receipt of each
-- `scripts/review_links/test_save_receipts.py`, `test_save_receipts_after_stop.py` — the new receipts
-- `docs/as-built/review-links.md` — the states of a stored request
+- `scripts/review_links/send_hold.py` — the store, the recovery and the receipt types `Done`, `NotDone`, `Partly`
+- `scripts/review_links/save_log.py` — one line for each state of a request in `.review-link-save-log.jsonl`
+- `scripts/review_links/serve.py`, `save_receipts.py` — the connection and the receipts
+- `scripts/production/the_list.py`, `list_records.py`, `scripts/review_links/new_item.py`, `list_page.py` — the saved owner messages
+- `scripts/review_links/go_ledger.py`, `change_browser.py`, `scripts/build_queue/kill_action.py` — the receipts of Go, the change browser and a Kill
+- `scripts/production/test_assignment_messages.py`, `scripts/review_links/test_send_hold.py`, `test_save_receipts.py`, `test_save_receipts_after_stop.py` — tests
+- `docs/as-built/review-links.md` — the section "Undo after Send"
 
-**Workers:** 3 writers
-- `impl` — `send_hold.py`, `save_log.py`, `test_send_hold.py`, config and its test; hub: `send_hold.py`
-- `test` — opens as impl after Phase 3 is in the tree: `serve.py`, `save_receipts.py`, `images.py`, `review_page.py`, their tests, `test_serve_actions.py`, the as-built text; removes the text alias `MAY_HAVE_LEFT` last
-- `impl2` — points 11 and 12: `the_list.py`, `list_records.py`, `new_item.py`, `list_page.py`, `test_assignment_messages.py`
+**Binds later work:** A new save action uses `Holds` and has a receipt. A failed write of the request file gives status 503 with the code `console_down`. A read of a result does not confirm it.
 
-**State:** request files, result files, the save record, and the assignment messages in the List records
+**Gotchas:** The save record holds no words and no page token. A server stop between the state write and its log line loses that log line only; the request file stays correct.
 
-**Constraints from prior phases:** `save_receipts` gives `Done`, `NotDone` or `Partly` for each action. `Partly` names one missing step: `feedback`, `owner-message`, `words`, `priority`, `filing-receipt` or `assignee-message`. Complete only that step, with the original keys.
+**Ruled out:** A second store. A guard response over the request file before the action, because a stop then loses the request.
 
-**Acceptance gate:** A test ends the server with SIGKILL at each step: after the store, in `applying`, after the List write, before the message, and before the result write. After each restart, each set of words is present once and each action is done once. Tests cover ways 1, 2, 4, 9 and 10, an old guard file, an Undo before the action, and a queue move that stops before its receipt while a second move waits: the second move is last. For each of gaps B, C and D, a test stops the command after the save, runs the start recovery two times, and finds each message sent one time. The changed test files pass. The same request ID with other words gives two saved results. A stop during a Kill gives one Kill.
+### Phase 5 — An action that no longer fits keeps its words  · status: done
 
-### Phase 5 — An action that no longer fits keeps its words  · status: todo
+#### As-built
 
-**Depends on:** Phase 4
+An action that no longer fits keeps its words. `unapplied_saves.keep` writes one note file for each request in `.review-link-unapplied`, and `finish` saves the words on the item as a message of nate and sends them to its producer. The message names the button. It does not answer, open or reopen a question, and it does not change the state of the item. The server does not perform the old action, and an old Go does not approve a changed ask.
 
-#### Work Order
+The row in For you and the item show "Your <button> at <time> was not applied.", the reason, the time of the change and the words. The next answer of nate on the present ask removes the note. A closed item shows the note in its conversation.
 
-**Goal:** nate sees his words and the reason when an action was not applied, and the producer gets the words.
-
-**Spec:** Rule 3 of the save design, verbatim:
-
-> 3. **An action that no longer fits keeps its words.** Examples: the item is closed, or the question changed. The words go into the conversation of the item as nate's message, and to its producer, with the button that nate pressed. The server does not perform the old action. An old Go never approves a changed ask. The item shows nate that the action was not applied, and why, beside his words. A changed ask stays open for him.
-
-1. Make a new module `scripts/review_links/unapplied_saves.py`. When an apply raises the "no longer fits" kind of refusal, it saves the words as nate's message on the item and sends them to its producer. The message names the button. It uses the request id, so a repeat makes one message. The message does not answer, open or reopen a question, and it does not change the state of the item. A stop between the message and its delivery gives one message and one delivery.
-2. The refusals of this kind today are in `list_page.save_go` ("This ask is no longer open.") and `save_go_no` ("This request is no longer open."), `the_list.save_message`, `the_list.give_go`, the checks for a changed item in the edits of `the_list.py`, `review_actions.py` and `review_page.py` (a changed or closed Review record). Find each site by its text. Give these refusals one exception type at their source. Do not decide by the text of an error.
-3. A disk error, a busy lock or an unreadable setting is not of this kind. The request stays stored and the server applies it again later (way 6). The time between tries is `save.retry_seconds` (new key, value 5).
-4. The Go form already has the signed item and ask ID. Keep them in the request. The apply compares it with the present ask. A difference is of this kind, also when an ask is open.
-5. Save what the item shows in the server store folder, one file for each item: action, time, reason, time of the change, words. The next answer of nate on the present ask removes it. This makes no new record field.
-6. View 1, approved by nate on Dec 22 at 15:34 +07: http://100.103.14.30:8765/images/3d1c3011ff1c/image.png. In the row of "STOPS WORK NOW", below "The change needs your Go.", show a note with an amber bar at its left: "**Your Go at 09:20 was not applied.** The request changed at 09:19: it now includes the new alert. You wrote: “Also add the free space of the Mac.”" The pill "Waiting for your Go", the wait time, the buttons Go and No, and "Ask a question" stay in the row. Show the same note in the item. Each time follows the rule of the page for the zone.
-7. The reason text comes from the withdrawal record of the old ask and from the new ask: the time of the change, and the words that the producer gave for the change if they exist. Without such words, the note says only "The request changed at <time>."
-8. A closed item with no open ask shows the note in its conversation.
+A disk error, a busy lock or an unreadable setting is not of this kind. The request stays stored, and the server applies it again after `save.retry_seconds` (5).
 
 **Files:**
-- `scripts/review_links/unapplied_saves.py` — new: keep, show, remove
-- `scripts/review_links/list_page.py` — the exception type in the save path, the note in the item
-- `scripts/production/the_list.py` — the exception type at its refusals
+- `scripts/review_links/unapplied_saves.py` — `Note`, `keep`, `finish`, `note_html`, `clear`, `clear_review`
+- `scripts/production/the_list.py`, `scripts/review_links/list_page.py`, `review_actions.py`, `review_page.py` — the exception type at each refusal
 - `scripts/review_links/for_you_page.py` — the note in the row
-- `scripts/review_links/review_actions.py`, `review_page.py` — the exception type for a changed Review record
-- `scripts/review_links/save_receipts.py`, `send_hold.py` — the receipt and the result of a kept action
-- `config/review_links.conf`, `scripts/review_links/test_review_links_conf.py` — the new key
-- `scripts/review_links/serve.py` — the connection at the apply
-- `scripts/review_links/test_unapplied_saves.py`, `scripts/review_links/test_for_you_page.py` — tests
+- `scripts/review_links/test_unapplied_saves.py`, `test_for_you_page.py` — tests
 
-**Workers:** 2 writers
-- `impl` — `unapplied_saves.py`, `the_list.py`, `list_page.py`, `review_actions.py`, `review_page.py`, `save_receipts.py`, `send_hold.py`, the config and its test, `serve.py`, `test_unapplied_saves.py`; hub: `serve.py`
-- `test` — opens as impl: `for_you_page.py`, `test_for_you_page.py`, a Firefox picture of the row for the check against the approved picture
+**Binds later work:** A refusal of a changed or closed item uses the exception type at its source, not the text of an error. The response has `kept: true` and `applied: false`.
 
-**State:** one note file for each item, one message on the item
-
-**Constraints from prior phases:** Stored requests have the state `applying` until their result is recorded. The save record has a state for rule 3.
-
-**Acceptance gate:** Tests cover a closed item, a changed question, a changed ask with a Go, a repeat of the same request, and a disk error that applies later. No test finds a performed old action. The picture of the row agrees with the approved picture in words and layout. The changed test files pass. The changed ask stays open, and the closed item stays closed.
+**Gotchas:** The key of the message is the request ID, so a repeat makes one message. For a record that is gone and names no owner, the List producer gets the words.
 
 ### Phase 6 — The browser keeps the words until the server has them  · status: todo
 
@@ -439,83 +383,48 @@ View 2, approved by nate on Dec 22 at 15:35 +07: http://100.103.14.30:8765/image
 
 **Acceptance gate:** On a sealed copy, a regular card and a rebuild card show each part of the Review card, and Clear completes each one once. The changed test files pass.
 
-### Phase 12 — Shared routes for a moved family  · status: todo
+### Phase 12 — Shared routes for a moved family  · status: done
 
-**Depends on:** Phase 11 and step 13 on main, for the merge only
+#### As-built
 
-#### Work Order
+One setting for each family decides if an old key opens the old record or the List item. `family_routes.family_of(key)` names the family, and `is_moved(key)` reads the setting in `.routes.json` for each request. The values are `source` and `moved`. The backup of the List stop holds the file and gives it back.
 
-**Goal:** One setting for each family decides if an old key opens the old record or the List item.
+`moved_saves.py` saves an old form of a moved record for each family. A record with an item gets one message with the button, the old link and the words, and the owner of the item gets it. The item keeps its state, marks, owner and queue place. A closed record with no item makes a New item with the same facts. The request ID is the key, so a second send gives the same result. The reply gives `studio_url` of the item.
 
-**Spec:** Step 14A. The code exists on `code-on-wq14a` at `2033101e4e` (`59e5079ed1` step 13, `d7241dbca5` 14A). Merge main into it before the first test. Where the branch and main differ in step 13 code, main is correct.
-
-1. `family_routes.family_of(key)` and `is_moved(key)` read the setting of the family for each request. The settings are `source` and `moved` in `.routes.json` of the List folder (`list_settings.Family`, `Route`).
-2. An old form of a moved record saves the words of nate (simone, Dec 22, 19:04 +07). One module, `moved_saves.py`, does this for each family. The refusal with the text `MOVED_RECORD` goes away.
-   - A record with an item: the words and the name of the button go to the item as a message of nate, with the old link. The owner of the item gets the message. A closed item takes it too. The state, the marks, the owner and the queue place of the item stay the same.
-   - A closed record with no item: the words, the name of the button and the old link make a New item, through the present save of a New item. The usual receiver of a New item gets it.
-   - The request ID is the key. A second send with the same ID saves nothing again, sends nothing again, and gives the same result.
-   - The reply says that the save is done and gives `studio_url` of the item. The page shows the link to the item with the present link form and with no new word.
-   - It covers four paths: a form that is sent at once or held; a send that waits for its Undo time or for the release, and runs after the route changed; the Close button of a refused action in For you; and a screenshot for a record that nate filed before the move.
-   - A send whose own receipt proves the save before the move gives that result (point 3).
-   - The error of `_write_question_text` stays, for a code fault only. No path of nate reaches it.
-3. For an interrupted request of a moved family, read its original receipt first. Give the result of `Done`, complete the missing step of `Partly`, or apply the request through the present route. The request, attempt and delivery IDs stay the same through the move and the restore. Only a new old form goes to rule 3.
-4. The backup of the List stop must hold `.routes.json` and give it back. `scripts/list_stop/test_list_stop.py` (near line 289) names this path. Prove it with a real backup and restore of a moved route. Change `backup.py` only if that proof fails.
+An interrupted request reads its original receipt first. It keeps its request, attempt and delivery IDs through the move and the restore.
 
 **Files:**
-- `scripts/review_links/family_routes.py`, `scripts/review_links/test_family_routes.py` — the family of a key
-- `scripts/review_links/moved_saves.py`, `scripts/review_links/test_moved_saves.py` — new: the save of an old form for each family
-- `scripts/production/family_move_proof.py` — three cases of that save
-- `scripts/production/list_settings.py` — the route setting
-- `scripts/production/obsolete_records.py`, `scripts/review_links/item_links.py` — the old key map
-- `scripts/review_links/serve.py`, `review_page.py`, `review_items.py`, `review_actions.py`, `list_page.py`, `decision_items.py` — the connection
-- `scripts/review_links/save_receipts.py`, `review_submissions.py`, `unapplied_saves.py`, `test_save_receipts.py`, `test_review_submissions.py`, `test_unapplied_saves.py` — the receipts of a moved record
-- `scripts/list_stop/test_list_stop.py` — the backup and restore of `.routes.json`; `scripts/list_stop/backup.py` only if the proof fails
-- `scripts/production/test_obsolete_records.py`, `scripts/production/test_list_format.py`, `scripts/review_links/test_serve_studio.py` — tests
+- `scripts/review_links/family_routes.py`, `moved_saves.py`, `test_family_routes.py`, `test_moved_saves.py` — the family of a key and the save of an old form
+- `scripts/production/list_settings.py` — `Family`, `Route`, the route file
+- `scripts/production/obsolete_records.py`, `scripts/review_links/item_links.py` — the map of the old keys
+- `scripts/review_links/serve.py`, `review_page.py`, `review_items.py`, `review_actions.py`, `list_page.py`, `decision_items.py`, `save_receipts.py`, `review_submissions.py` — the connection
+- `scripts/list_stop/test_list_stop.py` — the backup and the restore of a moved route
 
-**Workers:** 2 writers
-- `impl` — `serve.py`, the `review_links` files and their tests; hub: `serve.py`
-- `test` — opens as impl: the `production` and `list_stop` files and their tests
+**Binds later work:** A family uses `moved_saves.py` for its old forms and adds no second path. Only `family_move.py release` changes a route to `moved`.
 
-**State:** `.routes.json`
+**Gotchas:** The Review snapshot can show the old card after the move. `moved_saves.destination` reads the saved plan of the move first.
 
-**Constraints from prior phases:** An action that no longer fits keeps its words (`unapplied_saves.py`). Each action has a receipt.
+**Ruled out:** A refusal of an old form, because it loses the words of nate.
 
-**Acceptance gate:** Tests cover each family with each route value, an unknown key, an old form with words, and an interrupted request. With each route at `source`, no page changes. The changed test files pass. An interrupted save with a receipt gives its first result after the route changes. A partial save sends its missing message once. The proof on the sealed copy has three more cases: an old form of a question with an item, an old form of a closed question with no item, and a second send. Tests cover the four paths of point 2.
+### Phase 13 — The question move is proved  · status: done
 
-### Phase 13 — The question move is proved  · status: todo
+#### As-built
 
-**Depends on:** Phase 12
+`scripts/production/family_move.py` moves one record family into its List items in a List stop. Its commands are `plan`, `map`, `move`, `check` and `release`. The move takes an approved map and refuses a difference from the present files. It backs up the stores, adds the missing exchanges, registrations and number links, then checks the sources, destinations, history, links and inventory. It leaves the stop in `switched` with the route at `source`. The old files stay unchanged.
 
-#### Work Order
+The question family has a row in `FAMILY_MOVES`. It covers each `issues/question-*.md` file in hanadocs and each Markdown file in the `questions` folder of each owner, also a file without a Review number. A closed question with no item stays in its old file. An open question with no item stops the move.
 
-**Goal:** The tool moves the questions in a sealed copy, recovers from a stop, and restores the old data.
-
-**Spec:** Step 14B. The code is in `d90a41edd6` and `2033101e4e`. The contract is `sdlc-question-move-contract.md`.
-
-1. Run `scripts/production/family_move_proof.py questions` with `scripts/list_copy/list_copy.py run`. It covers an interrupted move, the recovery, the full move and the FAIL cases of the check.
-2. Find why `plan questions` counts 917 old files and the contract counts 914. Correct the tool or the contract. Then correct the count in the text that is wrong.
-3. Write unit tests for `family_move.py`, `answer_sources.moved_question` and `the_list.save_moved_history`.
-4. Write one test for each writer in section 6 of the contract, with the route at `moved`. The write goes to the item, or the function finds no open question. No old file changes.
-5. `the_list.save_moved_history` does not change the state, type, owner, queue place, marks or updated time of an item. It sends no message.
-6. An old file saves its first time with no zone. `moved_question` reads it in the zone of its first log entry. Keep this and test it.
-7. Describe the move tool in `docs/as-built/the-list.md`.
+`family_move_proof.py` proves the move in a sealed copy: stops at each point, the recovery, the restore, the planned faults, the forms that wait during a stop, and the old forms after the release.
 
 **Files:**
-- `scripts/production/family_move.py`, `family_move_proof.py`, `the_list.py`, `update_registration.py`, `investigation.py`, `scripts/review_links/answer_sources.py` — repairs that the proof shows
-- `scripts/production/test_family_move.py` — new: tool and history tests
-- `scripts/production/test_question_writers_moved.py` — new: the writer tests
-- `scripts/review_links/test_answer_sources.py` — the record read
-- `docs/as-built/the-list.md` — the move tool
+- `scripts/production/family_move.py`, `family_move_proof.py`, `test_family_move.py` — the tool, its proof and tests
+- `scripts/production/test_question_writers_moved.py` — each question writer with the route at `moved`
+- `scripts/production/the_list.py`, `update_registration.py`, `investigation.py`, `scripts/review_links/answer_sources.py` — `save_moved_history` and the writers
+- `docs/as-built/the-list.md` — "Move old questions to List items" and "Add a record family"
 
-**Workers:** 2 writers
-- `impl` — `family_move.py`, `family_move_proof.py`, `answer_sources.py`, `test_family_move.py`, `test_answer_sources.py`, the as-built text
-- `test` — opens as impl: `update_registration.py`, `the_list.py`, `investigation.py`, `test_question_writers_moved.py`
+**Binds later work:** One row in `FAMILY_MOVES` adds a family. `save_moved_history` changes no state, type, owner, queue place, mark or updated time, and it sends no message. A plain `list_stop.py release` leaves the route at `source`.
 
-**State:** `family-moves/questions.json`, item history, `.routes.json`
-
-**Constraints from prior phases:** `is_moved` reads the route for each request. The sealed copy holds the workqueue document. The server gives its loaded revision, which the handover facts of a release use.
-
-**Acceptance gate:** The proof exits 0 on a fresh sealed copy. The count difference has a stated cause. Each writer of section 6 has a passing test. The full test passes on the tip with main merged.
+**Gotchas:** Some old files have times with no zone. The tool uses the open time of the item, then the zone of the first log entry, then a saved time with the same clock reading. Without these, the time stays unrecorded. The proof log has planned FAIL lines; the exit code gives the result.
 
 ### Phase 14 — The investigations move  · status: todo
 
