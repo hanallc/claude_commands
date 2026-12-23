@@ -8,15 +8,18 @@ Phase-end order: `~/.claude/docs/direct/phase_end.md` → <PhaseEnd/>.
 `<UXReview/>`.
 
 <RunPhaseReview>
-For phased plans, read `~/.claude/commands/plan/phase_review.md` in full and
+If `plan_tool.py format` prints `sequenced`, follow “Found work” in `~/.claude/docs/direct_plan_format.md` even for a phased plan.
+After the move, skip the next-items file in the review triggers and architect prompt. Route architect proposals through “Found work”.
+
+For phased and sequenced plans, read `~/.claude/commands/plan/phase_review.md` in full and
 apply it with this run's `SESSION_DIR` and `WORKING_DIR`; its arguments are `auto`
-in loop/verbose, plus `skip-architect` as below. Make `${NEXT_ITEMS_PATH}`
-available. Run the retrospective, state audit, architect review when triggered,
+in loop/verbose, plus `skip-architect` as below. Supply `${NEXT_ITEMS_PATH}`
+only before the owner moves. Run the retrospective, state audit, architect review when triggered,
 and forward edits.
-Its retrospective, review outcomes, and proposed next-item amendments are
-temporary session files, never plan sections. It may edit only remaining `todo`
-Work Orders; earlier `done` phases remain byte-identical. Later user choices
-become Pending decision blocks.
+Keep the retrospective and review outcomes in temporary session files outside the plan.
+Only before the move, also keep proposed next-item amendments there.
+Edit only remaining `todo` Work Orders. Keep earlier `done` phases byte-identical.
+Record later user choices in Pending decision blocks.
 
 Dispatch its architect review only when any trigger holds. Every trigger below
 asks one question: **does something still ahead of the run now read wrong?** It

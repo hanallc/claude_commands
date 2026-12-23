@@ -61,6 +61,26 @@ class RetiredUnitTests(StaffTestCase):
         self.assertFalse(blocked.names)
         self.assertIn("staff", " ".join(blocked.problems))
 
+    def test_legacy_retirement_preserves_names_across_retries(self) -> None:
+        parent = fixture_member("showrunner", name="studio")
+        unit = fixture_member("unit", name="garden", parent=parent.id)
+        retired = replace(unit, worktree=staff.RemovedWorktree("natedev", self.root / "old"),
+                          former_names=("orchard", "grove"))
+        retired_units.record_legacy_retirement(retired)
+        self.assertEqual(retired_units.read_records(), retired_units.RetirementHistory((), ()))
+
+        self.forget_rows(unit.id)
+        retired_units.record_legacy_retirement(retired)
+        first, = retired_units.read_records().records
+        self.assertEqual((first.name, first.former_names), (retired.name, retired.former_names))
+        renamed = replace(retired, name="grove", former_names=("garden", "field"))
+        retired_units.record_legacy_retirement(renamed)
+        updated, = retired_units.read_records().records
+        self.assertEqual((updated.name, updated.former_names), ("grove", ("garden", "orchard", "field")))
+        self.assertGreater(updated.retired_ns, first.retired_ns)
+        retired_units.record_legacy_retirement(retired)
+        self.assertEqual(retired_units.read_records().records, (updated,))
+
     def test_invalid_record_does_not_hide_other_retirements(self) -> None:
         parent, unit, worker = self.tree()
         test_unit = replace(unit, kind="test_unit", id=staff.StaffId("s00000000001"))

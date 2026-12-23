@@ -123,8 +123,10 @@ The command prints one result line.
 - `member_launch.codex_command` builds the program, arguments and environment for a Codex start, resume or fork.
   Herdr sends the command to the pane. Accounts executes the command for a direct launch.
 - A Codex worker pane launch passes `--no-daemon`. A daemon-attached Codex reports no `agent_session`.
-- A fresh Codex worker gets one short first turn, `worker_first_turn_text`, with the limit
-  `worker_first_turn_seconds` (`config/direct.conf`). `worker_panes.start_or_resume` then publishes
+- A fresh Codex worker waits for an empty input line before Herdr sends `worker_first_turn_text`.
+  The wait, the message and the first turn share the `worker_first_turn_seconds` limit in `config/direct.conf`.
+  If no empty input line appears, Herdr reports the last screen and sends nothing.
+  After the first turn ends, `worker_panes.start_or_resume` publishes
   the staff row from the pane's `agent_session`.
 - A known identity launches with `resume <id>` and gets no first turn.
 - A Codex launch entry holds `codex_policy`: the `--sandbox`, `--ask-for-approval` and `-c` option

@@ -2177,9 +2177,7 @@ def _rust_withdrawal(writer: DecisionWriter, dry_run: bool) -> tuple[style_ledge
         raise style_ledger.LedgerError(f"invalid withdrawal evidence: {error}") from error
     if not dry_run:
         # The ledger writer owns cancellation and checks the plan again under its write lock.
-        if ledger.superseded_findings(writer.definitions) != withdrawal:
-            raise style_ledger.ChangedBeforeLock("the ledger writer disagrees with the withdrawal proof")
-        if ledger.withdraw_superseded(writer.definitions) != withdrawal:
+        if ledger.withdraw_superseded(writer.definitions, expected=withdrawal) != withdrawal:
             raise style_ledger.ChangedBeforeLock("the ledger changed during withdrawal. Rerun before updating decisions")
     return withdrawal, actions
 

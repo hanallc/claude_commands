@@ -93,7 +93,7 @@ def _read(path: Path) -> RetiredUnit:
 
 
 def record_retirement(row: staff.StaffRow) -> None:
-    """Publish once. A retry must preserve the first retirement time."""
+    """Keep the recorded time unless the unit adds a name."""
     if row.kind != "unit":
         return
     with staff.retain_local_staff_read():
@@ -105,15 +105,16 @@ def record_retirement(row: staff.StaffRow) -> None:
 
 
 def record_legacy_retirement(row: staff.StaffRow) -> None:
-    """Save the names of an already retired unit before staff drops its last row."""
+    """Save the retired names if the row still matches or staff already removed it."""
     if row.kind != "unit":
         return
     with staff.retain_local_staff_read():
         current = staff.authority_snapshot()
-    if (current.completeness != staff.StaffCompleteness.COMPLETE or not isinstance(row.worktree, staff.RemovedWorktree)
-            or current.by_id(row.id) != row):
+    if current.completeness != staff.StaffCompleteness.COMPLETE or not isinstance(row.worktree, staff.RemovedWorktree):
         raise staff.StaffRefused(f"{row.id}: cannot confirm the retired staff row")
-    _publish(row)
+    saved = current.by_id(row.id)
+    if saved is None or saved == row:
+        _publish(row)
 
 
 def _publish(row: staff.StaffRow) -> None:
@@ -124,9 +125,14 @@ def _publish(row: staff.StaffRow) -> None:
     record = RetiredUnit(row.id, _unit_name(row.name), tuple(map(_unit_name, row.former_names)), time_ns())
     if not atomic_file.create_text_atomic(path, json.dumps(asdict(record)) + "\n"):
         prior = _read(path)
-        if (prior.name, prior.former_names) != (row.name, row.former_names):
-            raise ValueError(f"{path}: conflicting retirement names")
-        atomic_file.sync_folder(path.parent)
+        known = (prior.name, *prior.former_names)
+        if set(row.current_and_former_names).issubset(known):
+            atomic_file.sync_folder(path.parent)
+        else:
+            names = dict.fromkeys((*known, *record.former_names))
+            former = tuple(name for name in names if name != record.name)
+            updated = RetiredUnit(record.staff_id, record.name, former, record.retired_ns)
+            atomic_file.write_text_atomic(path, json.dumps(asdict(updated)) + "\n")
     atomic_file.sync_folder(path.parent.parent)
 
 
