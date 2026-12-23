@@ -106,7 +106,7 @@ from scripts.production.gate_routes import (
     ALL_MODULES as ALL_MODULES, AllModules as AllModules, GatePlacementIncomplete, GateResultUnknown, GateTookNoRun,
     GateJobKind as GateJobKind, GateJobResult as GateJobResult, GateRun as GateRun, GuestGateBlocked,
     IMPORT_CHECK_JOB, ModuleCoverage, NoGateRecord, RecordSelection, SelectedModules as SelectedModules,
-    SuiteMode as SuiteMode, TreeSelection as TreeSelection,
+    SuiteMode as SuiteMode, TreeSelection as TreeSelection, whole_machine_jobs,
 )
 from scripts.production.affected_modules import (  # noqa: E402
     AffectedSelection, CertifiedBase, FullSuite, NoCertifiedBase, RecordsFresh, RecordsTooOld, SelectionRun,
@@ -234,10 +234,6 @@ class BoxModuleMemoryStop:
 
 class NoBoxModuleMemoryStop(Enum):
     DISABLED = auto()
-
-
-def whole_machine_jobs(factor: float, cpus: int) -> int:
-    return max(1, math.floor(factor * cpus))
 
 
 def whole_machine_memory_mib() -> float:
