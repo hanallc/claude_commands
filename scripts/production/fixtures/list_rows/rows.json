@@ -22,6 +22,12 @@
    "start_delay_hours": "0",
    "tags": "[]"
   },
+  "work": {
+   "step": null,
+   "part_of": null,
+   "delivered_in_plan": false,
+   "plan_approved": false
+  },
   "has_unread_reply": false,
   "news_time": "2026-11-16T18:00:00+00:00",
   "sources": [],
@@ -96,6 +102,12 @@
    "start_delay_hours": "0",
    "tags": "[]"
   },
+  "work": {
+   "step": null,
+   "part_of": null,
+   "delivered_in_plan": false,
+   "plan_approved": false
+  },
   "has_unread_reply": false,
   "news_time": "2026-11-16T18:00:00+00:00",
   "sources": [],
@@ -169,6 +181,12 @@
    "related_to": "[]",
    "start_delay_hours": "0",
    "tags": "[]"
+  },
+  "work": {
+   "step": null,
+   "part_of": null,
+   "delivered_in_plan": false,
+   "plan_approved": false
   },
   "has_unread_reply": false,
   "news_time": "",
