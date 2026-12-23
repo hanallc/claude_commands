@@ -4930,6 +4930,8 @@ class SavedWordsRetries:
     retries: list[SavedWordsRetry]
     complete: bool
     missing: tuple[str, ...] = ()
+    lost: tuple[str, ...] = ()
+    """The Go requests whose record no longer exists. The browser keeps the words that it has for them."""
 
     def __iter__(self) -> Iterator[SavedWordsRetry]:
         return iter(self.retries)
@@ -4944,6 +4946,7 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
     secret = form_secret(root)
     members = words_preview_members()
     retries: list[SavedWordsRetry] = []
+    lost: list[str] = []
     complete = True
     missing = notice_failures(the_list.feedback_requests(item).values())
     for request, notice in unconfirmed_list_words(item):
@@ -4962,6 +4965,14 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
             continue
         try:
             entry = go_ledger.read(ledger, ask.go_id)
+        except FileNotFoundError as error:
+            # Another read cannot find a record that is gone. A missing folder can come back.
+            if (ledger / go_ledger.LEDGER_FOLDER).is_dir():
+                lost.append(ask.ask_id)
+            else:
+                print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
+                complete = False
+            continue
         except (OSError, ValueError) as error:
             print(f"review-links List Go {ask.go_id}: {error}", file=sys.stderr)
             complete = False
@@ -4979,7 +4990,8 @@ def saved_words_retries(root: Path, ledger: Path, fields: dict[str, list[str]]) 
         if isinstance(ask.status, list_records.ChoiceAnswered):
             retry_fields["answer"] = ask.status.answer
         retries.append(SavedWordsRetry(kind="go", fields=retry_fields, preview=preview))
-    return SavedWordsRetries(retries, complete, tuple(recipient_name(person, members, name) for person, name in missing.items()))
+    return SavedWordsRetries(retries, complete, tuple(recipient_name(person, members, name) for person, name in missing.items()),
+                             tuple(lost))
 
 
 @dataclass(frozen=True)
@@ -6553,8 +6565,8 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
     missing = notice_failures(notices)
     feedback = ("", "", "")
     if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        latest = next(notice for notice in reversed(notices) if notice.can_deliver() and not notice.assignment_notice)
-        if latest.state == "alerted" and not latest.retry_after_alert:
+        latest = next((notice for notice in reversed(notices) if notice.can_deliver() and not notice.assignment_notice), None)
+        if latest is not None and latest.state == "alerted" and not latest.retry_after_alert:
             feedback = (sent.isoformat(), latest.recipient_id(keeper), latest.alerted_to)
     if not feedback[0]:
         for notice in reversed(notices):
@@ -11895,7 +11907,7 @@ async function restoreSavedWordsRetries(item,source,retry){
  try{
   const response=await fetch(actionPath+'?'+query,{cache:'no-store',signal:listRequestSignal()});
   if(!response.ok) return;
-  const {words_retries:retries,complete,missing=[]}=await response.json();
+  const {words_retries:retries,complete,missing=[],lost=[]}=await response.json();
   if(!Array.isArray(retries)) return;
   source?.toggleAttribute('data-loaded',complete===true);
   const records=unresolvedActionWords.get(key) ?? new Map();
@@ -11921,7 +11933,7 @@ async function restoreSavedWordsRetries(item,source,retry){
   const field=recordDetails(item)?.querySelector('[data-feedback-form] textarea[name="words"]');
   if(complete===true){
    for(const [id,record] of records){
-    if(record.sending || checked.has(id) || pendingIds.has(id)) continue;
+    if(record.sending || checked.has(id) || pendingIds.has(id) || record.go && lost.includes(id)) continue;
     if(record.priority){
      if(!latestActionWordsChecks.has(key+'\n'+id))
       void checkActionWords(item,null,record.data,{priority:true});
