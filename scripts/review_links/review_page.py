@@ -3934,8 +3934,7 @@ def saved_change_feedback(status: change_page.DeliveryStatus, key: str, words: s
 
 
 @contextmanager
-def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.StaffSnapshot, *,
-                  include_filed: bool = False) -> Generator[ReviewItem]:
+def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.StaffSnapshot) -> Generator[ReviewItem]:
     """Check a form from before the move against its old row. The item must still hold only what the move wrote."""
     if not review_items.moved_change(item.key) or revision.startswith(MOVED_CHANGE_REVISION):
         yield item
@@ -3947,7 +3946,8 @@ def opened_change(root: Path, item: ReviewItem, revision: str, members: staff.St
     holder = index.items[index.holders[item.key]].item
     with item_changes.stored_rows():
         try:
-            old = review_items.read_current(root, item, members, include_filed=include_filed)
+            # The item now holds the change, so a check of the List would hide the old row.
+            old = review_items.read_current(root, item, members, include_filed=True)
             same = change_move.missing(holder, change_move.read(
                 item.key, review_items.source_path(old), holder, members)) is change_move.HistoryPresent.MATCH
         except (review_items.ReviewRecordMissing, list_records.ListError) as error:
@@ -3971,7 +3971,7 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
     def validate() -> ReviewItem:
         current_members = staff.snapshot()
         item = review_items.read_current(root, retained, current_members, include_filed=True)
-        with opened_change(root, item, revision, current_members, include_filed=True) as shown:
+        with opened_change(root, item, revision, current_members) as shown:
             current_target = review_actions.read_linked_change_target(address, shown)
             if revision != linked_change_revision(shown, current_target):
                 raise review_actions.ReviewActionChanged('This change changed. Check it again before saving.')

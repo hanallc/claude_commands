@@ -309,6 +309,8 @@ class MovedSaveTests(ReviewLinksServerFixture):
                         self.assertEqual(status, 200, body)
                     else:
                         self.assertTrue(self.server.send_holds.send_now(request))
+                        status, _, result = self.held_result(f"{send_hold.HOLD_PATH}/{request}")
+                        self.assertEqual(status, 200, result)
                     verdict = outcome + (": " + words if words else "")
                     self.assertEqual(saved(key), (verdict, [verdict], []))
                     status, body = press(index, hold=False)
