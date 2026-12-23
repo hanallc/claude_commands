@@ -18,7 +18,7 @@ from scripts.lib import conf
 from scripts.production import change_review as tables, change_routing, list_exchange as ex, list_records as lr
 from scripts.production import item_changes, new_records, staff, the_list
 from scripts.production.list_records import ListError, ListItem
-from scripts.review_links import answer_sources, change_page, console, image_store, item_links, list_page, review_events, review_items
+from scripts.review_links import answer_sources, change_page, console, image_store, item_links, list_page, question_path, review_events, review_items
 
 MOVED_FIELDS = frozenset(("reviews", "report", "later_reports", "later_report_review_keys", "item_type",
                           "record_details", "conversation", "filed_exchanges", "state", "eta", "eta_kind",
@@ -359,6 +359,16 @@ def _logged_pairs(key: str, path: Path, row: dict[str, str], events: tuple[revie
     return pairs
 
 
+def _read_mark(row: dict[str, str], when: datetime | ex.TimeNotRecorded,
+               events: tuple[review_events.ReviewLog, ...]) -> ex.AnswerRead:
+    """Use the read events of nate as the live reader does. Without one, an answer is unread until the change has a verdict."""
+    if answer_sources.nate_read(when, events):
+        return ex.AnswerRead.READ
+    if not row.get("Verdict") and isinstance(when, datetime) and question_path.has_unread_answer(when, events):
+        return ex.AnswerRead.UNREAD
+    return ex.AnswerRead.UNKNOWN
+
+
 def exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object],
                events: tuple[review_events.ReviewLog, ...], item: ListItem,
                members: staff.StaffSnapshot) -> tuple[ex.FiledExchange, ...]:
@@ -385,7 +395,7 @@ def exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object
         if identity in direct:
             reply, reply_origin = direct[identity]
             author = ex.resolved_answerer(reply.who, members)
-            answer = ex.ExchangeAnswer(reply.words[8:], reply.time, ex.AnswerRead.UNKNOWN)
+            answer = ex.ExchangeAnswer(reply.words[8:], reply.time, _read_mark(row, reply.time, events))
         pairs[identity] = ex.FiledExchange(ex.Source.SCOPED_REPLY, key, identity, ex.Direction.ANSWER_TO_NATE,
                                            text, event.time, ex.Nate.USER, author, answer,
                                            binding=ex.ExchangeBinding(origin, reply_origin))
@@ -413,7 +423,7 @@ def exchanges(key: str, path: Path, row: dict[str, str], slots: dict[str, object
                 event, reply_origin = found
                 when = event.time
                 author = ex.resolved_answerer(event.who, members)
-            answer = ex.ExchangeAnswer(current["answer"], when, ex.AnswerRead.UNKNOWN)
+            answer = ex.ExchangeAnswer(current["answer"], when, _read_mark(row, when, events))
         elif tag != active:
             answer = ex.QuestionWithoutAnswer.CLOSED
         pair = ex.FiledExchange(ex.Source.SCOPED_REPLY, key, identity, ex.Direction.ANSWER_TO_NATE,

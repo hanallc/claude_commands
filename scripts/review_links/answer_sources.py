@@ -129,6 +129,10 @@ def _read_times(log: Iterable[ReviewLog]) -> Iterator[datetime]:
                 or event.words.startswith(("Marked read", "Later until ", "feedback sent:", "read: "))))
 
 
+def nate_read(answered: datetime | TimeNotRecorded, log: Iterable[ReviewLog]) -> bool:
+    return _read_state(answered, _read_times(log)) is AnswerRead.READ
+
+
 def _same_prompt(first: str, second: str) -> bool:
     return first.split() == second.split()
 

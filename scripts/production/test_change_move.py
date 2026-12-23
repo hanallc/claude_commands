@@ -691,7 +691,7 @@ class ChangeMoveTests(ListPageFixture):
         binding = exchange.ExchangeBinding(exchange.QuestionSlot(SLOT), exchange.ReplyWithoutEvent.SLOT)
         filed = exchange.FiledExchange(exchange.Source.SCOPED_REPLY, KEY, "question:" + SLOT,
                                        exchange.Direction.ANSWER_TO_NATE, QUESTION, ASKED, exchange.Nate.USER,
-                                       OWNER.id, exchange.ExchangeAnswer(ANSWER, ANSWERED, exchange.AnswerRead.UNKNOWN),
+                                       OWNER.id, exchange.ExchangeAnswer(ANSWER, ANSWERED, exchange.AnswerRead.UNREAD),
                                        binding=binding)
         for case, kind in (("question", ""), ("feedback", "feedback"), ("filed on the item", "")):
             with self.subTest(case=case):
@@ -709,6 +709,42 @@ class ChangeMoveTests(ListPageFixture):
                 self.assertIn(reply.words, [entry.what for entry in saved.log])
                 move.verify(KEY, self.path, saved, item, staff.snapshot())
                 self.assertIs(move.missing(saved, self.history(saved)), move.HistoryPresent.MATCH)
+
+    def test_answers_with_other_words_keep_their_unread_marks(self) -> None:
+        """Main files the answer to a question on the item, but not the answer to feedback."""
+        reply = replace(REPLY, words="Answer: Use the red switch.")
+        later = ANSWERED + timedelta(minutes=1)
+        binding = exchange.ExchangeBinding(exchange.QuestionSlot(SLOT), exchange.ReplyWithoutEvent.SLOT)
+        marks = exchange.AnswerRead
+        read = review_events.ReviewLog(later, "nate", "Marked read: " + SLOT)
+        early = replace(read, time=ANSWERED - timedelta(minutes=1))
+        for case, verdict, added, expected in (
+                ("not read", "", (), marks.UNREAD), ("read before the answer", "", (early,), marks.UNREAD),
+                ("read", "", (read,), marks.READ), ("later", "", (replace(read, words="Later until tomorrow"),), marks.READ),
+                ("read mark of another author", "", (replace(read, who=OWNER.name),), marks.UNKNOWN),
+                ("verdict", "works", (), marks.UNKNOWN), ("read before the verdict", "works", (read,), marks.READ)):
+            with self.subTest(case=case):
+                question, feedback = self.add("Answer a question"), self.add("Answer feedback")
+                filed = exchange.FiledExchange(
+                    exchange.Source.SCOPED_REPLY, "sdlc/C413", "question:" + SLOT, exchange.Direction.ANSWER_TO_NATE,
+                    QUESTION, ASKED, exchange.Nate.USER, OWNER.id, exchange.ExchangeAnswer(ANSWER, ANSWERED, marks.UNREAD),
+                    binding=binding)
+                the_list.save_moved_history(MORTY.id, question.id, the_list.MovedQuestion((filed,)))
+                question = r.load(MORTY.id, question.id)
+                log = tuple(sorted((reply, *added), key=lambda event: event.time))
+                _ = self.path.write_text(table(
+                    row("C413", question, verdict=verdict, events=(ASK, *log)),
+                    row("C414", feedback, verdict=verdict, events=(replace(ASK, words="feedback: " + QUESTION), *log))))
+                slot = {"question_id": SLOT, "text": QUESTION, "answer": ANSWER}
+                for number, values in (("C413", slot), ("C414", {**slot, "kind": "feedback"})):
+                    _ = change_routing.delivery_path(self.root / "reviews", self.path, number).write_text(json.dumps(
+                        {"question": values, "answered_at": ANSWERED.isoformat(), "answered_by": OWNER.id}))
+                for key, item, state in (("sdlc/C413", question, marks.UNREAD), ("sdlc/C414", feedback, expected)):
+                    saved = self.save(item, self.history(item, key))
+                    pair, = saved.filed_exchanges
+                    self.assertEqual(pair.answer, exchange.ExchangeAnswer(ANSWER, ANSWERED, state))
+                    move.verify(key, self.path, saved, item, staff.snapshot())
+                    self.assertIs(move.missing(saved, self.history(saved, key)), move.HistoryPresent.MATCH)
 
     def test_prompt_without_a_verified_reply(self) -> None:
         for label in ("feedback", "question", "followup"):
@@ -734,7 +770,7 @@ class ChangeMoveTests(ListPageFixture):
                                       [ANSWER, *["Both work."] * (2 if replied else 0)])
                 closed = [p for p in saved.filed_exchanges if p.question == "Check both."]
                 self.assertEqual([p.answer for p in closed], [
-                    exchange.ExchangeAnswer("Both work.", entry.time + timedelta(minutes=1), exchange.AnswerRead.UNKNOWN)
+                    exchange.ExchangeAnswer("Both work.", entry.time + timedelta(minutes=1), exchange.AnswerRead.UNREAD)
                     if replied else exchange.QuestionWithoutAnswer.CLOSED for entry in (first, second)])
                 self.assertEqual([(dict(e.extra_keys)["change"], e.what) for e in saved.log[len(item.log):]],
                                  [(KEY, e.words) for e in events])
@@ -752,7 +788,7 @@ class ChangeMoveTests(ListPageFixture):
             return review_events.ReviewLog(ASKED + timedelta(minutes=minutes), who, words, tag)
 
         feedback, reply = log(0, "nate", "feedback: Show the labels."), log(2, OWNER.name, "Answer: The labels show.")
-        answered = (OWNER.id, exchange.ExchangeAnswer("The labels show.", reply.time, exchange.AnswerRead.UNKNOWN))
+        answered = (OWNER.id, exchange.ExchangeAnswer("The labels show.", reply.time, exchange.AnswerRead.UNREAD))
         closed = (exchange.UNRECORDED_ANSWERER, exchange.QuestionWithoutAnswer.CLOSED)
         slot = {"question_id": SLOT, "text": QUESTION, "answer": "The labels show."}
         cases: tuple[tuple[str, tuple[review_events.ReviewLog, ...], dict[str, str], object], ...] = (
