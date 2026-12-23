@@ -5,7 +5,7 @@ from __future__ import annotations
 from scripts.production import family_move, list_records, list_settings, style_units
 from scripts.agents import remote
 
-from scripts.style.ledger_test_support import legacy_overlapping_tickets
+from scripts.style.ledger_test_support import legacy_overlapping_tickets, run_import_check
 from scripts.style.ledger_test_support import merged_not_built, ticket_owner_id
 
 import errno
@@ -920,6 +920,28 @@ class StyleProposalsTests(unittest.TestCase):
         keeper = fixture_member("producer", name="morty")
         _ = write_config_fixture(configuration / "console.conf", f"page.list.owner={keeper.id}\n")
         return keeper
+
+    def test_long_actions_load_modules_before_the_ledger(self) -> None:
+        _ = self.configure_list_keeper()
+        with self.ledger() as ledger:
+            finding = self.hold(ledger)
+            ledger.waive_held(finding.finding_id, style_ledger.WaiveByUnit(finding.ticket))
+        folder = ("--proposals", str(self.proposals))
+        for action in (
+            ("held", "replace", "--id", finding.finding_id, "--after", "Kind::Count"),
+            ("follow", *folder), ("withdraw", *folder), ("file", *folder, "--parent", "parent"),
+            ("held", "built", "--id", finding.finding_id, "--commit", self.tip),
+            ("complete",), ("reopen", "--all"),
+            ("held", "add", "--rule", finding.rule, "--rule-blob", finding.rule_blob, "--ticket", "outside",
+             "--path", "beta/src/lib.rs", "--line", "1", "--text", "site", "--kind", "rename",
+             "--before", "Kind::Value", "--after", "Kind::Count"),
+        ):
+            if action[:2] == ("held", "built"):
+                issue, = self.proposals.glob("*.md")
+                self.approve(issue)
+            with self.subTest(action=action[:2]):
+                run = run_import_check(self.repo, *action)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
 
     def test_style_retry_files_the_missing_list_report_before_the_finding(self) -> None:
         keeper = self.configure_list_keeper()

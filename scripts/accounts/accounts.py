@@ -71,7 +71,7 @@ from scripts.accounts.refusals import (  # noqa: E402
 )
 
 from scripts.accounts import next_moves
-from scripts.agents import member_launch, remote, stop_results, worker_lifecycle
+from scripts.agents import codex_status_line, member_launch, remote, stop_results, worker_lifecycle
 from scripts.message import send_result, session_send
 from scripts.accounts.role_map import (  # noqa: E402
     RoleMap as RoleMap, RoleMapChange as RoleMapChange,
@@ -2194,6 +2194,8 @@ def _exec_program(tool: Literal["claude", "codex"], program: str, arguments: lis
                     except herdr_types.HerdrFailure as error:
                         raise AccountsError(str(error)) from error
             if tool == "codex":
+                codex_home = Path(environment.get("CODEX_HOME") or Path.home() / ".codex")
+                arguments = [*codex_status_line.options(Path.cwd(), codex_home), *arguments]
                 command = member_launch.codex_command(arguments, program=program, settings=codex_settings,
                     operation="interactive",
                     environment=environment)
