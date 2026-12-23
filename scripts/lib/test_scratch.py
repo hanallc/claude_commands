@@ -1667,6 +1667,7 @@ with patch.object(build_folders, "_rename_without_replacing", stop_after_staging
             self.assertEqual(scratch.borrower_reason(clone), "")
 
     def test_one_borrower_walk_serves_each_copy_of_a_command(self) -> None:
+        (self.base / "session").mkdir()
         clones = {task: self.source_clone(task[-3:], task) for task in ("gate:one", "gate:two")}
         with mock.patch.object(scratch, "_walk_repositories",
                                wraps=scratch._walk_repositories) as walk:  # pyright: ignore[reportPrivateUsage]
