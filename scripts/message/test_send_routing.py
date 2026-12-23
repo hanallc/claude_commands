@@ -390,7 +390,7 @@ class SendTests(SendFixture):
         self.session("other", "Other director", listen=True)
         recipient = review_hold.BatchRecipientKey.director("recipient")
         resume = review_hold.record_resumed_producer_batches
-        for index, collisions in enumerate((1, 5, "deadline")):
+        for index, collisions in enumerate((1, 2, 5, "deadline")):
             start = at + timedelta(hours=index)
             with self.subTest(collisions=collisions), mock.patch.object(send, "now", return_value=start) as clock:
                 self.relayed.clear()
@@ -410,6 +410,15 @@ class SendTests(SendFixture):
                             raise review_hold.MessageStateBusy("Another director holds the message lock.")
                     resume(key, stamp, folder, schedule=schedule)
 
+                complete = send.complete_postmaster_fallback
+
+                def save_receipt(message: send.Message, target: send.StableRecipient, entry_id: str,
+                                 at: datetime, result: send.Result, *, receipt: send.RelayTranscriptReceipt | None = None
+                                 ) -> bool | send.RelayTriesExhausted:
+                    if collisions == 2 and threading.get_ident() == blocked_thread:
+                        raise review_hold.MessageStateBusy("The message lock is busy after the relay.")
+                    return complete(message, target, entry_id, at, result, receipt=receipt)
+
                 def pause(seconds: float) -> None:
                     if threading.get_ident() == blocked_thread:
                         pauses.append(seconds)
@@ -420,6 +429,7 @@ class SendTests(SendFixture):
                     return time.monotonic()
 
                 with (mock.patch.object(review_hold, "record_resumed_producer_batches", resume_group),
+                      mock.patch.object(send, "complete_postmaster_fallback", save_receipt),
                       mock.patch.object(send, "time", wraps=time) as timer):
                     timer.monotonic.side_effect = monotonic
                     timer.sleep.side_effect = pause
