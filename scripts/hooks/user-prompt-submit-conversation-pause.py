@@ -180,6 +180,7 @@ def main(*, budgeted: bool = False) -> None:
         activity_source = activity_name(source, prompt)
         _record_activity(session_id, activity_source, prompt, record)
         goal_context = goal_card.context(record, is_typed=lambda: typed)
+        holds_context = goal_card.holds_context(session_id, record=record)
         reply = conversation_pause.message_arrived(session_id, source, prompt, now, record=record)
         mac_context = ""
         if typed and "/Users/" in prompt:
@@ -190,7 +191,7 @@ def main(*, budgeted: bool = False) -> None:
             except (OSError, ValueError, KeyError):
                 pass
         pause_context = "" if reply is conversation_pause.NoReply.NOTHING else reply.context
-        context = "\n\n".join(filter(None, (goal_context, pause_context, mac_context)))
+        context = "\n\n".join(filter(None, (goal_context, pause_context, mac_context, holds_context)))
         if context:
             result: dict[str, object] = {
                 "hookSpecificOutput": {
