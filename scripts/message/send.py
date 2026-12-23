@@ -8918,7 +8918,7 @@ def submit_peer_copy(options: Options) -> Result:
 
 
 def send(options: Options) -> Result:
-    review_hold.prepare_message_keys(STATE)
+    review_hold.prepare_message_keys(STATE, now())
     if options.kept_entry is None and (any((STATE / "unresolved-replies").glob("*.jsonl"))
                                        or any((STATE / "socket-reply-queues").glob("*.jsonl"))):
         review_hold.start_reply_timer_check()
@@ -10476,7 +10476,7 @@ def log_busy_reservations(key: review_hold.BatchRecipientKey, reason: str, *, on
 def release_producer_batch(key: review_hold.BatchRecipientKey, *,
                            urgent_id: str = "", timer_unit: str = "",
                            previous_session: str = "", worker: bool = False) -> Result:
-    review_hold.prepare_message_keys(STATE)
+    review_hold.prepare_message_keys(STATE, now())
     if key.value.startswith(review_hold.DIRECTOR_BATCH_PREFIX):
         return release_due_director_batches(key.value.removeprefix(review_hold.DIRECTOR_BATCH_PREFIX), timer=True)
     if not urgent_id:
@@ -11153,7 +11153,7 @@ def release_director_batch(session: str, *, force: bool = False, stopped: bool =
                            retired: staff.StaffRow | None = None, schedule: bool = True,
                            wait_for_message_state: bool = True) -> Result:
     """Release the group to the director's current conversation."""
-    review_hold.prepare_message_keys(STATE)
+    review_hold.prepare_message_keys(STATE, now())
     try:
         schedule = schedule and not stopped
         key = review_hold.BatchRecipientKey.director(session)
@@ -11860,7 +11860,7 @@ class KeptBatchRetry(NamedTuple):
 
 def deliver_kept(identity: staff.StaffId) -> int | KeptBatchRetry:
     """Only one drain can claim this mailbox. Ordinary sends never need its lock."""
-    review_hold.prepare_message_keys(STATE)
+    review_hold.prepare_message_keys(STATE, now())
     member = kept_member(identity)
     with ExitStack() as turns:
         if not turns.enter_context(kept_turn(kept_owner(member))):

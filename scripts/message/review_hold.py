@@ -19,7 +19,7 @@ import sys
 import time as system_time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterator, MutableMapping
-from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
@@ -209,10 +209,7 @@ LARGE_KEY_FILE = 1024 * 1024
 APPEND_KEY_CHANGES = False
 KEY_RETENTION = timedelta(days=7)
 EVENT_PREFIXES = ("worker-completion:", "producer-batch:", "detached-run:")
-EVENT_LINES = tuple(b'"' + prefix.encode("ascii") for prefix in EVENT_PREFIXES)
 FINISHED_FIELDS = frozenset(("last", "pending", "once_accepted", "once_confirmed"))
-PRUNE_KEY = "postmaster:message-key-prune"
-PRUNE_PREFIX = json.dumps(PRUNE_KEY).encode("ascii") + b':{"last":{"postmaster":"'
 
 
 def _key_line(key: str, value: object) -> bytes:
@@ -407,105 +404,81 @@ def _expired_event(value: object, cutoff: datetime) -> bool:
         return False
 
 
-def _recent_prune(data: bytes, now: datetime) -> bool:
-    start = data.find(PRUNE_PREFIX)
-    if start < 0:
-        return False
-    start += len(PRUNE_PREFIX)
-    end = data.find(b'"', start)
-    if end < 0:
-        return False
-    stamp = datetime.fromisoformat(data[start:end].decode("ascii"))
-    return stamp.tzinfo is not None and stamp > now - timedelta(days=1)
-
-
-def _prune_lines(data: bytes, now: datetime) -> bytes:
-    """Decode small groups of event records. Keep every other line intact."""
+def _prune_lines(data: bytes, cutoff: datetime) -> bytes:
+    """Check every line in small groups. Keep the original bytes of retained records."""
     if not data.endswith(KEY_FOOTER):
         return data
     rows = data[len(KEY_HEADER):-len(KEY_FOOTER)].split(b",\n")
-    events: list[int] = []
-    marker = json.dumps(PRUNE_KEY).encode("ascii") + b":"
-    for index, row in enumerate(rows):
-        if row.startswith(EVENT_LINES):
-            events.append(index)
-        elif row.startswith(marker):
-            if not row.startswith(PRUNE_PREFIX) or not row.endswith(b'"}}'):
-                return data
-            stamp = datetime.fromisoformat(row[len(PRUNE_PREFIX):-3].decode("ascii"))
-            if stamp.tzinfo is None:
-                return data
-            rows[index] = b""
-    if not events:
-        return data
-    cutoff = now - KEY_RETENTION
-    for group in batched(events, 256):
+    removed = False
+    for group in batched(range(len(rows)), 256):
         block = b"{" + b",".join(rows[index] for index in group) + b"}"
         records = cast(dict[str, object], json.loads(block))
-        for index, value in zip(group, records.values(), strict=True):
-            if _expired_event(value, cutoff):
+        for index, (key, value) in zip(group, records.items(), strict=True):
+            if key.startswith(EVENT_PREFIXES) and _expired_event(value, cutoff):
                 rows[index] = b""
-    rows.insert(0, _key_line(PRUNE_KEY, {"last": {"postmaster": now.isoformat()}}))
+                removed = True
+    if not removed:
+        return data
     return KEY_HEADER + b",\n".join(filter(None, rows)) + KEY_FOOTER
 
 
-def _prepare_legacy_keys(data: bytes, now: datetime) -> bytes:
+def _prepare_legacy_keys(data: bytes, cutoff: datetime, *, due: bool) -> bytes:
     decoded = cast(object, json.loads(data))
     if not isinstance(decoded, dict):
         return data
     records = cast(dict[str, object], decoded)
-    events = [key for key in records if key.startswith(EVENT_PREFIXES)]
-    if events:
-        if PRUNE_KEY in records:
-            match records[PRUNE_KEY]:
-                case {"last": {"postmaster": str(stamp)}} if records[PRUNE_KEY] == {"last": {"postmaster": stamp}}:
-                    previous = datetime.fromisoformat(stamp)
-                    if previous.tzinfo is None or previous > now - timedelta(days=1):
-                        return data
-                case _:
-                    return data
-        cutoff = now - KEY_RETENTION
-        for key in events:
-            if _expired_event(records[key], cutoff):
+    count = len(records)
+    if due:
+        for key in tuple(records):
+            if key.startswith(EVENT_PREFIXES) and _expired_event(records[key], cutoff):
                 del records[key]
-        _ = records.pop(PRUNE_KEY, None)
-        records = {PRUNE_KEY: {"last": {"postmaster": now.isoformat()}}, **records}
-    elif len(data) < LARGE_KEY_FILE:
+    if len(records) == count and len(data) < LARGE_KEY_FILE:
         return data
     rows = (_key_line(key, value) for key, value in records.items())
     return KEY_HEADER + b",\n".join(rows) + KEY_FOOTER
 
 
-def prepare_message_keys(directory: Path) -> None:
+def prepare_message_keys(directory: Path, at: datetime) -> None:
     """Prepare the replacement outside the lock. Replace only the snapshot we read."""
     path = directory / "keys.json"
+    checked = directory / "keys.pruned"
+    stamp = at.timestamp()
     try:
-        now = datetime.now(timezone.utc)
         with path.open("rb") as stream:
             source = os.fstat(stream.fileno())
-            head = stream.read(4096)
-            if _recent_prune(head, now):
+            header = stream.read(len(KEY_HEADER))
+            try:
+                age = stamp - checked.stat().st_mtime
+                due = age < 0 or age >= 86400
+            except FileNotFoundError:
+                due = True
+            if not due and (header == KEY_HEADER or source.st_size < LARGE_KEY_FILE):
                 return
             _ = stream.seek(0)
             data = stream.read()
-        if _recent_prune(data, now):
-            return
-        if data.startswith(KEY_HEADER):
-            text = _prune_lines(data, now)
-        elif source.st_size < LARGE_KEY_FILE and not any(prefix.encode("ascii") in data for prefix in EVENT_PREFIXES):
-            return
-        else:
-            text = _prepare_legacy_keys(data, now)
-        if text is data:
-            return
-        with prepared_replacement(path, text, mode=source.st_mode & 0o777) as staging:
-            with lock_message_state(directory, timeout=0):
-                current = path.stat()
-                if os.path.samestat(current, source) and current.st_ctime_ns == source.st_ctime_ns:
-                    os.replace(staging, path)
-                    sync_folder(directory)
-    except (OSError, ValueError, RecursionError):
-        # A busy or unreadable file still uses the normal reader and its error policy.
+        cutoff = at.astimezone(timezone.utc) - KEY_RETENTION
+        try:
+            if header == KEY_HEADER:
+                text = _prune_lines(data, cutoff)
+            else:
+                text = _prepare_legacy_keys(data, cutoff, due=due)
+        except (ValueError, RecursionError):
+            # Leave damaged data for the normal reader to report.
+            text = data
+        replacement = (nullcontext(path) if text is data else
+                       prepared_replacement(path, text, mode=source.st_mode & 0o777))
+        with replacement as staging, lock_message_state(directory, timeout=0):
+            current = path.stat()
+            if not os.path.samestat(current, source) or current.st_ctime_ns != source.st_ctime_ns:
+                return
+            if text is not data:
+                os.replace(staging, path)
+                sync_folder(directory)
+            if due:
+                with checked.open("ab"):
+                    os.utime(checked, (stamp, stamp))
+    except OSError:
+        # A busy lock or a failed check must not prevent delivery.
         return
 
 
