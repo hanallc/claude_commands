@@ -4425,6 +4425,13 @@ class PaneWorkerMessageTests(unittest.TestCase):
             self.assertEqual(send.delivery_copies([send.kept_attempt_key(entry)], owner), 0)
             self.assertGreater(retries[worker.id], at.timestamp())
             self.assertLessEqual(retries[worker.id], entry.get("kept_notice_at", 0))
+            for attempt in range(2):
+                with self.subTest(attempt=attempt):
+                    start = retries[worker.id]
+                    clock.return_value = datetime.fromtimestamp(start, timezone.utc)
+                    send.release_kept(worker.id, retries)
+                    self.assertLessEqual(retries[worker.id] - start, 60)
+                    self.assertEqual([item["text"] for item in send.read_queue(send.queue_path(owner))], [body])
             world.locations[pane]["agent_status"] = "idle"
             clock.return_value = datetime.fromtimestamp(retries[worker.id], timezone.utc)
             send.release_kept(worker.id, retries)

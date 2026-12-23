@@ -7308,6 +7308,27 @@ with open(sys.argv[1], "a") as log:
         self.assertIn("New row.", remaining)
         self.assertNotIn("First row.", remaining)
 
+        worker = replace(self.staff_rows["id-1"], kind="worker", parent=staff.ReportsTo(member.id))
+        self.staff_rows[worker.id] = worker
+        self.session("owner", "owner")
+        self.staff_rows["owner"] = replace(self.staff_rows["owner"], duties=(staff.Duty.MESSAGE_OWNER_NOTICES,))
+        for emit in (False, True):
+            with self.subTest(emit=emit), redirect_stdout(io.StringIO()) as printed:
+                body = f"Detached run: stopped-{emit}"
+                send.queue_run_result(worker.id, body, body, after_stop=True)
+                source = send.queue_path(send.staff_queue_key(worker.id))
+                entry, = send.read_queue(source)
+                with mock.patch.object(review_hold, "request_kept_delivery", side_effect=review_hold.mark_kept):
+                    send.report_result_staff_error(entry, staff.StaffUnreadable("offline"))
+                self.assertIn(body, send.pending(member.name, emit=emit))
+                self.assertEqual(printed.getvalue().count(body), int(emit))
+                self.assertEqual(send.pending(member.name), "")
+                self.assertFalse(send.read_queue(source))
+                send.deliver_kept(worker.id)
+                send.deliver_kept(member.id)
+                self.assertFalse(self.relayed)
+                self.assertFalse(send.pending("staff:owner"))
+
     def test_busy_kept_recipient_gets_a_notice_check_without_an_unlock(self) -> None:
         member = self.staff_rows["recipient"]
         self.session(str(member.current_session), "recipient")
