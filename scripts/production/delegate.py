@@ -100,7 +100,7 @@ def require_ask_rule(settings: Path) -> None:
 
 
 def recorded_delivery(session: str, started: datetime) -> bool:
-    """Check for a confirmed delivery from the producer after the call began."""
+    """Check for a confirmed delivery from the calling session after the call began."""
     try:
         stream = (Path.home() / USE_RECORD).open("rb")
     except FileNotFoundError:
@@ -300,12 +300,13 @@ def codex_receipt(home: Path, native: str, text: str, since: datetime) -> bool:
 def deliver(use: Use, home: Path) -> None:
     if os.environ.get("CODEX_THREAD_ID"):
         raise Refused("Codex callers cannot use delegate")
+    caller = use.producer.session
+    if not caller:
+        raise Refused("delegate requires a Claude session")
     membership = staff.snapshot()
-    caller = membership.by_current_session(use.producer.session)
-    if caller is not None:
-        use.producer.name = caller.name
-    if caller is None or caller.kind != "producer":
-        raise Refused("delegate requires a Claude producer")
+    row = membership.by_current_session(caller)
+    if row is not None:
+        use.producer.name = row.name
     settings = home / ".claude" / "settings.json"
     require_ask_rule(settings)
     config = Path(os.environ.get("CLAUDE_CONFIG_DIR") or settings.parent)
@@ -313,8 +314,8 @@ def deliver(use: Use, home: Path) -> None:
         require_ask_rule(config / settings.name)
     use.words = checked_words(use.words)
     with operation_deadline.within(time.monotonic() + pane_reader.PROGRAM_TIMEOUT_SECONDS):
-        require_words(caller.current_session, use.words, config / "projects")
-    target = target_by_name(use.target.name, membership, caller.current_session)
+        require_words(caller, use.words, config / "projects")
+    target = target_by_name(use.target.name, membership, caller)
     native = target.row.current_session
     use.target = Participant(target.row.name, native)
     local = staff.worktree_host(remote.local_machine())
@@ -340,7 +341,7 @@ def deliver(use: Use, home: Path) -> None:
         require_ask_rule(settings)
         if config != settings.parent:
             require_ask_rule(config / settings.name)
-        require_words(caller.current_session, use.words, config / "projects")
+        require_words(caller, use.words, config / "projects")
         since = datetime.now(UTC)
         received: Callable[[], bool]
         if codex:

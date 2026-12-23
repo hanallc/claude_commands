@@ -400,6 +400,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/hooks/herdr_tab_title.py` | read | snapshot |
 | `scripts/hooks/hook_dispatch.py` | read | local_by_current_session, StaffSnapshot, Paused, OpenRun. Reads the director's pause and run state. |
 | `scripts/hooks/post-tool-use-sendmessage-miss.py` | read | snapshot |
+| `scripts/hooks/post-tool-use-self-edit-watch.py` | read | local_snapshot selects a unit director or a showrunner. snapshot, by_current_session and producer_map find the producer that gets the message. |
 | `scripts/hooks/berth_edit_check.py` | read | caller_identity, local_snapshot, by_member_reference, owner_of, OpenRun |
 | `scripts/hooks/review_hold_delivery.py` | read | StaffSnapshot (type), RetiredProducer; key_in gives a producer row its message group key |
 | `scripts/hooks/session-start-review-hold.py` | read | local_snapshot, StaffSnapshot; finds the current staff ID for review delivery |
@@ -433,6 +434,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/list_copy/inside.py` | read | Uses `local_snapshot`, `list_keeper_row`, `active` and `parent_of` to select the List producer and a unit from the copy. |
 | `scripts/list_copy/manifest.py` | read | `with_productions` uses `decode_authority_snapshot` on the copied staff file. It selects each local showrunner with a `LiveDoc`, including paused and exited rows. `production_merge_git` identifies each merge worktree and its branch. |
 | `scripts/list_copy/proof.py` | read | `StaffId` identifies the keeper of the items that the seal proof makes. |
+| `scripts/list_copy/validation.py` | read and write | local_snapshot, record_path, native_id, list_keeper_id, StaffId, StaffRow, ReportsTo; adds the test roles of a validation run to the staff file of the sealed copy only |
 | `scripts/maintenance/agent_notes_job.py` | read | snapshot |
 | `scripts/maintenance/folder_size.py` | read | snapshot and active select producers. LiveDoc supplies the recorded path. StaffId identifies the notice recipient. |
 | `scripts/maintenance/herdr_upkeep.py` | read | StaffRefused reports a staff read failure during the scheduled List check. |
@@ -511,6 +513,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/merge_checkpoint_test_support.py` | write | native_id, update_current_session |
 | `scripts/production/bump_gate.py` | read | read_production.owner.id |
 | `scripts/production/ci_points.py` | read | Production.owner.id |
+| `scripts/production/cull_report.py` | read | `snapshot` supplies owner names for the cull report and the New list. |
 | `scripts/production/fast_track.py` | read | copies.source_owner |
 | `scripts/production/waiting.py` | read | `snapshot` supplies staff rows. `Production.owner.id` identifies the owner. |
 | `scripts/production/gate.py` | read | snapshot, initial_snapshot, doc_owner |
@@ -533,6 +536,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/proposals_table.py` | read | none (StaffSnapshot type) |
 | `scripts/production/prune_phase_notes.py` | read | snapshot |
 | `scripts/production/question_test_support.py` | read | none (StaffSnapshot type for the legacy question fixture) |
+| `scripts/production/queue_move.py` | read | snapshot, for the rows of the owner queue |
 | `scripts/production/queue_order.py` | read | none (StaffId type for the owner queue file) |
 | `scripts/production/record_store.py` | read | `list_keeper_id` gives the List producer ID; `by_id`, `rows_by_id` and `pending_retire` find the active producer row for `list_keeper` and `list_keeper_row` (List 3016). |
 | `scripts/production/rename_test_support.py` | write | find, native_id, operation, set_worktree, update_current_session |
@@ -578,6 +582,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/worker.py` | write | backend, snapshot, runtime_id, row_operation, retire, delivery_recorded |
 | `scripts/production/worker_admission.py` | write | by_current_session, ensure_worker, native_id, runtime_id, resolve_native_owner, snapshot, update_current_session |
 | `scripts/production/worker_capacity.py` | read | snapshot, local_snapshot, WorkerName.parse, CodexBackend; staff writes go through restart.stop_row and worker_panes.close |
+| `scripts/production/workflow_scan.py` | read | The `StaffId` type identifies the List keeper. The scan reads no staff row. |
 | `scripts/review_links/accounts_page.py` | read | `local_snapshot`, `initial_snapshot`, `active`, `by_id`, `native_id`, and `row_activity` supply move and role evidence. `duty_holder` and `snapshot` resolve the Accounts fault duty holder. |
 | `scripts/review_links/alerts_page.py` | write | `snapshot` supplies receiver names and eligible staff. `move_duty` saves the selected holder. |
 | `scripts/production/worker_compaction_fixture.py` | read | snapshot; StaffId, StaffRow, StaffSnapshot and WorkerName types |

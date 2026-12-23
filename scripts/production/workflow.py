@@ -1,4 +1,4 @@
-"""Read the shown words of the List for one pass."""
+"""Read the words and workflow rules of the List."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -40,11 +40,23 @@ FIXED = Definition(MappingProxyType({
 }))
 
 
+def _repository() -> conf.ConfigRead:
+    return conf.read(conf.repository_root() / "config/workflow.conf")
+
+
+def _text(live: conf.ConfigRead, values: Mapping[str, str], key: str) -> str:
+    cancellation.check()
+    if value := values.get(key):
+        return value
+    try:
+        return live.text(key)
+    except conf.Unusable:
+        return _repository().text(key)
+
+
 def read() -> Definition:
     """Use conf.read so a missing file or key gives a warning even in a private config folder."""
     live = conf.read("workflow")
-    repository = conf.repository_root() / "config/workflow.conf"
-    words: dict[tuple[Section, str], str] = {}
     with cancellation.deferred_stops(), conf.one_read_per_file():
         names: dict[tuple[Section, str], str] = {}
         for section, members in _SECTIONS.items():
@@ -56,14 +68,60 @@ def read() -> Definition:
         try:
             values = live.values(*names.values())
         except conf.Unusable:
-            values = conf.read(repository).values(*names.values())
-        for identity, name in names.items():
-            cancellation.check()
-            if word := values.get(name):
-                words[identity] = word
-                continue
-            try:
-                words[identity] = live.text(name)
-            except conf.Unusable:
-                words[identity] = conf.read(repository).text(name)
+            values = _repository().values(*names.values())
+        words = {identity: _text(live, values, name) for identity, name in names.items()}
     return Definition(MappingProxyType(words))
+
+
+@dataclass(frozen=True)
+class Workflow:
+    start: frozenset[str]
+    steps: frozenset[str]
+    end: frozenset[str]
+
+
+@dataclass(frozen=True)
+class Rules:
+    by_type: Mapping[ItemType, str]
+    workflows: Mapping[str, Workflow]
+    marks: frozenset[ItemMark]
+
+
+def _rule_values(source: conf.ConfigRead) -> dict[str, str]:
+    types = (f"types.{kind.name.lower()}.workflow" for kind in ItemType)
+    marks = (f"marks.{mark.name.lower()}.shown" for mark in ItemMark)
+    workflows = (key for key in source.keys() if key.startswith("workflow."))
+    return source.values(*types, *marks, *workflows, host_only_prefix="workflow.")
+
+
+def read_rules() -> Rules:
+    """Read fixed keys. A change to a shown word cannot change a rule."""
+    live = conf.read("workflow")
+    with cancellation.deferred_stops(), conf.one_read_per_file():
+        cancellation.check()
+        try:
+            values = _rule_values(live)
+        except conf.Unusable:
+            values = _rule_values(_repository())
+
+        def members(key: str) -> frozenset[str]:
+            # Plan has no end state in the repository definition.
+            if key == "workflow.plan.end" and not values.get(key):
+                return frozenset()
+            value = _text(live, values, key)
+            return frozenset() if value == "none" else frozenset(part.strip() for part in value.split(","))
+
+        by_type = {kind: _text(live, values, f"types.{kind.name.lower()}.workflow") for kind in ItemType}
+        names = set(by_type.values())
+        for key in values:
+            match key.split("."):
+                case ["workflow", name, "start" | "steps" | "end"]:
+                    names.add(name)
+                case _:
+                    continue
+        workflows: dict[str, Workflow] = {}
+        for name in sorted(names):
+            prefix = f"workflow.{name}"
+            workflows[name] = Workflow(members(f"{prefix}.start"), members(f"{prefix}.steps"), members(f"{prefix}.end"))
+        marks = frozenset(mark for mark in ItemMark if f"marks.{mark.name.lower()}.shown" in values)
+    return Rules(MappingProxyType(by_type), MappingProxyType(workflows), marks)

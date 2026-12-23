@@ -830,7 +830,6 @@ def repeats_question(value: object, asked: frozenset[str]) -> bool:
     return bool(text) and any(words.startswith(text) for words in asked)
 
 
-NO_ASKED_WORDS: frozenset[str] = frozenset()
 # List 1678: words that only say that an answer came; they add no fact to a status.
 ANSWER_REPORT_WORDS = frozenset({"a", "an", "the", "and", "is", "was", "it", "this", "that", "to", "of", "for",
                                  "answer", "answers", "answered", "question", "says", "said", "specifies",
@@ -855,10 +854,16 @@ def asked_words(item: list_records.ListItem) -> frozenset[str]:
     return frozenset(text.strip() for text in texts if text.strip())
 
 
+class VisibleLogField(NamedTuple):
+    label: str
+    formatter: str
+    value: object
+
+
 def log_entry_html(change: list_records.ItemChange, index: int, today: datetime, names: staff_names.StaffNames,
                    fields: Mapping[str, object], evidence_id: str, record: ListRecord,
-                   asked: frozenset[str] = NO_ASKED_WORDS, *, unread: bool = False,
-                   definition: workflow.Definition) -> str:
+                   visible_fields: Sequence[VisibleLogField], *, unread: bool = False,
+                   definition: workflow.Definition, use_new_model: bool) -> str:
     keeper = record.keeper
     content = change.what
     by = log_source_html(the_list.source_without_clock(change.source), names)
@@ -867,8 +872,6 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
     if isinstance(content, list_records.FieldChange):
         heading = content.action + by
         body = f'<strong>{heading}</strong>'
-        visible_fields = [(field, value) for field, value in fields.items()
-                          if field not in ("schedule", "closer_name") and not repeats_question(value, asked)]
         if isinstance(schedule := fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries)):
             run = schedule.first if isinstance(schedule, list_records.ScheduledSeries) else schedule
             body += f'<p>Starts {html.escape(short_list_time(run.start, today.tzinfo))}</p>'
@@ -882,13 +885,12 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                         body += item_text_html(exception.run.words, paragraphs=True)
         if visible_fields:
             body += '<dl>'
-            for field, value in visible_fields:
+            for label_field, field, value in visible_fields:
                 heading_word = (definition.word(list_records.ItemMark.NEEDS_ME)
-                                if field == "needs_me_sentence" else FIELD_LABELS[field])
-                label = names.role_label(field, heading_word)
+                                if field == "needs_me_sentence" else FIELD_LABELS[label_field])
+                label = names.role_label(label_field, heading_word)
                 text = log_field_html(field, value, today, names, evidence_id, record, definition=definition)
-                if (field == "blocked_by" and list_records.item_type(record.item) is list_records.ItemType.TASK
-                        and new_model(keeper)):
+                if field == "blocked_by" and use_new_model and list_records.item_type(record.item) is list_records.ItemType.TASK:
                     dependencies = cast(tuple[list_records.ItemDependency, ...], value)
                     if dependencies and all(link.condition == the_list.AFTER_CONDITION for link in dependencies):
                         label = "After"
@@ -898,7 +900,8 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
                 body += f'<dt>{label}</dt><dd>{text}</dd>'
             body += '</dl>'
     elif isinstance(content, list_records.PageFeedback):
-        if not content.can_deliver() or (content.action == "follower-start" and content.state == "sent"):
+        if (content.assignment_notice or not content.can_deliver()
+                or (content.action == "follower-start" and content.state == "sent")):
             return ""
         label = ("Words for" if content.studio_save_notice else
                  {"pending": "Feedback for", "sent": "Feedback sent to", "alerted": "Feedback could not reach"}[content.state])
@@ -990,6 +993,7 @@ def log_entry_html(change: list_records.ItemChange, index: int, today: datetime,
 class ItemLog(NamedTuple):
     markup: str
     url_candidates: list[list_records.ItemChange]
+    unit_label: str
 
 
 def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
@@ -1003,6 +1007,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     answer_entries: dict[str, list_records.ItemChange] = {}
     rows: list[tuple[datetime, str]] = []
     url_candidates: list[list_records.ItemChange] = []
+    use_new_model = new_model(record.keeper)
     asked = asked_words(item)
     kept_unread = ({id(change) for change in list_records.unread_changes(item)}
                    if the_list.question_read_kept_updates(item) else set[int]())
@@ -1020,8 +1025,27 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                 for field in ("owner", "requested_by"):
                     if fields.get(field) == item.owner:
                         fields[field] = imported_owner_name(names.members, item.reviews)
-            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, asked,
-                                    unread=id(change) in kept_unread, definition=definition)
+            visible: list[VisibleLogField] = []
+            for key, value in fields.items():
+                if use_new_model and key == "unit":
+                    unit = cast(str, value)
+                    member = names.rows.get(unit)
+                    # An old log entry can hold the name of the owner in place of the staff ID.
+                    owner = fields.get("owner")
+                    owner_member = names.rows.get(owner) if isinstance(owner, str) else None
+                    if not unit or unit == owner or (member is not None and member == owner_member):
+                        continue
+                    # The Unit formatter keeps the saved text for an unknown staff ID.
+                    visible.append(VisibleLogField("owner", "owner", member.id) if member is not None
+                                   else VisibleLogField("owner", "unit", unit))
+                elif key not in ("schedule", "closer_name") and not repeats_question(value, asked):
+                    visible.append(VisibleLogField(key, key, value))
+            if (use_new_model and fields.get("unit") == "" and not visible
+                    and isinstance(content, list_records.FieldChange) and content.action == "Updated"
+                    and not isinstance(fields.get("schedule"), (list_records.ScheduledRun, list_records.ScheduledSeries))):
+                continue
+            markup = log_entry_html(change, index, today, names, fields, f"list-evidence-{row_id}-{index}", record, visible,
+                                    unread=id(change) in kept_unread, definition=definition, use_new_model=use_new_model)
             rows.append((change.time, markup))
             if (has_item_link_text(markup) or isinstance(content, list_records.FieldChange) and "evidence" in content.fields
                     or isinstance(content, (list_records.AskOpened, list_records.GoGiven, list_records.GoNotDelivered))
@@ -1052,7 +1076,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
     if (extra_rows or answers.difference(unread_answers)
             or (item.questions and item.question_kind is not list_records.NoQuestionItem.ORDINARY)):
         rows.sort(key=lambda row: row[0], reverse=True)
-    return ItemLog(''.join(markup for _, markup in rows), url_candidates)
+    return ItemLog(''.join(markup for _, markup in rows), url_candidates, FIELD_LABELS["owner" if use_new_model else "unit"])
 
 
 def item_link(keeper: staff.StaffId, number: int, *, only_item: bool = False) -> str:
@@ -1376,6 +1400,8 @@ def feedback_recipient(item: list_records.ListItem) -> staff.StaffId:
 def unconfirmed_list_words(item: list_records.ListItem) -> Iterable[tuple[str, list_records.PageFeedback]]:
     """Find each action request and its words that still need confirmation."""
     for notice in the_list.feedback_requests(item).values():
+        if notice.assignment_notice:
+            continue
         if isinstance(notice.priority, list_records.PriorityWordsRequest) and notice.priority.save is list_records.PriorityWordsSave.NOT_SAVED:
             continue
         if notice.state == "sent" and not notice.action_words_unconfirmed:
@@ -2386,7 +2412,7 @@ def field_link_text(fields: Mapping[str, object]) -> Iterable[tuple[str, str]]:
 def log_link_text(content: list_records.LogContent) -> Iterable[tuple[str, str]]:
     if isinstance(content, list_records.FieldChange):
         yield from field_link_text(content.fields)
-    elif (isinstance(content, list_records.PageFeedback) and content.can_deliver()
+    elif (isinstance(content, list_records.PageFeedback) and content.can_deliver() and not content.assignment_notice
           and not (content.action == "follower-start" and content.state == "sent")):
         yield "Feedback", content.words
     elif isinstance(content, list_records.QuestionClosed):
@@ -2555,6 +2581,8 @@ def item_links_html(entry: ListRecord, log: ItemLog, displayed_next_step: str,
     store = pictures.store if isinstance(pictures, PictureLinkAccess) else pictures
     for link in item_link_rows(item, log, displayed_next_step, store):
         match, field, record = link.match, link.field, link.picture
+        if field == FIELD_LABELS["unit"]:
+            field = log.unit_label
         if field == FIELD_LABELS["needs_me_sentence"]:
             field = html.escape(definition.word(list_records.ItemMark.NEEDS_ME))
         target = studio_link(match)
@@ -2650,7 +2678,7 @@ class ListLinks:
             sources.setdefault(folder, {}).update(the_list.new_item_sources(entry.keeper, entry.item))
         return {folder: ListLinks(the_list.SequenceLinkIndex(
                     link for item in items.values() for link in the_list.SequenceLink.of(item)), items.get, sources[folder],
-                    () if held_unlinks is None else held_unlinks.get(folder, ()),
+                    () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ()),
                     frozenset(tag.text for item in items.values() for tag in item.tags))
                 for folder, items in folders.items()}
 
@@ -2762,8 +2790,8 @@ class SequenceUnlinkTarget:
         fields = list_action_fields(body)
         keeper, identity, _, _ = _list_request(fields)
         number, links = the_list.shown_sequence_unlink(identity, fields["words"][0])
-        return SequenceUnlinkTarget(list_records.list_folder_identity(keeper), keeper, int(identity.removeprefix("L")),
-                                    number, links)
+        folder = record_store.live_list_folder(list_records.list_folder_identity(keeper))
+        return SequenceUnlinkTarget(folder, keeper, int(identity.removeprefix("L")), number, links)
 
 
 type HeldSequenceUnlinks = Mapping[Path, tuple[HeldSequenceUnlink, ...]]
@@ -3433,10 +3461,11 @@ class LinkedReviewProjection:
     stamps: Mapping[Path, record_store.FileStamp]
     records: tuple[review_items.ReviewItem, ...]
     completed_questions: frozenset[str] = frozenset()
+    view: record_store.ListView = field(default_factory=record_store.list_view)
 
     def current(self, root: Path, members: staff.StaffSnapshot, zone: ZoneInfo, keys: frozenset[str] | None) -> bool:
         return (self.root == root and self.members == members and self.zone == zone and self.keys == keys
-                and review_sources_current(self.stamps))
+                and self.view == record_store.list_view() and review_sources_current(self.stamps))
 
 
 class LinkedReviewCache:
@@ -3508,7 +3537,7 @@ class LinkedReviewCache:
     def _read_disk(root: Path, members: staff.StaffSnapshot, history_scope: record_store.HistoryScope,
                    sources: review_items.LinkedReviewSourceStamps, keys: frozenset[str] | None
                    ) -> tuple[tuple[review_items.ReviewItem, ...], Mapping[Path, record_store.FileStamp] | None]:
-        sources.extend((root, record_store.state_root(), conf.path('change_review'), conf.path('production')))
+        sources.extend((root, record_store.list_root(), conf.path('change_review'), conf.path('production')))
         items = read_linked_reviews(root, members=members, sources=sources, history_scope=history_scope, keys=keys)
         stamps = dict(sources.before_read) if not sources.notices and review_sources_current(sources.before_read) else None
         return tuple(items), stamps
@@ -3957,7 +3986,8 @@ def render_item_detail(root: Path, entry: ListRecord, *, status: change_page.Del
     parked = the_list.parking_active(item.parked_until, today)
     routing = list_routing(names.members, conf.read("review_links"))
     secret = form_secret(root)
-    held = () if held_unlinks is None else held_unlinks.get(list_records.list_folder_identity(entry.keeper), ())
+    folder = record_store.live_list_folder(list_records.list_folder_identity(entry.keeper))
+    held = () if held_unlinks is None else held_unlinks.get(folder, ())
     links = ListLinks.loaded(entry.keeper, held_unlinks=held)
     model = list_settings.read_model(list_records.folder(entry.keeper))
     body = details(entry, today, secret, reviews, names, visibility, replies,
@@ -5341,7 +5371,7 @@ def _notice_delivery(keeper: staff.StaffId, item: list_records.ListItem, request
                      status: change_page.DeliveryStatus) -> ListFeedbackDelivery | change_page.NoMessageDelivery:
     """Send the notice that an item action saved, if it is still pending."""
     notice = the_list.feedback_requests(item).get(request)
-    if notice is None or not notice.can_deliver() or notice.state == "sent":
+    if notice is None or notice.assignment_notice or not notice.can_deliver() or notice.state == "sent":
         return change_page.NoMessageDelivery()
     if notice.action is list_records.ReportVerdict.NOT_FIXED:
         return RepairFeedbackDelivery(keeper, item.id, request)
@@ -5432,7 +5462,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         recipients = feedback.recipient_ids(delivery.keeper)
         repair = feedback.action is list_records.ReportVerdict.NOT_FIXED
         attempted = True
-        separate_words = feedback.action in ("action-words", "scheduled-assignee")
+        separate_words = feedback.action in ("action-words", "not-applied", "moved-form", "scheduled-assignee")
         pending_recipients: set[staff.StaffId] = set()
         failures = change_page.send_once(change_page.SENDER, recipients, message, key=key,
                                          confirm=repair or separate_words or feedback.studio_save_notice
@@ -5483,7 +5513,7 @@ def deliver_with_outcome(submission: ListActionSubmission, *, retry_words: bool 
         item = list_records.load(delivery.keeper, delivery.identity)
         feedback = the_list.feedback_requests(item).get(delivery.request)
         if feedback is not None and (
-                feedback.action in ("action-words", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
+                feedback.action in ("action-words", "not-applied", "moved-form", "scheduled-assignee", list_records.ReportVerdict.NOT_FIXED)
                 or feedback.studio_save_notice
                 or feedback.carries_action_words):
             if feedback.state == "sent" and not feedback.action_words_unconfirmed:
@@ -5786,8 +5816,9 @@ def _go_sends_notice(ledger: Path, keeper: staff.StaffId, feedback: list_records
 
 
 def _retry_feedback(feedback: list_records.PageFeedback) -> bool:
-    return feedback.can_deliver() and (feedback.state == "pending" or feedback.action_words_unconfirmed
-                                       or feedback.state == "alerted" and feedback.studio_save_notice)
+    return (not feedback.assignment_notice and feedback.can_deliver()
+            and (feedback.state == "pending" or feedback.action_words_unconfirmed
+                 or feedback.state == "alerted" and feedback.studio_save_notice))
 
 
 def _feedback_needs_preparation(feedback: list_records.PageFeedback) -> bool:
@@ -5837,6 +5868,8 @@ def recover_pending(ledger: Path, *, send_notice: Callable[[ListFeedbackDelivery
             if stopping():
                 return
             try:
+                if feedback.assignment_notice:
+                    continue
                 if feedback.action == "follower-start":
                     the_list.deliver_start_notice(entry.keeper, entry.item.id, feedback)
                     continue
@@ -6159,7 +6192,7 @@ def project_studio_row(keeper: staff.StaffId, item: list_records.ListItem, revis
                     pictures[link.text] = None
     feedback = ("", "", "")
     if isinstance(sent := the_list.feedback_notice_time(item), datetime):
-        notice = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver())[-1]
+        notice = tuple(notice for notice in the_list.feedback_requests(item).values() if notice.can_deliver() and not notice.assignment_notice)[-1]
         if notice.state == "alerted" and not notice.studio_save_notice:
             feedback = (sent.isoformat(), notice.recipient_id(keeper), notice.alerted_to)
     question_kind = the_list.question_item(item)
@@ -6416,7 +6449,7 @@ def projected_folder_links(scan: the_list.ListProjectionScan,
         index = the_list.projection_links(tuple(grouped))
         if folder in versions:
             published[folder] = versions[folder], index
-        held = () if held_unlinks is None else held_unlinks.get(folder, ())
+        held = () if held_unlinks is None else held_unlinks.get(record_store.live_list_folder(folder), ())
         links[folder] = ListLinks(index.sequence, index.references.get, index.sources, held, index.tags)
     with _link_lock:
         _published_links.clear()

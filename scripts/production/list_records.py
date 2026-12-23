@@ -388,7 +388,8 @@ class PageRequest:
     """Identify the action and its input for a retry."""
 
     request: str
-    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "question", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     "unlink-item", "undo-unlink-item", "link-order", "link-item", "sequence-add", "sequence-unlink",
                     "start-delay", "edit-title", "edit-description", "unpause",
                     "answer-question", "turn-into", "choose-mockup", "work-on-now", "add-to-queue", "queue-move", "queue-top", "queue-bottom", ReportVerdict.WORKS, ReportVerdict.NOT_FIXED]
@@ -460,7 +461,8 @@ class PageFeedback:
     state: Literal["pending", "sent", "alerted"] = "pending"
     alerted_to: str = ""
     read_update: UnreadUpdate | NoUnreadUpdate = NoUnreadUpdate.ABSENT
-    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words",
+    action: Literal["tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied",
                     ReportVerdict.NOT_FIXED] = "tell"
     form_words: str = ""
     parked_until: Parking = NoTimestamp.UNSET
@@ -476,9 +478,13 @@ class PageFeedback:
         return self.priority is NoPriorityWordsRequest.ABSENT or self.priority.save is PriorityWordsSave.SAVED
 
     @property
+    def assignment_notice(self) -> bool:
+        return self.action in ("producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment")
+
+    @property
     def studio_save_notice(self) -> bool:
         return ((self.action == "action-words" and self.origin is PageNoticeOrigin.CLI)
-                or (self.action in ("park", "unpause") and self.origin is PageNoticeOrigin.STUDIO)
+                or (self.action in ("park", "unpause", "moved-form") and self.origin is PageNoticeOrigin.STUDIO)
                 or (self.action == "read" and next_step_go_id(self.request) is None
                     and (self.origin is PageNoticeOrigin.STUDIO or bool(self.form_words.strip()))))
 
@@ -2982,27 +2988,29 @@ def _detail_cache_limit() -> int:
     return conf.read_or_repository("the_list").value("detail_cache_bytes", conf.positive_whole)
 
 
+def _unseen_size(value: object, seen: set[int]) -> int:
+    if isinstance(value, Enum) or id(value) in seen:
+        return 0
+    seen.add(id(value))
+    total = sys.getsizeof(value)
+    if isinstance(value, (tuple, list, frozenset, set)):
+        return total + sum(_unseen_size(child, seen) for child in cast(Iterable[object], value))
+    if isinstance(value, dict):
+        return total + sum(_unseen_size(key, seen) + _unseen_size(child, seen)
+                           for key, child in cast(dict[object, object], value).items())
+    if is_dataclass(value) and not isinstance(value, type):
+        attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
+        if attributes is not None:
+            return total + _unseen_size(attributes, seen)
+        return total + sum(_unseen_size(cast(object, getattr(value, descriptor.name)), seen)
+                           for descriptor in data_fields(value))
+    return total
+
+
 def _decoded_size(text: str, item: ListItem) -> int:
     """Count the item data and the original text once per entry."""
     seen: set[int] = set()
-
-    def size(value: object) -> int:
-        if isinstance(value, Enum) or id(value) in seen:
-            return 0
-        seen.add(id(value))
-        total = sys.getsizeof(value)
-        if isinstance(value, (tuple, list, frozenset, set)):
-            return total + sum(size(child) for child in cast(Iterable[object], value))
-        if isinstance(value, dict):
-            return total + sum(size(key) + size(child) for key, child in cast(dict[object, object], value).items())
-        if is_dataclass(value) and not isinstance(value, type):
-            attributes = cast(dict[str, object] | None, getattr(value, "__dict__", None))
-            if attributes is not None:
-                return total + size(attributes)
-            return total + sum(size(cast(object, getattr(value, descriptor.name))) for descriptor in data_fields(value))
-        return total
-
-    return size(text) + size(item)
+    return _unseen_size(text, seen) + _unseen_size(item, seen)
 
 
 def _forget_decoded_item(path: Path) -> None:
@@ -3471,7 +3479,7 @@ def scan_list_records(*, require_root: bool = False,
     if only_items is not AllItems.INCLUDED and not only_items:
         return ()
     rows: list[ScannedListRow] = []
-    path = record_store.state_root()
+    path = record_store.list_root()
     seen: set[Path] = set()
     held = _held_items.get()
     zone = kept_zone() if held is not None else None
@@ -3768,7 +3776,8 @@ def _read_page_activity(fields: dict[str, object], source: str, *, receipt: bool
     state, alerted_to, target = fields.get("state"), fields.get("alerted_to", ""), fields.get("read_update", "")
     if state not in ("pending", "sent", "alerted") or not isinstance(alerted_to, str) or not isinstance(target, str):
         raise ListError("invalid List feedback log")
-    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "not works")
+    if (action not in ("tell", "remove", "park", "unpark", "read", "unpause", "scheduled-assignee", "follower-start", "action-words", "moved-form",
+                    "producer-assignment", "owner-assignment", "scheduled-assignment", "start-assignment", "not-applied", "not works")
             or action != ReportVerdict.NOT_FIXED and not words.strip()):
         raise ListError("invalid List feedback action")
     recipient = field_text(fields.get("recipient", ""), "feedback recipient")

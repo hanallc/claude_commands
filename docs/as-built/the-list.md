@@ -7,6 +7,53 @@ A unit or showrunner can use `the_list.py update` on its own item (List 1674).
 It can change only the latest status, next step and ETA.
 The List checks the saved owner under the write lock and names the caller in the log.
 
+## The cull report and the New list
+
+Run these commands from the repository root. Keep the reports outside the List store.
+
+1. Create the cull report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py cull --next ~/.claude/docs/plans --asked asked.txt --words words.txt --out cull.md
+   ```
+
+2. Read each item or plan line.
+3. Enter `keep as a Proposal` or `close` in each Answer cell.
+4. Enter the reason in the same row.
+5. Check the report.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py check cull.md
+   ```
+
+6. Create the New list.
+
+   ```sh
+   scripts/lib/py scripts/production/cull_report.py new --out new.md
+   ```
+
+The cull counts each item outside Closed. It compares the totals with the counts from Dec 5.
+A Proposal with the `efficiency` tag counts in both totals. It has one row under Proposals.
+The report counts Proposals that nate requested but gives them no rows.
+Two moves saved nate as the requester of each Proposal that they made: `moved from Review` and `efficiency ledger`.
+These saved requesters prove nothing, thus each of these Proposals has a row with `requester not known`.
+When the original record shows that nate asked, put the item number and the words of the record on one line of the `--asked` file.
+The report then gives the item no row. It shows the words above the tables.
+When nate only answered questions about the Proposal, put the line in the `--words` file.
+The item keeps its row, and the Requester cell shows the words.
+
+Supply `--next` once for each folder. The tool reads lines that start with `- [ ]` in each `*-next.md` file.
+Git blame supplies the author time for each line. Outside Git, the tool uses the file modification time.
+The reports show the time in nate's zone. Age counts full days since the item opened or the line changed.
+An item without an opening time shows `Unknown`.
+
+Keep the counts and source comments when you edit the report.
+The check names missing rows and incomplete decisions. It returns 1 for errors and 0 for a complete report.
+The New list groups New items by owner and excludes Questions.
+Neither command changes the List. A failed read leaves the previous report intact.
+
+## List pages
+
 Each List page calls `workflow.read()` once per build.
 It uses the words in `config/workflow.conf` for each state, mark and type that it shows.
 Records, `data-` attributes, form values, search keys and script maps keep their fixed values.
@@ -373,12 +420,59 @@ A refresh clears a failed action notice when the saved row changes or leaves the
 ## Words of the List
 
 `config/workflow.conf` defines the words for states, marks and types.
-No page or tool uses the reader yet.
+Each List page reads the shown words once per build.
 `scripts/production/workflow.py` uses the common config reader once per pass.
 For example, `read().shown("marks", "needs_me")` reads `marks.needs_me.shown`.
 If the live file is missing, the reader uses the repository file.
 If a word is missing or blank, the reader uses the repository word.
 It keeps the other live words.
+
+## Workflow scan
+
+No command or page uses the scan.
+`scripts/production/workflow_scan.py` reads the numbered List records of one keeper.
+`scan(keeper)` takes no List lock and writes no files.
+It continues after a damaged record.
+It skips readable Closed records and records that disappear before the read.
+
+`workflow.read_rules()` reads the workflow for each type from `config/workflow.conf`.
+It reads each workflow, even if no type selects it.
+It applies local host overrides to marks and workflow rules.
+The start states, steps and end states form separate sets.
+`none` gives an empty set. A missing or blank end for Plan also gives an empty set.
+`findings(items, rules)` uses these rules without reading a file or the clock.
+It accepts Answered and Feature.
+
+Each finding gives the item number, kind and cause.
+The cause groups records with the same fault.
+It uses fixed keys and contains no title or item number.
+A change to a shown word leaves the cause unchanged.
+
+| Kind | Condition | Cause |
+| --- | --- | --- |
+| `UNREADABLE` | `list_records.load` cannot read the record, even if its state is Closed. | `unreadable/<error class>` |
+| `NO_TYPE` | `recorded_item_type` returns `NoItemType`. It ignores the title. | `no_type/none/none` |
+| `STATE` | The item is New or Scheduled and the workflow omits that start state. | `state/<workflow>/<state>` |
+| `STEP` | The workflow omits the step that `shown_step` returns. A Task also permits each code step. | `step/<workflow>/<step>` |
+| `STEP_MISSING` | A Working item has no current step and its workflow has steps. | `step_missing/<workflow>/none` |
+| `MARK` | The file omits the mark. An item without a type uses `none` for the workflow. | `mark/<workflow>/<mark>` |
+
+### Clean days
+
+`scripts/production/scan_days.py` uses dates in nate's time zone.
+`with_result` adds the findings from all scans on each date.
+A day counts once as clean if every scan that day finds zero faults.
+`clean_days` counts clean days after the last day with a finding.
+A day without a scan leaves the count unchanged.
+
+The caller supplies the dates and the limits from `config/the_list.conf`.
+`decide` applies the first rule that matches.
+
+1. Return `REMOVE` when the count reaches `workflow_scan.clean_days` (14).
+2. Return `ASK` after `workflow_scan.question_after_days` (30) days from the start if nobody has asked nate.
+3. Return `CONTINUE` otherwise.
+
+After the question, the scan continues until the count reaches the clean day limit.
 
 ## Owner report
 
@@ -756,6 +850,7 @@ Delivery continues after a failure and reports the first result without confirma
 ## Work queue
 
 Each owner has one queue of List items (List 1103).
+The queue and the work read select items by owner alone. The item keeps its Unit value.
 The item record holds the **Queued** state. `<state root>/<owner>/queue.json` holds only the order.
 An item can hold a `work_group` line, the branch it shares with other items. Start sets it.
 Studio shows a Queued item with the New chip until the queue view comes.
