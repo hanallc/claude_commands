@@ -1267,6 +1267,73 @@ class WorktreeAttributionTests(unittest.TestCase):
                     phase_reservation.StateRefused, f"fixture-claim: {reason}"):
                 _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard="drop")
 
+    def berth_answers(self, *answers: tuple[int, dict[str, object]]) -> Path:
+        """Put a cargo-berth stand-in on PATH. Each release takes the next answer and logs its arguments."""
+        folder = Path(tempfile.mkdtemp(dir=self.case))
+        for number, (code, answer) in enumerate(answers):
+            _ = (folder / f"answer-{number}").write_text(f"echo {shlex.quote(json.dumps(answer))}\nexit {code}\n")
+        calls = folder / "calls"
+        calls.touch()
+        command = folder / "cargo-berth"
+        _ = command.write_text(f"""#!/bin/sh
+if [ "$1" = board ]; then
+    echo {shlex.quote(json.dumps(checkout_board(self.second)))}
+    exit 0
+fi
+answer={shlex.quote(str(folder))}/answer-$(($(wc -l < {shlex.quote(str(calls))})))
+echo "$*" >> {shlex.quote(str(calls))}
+. "$answer"
+""")
+        command.chmod(0o755)
+        path = str(folder) + os.pathsep + os.environ["PATH"]
+        _ = self.enterContext(cast(contextlib.AbstractContextManager[object], mock.patch.dict(os.environ, {"PATH": path})))
+        return calls
+
+    @staticmethod
+    def release_answer(status: str, data: dict[str, object], *, version: int, state: str = "") -> dict[str, object]:
+        payload: dict[str, object] = {"kind": "release", "data": {"reservation_id": "fixture-claim", **data}}
+        if state:
+            payload["reservation_state"] = state
+        return {"output_contract_version": version, "verb": "release", "status": status,
+                "reservations": ["fixture-claim"], "message": "fixture reason", "payload": payload}
+
+    def test_discard_abandons_an_open_claim_in_both_berth_contracts(self) -> None:
+        pending: dict[str, object] = {"status": "checkpointed", "pending_paths": ["code.txt"]}
+        abandoned: dict[str, object] = {"status": "released", "disposition": {"kind": "abandoned"}}
+        for version, code, opened, ended in ((6, 0, "", ""), (7, 8, "open", "ended_now")):
+            with self.subTest(version=version):
+                calls = self.berth_answers((code, self.release_answer("outstanding", pending, version=version, state=opened)),
+                                           (0, self.release_answer("released", abandoned, version=version, state=ended)))
+                self.assertEqual(phase_reservation.release_before_removal(
+                    self.second, self.main, staff.snapshot(), discard="drop"), ["fixture-claim"])
+                self.assertEqual(calls.read_text().splitlines(), [
+                    "release fixture-claim --json", "release --abandon --why drop fixture-claim --json"])
+
+    def test_discard_keeps_each_claim_that_berth_did_not_report_open_with_pending_paths(self) -> None:
+        pending: dict[str, object] = {"status": "checkpointed", "pending_paths": ["code.txt"]}
+        rewritten: dict[str, object] = {"status": "evidence_revalidated"}
+        for code, status, data, state in ((9, "outstanding", pending, "open"), (4, "outstanding", pending, "unknown"),
+                                          (6, "outstanding", pending, "unknown"), (0, "outstanding", pending, "open"),
+                                          (8, "outstanding", pending, ""), (8, "trunk_rewritten", rewritten, "open")):
+            with self.subTest(code=code, status=status, state=state):
+                calls = self.berth_answers((code, self.release_answer(status, data, version=7, state=state)))
+                with self.assertRaisesRegex(phase_reservation.StateRefused, "fixture-claim: fixture reason"):
+                    _ = phase_reservation.release_before_removal(self.second, self.main, staff.snapshot(), discard="drop")
+                self.assertEqual(calls.read_text(), "release fixture-claim --json\n")
+
+    def test_release_claim_confirms_only_an_ended_reservation_in_both_berth_contracts(self) -> None:
+        for version, code, status, state, expected in (
+                (6, 0, "integrated", "", "integrated"), (6, 0, "released", "", "released"), (6, 0, "outstanding", "", ""),
+                (7, 0, "integrated", "already_ended", "integrated"), (7, 0, "object_unknown", "already_ended", "released"),
+                (7, 0, "released", "ended_now", "released"), (7, 8, "outstanding", "open", ""),
+                (7, 9, "object_unknown", "open", ""), (7, 0, "released", "open", ""), (7, 2, "trunk_rewritten", "already_ended", "")):
+            with self.subTest(version=version, code=code, status=status, state=state):
+                _ = self.berth_answers((code, self.release_answer(status, {}, version=version, state=state)))
+                refused = (contextlib.nullcontext() if expected
+                           else self.assertRaisesRegex(phase_reservation.StateRefused, "fixture reason"))
+                with refused:
+                    self.assertEqual(phase_reservation.release_claim(self.second, "fixture-claim", "", keep_work=False), expected)
+
     def test_checkout_removal_accepts_berth_release_after_an_unrecorded_checkpoint(self) -> None:
         owner, directory, checkout = self.finished_phase_without_checkpoint()
         checkout.mkdir()

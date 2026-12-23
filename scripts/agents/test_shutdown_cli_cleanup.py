@@ -1063,13 +1063,15 @@ class RetireUnitTests(RetireUnitFixture):
 
     def test_a_finished_berth_reservation_is_released_on_replay(self) -> None:
         unit = shutdown.retirement_find_unit("alpha", "alpha")
-        for stdout, stderr in (("already has a final disposition", ""),
-                               ("", "already has a final disposition")):
-            with self.subTest(stdout=stdout, stderr=stderr):
+        ended = json.dumps({"output_contract_version": 7, "payload": {"kind": "no_facts", "reservation_state": "already_ended"}})
+        for code, stdout, stderr in ((5, "already has a final disposition", ""),
+                                     (5, "", "already has a final disposition"),
+                                     (5, ended, ""), (0, "", ""), (8, "", ""), (9, "", "")):
+            with self.subTest(code=code, stdout=stdout, stderr=stderr):
                 output = io.StringIO()
                 with (mock.patch.object(shutdown, "retirement_reservations", return_value=("reservation-1",)),
                       mock.patch.object(shutdown, "retirement_run", return_value=subprocess.CompletedProcess(
-                          ["cargo-berth"], 5, stdout, stderr)), redirect_stdout(output)):
+                          ["cargo-berth"], code, stdout, stderr)), redirect_stdout(output)):
                     shutdown.retirement_release_reservations(unit, settings=conf.read("production"))
                 self.assertEqual(output.getvalue(), "")
         output = io.StringIO()
