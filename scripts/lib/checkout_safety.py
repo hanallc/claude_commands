@@ -145,6 +145,8 @@ class WorktreeKeepReason(Enum):
     PRODUCTION_CHECKOUT = "a production registers the worktree or its branch, or the production check failed"
     MERGE_GATE = "the worktree is the gate checkout of a merge checkpoint"
     LOCK_HELD = "a process holds the checkout lock"
+    OPEN_WORK = "an open phase or worker task uses the worktree"
+    WORK_UNREADABLE = "the phase or worker task records cannot be read"
     UNSTARTED = "the worktree has no recorded commit of its own"
     AWAITING_MAIN = "the worktree has commits outside origin/main"
     ANCESTRY_UNAVAILABLE = "Git could not check whether the worktree is on origin/main"

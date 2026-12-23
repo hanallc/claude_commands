@@ -962,9 +962,10 @@ class FinishedWorktreeTests(unittest.TestCase):
             lock = held.enter_context(landed.with_name("landed.lock").open("a"))
 
             def check_then_take_lock(source: Path, unit_folder: Path, unit: str, snapshot: staff.StaffSnapshot, *,
-                                     keep_unstarted: bool = False) -> tuple[Path, ...]:
+                                     keep_unfinished_work: finished_worktrees.UnfinishedWorkCheck,
+                                     ) -> tuple[Path, ...]:
                 # A process takes the checkout lock after the last check and before the removal.
-                found = check(source, unit_folder, unit, snapshot, keep_unstarted=keep_unstarted)
+                found = check(source, unit_folder, unit, snapshot, keep_unfinished_work=keep_unfinished_work)
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return found
 
@@ -985,6 +986,17 @@ class FinishedWorktreeTests(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(late, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def other_run(self) -> Path:
+        run = self.base / "other-run"
+        phase = run / "phases/edit"
+        phase.mkdir(parents=True)
+        _ = (phase / "worktree").write_text(str(self.workspace / "proof/unit/landed"))
+        record = Path(os.environ["STAFF_FILE"])
+        data = cast(dict[str, list[dict[str, object]]], json.loads(record.read_text()))
+        data["rows"][0]["run"] = str(run)
+        _ = record.write_text(json.dumps(data))
+        return run / "progress_history_state.json"
+
     def test_report_mode_lists_only_a_landed_worktree(self) -> None:
         printed = self.sweep("report")
         units = self.workspace / "proof/unit"
@@ -994,6 +1006,36 @@ class FinishedWorktreeTests(unittest.TestCase):
             self.assertNotIn(f"{units / name} ", printed)
         for name in (*FINISHED, *KEPT):
             self.assertTrue((units / name / ".git").exists(), name)
+
+        state = self.other_run()
+        path = units / "landed"
+        busy = f"kept {path}: an open phase or worker task uses the worktree"
+        unreadable = f"kept {path}: the phase or worker task records cannot be read"
+        listed = f"kept for a manual removal list: {path} (sweep, finished worktree)"
+        (state.parent / "phases/invalid/worktree").mkdir(parents=True)
+        command = ["assign", "--cwd", str(path)]
+        for case, contents, expected in (
+            ("open phase", '{"open_phases":[{"id":"edit"}]}', busy),
+            ("worker", json.dumps({"pass": {"impl": {"status": "active", "launcher_command": command}}}), busy),
+            ("subfolder", json.dumps({"pass": {"impl": {
+                "status": "active", "launcher_command": ["assign", f"--cwd={path}/src"]}}}), busy),
+            ("closed", json.dumps({"open_phases": [], "pass": {"impl": {
+                "status": "completed", "launcher_command": command}}}), listed),
+            ("broken", "{", unreadable),
+            ("wrong shape", '{"open_phases":{}}', unreadable),
+            ("missing phase", '{"open_phases":[{"id":"missing"}]}', listed),
+            ("invalid checkout", '{"open_phases":[{"id":"invalid"}]}', unreadable),
+        ):
+            with self.subTest(case=case):
+                _ = state.write_text(contents)
+                printed = self.sweep("report")
+                self.assertIn(expected, printed)
+                if expected == unreadable:
+                    diagnostic = f"cannot read the phase and worker task records of {state.parent}: "
+                    self.assertEqual(printed.count(diagnostic), 1)
+                    self.assertTrue(printed.partition(diagnostic)[2].splitlines()[0].strip())
+                if expected != listed:
+                    self.assertNotIn(listed, printed)
 
     def test_remove_mode_keeps_finished_worktrees_without_proof(self) -> None:
         record = sweep.FINISHED_WORKTREE_RULE.path()
@@ -1089,19 +1131,26 @@ class FinishedWorktreeTests(unittest.TestCase):
     def test_remove_mode_keeps_a_worktree_that_became_a_unit_home_after_the_list(self) -> None:
         units = self.workspace / "proof/unit"
         listed = sweep.finished_worktree_rows
+        state = self.other_run()
+        record = Path(os.environ["STAFF_FILE"])
+        original = record.read_text()
 
         def list_then_move_home(
                 plan: removal_guard.RemovalList | removal_guard.ListMode, *,
                 scope: finished_output.SweepScope = finished_output.ALL_SWEEP_FOLDERS) -> list[sweep.FinishedWorktree]:
             rows = listed(plan, scope=scope)
-            staff = Path(os.environ["STAFF_FILE"])
-            _ = staff.write_text(staff.read_text().replace(str(units / "home"), str(units / "landed")))
+            if adoption == "phase":
+                _ = state.write_text('{"open_phases":[{"id":"edit"}]}')
+            else:
+                _ = record.write_text(original.replace(str(units / "home"), str(units / "landed")))
             return rows
 
-        with mock.patch.object(sweep, "finished_worktree_rows", list_then_move_home):
-            printed = self.sweep("remove")
-        self.assertIn(f"kept {str(units / 'landed')!r}: it is no longer a finished worktree", printed)
-        self.assertTrue((units / "landed/.git").exists())
+        for adoption in ("home", "phase"):
+            with self.subTest(adoption=adoption), mock.patch.object(sweep, "finished_worktree_rows", list_then_move_home):
+                printed = self.sweep("remove")
+                self.assertIn(f"kept {str(units / 'landed')!r}: it is no longer a finished worktree", printed)
+                self.assertTrue((units / "landed/.git").exists())
+            _ = record.write_text(original)
 
     def test_checkout_adoption_after_the_final_read_conflicts_with_removal(self) -> None:
         from scripts.worktree import worktrees

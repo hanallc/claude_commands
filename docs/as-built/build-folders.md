@@ -542,6 +542,8 @@ A worktree is finished when all of these are true:
    With no proof, the scan cannot prove the worktree free, and the sweep keeps every finished worktree for that round.
 4. The sweep only: a commit was made in it. Its HEAD reflog has a commit, cherry-pick, revert, rebase pick or merge commit.
    This keeps a worktree that a unit made for its next work, also after a fast-forward to main.
+5. The sweep keeps a worktree if any open phase or worker task names it or a folder inside it.
+   The sweep checks all open staff runs again before removal and keeps the worktree if it cannot read the records.
 
 Report mode lists each finished worktree with the reason `finished worktree` and removes nothing.
 In removal mode, the sweep requests normal release of the checkout's Berth reservations under the checkout lock.

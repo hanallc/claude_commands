@@ -6294,6 +6294,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
         print(f"kept every finished worktree: {removal_guard.single_line(error)}")
         return []
     units = {row.name for row in snapshot.rows if row.kind == "unit"}
+    unfinished = finished_worktrees.open_work(snapshot)
     rows: list[FinishedWorktree] = []
     notices = SWEEP_NOTICES.get()
     if isinstance(scope, finished_output.AllSweepFolders):
@@ -6315,7 +6316,7 @@ def finished_worktree_rows(plan: removal_guard.RemovalList | removal_guard.ListM
                 continue
             try:
                 assessed = finished_worktrees.assess_unit_worktrees(
-                    source, unit_folder, unit_folder.name, snapshot, keep_unstarted=True)
+                    source, unit_folder, unit_folder.name, snapshot, keep_unfinished_work=unfinished)
             except (OSError, ValueError, subprocess.SubprocessError, worktree_records.Refused) as error:
                 print(f"kept the worktrees of {unit_folder}: {removal_guard.single_line(error)}")
                 continue
@@ -6362,7 +6363,8 @@ def _remove_checked_finished_worktree(row: FinishedWorktree, snapshot: staff.Sta
     from scripts.direct import phase_reservation
 
     still = finished_worktrees.finished_unit_worktrees(
-        row.source, row.unit_folder, row.unit_folder.name, snapshot, keep_unstarted=True)
+        row.source, row.unit_folder, row.unit_folder.name, snapshot,
+        keep_unfinished_work=finished_worktrees.open_work(snapshot))
     if row.path not in still:
         print(f"kept {str(row.path)!r}: it is no longer a finished worktree")
         return 0

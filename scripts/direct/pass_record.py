@@ -655,6 +655,36 @@ def open_passes(state: dict[str, object]) -> dict[str, dict[str, object]]:
     }
 
 
+def open_worker_folders(state: dict[str, object]) -> set[Path]:
+    """Read the working folders from the saved commands of open tasks."""
+    raw = object_dict(state.get("pass", {}))
+    if raw is None:
+        raise ValueError("Invalid worker tasks")
+    slots = pass_slots(state)
+    if "instance_id" not in raw and len(slots) != len(raw):
+        raise ValueError("Invalid worker slot")
+    if any(task.get("status") not in ("active", "refused", "completed", "error", "canceled", "interrupted")
+           for task in slots.values()):
+        raise ValueError("Invalid worker status")
+    folders: set[Path] = set()
+    for task in open_passes(state).values():
+        saved = task.get("launcher_command", [])
+        command = string_list(saved)
+        if saved != command:
+            raise ValueError("Invalid launcher command")
+        for index, argument in enumerate(command):
+            name, separator, value = argument.partition("=")
+            if name != "--cwd":
+                continue
+            if not separator and index + 1 < len(command):
+                value = command[index + 1]
+            folder = Path(value)
+            if not folder.is_absolute():
+                raise ValueError("Invalid worker folder")
+            folders.add(folder)
+    return folders
+
+
 def worker_launcher(command: list[str], name: str) -> list[str]:
     """Resolve saved target arguments through the current worker name."""
     result = list(command)
