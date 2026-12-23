@@ -1768,7 +1768,8 @@ The table includes tests that run through `cargo-tile-real`.
 The table excludes `gate.py --promote-only`.
 It scans agent and detached scopes and excludes session launchers, agents, bare shells, and queued work.
 It also excludes commands with waiting or admitted descendants in a separate scope.
-The table shows Command, Owner, Pid, Age, Current CPU, and CPU total.
+The table shows Command, Owner, Age, Current CPU, and CPU total, then the Kill control at the row end (List 1076).
+The tip of Kill shows the PID with a copy icon.
 An empty table shows “No test runs outside the queue now.”
 Each outside row, each kept place and the Mac offline row has a **New item for <name>** button, as a queue row has. The new item carries the row fields as evidence (List 595).
 
@@ -4101,6 +4102,8 @@ It reads seven days of journal records for each new service. It reads retained s
 Its default is 300 seconds. A timed-out refresh shows an error in the card.
 If the next refresh is due, it starts when the feed receives the previous result.
 The background task updates the marks for both time windows. The live memory refresh does not wait for it.
+Run times and the time to fix show no seconds from one minute up: 30s, 16m, 1h 10m, 2d 3h (List 882).
+The AWS costs card uses the same form.
 
 A row selection requests the two newest excerpts from `/console/builds/scheduled-runs`.
 The route accepts same-origin GET requests on the Tailscale address.
