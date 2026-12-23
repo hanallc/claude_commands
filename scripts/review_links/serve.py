@@ -3570,7 +3570,8 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
         server = cast(ReviewLinksServer, self.server)
         allowed = (server.mode is ServerMode.LIVE if operator_checked
                    else self.build_kill_allowed(required_origin=True))
-        if not self.valid_request_token(fields["token"][0]) or not allowed:
+        # The server checked the token before it stored the Kill. The token can change before the replay.
+        if not allowed or not (operator_checked or self.valid_request_token(fields["token"][0])):
             self.json_response(403, {"reason": "The Kill request is not authorized. Confirm again."})
             return
         try:
@@ -7733,7 +7734,8 @@ class ReviewLinksServer(ThreadingHTTPServer):
                 # Recover Go first because its message includes the producer's next-step notice.
                 recover("List Go", partial(recover_goes, self.store_folder, stopping=stopping))
                 recover("List feedback", partial(
-                    recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping))
+                    recover_list, self.store_folder, send_notice=self.deliver_list_notice, stopping=stopping,
+                    held=self.list_request_held))
                 recover("Scheduled notice", partial(new_item.recover_scheduled_notices, self.root, stopping=stopping))
         startup_recovery = threading.Thread(target=recover_pending, name="Review startup recovery", daemon=True)
         startup_recovery.start()
@@ -7758,6 +7760,11 @@ class ReviewLinksServer(ThreadingHTTPServer):
             print(f"review-links capture recovery worker: {error}", file=sys.stderr)
 
         self.refresh_list_projections()
+
+    def list_request_held(self, request: str) -> bool:
+        """Tell if a stored send still repeats this List request."""
+        return any(parse_qs(body.decode(errors="replace")).get("request") == [request]
+                   for path in LIST_ACTION_PATHS for body in self.send_holds.active_bodies(path))
 
     def start_image_request(self, request_id: str) -> None:
         with self._image_request_lock:

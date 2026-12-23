@@ -6924,7 +6924,7 @@ addEventListener('DOMContentLoaded', async () => {
                               started_review_server(("127.0.0.1", 0), review_link.review_root()) as restarted):
                             recover_list.assert_called_once_with(
                                 restarted.store_folder, send_notice=restarted.deliver_list_notice,
-                                stopping=ANY)
+                                stopping=ANY, held=restarted.list_request_held)
                     self.assertEqual([call.args[0] for call in first.call_args_list], [producer, showrunner])
                     retry.assert_called_once_with(*first.call_args_list[0].args)
                     self.assertEqual(retry.call_args.args[0], producer)
