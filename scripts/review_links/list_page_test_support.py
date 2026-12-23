@@ -174,13 +174,14 @@ async function reviewCardPosition(card){
   row:card.querySelector('[data-review-card-updates]').getBoundingClientRect().height,
   dark:win.matchMedia('(prefers-color-scheme:dark)').matches};
 }
+/** Check the card after a 409 that the test makes. The callers of pressOldReviewForm check the real reply. */
 async function checkReviewCardConflict(card,layout,check,advance){
  const win=card.defaultView,request=win.fetch;
  const form=()=>card.querySelector('[data-review-form]');
  const show=card.querySelector('[data-show-record-updates]'),notice=card.querySelector('[data-review-card-notice]');
- const wait=ready=>new Promise((resolve,reject)=>{
+ const wait=(ready,description)=>new Promise((resolve,reject)=>{
   const observer=new win.MutationObserver(finish);
-  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('The Review card did not change.'));},8000);
+  const timer=setTimeout(()=>{observer.disconnect();reject(new Error('Timed out: '+description+'. The card says: '+notice.textContent));},8000);
   function finish(){
    if(ready()){clearTimeout(timer);observer.disconnect();resolve();}
   }
@@ -190,22 +191,26 @@ async function checkReviewCardConflict(card,layout,check,advance){
  const revision=form().elements.revision.value,original=form();
  const nextBody='The source changed while the card was open.';
  const reason='This item changed. '+('Check the current revision before saving. '.repeat(20)).trim();
- let posts=0,status,kept;
+ let posts=0;
  win.fetch=async(url,options)=>{
-  const savesVerdict=options?.method==='POST' && url===win.location.pathname;
-  if(savesVerdict) posts++;
-  const response=await request.call(win,url,options);
-  if(!savesVerdict) return response;
-  // The server keeps the press of an old form and applies nothing. The card still handles a 409.
-  status=response.status;
-  kept=await response.clone().json();
-  return status===200 && kept.applied===false ? new win.Response(JSON.stringify({reason}),{status:409}) : response;
+  if(options?.method!=='POST' || url!==win.location.pathname) return request.call(win,url,options);
+  posts++;
+  return new win.Response(JSON.stringify({reason}),{status:409});
  };
  try{
   const before=await reviewCardPosition(card);
   await advance();
+  // A refusal comes from a server that has read the change.
+  const end=performance.now()+8000;
+  const readRevision=async()=>{
+   const page=card.createElement('template');
+   page.innerHTML=await (await request.call(win,win.location.href,{cache:'no-store'})).text();
+   return page.content.querySelector('[data-card-body]').content.querySelector('[name="revision"]').value;
+  };
+  while(await readRevision()===revision)
+   if(performance.now()>end) throw new Error('Timed out: the server reads the changed source');
   submit();
-  await wait(()=>!show.hidden && !original.dataset.sending);
+  await wait(()=>!show.hidden && !original.dataset.sending,'the refused card offers Show updates');
   const after=await reviewCardPosition(card);
   const marker=notice.textContent;
   check(before.dark && after.dark,'The Review card uses dark mode.');
@@ -218,8 +223,6 @@ async function checkReviewCardConflict(card,layout,check,advance){
   if(layout==='phone') check(win.top.innerWidth===390 && win.frameElement.closest('dialog').hasAttribute('data-fullscreen'),
    'The phone card fills the List dialog at 390 pixels.');
   if(layout==='standalone') check(win===win.top,'The standalone card runs outside an iframe.');
-  check(status===200 && kept.kept===true && kept.applied===false && kept.action==='Works',
-   'The server keeps the press of the old form and does not apply it. '+JSON.stringify({status,kept}));
   check(marker==='Not saved: '+reason && notice.title===marker,
    'The fixed row shows the refusal and keeps the full reason in its title.');
   check(form()===original && form().elements.revision.value===revision &&
@@ -231,7 +234,7 @@ async function checkReviewCardConflict(card,layout,check,advance){
   form().elements.feedback.value=edited;
   form().elements.feedback.dispatchEvent(new win.Event('input',{bubbles:true}));
   show.click();
-  await wait(()=>show.hidden);
+  await wait(()=>show.hidden,'Show updates shows the current card');
   check(form().elements.revision.value!==revision && notice.textContent===marker &&
    form().elements.feedback.value===edited && card.querySelector('[data-review-body]').textContent.includes(nextBody),
    'Show updates applies the new revision and keeps the edit and failure reason.');
@@ -242,6 +245,25 @@ async function checkReviewCardConflict(card,layout,check,advance){
  }finally{
   win.fetch=request;
  }
+}
+/** Press Works on a form that became old. The page gets the real reply of the server. */
+async function pressOldReviewForm(card,words,advance){
+ const win=card.defaultView,request=win.fetch,form=card.querySelector('[data-review-form]');
+ await advance();
+ form.elements.feedback.value=words;
+ form.elements.feedback.dispatchEvent(new win.Event('input',{bubbles:true}));
+ const reply=new Promise((resolve,reject)=>{
+  win.fetch=async(url,options)=>{
+   try{
+    const response=await request.call(win,url,options);
+    if(options?.method==='POST' && url===win.location.pathname)
+     resolve({status:response.status,...await response.clone().json()});
+    return response;
+   }catch(error){reject(error);throw error;}
+  };
+ });
+ form.requestSubmit(form.querySelector('[value="works"]'));
+ return reply;
 }
 """
 

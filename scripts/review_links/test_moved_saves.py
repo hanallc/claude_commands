@@ -21,7 +21,8 @@ from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
 from scripts.production.staff_test_support import fixture_member
-from scripts.review_links import answer_sources, change_page, for_you, for_you_page, list_page, moved_saves, new_item_dialog
+from scripts.review_links import answer_sources, change_browser, change_page, for_you, for_you_page, list_page, moved_saves
+from scripts.review_links import new_item_dialog
 from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_save_bug
 from scripts.review_links import review_submissions, save_receipts, send_hold
 from scripts.review_links.review_links_test_support import ReviewLinksServerFixture
@@ -378,6 +379,49 @@ class MovedSaveTests(ReviewLinksServerFixture):
         assert item.conversation is not None
         self.assertEqual(item.conversation.messages[-1].request, "review/" + "a" * 32)
         self.assertFalse(the_list.has_open_question_to_nate(item))
+
+    def test_an_equal_browser_answer_after_the_move_returns_the_saved_answer(self) -> None:
+        case = self.review_fixture()
+        owner = case.ready_submission_recipient()
+        members = staff.snapshot()
+        keeper = review_submissions.list_producer(conf.read("console"), members)
+        assert isinstance(keeper, staff.StaffRow)
+        list_settings.write_routes(list_records.folder(keeper.id), {Family.QUESTIONS: Route.MOVED})
+        scope = read_production(owner, members)
+        identities = update_registration.QuestionStaff.for_record(members)
+        title = "Which layout should the page use?"
+        parts = update_registration.QuestionParts(ask=title, context="Both choices fit the page.",
+                                                  items=[], recommend="", choices=[])
+        with patch.object(update_registration, "review_open_question",
+                          return_value=update_registration.ReviewedQuestion("Checked", "Checked")):
+            update_registration.ask(scope, title, parts, case.fixture.unit.id, update_registration.Ranking(),
+                                    identities=identities)
+        record, = update_registration.question_records(scope, identities)
+        key = review_items.question_record_key(record)
+        revision = urlencode({"question_revision": change_browser.question_route(record, members).signature})
+        action = "/console/changes.html"
+
+        def answer(words: str) -> tuple[int, dict[str, object]]:
+            hold = send_hold.new_hold_id()
+            status, body = self.post(action, case.body(key, "answer", words) + "&" + revision,
+                                     headers={send_hold.REQUEST_HEADER: hold})
+            if status == 202:
+                # The earlier save of this question still sends its message.
+                saved = self.server.send_holds.result(hold, wait=TEST_HANG_GUARD_SECS)
+                assert isinstance(saved, send_hold.HeldResponse), saved
+                status, body = saved.status, saved.body
+            return status, cast(dict[str, object], json.loads(body))
+
+        with (patch.object(self.server, "root", case.root),
+              patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()) as sent):
+            for _ in range(2):
+                self.assertEqual(answer("Keep the draft."), (200, {"answer": "Keep the draft."}))
+            self.assertEqual(update_registration.read_question_record(record.path).status, "closed")
+            self.assertEqual(the_list.feedback_requests(list_records.load(keeper.id, record.path.stem)), {})
+            self.assertEqual(answer("Use the other draft.")[0], 200)
+            notice, = the_list.feedback_requests(list_records.load(keeper.id, record.path.stem)).values()
+            self.assertIn("Use the other draft.", notice.words)
+            self.assertEqual(sum("Keep the draft." in cast(str, call.args[2]) for call in sent.call_args_list), 1)
 
     def test_close_registered_refusal_after_move(self) -> None:
         case, _, row = self.filed_studio_team_question()

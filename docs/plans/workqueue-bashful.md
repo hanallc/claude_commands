@@ -35,7 +35,7 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
   - New code goes into a new module. A shared file gets only the connection. Source: `unit-rules.md`.
   - A thing that nate sees and that no approved picture shows is a question for workqueue. Source: `brief-bashful.md`.
   - A new record field needs a format release. Report it to workqueue. Do not add it. Source: `split.md`, section 4.
-- **Fresh facts:** Phases 4 to 6 use code that other units have not merged. Before the dispatch of each one, merge main and run `/plan:to_phased_plan` on this file.
+- **Fresh facts:** Phases 5 to 8 use code that other units have not merged. Before the dispatch of each one, merge main and run `/plan:to_phased_plan` on this file.
 
 ## Phases
 
@@ -65,48 +65,31 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Ruled out:** three.js, because only the older mockup uses it; an actor that the page guesses from the text of an event.
 
-### Phase 2 — The validation run and its four-part record (step 30a, frame)  · status: todo
+### Phase 2 — The validation run and its four-part record (step 30a, frame)  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
+`list_copy.py validate --report <folder>` runs a fixed list of operations on a fresh sealed copy and writes `report.json`. `list_copy.py compare <approved folder> <new folder>` prints each operation and part that is different, and returns 1 for a difference.
 
-**Goal:** `list_copy.py validate --report <folder>` runs a fixed list of operations on a fresh sealed copy and writes the same four-part result on each run.
-
-**Spec:**
-1. An operation has a fixed name, the test items that it uses, and one action: a tool command of a scripted role, or a press in the box browser. The operations are data in one table, in their run order.
-2. The script makes its own test roles (one producer, two units) and test items in the copy. Each has a name in the list. A result names a role or an item by that name, never by its number or staff ID. Only test items have a test role as owner.
-3. For each operation, record:
-   1. the changed records: each store file that changed, as the changed fields of the named record;
-   2. the outbox lines that the operation added;
-   3. the work read of each test role: for each item its row of the result table, its place and its reason;
-   4. for each test item that the operation changed, the state, marks, step and buttons that its page shows, each by its fixed name in `config/workflow.conf`; for a page action also the kind of result at once and later: `waits`, `applied` or `error`.
-4. The fixed clock is a stand-in file, `stand_ins/clock/usercustomize.py`. The box adds its folder to `PYTHONPATH` for a validation run only. It moves `time.time` and `datetime.now` of each Python process by one offset, which it reads from a file in `/sealed/work`. The run starts at one fixed time. The script changes the offset to move the clock. A trial on Dec 22 showed that `the_list.now()` follows this stand-in through `scripts/lib/py`. The monotonic clock stays real, so each time limit works. The browser of the box gets the same offset.
-5. In a result, write a time that an operation made as the name of that operation. Write each planned time as its difference from the fixed start.
-6. `list_copy.py compare <approved folder> <new folder>` prints each operation whose result is different, with its part, and ends with 1. The cutover uses it in its step 1.
-7. A part that main cannot give yet has the value `not built`, with the step that brings it. The report counts these. This is a scope note of this plan; Phase 5 removes them.
-8. The report names the revision, the number of operations, each failure and each `not built` part.
-9. The first operations prove the frame: add an item for each type that main has, queue, move, start, deliver and close.
+- `validation_list.OPERATIONS` is the table. An `Operation` holds one `Tool` command of a scripted role or one `Press` in the box browser.
+- The run makes one producer and two units, and its own test items. A result names them, never a number or a staff ID.
+- Each `OperationResult` has four parts: the changed record fields, the new outbox lines, the work read of each role, and what the page of each changed item shows. Page words have their fixed names from `config/workflow.conf`.
+- A part that main cannot give is `NotBuilt(step)`. The report lists it as `not built` with its step. Only a failed operation makes `validate` return 1.
+- A read failure names its part. The other parts and the later operations continue.
+- The clock starts at noon UTC on January 1, 2030. Each operation starts one hour after the last one. `box.set_clock` writes the offset, and `stand_ins/clock/usercustomize.py` applies it to `time.time()` and `datetime.now()` of each Python process. The browser uses the same offset.
 
 **Files:**
-- `scripts/list_copy/validation.py` — new: the run in the box and the record
-- `scripts/list_copy/validation_list.py` — new: the operations, the test roles and the test items
-- `scripts/list_copy/validation_result.py` — new: the result form, its names and the comparison
-- `scripts/list_copy/test_validation.py` — new: tests
-- `scripts/list_copy/stand_ins/clock/usercustomize.py` — new: the clock
-- `scripts/list_copy/box.py` — the clock option
+- `scripts/list_copy/validation.py` — the run in the box and the four parts
+- `scripts/list_copy/validation_list.py` — the roles and the operations
+- `scripts/list_copy/validation_result.py` — the result form, its names and the comparison
+- `scripts/list_copy/stand_ins/clock/usercustomize.py`, `scripts/list_copy/box.py` — the clock
 - `scripts/list_copy/list_copy.py` — the commands `validate` and `compare`
-- `docs/as-built/list-copy.md` — the commands and the clock
+- `scripts/list_copy/test_validation.py` — the tests
+- `docs/as-built/list-copy.md` — the commands, the report and the clock
 
-**Workers:** 2 writers — the result form is separate from the run.
-- `impl` — `validation.py`, `validation_list.py`, `box.py`, the clock, `list_copy.py`, `docs/as-built/list-copy.md`; hub: `list_copy.py`
-- `test` — opens as impl: `validation_result.py`, `test_validation.py`
+**Binds later work:** the forms of `Operation`, `OperationResult` and `NotBuilt`; the comparison ignores the revision.
 
-**State:** only files in the sealed copy and the report folder
-
-**Constraints from prior phases:** none. This phase can run beside Phase 1 on its own branch (workqueue, Dec 22). That branch does not change this plan document or `proof.py`. The validation uses `Page`, `ScriptedRole`, `PageServer` and `box_browser` as they are.
-
-**Acceptance gate:** `list_copy/test_validation.py` passes, the type check is clean and the affected gate passes. Two runs on two fresh copies give equal results. A run with one changed operation makes `compare` name that operation. The real stores have no change, as part 4 of the proof of the seal shows.
+**Gotchas:** monotonic time stays real, so time limits work. A projection repeats its item, so the report gives only its name and a change mark. A failed notice can follow a successful save.
 
 ### Phase 3 — The operations that main has (step 30a, first part)  · status: todo
 
@@ -177,7 +160,96 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Acceptance gate:** `review_links/test_sequence_view.py` and the List page tests pass, the type check is clean and the affected gate passes. A browser picture from a sealed copy, with a long sequence, agrees with `a63419d2475f`. Each Sequence control that stays works in the box browser.
 
-### Phase 5 — The operations of the new model (step 30a, second part)  · status: todo
+### Phase 5 — The move of the proposals (step 14D)  · status: todo
+
+**Depends on:** none in this plan. Outside this plan: the general move tool (`origin/grumpy-p12`) for the start; `record_details` and the new record form of sleepy, and the release of step 14C, for the merge.
+
+#### Work Order
+
+**Goal:** the proposal records move into their List items with one tool run, and each writer uses the item when the route says "moved".
+
+**Spec:**
+1. `/home/natepiano/rust/hanadocs/showrunners/workqueue/proposal-move-contract.md` is the specification. Its tables of destinations, fields, history, old links and writers are the acceptance list.
+2. Add the row `Family.PROPOSALS` to `FAMILY_MOVES` in `family_move.py`. Use the general tool of grumpy. Do not make a second move tool.
+3. The stop makes the map, and the move uses only this map. A record that changes after the map stops the move before the first write. The route changes at the release only.
+4. Each writer in section 6 of the contract finds the item by the old key and writes to `record_details` or to the item. No writer changes a proposal file after the move.
+5. The creation of new records belongs to sleepy. Changes to `serve.py` and `review_actions.py` go to grumpy as text.
+6. The move changes no title, state, type, owner, producer, queue place, mark or updated time. It sends no message.
+7. The proof runs the full move on a fresh sealed copy, stops it at the first item write, at the last item write and at the route change, and restores each time.
+
+**Files:**
+- `scripts/production/family_move.py` — the row for the proposals
+- `scripts/production/proposal_move.py` — new: read, compare, join and save of one proposal
+- `scripts/production/proposal_issue.py` — the writers
+- `scripts/review_links/decision_items.py` — the writers of the List part
+- `scripts/review_links/decision_store.py` — the store of an answer
+- `scripts/style/style_proposals.py` — the style decisions
+- `scripts/production/new_records.py` — the form of the proposal details
+- `scripts/production/the_list.py` — `_record_decision` only
+- `scripts/production/family_move_proof.py` — the connection to the proof of the family
+- `scripts/production/proposal_move_proof.py` — new: the actions of this family on a sealed copy
+- `scripts/production/test_proposal_move.py` — new: tests, one for each writer with the route at "moved"
+- `commands/next.md` — the changed commands
+- `commands/issue.md` — the changed commands
+- `commands/unit/direct.md` — the changed commands
+- `commands/showrunner/proposal.md` — the changed commands
+- `commands/showrunner/nightly.md` — the changed commands
+- `docs/direct/final_gate_commit.md` — the changed commands
+- `docs/style_production.md` — the changed commands
+- `docs/as-built/style-showrunner.md` — the changed commands
+- `docs/as-built/the-list.md` — the move of the proposals
+
+**Workers:** 1 writer + 1 tester — the move and its writers share one record form.
+- `impl` — the tool files and the documents
+- `test` — `test_proposal_move.py` and the changed expectations of the present proposal tests
+
+**State:** on the real List nothing before the live stop. Proofs use a sealed copy.
+
+**Constraints from prior phases:** none from this plan.
+
+**Acceptance gate:** the tests pass, the type check is clean, the affected gate passes, and the proof passes on a sealed copy. An independent review compares the contract with the code. The commit goes to simone before Dec 24, 06:00 +07. The live stop is planned for Dec 24, 14:00 +07.
+
+### Phase 6 — The move of the efficiency lines (step 14E)  · status: todo
+
+**Depends on:** Phase 5. Outside this plan: the release of step 14D for the merge.
+
+#### Work Order
+
+**Goal:** the ledger lines of the nightly review move into their List items, and the nightly review works with List items when the route says "moved".
+
+**Spec:**
+1. `/home/natepiano/rust/hanadocs/showrunners/workqueue/efficiency-move-contract.md` is the specification. Its tables are the acceptance list.
+2. Add the row `Family.EFFICIENCY` to `FAMILY_MOVES`. Use the parts of Phase 5 that fit both families.
+3. The move makes exactly one new item, for line 35. Lines 6, 7 and 34 stay stored, and their old links show the stored line read only.
+4. Each writer in section 6 of the contract uses the item. `candidates.py next` keeps the order of gain. `candidates.py outcome` accepts `L<n>` and the old `E<n>`.
+5. The creation of new records belongs to sleepy. The read-only view of a stored line is in `serve.py`: grumpy gets that change as text.
+6. The proof is the proof of Phase 5 with this family.
+
+**Files:**
+- `scripts/production/family_move.py` — the row for the efficiency lines
+- `scripts/production/efficiency_move.py` — new: read, compare, join and save of one line
+- `scripts/nightly_review/candidates.py` — the writers of the nightly review
+- `scripts/review_links/efficiency_reviews.py` — the review records
+- `scripts/review_links/decision_items.py` — the writers of the List part
+- `scripts/review_links/decision_store.py` — the store of an answer
+- `scripts/review_links/review_page.py` — the two readers of a linked card that expect a ledger position
+- `scripts/production/family_move_proof.py` — the connection to the proof of the family
+- `scripts/production/efficiency_move_proof.py` — new: the actions of this family on a sealed copy
+- `scripts/production/test_efficiency_move.py` — new: tests, one for each writer with the route at "moved"
+- `commands/showrunner/nightly.md` — the changed commands
+- `docs/as-built/the-list.md` — the move of the efficiency lines
+
+**Workers:** 1 writer + 1 tester — as in Phase 5.
+- `impl` — the tool files and the documents
+- `test` — `test_efficiency_move.py` and the changed expectations of the present nightly review tests
+
+**State:** on the real List nothing before the live stop. Proofs use a sealed copy.
+
+**Constraints from prior phases:** Phase 5 sets the form of a family row and of its proof.
+
+**Acceptance gate:** the tests pass, the type check is clean, the affected gate passes, and the proof passes on a sealed copy. An independent review compares the contract with the code. The commit goes to simone before Dec 24, 11:00 +07. The live stop is planned for Dec 24, 19:00 +07.
+
+### Phase 7 — The operations of the new model (step 30a, second part)  · status: todo
 
 **Depends on:** Phase 3. Outside this plan: steps 21B, 22B, 23B, 25 and 26B.
 
@@ -208,9 +280,9 @@ Read /home/natepiano/rust/hanadocs/showrunners/workqueue/brief-bashful.md and do
 
 **Acceptance gate:** `list_copy/test_validation.py` passes, the type check is clean and the affected gate passes. The report has no `not built` entry. Two runs give equal results.
 
-### Phase 6 — The report for nate (step 30, parts b to e)  · status: todo
+### Phase 8 — The report for nate (step 30, parts b to e)  · status: todo
 
-**Depends on:** Phase 5. Outside this plan: steps 17, 27B, 28B and 29, and the result of step 29a.
+**Depends on:** Phase 7. Outside this plan: steps 17, 27B, 28B and 29, and the result of step 29a.
 
 #### Work Order
 

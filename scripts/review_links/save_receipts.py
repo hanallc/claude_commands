@@ -83,7 +83,7 @@ def check(path: str, headers: Mapping[str, str], body: bytes, request_id: str) -
             except FileNotFoundError:
                 return NotDone()
             due = pending["due"]
-        return _browser(root, fields, due)
+        return browser_receipt(root, fields, due)
     if route.path in serve.LIST_ACTION_PATHS:
         return _list_action(root, fields, send_hold.action_id(request_id))
     if route.path in (go_ledger.GO_PATH, go_ledger.GO_NO_PATH):
@@ -157,13 +157,17 @@ def decide(root: Path, path: str, fields: dict[str, str], key: str, request: str
                 if isinstance(conversation, Partly) or isinstance(prior, NotDone):
                     prior = conversation
         elif since:
-            prior = _browser(root, fields, since)
+            prior = browser_receipt(root, fields, since)
         if (key.startswith(("question/", "submission/question/"))
                 and isinstance(row, list_records.ScannedListRow) and row.item.question_registration):
             registration = update_registration.read_question_metadata(row.item.id, row.item.question_registration)
             ordinary = (registration.status == "open" and row.item.state is not list_records.ItemState.CLOSED
                         and row.item.conversation is not None
                         and row.item.conversation.turn is not list_exchange.ConversationTurn.CLOSED)
+        if (path not in serve.CARD_SAVE_PATHS and not ordinary and isinstance(prior, NotDone)
+                and key.startswith(("question/", "submission/question/"))):
+            # A closed question accepts no new answer, so an equal form repeats the saved one.
+            prior = browser_receipt(root, fields, 0.0)
     if isinstance(prior, Partly) or isinstance(prior, Done) and "studio_url" not in prior.response:
         return moved_saves.Decision(action.ORIGINAL, prior)
     moved = _message_receipt(root, row, request, fields.get("feedback", ""))
@@ -206,7 +210,7 @@ def _message_receipt(root: Path, row: list_records.ScannedListRow | moved_saves.
                  "studio_url": url, "detail_closed": True})
 
 
-def _browser(root: Path, fields: dict[str, str], due: float) -> Receipt:
+def browser_receipt(root: Path, fields: dict[str, str], due: float) -> Receipt:
     """Delivery recovery owns a pending message after the browser saves the action."""
     key, outcome, words = fields["row"], fields["outcome"], fields["feedback"]
     status = change_page.DeliveryStatus(root)

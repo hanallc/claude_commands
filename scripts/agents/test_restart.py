@@ -1751,7 +1751,7 @@ class MixedRestartTests(ShutdownTestCase):
                   patch.object(herdr.Herdr, "order_tabs", autospec=True, side_effect=herdr.Herdr.order_tabs) as orders,
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 options = (["--only", ",".join(str(row.id) for row in workers)] if role_case == "selected" else [])
-                self.assertEqual(shutdown.main([command, "--all", *options]), 0, errors.getvalue())
+                self.assertEqual(shutdown.main([command, "--all", *options]), 1 if role_case == "selected" else 0, errors.getvalue())
             launched_sessions = {cast(dict[str, object], panes[pane]["agent_session"])["value"] for pane in launches}
             report = output.getvalue() + errors.getvalue()
             if role_case:
@@ -2115,10 +2115,13 @@ class RestartTests(RestartTestCase):
         return str(self.rows[int(pane.rsplit("p", 1)[1])].current_session)
 
     def stop(self, identity: str, *, deadline: float = math.inf,
+             on_target: Callable[[staff.SessionProcessGeneration], None] | None = None,
              codex: herdr.CodexConversations | None = None,
              runs: dict[str, list[str]] | None = None) -> stop_resume.Stopped:
         _ = deadline, codex, runs
         row = next(row for row in self.rows if row.current_session == identity)
+        if on_target is not None:
+            on_target(staff.SessionProcessGeneration(123, "fixture-start"))
         self.stops.append(str(row.id))
         self.running.discard(str(row.current_session))
         return stop_resume.Stopped(str(row.current_session), 123)
@@ -2165,6 +2168,92 @@ class RestartTests(RestartTestCase):
         launch.assert_not_called()
         self.assertEqual(scans.call_count, 1)
         self.assertIn(f"{row.name}: unchanged", output.getvalue())
+
+        def refusal(identity: str, *, on_target: Callable[[staff.SessionProcessGeneration], None],
+                    **_options: object) -> stop_resume.StopFailed:
+            on_target(staff.SessionProcessGeneration(990100, "fixture-start"))
+            return stop_resume.StopFailed(identity, "fixture signal refusal")
+
+        for pid, state, expected in (
+                (990100, sessions.LiveSessionProcess(990100), 1),
+                (990199, sessions.SessionNotLive(), 0),
+                (990199, sessions.LiveSessionProcess(990100), 1)):
+            with (self.subTest(pid=pid, state=state), redirect_stdout(io.StringIO()) as output,
+                  patch.object(sessions, "process_liveness", return_value=state),
+                  patch.object(herdr, "read_conversation", side_effect=[herdr.LiveConversation("claude", (990101,))]),
+                  patch.object(restart, "_after_unconfirmed_stop", return_value=herdr.LiveConversation("claude", (pid,))) as check,
+                  patch.object(stop_resume, "stop", side_effect=refusal)):
+                code = shutdown.main(["restart", "--all", "--only", row.id])
+                self.assertIn(f"agents restart: {1 - expected} of 1 sessions back.", output.getvalue())
+                if expected:
+                    check.assert_not_called()
+                    self.assertIn("fixture signal refusal", output.getvalue())
+                    self.assertIn("The session did not stop, so this command did not restart it", output.getvalue())
+                else:
+                    self.assertIn(f"{row.name}: The session is back.", output.getvalue())
+                self.assertEqual(code, expected)
+                self.assertEqual(self.launches, [])
+
+        with (patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
+              patch.object(sessions, "process_liveness", return_value=sessions.SessionLivenessUnknown("unreadable")),
+              patch.object(stop_resume, "stop", side_effect=refusal),
+              patch.object(restart, "_after_unconfirmed_stop") as check,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["restart", "--all", "--only", row.id]), 1)
+            check.assert_not_called()
+            self.assertIn("fixture signal refusal. Could not confirm the restart", output.getvalue())
+            self.assertEqual(shutdown_record.read(), [row.id])
+
+        for kind in ("claude", "codex"):
+            exited = Event()
+
+            def late_exit(_pid: int, _started: str) -> sessions.SessionNotLive:
+                exited.set()
+                return sessions.SessionNotLive()
+
+            def conversation(*_args: object) -> herdr.LiveConversation | herdr.StoppedConversation:
+                if not exited.is_set():
+                    return herdr.LiveConversation("claude", (990100,))
+                if kind == "codex":
+                    return herdr.LiveConversation("codex", (990199,))
+                return herdr.StoppedConversation()
+
+            with (self.subTest(late_exit=kind), redirect_stdout(io.StringIO()) as output,
+                  patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([row])),
+                  patch.object(sessions, "process_liveness", side_effect=late_exit),
+                  patch.object(restart, "_after_unconfirmed_stop", side_effect=conversation) as check,
+                  patch.object(stop_resume, "stop", side_effect=refusal),
+                  patch.object(restart, "start_row", return_value="w1:p0") as start):
+                code = shutdown.main(["restart", "--all", "--only", row.id])
+                check.assert_called_once()
+                if kind == "claude":
+                    start.assert_called_once()
+                    self.assertEqual(code, 0)
+                    self.assertEqual(shutdown_record.read(), [])
+                else:
+                    start.assert_not_called()
+                    self.assertEqual(code, 1)
+                    self.assertIn("fixture signal refusal. Could not confirm the restart", output.getvalue())
+                    self.assertEqual(shutdown_record.read(), [row.id])
+
+        with (patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation("codex", ())),
+              patch.object(restart, "session_launch", return_value=("codex", {}, [])),
+              patch.object(stop_resume, "stop", return_value=stop_resume.StopFailed(str(row.current_session), "no client")),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["restart", "--all", "--only", row.id]), 1)
+        self.assertIn("no client. Could not confirm the restart", output.getvalue())
+        self.assertEqual(shutdown_record.read(), [row.id])
+
+        path = self.root / "refused.log"
+        self.running.add(str(row.current_session))
+        with (path.open("ab") as log, patch.dict(os.environ),
+              patch.object(sessions, "process_liveness", return_value=sessions.LiveSessionProcess(990100)),
+              patch.object(stop_resume, "stop", side_effect=refusal)):
+            self.inherited_log = log.fileno()
+            self.assertEqual(self.detached_stop(path, ["restart", "--all", "--only", row.id]), 1)
+        lines = path.read_text().splitlines()
+        self.assertEqual([line for line in lines if line.startswith("agents restart:")], ["agents restart: 0 of 1 sessions back."])
+        self.assertEqual(sum("fixture signal refusal" in line for line in lines), 1)
 
     def test_restart_keeps_a_daemon_thread_pending_after_process_exit(self) -> None:
         self.running.clear()
@@ -3569,6 +3658,24 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(output.getvalue().splitlines()[1:], [
             "agents stop --all: 1 of 1 sessions stopped.", "Nothing for you to do."])
 
+        original = staff.native_id(str(uuid5(NAMESPACE_URL, "upkeep-original-session")))
+        current = replace(producer, current_session=original)
+
+        def change_session(_row: staff.StaffRow, _deadline: float) -> None:
+            nonlocal current
+            current = launched
+
+        with (patch.object(staff, "initial_snapshot", side_effect=lambda: staff.StaffSnapshot((current,))),
+              patch.object(staff, "wait_for_upkeep_row", side_effect=change_session),
+              patch.object(staff, "exit"),
+              patch.object(herdr, "read_conversation", side_effect=conversation),
+              patch.object(restart, "stop_row", return_value=True) as stop,
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(shutdown.main(["stop", "--all", "--only", original]), 0)
+            self.assertIn("1 of 1 sessions stopped", output.getvalue())
+            stop.assert_called_once()
+            self.assertEqual(stop.call_args.args[0], launched)
+
     def test_restart_prints_the_report_when_the_log_directory_is_unavailable(self) -> None:
         row = self.rows[0]
         logs = self.root / "logs"
@@ -3744,20 +3851,35 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         conversation = moved.parent.with_name(worktree_links.project_folder(old)) / moved.name
         self.assertTrue(conversation.exists())
         environment = cast(Mock, herdr.prepare_session_environment)
+
+        def record_turns(_identity: str, _pane: str) -> None:
+            if not self.launches:
+                return
+            self.assertTrue(moved.is_file())
+            opening = cast(herdr.OpeningPrompt, cast(Mock, herdr.launch_prepared_agent).call_args.args[5])
+            _ = opening.before_prompt(herdr.SessionTranscript(self.root / ".claude2", row.current_session))
+            with moved.open("a") as stream:
+                for role, content in (("user", opening.text), ("assistant", "Resumed work")):
+                    _ = stream.write(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), "type": role,
+                        "message": {"role": role, "content": content}}) + "\n")
+
         for command, stops in ((["restart", "--only", str(row.id)], []),
                                (["restart", "--all", "--only", str(row.id)], [str(row.id)])):
-            with self.subTest(command=command), redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(shutdown.main(command), 0)
+            with (self.subTest(command=command), redirect_stdout(io.StringIO()) as output,
+                  patch.object(herdr.Herdr, "remember_row_tab", side_effect=record_turns)):
+                self.assertEqual(shutdown.main(command), 0 if stops else 1, output.getvalue())
                 self.assertEqual(self.stops, stops)
                 self.assertEqual([name for name, _pane in self.launches], [row.name] * len(stops))
                 self.assertEqual(moved.exists(), bool(stops))
                 self.assertEqual(conversation.exists(), not stops)
                 if stops:
+                    self.assertEqual(output.getvalue().splitlines()[1:], [
+                        "agents restart: 1 of 1 sessions back.", f"{row.name}: The session is back."])
                     self.assertEqual(environment.call_args.args[1], str(self.root))
                 else:
                     self.assertEqual(output.getvalue().splitlines()[1:], [
                         "agents restart: 0 of 1 sessions back.",
-                        f"{row.name}: The session already runs, so this command did not restart it. To restart it, run agents restart --all --only {row.id}."])
+                        f"{row.name}: The session already runs, so this command did not restart it. Run agents restart --all --only {row.id} to restart it."])
 
     def test_restart_account_without_all_filters_saved_session_accounts(self) -> None:
         self.account_processes()
@@ -3778,6 +3900,49 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         self.assertEqual(shutdown_record.read(), [str(row.id) for row in self.rows])
 
     def test_restart_all_only_dry_run_lists_only_the_requested_live_row(self) -> None:
+        stopped = self.rows[2]
+        self.running.remove(str(stopped.current_session))
+        for flags in (["--dry-run"], []):
+            with self.subTest(flags=flags), redirect_stdout(io.StringIO()) as output:
+                code = shutdown.main(["restart", "--all", "--only", f"missing,{self.rows[1].name},{stopped.id}", *flags])
+                lines = output.getvalue().splitlines()
+                self.assertIn("0 of 3 sessions back", lines[1])
+                for reference in ("missing", self.rows[1].name):
+                    self.assertEqual(lines.count(f"{reference}: No staff row has this ID."), 1)
+                self.assertEqual(lines.count(
+                    f"{stopped.name}: The session does not run. Run agents restart --only {stopped.id} to start it."), 1)
+                self.assertEqual(code, 0 if flags else 1)
+
+        snapshots = iter([staff.StaffSnapshot(self.rows)])
+        remaining = staff.StaffSnapshot(self.rows[:2])
+        with (self.subTest(case="removed during discovery"), redirect_stdout(io.StringIO()) as output,
+              patch.object(staff, "initial_snapshot", side_effect=lambda: next(snapshots, remaining))):
+            code = shutdown.main(["restart", "--all", "--only", stopped.id])
+            self.assertIn("0 of 1 sessions back", output.getvalue())
+            self.assertIn(f"{stopped.id}: No staff row has this ID.", output.getvalue())
+            self.assertEqual(code, 1)
+
+        owner = self.rows[0]
+        child = replace(stopped, kind="worker", unit_type=staff.NotUnit(), parent=staff.ReportsTo(owner.id),
+                        worktree=staff.PresentWorktree("other-machine", self.root))
+        with (self.subTest(case="remote worker"), redirect_stdout(io.StringIO()) as output,
+              patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((owner, child))),
+              patch.object(worker_panes, "observe_parents", return_value={owner.id: [worker_panes.ClosedWorker(child)]})):
+            self.assertEqual(shutdown.main(["restart", "--all", "--only", child.id]), 1)
+            self.assertIn("The session is on other-machine", output.getvalue())
+            self.assertNotIn("Run agents restart --only", output.getvalue())
+
+        for row, reason in (
+                (replace(stopped, worktree=staff.RemovedWorktree(remote.local_machine(), self.root)), "was removed"),
+                (replace(stopped, paused=staff.Paused("2026-12-01", "user", "pause")), "pause hold"),
+                (replace(stopped, exited=staff.Exited("2026-12-01", "user", "exit")), "exit hold"),
+                (replace(stopped, worktree=staff.PresentWorktree("other-machine", self.root)), "other-machine")):
+            with (self.subTest(reason=reason), redirect_stdout(io.StringIO()) as output,
+                  patch.object(staff, "initial_snapshot", return_value=staff.StaffSnapshot((row,)))):
+                self.assertEqual(shutdown.main(["restart", "--all", "--only", row.id]), 1)
+                self.assertIn(reason, output.getvalue())
+                self.assertNotIn("Run agents restart --only", output.getvalue())
+
         self.account_processes()
         for account, requested in (([], self.rows[0]), (["claude3"], self.rows[1])):
             with self.subTest(account=account), redirect_stdout(io.StringIO()) as output:
@@ -3867,6 +4032,18 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 path = cast(Path, detach.call_args.kwargs["log"])
                 self.assertEqual(output.getvalue().splitlines(), [
                     f"{path}  agents restart runs in the background. Read its report in this log."])
+
+        self.account_processes()
+        owner, excluded = self.rows[:2]
+        with (patch.dict(os.environ, {"CODEX_THREAD_ID": str(owner.current_session)}),
+              patch.object(stop_resume, "detach", side_effect=self.launch_detached) as detached,
+              patch.object(restart, "stop_row", return_value=True),
+              patch.object(restart, "start_row", return_value="w1:p0"),
+              redirect_stdout(io.StringIO())):
+            self.assertEqual(shutdown.main(["restart", "claude3", "--all", "--only", f"{owner.id},{excluded.id}"]), 0)
+        log = cast(Path, detached.call_args.kwargs["log"]).read_text()
+        self.assertIn("1 of 1 sessions back", log)
+        self.assertNotIn(excluded.name, log)
 
     def test_detached_restart_restores_saved_workers_without_stopping_them(self) -> None:
         owner = self.rows[0]
@@ -3996,6 +4173,46 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
             self.assertEqual(restart.restart(only=(child.id, owner.id)), 0)
         self.assertEqual(starts, [owner.id, child.id])
         self.assertEqual(shutdown_record.read(), [])
+
+        def start_after_stop(row: staff.StaffRow, _record: staff.StaffSnapshot, _client: herdr.Herdr, *,
+                             resume_checks: restart.DirectorResumeChecks, **_options: object) -> str:
+            if row.id == child.id:
+                resume_checks.worker_restores.attempts[row.id] = owner, worker.RestoreReport(restored={child.id})
+            starts.append(row.id)
+            return "w1:p0"
+
+        for refused, unreadable, has_target in (
+                (owner, False, True), (child, False, True), (owner, True, True), (owner, False, False)):
+            starts.clear()
+            def stop(identity: str, *, on_target: Callable[[staff.SessionProcessGeneration], None],
+                     **_options: object) -> stop_resume.Stopped | stop_resume.StopFailed:
+                if identity == refused.current_session:
+                    if has_target:
+                        on_target(staff.SessionProcessGeneration(990100 if refused == owner else 990101, "fixture-start"))
+                    return stop_resume.StopFailed(identity, "fixture refusal")
+                return stop_resume.Stopped(identity, 990100)
+
+            def restore(_parent: staff.StaffId, *, report: worker.RestoreReport, **_options: object) -> worker.ExitCode:
+                report.restored.add(child.id)
+                return worker.ExitCode.OK
+
+            with (self.subTest(refused=refused.name, unreadable=unreadable, has_target=has_target),
+                  patch.object(staff, "initial_snapshot", return_value=record),
+                  patch.object(restart, "live_rows", return_value=restart.CompleteLiveRows([child, owner])),
+                  patch.object(stop_resume, "stop", side_effect=stop),
+                  patch.object(sessions, "process_liveness", return_value=(
+                      sessions.SessionNotLive() if refused == child else sessions.LiveSessionProcess(990100))),
+                  patch.object(restart, "_after_unconfirmed_stop", side_effect=OSError("launch facts unavailable") if unreadable else None,
+                               return_value=herdr.LiveConversation("claude", (990199,))),
+                  patch.object(worker, "restore", side_effect=restore),
+                  patch.object(restart, "start_row", side_effect=start_after_stop),
+                  redirect_stdout(io.StringIO()) as output):
+                code = shutdown.main(["restart", "--all", "--only", f"{owner.id},{child.id}"])
+                self.assertIn(f"{owner.name} / impl: The session is back.", output.getvalue())
+                if refused == owner:
+                    self.assertIn("fixture refusal. The session did not stop", output.getvalue())
+                self.assertEqual(code, 1 if refused == owner else 0, output.getvalue())
+                self.assertEqual(starts, [child.id] if refused == owner else [owner.id])
 
     def test_restart_only_keeps_worker_and_owner_operations_within_selected_rows(self) -> None:
         owner = self.rows[0]
@@ -5804,6 +6021,39 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                     self.assertEqual(errors.getvalue(), "")
                     self.assertEqual(shutdown_record.read(), [])
 
+        row = self.rows[0]
+        locked = False
+        operation = staff.row_operation
+        remove = shutdown_record.remove_started
+
+        @contextmanager
+        def lock(reference: str) -> Generator[None]:
+            nonlocal locked
+            with operation(reference):
+                locked = True
+                try:
+                    yield
+                finally:
+                    locked = False
+
+        def remove_locked(entries: list[str]) -> None:
+            self.assertTrue(locked, "the retry removed the saved entry outside the row lock")
+            remove(entries)
+
+        for reads in (2, 3, 4):
+            with (self.subTest(stopped_reads=reads), patch.object(staff, "row_operation", side_effect=lock),
+                  patch.object(shutdown_record, "remove_started", side_effect=remove_locked),
+                  patch.object(herdr, "read_conversation", side_effect=[
+                      *[herdr.StoppedConversation()] * reads, *[herdr.LiveConversation("claude", (990100,))] * 2]),
+                  patch.object(herdr, "launch_prepared_agent", side_effect=ValueError("fixture placement failed")) as launch,
+                  redirect_stdout(io.StringIO()) as output):
+                code = shutdown.main(["restart", "--only", row.id])
+                launch.assert_called_once()
+                self.assertEqual(output.getvalue().splitlines()[1:], [
+                    "agents restart: 1 of 1 sessions back.", f"{row.name}: The session is back."])
+                self.assertEqual(code, 0)
+                self.assertEqual(shutdown_record.read(), [])
+
     def test_stopped_director_second_start_failure_stays_pending_without_an_anomaly(self) -> None:
         row = self.rows[0]
         self.running.clear()
@@ -5942,7 +6192,7 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
         shutdown_record.save([retired.id, other])
         with (patch.object(staff, "initial_snapshot", return_value=record),
               patch.object(restart, "start_row") as start, redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(shutdown.main(["restart", "--only", retired.id]), 0)
+            self.assertEqual(shutdown.main(["restart", "--only", retired.id]), 1)
 
         start.assert_not_called()
         self.assertEqual(shutdown_record.read(), [other])
