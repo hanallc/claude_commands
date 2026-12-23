@@ -212,7 +212,10 @@ def checked(child: ProductionDocument, caller: str | staff.StaffRow, ending: End
 
 
 def herdr_tab_open(name: str, ending: EndingTab) -> bool:
-    """Find the showrunner's native pane or retained shell after the ending pane closes."""
+    """Find the showrunner's native pane or retained shell after the ending pane closes.
+
+    The unit in the ending pane becomes this showrunner, so its other retained shells count too.
+    """
     shared = herdr.shared_session()
     if not any(session["name"] == shared for session in herdr.live_sessions()):
         return False
@@ -220,11 +223,16 @@ def herdr_tab_open(name: str, ending: EndingTab) -> bool:
     record = staff.initial_snapshot()
     entries = pane_launch.read(pane_launch.record_directory() / f"{shared}.json")
     references = pane_launch.named_references(name, record, entries)
-    return any(not isinstance(ending, EndingUnitTab) or pane["pane_id"] != ending.pane_id
-               for reference in references
-               if isinstance(reference, pane_launch.NativeLaunchReference)
-               or (owner := record.by_id(reference.id)) is not None and development_roles.base_kind(owner.kind) == "showrunner"
-               for pane in pane_launch.reference_panes(reference, record, client, entries))
+    showrunner = {reference for reference in references
+                  if isinstance(reference, pane_launch.NativeLaunchReference)
+                  or (owner := record.by_id(reference.id)) is not None and development_roles.base_kind(owner.kind) == "showrunner"}
+    panes: list[dict[str, object]] = [dict(pane) for pane in client.panes()]
+    if isinstance(ending, EndingUnitTab):
+        ends = [pane for pane in panes if pane["pane_id"] == ending.pane_id]
+        showrunner.update(pane_launch.StaffLaunchReference(owner) for owner in client.scan_row_panes(record, ends).found)
+        panes = [pane for pane in panes if pane["pane_id"] != ending.pane_id]
+    evidence = pane_launch.NativePaneEvidence(panes, client.scan_row_panes(record, panes))
+    return any(pane_launch.reference_panes(reference, record, client, entries, evidence=evidence) for reference in showrunner)
 
 
 def account_directory(selected: ClaudeLaunchAccount) -> Path:

@@ -1003,6 +1003,7 @@ Recovery resumes the retained conversation only when no other live session carri
 `agents cast SESSION producer NAME` checks the live profile and validates the proposed row before it writes the cast journal.
 The preview also validates an existing row that matches the proposed profile.
 The command resolves the session ID or tab name first. Several matching tabs always cause a refusal.
+If no tab matches, the refusal lists the tab name and session ID of each live conversation without a staff row.
 Only the same conversation can continue the saved job. The journal records three stages.
 
 1. At `started`, the command reads the same conversation again and uses its current model and effort.
@@ -1037,6 +1038,7 @@ The command checks the repository and staff role before admission.
 It does not wait for an open turn or form. Finish them first, because the stop ends them.
 The preview shows the source folder, unit worktree, branch, accounts and named row with the live model and effort.
 The cast saves this row before the stop. The default unit profile stays the same.
+After the unit opens in another pane, the cast closes the source pane under the same conditions as a producer cast.
 The cast saves a record for the showrunner and unit before it writes the profile.
 The terminal prints `agents cast SESSION unit NAME --showrunner SHOWRUNNER` with the conversation ID and options before the stop.
 Repeat that command after an interruption. The cast removes its record after it clears the opening and launch intent.

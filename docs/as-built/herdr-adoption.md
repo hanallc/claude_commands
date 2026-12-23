@@ -361,7 +361,8 @@ The command waits for the showrunner's registration before it attaches the child
 **Promotion.** `agents promote UNIT [NEW_NAME]` checks the showrunner profile before it stops the unit.
 It saves the conversation, document, account and unit type in `promotions/<unit>.json` in the parent's Git directory.
 The shared stop preserves workers. The child resumes the same conversation through `add_showrunner`.
-A failed start prints the `add_unit.py --resume` command for recovery.
+The tab check before the stop also finds another open shell of the same unit.
+A failed start prints the same `agents promote` command. Run it again after you correct the cause.
 A retry completes the opening and attachment of a running child without another start.
 The command removes the journal after attachment and worker restoration.
 

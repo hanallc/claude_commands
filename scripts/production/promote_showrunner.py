@@ -378,17 +378,6 @@ def account_line() -> str:
     return "showrunners account"
 
 
-def restore_line(promotion: Promotion) -> str:
-    """Resume the stopped unit with its type. add_unit reads the saved plan from the unit record."""
-    config = unit_config.read(promotion.worktree, cleanup=False)
-    if isinstance(config, unit_config.ConfigMissing):
-        return f"add_unit.py with --unit-type {promotion.unit_type} --resume {promotion.native.session_id}; {config.reason}"
-    return "~/.claude/scripts/lib/py ~/.claude/scripts/production/add_unit.py " + shlex.join([
-        "--production", promotion.parent.name, promotion.unit,
-        "--unit-type", promotion.unit_type,
-        "--resume", promotion.native.session_id, "--cwd", str(promotion.worktree)])
-
-
 def default_document(parent: Production, name: str, record: staff.StaffSnapshot) -> Path:
     """Find the unit's recorded production document before any role change."""
     pending = promotion_record(parent, name)
@@ -638,7 +627,7 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.StaffParent, r
             return 1
         if started == 2:
             print(f"{unit} is stopped and did not start as a showrunner. "
-                  + f"Bring it back as the unit it was with: {restore_line(promotion)}")
+                  + f"Correct the cause above, then run {parent_source.retry}")
             return 1
         code = finish(promotion, started, moved)
         if code == 0:
