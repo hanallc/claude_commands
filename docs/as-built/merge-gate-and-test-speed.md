@@ -85,6 +85,8 @@ The assignment must match the gate's placement episode and submitting process.
 The queue must confirm that the saved attempt is current.
 The gate checks a supplied assignment at startup.
 The assignment source key must match the checkout for `--tests-only`, `--affected`, and `--types-only`.
+A failed read of the checkout key is not a changed source, so the gate reads the key a second time.
+When both reads fail, the refusal gives the two reasons.
 Hand tests and type checks submit their commit through the prepared copy wrapper.
 If a prepared gate lacks an assignment, it requests placement and confirms the grant before it runs.
 A checkpoint gate requests placement after it creates the merge tree.
@@ -1507,6 +1509,8 @@ When main moves, the group first runs `git merge-tree` for each pending row on t
 A row that does not merge by itself goes back at once, before any gate.
 A main check has no rows, so it cannot find such a conflict.
 When no run was red and all pending rows were green together, they run whole once on the new main. They split only after a red run.
+That whole run has no test when main moved only by documents, only by settings commits, or with no file change.
+A document that a test names is test input, so its move needs the test.
 Otherwise the planner checks the new main.
 The split parts of the pending rows stay, so the bisect does not start again.
 The planner uses the saved ledger when it already has the necessary test evidence.
@@ -1541,6 +1545,7 @@ Publish each green part before continuing the bisect:
 3. Validate the exact tip when the production uses `validate_and_push`.
 4. If validation changes the tree, run the full gate on the validated commit before publishing it.
 5. Use `change_review.add_changes` to add each change to its List item before the push.
+   The Change-Review line of the unit fills the entry in this step. A line that waits for a step or for its image fills it after the push.
 6. Record and push the accepted tip. Fast-forward the showrunner checkout when it is safe.
 7. Promote the part. Complete each checkpoint and save its receipts, including any ancestor carried by the part.
 
@@ -1554,6 +1559,8 @@ The group returns it after its current step and tests the other rows again.
 A group with no plan returns it before any test run. During the first test run, the group checks the line
 every `return_poll_seconds` (merge_groups config, default 15), stops that run and returns the row (List 5821).
 That run tests every row, so its result cannot serve the other rows. A later run finishes first.
+The search reads the line before it starts more runs. After a request it starts none, and the group returns the
+checkpoint when the live runs end.
 The push validation of a part stops in the same way when the request names a row of that part.
 The group reads the line one more time before it saves the pushing step. After that step the command refuses the return.
 A group stopped at `adding_entries` also returns it; the run removes the unpublished entries first.

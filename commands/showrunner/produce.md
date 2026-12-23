@@ -249,7 +249,12 @@ When you have no text for nate, end the turn with `—` alone.
       Worker limits follow the holds registry and `quota_alert`.
   - **Hold or block a build target only on nate's explicit request; never reserve it with words.**
     This rule covers each `/build:hold` hold and each `/build:mac block`.
-    Put his quoted words, with the place and the time, in the reason.
+    Quote nate in the reason.
+    Only nate can order a clear of running work.
+    Give `--words '<quote>' --tab '<tab>' --time HH:MM` with each clear. Use the zone of `--zone`.
+    The command cannot prove that the words are real.
+    Release only your own holds. Ask a producer to end another agent's hold.
+    A producer must ask the other production's producer and supply the answer with `--words`.
     A go from nate for a Mac run means a normal queued run, not a Mac hold.
     Source: nate, in a producer session, 2026-11-23 about 12:14 PST: "yes a hold has
     to be explicitly requested by me - but i don't know how you are making

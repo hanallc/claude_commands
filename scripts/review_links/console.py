@@ -21,7 +21,7 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 
 from scripts.accounts import accounts, moves, refusals
 from scripts.lib import atomic_file, conf, file_lock, models_registry, registry_rows
-from scripts.production import list_records, staff, the_list, workflow
+from scripts.production import list_records, record_store, staff, the_list, workflow
 from scripts.production.development_roles import is_test_kind
 from scripts.production.change_review import ChangeReviewError
 from scripts.production.production_doc import Refusal
@@ -46,7 +46,7 @@ REVIEW_PLACE_SCRIPT = review_legacy.SCRIPT + r"""function legacyReviewPlace(para
 }
 """
 ICON_NAMES = frozenset(("list-checks", "inbox", "hammer", "cloud", "server", "hard-drive", "image", "message-circle-question", "panel-left-close",
-                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug"))
+                        "panel-left-open", "menu", "refresh-cw", "sparkle", "users", "search", "torus", "clapperboard", "bell", "plug", "workflow"))
 SETTINGS_ICON = ('<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
                  'stroke-width="1.8" stroke-linejoin="round"><path d="m9 3-.7 2.7-2 .9L3.8 6 2 9l1.9 1.9v2.2L2 15l1.8 3 '
                  '2.5-.6 2 .9L9 21h6l.7-2.7 2-.9 2.5.6 1.8-3-1.9-1.9v-2.2L22 9l-1.8-3-2.5.6-2-.9L15 3Z"/>'
@@ -644,17 +644,24 @@ class NewsItemCache:
         self._root: Path = root
         self._lock: Lock = Lock()
         self._interval: NewsItemInterval | NewsItemsUnread = NewsItemsUnread()
+        self._view: record_store.ListView = record_store.ListView()
 
     def report(self, pages: tuple[ConsolePage, ...], opened: str, *,
                read_items: Callable[[tuple[ConsolePage, ...]], NewsItemSets]) -> tuple[str, ...]:
         """Refresh the item sets when due and record what this tab has seen."""
         seconds = conf.read("review_links").number("page_refresh_seconds")
-        with self._lock:
+        def collect() -> tuple[record_store.ListView, NewsItemInterval]:
             interval = self._interval
-            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages
+            view = record_store.list_view()
+            if (isinstance(interval, NewsItemsUnread) or interval.pages != pages or self._view != view
                     or monotonic() - interval.finished_at >= seconds):
                 item_sets = read_items(pages)
-                interval = self._interval = NewsItemInterval(pages, monotonic(), item_sets)
+                interval = NewsItemInterval(pages, monotonic(), item_sets)
+            return view, interval
+
+        with self._lock:
+            self._view, self._interval = record_store.stable_list_read(collect)
+            interval = self._interval
             # Finish marking seen before a later collection can supply newer item sets.
             return _record_news(self._root, pages, opened, interval.item_sets)
 

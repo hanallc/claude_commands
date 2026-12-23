@@ -60,12 +60,14 @@ from scripts.message.send_result import SEND_ABSENT_EXIT, SEND_CLOSED_EXIT, Conf
 from scripts.production import hold_words
 
 if TYPE_CHECKING:
+    from scripts.build_queue import named_machines
     from scripts.mac_test.claim_state import HeldClaim
     from scripts.production import staff
 
 
 BUILD_COMMANDS = frozenset({"cargo", "rustc", "cargo-nextest"})
 PROC_ROOT = DEFAULT_PROC_ROOT
+NO_HOLD_WORDS = hold_words.WordsNotRecorded()
 INSTANT = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})")
 SAFE = re.compile(r"[^A-Za-z0-9._-]")
 # Retry a failed session lookup before reporting an undelivered release notice.
@@ -299,7 +301,7 @@ class Holder:
     key: str
     keep: tuple[ProcessIdentity, ...] = ()
     start_recorded: bool = True
-    words: hold_words.HoldWords | hold_words.WordsNotRecorded = hold_words.WordsNotRecorded()
+    words: hold_words.HoldWords | hold_words.WordsNotRecorded = NO_HOLD_WORDS
 
 
 @dataclass(frozen=True)
@@ -744,7 +746,7 @@ def holder_address(key: str) -> str:
 NOTICES_ALERT = 65
 
 
-def send_holder_message(key: str, text: str) -> HolderMessageSent | HolderMessageFailed:
+def send_holder_message(key: str, text: str, *, once: str = "") -> HolderMessageSent | HolderMessageFailed:
     """Send one holder message within the configured timeout. A switched-off alert counts as sent."""
     from scripts.lib import conf
 
@@ -753,7 +755,8 @@ def send_holder_message(key: str, text: str) -> HolderMessageSent | HolderMessag
     try:
         with conf.diagnostics(report=False):
             timeout = conf.read("build_targets").number("hold_sender_timeout_seconds")
-        result = subprocess.run(session_send.send_argv("--to", holder_address(key), "--text", text, urgent=False),
+        flags = ("--key", once, "--once-per-key", "--from", "build-hold") if once else ()
+        result = subprocess.run(session_send.send_argv("--to", holder_address(key), "--text", text, *flags, urgent=False),
                                 capture_output=True, text=True, errors="replace", timeout=timeout)
     except subprocess.TimeoutExpired as error:
         return HolderMessageFailed(f"send timed out after {error.timeout:g} seconds")
@@ -971,11 +974,13 @@ class KeptRunRecord(TypedDict):
 
 HoldFileRecord = TypedDict("HoldFileRecord", {
     "holder": str, "since": str, "for": str, "release_eta": str, "keep": list[KeptRunRecord],
+    "words": NotRequired[hold_words.HoldWordsRecord],
 })
 
 
 def write_hold(directory: Path, identity: HolderIdentity, purpose: str, request: ReleaseRequest | ReleaseEta, now: datetime,
                keep: Sequence[ProcessIdentity] = (), *,
+               words: hold_words.HoldWords | hold_words.WordsNotRecorded = NO_HOLD_WORDS,
                before_publish: Callable[[], None] | None = None) -> str:
     """Keep a hold under its resolved key and display name."""
     path = holder_path(directory, identity.key)
@@ -995,6 +1000,8 @@ def write_hold(directory: Path, identity: HolderIdentity, purpose: str, request:
         "holder": identity.name, "since": now.isoformat(), "for": purpose.strip(), "release_eta": release_eta,
         "keep": [{"pid": item.pid, "start_time": item.start_time} for item in dict.fromkeys((*previous, *keep))],
     }
+    if isinstance(words, hold_words.HoldWords):
+        record["words"] = hold_words.words_record(words)
     _ = temporary.write_text(json.dumps(record, ensure_ascii=False) + "\n")
     if before_publish is not None:
         before_publish()
@@ -1617,6 +1624,7 @@ def open_cycle(now: datetime) -> HoldCycle:
 
 def start_hold(directory: Path, identity: HolderIdentity, purpose: str, request: ReleaseRequest, now: datetime,
                keep: Sequence[ProcessIdentity] = (), *,
+               words: hold_words.HoldWords | hold_words.WordsNotRecorded = NO_HOLD_WORDS,
                before_publish: Callable[[], None] | None = None, renew_only: bool = False) -> str:
     with release_lock(directory) as held:
         at = datetime.now(timezone.utc)
@@ -1628,7 +1636,7 @@ def start_hold(directory: Path, identity: HolderIdentity, purpose: str, request:
         else:
             cycle = read_cycle_for_change(held)
         notice = write_hold(directory, identity, purpose, request, now, keep,
-                            before_publish=before_publish)
+                            words=words, before_publish=before_publish)
         if new_hold:
             record_hold_event("began", read_holder(holder_path(directory, identity.key)), at)
         if not isinstance(cycle, (NoCycle, DamagedRecordSetAside)):
@@ -2067,12 +2075,14 @@ def release_delivery(result: ReleaseNoticeResult, *, run: bool) -> DeliveryOutco
 
 
 HOLD_CONTINUES = "hold continues: its end time is later."
+HOLDER_CHANGED = "The holder changed. Check the hold and repeat the release."
 
 
 def release_cycle(directory: Path, name: str, *, resume: bool = False, ended_by: datetime | None = None,
+                  notices_only: bool = False, after_release: Callable[[Holder], None] | None = None,
                   clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> str:
     """Release the hold of `name`. With `ended_by`, release it only when its end time is at or before that instant."""
-    with release_lock(directory) as held:
+    with ExitStack() as notices_after_unlock, release_lock(directory) as held:
         path = holder_path(directory, name)
         if not path.is_file():
             for record in recorded_releases(held):
@@ -2087,6 +2097,8 @@ def release_cycle(directory: Path, name: str, *, resume: bool = False, ended_by:
                     return "hold is already released."
                 return finish_release_intent(held, intent)
             raise ValueError(f"{name} held nothing")
+        if notices_only:
+            raise ValueError(HOLDER_CHANGED)
         cycle = read_cycle_for_change(held)
         if resume and not isinstance(cycle, (NoCycle, DamagedRecordSetAside)):
             holds = live_holds(cycle, directory)
@@ -2108,7 +2120,11 @@ def release_cycle(directory: Path, name: str, *, resume: bool = False, ended_by:
             if not isinstance(cycle, (NoCycle, DamagedRecordSetAside)):
                 intent["cycle_holders"] = {key: dict(fields) for key, fields in cycle["holders"].items()}
             save_release_intent(intent)
-        result = release_hold(directory, holder)
+        try:
+            result = release_hold(directory, holder)
+        finally:
+            if after_release is not None and not path.is_file():
+                _ = notices_after_unlock.callback(after_release, holder)
         if not isinstance(cycle, (NoCycle, DamagedRecordSetAside)):
             for key, instants in cycle["holders"].items():
                 if holder_path(directory, key).name == holder.key and aware_instant(instants["since"]) == holder.since:
@@ -2218,12 +2234,165 @@ def wait_for_quiet(
         sleep(min(10, max(0, deadline - clock())))
 
 
+@dataclass(frozen=True)
+class ReleaseAllowed:
+    actor: str
+    recipients: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ReleaseRefused:
+    status: int
+    reason: str
+
+
+def retirement_cleanup(key: str, members: staff.StaffSnapshot) -> bool:
+    """Only shutdown releases the removed unit and worker records during checkout cleanup."""
+    from scripts.production import staff
+
+    if not members.retirement_cleanup or members.by_id(staff.StaffId(key)) is not None:
+        return False
+    try:
+        parent = Path("/proc") / str(os.getppid())
+        argv = (parent / "cmdline").read_bytes().split(b"\0")
+        return (len(argv) > 1 and (parent / "exe").samefile(sys.executable)
+                and Path(os.fsdecode(argv[1])).samefile(Path(__file__).resolve().parents[1] / "agents/shutdown.py"))
+    except OSError:
+        return False
+
+
+def release_refusal(name: str) -> str:
+    return f"Only {name}, a producer or nate at a user terminal can end this hold."
+
+
+def release_permission(key: str, answer: str, *, mac: bool = False) -> ReleaseAllowed | ReleaseRefused:
+    from scripts.build_queue import named_machines
+    from scripts.production import producer_map, staff
+
+    members = staff.initial_snapshot()
+    if not mac and retirement_cleanup(key, members):
+        return ReleaseAllowed("retirement cleanup", ())
+    caller = named_machines.hold_caller(members)
+    holder = members.by_id(staff.StaffId(key))
+    if mac and holder is None:
+        matches = [row for row in members.rows if row.name == key]
+        if len(matches) == 1:
+            holder = matches[0]
+    name = holder.name if holder else key or "an unknown holder"
+    if isinstance(caller, staff.StaffRow) and holder and caller.id == holder.id:
+        return ReleaseAllowed(caller.name, ())
+    if isinstance(caller, named_machines.NotProducer) or (isinstance(caller, staff.StaffRow) and caller.kind != "producer"):
+        return ReleaseRefused(1, release_refusal(name))
+    producer = None
+    if holder:
+        if holder.kind == "producer":
+            producer = holder
+        else:
+            try:
+                mapped = producer_map.producer_for(holder.id, members)
+                if isinstance(mapped, producer_map.MappedProducer):
+                    producer = mapped.producer
+            except (OSError, ValueError, staff.StaffRefused):
+                pass
+    recipients = [str(holder.id) if holder else key]
+    if producer and producer != holder:
+        recipients.append(str(producer.id))
+    if isinstance(caller, staff.StaffRow):
+        if (not producer or producer.id != caller.id) and not answer.strip():
+            ask = f"Ask {producer.name} first." if producer else f"{name} has no known producer."
+            return ReleaseRefused(2, f"{ask} Give the producer's answer with --words.")
+        return ReleaseAllowed(caller.name, tuple(recipient for recipient in recipients if recipient != caller.id))
+    return ReleaseAllowed("nate at a user terminal", tuple(recipients))
+
+
+def notify_release_actor(permission: ReleaseAllowed, target: str, holder: str, since: datetime, answer: str) -> None:
+    text = f"{permission.actor} ended the hold of {holder} on {target}."
+    if answer.strip():
+        text += f" The answer was {json.dumps(answer, ensure_ascii=False)}."
+    for recipient in permission.recipients:
+        key = uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([target, holder, since.isoformat(), recipient]))
+        result = send_holder_message(recipient, text, once=f"hold-ended-{key}")
+        if isinstance(result, HolderMessageFailed):
+            reason = " ".join(result.reason.splitlines())
+            print(f"{recipient} got no release message. {reason}")
+
+
+def resume_holder(directory: Path) -> str:
+    """Find the holder before recovery can change a damaged record."""
+    state = read_holders(directory)
+    if isinstance(state, ActiveHolders):
+        if len(state.holders) == 1:
+            return state.holders[0].key
+        try:
+            cycle = read_cycle()
+        except ReleaseRecordReadError:
+            return ""
+        if not isinstance(cycle, NoCycle):
+            for key, entry in cycle["holders"].items():
+                if entry["released_at"] and holder_path(directory, key).is_file():
+                    return key
+    return ""
+
+
+def clear_order(caller: named_machines.HoldCaller, quote: str, tab: str, said: str, zone: str,
+                now: datetime) -> hold_words.HoldWords | hold_words.WordsNotRecorded:
+    from scripts.build_queue import named_machines
+
+    if isinstance(caller, named_machines.UserTerminal):
+        return hold_words.WordsNotRecorded()
+    missing = [flag for flag, value in (("--words", quote), ("--tab", tab), ("--time", said)) if not value.strip()]
+    if missing:
+        raise ValueError("a clear stops running work, and only nate can order it. "
+                         + "Give his exact words with --words, the tab with --tab and the time with --time. Missing: "
+                         + ", ".join(missing) + ".")
+    if not re.fullmatch(r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}T)?(?:[01][0-9]|2[0-3]):[0-5][0-9]", said):
+        raise ValueError("--time needs HH:MM or YYYY-MM-DDTHH:MM.")
+    local = ZoneInfo(zone)
+    today = now.astimezone(local).date()
+    times = ([datetime.fromisoformat(said)] if "T" in said else
+             [datetime.combine(today - timedelta(days=days), ClockTime.fromisoformat(said)) for days in (0, 1)])
+    # The clock can show the same minute twice when daylight saving time ends.
+    instants = [wall.replace(tzinfo=local, fold=fold).astimezone(timezone.utc) for wall in times for fold in (0, 1)]
+    valid = [instant for instant in instants if instant <= now and instant.astimezone(local).replace(tzinfo=None) in times]
+    if not valid:
+        raise ValueError("--time must name a real time that is not in the future.")
+    return hold_words.HoldWords(quote, Path(tab), max(valid))
+
+
+def notify_clear(caller: named_machines.HoldCaller, order: hold_words.HoldWords | hold_words.WordsNotRecorded,
+                 target: str) -> None:
+    from scripts.production import producer_map, staff
+
+    if isinstance(order, hold_words.HoldWords):
+        agent = caller.name if isinstance(caller, staff.StaffRow) else "unproved caller"
+        text = (f"{agent} ran a clear on {target}. Nate said {json.dumps(order.quote, ensure_ascii=False)} "
+                + f"in tab {order.source} at {order.said_at.isoformat()}.")
+    else:
+        text = f"The clear on {target} came from a terminal with no agent."
+    try:
+        members = staff.initial_snapshot()
+        duty = staff.duty_holder(members, staff.Duty.BUILD_QUEUE_ALERTS)
+        if isinstance(duty, staff.NoDutyHolder):
+            raise ValueError("No staff member holds BUILD_QUEUE_ALERTS.")
+        mapped = producer_map.producer_for(duty.id, members)
+        if not isinstance(mapped, producer_map.MappedProducer):
+            raise ValueError(f"The producer of {duty.name} is unknown.")
+        result = send_holder_message(mapped.producer.id, text)
+        if isinstance(result, HolderMessageFailed):
+            raise ValueError(result.reason)
+    except (OSError, ValueError, staff.StaffRefused) as error:
+        fault = " ".join(str(error).splitlines()) or "send failed"
+        print(f"build_hold: {fault} The producer got no message.")
+
+
 def main(arguments: list[str]) -> int:
     override_guard.refuse_overrides(Path(__file__), "build_hold/build_hold.py")
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
     clear = commands.add_parser("clear")
     _ = clear.add_argument("--holder")
+    for flag in ("--words", "--tab", "--time"):
+        _ = clear.add_argument(flag, default="", nargs="?", const="")
     _ = clear.add_argument("--for", dest="purpose", required=True)
     _ = clear.add_argument("--release-eta")
     _ = clear.add_argument("--zone")
@@ -2242,6 +2411,7 @@ def main(arguments: list[str]) -> int:
     _ = quiet.add_argument("--max-wait", type=float, default=600)
     release = commands.add_parser("release")
     _ = release.add_argument("--holder")
+    _ = release.add_argument("--words", default="")
     _ = release.add_argument("--resume", action="store_true")
     _ = release.add_argument("target", nargs="?")
     _ = commands.add_parser("wait")
@@ -2281,6 +2451,21 @@ def main(arguments: list[str]) -> int:
                 print(f"build_hold: a {target_name} hold lasts at most {limit:g} hours. "
                       + "To hold longer, run the same command again before the hold ends.")
                 return 2
+            if action == "clear":
+                from scripts.build_queue import named_machines
+                from scripts.production import staff
+
+                caller = named_machines.hold_caller(staff.initial_snapshot())
+                try:
+                    order = clear_order(caller, cast(str, options.words), cast(str, options.tab), cast(str, options.time),
+                                        cast(str, options.zone), now)
+                except ValueError as error:
+                    print(f"build_hold: {error}")
+                    return 2
+
+                clear_request = (caller, order)
+            else:
+                clear_request = None
             identity = holder_of(cast(str | None, options.holder))
             proc_root = cast(Path, options.proc_root)
             keep: list[ProcessIdentity] = []
@@ -2290,7 +2475,7 @@ def main(arguments: list[str]) -> int:
                     raise ValueError(f"--keep {pid}: no live process with a start time")
                 keep.append(ProcessIdentity(pid, start))
             purpose = cast(str, options.purpose)
-            if action == "drain":
+            if clear_request is None:
                 publication_bound = 0
 
                 def record_publication_bound() -> None:
@@ -2313,19 +2498,22 @@ def main(arguments: list[str]) -> int:
                         return 0
                     current = read_holder(path)
                     _ = write_hold(directory, HolderIdentity(current.key, current.name), current.purpose,
-                                   current.release, current.since, keep)
+                                   current.release, current.since, keep, words=current.words)
                 print(f"{target_name} is draining for {current.purpose}. Existing runs finish; new {target_name} work waits until release.",
                       flush=True)
                 hold_enforcer().start()
                 return hold_enforcer().wait_for_kept_runs(
                     read_holder(path), proc_root)
 
+            caller, order = clear_request
+
             def record_clear_cutoff() -> None:
                 hold_enforcer().record_clear_cutoff(identity, now)
 
             print(start_hold(holder_directory(), identity, purpose, request, now, keep,
-                             before_publish=record_clear_cutoff))
+                             words=order, before_publish=record_clear_cutoff))
             hold_enforcer().start()
+            notify_clear(caller, order, target_name)
             print_hold_audit(holder_directory(), proc_root, beginning=True)
             hold_enforcer().clear_queued_runs(proc_root)
         elif action == "quiet":
@@ -2339,6 +2527,20 @@ def main(arguments: list[str]) -> int:
         elif action == "release":
             given = cast(str | None, options.holder)
             resume_requested = cast(bool, options.resume)
+            answer = cast(str, options.words)
+            key = resume_holder(holder_directory()) if given is None and resume_requested else holder_of(given).key
+            notices_only = not key or not holder_path(holder_directory(), key).is_file()
+            after_release = None
+            if not notices_only:
+                permission = release_permission(key, answer)
+                if isinstance(permission, ReleaseRefused):
+                    print(f"build_hold: {permission.reason}")
+                    return permission.status
+
+                def notify_end(ended: Holder) -> None:
+                    notify_release_actor(permission, target_name, ended.key, ended.since, answer)
+
+                after_release = notify_end
             name: str | None = None
             recorded = recorded_release_holder(holder_directory(), given, resume=resume_requested)
             if isinstance(recorded, DamagedRecordSetAside):
@@ -2348,6 +2550,8 @@ def main(arguments: list[str]) -> int:
                 name = recorded.key
             if name is None and given is None and resume_requested:
                 with release_lock() as held:
+                    if notices_only and has_holder_file(holder_directory()):
+                        raise ValueError(HOLDER_CHANGED)
                     cycle = read_cycle_for_change(held)
                     if not isinstance(cycle, (NoCycle, DamagedRecordSetAside)):
                         name = next((key for key, instants in cycle["holders"].items()
@@ -2365,7 +2569,10 @@ def main(arguments: list[str]) -> int:
                 raise ValueError("release needs --holder, or --resume for an active release")
             if name is None:
                 name = held_key(holder_directory(), given)
-            print(release_cycle(holder_directory(), name, resume=resume_requested))
+            if not notices_only and holder_path(holder_directory(), name) != holder_path(holder_directory(), key):
+                raise ValueError(HOLDER_CHANGED)
+            print(release_cycle(holder_directory(), name, resume=resume_requested,
+                                notices_only=notices_only, after_release=after_release))
         elif action == "wait":
             # Use the local gate's hold and caller check; recording a notice recipient permits no build.
             import importlib

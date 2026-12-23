@@ -1274,11 +1274,24 @@ def mark_kept(identity: StaffId) -> None:
     path.touch()
 
 
-def request_kept_delivery(identity: StaffId) -> None:
+_result_wakes: ContextVar[dict[StaffId, Callable[[], object]]] = ContextVar("result_wakes", default={})
+
+
+def defer_result_wake(identity: StaffId, wake: Callable[[], object]) -> bool:
+    """The pause lock owns this wake until the sender releases the lock."""
+    if (os.getpid(), get_ident(), _pause_lock_path(identity)) not in _pause_locks.get():
+        return False
+    mark_kept(identity)
+    _ = _result_wakes.set({**_result_wakes.get(), identity: wake})
+    return True
+
+
+def request_kept_delivery(identity: StaffId) -> bool:
     """The sender starts delivery when it releases its own pause lock."""
     mark_kept(identity)
     if (os.getpid(), get_ident(), _pause_lock_path(identity)) not in _pause_locks.get():
-        start_kept_delivery(identity)
+        return start_kept_delivery(identity)
+    return False
 
 
 def clear_kept_mark(identity: StaffId) -> None:
@@ -1293,11 +1306,11 @@ def request_unread_delivery(identity: StaffId, previous: StaffId, host: str = ""
     _start_release([*kept_command(identity), "--unread", previous, *([host] if host else [])])
 
 
-def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> None:
+def start_kept_delivery(identity: StaffId, *, timer: bool = False) -> bool:
     command = kept_command(identity)
     if timer:
         command.append("timer")
-    _start_release(command)
+    return _start_release(command)
 
 
 def wake_kept_at_turn_end(address: str) -> None:
@@ -1377,7 +1390,11 @@ def _after_pause_lock_release(identity: StaffId) -> None:
         with suppress(OSError, ValueError):
             key = BatchRecipientKey(mark.name)
             _start_release(_release_command(key))
-    if kept_marker(identity).exists():
+    wakes = _result_wakes.get().copy()
+    if wake := wakes.pop(identity, None):
+        _ = _result_wakes.set(wakes)
+        _ = wake()
+    elif kept_marker(identity).exists():
         start_kept_delivery(identity)
     for mark in _director_release_marks(identity).glob("kept-*"):
         with suppress(OSError):
@@ -2156,33 +2173,50 @@ def _schedule_pending(key: BatchRecipientKey, state: RecipientBatchState, at: fl
     return state
 
 
+def wake_release_owner(folder: Path) -> bool:
+    """Only a running release worker reads the pipe."""
+    try:
+        with os.fdopen(os.open(folder / "wake", os.O_WRONLY | os.O_NONBLOCK), "wb") as wake:
+            _ = wake.write(b"x")
+        return True
+    except OSError:
+        return False
+
+
 def request_notice_delivery(identity: StaffId) -> None:
     """Return only after the inbox owns the delivery request."""
     mark_kept(identity)
-    _start_release(kept_command(identity), require_request=True)
+    _ = _start_release(kept_command(identity), require_request=True)
 
 
-def _start_release(command: list[str], *, require_request: bool = False) -> None:
+def _start_release(command: list[str], *, require_request: bool = False) -> bool:
     # The release runs in its own scope. In the caller's scope, a caller over its memory limit
     # stalls the release while it holds a conversation lock (rca 261215-1).
     from scripts.lib import process_stop
 
+    saved = False
     try:
         with ExitStack() as resources:
             descriptor = subprocess.DEVNULL
             if command[2:3] in (["deliver-kept"], ["release-producer-batch"]):
                 path, payload = release_request(command)
                 write_text_atomic(path, payload)
-                with suppress(OSError):
-                    with os.fdopen(os.open(path.parent / "wake", os.O_WRONLY | os.O_NONBLOCK), "wb") as wake:
-                        _ = wake.write(b"x")
+                saved = True
+                # The directory lock covers launch only. The child inherits the owner lock.
+                launching = os.open(path.parent, os.O_RDONLY)
+                _ = resources.callback(os.close, launching)
+                try:
+                    fcntl.flock(launching, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return wake_release_owner(path.parent)
+                _ = wake_release_owner(path.parent)
             if command[2:3] in (["deliver-kept"], ["release-producer-batch"], ["check-reply-timers"]):
                 lock_name = "reply-timer-check" if command[2] == "check-reply-timers" else "owner"
                 owner = resources.enter_context((release_inbox() / lock_name).open("a"))
                 try:
                     fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
-                    return
+                    return saved
                 descriptor = owner.fileno()
             environment = os.environ.copy()
             if descriptor != subprocess.DEVNULL:
@@ -2206,6 +2240,8 @@ def _start_release(command: list[str], *, require_request: bool = False) -> None
         if require_request or command[4:5] == ["--unread"]:
             raise
         report_release_error("release worker", f"producer batch release: {error}")
+        return False
+    return saved
 
 
 def director_retry_unit(identity: str = "") -> str:
