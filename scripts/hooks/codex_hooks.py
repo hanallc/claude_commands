@@ -139,8 +139,10 @@ SHARED_HOOKS: tuple[CodexHook, ...] = (
 
 def _role_hooks(*, directors_only: bool) -> tuple[CodexHook, ...]:
     """Build the role hooks for a live home or, for each session, for a private home."""
-    # A worker launch sets UNIT_TEAM_ROLE, so a worker starts no Python. `exec` keeps the client as the parent.
-    front, arguments = ('[ -n "${UNIT_TEAM_ROLE:-}" ] || exec ', ("directors",)) if directors_only else ("", ())
+    # Each start of ours sets HERDR_AGENT_PANE, and a worker start also sets UNIT_TEAM_ROLE. No other session starts Python.
+    # `exec` keeps the client as the parent.
+    front, arguments = (('[ "${HERDR_AGENT_PANE:-}" != 1 ] || [ -n "${UNIT_TEAM_ROLE:-}" ] || exec ', ("directors",))
+                        if directors_only else ("", ()))
 
     def command(event: str) -> str:
         return front + PythonHookScript("hook_dispatch.py", (event, *arguments)).command()

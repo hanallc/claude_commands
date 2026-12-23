@@ -8848,6 +8848,7 @@ class StopResumeTests(unittest.TestCase):
             self.assertEqual(updates.read_text().splitlines(), [" ".join(
                 ["--user", "set-property", "--runtime", "target.scope", *agent_scope.agent_memory_properties(runtime=True)])])
         self.assertNotIn("", cast(list[str], execute.call_args.args[1]))
+        self.assertEqual(cast(dict[str, str], execute.call_args.args[2])["HERDR_AGENT_PANE"], "1")
 
     def test_resume_runs_account_exec_in_its_own_pane_with_one_message(self) -> None:
         self.entry["environment"].update(HERDR_PANE_ID="w9:p9", HERDR_WORKSPACE_ID="w9")
@@ -8867,6 +8868,7 @@ class StopResumeTests(unittest.TestCase):
         self.assertEqual(command[:4], ("pane", "run", "w1:p2", "env"))
         self.assertFalse(any(part.startswith("SHOWRUNNER_") for part in command))
         self.assertIn("HERDR_PANE_ID=w1:p2", command)
+        self.assertIn("HERDR_AGENT_PANE=1", command)
         self.assertEqual(command[4:6], ("-u", "HERDR_TAB_ID"))
         self.assertIn("HERDR_WORKSPACE_ID=w1", command)
         self.assertLess(self.clock.elapsed, 1.0)

@@ -3064,7 +3064,7 @@ def _pane_environment(tab: herdr.TabSession, entry: pane_launch.NativePaneLaunch
     if isinstance(implicit, pane_launch.ImplicitClaudeHome):
         unset.append("CLAUDE_CONFIG_DIR")
         environment = implicit.environment(environment)
-    environment = {**environment, "HERDR_PANE_ID": tab.pane_id,
+    environment = {**environment, "HERDR_AGENT_PANE": "1", "HERDR_PANE_ID": tab.pane_id,
                    "HERDR_WORKSPACE_ID": pane["workspace_id"], "RELAUNCH_PROMPT_DELIVERY": "pane"}
     return unset, environment, mode
 

@@ -79,9 +79,15 @@ class StaffSessionIdentityTests(StaffTestCase):
 
     def follow_thread(self, *, live_only: bool = True, payload: dict[str, object] | None = None,
                       mark: str = "", launch: dict[str, object] | None = None,
-                      arguments: dict[int, list[str]] | None = None) -> str:
-        """Start a new Codex thread in the unit's pane. Return the session of the unit row after it."""
+                      arguments: dict[int, list[str]] | None = None,
+                      owner: staff.RecordedOwnership | None = None) -> staff.StaffRow:
+        """Start a new Codex thread in the unit's pane. Return the unit row after it."""
         unit = self.fixture.unit
+        document = cast(dict[str, list[dict[str, object]]], json.loads(self.staff_file.read_text()))
+        saved = next(row for row in document["rows"] if row["id"] == unit.id)
+        _ = saved.pop("owner_fence", None)
+        saved.update((owner or staff.RecordedOwnership(1, "codex", remote.local_machine())).to_json())
+        self.write_json(self.staff_file, document)
         self.write_json(self.fixture.panes, {"w1:p1": {
             **self.fixture.launch, "staff_id": unit.id, **(launch or {})}})
         environment = {"HERDR_ENV": "1", "HERDR_SESSION": "agents", "HERDR_PANE_ID": "w1:p1",
@@ -98,13 +104,23 @@ class StaffSessionIdentityTests(StaffTestCase):
                 {**self.fixture.payload, **(payload or {})}, environment, live_only=live_only)
         row = staff.local_snapshot().by_id(unit.id)
         assert row is not None
-        return row.current_session
+        return row
 
     def test_a_new_codex_thread_moves_the_row_of_the_launch_in_its_pane(self) -> None:
-        self.assertEqual(self.follow_thread(mark=self.fixture.unit.id), self.fixture.new_id)
+        self.assertEqual(self.follow_thread(mark=self.fixture.unit.id).current_session, self.fixture.new_id)
+
+    def test_a_new_codex_thread_changes_nothing_during_a_program_change_or_for_a_claude_member(self) -> None:
+        unit, host = self.fixture.unit, remote.local_machine()
+        for name, owner in (("program change to Codex", staff.RecordedOwnership(3, "claude", host, fenced=True)),
+                            ("program change from Codex", staff.RecordedOwnership(3, "codex", host, fenced=True)),
+                            ("Claude member", staff.RecordedOwnership(3, "claude", host))):
+            with self.subTest(case=name), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(self.follow_thread(owner=owner), replace(unit, ownership=owner))
+                self.assertEqual(errors.getvalue(), "")
 
     def test_a_codex_thread_without_the_launch_proof_changes_no_row(self) -> None:
         unit, pid = self.fixture.unit, os.getpid()
+        codex_unit = replace(unit, ownership=staff.RecordedOwnership(1, "codex", remote.local_machine()))
         cases: tuple[tuple[str, dict[str, object], str, dict[str, object], dict[int, list[str]]], ...] = (
             ("resume", {"source": "resume"}, "", {}, {}),
             ("subagent", {"agent_id": "child"}, "", {}, {}),
@@ -118,10 +134,10 @@ class StaffSessionIdentityTests(StaffTestCase):
         for name, payload, mark, launch, arguments in cases:
             with self.subTest(case=name):
                 self.assertEqual(self.follow_thread(payload=payload, mark=mark, launch=launch, arguments=arguments),
-                                 unit.current_session)
+                                 codex_unit)
         with self.subTest(case="STAFF_ID of another member"), self.assertRaisesRegex(staff.StaffRefused, "STAFF_ID"):
             _ = self.follow_thread(mark=self.fixture.sibling.id)
-        self.assertEqual(staff.local_snapshot().by_id(unit.id), unit)
+        self.assertEqual(staff.local_snapshot().by_id(unit.id), codex_unit)
 
     def record_start(self) -> None:
         hook = Path(staff_session_identity.__file__).with_name("session-start-pane-record.py")

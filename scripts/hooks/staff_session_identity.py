@@ -223,7 +223,10 @@ def follow_codex_thread(payload: Mapping[str, object], environment: Mapping[str,
 
     The launch record of the pane names the member, the process and its start time. The hook must run
     below that same process. `STAFF_ID`, when the launch set it, must name the same member.
+    A program change fences the row and then writes the new conversation itself.
     """
+    from scripts.lib import models_registry
+
     session, pane = payload.get("session_id"), environment.get("HERDR_PANE_ID", "")
     if (payload.get("hook_event_name") != "SessionStart" or payload.get("source") not in ("startup", "clear")
             or "agent_id" in payload or environment.get("HERDR_ENV") != "1" or not pane
@@ -239,7 +242,9 @@ def follow_codex_thread(payload: Mapping[str, object], environment: Mapping[str,
     reference = pane_launch.launch_reference(entry, record)
     row = record.by_id(reference.id) if isinstance(reference, pane_launch.StaffLaunchReference) else None
     if (row is None or base_kind(row.kind) not in ("unit", "showrunner") or live_only and is_test_kind(row.kind)
-            or record.by_current_session(session) is not None):
+            or record.by_current_session(session) is not None
+            or isinstance(row.ownership, staff.RecordedOwnership) and row.ownership.fenced
+            or models_registry.conversation_family(row) != "codex"):
         return
     mark = environment.get("STAFF_ID")
     if mark and mark != row.id:

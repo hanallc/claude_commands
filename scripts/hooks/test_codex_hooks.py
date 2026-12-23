@@ -83,7 +83,7 @@ TRANSCRIPT_PATCH_GROUP: dict[str, object] = {"matcher": "apply_patch",
 
 
 def role_group(event: str, timeout: int, matcher: str = "*") -> dict[str, object]:
-    command = ('[ -n "${UNIT_TEAM_ROLE:-}" ] || exec "$HOME/.claude/scripts/lib/py" '
+    command = ('[ "${HERDR_AGENT_PANE:-}" != 1 ] || [ -n "${UNIT_TEAM_ROLE:-}" ] || exec "$HOME/.claude/scripts/lib/py" '
                f'"$HOME/.claude/scripts/hooks/hook_dispatch.py" {event} directors')
     return {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": timeout}]}
 
@@ -1231,7 +1231,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         _ = self.environment.pop("UNIT_TEAM_ROLE", None)
         commands = self.role_registrations()
         with director_stop_fixture() as fixture:
-            environment = {**fixture.environment, "HOME": str(self.home),
+            environment = {**fixture.environment, "HOME": str(self.home), "HERDR_AGENT_PANE": "1",
                            "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}
             director = staff.StaffRow(staff.StaffId(SESSION), "showrunner", "director", staff.StaffRoot(),
                                       current_session=staff.StaffId(SESSION), run=staff.OpenRun(fixture.run))
@@ -1249,6 +1249,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
             python.chmod(0o755)
             for session_kind, rows, extra in (
                 ("worker launch", (director,), {"UNIT_TEAM_ROLE": "impl", "CLAUDE_PYTHON": str(python)}),
+                ("no launch of ours", (director,), {"HERDR_AGENT_PANE": "", "CLAUDE_PYTHON": str(python)}),
                 ("worker row", (replace(director, kind="worker", run=staff.NoRun(),
                                         role=staff.KnownWorkerRole("impl")),), {}),
                 ("test unit", (replace(director, kind="test_unit", unit_type=staff.UnitDetails("direct")),), {}),
@@ -1258,6 +1259,9 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
                 _ = fixture.staff_file.write_text(json.dumps({"schema": 2, "rows": [row.to_json() for row in rows]}))
                 before = state()
                 for event, _ in ROLE_HOOK_PAYLOADS:
+                    if "CLAUDE_PYTHON" in extra:
+                        # A warm command gets the Python of the hook server, not the recording one.
+                        self.cold_commands.discard(commands[event])
                     with self.subTest(session=session_kind, event=event):
                         result = self.replay_hook(commands[event], self.role_hook_payload(event, SESSION),
                                                   environment={**environment, **extra})
@@ -1276,7 +1280,7 @@ os.execl("/bin/sh", "sh", "-c", "exec " + sys.argv[1])
         commands = self.role_registrations()
         for kind, role_text in (("unit", "commands/unit/direct.md"), ("showrunner", "commands/showrunner/produce.md")):
             with director_stop_fixture() as fixture:
-                environment = {**fixture.environment, "HOME": str(self.home), "HERDR_ENV": "0",
+                environment = {**fixture.environment, "HOME": str(self.home), "HERDR_ENV": "0", "HERDR_AGENT_PANE": "1",
                                "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}
                 if kind == "unit":
                     fixture.set_unit_type("direct")
@@ -1396,7 +1400,7 @@ os.execl("/bin/sh", "sh", "-c", sys.argv[1])
                 thread = fixture_runtime_id(f"new-thread-{source}")
                 environment = {**self.environment, **fixture.environment, **fake_unit_host.environment(self.root),
                                "HOME": str(self.home), "PATH": os.environ["PATH"], "HERDR_ENV": "1",
-                               "HERDR_SESSION": host, "HERDR_PANE_ID": pane, **mark,
+                               "HERDR_SESSION": host, "HERDR_PANE_ID": pane, "HERDR_AGENT_PANE": "1", **mark,
                                "HERDR_PANE_RECORD_DIR": str(self.root / "panes"),
                                "CONVERSATION_PAUSE_STATE_DIR": str(self.root / "pause")}
                 launch = ["codex", "--no-daemon"]
