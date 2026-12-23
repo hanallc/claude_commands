@@ -233,7 +233,8 @@ Outside a merge, publication requests a Mac pull or queues it.
 A merge publishes waiting settings without contacting the Mac or queuing a pull.
 `scripts/lib/mac_wake.py` sends a queued pull as soon as the Mac answers.
 Each queue writer and each quota pass call `mac_wake.start()`.
-It starts one detached watcher on natedev while a pull waits; a lock keeps it to one.
+It starts one watcher on natedev while a pull waits; a lock keeps it to one.
+The watcher runs in its own systemd user unit, so it lives after the service of its caller ends.
 The watcher probes the Mac over ssh and runs `zone.py drain` when the Mac answers.
 `mac_wake_probe_seconds` and `mac_wake_pause_seconds` in `config/live_settings.conf` set its pace.
 The watcher exits when nothing waits. A fixture queue starts no watcher.
