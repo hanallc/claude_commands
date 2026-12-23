@@ -3889,7 +3889,7 @@ class _SpendingHistory:
     epoch: str
     account_revision: str
     account: LedgerEvidence | None = None
-    selection: tuple[int, frozenset[int], int, frozenset[str]] | None = None
+    selection: tuple[int, frozenset[int], int, tuple[tuple[int, int], ...], frozenset[str]] | None = None
     ended: tuple[_GateStartBooking, ...] = ()
 
 
@@ -4262,11 +4262,12 @@ class _GateBookingHistory:
         while start + 86400 <= day_start and datetime.fromtimestamp(start, UTC).date().isoformat() in bills:
             start += 86400
         amounts = {(row.period_start, row.period_end): row.actual_usd for row in bills.values()}
-        start = min(start, min((row.period_start for row in reconciliations
-                               if _allowance_floor_exceeds_bill(row, amounts)), default=start))
+        # A floor above its bill needs the boxes of its own period only, not each box since that period.
+        floor_periods = tuple(sorted({(row.period_start, row.period_end) for row in reconciliations
+                                      if row.period_start < start and _allowance_floor_exceeds_bill(row, amounts)}))
 
         open_numbers = frozenset(row.number for row in record.bookings)
-        selection = record.last_booking_number, open_numbers, start, frozenset(trials)
+        selection = record.last_booking_number, open_numbers, start, floor_periods, frozenset(trials)
         if saved is not None and saved.selection == selection:
             return saved.ended
         with self._reader() as db:
@@ -4275,6 +4276,9 @@ class _GateBookingHistory:
             self._require_coverage(db, record, open_numbers)
             selected = self._spending_bookings(db, record, open_numbers, 'outcome = ? AND usage_end >= ?',
                                                ('terminated', start))
+            for left, right in floor_periods:
+                selected.update(self._spending_bookings(db, record, open_numbers,
+                    'outcome = ? AND usage_end >= ? AND usage_start < ?', ('terminated', left, right)))
             for trial in trials:
                 selected.update(self._spending_bookings(db, record, open_numbers,
                     "json_extract(reservation, '$.trial.trial_id') = ?", (trial,)))
@@ -4566,6 +4570,12 @@ def _guard_limit_amounts(state: LedgerEvidence, settings: SpendingSettings, cost
 SPENDING_ALERT = 21
 
 
+def _limit_notice(event: LimitEvent, applies: str) -> str:
+    """Write the notice. The message names the period, and the Alerts page names the end of the period."""
+    return (f"The AWS spending guard refused new work. The {event.period} limit {applies}. "
+            + f"Drain the target. Estimate ${event.estimate_usd:.2f}. Limit ${event.limit_usd:.2f}.")
+
+
 def send_limit_event(event: LimitEvent) -> bool:
     """Use the existing message interface after persisting the event identity."""
     from scripts.alerts import switch
@@ -4573,10 +4583,9 @@ def send_limit_event(event: LimitEvent) -> bool:
     from scripts.production import duty_alert
 
     _, _, period_key = event.event_id.partition(":")
-    notice = (f"The AWS spending guard refused new work. The {event.period} limit for {period_key} applies. "
-              + f"Drain the target. Estimate ${event.estimate_usd:.2f}. Limit ${event.limit_usd:.2f}.")
+    notice = _limit_notice(event, f"for {period_key} applies")
     if not switch.allowed(SPENDING_ALERT):
-        record_limit_alert(event, notice)
+        record_limit_alert(event)
         return True
     try:
         recipient = duty_alert.recipient(duty_alert.parse("notification_recipient", event.recipient))
@@ -4593,7 +4602,7 @@ def send_limit_event(event: LimitEvent) -> bool:
         delivered = (isinstance(outcome, send_result.ConfirmedSendOutcome) and outcome.header.outcome == "queued"
                      and outcome.header.detail.startswith("durable acceptance. "))
     if delivered:
-        record_limit_alert(replace(event, recipient=recipient.address), notice)
+        record_limit_alert(replace(event, recipient=recipient.address))
     return delivered
 
 
@@ -4610,7 +4619,7 @@ class _SpendingAlertReplacementRefused(Exception):
     """The alert period ended or an active monthly alert has priority."""
 
 
-def record_limit_alert(event: LimitEvent, notice: str) -> None:
+def record_limit_alert(event: LimitEvent) -> None:
     """Show the spending limit as active on the Alerts page until its period ends."""
     from scripts.alerts import active
     from scripts.lib import machines
@@ -4629,7 +4638,7 @@ def record_limit_alert(event: LimitEvent, notice: str) -> None:
         number = SPENDING_ALERT
         record = active.ActiveAlert(
             happened=f"AWS spend reached the {event.period} limit: ${event.estimate_usd:.2f} of ${event.limit_usd:.2f}.",
-            since=event.at, action=action, notice=notice,
+            since=event.at, action=action, notice=_limit_notice(event, f"applies until {active.time_mark(until)}"),
             sent_to=event.recipient, clears=f"The {event.period} period ends, or nate raises the limit.",
             until=until)
 

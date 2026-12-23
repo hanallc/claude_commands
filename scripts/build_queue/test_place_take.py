@@ -6,7 +6,7 @@ import json
 from typing import cast
 import unittest
 
-from scripts.build_queue import admission_state
+from scripts.build_queue import admission_state, approved_moves
 from scripts.build_queue import admission_protocol as wire, admission_records as records, admission_service as service
 from scripts.build_queue import admission_wire as status_wire, placement, execution_identity, queue_snapshot
 from scripts.build_queue.admission_jobs import GATE_JOB_NOT_RECORDED, NotVerifyCall, StepJob, VerifyCall
@@ -536,6 +536,27 @@ class FailedFirstStepTests(unittest.TestCase):
             wait_in_line(fixture, later)
             self.assertEqual(run_since(fixture, new_run), later.since)
 
+    def test_only_the_unit_can_withdraw_its_kept_place_once(self) -> None:
+        with AdmissionFixture() as fixture:
+            place_rules(fixture)
+            run, _ = failed_run(fixture)
+            kept, = held(fixture)
+            name = f"{run.pid}:{run.start_time}"
+            withdraw = wire.RunWithdrawRequest("own", run, UNIT)
+            other = replace(withdraw, request_id="other", unit="other")
+            self.assertEqual(fixture.server.handle_request(other),
+                             [wire.Refused(f"run {name} is not a run of unit other in the line")])
+            self.assertEqual(held(fixture), (kept,))
+            self.assertEqual(fixture.server.handle_request(withdraw), [wire.Ok()])
+            self.assertFalse(held(fixture))
+            self.assertEqual(admission_state.read_state(fixture.state_dir).held_places, ())
+            self.assertEqual(fixture.server.handle_request(withdraw), [wire.Ok()])
+            self.assertIsInstance(fixture.server.handle_request(replace(withdraw, request_id="ended"))[0], wire.Refused)
+            with (fixture.state_dir / "queue_times.jsonl").open("rb") as stream:
+                ended = [row for row in gate.queue_times_backward(stream) if row.get("kind") == "held_place_ended"]
+            self.assertEqual([(row["killed_by"], row["words"]) for row in ended],
+                             [(UNIT, f"queue_place.py withdraw {name}")])
+
     def test_a_kill_ends_the_kept_place_and_records_who_ended_it(self) -> None:
         with AdmissionFixture() as fixture:
             place_rules(fixture)
@@ -682,6 +703,13 @@ class KeptPlaceMoveTests(unittest.TestCase):
             self.assertEqual(queue_ids(queue_line(fixture)), [first, second, kept_id])
             reading = queue_snapshot.read_view_snapshot(fixture.state_dir).reading
             self.assertEqual([place.position for place in reading.held_places], [3])
+            for name, approval in (("move", approved_moves.WordsApproval()),
+                                   ("refuse", approved_moves.GrantApproval("missing"))):
+                approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction(name,
+                    approved_moves.MoveRun(kept_id, 3, approval, 3), UNIT, "actor", "", fixture.clock.now(), "keep third"))
+            _ = fixture.run_pass()
+            note = fixture.server.moves.moves[kept_id]
+            self.assertEqual([item.step_key for item in fixture.server.moves.refusals], [kept_id])
             new_run = fixture.run_owner()
             new = unit_request(fixture, new_run)
             wait_in_line(fixture, new)
@@ -690,6 +718,9 @@ class KeptPlaceMoveTests(unittest.TestCase):
             self.assertEqual(run_since(fixture, new_run), failed.since)
             taker = fixture.server.waiters[new.episode].row.get("move_id", "")
             self.assertEqual(queue_ids(queue_line(fixture)), [first, second, taker])
+            saved = admission_state.read_state(fixture.state_dir).moves
+            self.assertEqual(saved.moves, {taker: note})
+            self.assertEqual(saved.refusals, ())
 
 
 def queue_line(fixture: AdmissionFixture) -> records.QueueMoveLine:
@@ -858,6 +889,37 @@ class ReplaceTests(unittest.TestCase):
                 "--replace needs a build run; this step names none, so it did not enter the line")])
 
 
+    def test_two_replacements_in_one_pass_take_the_place_only_once(self) -> None:
+        with PlacementFixture() as fixture:
+            fixture.configure(min_pass_gap_seconds=0.25)
+            shared, other = fixture.run_owner(), fixture.run_owner()
+            for run in (shared, other):
+                wait_in_line(fixture, unit_request(fixture, run))
+            first, second = fixture.run_owner(), fixture.run_owner()
+            one, two = mac_step(fixture, first), mac_step(fixture, second)
+            one = replace(one, identity=replace(one.identity, replaces=(shared,)))
+            two = replace(two, identity=replace(two.identity, replaces=(other, shared)))
+            _ = fixture.run_pass()
+            peers = [fixture.connect(request) for request in (one, two)]
+            self.assertEqual(peers[0].replies(), [])
+            self.assertEqual([item.request.episode for item in fixture.server.parked_placements],
+                             [one.episode, two.episode])
+            fixture.clock.advance(0.25)
+            winner, = peers[0].replies()
+            loser, = peers[1].replies()
+            self.assertIsInstance(winner, wire.PlacementWait | wire.Assignment)
+            self.assertEqual(loser, wire.Refused(f"--replace {shared.pid}:{shared.start_time} names no waiting run " +
+                                                f"of unit {UNIT} in fixture; this run did not enter the line"))
+            self.assertEqual(unit_place(fixture, shared).replaced_by, first)
+            self.assertIsInstance(unit_place(fixture, other).replaced_by, status_wire.NotReplaced)
+            self.assertNotIn(records.run_owner(second.pid, second.start_time), fixture.server.run_places)
+            self.assertNotIn(two.episode, fixture.server.placement_requests)
+            self.assertNotIn(two.episode, fixture.server.waiters)
+            self.assertFalse(any(place.episode == two.episode for place in fixture.server.places.values()))
+            following = mac_step(fixture, first)
+            reply, = fixture.server.handle_request(replace(following, identity=one.identity))
+            self.assertIsInstance(reply, wire.PlacementWait | wire.Assignment)
+
     def test_a_machine_step_that_replaces_a_missing_run_is_refused(self) -> None:
         with PlacementFixture() as fixture:
             request = mac_step(fixture, fixture.run_owner())
@@ -872,22 +934,43 @@ class WithdrawTests(unittest.TestCase):
     """List 590: a unit removes one of its own waiting runs from the line."""
 
     def test_a_withdrawn_run_gets_the_withdrawn_answer_now_and_at_its_next_request(self) -> None:
-        with AdmissionFixture() as fixture:
-            place_rules(fixture)
-            fixture.free(0)
-            fixture.hold_starts()
-            run = fixture.run_owner()
-            peer = fixture.connect(unit_request(fixture, run))
-            self.assertIsInstance(peer.replies()[0], wire.Wait)
-            withdraw = wire.RunWithdrawRequest("withdraw-1", run, UNIT)
-            self.assertEqual(fixture.server.handle_request(withdraw), [wire.Ok()])
-            self.assertEqual(peer.replies(), [WITHDRAWN])
-            self.assertEqual(fixture.queue_pids(), [])
-            self.assertEqual(fixture.server.handle_request(unit_request(fixture, run)), [WITHDRAWN])
-            # The same request answers the same way; a run that left the line is not withdrawn again.
-            self.assertEqual(fixture.server.handle_request(withdraw), [wire.Ok()])
-            fixture.end_run(run)
-            self.assertFalse(held(fixture))
+        for restart in (False, True):
+            with self.subTest(restart=restart), AdmissionFixture() as fixture:
+                place_rules(fixture)
+                fixture.free(0)
+                fixture.hold_starts()
+                run = fixture.run_owner()
+                request = unit_request(fixture, run)
+                peer = fixture.connect(request)
+                self.assertIsInstance(peer.replies()[0], wire.Wait)
+                _ = fixture.approve_move(request.owner.pid)
+                progress = fixture.approve_move(request.owner.pid, approval=approved_moves.GrantApproval("missing"))
+                key, = progress.moves
+                self.assertEqual([item.step_key for item in progress.refusals], [key])
+                if restart:
+                    fixture.restart()
+                    self.assertNotIn(request.episode, fixture.server.waiters)
+                    self.assertEqual(fixture.server.moves, progress)
+                withdraw = wire.RunWithdrawRequest("withdraw-1", run, UNIT)
+                self.assertEqual(fixture.server.handle_request(withdraw), [wire.Ok()])
+                if not restart:
+                    self.assertEqual(peer.replies(), [WITHDRAWN])
+                saved = admission_state.read_state(fixture.state_dir)
+                self.assertEqual(saved.moves.moves, {})
+                self.assertEqual(saved.moves.refusals, ())
+                self.assertNotIn(key, [place.move_id for place in saved.places.values()])
+                approved_moves.save_action(fixture.state_dir, approved_moves.PersonAction("late",
+                    approved_moves.MoveRun(key, 1, approved_moves.WordsApproval(), 1),
+                    UNIT, "actor", "", fixture.clock.now(), "move first"))
+                _ = fixture.run_pass()
+                self.assertEqual(fixture.server.moves.moves, {})
+                self.assertEqual(fixture.server.moves.refusals, ())
+                self.assertEqual(fixture.queue_pids(), [])
+                self.assertEqual(fixture.server.handle_request(unit_request(fixture, run)), [WITHDRAWN])
+                # The same request answers the same way; a run that left the line is not withdrawn again.
+                self.assertEqual(fixture.server.handle_request(withdraw), [wire.Ok()])
+                fixture.end_run(run)
+                self.assertFalse(held(fixture))
 
     def test_withdraw_refuses_a_running_run_a_run_of_another_unit_and_an_unknown_run(self) -> None:
         with AdmissionFixture() as fixture:

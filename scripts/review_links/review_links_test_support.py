@@ -54,10 +54,10 @@ from scripts.alerts import aws_reads
 from scripts.agents import remote
 from scripts.agents.remote import local_machine
 from scripts.build_queue import admission_wire, kill_action, memory_files
-from scripts.message import send_result, session_send
+from scripts.message import review_hold, send, send_result, session_send
 from scripts.review_links.browser_test_support import (
     Chrome, firefox_probe_results, shared_chrome, FIREFOX_TEST_PREFS, UNDO_ACTION_SCRIPT, firefox_start_failure,
-    firefox_test_environment, shared_firefox, firefox_probe_failure, marionette_command, marionette_limit,
+    firefox_test_environment, shared_firefox, marionette_command, marionette_limit,
     USE_SESSION_TIMEOUT, wait_for_firefox_load,
 )
 from scripts.review_links.server_test_support import started_review_server
@@ -72,7 +72,7 @@ from scripts.review_links import (
     decision_store, efficiency_reviews, review_actions, review_events, review_later, review_page, review_items, review_save_bug, send_hold, serve,
     settings_page, studio_page, staff_names,
 )
-from scripts.lib import atomic_file, conf, models_registry, conf_reads
+from scripts.lib import atomic_file, conf, file_lock, models_registry, conf_reads
 from scripts.lib.showrunner_state import state_root
 from scripts.lib.user_zone import user_zone
 from scripts.list_stop import admission
@@ -329,6 +329,16 @@ class HandlerCalls:
             return self._changed.wait_for(lambda: self._running == 0, TEST_HANG_GUARD_SECS)
 
 
+def set_at_end[**P, R](call: Callable[P, R], ended: threading.Event) -> Callable[P, R]:
+    """Set the event when the real call ends, so a wrong call fails at once and no test waits for it."""
+    def run(*args: P.args, **kwargs: P.kwargs) -> R:
+        try:
+            return call(*args, **kwargs)
+        finally:
+            ended.set()
+    return run
+
+
 class FailedHoldDelivery(NamedTuple):
     """Keep one failed delivery that two attempts on one Undo hold share."""
 
@@ -365,6 +375,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         self.list_posts: HandlerCalls = HandlerCalls()
         self.new_item_posts: HandlerCalls = HandlerCalls()
         self.go_posts: HandlerCalls = HandlerCalls()
+        self.held_replies: HandlerCalls = HandlerCalls()
         self.new_item_deliveries: list[threading.Thread] = []
 
     @property
@@ -465,6 +476,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
             "REBUILD_NEEDS_DIR": str(temporary / "rebuild-needs"),
             "XDG_STATE_HOME": str(temporary / "key-state"),
             "STAFF_FILE": str(staff_file)})))
+        _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
         self.outside = temporary / "outside.txt"
         _ = self.outside.write_text("outside the served root", encoding="utf-8")
         # The startup tests exercise code scans and recovery separately.
@@ -480,6 +492,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
         list_posts = self.list_posts
         new_item_posts = self.new_item_posts
         go_posts = self.go_posts
+        held_replies = self.held_replies
         self.new_item_deliveries.clear()
         start_delivery = server.start_new_item_delivery
 
@@ -497,7 +510,8 @@ class ReviewLinksServerFixture(unittest.TestCase):
             def store_direct(self, route: SplitResult, apply: Callable[[], None], received: bytes | None = None) -> None:
                 # The next save of an item runs in its own request only after this call ends.
                 posts = (review_posts if route.path in serve.CARD_SAVE_PATHS else
-                         list_posts if route.path in serve.LIST_ACTION_PATHS else HandlerCalls())
+                         list_posts if route.path in serve.LIST_ACTION_PATHS else
+                         go_posts if route.path == go_ledger.GO_PATH else HandlerCalls())
                 with posts.running():
                     super().store_direct(route, apply, received)
 
@@ -528,6 +542,16 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 with go_posts.running():
                     super().go_post()
 
+            @override
+            def saved_reply(self, held: send_hold.HeldFields, *, stopped: bool = False) -> None:
+                with held_replies.running():
+                    super().saved_reply(held, stopped=stopped)
+
+            @override
+            def hold_result(self, hold_id: str) -> None:
+                with held_replies.running():
+                    super().hold_result(hold_id)
+
         server.RequestHandlerClass = ReviewFixtureHandler
         self.port = server.server_port
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -538,10 +562,14 @@ class ReviewLinksServerFixture(unittest.TestCase):
     @override
     def tearDown(self) -> None:
         # A held send goes through this server, so each one finishes before the server stops, as in the live server.
-        self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
-        # Finish writes before test cleanups restore the state folders.
-        self.server.shutdown()
-        self.finish_background_writes()
+        # A browser can still post after the stop. Such a post gets its answer at once, not after half the page limit.
+        with patch.object(send_hold, "result_wait", return_value=0):
+            # A reply that began before the test end waits for its send. A stop first would keep that send unsent.
+            self.assertTrue(self.held_replies.wait_until_none_run(), "A reply to a held send did not finish.")
+            self.assertTrue(self.server.send_holds.stop_when_idle(TEST_HANG_GUARD_SECS), "A held send did not finish.")
+            # Finish writes before test cleanups restore the state folders.
+            self.server.shutdown()
+            self.finish_background_writes()
 
     def review_fixture(self, *, changes: int = 0, feature_project: bool = False,
                        list_keeper: bool = True, use_git: bool = False) -> ReviewPageFixture:
@@ -680,12 +708,26 @@ class ReviewLinksServerFixture(unittest.TestCase):
             connection.close()
             self.finish_new_item_posts()
 
+    def held_result(self, path: str) -> tuple[int, str, dict[str, object]]:
+        """Read the result of a held send again until the server has finished the send."""
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        while (reply := self.held_http("GET", path))[0] == 202:
+            self.assertLess(time.monotonic(), deadline, "The server did not finish the held send.")
+        return reply
+
     @contextmanager
     def list_stop(self) -> Generator[None]:
-        """Keep the List stopped until the block ends."""
+        """Keep the List stopped until the block ends. As in a real stop, each operation in flight ends first."""
         folder = state_root()
         admission.prepare()
-        admission.write(admission.StopRecord("test", admission.StopState.STOPPED, folder / "backup"))
+        deadline = time.monotonic() + TEST_HANG_GUARD_SECS
+        # The server is in this process. If this process took the admission lock, each server operation would be part of it.
+        with file_lock.exclusive_within(folder / admission.GATE_LOCK, TEST_HANG_GUARD_SECS) as gate:
+            self.assertIs(gate, file_lock.LockResult.ACQUIRED)
+            while admission.holders(folder):
+                self.assertLess(time.monotonic(), deadline, "An operation in flight did not end.")
+                time.sleep(0.01)
+            admission.write(admission.StopRecord("test", admission.StopState.STOPPED, folder / "backup"))
         try:
             yield
         finally:
@@ -1592,7 +1634,7 @@ class ReviewLinksServerFixture(unittest.TestCase):
                 saved['hold'] = hold_id = cast(str, self.held_http(
                     'POST', review_page.PAGE_PATH, form.encode(), headers=headers)[2]['hold'])
                 self.assertTrue(self.server.send_holds.send_now(hold_id))
-                self.assertEqual(self.held_http('GET', f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
+                self.assertEqual(self.held_result(f'{send_hold.HOLD_PATH}/{hold_id}')[0], 200)
             else:
                 self.assertEqual(self.post(review_page.PAGE_PATH, form,
                                            headers={review_page.SAVE_ATTEMPT_HEADER: attempt})[0], 200)
@@ -2388,12 +2430,12 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                 check_routes(b"Sending answer.", 1, expect_partial=True)
                 with (patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as repair,
                       redirect_stderr(StringIO()) as log):
-                    index.maintain()
+                    self.assertFalse(index.maintain())
                 self.assertEqual([call.args[0] for call in repair.call_args_list], [damaged, unreadable])
                 self.assertIn("recursion", log.getvalue().lower())
                 check_routes(b"Sending answer.", 1, expect_partial=True)
                 _ = damaged.write_text("{}")
-                index.maintain()
+                _ = index.maintain()
             check_routes(b"Sending answer.", 1)
             error = "The owner is offline. " + 'é"\\' * 50_000 + "End of the error."
             with status.locked():
@@ -2419,14 +2461,14 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             good_closeout = closeout.read_bytes()
             _ = closeout.write_text(json.dumps({"failed_delivery": {"attempt": attempt, "last_error": "Bad record."}}))
             with redirect_stderr(StringIO()) as log:
-                index.maintain()
+                self.assertFalse(index.maintain())
             self.assertIn("Invalid delivery field review_list", log.getvalue())
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
             with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as read_stale:
                 self.assertEqual(self.request(detail_route).status, 404)
             read_stale.assert_not_called()
             _ = closeout.write_bytes(good_closeout)
-            index.maintain()
+            _ = index.maintain()
             check_routes(failed_notice, 1)
 
             # Restore a completed delivery at the same path, with its original modification time.
@@ -2437,27 +2479,27 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             os.utime(restored, ns=(original.st_atime_ns, original.st_mtime_ns))
             _ = restored.replace(canonical)
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
-            index.maintain()
+            _ = index.maintain()
             check_routes(b'data-count="0"', 0)
 
             # Restore the pending record after maintenance removes the index entry.
             _ = restored.write_bytes(pending_delivery)
             os.utime(restored, ns=(original.st_atime_ns, original.st_mtime_ns))
             _ = restored.replace(canonical)
-            index.maintain()
+            _ = index.maintain()
             check_routes(failed_notice, 1)
             with patch.object(delivery_state, "read_fields", wraps=delivery_state.read_fields) as unchanged:
-                index.maintain()
+                _ = index.maintain()
             unchanged.assert_not_called()
 
             entry, = refusal_answer_index.entries(case.root, question.path, [])
             entry.unlink()
             with status.locked(), ThreadPoolExecutor(1) as worker, redirect_stderr(StringIO()) as log:
-                worker.submit(index.maintain).result(TEST_HANG_GUARD_SECS)
+                self.assertFalse(worker.submit(index.maintain).result(TEST_HANG_GUARD_SECS))
                 self.assertFalse(entry.exists())
             self.assertIn("A delivery write is in progress.", log.getvalue())
             check_routes(for_you_page.PARTIAL_READ.encode(), 0, expect_partial=True)
-            index.maintain()
+            _ = index.maintain()
             self.assertTrue(entry.is_file())
             check_routes(failed_notice, 1, measure_index=True)
 
@@ -2604,26 +2646,19 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
     def post_go(self, body: str, *, client: str = "127.0.0.1",
                 send_error: Exception | Callable[..., change_page.DeliveryOutcome | None] | None = None
                 ) -> tuple[int, bytes, Mock]:
-        """Post one Go and wait until its delivery ends."""
-        delivered = threading.Event()
-        deliver = list_page.deliver_go
+        """Post one Go and wait until its delivery and its save end, so the next Go of the item runs in its own request."""
         go_post = serve.ReviewLinksHandler.go_post
 
         def post_from_client(handler: serve.ReviewLinksHandler) -> None:
             handler.client_address = (client, handler.client_address[1])
             go_post(handler)
 
-        def deliver_and_finish(ledger: Path, go_id: str) -> None:
-            try:
-                _ = deliver(ledger, go_id)
-            finally:
-                delivered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send_error) as delivery,
-              patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client),
-              patch.object(list_page, "deliver_go", side_effect=deliver_and_finish)):
+              patch.object(list_page, "deliver_go", wraps=list_page.deliver_go) as deliver,
+              patch.object(serve.ReviewLinksHandler, "go_post", new=post_from_client)):
             code, reply = self.post(go_ledger.GO_PATH, body)
-            if code == 200:
-                self.assertTrue(delivered.wait(TEST_HANG_GUARD_SECS))
+            self.assertTrue(self.go_posts.wait_until_none_run(), "The Go POST did not finish.")
+            self.assertEqual(deliver.called, code == 200, "A Go with code 200 starts its delivery.")
         return code, reply, delivery
 
     def sent_messages(self, delivery: Mock) -> dict[str, list[str]]:
@@ -2633,43 +2668,39 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
             messages.setdefault(cast(str, sent_call.args[0]), []).append(cast(str, sent_call.args[2]))
         return messages
 
+    @contextmanager
+    def restarted_server(self) -> Generator[serve.ReviewLinksServer]:
+        """Start a second server on the same root that answers requests, because a recovery sends each held action to it.
+
+        Its periodic work stays off, so only the recovery changes the records."""
+        with serve.ReviewLinksServer(("127.0.0.1", 0), self.root) as restarted, patch.object(restarted, "service_actions"):
+            answering = threading.Thread(target=restarted.serve_forever, daemon=True)
+            answering.start()
+            try:
+                yield restarted
+            finally:
+                restarted.shutdown()
+                answering.join(TEST_HANG_GUARD_SECS)
+                self.assertFalse(answering.is_alive(), "The second server did not stop.")
+
     def restart_and_recover_all(self, send: Callable[..., None] | None = None) -> list[tuple[str, str]]:
         """Start a second server that runs the Go and List Tell recoveries; return each send and its message."""
         recovered = threading.Event()
-        recover = list_page.recover_pending
-        def recover_and_finish(ledger: Path, *, send_notice: Callable[[review_actions.ListFeedbackDelivery], object],
-                               stopping: Callable[[], bool], held: Callable[[str], bool]) -> None:
-            try:
-                recover(ledger, send_notice=send_notice, stopping=stopping, held=held)
-            finally:
-                recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"),
-              patch.object(list_page, "recover_pending", side_effect=recover_and_finish)):
-            restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-            try:
-                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-            finally:
-                restarted.server_close()
+              patch.object(list_page, "recover_pending", side_effect=set_at_end(list_page.recover_pending, recovered)),
+              self.restarted_server()):
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
         return [(cast(str, sent_call.args[0]), cast(str, sent_call.args[2])) for sent_call in delivery.call_args_list]
 
     def restart_and_recover_goes(self, send: Callable[..., None] | None = None) -> list[str]:
         """Start a second server on the same root and return the recipients of its Go resend."""
         recovered = threading.Event()
-        recover = list_page.recover_goes
-        def recover_and_finish(ledger: Path, *, stopping: Callable[[], bool]) -> None:
-            try:
-                recover(ledger, stopping=stopping)
-            finally:
-                recovered.set()
         with (patch.object(change_page, "send_to_staff", side_effect=send) as delivery,
               patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
-              patch.object(list_page, "recover_goes", side_effect=recover_and_finish)):
-            restarted = serve.ReviewLinksServer(("127.0.0.1", 0), self.root)
-            try:
-                self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
-            finally:
-                restarted.server_close()
+              patch.object(list_page, "recover_goes", side_effect=set_at_end(list_page.recover_goes, recovered)),
+              self.restarted_server()):
+            self.assertTrue(recovered.wait(TEST_HANG_GUARD_SECS))
         return [cast(str, sent_call.args[0]) for sent_call in delivery.call_args_list]
 
     def post_sequence_hold(self, keeper: staff.StaffId, item: list_records.ListItem, number: int, *,
@@ -2719,7 +2750,17 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                 + "# range: 0.001..\nlocks.probe_retry_seconds=0.005\n"
             )
 
-    def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
+    def accounts_move_post(self, fields: Mapping[str, object], *, port: int | None = None,
+                           server: serve.ReviewLinksServer | None = None) -> tuple[int, dict[str, object]]:
+        """Post an Accounts move. For a submitted move, wait for its end and give its result."""
+        status, reply = self.accounts_move_start(fields, port=port)
+        if status != 202:
+            return status, reply
+        run = (server or self.server).profile_moves.find(str(fields["request_id"]))
+        assert run is not None
+        return run.reply.result(timeout=TEST_HANG_GUARD_SECS)
+
+    def accounts_move_start(self, fields: Mapping[str, object], *, port: int | None = None) -> tuple[int, dict[str, object]]:
         port = self.port if port is None else port
         with contextlib.closing(HTTPConnection("127.0.0.1", port, timeout=TEST_HANG_GUARD_SECS)) as connection:
             connection.request("POST", accounts_page.PAGE_PATH, json.dumps(dict(fields)),
@@ -2917,10 +2958,10 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                     self.assertEqual((member(recovered)["profile"], member(recovered)["revision"]), (new, member(state)["revision"]))
                     self.assertEqual(recovered["receipts"], [])
 
-                    status, refused = self.accounts_move_post(stale, port=port)
+                    status, refused = self.accounts_move_post(stale, port=port, server=reader)
                     self.assertEqual((status, refused["state"]), (409, "refused"), refused)
                     self.assertEqual(self.accounts_move_data(port)["receipts"], [])
-                    status, unconfirmed = self.accounts_move_post(submission, port=port)
+                    status, unconfirmed = self.accounts_move_post(submission, port=port, server=reader)
                     self.assertEqual((status, unconfirmed["state"], unconfirmed["operation_id"]),
                                      (200, "pending", pending["operation_id"]), unconfirmed)
                     self.assertIn("the live profile does not match", str(unconfirmed["reason"]))
@@ -2937,14 +2978,14 @@ await until(()=>page()?.readyState==='complete' && page().querySelector('[data-s
                     assert stored is not None
                     self.assertEqual(stored.operation_id, pending["operation_id"])
                     effort = "medium"
-                    status, saved = self.accounts_move_post(submission, port=port)
+                    status, saved = self.accounts_move_post(submission, port=port, server=reader)
                     self.assertEqual((status, saved["state"], saved["operation_id"]),
                                      (200, "saved", unconfirmed["operation_id"]), saved)
                     [proved] = cast(list[dict[str, object]], self.accounts_move_data(port)["receipts"])
                     expected_profile = "codex:gpt-6.2-sol:medium" if family_switch else new
                     self.assertEqual((proved["state"], proved["proof"]), ("proved", {
                         "profile": expected_profile, "account": destination, "revision": member(recovered)["revision"]}))
-                    self.assertEqual(self.accounts_move_post(submission, port=port), (200, saved))
+                    self.assertEqual(self.accounts_move_post(submission, port=port, server=reader), (200, saved))
                     if family_switch:
                         self.assertEqual(switched, [destination])
                         update.assert_not_called()
@@ -4296,30 +4337,14 @@ STEPS
 
     def run_browser_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
                           route: str = '/') -> None:
-        self.run_probe_with_tab(handler, complete, route, self.firefox_commands)
-
-    @staticmethod
-    @contextmanager
-    def open_single_origin_tab(destination: str) -> Generator[Callable[..., object]]:
         browser = shared_firefox()
-        with browser.single_origin_page(destination, 1600, 1100):
-            yield browser.send
-
-    def run_single_origin_probe(self, handler: type[BaseHTTPRequestHandler], complete: threading.Event,
-                                route: str) -> None:
-        self.run_probe_with_tab(handler, complete, route, self.open_single_origin_tab, shared_firefox().log)
-
-    def run_probe_with_tab(
-        self, handler: type[BaseHTTPRequestHandler], complete: threading.Event, route: str,
-        open_tab: Callable[[str], AbstractContextManager[Callable[..., object]]], log: Path | None = None,
-    ) -> None:
         with ThreadingHTTPServer(('127.0.0.1', 0), handler) as server:
             thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01}, daemon=True)
             thread.start()
             try:
-                with open_tab(f'http://127.0.0.1:{server.server_port}{route}') as command:
+                with browser.single_origin_page(f'http://127.0.0.1:{server.server_port}{route}', 1600, 1100):
                     if not complete.wait(TEST_HANG_GUARD_SECS):
-                        self.fail(firefox_probe_failure('The browser did not post the probe result.', command, log))
+                        self.fail(browser.probe_failure('The browser did not post the probe result.'))
             finally:
                 server.shutdown()
                 thread.join(TEST_HANG_GUARD_SECS)
@@ -4328,14 +4353,6 @@ STEPS
     def firefox_probe_results(self, page: bytes, *, width: int | None = None,
                               reload_page: bytes = b'', image: bytes = b'',
                               legacy_pages: Mapping[str, bytes] | None = None) -> list[list[str]]:
-        return self.probe_results(self.run_browser_probe, page, width=width, reload_page=reload_page,
-                                  image=image, legacy_pages=legacy_pages)
-
-    def probe_results(
-        self, run_probe: Callable[[type[BaseHTTPRequestHandler], threading.Event, str], None], page: bytes, *,
-        width: int | None = None, reload_page: bytes = b'', image: bytes = b'',
-        legacy_pages: Mapping[str, bytes] | None = None,
-    ) -> list[list[str]]:
         results: list[list[str]] = []
         complete = threading.Event()
         frame = b'<iframe src="/accounts"></iframe>' if width is None else (
@@ -4383,7 +4400,7 @@ STEPS
             def log_message(self, format: str, *args: object) -> None:
                 pass
 
-        run_probe(Probe, complete, '/')
+        self.run_browser_probe(Probe, complete)
         return results
 
     def check_owner_refresh(self, page: str, initial: dict[str, object], fresh: dict[str, object],

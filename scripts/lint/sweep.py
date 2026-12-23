@@ -312,7 +312,7 @@ def discover_cargo_outputs(roots: Sequence[str], *,
     known_trees: dict[str, list[str]] = {}
     checkouts: list[str] = []
     discovered = target_dirs(roots, lint_settings=lint_settings, known_trees=known_trees, checkouts=checkouts)
-    recorded = recorded_output_roots(build_index.index_path(), store.host_name())
+    recorded = recorded_output_roots(build_index.read_path_in(store.root()), store.host_name())
     cached = saved_cargo_output_roots()
     mappings: tuple[CargoOutputRoots, ...] = ()
     if isinstance(recorded, RecordedStepOutputs):
@@ -7552,5 +7552,14 @@ def _sweep_workspace(roots: list[str], budget_config: conf.ConfigRead, dry_run: 
         release(locks.held)
 
 
+def run_command(argv: list[str]) -> int:
+    """Run one typed command. A cleanup run can last longer than one version of the installed code (List 2901)."""
+    if argv[:1] == ["--unused-folders"]:
+        from scripts.production.gate import pin_checkout_code
+
+        pin_checkout_code()
+    return main(argv)
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(run_command(sys.argv[1:]))

@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -17,7 +18,7 @@ from unittest import mock
 from scripts.build_queue import execution_identity
 from scripts.build_hold.owning_session import OwningSession
 from scripts.build_queue import placement
-from scripts.mac_test import eligibility, nextest_log, offload
+from scripts.mac_test import eligibility, named_paths, nextest_log, offload
 from scripts.mac_test.abandoned_sessions import removal_script
 from scripts.mac_test.claim_state import RepositoryScope
 from scripts.mac_test.offload_test_commands import write_shell
@@ -277,6 +278,155 @@ sys.exit(sweep.sweep_workspace(sys.argv[1], config, False, recent_minutes,
         self.assertEqual(transfers[-2], {"operation": "rsync_fetch", "sent_bytes": 72,
                                         "received_bytes": 128, "complete": True})
         self.assertEqual(transfers[-1]["operation"], "ssh_run")
+
+    def run_with_named_path(self, shots: Path, test: str = "", *, fetch: tuple[str, ...] = ()) -> subprocess.CompletedProcess[str]:
+        """Run with a stand-in Mac folder. The shell text in test writes there as the Mac test."""
+        self.environment["HANA_SHOTS"] = str(shots)
+        mac = self.root / "mac-folder"
+        stub = self.bin_directory / "command-stub"
+        original = stub.read_text()
+        sent = '    printf \'started\\n\' > "$root/copy-started"\n'
+        pulled = '        printf \'%s\' "${fetch_contents:-image bytes}" > "$destination/shot.png"\n'
+        self.assertEqual((original.count(sent), original.count(pulled)), (1, 1))
+        added = (f'    for source in "$@"; do if [[ $source == /*/{named_paths.FOLDER} ]]; then '
+                 f'cp -R -- "$source" {shlex.quote(str(mac))}; fi; done\n')
+        returned = (f'        if [[ ${{*: -2:1}} == */{named_paths.FOLDER}/ ]]; then '
+                    f'shots={shlex.quote(str(mac))}/0/{shlex.quote(shots.name)}; {test or ":"}\n'
+                    f'        cp -R -- {shlex.quote(str(mac))}/. "$destination/"; else {pulled.strip()}; fi\n')
+        _ = stub.write_text(original.replace(sent, sent + added).replace(pulled, returned))
+        return self.command("--workspace", runner_options=("--env", "HANA_SHOTS", *fetch), call_id="call-forward",
+                            subprocess_cli=True, separate_stderr=True, assigned_adapter=True)
+
+    def assert_named_variable(self, shots: Path) -> None:
+        checkout = (self.stub_directory / "fixed-checkout").read_text().strip()
+        words = shlex.split(self.remote_nextest_command())
+        self.assertIn(f"HANA_SHOTS={checkout}/{named_paths.FOLDER}/0/{shots.name}", words)
+
+    def assert_no_named_copy_left(self) -> None:
+        self.assertEqual(list((self.state_directory / "fetched").iterdir()), [])
+
+    def test_an_absent_folder_gets_the_files_of_the_mac_test(self) -> None:
+        shots = self.root / "team" / "shots"
+        answer = self.run_with_named_path(shots, 'mkdir "$shots" && printf new > "$shots/one.png"')
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assert_named_variable(shots)
+        self.assertEqual((shots / "one.png").read_text(), "new")
+        self.assertIn(f"mac_test: 1 new or changed files from the Mac are in {shots}", answer.stdout)
+        self.assert_wire("passed", "")
+        self.assert_no_named_copy_left()
+        cleanup, = (event["args"][-1] for event in self.events_for("ssh") if "sweep.sweep_workspace" in event["args"][-1])
+        self.assertIn("rm -rf -- ", cleanup)
+        self.assertIn(named_paths.FOLDER, cleanup)
+
+    def test_an_empty_folder_gets_the_files_of_the_mac_test_beside_a_fetch(self) -> None:
+        shots = self.root / "shots"
+        shots.mkdir()
+        answer = self.run_with_named_path(shots, 'printf new > "$shots/one.png"', fetch=("--fetch", "target/shots"))
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assert_named_variable(shots)
+        self.assertEqual((shots / "one.png").read_text(), "new")
+        self.assert_fetch_wire("fetched")
+        fetched = self.state_directory / "fetched"
+        self.assertEqual((fetched / "call-forward/target/shots/shot.png").read_text(), "image bytes")
+        self.assertEqual([path.name for path in fetched.iterdir()], ["call-forward"])
+
+    def test_a_folder_with_files_has_the_result_of_a_run_on_this_machine(self) -> None:
+        shots = self.root / "shots"
+        shots.mkdir()
+        for name in ("changed.png", "kept.png"):
+            _ = (shots / name).write_text("old")
+        kept = (shots / "kept.png").stat()
+        answer = self.run_with_named_path(
+            shots, 'printf "old and new" > "$shots/changed.png"; mkdir "$shots/more"; printf new > "$shots/more/added.png"')
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assert_named_variable(shots)
+        self.assertEqual({str(path.relative_to(shots)): path.read_text() for path in shots.rglob("*.png")},
+                         {"changed.png": "old and new", "kept.png": "old", "more/added.png": "new"})
+        after = (shots / "kept.png").stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (kept.st_ino, kept.st_mtime_ns))
+        self.assert_no_named_copy_left()
+
+    def test_a_named_file_reaches_the_mac_and_stays_when_the_test_only_reads_it(self) -> None:
+        scene = self.root / "scene.json"
+        _ = scene.write_text("scene")
+        before = scene.stat()
+        answer = self.run_with_named_path(scene)
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assert_named_variable(scene)
+        self.assertEqual((self.root / "mac-folder/0/scene.json").read_text(), "scene")
+        self.assertEqual((scene.stat().st_ino, scene.stat().st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+
+    def test_a_failed_fetch_of_a_named_folder_keeps_the_passed_test(self) -> None:
+        shots = self.root / "shots"
+        shots.mkdir()
+        self.config["fetch_limit_mib"] = "1"
+        self.sync_config()
+        self.configure_fetch(fetch_answer="fetch_kib=1025\nrc=0")
+        answer = self.run_with_named_path(shots)
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assert_wire("passed", "")
+        self.assertIn(f"mac_test: the files that the Mac test wrote to {shots} did not come back: "
+                      + "the result is 1025 KiB, over the 1 MiB limit", answer.stdout)
+        self.assertEqual(list(shots.iterdir()), [])
+
+    def test_a_folder_over_the_limit_is_not_sent_and_the_run_says_so(self) -> None:
+        shots = self.root / "shots"
+        shots.mkdir()
+        _ = (shots / "large.png").write_bytes(bytes(2 * named_paths.MIB))
+        self.config["fetch_limit_mib"] = "1"
+        self.sync_config()
+        answer = self.run_with_named_path(shots, 'printf new > "$shots/one.png"')
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assertIn(f"mac_test: the Mac test starts without the content of {shots}: "
+                      + "it has more than the limit of 1 MiB", answer.stdout)
+        self.assertEqual(sorted(path.name for path in (self.root / "mac-folder/0/shots").iterdir()), ["one.png"])
+        self.assertEqual(sorted(path.name for path in shots.iterdir()), ["large.png", "one.png"])
+
+    def test_names_that_the_mac_disk_mixes_are_not_sent(self) -> None:
+        shots = self.root / "shots"
+        shots.mkdir()
+        for name in ("A.png", "a.png"):
+            _ = (shots / name).write_text(name)
+        with named_paths.hold((("HANA_SHOTS", str(shots)),), self.repository, self.root / "held",
+                              eligibility.read_config(self.config_path)) as named:
+            self.assertEqual(list((named.stage / named_paths.FOLDER / "0/shots").iterdir()), [])
+            self.assertEqual(named.sent_mib, 0)
+
+    def test_a_full_disk_sends_no_part_of_a_file(self) -> None:
+        scene = self.root / "scene.json"
+        _ = scene.write_text("scene")
+
+        def full(_source: Path, destination: Path) -> None:
+            _ = destination.write_text("sc")
+            raise OSError("disk full")
+
+        with (mock.patch("shutil.copyfile", side_effect=full),
+              named_paths.hold((("HANA_SCENE", str(scene)),), self.repository, self.root / "held",
+                                eligibility.read_config(self.config_path)) as named):
+            self.assertEqual(list((named.stage / named_paths.FOLDER / "0").iterdir()), [])
+
+    def test_old_files_do_not_use_the_limit_of_the_new_files(self) -> None:
+        shots = self.root / "shots"
+        shots.mkdir()
+        _ = (shots / "old.png").write_bytes(bytes(named_paths.MIB))
+        self.config["fetch_limit_mib"] = "1"
+        self.sync_config()
+        self.configure_fetch(fetch_answer="fetch_kib=2048\nrc=0")
+        answer = self.run_with_named_path(shots, 'printf new > "$shots/one.png"')
+        self.assertEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+        self.assertEqual((shots / "one.png").read_text(), "new")
+
+    def test_only_an_outside_path_becomes_a_named_path(self) -> None:
+        shots = self.root / "shots"
+        shots.mkdir()
+        environment = tuple(enumerate((str(shots), str(shots / "one.png"), "target/shots", str(self.repository / "shots"),
+                                       str(self.root), "/absent-folder", "/dev/null", "/dev/stdout",
+                                       f"{shots}:{shots}", "1")))
+        with named_paths.hold(tuple((str(name), value) for name, value in environment), self.repository,
+                              self.root / "held", eligibility.read_config(self.config_path)) as named:
+            self.assertEqual([path.local for path in named.paths], [shots])
+            self.assertEqual(dict(named.values), {str(shots): f"{named_paths.FOLDER}/0/shots",
+                                                  str(shots / "one.png"): f"{named_paths.FOLDER}/0/shots/one.png"})
 
     def test_fetch_missing_does_not_pull(self) -> None:
         self.configure_fetch(fetch_answer="fetch=missing\nrc=0")

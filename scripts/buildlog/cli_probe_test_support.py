@@ -55,7 +55,7 @@ def probe_cli() -> None:
 
     before = resource.getrusage(resource.RUSAGE_CHILDREN)
     began = time.process_time()
-    with mock.patch.object(index, "read_only", traced_read_only), mock.patch.object(index, "update", wraps=index.update) as updating, mock.patch.object(launches, "collect", wraps=launches.collect) as collecting:
+    with mock.patch.object(index, "read_only", traced_read_only), mock.patch.object(index, "update_in", wraps=index.update_in) as updating, mock.patch.object(launches, "collect", wraps=launches.collect) as collecting:
         status = cli.main(sys.argv[1:])
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
     work: CliWork = {

@@ -24,6 +24,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import secrets
 import select
 import shlex
@@ -34,6 +35,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from enum import Enum, StrEnum
 from functools import cache, partial
 from importlib import import_module
@@ -58,6 +60,8 @@ if TYPE_CHECKING:
     from scripts.accounts.session_state import RunEvidence
     from scripts.build_queue.admission_records import ItemPayload, ItemRecord
     from scripts.herdr import worker_panes
+
+GIB: Final = 1 << 30
 
 # The budget covers direct and deferred imports, including orphan recovery during start.
 _ENTRY_MODULES: Final = frozenset({
@@ -177,8 +181,8 @@ TREE_CHANGED_INSTRUCTION = "Resubmit after your edits."
 SUPERSEDED_INSTRUCTION = ("A newer call of the same verb replaced this one before it built. "
                           + "Nothing failed and nothing needs a repair. Read the newer call's result.")
 # The verdict of a run whose supervisor is gone: it reported no exit status.
-ORPHAN_VERDICT = ("FAIL (no exit status): the run's supervisor process is gone, so the command was killed or "
-                  + "crashed before it reported. Start the run again if you still need its result.")
+ORPHAN_VERDICT = ("FAIL (no exit status): the run program died, so it did not save the exit status of the command. "
+                  + "Read the log. Start the run again only if the log does not show the result.")
 # Preserve the stop reason in records from the pipe watcher.
 SUPERVISOR_GONE_REASON = "the supervisor ended before the command, so its watcher stopped the command"
 WAITER_LOSS_NOTE = "Recovery: the waiter ended before it finished the run."
@@ -186,7 +190,7 @@ from scripts.agents.worker_lifecycle import DETACHED_RUNS_DIR as DETACHED_RUNS_D
 # Each run slice is a child of builds-detached.slice, which is under builds.slice.
 # The launcher publishes the slice identity before it starts the command.
 # A missing slice identity after launch means that the command did not start there.
-# The command then runs without a scope. BUILDLOG_SCOPE=0 disables the scope, as it does for invoke.sh.
+# Only an unlimited command can retry without a scope. BUILDLOG_SCOPE=0 disables scopes for tests.
 SCOPE_SCRIPT = """import os, sys
 from pathlib import Path
 root, slice_name, unit, *command = sys.argv[1:]
@@ -216,6 +220,7 @@ class RunRecord(CommandRunRecord, TypedDict, total=False):
     waiter_stop_requested: Literal[True]
     scope_attempted: Literal[True]
     copies_source_released: Literal[True]
+    late_notice: Literal[True]
     item: ItemPayload
     temp_owner: str
     temp_folder: str
@@ -235,7 +240,7 @@ def _recorded_item(raw: object) -> ItemRecord:
 
 def _valid_waiter_fields(fields: Mapping[str, object]) -> bool:
     return (all(key not in fields or fields[key] is True
-                for key in ("after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested"))
+                for key in ("after_stop", "shell_waiter", "scope_attempted", "waiter_stop_requested", "late_notice"))
             and isinstance(fields.get("finish_source_root", ""), str)
             and isinstance(fields.get("temp_owner", ""), str)
             and isinstance(fields.get("temp_folder", ""), str)
@@ -418,6 +423,8 @@ class _ScopeWrapper:
     user: bool
     has_slice: bool
     command_start: int
+    options_end: int
+    memory_max: str
 
 
 def _scope_wrapper(command: Sequence[str]) -> _ScopeWrapper | None:
@@ -427,14 +434,17 @@ def _scope_wrapper(command: Sequence[str]) -> _ScopeWrapper | None:
     scope_index = None
     user = False
     has_slice = False
-    start = len(command)
+    start = end = len(command)
+    memory_max = ""
     options = iter(enumerate(command[1:], start=1))
     for index, option in options:
         if option in ("-", "--") or not option.startswith("-"):
+            end = index
             start = index + 1 if option == "--" else index
             break
+        prop = ""
         if option.startswith("--"):
-            name, equals, _ = option.partition("=")
+            name, equals, value = option.partition("=")
             if option == "--scope":
                 scope_index = index
             elif option == "--user":
@@ -442,17 +452,24 @@ def _scope_wrapper(command: Sequence[str]) -> _ScopeWrapper | None:
             elif name in ("--slice", "--slice-inherit"):
                 has_slice = True
             if not equals and name in _SYSTEMD_RUN_VALUE_OPTIONS:
-                _ = next(options, None)
+                _, value = next(options, (0, ""))
             elif not equals and any(value.startswith(name) for value in _SYSTEMD_RUN_VALUE_OPTIONS):
                 # An abbreviated option can consume --scope as its value.
                 return None
+            if name == "--property":
+                prop = value
         else:
             for position, flag in enumerate(option[1:], start=2):
                 if flag in "HMupE":
-                    if position == len(option):
-                        _ = next(options, None)
+                    value = option[position:]
+                    if not value:
+                        _, value = next(options, (0, ""))
+                    if flag == "p":
+                        prop = value
                     break
-    return None if scope_index is None else _ScopeWrapper(scope_index, user, has_slice, start)
+        if prop.startswith("MemoryMax="):
+            memory_max = prop.removeprefix("MemoryMax=")
+    return None if scope_index is None else _ScopeWrapper(scope_index, user, has_slice, start, end, memory_max)
 
 
 def _scope_command_tail(command: Sequence[str]) -> list[str] | None:
@@ -1319,6 +1336,60 @@ def reap_orphan(path: Path) -> None:
     result.complete()
 
 
+def recover_lost_runs(run: Path) -> None:
+    """Act on each run whose waiter died. Deliver an ended run, or say once that a running one is late."""
+    runs = _runs_dir(str(run))
+    if not _local_run_path(runs):
+        return
+    for marker in sorted(runs.glob("*" + COMMAND_ACTIVE_SUFFIX)):
+        path = marker.with_suffix(".json")
+        try:
+            record = _read_record_if_present(path)
+            if (record is None or record["status"] != "running" or record["pid"] <= 0
+                    or _supervisor_alive(path, record) or _finish_can_run(path)):
+                continue
+            if _command_has_ended(record, record["pid"]):
+                reap_orphan(path)
+            elif "late_notice" not in record and not stop_committed(record):
+                _send_late_notice(path, record)
+        except (Exception, SystemExit) as error:
+            print(f"detached_runs: {path.stem}: lost run recovery failed: {' '.join(str(error).splitlines())}",
+                  file=sys.stderr)
+
+
+def _finish_can_run(path: Path) -> bool:
+    """The waiter saves the exit status, ends, and starts the finish step. Give that step time to end."""
+    try:
+        saved_at = path.with_suffix(".exit").stat().st_mtime
+    except FileNotFoundError:
+        return False
+    return time.time() - saved_at < DETACHED_RUN_START_GRACE_SECS
+
+
+def _send_late_notice(path: Path, record: RunRecord) -> None:
+    """Tell the session that waits for the run. A parked worker does not wait, so its director hears it."""
+    from scripts.message import send, session_send
+
+    membership = staff.local_snapshot()
+    reader = membership.by_id(staff.StaffId(record["staff_id"]))
+    if reader is not None and base_kind(reader.kind) == "worker":
+        reader = membership.parent_of(reader)
+    if reader is None:
+        return
+    text = (f"The run program of {send.one_line(record['label'])} died. The result is late.\n"
+            f"The command still runs. Its result arrives after the command ends, possibly with no exit status.\n"
+            f"Run: {record['run_id']}\nLog: {record['log']}")
+    result = send.send(send.parse(session_send.send_arguments(
+        "--to", f"staff:{reader.id}", "--from", "detached-runs", "--summary", "Late result",
+        "--key", f"late-result:{record['run_id']}", "--once-per-key", "--text", text, urgent=False)))
+    if result.outcome not in ("sent", "queued", "kept", "skipped"):
+        raise ValueError(f"late notice {result.outcome}: {result.detail}")
+    with record_lock(path):
+        current = _read_record(path)
+        current["late_notice"] = True
+        write_text_atomic(path, json.dumps(current, indent=2, sort_keys=True))
+
+
 def reap_orphans(session_dir: str, worker: str = "") -> list[str]:
     """Recover results after the command and owned group processes end.
 
@@ -1573,10 +1644,10 @@ def _reap_orphans_locked(runs: Path, worker: str = "", *, only: Path | None = No
                 if record.get("pending_hold_stop_requests") or not _orphaned(path, record, now):
                     continue
                 record = _recover_staged_pane_stop(path, record)
-                if (exit_code := _saved_exit_status(path)) is not None:
+                if not record.get("memory_limit_hit") and (exit_code := _saved_exit_status(path)) is not None:
                     record["exit_code"] = exit_code
                 record["ended"] = "supervisor gone"
-                text = _worker_result_message(record, command_result(record))
+                text = _final_result(path, record)
                 record = _finish_record_locked(path, record, text)
             result.pending_completions.append(path)
             result.run_ids.append(record["run_id"])
@@ -1935,10 +2006,33 @@ def run_execution_blocker(run: Path, *, admission_lock_held: bool = False) -> un
         return _detached_execution_blocker(runs)
 
 
+def _start_ended_before_its_run(path: Path) -> bool:
+    """Tell if the start of an empty record ended and left no run. Return False without a full proof.
+
+    The proof has three parts. No live supervisor names the record. No process holds the record lock.
+    The start process in the file name is gone, or its number belongs to a process that started after the record.
+    """
+    name = _RUN_ID.fullmatch(path.stem)
+    supervisors = detached_run_process.supervisor_records()
+    if (name is None or isinstance(supervisors, detached_run_process.ProcessTableUnavailable)
+            or path.resolve() in supervisors):
+        return False
+    lock = path.with_suffix(".record.lock")
+    with run_file_lock(path, lock, blocking=False, create=False) as claimed:
+        if not claimed and lock.exists():
+            return False
+        starter = process_start.process_start(int(name["pid"]))
+        if isinstance(starter, process_start.Started):
+            return staff.session_started_at(starter.start).timestamp() > path.stat().st_mtime
+        return isinstance(starter, (process_start.Gone, process_start.Zombie))
+
+
 def _detached_execution_blocker(runs: Path) -> unit_runs.RunExecutionBlocker | unit_runs.NoRunExecutionBlocker:
     for path in _run_record_paths(runs):
         raw = worker_lifecycle.read_json_object(path)
         if not raw and not path.exists():
+            continue
+        if not raw and _start_ended_before_its_run(path):
             continue
         status = raw.get("status")
         if status not in ("running", "finished"):
@@ -2123,6 +2217,10 @@ def _resume_run_context(runs: Path, record: RunRecord) -> str:
     path = runs / f"{record['run_id']}.json"
     log = record["log"]
     command = shlex.join(["cat", "--", str(path), log])
+    if record.get("memory_limit_hit"):
+        result = command_result(record)
+        return (f"Detached run {record['run_id']} saved {_exit_words(result)}. "
+                f"Result: {result_verdict(record, result)}. Log: {log}. Read it with: `{command}`.")
     try:
         status = _saved_exit_status(path)
     except (OSError, ValueError) as error:
@@ -2178,7 +2276,29 @@ def _uses_unsupported_systemd_run(command: list[str]) -> bool:
             and _scope_wrapper(command[index:]) is None)
 
 
-def _place_command_in_run_slice(command: list[str]) -> list[str]:
+def command_memory_max(command: list[str]) -> int:
+    """Only the queue entry points in this checkout own their memory budget."""
+    scripts = Path(__file__).resolve().parents[1]
+    python = command[0] == str(scripts / "lib/py") or re.fullmatch(r"python(?:[0-9.]+)?", Path(command[0]).name)
+    if (command[:2] == ["bash", str(scripts / "direct/verify.sh")]
+            or (python and command[1:3] == [str(scripts / "copies/copies.py"), "run"])
+            or (python and command[1:2] == [str(scripts / "production/hand_made.py")])):
+        return 0
+    ceiling = conf.read("detached_runs").whole("command.memory_max_gib") * GIB
+    wrapper = _scope_wrapper(command[_command_program_index(command):])
+    return _scope_bytes(wrapper.memory_max, ceiling) if wrapper else ceiling
+
+
+def _scope_bytes(value: str, ceiling: int) -> int:
+    match = re.fullmatch(r"([0-9]+(?:[.][0-9]+)?)([KMGT]?)", value)
+    if not match:
+        return ceiling
+    shift = 10 * ("", "K", "M", "G", "T").index(match.group(2))
+    size = Decimal(match.group(1)) * (1 << shift)
+    return max(1, min(ceiling, int(size)))
+
+
+def _place_command_in_run_slice(command: list[str], memory_max: int = 0) -> list[str]:
     """Keep a direct systemd-run scope wrapper inside the caller's run slice."""
     index = _command_program_index(command)
     wrapper = _scope_wrapper(command[index:])
@@ -2187,7 +2307,9 @@ def _place_command_in_run_slice(command: list[str]) -> list[str]:
     scope = index + wrapper.scope_index
     user = [] if wrapper.user else ["--user"]
     inherit = [] if wrapper.has_slice else ["--slice-inherit"]
-    return [*command[:scope], *user, "--scope", *inherit, *command[scope + 1:]]
+    end = index + wrapper.options_end
+    return [*command[:scope], *user, "--scope", *inherit, *command[scope + 1:end],
+            *process_stop.scope_memory_args(memory_max), *command[end:]]
 
 
 def _verify_command_pin(command: list[str]) -> verify_script_pin.VerifyScriptPin | verify_script_pin.UnpinnedVerify:
@@ -2223,15 +2345,19 @@ def _launch_supervisor(record: Path, log: IO[str], cwd: str, *,
     # The record names the main checkout, so a removed work tree cannot stop the finish.
     source = Path(current.get("finish_source_root") or (pin.repository if pin else script.parents[2]))
     scope = _command_scope_unit(current.get("kind", DetachedRunKind.DETECT), record.stem)
-    prefix = scope_prefix(Path(current["log"]), environment, kind=DetachedRunKind(current.get("kind", "detect")))
+    policy = command_scope(current, environment)
+    prefix = scope_prefix(Path(current["log"]), policy, kind=DetachedRunKind(current.get("kind", "detect")))
     plain = command_to_exec(current, record, environment, [], pin=pin)
-    scoped = _place_command_in_run_slice(plain)
+    scoped = _place_command_in_run_slice(plain, policy.memory_max)
     launch_args = [str(script.with_name("detached_wait.sh")), str(record), "0.05"]
     environment["DETACHED_WAIT_SIGNAL"] = str(record.with_suffix(".signaled"))
     # The waiter and the admission stub load no locale. Each gives the caller's LC_ALL back before its exec.
     environment[WAIT_LOCALE] = f"set:{environment['LC_ALL']}" if "LC_ALL" in environment else "unset"
     environment["LC_ALL"] = "C"
     # The workload waits for admission before it can exec the requested command.
+    if isinstance(policy, LimitedScope):
+        # If systemd refuses a property, the waiter can only report the failure.
+        plain = ["/bin/sh", "-c", "echo 'detached_runs: cannot start the limited scope' >&2; exit 125"]
     return _start_waiter(record, log, cwd, environment, launch_args, source, prefix, plain, scoped, scope, pin)
 
 
@@ -2426,6 +2552,10 @@ def _build_item(value: str | None, command: list[str], kind: DetachedRunKind, ru
     return copies.resolve_item(value, command, run=run)
 
 
+# The run ID that _new_supervisor_log makes.
+_RUN_ID = re.compile(r"\d{8}T\d{6}-(?P<pid>\d+)-[0-9a-f]{4}(@.*)?")
+
+
 def _new_supervisor_log(runs: Path, owner: str) -> IO[str]:
     """Create the supervisor log of a new run ID. The ID of an earlier run would replace the record of that run."""
     while True:
@@ -2545,6 +2675,10 @@ def command_start(args: argparse.Namespace) -> int:
                 "director_dir": director_dir, "done_message_file": done_file,
                 "shell_waiter": True, "finish_source_root": str(finish_source),
             }
+            if process_stop.user_scope_available(environment):
+                record["command_memory_max"] = 0 if isinstance(pin, verify_script_pin.VerifyScriptPin) else command_memory_max(command)
+            else:
+                record["command_memory_max"] = "off"
             if item is not None:
                 record["item"] = item.payload()
             if isinstance(target, DirectorCaller):
@@ -2690,6 +2824,8 @@ def result_verdict(record: CommandRunRecord, result: CommandResult) -> str:
     stop_reason = record.get("stop_reason", "")
     if stop_reason:
         verdict = f"STOPPED ({_exit_words(result)})"
+    elif record.get("memory_limit_hit"):
+        verdict = f"FAIL (stopped at the memory limit of {_integer(record.get('command_memory_max')) / GIB:g} GiB)"
     elif record.get("scope_error"):
         verdict = f"FAIL (cleanup; {_exit_words(result)})"
     elif isinstance(exit_code, SupervisorLost):
@@ -2713,6 +2849,9 @@ def result_text(record: CommandRunRecord, result: CommandResult) -> str:
     stop_reason = record.get("stop_reason", "")
     heading = "Run ended with no result" if isinstance(exit_code, SupervisorLost) else "Run finished"
     lines = [f"{heading}: ", f"Result: {verdict}", f"Log: {record['log']}"]
+    memory_stop = record.get("memory_limit_hit") and not stop_reason
+    if memory_stop:
+        lines.insert(2, "A command that needs more memory goes through the build queue: /build:hand_made.")
     if stop_reason:
         lines.append(f"Stop reason: {stop_reason}")
     if record.get("ended") == "supervisor gone":
@@ -2721,12 +2860,11 @@ def result_text(record: CommandRunRecord, result: CommandResult) -> str:
         lines.append("Cleanup stopped the processes that remained in the run slice.")
     if error := record.get("scope_error"):
         lines.append(f"Cleanup error: {error}")
-    if exit_code == SUPERSEDED_STATUS:
+    if not memory_stop and exit_code == SUPERSEDED_STATUS:
         lines.append(SUPERSEDED_INSTRUCTION)
-    elif exit_code == TREE_CHANGED_STATUS:
-        lines.append(TREE_CHANGED_INSTRUCTION)
     cancellation = ""
-    if exit_code == TREE_CHANGED_STATUS:
+    if not memory_stop and exit_code == TREE_CHANGED_STATUS:
+        lines.append(TREE_CHANGED_INSTRUCTION)
         # Keep the cancellation instruction when cleanup moves it outside the tail.
         try:
             with Path(record["log"]).open(encoding="utf-8", errors="replace") as log:
@@ -2952,7 +3090,7 @@ def resume_result_worker(member: staff.StaffRow, hold: worker_panes.WorkerLockHo
 
 def result_message(record: CommandRunRecord, result: CommandResult) -> str:
     done_file = record["done_message_file"]
-    if done_file and result == CompletedCommand(0) and not record.get("stop_reason"):
+    if done_file and result == CompletedCommand(0) and not record.get("stop_reason") and not record.get("memory_limit_hit"):
         recovery = f"\n{WAITER_LOSS_NOTE}" if record.get("ended") == "supervisor gone" else ""
         try:
             text = Path(done_file).read_text(encoding="utf-8", errors="replace")
@@ -3044,14 +3182,49 @@ def _command_scope_unit(kind: str, run_id: str) -> process_stop.ScopeUnit:
     return process_stop.ScopeUnit(_command_slice_unit(run_id), f"detached-{kind}-{scope_id}.scope")
 
 
-def scope_prefix(log: Path, environment: dict[str, str], *,
+class UnrestrictedCommand(Enum):
+    NO_SCOPE = "off"
+    QUEUE_SCOPE = "queue"
+
+    @property
+    def memory_max(self) -> int:
+        return 0
+
+
+@dataclass(frozen=True)
+class LimitedScope:
+    memory_max: int
+
+
+type CommandScope = UnrestrictedCommand | LimitedScope
+
+
+def command_scope(record: CommandRunRecord, environment: Mapping[str, str]) -> CommandScope:
+    """A waiter without a saved decision uses the host scope without a limit."""
+    if "command_memory_max" not in record:
+        return host_scope(environment)
+    maximum = record["command_memory_max"]
+    if maximum == "off":
+        return UnrestrictedCommand.NO_SCOPE
+    return LimitedScope(maximum) if maximum else UnrestrictedCommand.QUEUE_SCOPE
+
+
+def host_scope(environment: Mapping[str, str]) -> UnrestrictedCommand:
+    return UnrestrictedCommand.QUEUE_SCOPE if process_stop.user_scope_available(environment) else UnrestrictedCommand.NO_SCOPE
+
+
+def scope_prefix(log: Path, policy: CommandScope | Mapping[str, str], *,
                  kind: DetachedRunKind = DetachedRunKind.DETECT) -> list[str]:
     """Start the command in its own slice when a scope is available."""
-    if not process_stop.user_scope_available(environment):
+    if isinstance(policy, Mapping):
+        policy = host_scope(policy)
+    if policy is UnrestrictedCommand.NO_SCOPE:
         return []
+    memory_max = policy.memory_max
     scope = _command_scope_unit(kind, log.stem)
     return ["systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no",
-            *process_stop.scope_slice_args(scope.slice, environment={}), f"--unit={scope.unit}",
+            *process_stop.scope_memory_args(memory_max), *process_stop.scope_slice_args(scope.slice, environment={}),
+            f"--unit={scope.unit}",
             "--", sys.executable, "-IS", "-c", SCOPE_SCRIPT, str(Path(__file__).resolve().parents[2]),
             scope.slice, scope.unit]
 
@@ -3092,7 +3265,9 @@ def command_launch(args: argparse.Namespace) -> int:
             except ValueError:
                 kind = DetachedRunKind.DETECT
             environment = dict(os.environ)
-            prefix = [] if unscoped else scope_prefix(Path(record["log"]), environment, kind=kind)
+            policy = command_scope(record, environment)
+            prefix = [] if unscoped and not isinstance(policy, LimitedScope) else scope_prefix(
+                Path(record["log"]), policy, kind=kind)
             _ = record.pop("copies_source_released", None)
             _ = record.pop("scope_attempted", None)
             if prefix:
@@ -3155,7 +3330,7 @@ def command_to_exec(record: RunRecord, path: Path, environment: dict[str, str], 
             raise ValueError("The detached command does not match its Verify script copy")
         command = [command[0], str(pin.folder / verify_script_pin.VERIFY_ENTRY), *command[2:]]
     if prefix:
-        command = prefix + _place_command_in_run_slice(command)
+        command = prefix + _place_command_in_run_slice(command, _integer(record.get("command_memory_max")))
     _ = environment.pop(process_stop.DETACHED_SLICE_ENV, None)
     environment["PYTHONPATH"] = startup_pythonpath(environment.get("PYTHONPATH", ""))
     environment.update({
@@ -3191,6 +3366,22 @@ def _saved_exit_status(path: Path) -> int | None:
     return int(text)
 
 
+def _final_result(path: Path, record: RunRecord) -> str:
+    """Both finish paths hold the record lock and have confirmed that the slice is empty."""
+    if _integer(record.get("command_memory_max")) and not record.get("memory_limit_hit") and (scope := record.get("command_slice")):
+        try:
+            hit = process_stop.slice_memory_kill(scope)
+        except (OSError, ValueError) as error:
+            print(f"detached_runs: {path.stem}: cannot read memory.events: {error}", file=sys.stderr)
+        else:
+            if hit:
+                record["memory_limit_hit"] = True
+                if record.get("exit_code") == 0:
+                    record["exit_code"] = 137
+                write_text_atomic(path, json.dumps(record, indent=2, sort_keys=True))
+    return _worker_result_message(record, command_result(record))
+
+
 def _checkpoint_command_exit(path: Path, exit_code: int) -> RunRecord:
     """Save the exit status and any cleanup that must finish before delivery."""
     with record_lock(path):
@@ -3198,7 +3389,8 @@ def _checkpoint_command_exit(path: Path, exit_code: int) -> RunRecord:
         if record["status"] == "finished" or "finished_at" in record:
             return record
         updated = record.copy()
-        updated["exit_code"] = exit_code
+        if not record.get("memory_limit_hit"):
+            updated["exit_code"] = exit_code
         if _has_saved_cgroup(record):
             updated["slice_cleanup_pending"] = True
             _ = updated.pop("finished_at", None)
@@ -3254,7 +3446,8 @@ def _finish_command_group(record: RunRecord) -> bool:
 
 
 def _scope_fallback_pending(record: RunRecord) -> bool:
-    return bool(record.get("scope_attempted") and not _has_saved_cgroup(record) and not record.get("stop_reason"))
+    return bool(record.get("scope_attempted") and not record.get("command_memory_max")
+                and not _has_saved_cgroup(record) and not record.get("stop_reason"))
 
 
 def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
@@ -3295,8 +3488,8 @@ def _finish_command(path: Path, *, first: bool, signaled: bool) -> int:
             return FINISH_RETRY
         retry = record["status"] == "finished"
         if not retry:
-            text = _worker_result_message(record, command_result(record))
             try:
+                text = _final_result(path, record)
                 record = _finish_record_locked(path, record, text)
             except (OSError, ValueError, staff.StaffRefused) as error:
                 print(f"detached_runs: {path.stem}: cannot save the result: {error}", file=sys.stderr)

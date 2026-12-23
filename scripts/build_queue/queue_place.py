@@ -1139,7 +1139,7 @@ WITHDRAW_USAGE = "usage: queue_place.py withdraw <run id>; the run id is pid:sta
 
 
 def withdraw(argv: list[str]) -> int:
-    """Remove one waiting run of the caller's unit from the line (List 590)."""
+    """Remove a waiting run or a kept place of the caller's unit."""
     run = admission_client.parse_run_identity(argv[0]) if len(argv) == 1 else wire.NO_RUN
     if isinstance(run, wire.NoRun):
         print(WITHDRAW_USAGE, file=sys.stderr)
