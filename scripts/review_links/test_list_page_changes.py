@@ -68,23 +68,26 @@ class ListPageTests(ListPageFixture):
                         action = review_page.submit_linked_change(status.root, browser, fields, status)
                         if isinstance(action.delivery, change_page.MessageDelivery):
                             status.record(action.delivery)
-                    if outcome == "question":
-                        request = status.slots(page, row).question
-                        assert isinstance(request, change_page.OpenQuestion)
-                        self.assertTrue(change_page.answer_item(key, "They work.", request.question_id, status))
-                        self.assertFalse(change_page.answer_item(key, "They work.", request.question_id, status))
                     saved = list_records.load(MORTY.id, item.id)
                     data = cast(new_records.ChangeDetails, saved.record_details[key])
-                    if outcome in ("question", "feedback"):
+                    if outcome == "question":
+                        # The question belongs to the List item. The change stays open with all its actions.
+                        question, = list_question_delivery.work_questions(saved, key)
+                        self.assertEqual((question.words, question.answer), (words, None))
+                        self.assertIsInstance(status.slots(page, row).question, change_page.NoQuestion)
+                        self.assertEqual([pair for pair in saved.filed_exchanges if pair.source_key == key], [])
+                        change = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+                        self.assertCountEqual(review_page.linked_change_actions(change),
+                                              ("works", "not works", "validate", "feedback", "question"))
+                    elif outcome == "feedback":
                         pair, = [pair for pair in saved.filed_exchanges if pair.source_key == key]
                         self.assertEqual(pair.question, words)
                         assert saved.conversation
                         identity = list_exchange.exchange_message_id(pair)
                         self.assertEqual([m.words for m in saved.conversation.messages
                                           if m.id == identity or m.reply_to == identity],
-                                         [words, "They work."] if outcome == "question" else [words])
-                        if outcome == "feedback":
-                            self.assertEqual(data.get("feedback_ids"), [pair.exchange_id.removeprefix("question:")])
+                                         [words])
+                        self.assertEqual(data.get("feedback_ids"), [pair.exchange_id.removeprefix("question:")])
                     elif outcome == "validate":
                         validation = data.get("validation")
                         assert validation
@@ -107,6 +110,40 @@ class ListPageTests(ListPageFixture):
                         verdict = change_review.current_verdict(item_changes.cells(saved, key))
                         self.assertEqual(verdict.words, outcome + (": " + words if words else ""))
                     self.assertEqual(page.review_list.read_bytes(), original)
+
+    def test_moved_feedback_sends_again_after_a_failed_send(self) -> None:
+        """The form that sends again has a new request. It finds the saved words and saves no second feedback."""
+        item, page, status = self.linked_change_records()
+        members = staff.snapshot()
+        key, words = "sdlc/C1", "Keep the filters."
+        change_move.save(MORTY.id, item.id, change_move.read(key, page.review_list, item, members), NOW)
+        list_settings.write_routes(list_records.folder(MORTY.id), {list_settings.Family.CHANGES: list_settings.Route.MOVED})
+        browser = change_page.ReviewBrowser("studio")
+        change = review_page.read_linked_changes(status.root, {key}, members, zone=user_zone())[key]
+        target = review_actions.read_linked_change_target(f"{MORTY.id}/{item.id}", change)
+        fields = {name: [value] for name, value in {**review_page.linked_change_fields(change, target, browser),
+                                                    "outcome": "feedback", "feedback": words}.items()}
+
+        def send(request: str, extra: dict[str, list[str]]) -> review_page.ReviewActionSave:
+            token = change_page.studio_request.set(request)
+            try:
+                return review_page.submit_linked_change(status.root, browser, fields | extra, status)
+            finally:
+                change_page.studio_request.reset(token)
+
+        first = send("a" * 32, {}).delivery
+        assert isinstance(first, change_page.MessageDelivery)
+        status.release_owned_claims((first.attempt,))
+        saved = list_records.load(MORTY.id, item.id)
+        again = send("b" * 32, {"feedback_retry": ["1"]}).delivery
+        assert isinstance(again, change_page.MessageDelivery)
+        self.assertEqual((again.attempt, again.message), (first.attempt, first.message))
+        self.assertEqual(list_records.load(MORTY.id, item.id), saved)
+        status.record(again)
+        self.assertIsInstance(send("c" * 32, {"feedback_retry": ["1"]}).delivery, change_page.NoMessageDelivery)
+        fields["feedback"] = ["Other words."]
+        with self.assertRaisesRegex(question_record.AnswerRefused, "No saved Review words"):
+            _ = send("d" * 32, {"feedback_retry": ["1"]})
 
     def test_moved_handoff_recovers_after_each_write(self) -> None:
         item, page, status = self.linked_change_records()

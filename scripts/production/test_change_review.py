@@ -2032,6 +2032,23 @@ class ReadyListTests(ProducerFixture):
             self.assertFalse(any(plain in row.get(change_review.ITEM, "") for row in pending))
         del plain_merge
 
+    def test_a_merge_closes_the_entry_that_its_reviewer_confirmed(self) -> None:
+        from scripts.production import merge_records
+
+        for route in (list_settings.Route.SOURCE, list_settings.Route.MOVED):
+            with self.subTest(route=route):
+                list_settings.write_routes(list_records.folder(KEEPER_ID), {list_settings.Family.CHANGES: route})
+                work = the_list.add(KEEPER_ID, "Change the runner", owner=self.unit.id, source="test", changes={})
+                merged = self.merge_change(f"Change-Review-Item: {work.id}\nChange-Review: none — runner only",
+                                           branch=f"hidden-{route}")
+                source = self.git("rev-parse", "HEAD^2")
+                _ = merge_records.record_delivery(self.repo, merge_records.DeliveryKind.MERGE, source, f"{merged}^1",
+                                                  merged, "integration")
+                _ = merge_records.confirm_no_visible_change(source, work.id, "runner only", "astra")
+                _ = change_review.add_changes(self.repo, self.doc, "integration", merged)
+                row, = [row for row in change_review.review_rows(self.listing) if work.id in row.get(change_review.ITEM, "")]
+                self.assertEqual(row.get("Verdict"), f"works: {delivery_store.NO_VISIBLE_CHANGE}, confirmed by astra")
+
     def test_a_rerun_closes_a_backfill_row_that_a_stop_left_open(self) -> None:
         _, _, plain, plain_merge = self.backfilled_pair()
         # The stop came after the row write and before the close.
@@ -4720,6 +4737,49 @@ class ActionTest(unittest.TestCase):
         self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
         self.assertEqual(list(map(change_review.row_id, publish([first, second]))), [base, base + "-2"])
         self.assertEqual(set(folder.glob("*.json")), earlier_journals)
+
+    def test_second_line_of_a_moved_merge(self) -> None:
+        """A merge from before the move can still get its next line, and a line that the item holds gets no second row."""
+        work = self.moved_work()
+        merge = "ab17f51a" + "0" * 32
+        key = item_changes.row_key(self.path, "C4136")
+        _ = item_changes.save(self.path, work.id, "Open the panel", {"request": "", "listing": self.path.name,
+            "merge": merge[:8], "live": "2026-12-21 13:58", "check": "Open", "image": "", "production": DEMO_ID,
+            "producer": DEMO_ID, "urgency": "", "from_record": False}, False, key=key)
+        image = fixture_image()
+        lines = "\n".join(f"Change-Review: {words} | Open | Panel | image {image}" for words in ("Open the panel", "Hide the panel"))
+        commit = change_review.Commit("f" * 40, "Test the panel", f"Test the panel\n\nChange-Review-Item: {work.id}\n{lines}", (), 0)
+        record = staff.snapshot()
+        changes = change_review.publication_changes([commit], PRODUCTION, record=record,
+            known_producer=staff.StaffId(DEMO_ID), recorded_producers={})
+        live: dict[str, Visible] = {}
+
+        def publish() -> list[str]:
+            return change_review.append_rows(self.path, changes, change_review.today(), merge, PRODUCTION,
+                record=record, bind_items=True, merge_changes=changes, live=live)
+
+        added, = publish()
+        saved = list_records.load(KEEPER_ID, work.id)
+        self.assertEqual([item_changes.cells(saved, name)["Change"] for name in saved.reviews],
+                         ["Open the panel", "Hide the panel"])
+        self.assertEqual(live.keys(), {"C4136", change_review.row_id(added)})
+        self.assertEqual(publish(), [])
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
+
+    def test_a_second_add_of_one_merge_names_the_row(self) -> None:
+        work = self.moved_work()
+        line = replace(GRID, image=fixture_image(), work_item=change_review.WorkListItem(work.id))
+
+        def publish(request: str) -> list[str]:
+            return change_review.append_rows(self.path, [line], change_review.today(), "b" * 40, PRODUCTION,
+                producers=[staff.StaffId(DEMO_ID)], record=staff.snapshot(), request_id=request, bind_items=True)
+
+        row, = publish("a" * 32)
+        saved = list_records.load(KEEPER_ID, work.id)
+        with self.assertRaisesRegex(change_review.ChangeReviewError,
+                                    f"{change_review.row_id(row)} already holds that change from merge b"):
+            _ = publish("c" * 32)
+        self.assertEqual(list_records.load(KEEPER_ID, work.id), saved)
 
     def test_withdrawn_publication_retry(self) -> None:
         work = self.moved_work()

@@ -3641,6 +3641,11 @@ def own_page_entry(entry: ItemChange) -> bool:
                                              or _is_feedback(entry) or is_page_request_receipt(entry))
 
 
+def is_change_history(entry: ItemChange) -> bool:
+    """Tell if the entry belongs to a change on the item. It reads or ends nothing on the item itself."""
+    return entry.source == "change move" or any(name == "change" for name, _ in entry.extra_keys)
+
+
 def ask_or_park_change(log: tuple[ItemChange, ...], index: int) -> bool:
     change = log[index]
     event = change.what
@@ -3670,7 +3675,7 @@ def unread_changes(item: ListItem, *, include_park_receipts: bool = False) -> Ge
     for index in range(len(item.log) - 1, -1, -1):
         change = item.log[index]
         content = change.what
-        if isinstance(content, FormatEvent):
+        if isinstance(content, FormatEvent) or is_change_history(change):
             continue
         if question and isinstance(content, MarkedReadKeepingUpdates):
             yield from _kept_question_changes(item.log, content.first_unseen, index)
@@ -3708,7 +3713,7 @@ def _question_reply_changes(log: Iterable[ItemChange], legacy_marks: frozenset[U
                             answered: tuple[datetime, ...]) -> Iterator[ItemChange]:
     read_times = list(answered)
     for change in log:
-        if change.source == IMAGE_ANSWER_SOURCE:
+        if change.source == IMAGE_ANSWER_SOURCE or is_change_history(change):
             continue
         content = change.what
         if (isinstance(content, MarkedRead) or content == "Marked read"

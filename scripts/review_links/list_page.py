@@ -1114,7 +1114,7 @@ def item_log(record: ListRecord, today: datetime, names: staff_names.StaffNames,
                                            question="Answer", answerer=source_label_html(source, names))))
     rows.reverse()
     rows.extend(extra_rows)
-    if (extra_rows or answers.difference(unread_answers)
+    if (extra_rows or answers.difference(unread_answers) or any(map(list_records.is_change_history, item.log))
             or (item.questions and item.question_kind is not list_records.NoQuestionItem.ORDINARY)):
         rows.sort(key=lambda row: row[0], reverse=True)
     return ItemLog(''.join(markup for _, markup in rows), url_candidates, FIELD_LABELS["owner" if use_new_model else "unit"])

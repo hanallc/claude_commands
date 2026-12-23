@@ -23,7 +23,7 @@ from scripts.production.question_test_support import legacy_question_store
 from scripts.production.production_doc import read_production
 from scripts.production.list_settings import Family, Route
 from scripts.production.staff_test_support import fixture_member
-from scripts.review_links import answer_sources, change_browser, change_page, for_you, for_you_page, list_page, moved_saves
+from scripts.review_links import answer_sources, change_browser, change_page, for_you, for_you_page, list_page, list_question_delivery, moved_saves
 from scripts.review_links import new_item_dialog, old_addresses
 from scripts.review_links import reply_proofs, review_actions, review_items, review_link, review_page, review_save_bug
 from scripts.review_links import review_submissions, save_log, save_receipts, send_hold, serve
@@ -118,13 +118,14 @@ class MovedSaveTests(ReviewLinksServerFixture):
                 status, body = self.post(review_page.PAGE_PATH, form, headers=headers)
                 self.assertEqual(status, 200, body)
                 saved = list_records.load(row.keeper, row.item.id)
-                receipt = save_receipts.change_receipt(case.root, saved, path, key, request, fields)
+                receipt = save_receipts.change_receipt(case.root, list_records.ScannedListRow(row.keeper, saved), path, key, request, fields)
                 self.assertIsInstance(receipt, send_hold.Done, (outcome, body, saved.log[-2:]))
                 if outcome == "feedback":
                     self.assertEqual([pair.question for pair in saved.filed_exchanges if pair.source_key == key],
                                      [words, words])
                 elif outcome == "question":
-                    self.assertEqual(saved.filed_exchanges[-1].question, words)
+                    question, = list_question_delivery.work_questions(saved, key)
+                    self.assertEqual((question.words, question.answer), (words, None))
                 elif outcome == "validate":
                     page = change_page.ReviewPage(path, case.fixture.production, ("C1",), "")
                     self.assertTrue(case.status.slots(page, "C1").validation_requested)

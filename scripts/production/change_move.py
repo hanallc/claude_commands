@@ -512,7 +512,7 @@ def conversation(item: ListItem, pairs: tuple[ex.FiledExchange, ...]) -> ListIte
                 cancelled.add(message.id)
         messages_with_recipients.append(message)
     conversation = replace(conversation, messages=tuple(messages_with_recipients), cancelled=frozenset(cancelled))
-    turn = conversation.next_turn(end=item.state is lr.ItemState.CLOSED)
+    turn = conversation.next_turn(end=item.state is lr.ItemState.CLOSED, reopen=conversation.turn is ex.ConversationTurn.NATE)
     if turn is ex.ConversationTurn.NATE and conversation.turn is ex.ConversationTurn.CLOSED:
         turn = ex.ConversationTurn.CLOSED
     return replace(item, filed_exchanges=merged, conversation=replace(conversation, turn=turn))
@@ -651,7 +651,8 @@ def _check_original(item: ListItem, original: ListItem) -> None:
             if (thread.messages[:len(old.messages)] != tuple(prior_messages)
                     or thread.first != old.first or thread.origin != old.origin):
                 raise ListError(f"{item.id}: original conversation changed.")
-        expected = thread.next_turn(end=item.state is lr.ItemState.CLOSED)
+        expected = thread.next_turn(end=item.state is lr.ItemState.CLOSED,
+                                    reopen=old is not None and old.turn is ex.ConversationTurn.NATE)
         if expected is ex.ConversationTurn.NATE and (not old or old.turn is ex.ConversationTurn.CLOSED):
             expected = ex.ConversationTurn.CLOSED
         if thread.turn != expected or thread.cancelled != frozenset(cancelled):

@@ -3804,6 +3804,31 @@ def submit_change(root: Path, item: ReviewItem, browser: change_page.ReviewBrows
     return ReviewActionSave(delivery, answer, words_saved=bool(words.strip()))
 
 
+def saved_change_feedback(status: change_page.DeliveryStatus, key: str, words: str,
+                          revision: str) -> review_actions.ActionFeedbackResult | None:
+    """Find the saved feedback of a form that sends again. The form has a new request; the change log has the first one."""
+    index = item_changes.index()
+    if key not in index.holders:
+        return None
+    log = review_events.decode(item_changes.cells(index.items[index.holders[key]].item, key).get('Review log', ''))
+    requests = [event.feedback_request_id for event in reversed(log)
+                if event.who == 'nate' and event.words.split() == ('feedback: ' + words).split()]
+    confirmed: review_actions.ActionFeedbackResult | None = None
+    # A save from before the move has no request, only its form.
+    for request in (*filter(None, requests), ''):
+        token = change_page.studio_request.set(request)
+        try:
+            saved = review_actions.retry_action_feedback(status, key, 'feedback', words, revision, '')
+        finally:
+            change_page.studio_request.reset(token)
+        if isinstance(saved, review_actions.NoActionFeedbackReceipt):
+            continue
+        if isinstance(saved[0], change_page.MessageDelivery):
+            return saved
+        confirmed = confirmed or saved
+    return confirmed
+
+
 @item_changes.session
 def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields: dict[str, list[str]],
                          status: change_page.DeliveryStatus) -> ReviewActionSave:
@@ -3837,6 +3862,8 @@ def submit_linked_change(root: Path, browser: change_page.ReviewBrowser, fields:
         if not isinstance(retry, review_actions.NoActionFeedbackReceipt):
             return ReviewActionSave(*retry, words_saved=True)
     if 'feedback_retry' in fields:
+        if item_changes.moved() and (saved := saved_change_feedback(status, key, words, revision)) is not None:
+            return ReviewActionSave(*saved, words_saved=True)
         raise question_record.AnswerRefused('No saved Review words were found.')
     item = validate()
     if outcome == 'feedback':

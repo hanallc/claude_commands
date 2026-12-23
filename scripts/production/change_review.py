@@ -2051,8 +2051,6 @@ class _ItemPublication:
                          for i, change in enumerate(changes, 1)]
         self.bindings: dict[int, _PendingItemBinding] = {}
         self.saved: dict[int, dict[str, str]] = {}
-        # Each item with a change of this merge that has no saved entry number, and its row in this list.
-        self.covered: dict[str, str] = {}
         wanted = {identity: i for i, identity in enumerate(self.requests)}
         index = item_changes.index()
         self.merge = merge
@@ -2090,12 +2088,7 @@ class _ItemPublication:
         self.retry |= bool(self.recovered)
         for key, holder in index.holders.items():
             details = cast(new_records.ChangeDetails, index.items[holder].item.record_details[key])
-            if details.get("withdrawn"):
-                continue
-            if "entry" not in details:
-                if merge and details["merge"] and (merge.startswith(details["merge"]) or details["merge"].startswith(merge)):
-                    self.covered[holder] = entries.get(key, {}).get("#", "")
-            elif details["merge"] == merge:
+            if not details.get("withdrawn") and "entry" in details and details["merge"] == merge:
                 position = wanted.get((details["request"], details["entry"]))
                 if position is not None:
                     _ = self.saved.setdefault(position, index.entries[details["listing"]][key])
@@ -2142,11 +2135,8 @@ class _ItemPublication:
         """Name the row of each settled change that had its entry before this write."""
         found: dict[str, Visible] = {}
         for i in settled:
-            if isinstance(change := changes[i], PublicationChange):
-                row = (self.saved[i]["#"] if i in self.saved
-                       else self.covered.get(_change_identity(change, item_changes.index().items.keys()), ""))
-                if row:
-                    found[row] = change.item
+            if isinstance(change := changes[i], PublicationChange) and i in self.saved:
+                found[self.saved[i]["#"]] = change.item
         return found
 
     def finish(self, rows: list[str]) -> list[str]:
@@ -2330,7 +2320,8 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         if item_changes.moved():
             existing = [r for r in existing if item_changes.row_key(path, r["#"]) not in item_changes.index().holders]
             entries = [r for r in entries if not _withdrawn(r)]
-        legacy = existing.copy() if item_changes.moved() else existing
+        # A change from a table has no saved entry number. Its words or its producer show which line it covers.
+        legacy = existing + [r for r in entries if _from_table(path, r)] if item_changes.moved() else existing
         existing.extend(entries)
         covered_rows = _merge_covered(legacy, merge_changes, repo, merged)
         selected: list[int] = []
@@ -2358,9 +2349,6 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
                 continue
             if isinstance(change, PublicationChange):
                 line = _line_identity(change)
-                if plan and _change_identity(change, item_changes.index().items.keys()) in plan.covered:
-                    settled_indices.append(index)
-                    continue
                 if line in lines_taken and (not plan or not change.entry and lines_taken[line] != change.checkpoint):
                     settled_indices.append(index)
                     continue
@@ -2429,6 +2417,9 @@ def append_rows(path: Path, changes: Sequence[Visible | PublicationChange], day:
         added = f"{day.isoformat()} {added_at:%H:%M}" if added_at is not None else day.isoformat()
         if item_changes.moved():
             assert plan is not None
+            added_now = [item for index in selected if index not in plan.bindings and isinstance(item := changes[index], Visible)]
+            if merged and (held := _held(pending(path), added_now, merged)):
+                raise ChangeReviewError(f"{held} already holds that change from merge {merged}; no row added")
             plan.prepare(row_images)
             saved = item_changes.publish_rows(path, production, record, items, row_images, identities, producer_cells,
                 merged, added, plan.requests, rank, plan.journal.get("requester"),
@@ -2751,6 +2742,13 @@ def _line_identity(change: PublicationChange) -> tuple[str, str, str, str]:
     item = change.item
     target = item.work_item.identity if isinstance(item.work_item, WorkListItem) else change.checkpoint
     return item.change, item.how(), item.image, target
+
+
+def _from_table(path: Path, row: Mapping[str, str]) -> bool:
+    """Tell if a change on a List item came from a review table, so it has no entry number."""
+    index = item_changes.index()
+    key = item_changes.row_key(path, row["#"])
+    return "entry" not in index.items[index.holders[key]].item.record_details[key]
 
 
 def _merge_covered(rows: list[dict[str, str]], changes: Sequence[PublicationChange],
@@ -3979,8 +3977,7 @@ def remove_changes(merge: str, production: Path) -> list[str]:
             for key, row in list(entries.items()):
                 details = current.items[current.holders[key]].item.record_details[key]
                 saved = str(details.get("merge", ""))
-                if (not saved or not merge or _withdrawn(row)
-                        or current_verdict(row).kind is not ChangeVerdictKind.NONE
+                if (not saved or not merge or _withdrawn(row) or row.get("Verdict")
                         or not (saved.startswith(merge) or merge.startswith(saved))):
                     continue
                 if withdraw_row(folder / listing, row["#"], "The change did not reach main, so it is taken off its item",
@@ -7814,7 +7811,7 @@ def _scan_ready_rows(repo: Path, production: Path, merge_branch: str, review_lis
                     raise ReviewListWriteFailed(path, rows, error) from error
                 rows.extend(WrittenReviewRow(target, row) for row in written)
                 written_paths.append(target)
-                if rehearsal is None and not item_changes.moved():
+                if rehearsal is None:
                     close_confirmed_hidden(target, written, merge, production, stamp.date())
             return settled
 

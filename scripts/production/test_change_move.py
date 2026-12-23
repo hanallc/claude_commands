@@ -15,7 +15,7 @@ from scripts.message import session_send
 from scripts.production import change_move as move, change_review, change_routing, item_changes, list_exchange as exchange
 from scripts.production import list_records as r, list_settings, new_records, record_store, staff, the_list
 from scripts.production.list_records import ItemState, ItemType, ListItem, ListReport, ReportKind
-from scripts.review_links import change_page, console, list_page, review_events
+from scripts.review_links import change_page, console, list_page, review_events, staff_names
 from scripts.review_links.list_page_test_support import MORTY, NOW, OWNER, ListPageFixture
 from scripts.review_links.validation_log import ValidationLogStart
 
@@ -398,6 +398,57 @@ class ChangeMoveTests(ListPageFixture):
             list_page.recover_pending(self.root / "reviews", send_notice=self.fail)
             send.assert_not_called()
             staff_send.assert_not_called()
+
+    def test_reopened_question_keeps_the_turn(self) -> None:
+        """A question to nate that is open again still waits for him after the move of a change with an old question."""
+        item = self.add("Check the question")
+        ask = exchange.Message("question:first", item.producer, "Which color?", ASKED)
+        reply = exchange.Message("question:first/reply", exchange.Nate.USER, "Blue.", ANSWERED, ask.id,
+                                 action=exchange.ConversationAction.REPLY)
+        thread = exchange.Conversation(exchange.ConversationOrigin.TO_NATE, ask.id, exchange.ConversationTurn.NATE, (ask, reply))
+        store = r.item_store(MORTY.id)
+        for turn in (exchange.ConversationTurn.NATE, exchange.ConversationTurn.CLOSED):
+            with self.subTest(turn=turn):
+                item = replace(item, conversation=replace(thread, turn=turn))
+                with store.locked():
+                    the_list.save_item(store, item)
+                _ = self.path.write_text(table(row("C1", item, events=(ASK, REPLY))))
+                _ = self.delivery(question={"question_id": SLOT, "text": QUESTION, "answer": ANSWER})
+                saved = self.save(item, self.history(item))
+                assert saved.conversation is not None
+                self.assertEqual(saved.conversation.turn, turn)
+                self.assertEqual(len(saved.conversation.messages), 4)
+                move.verify(KEY, self.path, saved, item, staff.snapshot())
+
+    def test_history_keeps_the_marks_of_the_item(self) -> None:
+        """The log lines of a change read no update and end no notice of the item. The page shows them by time."""
+        read = review_events.ReviewLog(ANSWERED + timedelta(minutes=1), "nate", "Marked read")
+        for case in ("waiting words", "sent words", "update"):
+            with self.subTest(case=case):
+                item = self.add("Check the switch")
+                if case == "update":
+                    _ = the_list.update(MORTY.id, item.id, {"latest_status": "The switch is blue."}, source=OWNER.id)
+                else:
+                    _ = the_list.save_feedback(MORTY.id, item.id, r.PageFeedback("tell-1", "Start the work.", recipient=OWNER.id))
+                if case == "sent words":
+                    the_list.deliver_feedback(MORTY.id, item.id, "tell-1", lambda _, feedback: replace(feedback, state="sent"))
+                item = r.load(MORTY.id, item.id)
+
+                def marks(record: ListItem) -> tuple[object, ...]:
+                    return (the_list.feedback_notice_time(record), the_list.delivered_tell(record), the_list.unread_update(record),
+                            tuple(r.unread_changes(record)), the_list.question_read_updates(record), the_list.unread_delivery(record))
+
+                before = marks(item)
+                shown = {"waiting words": before[0] is not r.NoTimestamp.UNSET, "sent words": before[1] is not None,
+                         "update": bool(before[3])}
+                self.assertTrue(shown[case])
+                _ = self.path.write_text(table(row("C1", item, events=(ASK, REPLY, read))))
+                saved = self.save(item, self.history(item))
+                self.assertGreater(len(saved.log), len(item.log) + 2)
+                self.assertEqual(marks(saved), before)
+                log = list_page.item_log(list_page.ListRecord(MORTY.id, saved), NOW,
+                                         staff_names.StaffNames(staff.snapshot()), frozenset()).markup
+                self.assertLess(log.index("Added"), log.index(QUESTION))
 
     def test_moved_question_keeps_its_orders(self) -> None:
         self.follow_questions("open")

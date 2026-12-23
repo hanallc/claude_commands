@@ -167,7 +167,7 @@ def decide(root: Path, path: str, fields: dict[str, str], key: str, request: str
                 if isinstance(conversation, Partly) or isinstance(prior, NotDone):
                     prior = conversation
         if change_path and isinstance(row, list_records.ScannedListRow) and isinstance(prior, NotDone):
-            prior = change_receipt(root, row.item, change_path, key, request, fields)
+            prior = change_receipt(root, row, change_path, key, request, fields)
             if path in serve.CARD_SAVE_PATHS and isinstance(prior, Done):
                 prior = Done({"outcome": "saved", "words_saved": bool(fields.get("feedback", "").strip())})
         elif (since or key.startswith(("question/", "submission/question/"))) and not change and path not in serve.CARD_SAVE_PATHS:
@@ -220,16 +220,18 @@ def _message_receipt(root: Path, row: list_records.ScannedListRow | moved_saves.
                  "studio_url": url, "detail_closed": True})
 
 
-def change_receipt(root: Path, item: list_records.ListItem, path: Path, key: str, request: str,
+def change_receipt(root: Path, holder: list_records.ScannedListRow, path: Path, key: str, request: str,
                    fields: Mapping[str, str]) -> Receipt:
     """Identify a browser save by the original request on this change."""
-    cells = item_changes.cells(item, key)
+    cells = item_changes.cells(holder.item, key)
     event = next((entry for entry in review_events.decode(cells.get("Review log", ""))
                   if request and entry.feedback_request_id in (
                       request, change_review.LIST_VERDICT_MARK + request,
                       change_review.LIST_VERDICT_MARK + "list-" + request)), None)
     if event is None:
-        return NotDone()
+        asked = (_question(root, holder.keeper, holder.item, list_question_delivery.work_request(key, request))
+                 if request else NotDone())
+        return Done({"answer": ""}) if isinstance(asked, Done) else asked
     row = cells["#"]
     page = change_page.ReviewPage(path, path.parent, (row,), "")
     status = change_page.DeliveryStatus(root)

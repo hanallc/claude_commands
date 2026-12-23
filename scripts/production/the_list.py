@@ -10265,6 +10265,8 @@ def unread_delivery(item: ListItem) -> bool:
         return False
     for change in reversed(item.log):
         event = change.what
+        if list_records.is_change_history(change):
+            continue
         if isinstance(event, (MarkedRead, Reopened)) or event in ("Marked read", "Reopened"):
             break
         if isinstance(event, UnparkedForDelivery):
@@ -11511,6 +11513,7 @@ def _indexed_update_log(item: ListItem, linked_changes: frozenset[str], *,
                         include_question_field_updates: bool = False) -> Iterator[tuple[int, int, ItemChange]]:
     ignore_field_updates = not include_question_field_updates and is_question_type(item)
     positions = tuple(index for index, entry in enumerate(item.log) if not isinstance(entry.what, (TagsChanged, list_records.FormatEvent))
+                      and not list_records.is_change_history(entry)
                       and not (ignore_field_updates and staff_field_update(entry.what, entry.source))
                       and not (isinstance(entry.what, ReturnedAnswer) and entry.what.identity.source_key in linked_changes))
     log = tuple(item.log[position] for position in positions)
@@ -11580,6 +11583,8 @@ def question_read_kept_updates(item: ListItem) -> bool:
 def _log_kept_question_updates(log: Iterable[ItemChange]) -> bool:
     for change in log:
         event = change.what
+        if list_records.is_change_history(change):
+            continue
         if isinstance(event, MarkedReadKeepingUpdates):
             return True
         if _ends_kept_question_updates(event):
@@ -12985,6 +12990,8 @@ def deliver_feedback(keeper: staff.StaffId, identity: str, request: str,
 def feedback_notice_time(item: ListItem) -> Timestamp:
     """Keep the feedback notice until the next writer adds a log entry."""
     for entry in reversed(item.log):
+        if list_records.is_change_history(entry):
+            continue
         if not is_page_source(entry.source):
             break
         if isinstance(entry.what, PageFeedback) and entry.what.state == "pending" and entry.what.can_deliver() and not entry.what.assignment_notice:
@@ -13005,6 +13012,8 @@ def delivered_tell(item: ListItem) -> DeliveredTell | None:
     if item.state is ItemState.CLOSED:
         return None
     for entry in reversed(item.log):
+        if list_records.is_change_history(entry):
+            continue
         if not is_page_source(entry.source):
             return None
         if isinstance(entry.what, PageFeedback) and entry.what.action == "tell":

@@ -231,12 +231,14 @@ def file_question(status: change_page.DeliveryStatus, key: str, request: str, me
     return url
 
 
-def resume_original(status: change_page.DeliveryStatus, key: str, attempt: str, deliver: Deliver) -> None:
+def resume_original(status: change_page.DeliveryStatus, key: str, attempt: str, deliver: Deliver, *,
+                    request: str = "") -> None:
     """Use the original delivery key even when the answer closed the conversation."""
     row = destination(key)
+    requests = {"review/" + attempt} | ({list_question_delivery.work_request(key, request)} if request else set[str]())
     if isinstance(row, list_records.ScannedListRow) and row.item.conversation is not None:
         for message in row.item.conversation.messages:
-            if message.request != "review/" + attempt:
+            if message.request not in requests:
                 continue
             if message.action is list_exchange.ConversationAction.ASK:
                 change_page.deliver(list_question_delivery.claim_saved_question(row.keeper, row.item, message, status), status)

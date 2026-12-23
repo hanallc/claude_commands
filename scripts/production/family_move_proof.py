@@ -50,7 +50,7 @@ from scripts.production import family_move, list_exchange, list_records, list_se
 from scripts.production.item_refs import NoWorkListItem, Visible, WorkListItem
 from scripts.production.list_settings import Family, Route
 from scripts.review_links import answer_sources, change_browser, change_page, console, for_you, list_page, moved_saves, new_item_dialog, page_frame
-from scripts.review_links import decision_items, review_events, review_items, review_link, review_page, save_receipts, send_hold, serve, studio_page
+from scripts.review_links import decision_items, review_events, review_items, review_link, review_page, save_receipts, send_hold, serve, staff_names, studio_page
 
 CODE = Path(__file__).resolve().parents[2]
 APPROVED = SEALED / "work/approved.json"
@@ -708,15 +708,27 @@ def _waiting_changes(plan: family_move.Plan) -> dict[str, str]:
     return {row["item"]: prompt for prompt, (row, _) in _open_questions(plan).items() if not verdicts[row["key"]]}
 
 
-def show_marks(plan: family_move.Plan) -> dict[str, tuple[str, str]]:
-    """Read the Show group and the mark of each item with a change."""
-    marks: dict[str, tuple[str, str]] = {}
+type Marks = dict[str, tuple[str, str, str]]
+type DueOrders = list[tuple[str, str, str]]
+
+
+def due_orders(keeper: staff.StaffId, moment: datetime) -> DueOrders:
+    """Name each question on an open change that has a due order, and who gets it."""
+    return sorted((order.question.question_id, order.owner or "", order.producer) for order in
+                  the_list.due_change_question_orders(list_records.item_store(keeper), staff.snapshot(), moment))
+
+
+def show_marks(plan: family_move.Plan) -> Marks:
+    """Read the Show group, the mark and the note about nate's words of each item with a change."""
+    marks: Marks = {}
+    names, today = staff_names.StaffNames(staff.snapshot()), the_list.now()
     for identity in sorted({row["item"] for row in plan.moved()} - {"new"}):
         item = list_records.load(plan.keeper, identity)
         # action_state uses item_reply with the same attention flags as the List page.
         state = list_page.action_state(plan.keeper, item)
         pill = list_page.ListChip(state["reply_pill"]) if state["reply_pill"] else None
-        marks[identity] = state["reply_chip"], list_page.shown_state(item, pill)
+        marks[identity] = (state["reply_chip"], list_page.shown_state(item, pill),
+                           list_page.words_note(list_page.ListRecord(plan.keeper, item), names, today))
     return marks
 
 
@@ -730,7 +742,7 @@ def answer_card(plan: family_move.Plan) -> str:
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", section[1])).split()) if section else ""
 
 
-def check_marks(plan: family_move.Plan, proof: Proof, before: dict[str, tuple[str, str]], card: str) -> None:
+def check_marks(plan: family_move.Plan, proof: Proof, before: Marks, card: str) -> None:
     """Compare what nate sees before and after the move."""
     waiting, after = _waiting_changes(plan), show_marks(plan)
     changed = {identity for identity in before if before[identity] != after[identity]}
@@ -739,7 +751,13 @@ def check_marks(plan: family_move.Plan, proof: Proof, before: dict[str, tuple[st
     # The approved exception makes these Tasks Delivered. A waiting question shows its answer mark.
     proof.check(f"{len(before)} items keep their Show group and mark, except {sorted(waiting)} and the planned deliveries",
                 before.keys() <= after.keys() and changed <= waiting.keys() | set(plan.delivered)
-                and all(before[identity][0] == after[identity][0] for identity in changed - waiting.keys()), 0)
+                and all(before[identity][0] == after[identity][0] for identity in changed - waiting.keys())
+                and all(before[identity][2] == after[identity][2] for identity in changed), 0)
+    for identity in sorted(waiting):
+        item = list_records.load(plan.keeper, identity)
+        if item.state is not list_records.ItemState.CLOSED and not the_list.parking_active(item.parked_until, the_list.now()):
+            proof.check(f"{identity} shows that its question waits for an answer",
+                        after[identity][0] == list_page.ListChip.ANSWERING.value, 0)
     shown = answer_card(plan)
     if shown != card:
         print(f"{ANSWERED_CHANGE} card before: {card}\n{ANSWERED_CHANGE} card after: {shown}", flush=True)
@@ -751,8 +769,7 @@ def check_marks(plan: family_move.Plan, proof: Proof, before: dict[str, tuple[st
                 shown == card and (done or "Answer from" in shown), 0)
 
 
-def _check_done_questions(plan: family_move.Plan, proof: Proof, items: dict[str, list_records.ListItem],
-                          original: family_move.Inventory) -> None:
+def _check_done_questions(plan: family_move.Plan, proof: Proof, items: dict[str, list_records.ListItem]) -> None:
     """A verdict ends a question without an answer. The item keeps the words."""
     verdicts = change_move.source_verdicts()
     for prompt, (row, question) in _open_questions(plan).items():
@@ -765,8 +782,8 @@ def _check_done_questions(plan: family_move.Plan, proof: Proof, items: dict[str,
         proof.check(f"the {kind} of {row['key']} with the verdict {verdict[:20]!r} keeps its words and does not wait",
                     len(pairs) == 1 and pairs[0].question == question.text
                     and pairs[0].answer is list_exchange.QuestionWithoutAnswer.CLOSED
-                    and ("conversation" in original.get(row["item"], {}) or
-                         [(message.words, message.recipient) for message in messages] == [(question.text, None)]), 0)
+                    and [message.words for message in messages] == [question.text] and item.conversation is not None
+                    and all(message.recipient is None or message.id in item.conversation.cancelled for message in messages), 0)
 
 
 def _close_change(plan: family_move.Plan, proof: Proof, server: serve.ReviewLinksServer) -> None:
@@ -2101,7 +2118,8 @@ def _expected_deliveries(plan: family_move.Plan, original: family_move.Inventory
 
 @list_records.held_list_items()
 def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str], seen: frozenset[str],
-                   feedback: set[tuple[str, str]], marks: dict[str, tuple[str, str]], card: str) -> None:
+                   feedback: set[tuple[str, str]], marks: Marks, card: str,
+                   later: datetime, orders: DueOrders) -> None:
     expected = {4129: 5685, 4130: 5698, 4131: 643, 4132: 5799, 4133: 3153, 4134: 643,
                 4135: 5821, 4136: 5698, 1872: 106}
     for number, destination in expected.items():
@@ -2126,11 +2144,11 @@ def _check_changes(plan: family_move.Plan, proof: Proof, verdicts: dict[str, str
     closed = [item for item in items.values() if item.state is list_records.ItemState.CLOSED and item.conversation]
     proof.check(f"all {len(closed)} Closed items have a closed conversation",
                 all(item.conversation and item.conversation.turn is list_exchange.ConversationTurn.CLOSED for item in closed), 0)
-    due = the_list.due_question_reminders(list_records.item_store(plan.keeper), the_list.now())
-    proof.check("the waiting changes need no question reminders", not any(item.id in waiting for item, _, _ in due), 0)
+    proof.check(f"the {len(orders)} due orders of the questions on open changes are the same",
+                due_orders(plan.keeper, later) == orders, 0)
     stored = {row["key"] for row in plan.records if row["item"] == family_move.STORED}
     saved: dict[str, str] = {}
-    _check_done_questions(plan, proof, items, original)
+    _check_done_questions(plan, proof, items)
     verdicts = original_verdicts(plan, original, verdicts)
     withdrawn = {key for key, verdict in verdicts.items() if verdict == change_review.WITHDRAWN}
     saved_feedback: set[tuple[str, str]] = set()
@@ -2194,6 +2212,8 @@ def main() -> int:
         return 1
     marks = show_marks(plan) if family is Family.CHANGES else {}
     card = answer_card(plan) if family is Family.CHANGES else ""
+    later = the_list.now() + timedelta(days=2)
+    due = due_orders(plan.keeper, later) if family is Family.CHANGES else []
     verdicts = change_move.source_verdicts() if family is Family.CHANGES else {}
     feedback = _feedback_slots(plan) if family is Family.CHANGES else set[tuple[str, str]]()
     pictures = change_move.picture_files() if family is Family.CHANGES else {}
@@ -2398,7 +2418,7 @@ def main() -> int:
     if family is Family.CHANGES:
         proof.check("the move sends no message or phone alert", _outbox() == outbox, 0)
         proof.timed("all named picture files keep their bytes", lambda: change_move.picture_files() == pictures)
-        _check_changes(plan, proof, verdicts, seen, feedback, marks, card)
+        _check_changes(plan, proof, verdicts, seen, feedback, marks, card, later, due)
         orders = question_orders(plan.keeper, the_list.now(), 3, 4, 48)
         for question in asked:
             proof.check(f"the question on {question.key} gets no second order after the move",

@@ -281,6 +281,16 @@ class ItemWrites(ListPageFixture):
         self.assertEqual(review.remove_changes(merge, self.root), [])
         self.assertEqual(self.saved(), before)
 
+    def test_take_back_with_a_fault_on_the_item(self) -> None:
+        native = self.native()
+        # The words of nate are in the log. The change itself has no verdict, so it is still open.
+        review.record_review_log(self.path, native, "not works: No light.", self.root, "nate")
+        cells = item_changes.cells(self.saved(), native)
+        self.assertFalse(cells.get("Verdict"))
+        self.assertIs(review.current_verdict(cells).kind, review.ChangeVerdictKind.NOT_WORKS)
+        self.assertEqual(review.remove_changes("bcdef123" + "0" * 32, self.root), [native])
+        self.assertEqual(item_changes.cells(self.saved(), native)["Verdict"], review.WITHDRAWN)
+
     def test_validation(self) -> None:
         native = self.native()
         _ = review.mark_row(self.path, native, MOMENT, self.root)

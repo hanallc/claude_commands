@@ -4972,7 +4972,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                 _ = server.deliver_list_notice(review_actions.StudioNoticeDelivery(
                     staff.StaffId(keeper), identity, fields["request"][0], server.delivery_status))
             else:
-                moved_saves.resume_original(server.delivery_status, key, attempt, server.deliver_list_notice)
+                moved_saves.resume_original(server.delivery_status, key, attempt, server.deliver_list_notice, request=request)
             server.review_attempts.recover_kept(attempt, True)
             self.json_response(200, {"outcome": "saved", "words_saved": True})
         else:

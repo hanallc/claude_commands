@@ -3133,18 +3133,21 @@ def submit(page: ReviewPage, body: str, status: DeliveryStatus, *,
                 # TEMPORARY: removed in List 2973 phase 4
                 retain_linked_exchange(status, page, current, slots, message_page.production)
                 current = answer_row(page, row_id)
-            if outcome == "question" and not item_changes.moved():
+            if outcome == "question":
                 from scripts.production import the_list
 
-                ask_work = cast(Callable[[staff.StaffId, str, str, staff.StaffId, str, DeliveryStatus],
-                                         MessageDelivery | NoMessageDelivery],
-                                import_module("scripts.review_links.list_question_delivery").ask_work)
-
-                key = page.review_list.stem.removeprefix(change_review.PREFIX) + "/" + row_id
+                ask_work = partial(cast(Callable[..., MessageDelivery | NoMessageDelivery],
+                                        import_module("scripts.review_links.list_question_delivery").ask_work),
+                                   attempt=studio_request.get())
+                key = item_changes.row_key(page.review_list, row_id)
                 if not recipients:
                     raise question_record.AnswerRefused("The change has no question recipient.")
                 if linked is not None:
                     return ask_work(linked.keeper, linked.item, key, recipients[0], feedback, status)
+                if item_changes.moved():
+                    index = item_changes.index()
+                    holder = index.items[index.holders[key]]
+                    return ask_work(holder.keeper, holder.item.id, key, recipients[0], feedback, status)
                 if current.get(change_review.ITEM):
                     destination = the_list.review_fallback_destination(key)
                     if (not isinstance(destination, list_destination.ListDestination)
