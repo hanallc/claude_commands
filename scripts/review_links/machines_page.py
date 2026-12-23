@@ -35,6 +35,7 @@ LAST_ROW = 'Switch it off instead'
 REGISTRY = 'build_targets'
 HANA_LANES = 'hana-gpu.hana'
 GPU_TESTS = '.gpu_tests'
+HANA_UNUSED = 'Hana does not use this machine'
 
 type SaveResult = console_tune.Saved | console_tune.Refused | console_tune.SaveConflict | console_tune.SaveFailed
 
@@ -523,6 +524,40 @@ def switch_control(group: SwitchGroup, name: str, switch: SwitchSetting, registr
         binding=setting_controls.SwitchData(setting_controls.SwitchHook.MACHINE_SETTING, switch_id(group, name)))
 
 
+def shown_cap(cap: Decimal) -> Decimal:
+    """Show two decimal places unless the cap needs more."""
+    return Decimal(format(cap, '.2f')) if cap == round(cap, 2) else cap
+
+
+def real_limit(caps: hana_placement_adapter.HanaLaneCaps) -> str:
+    """Tell which types have a lower cap than the lane. Name the types unless one cap applies to all."""
+    lower = {name: f'${shown_cap(cap):f}' for name, cap in caps.types.items() if cap < caps.lane}
+    if not lower:
+        return ''
+    if len(set(caps.types.values())) == 1:
+        return f'Real limit: {next(iter(lower.values()))}'
+    return 'Real limit: ' + ', '.join(f'{name} {cap}' for name, cap in lower.items())
+
+
+def real_limit_line(settings: conf.ConfigRead, lane: str) -> str:
+    """Render the real limit of a Hana lane. The line is empty when no type has a lower cap."""
+    if lane.removesuffix(GPU_TESTS) != HANA_LANES:
+        return ''
+    try:
+        text = real_limit(hana_placement_adapter.hana_lane_caps(settings, gpu_tests=lane.endswith(GPU_TESTS)))
+    except (OSError, ValueError):
+        # A lane with invalid settings refuses all runs, so it has no limit to show.
+        text = ''
+    return f'<span class="note" data-real-limit="{escape(lane)}">{escape(text)}</span>'
+
+
+def hana_unused_types(settings: conf.ConfigRead) -> frozenset[str]:
+    try:
+        return hana_placement_adapter.hana_types_outside_map(settings)
+    except (OSError, ValueError):
+        return frozenset()
+
+
 def cap_box(config: conf.ConfigRead, name: str, label: str) -> str:
     key = f'cap.{name}'
     cap = config.value(key, aws_machines.spot_cap, recover_invalid=False)
@@ -530,16 +565,16 @@ def cap_box(config: conf.ConfigRead, name: str, label: str) -> str:
     bounds = setting.limit.removeprefix('# range:').split('..') if setting and setting.limit.startswith('# range:') else ()
     minimum = conf.decimal(bounds[0].strip()) if bounds and bounds[0].strip() else Decimal(0)
     amount = setting_controls.amount_box(name, '', '', minimum=minimum, step=Decimal('0.01') if cap == round(cap, 2) else Decimal('0.001'),
-                                         value=Decimal(format(cap, '.2f')) if cap == round(cap, 2) else cap)
+                                         value=shown_cap(cap))
     if bounds and bounds[1].strip():
         amount = amount.replace('<input ', f'<input max="{conf.decimal(bounds[1].strip()):f}" ', 1)
     return amount.replace('<input ', f'<input aria-label="{escape(label)} cap per hour in USD" ', 1)
 
 
-def usage_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
+def usage_card(registry: conf.ConfigRead, settings: conf.ConfigRead, editable: Mapping[str, str]) -> str:
     rows: list[str] = []
     for usage in usages(registry):
-        amount = cap_box(registry, usage.cap, usage.label)
+        amount = cap_box(registry, usage.cap, usage.label) + real_limit_line(settings, usage.cap)
         switch = SwitchSetting(usage.label, usage.switch)
         toggle = switch_control(SwitchGroup.AWS, aws_switch_name(usage.switch), switch, registry)
         target, _, repository = usage.cap.partition('.')
@@ -553,7 +588,7 @@ def usage_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
                        enabled=target_config.target_enabled(registry, target))
         rows.append(f'<tr><th scope="row">{escape(usage.label)}</th><td>{kind_icon(usage.kind)}</td>'
                     + f'<td>{box}</td><td>{amount}</td><td>{toggle}</td></tr>')
-    trial = cap_box(aws_machines.read_configuration(), 'trial', 'Trial')
+    trial = cap_box(settings, 'trial', 'Trial')
     rows.append(f'<tr><th scope="row">Trial cap</th><td></td><td></td><td>{trial}</td><td></td></tr>')
     return card('AWS usage', table(('Usage', 'Kind', 'Lanes', 'Cap / hr', 'Enabled'), ''.join(rows), table_class='usage')
                 + '<p class="note">Hana CPU runs and GPU tests share the Hana lanes. GPU tests also use the GPU lane limit.</p>')
@@ -608,7 +643,7 @@ def local_card(registry: conf.ConfigRead, editable: Mapping[str, str]) -> str:
 
 
 def machine_card(key: ListName, rows: tuple[ListedType, ...], grants: AssignedGrants,
-                 prices: Mapping[str, SpotQuote], tasks: Mapping[str, DeployItem]) -> str:
+                 prices: Mapping[str, SpotQuote], tasks: Mapping[str, DeployItem], hana_unused: frozenset[str]) -> str:
     rendered: list[str] = []
     for row in rows:
         name = escape(row.name)
@@ -627,6 +662,9 @@ def machine_card(key: ListName, rows: tuple[ListedType, ...], grants: AssignedGr
                 status += f'<span class="deploy-item">List {task.number}</span>'
             else:
                 status += '<button class="deploy-retry" type="button" data-retry>File task</button>'
+        elif row.name in hana_unused:
+            # The style shows this note only while the switch is on.
+            status = f'<span class="deploy" data-hana-unused>{HANA_UNUSED}</span>'
         quote = prices.get(row.name)
         price, zone = (money(quote), escape(quote.zone)) if quote is not None else ('-', 'No quote')
         enabled = f'<span class="machine-enabled">{toggle}<span>{status}</span></span>' if status else toggle
@@ -678,8 +716,10 @@ def render(directory: Path, *, now: float | None = None,
         lists = {}
         notice = f'<p class="note">{escape(str(error))}</p>'
     editable = console_tune.editable_lanes(registry, console_tune.LanePage.MACHINES)
-    content = (usage_card(registry, editable) + local_card(registry, editable)
-               + ''.join(machine_card(key, lists.get(key, ()), grants, spot.quotes, task_rows) for key in ListName))
+    settings = aws_machines.read_configuration()
+    hana_unused = hana_unused_types(settings)
+    content = (usage_card(registry, settings, editable) + local_card(registry, editable)
+               + ''.join(machine_card(key, lists.get(key, ()), grants, spot.quotes, task_rows, hana_unused) for key in ListName))
     icons = ''.join(f'<template data-kind="{kind}">{kind_icon(kind)}</template>' for kind in instance_catalog.Kind)
     body = (f'<style>{setting_controls.STYLE}{STYLE}</style>{machine_symbols()}{icons}'
             + '<h1 class="page-title">Machines</h1>'
@@ -726,6 +766,8 @@ main.machines { max-width:none; margin:0; padding:22px 32px 18px; overflow-wrap:
 .machines .setting-amount span:empty { display:none; }
 .machines .setting-amount-box { padding:3px 7px; font-size:.875rem; border-radius:5px; }
 .machines .setting-amount input { font-size:inherit; width:4.8ch; text-align:right; }
+.machines .note[data-real-limit] { display:block; margin:3px 0 0; }
+.machines .note[data-real-limit]:empty { display:none; }
 .machines .local tbody :is(th,td) { padding-block:1px; }
 .machines .local th:first-child { width:30%; }
 .local-name { display:flex; align-items:center; gap:6px; white-space:nowrap; margin-bottom:3px; }
@@ -748,7 +790,8 @@ main.machines { max-width:none; margin:0; padding:22px 32px 18px; overflow-wrap:
 .machine-enabled { display:inline-flex; align-items:center; gap:6px; }
 .deploy, .deploy-item { display:block; font-size:.75rem; white-space:nowrap; line-height:1.3; }
 .deploy { color:#d8a476; }
-[data-disable-when-off] .deploy { white-space:normal; }
+:is([data-disable-when-off] .deploy, .deploy[data-hana-unused]) { white-space:normal; }
+[role=switch][aria-checked=false] + span > [data-hana-unused] { display:none; }
 .machines button.deploy-retry { margin:0; padding:0; min-height:0; font-size:.75rem;
  color:var(--accent); border:0; background:none; cursor:pointer; }
 .list-actions { display:flex; margin-top:11px; }
@@ -798,6 +841,7 @@ SCRIPT = latest_save.SCRIPT + r'''
  let searchRequest = 0;
  let pending = Promise.resolve();
  const edits = new Map();
+ let limitRequest = 0;
 
  function notice(item,text) {
   const cell = item.closest('td,th,.list-actions');
@@ -815,7 +859,28 @@ SCRIPT = latest_save.SCRIPT + r'''
   output.textContent = text;
  }
 
- function save(key,value,control,stored,show,fields) {
+ async function readPage() {
+  const response = await fetch('/machines',{cache:'no-store'});
+  if (!response.ok) throw new Error('Machines is unavailable.');
+  return new DOMParser().parseFromString(await response.text(),'text/html');
+ }
+
+ // The server finds the real limits. Each save that can change them reads them again.
+ async function refreshRealLimits(control) {
+  const request = ++limitRequest;
+  try {
+   const doc = await readPage();
+   if (request !== limitRequest) return;
+   for (const line of page.querySelectorAll('[data-real-limit]')) {
+    const updated = doc.querySelector('[data-real-limit="' + CSS.escape(line.dataset.realLimit) + '"]');
+    line.textContent = updated?.textContent ?? '';
+   }
+  } catch {
+   if (request === limitRequest) notice(control,'Refresh Machines to see the real limit.');
+  }
+ }
+
+ function save(key,value,control,stored,show,fields,afterSave) {
   if (!edits.has(key)) {
    const edit = {control};
    const choose = pageLatestSave({
@@ -830,6 +895,7 @@ SCRIPT = latest_save.SCRIPT + r'''
      } else if (response.ok) stored = next;
      if (!response.ok) throw new Error(result.reason || 'The setting could not be saved.');
      notice(edit.control,'');
+     afterSave?.(edit.control);
      return stored;
     }
    });
@@ -874,7 +940,8 @@ SCRIPT = latest_save.SCRIPT + r'''
    } else if (button.closest('[data-disable-when-off]')) {
     button.disabled = !on;
    }
-  },(value,shown_value) => id ? {key,value,shown_value} : {key:value + '.' + list.dataset.list,value:key});
+  },(value,shown_value) => id ? {key,value,shown_value} : {key:value + '.' + list.dataset.list,value:key},
+  id ? undefined : refreshRealLimits);
  }
 
  function listAction(action,list,name,fromSearch = false) {
@@ -913,11 +980,11 @@ SCRIPT = latest_save.SCRIPT + r'''
      if (saved) {
       edits.delete(name);
       row.remove();
+      void refreshRealLimits(add);
      }
      else throw new Error(result.reason);
     } else {
-     const refresh = await fetch('/machines',{cache:'no-store'});
-     const doc = new DOMParser().parseFromString(await refresh.text(),'text/html');
+     const doc = await readPage();
      const updated = doc.querySelector(selector);
      if (updated) {
       row.replaceWith(updated);
@@ -1078,7 +1145,7 @@ SCRIPT = latest_save.SCRIPT + r'''
    delete amount.dirty;
    save(key,value,amount,amount.defaultValue,current => {
     if (!amount.dirty) amount.value = current;
-   },value => ({key,value}));
+   },value => ({key,value}),amount.closest('td').querySelector('[data-real-limit]') ? refreshRealLimits : undefined);
   } else if (amount.matches('[data-lane] input')) {
    laneEdit(amount.closest('[data-lane]'),amount.value.trim());
   }

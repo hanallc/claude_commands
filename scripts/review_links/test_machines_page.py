@@ -147,6 +147,103 @@ class MachinesPageTests(unittest.TestCase):
         for name in ('bevy', 'studio'):
             self.assertIn(f'<th scope="row">{name}</th>', body)
 
+    def test_page_shows_the_real_hana_limits_and_the_unused_machines(self) -> None:
+        folder = self.fixture()
+        registry, gate = folder / 'build_targets.conf', folder / 'cloud_gate.conf'
+        _ = registry.write_text(registry.read_text().replace('cap.hana-gpu.hana.gpu_tests=0.25', 'cap.hana-gpu.hana.gpu_tests=0.50')
+                                + 'needs.hana-gpu.hana=cpu\n')
+        _ = gate.write_text(gate.read_text().replace(
+            'test_machines=g6.2xlarge gpu 11 off', 'test_machines=g4dn.2xlarge gpu 8, g6.2xlarge gpu 8, g5.2xlarge gpu 8 off'))
+        _ = (folder / 'gate-deployment.json').write_text(json.dumps({
+            'instance_types': ['c7a.4xlarge', 'c7a.2xlarge'],
+            'gpu_instance_types': ['g4dn.2xlarge', 'g6.2xlarge', 'g5.2xlarge'],
+        }))
+        settings = gate.read_text()
+        cpu, gpu = 'hana_cpu_spot_max_usd_per_hour', 'hana_gpu_spot_max_usd_per_hour'
+        note = f'<span class="deploy" data-hana-unused>{machines_page.HANA_UNUSED}</span>'
+        for label, caps, cpu_line, gpu_line, unused in (
+            ('one lower cap', gpu + '={"g4dn.2xlarge":0.25,"g6.2xlarge":0.25}', '', 'Real limit: $0.25', {'g5.2xlarge'}),
+            ('different lower caps', gpu + '={"g4dn.2xlarge":0.25,"g6.2xlarge":0.305}', '',
+             'Real limit: g4dn.2xlarge $0.25, g6.2xlarge $0.305', {'g5.2xlarge'}),
+            ('one type at the lane cap', gpu + '={"g4dn.2xlarge":0.25,"g6.2xlarge":0.60}', '',
+             'Real limit: g4dn.2xlarge $0.25', {'g5.2xlarge'}),
+            ('equal caps', gpu + '={"g4dn.2xlarge":0.50,"g6.2xlarge":0.50,"g5.2xlarge":0.25}', '', '', set[str]()),
+            ('type outside the map', cpu + '={"c7a.4xlarge":0.2}', 'Real limit: $0.20', '', {'c7a.2xlarge'}),
+            ('no type left', cpu + '={"m7a.4xlarge":0.2}', '', '', {'c7a.4xlarge', 'c7a.2xlarge'}),
+            ('absent maps', '', '', '', set[str]()),
+        ):
+            with self.subTest(label):
+                _ = gate.write_text(f'{settings}{caps}\n')
+                body = machines_page.render(folder).decode()
+                for lane, line in (('hana-gpu.hana', cpu_line), ('hana-gpu.hana.gpu_tests', gpu_line)):
+                    self.assertIn(f'</label><span class="note" data-real-limit="{lane}">{line}</span></td>', body)
+                self.assertEqual(body.count('data-real-limit="'), 2 + machines_page.SCRIPT.count('data-real-limit="'))
+                rows = {part.split('"', 1)[0] for part in body.split('<tr data-type="')[1:] if note in part.split('</tr>', 1)[0]}
+                self.assertEqual(rows, unused)
+        self.assertIn('[role=switch][aria-checked=false] + span > [data-hana-unused] { display:none; }', machines_page.STYLE)
+
+    def test_the_real_limit_follows_a_save_without_a_reload(self) -> None:
+        node = shutil.which('node') or str(next(Path('/nix/store').glob('*nodejs*/bin/node')))
+        script = r'''
+const assert = require('node:assert/strict');
+const listeners = new Map(), inert = {addEventListener() {}};
+const line = {dataset:{realLimit:'hana-gpu.hana'},textContent:'old'};
+let error = null;
+const cell = {
+ querySelector: selector => selector === '[data-real-limit]' ? line : error,
+ append(output) {error = output; output.remove = () => {error = null;};},
+};
+const page = {
+ querySelectorAll: selector => selector === '[data-real-limit]' ? [line] : [],
+ querySelector: selector => selector === 'dialog' ? {querySelector: () => inert} : inert,
+ addEventListener: (name, handler) => listeners.set(name,handler),
+};
+global.document = {querySelector: () => page,createElement: () => ({setAttribute() {}})};
+global.CSS = {escape: value => value};
+global.DOMParser = class {
+ parseFromString(text) {
+  return {querySelector: selector => selector === '[data-real-limit="hana-gpu.hana"]' ? {textContent:text} : null};
+ }
+};
+const replies = [];
+global.fetch = () => new Promise((resolve,reject) => replies.push({resolve,reject}));
+global.requestSettingSave = async () => ({response:{ok:true},result:{}});
+const reply = text => ({ok:true,text: async () => text});
+const settle = () => new Promise(setImmediate);
+''' + machines_page.SCRIPT + r'''
+(async () => {
+ const amount = {id:'hana-gpu.hana',value:'0.50',defaultValue:'0.25',closest: () => cell,matches: () => true};
+ const button = {dataset:{},ariaChecked:'false',hasAttribute: key => key === 'data-machine-switch',
+  closest: selector => selector === '[data-disable-when-off]' ? null : cell};
+ const list = {dataset:{list:'machines'}}, row = {dataset:{type:'c7a.4xlarge'}};
+ listeners.get('change')({target:amount});
+ await settle();
+ assert.equal(replies.length,1);
+ listeners.get('click')({target:{closest: selector => ({button,'tr[data-type]':row,'[data-list]':list})[selector]}});
+ await settle();
+ assert.equal(replies.length,2);
+ replies[1].resolve(reply('Real limit: $0.25'));
+ await settle();
+ assert.equal(line.textContent,'Real limit: $0.25');
+ replies[0].resolve(reply('older'));
+ await settle();
+ assert.equal(line.textContent,'Real limit: $0.25');
+ amount.value = '0.20';
+ listeners.get('change')({target:amount});
+ await settle();
+ replies[2].resolve(reply(''));
+ await settle();
+ assert.equal(line.textContent,'');
+ listeners.get('change')({target:amount});
+ await settle();
+ replies[3].reject(new Error('offline'));
+ await settle();
+ assert.equal(error.textContent,'Refresh Machines to see the real limit.');
+})().catch(failure => { console.error(failure); process.exitCode = 1; });
+'''
+        result = subprocess.run((node, '-e', script), capture_output=True, text=True, check=False, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_served_machine_lists_include_off_rows(self) -> None:
         folder = self.fixture()
         state = folder / 'aws'
@@ -199,6 +296,7 @@ const page = {
 };
 global.document = {querySelector: () => page,createElement: () => ({setAttribute() {}})};
 let release;
+global.fetch = () => new Promise(() => {});
 global.requestSettingSave = fields => {
  calls.push(fields);
  return calls.length === 1 ? new Promise(resolve => { release = resolve; })

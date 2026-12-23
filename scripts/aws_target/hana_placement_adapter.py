@@ -165,11 +165,27 @@ def hana_spot_policy(settings: conf.ConfigRead, *, gpu_tests: bool) -> SpotPolic
     return policy
 
 
-def hana_cpu_spot_caps(settings: conf.ConfigRead) -> dict[str, Decimal]:
-    """Read the caps for Hana Standard Spot types."""
+@dataclass(frozen=True)
+class LaneCapForAllTypes:
+    """The configuration has no map of type caps, so the lane cap applies to all types."""
+
+
+@dataclass(frozen=True)
+class HanaLaneCaps:
+    """The cap of a Hana lane and the real cap of each type that the lane can use."""
+    lane: Decimal
+    types: dict[str, Decimal]
+
+
+def hana_type_caps(settings: conf.ConfigRead, *, gpu_tests: bool) -> dict[str, Decimal] | LaneCapForAllTypes:
+    """Read the map of type caps for a Hana lane. A map with no type left permits no type."""
     from scripts.aws_target import ledger
 
-    caps = settings.value('hana_cpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
+    key = 'hana_gpu_spot_max_usd_per_hour' if gpu_tests else 'hana_cpu_spot_max_usd_per_hour'
+    absent: dict[str, Decimal] | LaneCapForAllTypes = LaneCapForAllTypes()
+    caps = settings.value(key, price_caps, default=absent, recover_invalid=False)
+    if gpu_tests or isinstance(caps, LaneCapForAllTypes):
+        return caps
     caps = {size: cap for size, cap in caps.items() if machines.spec(size, settings) is not None}
     for size in caps:
         if (ledger.spot_quota_class(size, settings) is not ledger.SpotQuotaClass.STANDARD
@@ -178,14 +194,36 @@ def hana_cpu_spot_caps(settings: conf.ConfigRead) -> dict[str, Decimal]:
     return caps
 
 
-def hana_spot_prices(settings: conf.ConfigRead, *, gpu_tests: bool) -> dict[str, Decimal]:
-    """Apply the lane cap and the configured cap for each type."""
+def hana_cpu_spot_caps(settings: conf.ConfigRead) -> dict[str, Decimal]:
+    """Read the caps for Hana Standard Spot types."""
+    caps = hana_type_caps(settings, gpu_tests=False)
+    return {} if isinstance(caps, LaneCapForAllTypes) else caps
+
+
+def hana_types_outside_map(settings: conf.ConfigRead) -> frozenset[str]:
+    """Find the listed types, on or off, that the map of their Hana lane does not permit."""
+    outside: set[str] = set()
+    for gpu_tests in (False, True):
+        caps = hana_type_caps(settings, gpu_tests=gpu_tests)
+        if not isinstance(caps, LaneCapForAllTypes):
+            kind = 'gpu' if gpu_tests else 'cpu'
+            outside.update(name for name, machine in machines.read_lists(settings).items()
+                           if machine.kind == kind and name not in caps)
+    return frozenset(outside)
+
+
+def hana_lane_caps(settings: conf.ConfigRead, *, gpu_tests: bool) -> HanaLaneCaps:
+    """Apply the lower of the lane cap and the type cap to each type that the lane can use."""
     policy = hana_spot_policy(settings, gpu_tests=gpu_tests)
-    caps = (settings.value('hana_gpu_spot_max_usd_per_hour', price_caps, default={}, recover_invalid=False)
-            if gpu_tests else hana_cpu_spot_caps(settings))
-    if not caps:
-        return dict.fromkeys(policy.types, policy.cap)
-    return {size: min(policy.cap, caps[size]) for size in policy.types if size in caps}
+    caps = hana_type_caps(settings, gpu_tests=gpu_tests)
+    if isinstance(caps, LaneCapForAllTypes):
+        return HanaLaneCaps(policy.cap, dict.fromkeys(policy.types, policy.cap))
+    return HanaLaneCaps(policy.cap, {size: min(policy.cap, caps[size]) for size in policy.types if size in caps})
+
+
+def hana_spot_prices(settings: conf.ConfigRead, *, gpu_tests: bool) -> dict[str, Decimal]:
+    """Give the real cap of each type that the Hana lane can use."""
+    return hana_lane_caps(settings, gpu_tests=gpu_tests).types
 
 
 def gpu_setup(transport: HanaGpuNextestTransport, *, standard_spot: bool = False,

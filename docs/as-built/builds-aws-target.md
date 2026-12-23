@@ -2583,6 +2583,14 @@ Open `/machines` to edit the live build settings. The console uses the settings 
   A pending gate can select another offer of the same kind. A size trial reserves one specific type.
   Hana ignores CPU caps for types outside both lists.
   Select a row and press minus to remove it. Switch the last row off to keep the list valid.
+- **Real Hana limits** come from `hana_lane_caps` in `hana_placement_adapter.py`. Placement uses the same function.
+  `hana_cpu_spot_max_usd_per_hour` and `hana_gpu_spot_max_usd_per_hour` in `cloud_gate.conf` map types to caps.
+  The lower of the lane cap and the type cap applies.
+  When a type that the lane can use has a lower cap, the cap row shows **Real limit** below the lane cap.
+  The line names the types when one cap does not apply to all of them. The page reads the line again after each save that can change it.
+  When a map is present, Hana uses only the types in the map. If no enabled type is in the map, Hana refuses the run.
+  Only an absent map applies the lane cap to all types.
+  A machine that is on and outside the map shows **Hana does not use this machine**.
 - Press plus to search the AWS instance catalog. The search refreshes `instance_catalog.json` at most once a day.
   A failed refresh keeps the previous results. Add CPU types to `machines` and GPU types to `test_machines`.
   Hana GPU tests require at least eight vCPUs and a supported size in the g4dn, g5, g6 or g6e family.
@@ -2595,3 +2603,5 @@ Open `/machines` to edit the live build settings. The console uses the settings 
   If the Task closes before deployment, select **File task** to request another Task.
 - The page shows each edit immediately. It saves changes in order.
   If a save fails, the page restores the saved value and shows the reason beside the item.
+- Known limit: the server can retry an old add, remove, on or off after a restart and a failed first retry.
+  That retry can undo a newer opposite action on the same machine.
