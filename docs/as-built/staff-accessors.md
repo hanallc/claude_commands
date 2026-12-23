@@ -349,7 +349,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/buildlog/mac_idle.py` | read | Duty selects the Mac idle and repair notices. |
 | `scripts/buildlog/mac_idle_test_support.py` | read | snapshot |
 | `scripts/buildlog/machine_watch.py` | read | Duty selects the machine outage and idle block notices. |
-| `scripts/buildlog/memory_stop.py` | read | Duty selects the memory stop notices; an agent pane stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
+| `scripts/buildlog/memory_stop.py` | read | Duty selects the memory stop notices; an agent pane or direct test stop with no session goes to the unrouted-alerts holder through duty_alert.recipient |
 | `scripts/buildlog/vault_pull.py` | read | snapshot, showrunner_rows, StaffRoot, LiveDoc; a vault stop goes to the root showrunner whose production document is in this repository |
 | `scripts/copies/copies.py` | read | `local_snapshot`, `caller_identity`, and `by_id` resolve copy owners. `snapshot` checks cleanup permission. `mirror_authority_snapshot` verifies the retirement receipt. |
 | `scripts/copies/copy_order_test_support.py` | write | `caller_identity` identifies the caller. `fixture_member` calls `ensure` in the private staff file. |
@@ -529,6 +529,12 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/ci_points.py` | read | Production.owner.id |
 | `scripts/production/family_move.py` | read | snapshot gives the staff names for the moved question history; StaffId names the keeper of the List. |
 | `scripts/production/family_move_proof.py` | read | StaffId names the keeper of the List in the sealed copy. |
+| `scripts/production/proposal_move.py` | read | StaffId (type) names the keeper of the List for each moved proposal. |
+| `scripts/production/proposal_move_proof.py` | read | snapshot and active select the showrunners for the proof in the sealed copy. |
+| `scripts/production/efficiency_move.py` | read | snapshot finds the owner of a nightly finding; StaffId names the keeper of the List. |
+| `scripts/production/efficiency_move_proof.py` | read | snapshot and active select a different showrunner for the proof in the sealed copy. |
+| `scripts/production/item_changes.py` | read | StaffSnapshot routes a new change. StaffId names the owner and the requester. |
+| `scripts/production/new_records.py` | read | StaffId (type) names the keeper, the owner, the producer and the author of a new record. |
 | `scripts/production/cull_report.py` | read | `snapshot` supplies owner names for the cull report and the New list. |
 | `scripts/production/fast_track.py` | read | copies.source_owner |
 | `scripts/production/waiting.py` | read | `snapshot` supplies staff rows. `Production.owner.id` identifies the owner. |
@@ -537,6 +543,7 @@ The shared pane launch builder uses `set_home`.
 | `scripts/production/gate_test_support.py` | write | LiveDoc; fixture_member calls ensure |
 | `scripts/production/goal.py` | read | StaffId type for the producer and List owner |
 | `scripts/production/new_item_answer.py` | read | StaffId type for the List producer that the new item check passes on |
+| `scripts/production/new_records.py` | read | StaffId (type) names the keeper, the owner, the producer and the author of a new record. |
 | `scripts/production/next_item.py` | read | snapshot |
 | `scripts/production/obsolete_records.py` | read | `StaffId` types the List keeper and the owner of each Closed import item. |
 | `scripts/production/old_changes.py` | read | StaffId type for the List producer whose finished items get old changes; `snapshot` for `producer_names.producer_names`, whose names mark a close note |

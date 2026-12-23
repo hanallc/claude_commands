@@ -82,7 +82,7 @@ A restore first checks the backup. Then it changes only the paths that are diffe
 After the restore, recovery prints `Temporary file: <full path>` for each remaining temporary file of a selected target.
 The targets include named files and the stop record. A notice does not stop recovery.
 The next normal write of the target removes the temporary file after its writer exits.
-The next stop removes the backup of a released stop.
+The next stop keeps the backup of a released stop, and prints its path and size. A person removes it later by hand.
 
 ## Page reads during a stop
 
