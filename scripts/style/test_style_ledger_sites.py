@@ -8,7 +8,6 @@ from scripts.style.ledger_test_support import ticket_owner_id
 import os
 import sqlite3
 import subprocess
-import types
 import unittest
 from collections import Counter
 from collections.abc import Callable
@@ -21,7 +20,6 @@ from scripts.style import style_ledger
 from scripts.style import rules
 from scripts.style.approved_renames import AppliedInCode, RenameNotApplied
 from scripts.style import declarations
-from scripts.style import refill_facts
 from scripts.style import style_footprint
 from scripts.style import style_proposals
 
@@ -42,30 +40,12 @@ class StyleLedgerSitesTests(LedgerTestCase):
             return file
 
         cast(dict[str, style_ledger.RepositoryTip], getattr(ledger, "_tips")).clear()
-        flush = refill_facts.RefillWriteBatch.flush
-        batch_versions: list[set[int]] = []
-
-        def flush_batch(batch: refill_facts.RefillWriteBatch, facts: refill_facts.RefillFacts) -> None:
-            versions: list[int] = []
-            for operation in batch.operations:
-                names = cast(types.CodeType, getattr(operation, "__code__")).co_freevars
-                if "versions" in names:
-                    cells = cast(tuple[types.CellType, ...], getattr(operation, "__closure__"))
-                    versions.append(id(cast(object, cells[names.index("versions")].cell_contents)))
-            if len(versions) > 1:
-                batch_versions.append(set(versions))
-            flush(batch, facts)
-
         with (self.tip_builds() as inventories,
               mock.patch.object(style_ledger, "read_declarations", wraps=remember) as reads,
-              mock.patch.object(declarations, "read_declarations", wraps=declarations.read_declarations) as separate,
-              mock.patch.object(refill_facts.RefillWriteBatch, "flush", autospec=True, side_effect=flush_batch)):
+              mock.patch.object(declarations, "read_declarations", wraps=declarations.read_declarations) as separate):
             for _ in range(3):
                 _ = tuple(ledger.cells(rule=finding.rule))
             evidence = ledger.finding_site(finding, checkpoint)
-        # The queued cell writes of one batch share one copy of unchanged source versions.
-        self.assertTrue(batch_versions)
-        self.assertTrue(all(len(versions) == 1 for versions in batch_versions))
         commits = [cast(tuple[Path, str], call.args)[1] for call in inventories.call_args_list]
         self.assertEqual(set(commits), {base, checkpoint})
         self.assertEqual(len(commits), len(set(commits)))

@@ -2,9 +2,7 @@
   "PlanComparisons.test_cold_population.1": [
     "reply RecordedSplit(ready=0, changed=0, structure=0, other=0, measured_at='2026-10-28T12:00:00+00:00')",
     "writes decide-plan decide-plan",
-    "revision same",
-    "- \"refill_tables\" VALUES('sync',1,0)",
-    "+ \"refill_tables\" VALUES('sync',1,1)"
+    "revision same"
   ],
   "PlanComparisons.test_cold_population.2": [
     "reply RecordedSplit(ready=0, changed=0, structure=0, other=0, measured_at='2026-10-28T12:00:00+00:00')",

@@ -605,8 +605,6 @@
     "- \"refill_rows\" VALUES('held_findings','8bdf49afa4f88c6a',2,1)",
     "- \"refill_tables\" VALUES('held_findings',2,0)",
     "+ \"held_findings\" VALUES('8bdf49afa4f88c6a','global:rust/names.md','crates/alpha/src/a.rs',1,'pub struct Parent {','rename','Parent','Renamed','<git1>','4000','built','<root>/decision.md','<clock1>','<clock3>','','',0,'','','','crates/alpha/src/a.rs',1,'<git2>','','unrecorded','','<clock3>','<git3>','<git3>')",
-    "+ \"refill_finding_results\" VALUES('<digest1>','{\"tuple\":[{\"type\":\"scripts.style.style_ledger.DeclarationNotRead\",\"fields\":{\"finding\":{\"type\":\"scripts.style.style_ledger.HeldFinding\",\"fields\":{\"finding_id\":\"8bdf49afa4f88c6a\",\"rule\":\"global:rust/names.md\",\"path\":\"crates/alpha/src/a.rs\",\"line\":1,\"text\":\"pub struct Parent {\",\"kind\":\"rename\",\"before\":\"Parent\",\"after\":\"Renamed\",\"rule_blob\":\"<git1>\",\"ticket\":\"4000\",\"state\":{\"type\":\"scripts.style.style_ledger.Filed\",\"fields\":{\"proposal\":{\"path\":\"<root>/decision.md\"}}},\"build_ticket\":{\"type\":\"scripts.style.style_ledger.NoBuildTicket\",\"fields\":{}},\"reading\":{\"type\":\"scripts.style.style_ledger.NotReadByPerson\",\"fields\":{}},\"waive_undo\":{\"type\":\"scripts.style.style_ledger.NoWaiveUndo\",\"fields\":{}},\"follow\":{\"type\":\"scripts.style.style_ledger.NotFollowed\",\"fields\":{}},\"waive_provenance\":{\"enum\":\"scripts.style.style_ledger.WaiveProvenance\",\"value\":\"unrecorded\"},\"waive_actor\":{\"type\":\"scripts.style.style_ledger.NoRecordedWaiveActor\",\"fields\":{}},\"rename_disposition\":{\"type\":\"scripts.style.approved_renames.NoOuterBindingBlock\",\"fields\":{}}}}}}]}')",
-    "+ \"refill_findings\" VALUES('[\"catalog\",\"8bdf49afa4f88c6a\",\"synced\"]','catalog','8bdf49afa4f88c6a','synced','<digest2>',0,'<digest1>','[]','[]','','','','','[]')",
     "+ \"refill_rows\" VALUES('held_findings','8bdf49afa4f88c6a',3,1)",
     "+ \"refill_tables\" VALUES('held_findings',3,0)"
   ],
@@ -787,8 +785,6 @@
     "+ \"refill_dependencies\" VALUES('refill_cells','[\"<digest2>\",\"global:rust/history.md\",\"crates/alpha/src/other.rs\",\"synced\"]','judgments','2','')",
     "+ \"refill_dependencies\" VALUES('refill_cells','[\"<digest2>\",\"global:rust/history.md\",\"crates/beta/src/lib.rs\",\"synced\"]','judgments','3','')",
     "+ \"refill_dependencies\" VALUES('refill_cells','[\"<digest2>\",\"global:rust/history.md\",\"crates/beta/src/lib.rs\",\"synced\"]','judgments','4','')",
-    "+ \"refill_inputs\" VALUES('<digest1>','ancestor','<digest4>',2,'true')",
-    "+ \"refill_inputs\" VALUES('<digest1>','ancestor','<digest5>',2,'true')",
     "+ \"refill_tables\" VALUES('judgments',4,4)",
     "+ \"refill_tables\" VALUES('rule_generations',1,1)",
     "+ \"refill_tables\" VALUES('sync',2,2)"
@@ -920,8 +916,6 @@
     "+ \"refill_cells\" VALUES('[\"<digest2>\",\"global:rust/partial.md#uncovered\",\"crates/beta/src/lib.rs\",\"synced\"]','<digest2>','global:rust/partial.md#uncovered','crates/beta/src/lib.rs','synced','<digest8>','open','',0,'[]','crates/beta','names','C','')",
     "+ \"refill_cells\" VALUES('[\"<digest2>\",\"global:rust/partial.md#uncovered\",\"crates/beta/src/other.rs\",\"synced\"]','<digest2>','global:rust/partial.md#uncovered','crates/beta/src/other.rs','synced','<digest9>','open','',0,'[]','crates/beta','names','C','')",
     "+ \"refill_dependencies\" VALUES('refill_cells','[\"<digest2>\",\"global:rust/locked.md\",\"crates/alpha/src/lib.rs\",\"synced\"]','judgments','1','')",
-    "+ \"refill_inputs\" VALUES('<digest1>','ancestor','<digest10>',2,'true')",
-    "+ \"refill_inputs\" VALUES('<digest1>','ancestor','<digest11>',2,'true')",
     "+ \"refill_tables\" VALUES('judgments',1,1)",
     "+ \"refill_tables\" VALUES('rule_generations',1,1)",
     "+ \"refill_tables\" VALUES('sync',2,2)"
@@ -1187,9 +1181,9 @@
     "- \"refill_tables\" VALUES('held_findings',10,0)",
     "- \"refill_tables\" VALUES('rename_dispositions',0,0)",
     "- \"refill_tables\" VALUES('tickets',4,0)",
-    "- \"tickets\" VALUES('1','<native1>','proposal','names','','crates/alpha','[\"crates/alpha/src/lib.rs\", \"crates/alpha/src/other.rs\"]','[]','[\"global:rust/decision.md\"]','{\"global:rust/decision.md\": \"<git1>\"}','merged','refs/heads/main','<git2>','<clock4>','<clock5>','','<root>/decision.md','[]','[\"d31b803d314777bc\", \"eb5c99feb88e5b65\"]','','')",
-    "+ \"held_findings\" VALUES('d31b803d314777bc','global:rust/decision.md','crates/alpha/src/a.rs',1,'// legacy site','rename','Outcome::Old','Outcome::New','<git1>','1','built','<root>/decision.md','<clock1>','<clock6>','1','',0,'','','','',0,'','','unrecorded','','<clock6>','','')",
-    "+ \"held_findings\" VALUES('eb5c99feb88e5b65','global:rust/decision.md','crates/alpha/src/a.rs',1,'// legacy site','rename','Outcome::Old','Outcome::New','<git1>','1','built','<root>/decision.md','<clock3>','<clock6>','1','',0,'','','','',0,'','','unrecorded','','<clock6>','','')",
+    "- \"tickets\" VALUES('1','<native1>','proposal','names','','crates/alpha','[\"crates/alpha/src/lib.rs\", \"crates/alpha/src/other.rs\"]','[]','[\"global:rust/decision.md\"]','{\"global:rust/decision.md\": \"<git1>\"}','merged','refs/heads/main','<git2>','<clock4>','<clock2>','','<root>/decision.md','[]','[\"d31b803d314777bc\", \"eb5c99feb88e5b65\"]','','')",
+    "+ \"held_findings\" VALUES('d31b803d314777bc','global:rust/decision.md','crates/alpha/src/a.rs',1,'// legacy site','rename','Outcome::Old','Outcome::New','<git1>','1','built','<root>/decision.md','<clock1>','<clock5>','1','',0,'','','','',0,'','','unrecorded','','<clock5>','','')",
+    "+ \"held_findings\" VALUES('eb5c99feb88e5b65','global:rust/decision.md','crates/alpha/src/a.rs',1,'// legacy site','rename','Outcome::Old','Outcome::New','<git1>','1','built','<root>/decision.md','<clock3>','<clock5>','1','',0,'','','','',0,'','','unrecorded','','<clock5>','','')",
     "+ \"refill_rows\" VALUES('held_findings','d31b803d314777bc',25,1)",
     "+ \"refill_rows\" VALUES('held_findings','eb5c99feb88e5b65',26,1)",
     "+ \"refill_rows\" VALUES('rename_dispositions','d31b803d314777bc',3,0)",
@@ -1199,7 +1193,7 @@
     "+ \"refill_tables\" VALUES('rename_dispositions',4,0)",
     "+ \"refill_tables\" VALUES('tickets',9,0)",
     "+ \"rename_gate_refusals\" VALUES('1','eb5c99feb88e5b65','changed')",
-    "+ \"tickets\" VALUES('1','<native1>','proposal','names','','crates/alpha','[\"crates/alpha/src/lib.rs\", \"crates/alpha/src/other.rs\"]','[]','[\"global:rust/decision.md\"]','{\"global:rust/decision.md\": \"<git1>\"}','merged','refs/heads/main','<git3>','<clock4>','<clock5>','<git4>','<root>/decision.md','[]','[\"d31b803d314777bc\", \"eb5c99feb88e5b65\"]','','')"
+    "+ \"tickets\" VALUES('1','<native1>','proposal','names','','crates/alpha','[\"crates/alpha/src/lib.rs\", \"crates/alpha/src/other.rs\"]','[]','[\"global:rust/decision.md\"]','{\"global:rust/decision.md\": \"<git1>\"}','merged','refs/heads/main','<git3>','<clock4>','<clock2>','<git4>','<root>/decision.md','[]','[\"d31b803d314777bc\", \"eb5c99feb88e5b65\"]','','')"
   ],
   "StyleLedgerTicketsTests.test_ticket_writer_recheck_cli.1": [
     "reply [(0, 'not built d31b803d314777bc: rename has no applied check; mark it built with style_ledger.py held built --repo <root>/sample --id d31b803d314777bc after checking\\nnot built eb5c99feb88e5b65: rename has no applied check; mark it built with style_ledger.py held built --repo <root>/sample --id eb5c99feb88e5b65 after checking\\n', ''), (0, '', ''), (0, '', '')]",

@@ -5716,10 +5716,18 @@ exec "{git}" "$@"
                 with (style_reader.use_client(style_reader.ReaderClient(executable)),
                       style_ledger.Ledger(self.repo, self.root / "reader-failure.sqlite", git_cache=cache) as ledger):
                     before = self.ledger_contents(ledger)
+
+                    def names() -> tuple[str, ...]:
+                        # Inside a transaction, the search reads the blobs with the selected reader.
+                        connection = ledger._connection  # pyright: ignore[reportPrivateUsage]
+                        with connection:
+                            _ = connection.execute("BEGIN")
+                            return ledger.files_naming(self.initial_tip, "fn")
+
                     operations: tuple[tuple[str, Callable[[], object]], ...] = (
                         ("tip", lambda: read_tip(self.repo, self.initial_tip)),
                         ("entries", lambda: style_ledger.tree_entries(self.repo, "HEAD")),
-                        ("names", lambda: ledger.files_naming(self.initial_tip, "fn")),
+                        ("names", names),
                     )
                     for operation, read in operations:
                         with self.subTest(failure=failure, operation=operation):
@@ -6082,9 +6090,10 @@ exec "{git}" "$@"
         rule_path = self.rule_dir / "empty.md"
         _ = rule_path.write_text(rule_path.read_text().replace("absent_marker", "value"))
 
-        self.assertEqual({site.path for site in listed_sites(ledger, rule_id)}, set(self.sources))
+        # The coverage read lists the sites of the changed rule.
         progress, = ledger.rule_counts(style_ledger.WholeRepository())
         self.assertFalse(progress.complete)
+        self.assertEqual({site.path for site in listed_sites(ledger, rule_id)}, set(self.sources))
 
     def test_pre_filter_also_reads_non_rust_files_named_by_other_listed_rules(self) -> None:
         _ = self.rule(
@@ -6599,19 +6608,17 @@ exec "{git}" "$@"
         self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["checkpoint"], checkpoint)
         self.assertEqual({judgment.commit for judgment in ledger.latest_ticket_judgments("1")}, {checkpoint})
 
-    def test_checkpoint_refuses_after_its_judgments_change_on_every_attempt(self) -> None:
-        ledger, checkpoint, load = self.judge_while_loading_rules(5)
+    def test_checkpoint_succeeds_in_its_last_attempt_after_its_judgments_change_in_each_other_attempt(self) -> None:
+        # The last attempt reads under the write lock, so no other session can change the rows again.
+        limit = 4
+        ledger, checkpoint, load = self.judge_while_loading_rules(limit - 1)
         configuration = self.root / "config/style_ledger.conf"
+        _ = write_config_fixture(configuration, f"# whole: 1..\nwrite.lock_attempts={limit}\n")
         with mock.patch.dict(os.environ, config_environment(configuration.parent)):
-            for limit in (3, 2):
-                with self.subTest(limit=limit):
-                    _ = write_config_fixture(configuration, f"# whole: 1..\nwrite.lock_attempts={limit}\n")
-                    load.reset_mock()
-                    with self.assertRaisesRegex(style_ledger.ChangedBeforeLock,
-                                                "1: the ticket changed while it became checkpointed; rerun"):
-                        ledger.ticket_checkpoint("1", checkpoint)
-                    self.assertEqual(load.call_count, limit)
-                    self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["state"], "assigned")
+            ledger.ticket_checkpoint("1", checkpoint)
+        self.assertEqual(load.call_count, limit)
+        self.assertEqual(ledger.ticket_open(ticket_owner_id("names"))[0]["checkpoint"], checkpoint)
+        self.assertEqual({judgment.commit for judgment in ledger.latest_ticket_judgments("1")}, {checkpoint})
 
     def test_checkpoint_refuses_when_the_write_attempt_limit_is_unusable(self) -> None:
         ledger, checkpoint, load = self.judge_while_loading_rules(0)
@@ -7326,18 +7333,18 @@ exec "{git}" "$@"
         kept, named, _ = self.yield_proposal((self.sources[0], "type", "u8", "u16"),
                                             (self.sources[1], "type", "u32", "u64"))
         ledger = self.ledger()
-        original = style_plan.finding_edit_paths
-        reads: list[str] = []
+        original = ledger._path_read  # pyright: ignore[reportPrivateUsage]
+        reads: list[object] = []
 
-        def add_need(reader: style_ledger.Ledger, base: str, tip: str,
-                     findings: tuple[style_ledger.HeldFinding, ...]) -> dict[str, tuple[str, ...]]:
-            paths = original(reader, base, tip, findings)
-            reads.append(tip)
-            if len(reads) == 1:
-                ledger.finding_need(kept, self.sources[1])
-            return paths
+        def add_need(**selection: object) -> dict[str, object]:
+            plan = original(**selection)
+            if "yield_findings" in selection:
+                reads.append(plan)
+                if len(reads) == 1:
+                    ledger.finding_need(kept, self.sources[1])
+            return plan
 
-        with mock.patch.object(style_plan, "finding_edit_paths", side_effect=add_need):
+        with mock.patch.object(ledger, "_path_read", side_effect=add_need):
             with self.assertRaisesRegex(style_ledger.LedgerError, "drop the ticket"):
                 _ = ledger.ticket_yield_findings("7001", (named,))
         self.assertEqual(len(reads), 2)
@@ -7818,7 +7825,7 @@ exec "{git}" "$@"
         with (mock.patch.object(ledger, "_check_ticket_pipelines") as proof,
               mock.patch.object(style_ledger, "_git") as git):
             ledger.check_ticket_pipeline("1")
-            proof.assert_called_once_with(style_unit_id("names"))
+            proof.assert_called_once_with(resume="1")
             git.assert_not_called()
 
 

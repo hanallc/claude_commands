@@ -3732,7 +3732,13 @@ class Ledger:
                                     number(failure["status"]), text(failure["stderr"]))
             plan = self._decode_reservation(json_object(work["plan"]))
             paths = self._reserve_references(plan, frozenset(cast(list[str], pair["commits"]))).paths
-            work["end"] = style_footprint.worktree_commit(Path(text(selected)), style_footprint.TicketSourcePaths(tuple(sorted(paths))))
+            source = style_footprint.TicketSourcePaths(tuple(sorted(paths)))
+            try:
+                work["end"] = style_footprint.worktree_commit(Path(text(selected)), source)
+            except style_footprint.CheckCouldNotRun as error:
+                if isinstance(error.__cause__, GitReadFailed):
+                    raise error.__cause__ from None
+                raise LedgerError(str(error)) from error
 
     def _check_ticket_pipelines(self, unit: str = "", *, resume: str = "") -> None:
         """Check each peer pair with an open ticket under the caller's write lock."""

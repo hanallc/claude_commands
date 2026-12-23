@@ -28,6 +28,7 @@ from typing import Literal, TypedDict, cast
 from unicodedata import normalize
 
 from scripts.style.candidate_generators import boilerplate_allows, mask_source
+from scripts.style.git_process import GitReadFailed
 
 RAW_STRING = re.compile(r'(?:br|cr|r)(#*)"')
 QUOTED_LITERAL = re.compile(r'''(?:b|c)?"(?:\\.|[^"\\])*"|b?'(?:\\u\{[0-9A-Fa-f_]+\}|\\x[0-9A-Fa-f]{2}|\\.|[^'\\\n])' ''',
@@ -154,11 +155,16 @@ class Review:
     reasons: tuple[str, ...]
 
 
+def _require_git_success(repo: Path, arguments: tuple[str, ...], status: int, stderr: str) -> None:
+    if status:
+        cause = GitReadFailed(("git", "-C", str(repo), *arguments), status, stderr)
+        raise CheckCouldNotRun(stderr.strip() or f"git {' '.join(arguments)} failed") from cause
+
+
 def git(repo: Path, *arguments: str, input_text: str = "") -> str:
     result = subprocess.run(["git", "-C", str(repo), *arguments], input=input_text,
                             capture_output=True, text=True, errors="surrogateescape", check=False)
-    if result.returncode:
-        raise CheckCouldNotRun(result.stderr.strip() or f"git {' '.join(arguments)} failed")
+    _require_git_success(repo, arguments, result.returncode, result.stderr)
     return result.stdout
 
 
@@ -4285,8 +4291,7 @@ def worktree_commit(repo: Path, source: WholeWorktree | TicketSourcePaths = _WHO
         def snapshot_git(*arguments: str) -> str:
             result = subprocess.run(["git", "-C", str(repo), *arguments], env=environment,
                                     capture_output=True, text=True, check=False)
-            if result.returncode:
-                raise CheckCouldNotRun(result.stderr.strip() or f"git {' '.join(arguments)} failed")
+            _require_git_success(repo, arguments, result.returncode, result.stderr)
             return result.stdout
 
         if isinstance(source, TicketSourcePaths):
