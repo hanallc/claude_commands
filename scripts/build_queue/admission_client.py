@@ -2501,7 +2501,7 @@ def step_request(argv: list[str], cwd: str, owner: wire.Owner, since: float, sid
     refuse_unowned(caller)
     verify = verify_call()
     # A merge test marks each step that it queues: a verify step and a plain cargo step alike (List 2714).
-    run_kind = (placement.MERGE_TEST_RUN if os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1"
+    run_kind = (placement.merge_test_run(os.environ) if os.environ.get(placement.MERGE_TEST_RUN_ENV) == "1"
                 else placement.STANDARD_RUN)
     identity = replace(owned_identity(estimate.profile.step, estimate.profile.worktree, caller),
                        verify=verify, item=recorded_item, run_kind=run_kind)

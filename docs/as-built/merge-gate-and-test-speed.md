@@ -176,7 +176,7 @@ When the queue permits a retry, it keeps the original queue request and can assi
 `copies.py gate-step` uses one placement.
 `copies.py run` and `copies.py gate-step` preserve status 79 or 80 if cleanup fails.
 They report the cleanup error on standard error.
-Checkpoint and bump treat these statuses as blocked.
+Checkpoint and after-merge gates treat these statuses as blocked.
 The daily check records no red result for a placement refusal.
 The daily check uses the same queue retry as `copies.py run`.
 The wrapper tells the production owner if the queue ends the run without a result.
@@ -200,7 +200,7 @@ The command uses `{tree}` for its checkout or repository argument.
 A base check uses the prepared base commit.
 A copy setup failure blocks the checkpoint and reports the test log path.
 The checkpoint skips the rerun and the base check after a copy setup failure.
-Bump gates use `copies.py gate-step` when they have placement targets.
+After-merge gates use `copies.py gate-step` when they have placement targets.
 The checkpoint lets `gate-step` use the default placement rule.
 If the guest cannot return a result after a test started, the gate reports status 80 and gives the reason.
 Each failure with a stream status names that status and the last 1200 characters of the stream standard error (`stream_report`).
@@ -477,7 +477,7 @@ The submitted command uses `--repo '{tree}'` for the prepared checkout.
 `./scripts/lib/py -m scripts.production.gate` accepts the same options.
 `build_steps.command_job` reads these command forms for the memory feed and copy lease names.
 It names integration, promotion, type checks, all tests, affected tests, or selected modules from the arguments.
-Targeted tests select modules by direct imports, file tokens, changed test modules, and folders of changed Python source files.
+Targeted tests select modules by direct imports, file tokens, stated modules, changed test modules, and folders of changed Python source files.
 File tokens can occur in a test or its imported test-support modules.
 A changed shell script (a non-Python file under `scripts/` that ends in `.sh` or has an execute bit) also selects the tests that name any script that calls it, directly or through other scripts.
 A script calls another when it names its path by the test rule, by a token that ends in `/` and the full path, or by a token that ends in `/` and the name in the same folder (`"$SCRIPT_DIR/board.sh"`).
@@ -802,12 +802,14 @@ A tie keeps the certified base first, then the branch order in the config.
 The selector ignores missing refs and refs without a common ancestor.
 A landing candidate can replace a missing certified base.
 The changed set includes changes from the base to `HEAD`, plus dirty paths.
-A static Python graph selects a test module under four rules:
+A static Python graph selects a test module under five rules:
 
 1. The test module changed.
 2. The test module directly imports a changed Python file.
 3. The test or an imported `*_test_support.py` module names a changed file through tokens.
 4. The test module shares a folder with a changed non-test Python file and names its stem as a whole word.
+5. The test or its test-support module uses `module_budget.loaded_modules`, and a script that it directly imports names a changed Python module by its dotted name.
+   A changed package file counts when the script names a module of the package.
 
 The third rule follows imports only through `*_test_support.py` modules.
 A whole path token matches any changed file, including a repository-root file.
@@ -986,7 +988,7 @@ It retries a failed push with the same result ID until the sender accepts it or 
 A pending notice to an assigned unit never triggers a push.
 The check skips other branches, manual type checks and old full runs.
 Only the merge programs start test gates that count for `main-red`.
-These include merge groups, bumps, reruns and probes of pinned main.
+These include merge groups, after-merge gates, reruns and probes of pinned main.
 The nightly run checks types only.
 A unit or worker run cannot open or close a result or save a candidate.
 A finished test gate counts on a clean commit in the first-parent history of `origin/main`.
@@ -1384,24 +1386,53 @@ Migration gives each resulting request a new ID.
 The showrunner supplies the target and any missing invocation.
 `next` is an alias for `claim-group`. It prints the group ID, or prints nothing when no rows qualify.
 A group ID holds the claim second and the first row's commit. When that ID exists, the group takes the next free second.
-`take-bump` saves the approved single checkpoint claim before it removes the row.
-Run `take-bump` again to recover the arguments if dispatch stops.
-The queue stores pending claims by ID in `bump-claim.json`. It also reads the older single claim.
+Use `land_queue.py merge-first <label> --words "<words>" --tab "<tab>" --at "<time>"` for Merge first.
+Use `land_queue.py bypass <label> --words "<words>" --tab "<tab>" --at "<time>"` for Bypass.
+Each order replaces the previous order on that row.
+With `add --replace`, a Merge first order stays with the new commit of the row.
+A bypass is for one exact commit. It stays only when the commit is the same.
+When the new commit differs, the bypass ends, and the command says that nate must say it again.
+`add --replace`, `withdraw` and a new order also work on a claim that does not run. They refuse a claim that runs.
+The row records nate's exact words, the tab, the time and the session.
+Merge first respects the holds and tests before the push.
+Each queued test step of a Merge first change goes to place 1 of the build line.
+The queue saves nate's words from the order with that move.
+Bypass ignores the holds and starts the full tests after the push.
+A change of documents only runs no merge tests, also with an order.
+The merge unit runs the command in the order notice, even during a group run.
+`take-bypass` takes a fix for main before a bypass.
+`take-merge-first` takes a Merge first row only when neither has priority.
+The command stops the verified detached run of the same merge unit before it gives the single checkpoint arguments.
+A bypass also stops the verified run of a Merge first change for the same destination branch.
+The Merge first change then goes back to the line with its order. Its owners get one notice, and it runs after the bypass.
+A Merge first run checks for a ready bypass immediately before its push. It then saves the start of the push in its run record.
+A run that pushes does not stop. The bypass waits, and the command prints the reason.
+A fix for main without an order stops no run. It waits for the end of the Merge first run, and the command prints the reason.
+A push delays the order. The group returns the selected member and retains the other members.
+The next `recover-group` continues the group on the current main after success or failure.
+The queue saves each claim by ID before it removes the row.
+Repeat the same claim command to recover the arguments after an interruption.
 Each merge unit recovers only claims for productions it serves or productions without a merge unit.
 A pending claim for another unit does not block a new claim.
-Bump recovery checks running commits only for the same destination.
-One worker holds the production's bump execution lock from input validation through completion.
-Workers also share `bump-execution.lock` during claims and execution.
+Claim recovery checks running commits only for the same destination.
+One worker holds the production's urgent execution lock from input validation through completion.
+Workers also share a compatibility lock during claims and execution.
 An older worker holds this lock exclusively, which prevents duplicate execution.
 A refusal releases that worker's claim and returns the same request ID without approval.
 A held stop for the row's own input, such as an item mismatch at the merge, is a refusal while the commit is not on origin.
-A machine fault, or a stop after the push, keeps the claim for a retry.
-A failed run whose merge is on its destination branch completes the claim, so `take-bump` takes the next bump.
+When the change itself is the cause of a stop before the push, the queue returns the row without the order.
+Such causes are its own red tests, its own input, and a conflict or a validation failure that names one of its files.
+The unit, its showrunner and the producer of the item then each get one notice with the reason.
+Each other stop before the push keeps the claim and its order for a retry.
+Examples are a machine fault, a stop signal, no place for the tests, and a test that is red on main without the change.
+A ready order or open order claim stops groups of the same merge unit and destination branch.
+The group checks the line under its lock before publication. A held Merge first order lets the group continue.
+A failed run whose merge is on its destination branch completes the claim, so the unit can take the next order.
 The next promotion carries that merge to main.
-The queue refuses approval or migration for a checkpoint with a live bump claim.
-A group skips checkpoints with live bump claims, explicit bumps, and fixes for open `merge blocking` items.
-Only `take-bump` takes these fixes.
-A merge unit uses `claim-group` and `take-bump` only for productions it serves or productions without a merge unit.
+The queue refuses approval or migration for a checkpoint with a live urgent claim.
+A group skips checkpoints with live urgent claims, ordered rows, and fixes for open `merge blocking` items.
+Only `take-bypass` takes these fixes.
+A merge unit uses `claim-group`, `take-merge-first` and `take-bypass` only for productions it serves or productions without a merge unit.
 The same rule applies to recovery. Other callers can claim any production.
 An absent staff record permits all productions. A failed staff read stops the claim and reports the error once.
 If a production lookup fails, the merge unit skips that production and reports the error once per command.
@@ -1450,6 +1481,18 @@ The queue saves final failure receipts before it closes a held group.
 The group keeps its record if the line lacks the original request for a pending or held checkpoint.
 The queue removes merged and returned requests by the member's saved request ID.
 The queue keeps rows when the old group record lacks their request IDs.
+A change that a group returns for a red test or a conflict keeps its place one time (List 408).
+The kept place is a row with no commit. It holds back no other row, and it has no time limit.
+The next `add` of the same unit and List item takes the place with no option. The label can be different.
+After `replace_after_fail.max_times` returns in sequence, the next row goes to the end of the line.
+Only nate's words move a row. An agent has no option to put a row in front.
+`land_queue.py move <label> --place <n> --words "<words>" --tab "<tab>" --at "<time>"` puts a free row at that place of `list`.
+Without `--place` the row goes to place 1. A place past the end puts it last. A kept place has no number.
+The row saves the words, the tab, the time, the session and both place numbers. `list` shows all but the session.
+A move does not change the holds, and it does not stop a group. A new commit in the place keeps the move.
+Three rows take a place with no words: a fix for an open `merge blocking` item goes to the front, a free row with a new commit keeps its place, and the next change takes its kept place.
+`withdraw` ends a kept place. A return that `return-member` asked for keeps no place.
+A fix for an open blocking item still goes to the front. Its kept place ends.
 Withdraw, replacement, migration, and cleanup save the disposition of each row before they change the line.
 Builds reads a preview of the group claims and queue.
 `resume-group` schedules the same group for rows that reach a search limit.
@@ -1459,7 +1502,7 @@ The units board reads the line to show `<Nth> in line` for a waiting checkpoint.
 
 `merge_checkpoint.py --production <name> --batch <file>` lands a group of checkpoints.
 Each nonempty line contains the arguments for one checkpoint.
-Batch lines refuse `--bump`, `--from-child` and `--checkpoint`.
+Batch lines refuse `--tests-after-merge`, `--from-child` and `--checkpoint`.
 A batch can contain one checkpoint.
 
 A merge uses the phase item first, then the commit trailers and subjects.
@@ -1587,7 +1630,7 @@ The runner reuses the saved gate result unless the base or gate policy changed.
 It retains the merge lock across this reload.
 A resumed publication checks origin before it retries a push.
 An accepted push resumes at promotion or completion.
-After successful promotion, the queue sends one urgent notice to each owner showrunner for a group part or a claimed bump.
+After successful promotion, the queue sends one urgent notice to each owner showrunner for a group part or an urgent merge.
 The notice says `On main at <tip>.` and lists each unit, phase, row label, and merge hash.
 Without a configured promotion, the notice says `Published to <branch> at <tip>.`
 A failed or held promotion sends no notice.
@@ -1672,12 +1715,12 @@ The merge group rules require a Bug for every intermittent failure, even when th
 Keep the test in the gate.
 A failure that does not reproduce by itself leaves other merges eligible.
 A test that fails on main holds every pending row in the group.
-Release a held row only after every blocking item closes, or after a green bump gate of the red fix for that item.
+Release a held row only after every blocking item closes, or after a green after-merge gate of the red fix for that item.
 A fix for an open blocking item goes ahead of ordinary rows, after fixes already in the line.
-`take-bump` takes such a red fix first, ahead of bump rows, as a bump. The row needs no `--bump` and no stop order (nate, Dec 11).
-`land_queue.py list` shows it as `red fix: next for take-bump`.
-`take-bump` saves the List item of a red fix under its destination and commit in `red-fix-gates.json`.
-The bump gate records the merge destination separately from the staff parent.
+`take-bypass` takes a red fix before orders. It stops no group and runs tests after the push.
+`land_queue.py list` shows it as `red fix: next for take-bypass`.
+`take-bypass` saves the List item of a red fix under its destination and commit in `red-fix-gates.json`.
+The after-merge gate records the merge destination separately from the staff parent.
 A green gate uses the destination and commit to remove the matching item from the holds of every row.
 For older gate records without a destination, the gate uses the staff parent's name.
 The gate also reads older entries that use only the commit as the key.

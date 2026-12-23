@@ -2826,7 +2826,7 @@ def reason_phrase(reason: WaitingStepReason, waiting: Sequence[WaitingStep]) -> 
         case MemoryPressure(attempt=RetryAfterMemoryStop()):
             return "retry after a memory stop: pressure not calm"
         case MemoryPressure():
-            return "memory pressure"
+            return "memory pressure on natedev"
         case PressureUnavailable():
             return reason.reason
         case StartSpacingWait():

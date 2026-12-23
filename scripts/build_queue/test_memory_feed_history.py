@@ -82,7 +82,7 @@ from scripts.lint import memory_admit as gate
 from scripts.lint.memory_test_support import admission_policy_fixture, write_config_fixture
 from scripts.build_queue.memory_feed_test_support import (
     AWS_COST_TIME, FIXTURE_MACHINE, FeedStopped, MemoryFeedFixture, UNIT_LABELS_FOR, captured_reading,
-    fixture_published_view, icons_as_names, leftover_step, queued_reading, report_fixture, reservation_reading,
+    fixture_published_view, gate_candidates, icons_as_names, leftover_step, queued_reading, report_fixture, reservation_reading,
     setUpModule as setUpModule, with_wait_reason,
 )
 
@@ -1973,19 +1973,57 @@ class MemoryFeedTests(MemoryFeedFixture):
             self.assertEqual(row.get("candidate_reasons"), f"natedev: {admission_records.run_limit_text(named)} · mac: busy")
 
     def test_verify_wait_row_names_the_local_pressure_and_busy_mac(self) -> None:
-        page = self.mac_wait_during_local_pressure_page()
-        expected = "natedev: memory pressure · mac: busy"
-        payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
-        row, = cast(list[dict[str, object]], payload["waiters"])
-        order_note = "Newest eligible copy starts first"
-        row["order_note"] = order_note
-        tips, table = self.render_assignment_table(payload)
-        # nate, 12-16 (L2918): the row shows each machine as its icon, not its name in words.
-        shown = "[natedev] memory pressure · [mac] busy"
-        self.assertIn(f'<span class="wait-note" data-candidate-reasons="">{shown}</span>', icons_as_names(table))
-        self.assertEqual(icons_as_names(table).count(shown), 1)
-        self.assertIn(f'<span class="wait-note">{order_note}</span>', table)
-        self.assertEqual(sum(expected in line for line in tips["waiters"][0]), 1)
+        for token_first in (False, True):
+            with self.subTest(token_first=token_first):
+                page = self.mac_wait_during_local_pressure_page(token_first=token_first)
+                place = 2 if token_first else 1
+                self.assertEqual(len(page["waiters"]), place)
+                if token_first:
+                    self.assertEqual(page["waiters"][0].get("why"), "Cargo token")
+                self.assertIn(memory_feed.MachineWait(machine="natedev", place=place, reason="memory pressure"),
+                              page["waiters"][-1]["machine_waits"])
+                payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                row = cast(list[dict[str, object]], payload["waiters"])[-1]
+                order_note = "Newest eligible copy starts first"
+                row["order_note"] = order_note
+                tips, table = self.render_assignment_table(payload)
+                shown = icons_as_names(table)
+                self.assertIn('<span class="wait-note" data-inline-wait-reason="">[natedev] memory pressure</span>', shown)
+                self.assertEqual(shown.count("memory pressure"), 1)
+                self.assertIn('<span class="wait-note" data-candidate-reasons="">[mac] busy</span>', shown)
+                self.assertEqual(shown.count("[mac] busy"), 1)
+                self.assertIn(f'<span class="wait-note">{order_note}</span>', table)
+                tip = "\n".join(tips["waiters"][-1])
+                self.assertIn("natedev: memory pressure · mac: busy", tip)
+                self.assertEqual(tip.count("memory pressure"), 1)
+                self.assertEqual(tip.count("mac: busy"), 1)
+
+        host, guest, scaler = gate_candidates(placement.AllowedHost())
+        local = replace(host, eligibility=placement.TemporaryExclusion("memory pressure on natedev"))
+        mac = replace(guest, destination=replace(guest.destination, target="mac", host="mac"),
+                      eligibility=placement.TemporaryExclusion("busy"))
+        local_only = placement.GateTargets(("natedev",), (("mac-linux", "off"), ("aws", "off")))
+        for candidates, selection in (((local, mac, guest, scaler), None), ((local,), local_only)):
+            page = self.placement_wait_page("/fixture/claude_commands", candidates, selection=selection,
+                                            reason=admission_records.MemoryPressure(30.0))
+            self.assertIn(memory_feed.MachineWait(machine="natedev", place=1, reason="memory pressure"),
+                          page["waiters"][0]["machine_waits"])
+            for unavailable in (False, True):
+                with self.subTest(selection=selection, unavailable=unavailable):
+                    payload = cast(dict[str, object], json.loads(memory_feed.page_json(page)))
+                    row, = cast(list[dict[str, object]], payload["waiters"])
+                    if unavailable:
+                        row["head_room"] = {"unavailable": True}
+                    tips, table = self.render_assignment_table(payload)
+                    tip = "\n".join(tips["waiters"][0])
+                    self.assertIn("Waits for", tip)
+                    self.assertEqual(tip.count("natedev: memory pressure"), 1)
+                    self.assertEqual(icons_as_names(table).count("[natedev] memory pressure"), 1)
+                    if selection is None:
+                        self.assertEqual(tip.count("mac: busy"), 1)
+                        self.assertNotIn("Because", tip)
+                    else:
+                        self.assertIn("mac-linux: the target is off · aws: the target is off", tip)
 
     def test_placed_mac_build_shows_the_verify_call_without_process_evidence(self) -> None:
         page = self.mac_verify_call_page()
@@ -3066,10 +3104,10 @@ class MemoryFeedTests(MemoryFeedFixture):
         self.assertEqual([
             state(group, view, running=True, line=line({}, {}, 0)),
             state(held, view, running=False, line=line(stops, {}, 0)),
-            state(group, view, running=False, line=line(stops, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line(stops, {group.group_id: "Merge first of linus x"}, 63)),
             state(group, view, running=False, line=line({group.group_id: {**result, "detail": "copy refused"}}, {}, 0)),
             state(group, view, running=False, line=line({group.group_id: {**result, "step": "run"}}, {}, 0)),
-            state(group, view, running=False, line=line({}, {group.pinned.production: "linus x"}, 63)),
+            state(group, view, running=False, line=line({}, {group.group_id: "Merge first of linus x"}, 63)),
             state(group, view, running=False, line=line({}, {"other": "other x"}, 63)),
             state(group, view, running=False, line=line({}, {}, 0))], [
             f"The merge unit prepares test run {group.run_count + 1}.",
@@ -3077,7 +3115,7 @@ class MemoryFeedTests(MemoryFeedFixture):
             "stopped, because the copy to the Mac failed at the last step",
             "stopped, because the copy to the live folders failed at the last step",
             "stopped, because the merge run failed in its run step",
-            "waits for the bump of linus x to merge first",
+            "waits for Merge first of linus x",
             "waits for the merge group of 63 changes to finish",
             "waits for its first test run"])
         words = memory_feed._merge_run_words  # pyright: ignore[reportPrivateUsage]

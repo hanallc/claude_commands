@@ -28,6 +28,11 @@ def map_path(owner: staff.StaffId) -> Path:
     return state_root() / f"{owner}{MAP_SUFFIX}"
 
 
+def moved(owner: staff.StaffId) -> bool:
+    """The first atomic map write selects the List as the work source."""
+    return map_path(owner).exists()
+
+
 class WorkSource(Enum):
     OLD = "the old queue file"
 

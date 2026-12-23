@@ -74,6 +74,14 @@ class MergeGroupRecordTests(unittest.TestCase):
         pinned = Pinned("integration", "destination", {"merge_tests": [["verify.sh", "test"]]}, _MAIN, _MAIN)
         return create(members, pinned)
 
+    def test_order_returns_a_held_descendant(self) -> None:
+        group = self._create(_A, _B).set_outcome(_B, bisect.Outcome.HELD_WITH_ANCESTOR)
+        group = group.begin_requested_return(_B, "", "Bypass of beta")
+        entry = dataclasses.replace(group.returns[-1], receipt=_B.commit)
+        group = group.update(returns=(entry,)).finish_input_return(entry, frozenset({"a"}))
+        self.assertEqual(group.members[1].outcome, bisect.Outcome.SENT_BACK)
+        self.assertEqual(group.pending_rows, frozenset({_A}))
+
     def test_a_new_group_of_the_same_first_row_in_the_same_second_gets_its_own_id(self) -> None:
         stamp = datetime(2026, 12, 10, 15, 8, 17, tzinfo=timezone.utc)
         with patch.object(merge_group_record, "datetime", Mock(wraps=datetime, now=Mock(return_value=stamp))):

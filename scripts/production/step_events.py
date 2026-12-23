@@ -6,7 +6,7 @@ from datetime import datetime
 
 from scripts.production.list_records import (
     AgentQuestionAnswer, AgentQuestionAnswered, FoundWork, FoundWorkAnswer, ItemChange, ItemState,
-    ItemType, ListItem, NoItemType, NoStep, StepStarted, WorkStep, item_type, shown_step,
+    ItemType, ListItem, NoItemType, NoStep, StepStarted, WorkStep, is_question_type, item_type, shown_step,
 )
 from scripts.production.list_workflows import Workflow, workflow
 
@@ -46,12 +46,17 @@ def first_step(kind: ItemType | NoItemType) -> WorkStep | NoStep:
             return NoStep.ABSENT
 
 
+def first_step_for_item(item: ListItem) -> WorkStep | NoStep:
+    """A keyless Question can also have a report that supplies a work type."""
+    return NoStep.ABSENT if is_question_type(item) else first_step(item_type(item))
+
+
 _CODE_STEPS = (WorkStep.WRITING, WorkStep.REVIEWING, WorkStep.TESTING, WorkStep.MERGING)
 _LATER_STEPS = (WorkStep.REVIEWING, WorkStep.TESTING, WorkStep.MERGING, WorkStep.PROVING, WorkStep.REPORTING)
 
 
 def return_step(item: ListItem, found: FoundWork) -> WorkStep | NoStep:
-    step = first_step(item_type(item))
+    step = first_step_for_item(item)
     if step is not WorkStep.TASK_WORKING:
         return step
     if workflow(found.item_type) is Workflow.CODE or any(
@@ -89,7 +94,7 @@ def transition(before: ListItem, after: ListItem, moment: datetime, source: str)
                 after = begin_again(after)
             return _start(after, target, moment, source)
     if count != before.working_count:
-        return _start(after, first_step(item_type(after)), moment, source)
+        return _start(after, first_step_for_item(after), moment, source)
     return after
 
 

@@ -69,7 +69,7 @@ from scripts.build_queue.admission_jobs import HAND_MADE, StepJob
 from scripts.lib.proc_text import read_proc_text
 from scripts.lib.build_steps import OTHER_COMMAND, command_job, live_process_arguments, read_step_names
 from scripts.message import sessions, unit_labels
-from scripts.production import merge_bisect, merge_group_record, staff
+from scripts.production import land_queue, merge_bisect, merge_group_record, staff
 from scripts.production.staff_test_support import duty_holder_fixture, fixture_runtime_id
 from scripts.review_links import item_links, staff_names
 from scripts.lint import memory_admit as gate
@@ -143,6 +143,32 @@ def outside_queue_fixture_groups(root: Path) -> dict[str, str]:
 
 
 class MemoryFeedTests(MemoryFeedFixture):
+    def test_merge_group_names_the_order_or_main_fix(self) -> None:
+        group = self.merge_group_fixture(queued=True)
+        row = land_queue.LineItem(label="alpha 2", batch="", commits=["d" * 40], added="now",
+                                  destination=group.pinned.production, branch=group.pinned.merge_branch)
+        with mock.patch.object(land_queue, "pending_urgents", return_value=[row]):
+            def reason() -> object:
+                return self.merge_group_json(self.feed_json(captured_reading())["waiters"])["now"]
+
+            self.assertEqual(reason(), "waits for the fix of main alpha 2")
+            for kind, title in ((land_queue.OrderKind.FIRST, "Merge first"), (land_queue.OrderKind.BYPASS, "Bypass")):
+                row["order"] = land_queue.UrgentOrder(kind=kind, words="now", tab="test", at="now", session="me")
+                self.assertEqual(reason(), f"waits for {title} of alpha 2")
+                row["destination"] = "other"
+                missing = land_queue.LineItem(label="gone", batch="", commits=[], added="now",
+                                             destination="missing", branch=group.pinned.merge_branch, order=row["order"])
+                with (mock.patch.object(land_queue, "pending_urgents", return_value=[missing, row]),
+                      mock.patch.object(staff, "snapshot"),
+                      mock.patch.object(land_queue, "merge_unit_of", side_effect=[OSError("missing document"), "unit", "unit"])):
+                    self.assertEqual(reason(), f"waits for {title} of alpha 2")
+                with mock.patch.object(staff, "snapshot"), mock.patch.object(land_queue, "merge_unit_of", return_value="shared"):
+                    self.assertEqual(reason(), f"waits for {title} of alpha 2")
+                    row["branch"] = "other-branch"
+                    self.assertNotIn(title, str(reason()))
+                row["branch"] = group.pinned.merge_branch
+                row["destination"] = group.pinned.production
+
     def test_move_notice_ends_with_its_waiting_run_after_restart(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)
@@ -1461,13 +1487,27 @@ document.getElementById("result").textContent =
 
     def test_gate_wait_row_gives_one_reason_for_each_refused_target(self) -> None:
         aws = placement.TemporaryExclusion("daily_limit")
-        for guest, because in ((placement.TemporaryExclusion("busy"),
-                                "mac-linux: the target is busy · aws: the daily spending limit has no room for this gate now"),
-                               (placement.AllowedHost(), "aws: the daily spending limit has no room for this gate now")):
-            with self.subTest(guest=guest):
-                candidates = tuple(replace(candidate, eligibility=aws) if candidate.destination.target == "hana-gpu"
-                                   else candidate for candidate in gate_candidates(guest))
-                row, = self.placement_wait_page("/fixture/claude_commands", candidates)["waiters"]
+        memory = admission_records.NeedsMemory()
+        pressure = admission_records.MemoryPressure(30.0)
+        pressure_wait = placement.TemporaryExclusion("memory pressure on natedev")
+        allowed = placement.AllowedHost()
+        busy = placement.TemporaryExclusion("busy")
+        spending = "aws: the daily spending limit has no room for this gate now"
+        for cause, local, guest, because in (
+            (memory, (allowed,), busy, f"mac-linux: the target is busy · {spending}"),
+            (memory, (allowed,), allowed, spending),
+            (memory, (placement.TemporaryExclusion("memory on natedev"),), busy,
+             f"mac-linux: the target is busy · {spending}"),
+            (pressure, (pressure_wait,), allowed, spending),
+            (pressure, (pressure_wait, placement.TemporaryExclusion("AWS is on")), allowed,
+             f"natedev: AWS is on · {spending}"),
+        ):
+            with self.subTest(cause=cause, local=local, guest=guest):
+                host, mac, scaler = gate_candidates(guest)
+                hosts = tuple(replace(host, eligibility=state, destination=replace(host.destination, slot=slot))
+                              for slot, state in enumerate(local))
+                candidates = (*hosts, mac, replace(scaler, eligibility=aws))
+                row, = self.placement_wait_page("/fixture/claude_commands", candidates, reason=cause)["waiters"]
                 self.assertEqual(row.get("because"), because)
                 self.assertEqual(row.get("targets"), ["natedev", "mac-linux", "hana-gpu"])
 
@@ -4803,28 +4843,45 @@ class LocalMemoryWaitTextTest(unittest.TestCase):
     """List 2603: a waiting run names the machine and the memory it waits for, one time."""
 
     @staticmethod
-    def memory_waiter(reason: admission_records.WaitingStepReason) -> GatePlacementWaiter:
+    def memory_waiter(reason: admission_records.WaitingStepReason,
+                      local: placement.HostEligibility) -> GatePlacementWaiter:
         scope = RepositoryScope("hana")
         candidates = (
-            placement.CandidateEligibility(placement.PlacementDestination("local", "natedev", "natedev", scope),
-                                           placement.AllowedHost()),
+            placement.CandidateEligibility(placement.PlacementDestination("local", "natedev", "natedev", scope), local),
             placement.CandidateEligibility(placement.PlacementDestination("mac", "mac", "mac", scope),
                                            placement.TemporaryExclusion("busy")),
         )
         return GatePlacementWaiter(200, "fixture", "assembly", "nextest", "/fixture", 10, admission_records.GIB,
-                                   reason, placement_candidates=candidates)
+                                   reason, placement_candidates=candidates,
+                                   gate_targets=placement.GateTargets(("natedev", "mac"), ()))
 
     def test_the_row_reason_names_the_need_and_the_free_memory(self) -> None:
-        self.assertEqual(memory_feed.local_memory_wait_text(15.2, 9.5),
-                         "natedev: needs 15.2 GiB of memory; 9.5 GiB is free")
+        for cause, expected in (
+            (admission_records.NeedsMemory(), "natedev: needs 15.2 GiB of memory; 9.5 GiB is free"),
+            (admission_records.MemoryPressure(30.0), "natedev: memory pressure"),
+        ):
+            with self.subTest(cause=cause):
+                self.assertEqual(memory_feed.local_memory_wait_text(cause, 15.2, 9.5), expected)
 
     def test_the_machine_line_leaves_out_the_natedev_memory_wait(self) -> None:
-        self.assertEqual(memory_feed.waiting_candidate_reasons(self.memory_waiter(admission_records.NeedsMemory())),
-                         "mac: busy")
+        for cause, phrase in (
+            (admission_records.NeedsMemory(), "memory on natedev"),
+            (admission_records.MemoryPressure(30.0), "memory pressure on natedev"),
+        ):
+            for local in (placement.AllowedHost(), placement.TemporaryExclusion(phrase)):
+                with self.subTest(cause=cause, local=local):
+                    self.assertEqual(memory_feed.waiting_candidate_reasons(self.memory_waiter(cause, local)), "mac: busy")
 
     def test_the_machine_line_keeps_natedev_for_another_wait(self) -> None:
-        self.assertEqual(memory_feed.waiting_candidate_reasons(self.memory_waiter(admission_records.MemoryPressure(30.0))),
-                         "natedev: memory pressure · mac: busy")
+        gpu = self.memory_waiter(admission_records.GpuSlotWait(1, 1), placement.AllowedHost())
+        self.assertEqual(memory_feed.waiting_candidate_reasons(gpu), "natedev: GPU slot · mac: busy")
+        waiter = self.memory_waiter(admission_records.MemoryPressure(30.0), placement.TemporaryExclusion("AWS is on"))
+        self.assertEqual(memory_feed.waiting_candidate_reasons(waiter), "natedev: AWS is on · mac: busy")
 
     def test_a_follower_says_the_head_waits_for_memory_on_natedev(self) -> None:
-        self.assertEqual(admission_records.reason_phrase(admission_records.NeedsMemory(), ()), "memory on natedev")
+        for cause, expected in (
+            (admission_records.NeedsMemory(), "memory on natedev"),
+            (admission_records.MemoryPressure(30.0), "memory pressure on natedev"),
+        ):
+            with self.subTest(cause=cause):
+                self.assertEqual(admission_records.reason_phrase(cause, ()), expected)

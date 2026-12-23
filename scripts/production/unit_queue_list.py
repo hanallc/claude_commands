@@ -43,19 +43,20 @@ class ListQueue:
         if any(_pending(row) and (row.words, row.after) == (words, after) for row in rows):
             return finished
         row_number = max((row.number for row in finished), default=0) + 1
-        if (named := self._named_item(words)) is not None:
+        if (named := named_item(self.route.keeper, words)) is not None:
             if after:
-                wait = self.after_work(after)
+                wait = after_work(self.owner, self.route.keeper, after)
                 _ = the_list.wait_after(self.route.keeper, f"L{named.number}", wait.items, wait.words, source=self.source)
             added = (*finished, QueueRow(row_number, words, after, named))
             unit_queue_map.save(self.owner.id, added)
             return added
         # Resolve the reference first. A failed reference in a pending row would stop every later command.
-        wait = self.after_work(after)
+        wait = after_work(self.owner, self.route.keeper, after)
         reserved = the_list.reserve_numbers(self.route.keeper, 1)[0]
         added = (*finished, QueueRow(row_number, words, after, MadeItem(reserved.number, pending=True)))
         unit_queue_map.save(self.owner.id, added)
-        self._make_item(added[-1], reserved.number, wait)
+        _ = make_item(self.owner, self.route, words, reserved.number, wait, ItemState.QUEUED,
+                      source=self.source, changes={})
         return self.finish_pending(added)
 
     def finish_pending(self, rows: tuple[QueueRow, ...]) -> tuple[QueueRow, ...]:
@@ -63,8 +64,10 @@ class ListQueue:
         for index, row in enumerate(rows):
             if not isinstance(row.item, MadeItem) or not row.item.pending:
                 continue
-            if not self._exists(row.item.number):
-                self._make_item(row, row.item.number, self.after_work(row.after))
+            if not _exists(self.route.keeper, row.item.number):
+                wait = after_work(self.owner, self.route.keeper, row.after)
+                _ = make_item(self.owner, self.route, row.words, row.item.number, wait, ItemState.QUEUED,
+                              source=self.source, changes={})
             self._place(f"L{row.item.number}")
             rows = (*rows[:index], replace(row, item=replace(row.item, pending=False)), *rows[index + 1:])
             unit_queue_map.save(self.owner.id, rows)
@@ -107,32 +110,6 @@ class ListQueue:
         _ = the_list.end_queue_row(self.route.keeper, f"L{row.item.number}", unit_queue_map.row_key(self.owner.id, row), end,
                                    owner=self.owner.id, made=isinstance(row.item, MadeItem), source=self.source)
 
-    def _exists(self, number: int) -> bool:
-        return list_records.item_store(self.route.keeper).path(f"L{number}").exists()
-
-    def _named_item(self, words: str) -> NamedItem | None:
-        """Give the item that the entry starts with: "List 12", "item 12", "L12" or a phase ID such as l12-page."""
-        found = _ITEM_WORDS.match(words)
-        identity = f"L{found[1]}" if found else item_refs.phase_item(words)
-        number = int(identity[1:]) if identity else 0
-        return NamedItem(number) if number and self._exists(number) else None
-
-    def _make_item(self, row: QueueRow, number: int, wait: AfterWork) -> None:
-        limit = conf.read_or_repository("the_list", missing_keys_from_repository=True).whole("max_chars.title")
-        title = row.words if len(row.words) <= limit else row.words[:limit - 1].rstrip() + "…"
-        kind = the_list.likely_type(title)
-        # Only nate can request a Proposal. The unit requests its own queue work.
-        changes: the_list.ItemChanges = {
-            "item_type": ItemType.ENHANCEMENT if kind is ItemType.PROPOSAL else kind,
-            "state": ItemState.QUEUED, "producer": self.route.producer, "unit": self.route.unit,
-            # The place of the item in the queue and this link hold it. A Blocked mark would start it with no owner.
-            "blocked_by": tuple(ItemDependency(before, the_list.AFTER_CONDITION) for before in wait.items)}
-        if title != row.words:
-            changes["description"] = row.words
-        changes.update(the_list.wait_for_words(wait.words))
-        _ = the_list.add(self.route.keeper, title, owner=self.owner.id, source=self.source, changes=changes,
-                         number=the_list.ReservedNumber(number), requested_by=self.owner.id, from_unit_queue=True)
-
     def _place(self, identity: str) -> None:
         """Put the item after the other Queued items of the owner, when it has no place."""
         with queue_order.locked(self.owner.id):
@@ -141,29 +118,60 @@ class ListQueue:
             if identity not in order and item.state is ItemState.QUEUED and item.owner == self.owner.id:
                 queue_order.write(self.owner.id, queue_order.placed(order, identity, top=False))
 
-    def after_work(self, reference: str) -> AfterWork:
-        """Return open items or words for work without an item. Work on main and finished items cause no wait."""
-        if not reference:
+
+def make_item(owner: staff.StaffRow, route: the_list.ReportRoute, words: str, number: int, wait: AfterWork,
+              state: ItemState, *, source: str, changes: the_list.ItemChanges) -> list_records.ListItem:
+    limit = conf.read_or_repository("the_list", missing_keys_from_repository=True).whole("max_chars.title")
+    title = words if len(words) <= limit else words[:limit - 1].rstrip() + "…"
+    kind = the_list.likely_type(title)
+    # A unit requests its own work. The work read omits Questions.
+    fields: the_list.ItemChanges = {
+        "item_type": ItemType.ENHANCEMENT if kind in (ItemType.PROPOSAL, ItemType.QUESTION) else kind,
+        "state": state, "producer": route.producer, "unit": route.unit,
+        "blocked_by": tuple(ItemDependency(before, the_list.AFTER_CONDITION) for before in wait.items)}
+    if title != words:
+        fields["description"] = words
+    fields.update(changes)
+    fields.update(the_list.wait_for_words(wait.words, marks=fields.get("marks", frozenset())))
+    return the_list.add(route.keeper, title, owner=owner.id, source=source, changes=fields,
+                        number=the_list.ReservedNumber(number), requested_by=owner.id, from_unit_queue=True)
+
+
+def _exists(keeper: staff.StaffId, number: int) -> bool:
+    return list_records.item_store(keeper).path(f"L{number}").exists()
+
+
+def named_item(keeper: staff.StaffId, words: str) -> NamedItem | None:
+    """Give the item that the entry starts with: "List 12", "item 12", "L12" or a phase ID such as l12-page."""
+    found = _ITEM_WORDS.match(words)
+    identity = f"L{found[1]}" if found else item_refs.phase_item(words)
+    number = int(identity[1:]) if identity else 0
+    return NamedItem(number) if number and _exists(keeper, number) else None
+
+
+def after_work(owner: staff.StaffRow, keeper: staff.StaffId, reference: str) -> AfterWork:
+    """Return open items or words for work without an item. Work on main and finished items cause no wait."""
+    if not reference:
+        return AfterWork()
+    if item_refs.LIST_ITEM.fullmatch(reference.upper()):
+        identities = frozenset({reference.upper()})
+    else:
+        repo = owner.worktree.path if isinstance(owner.worktree, staff.PresentWorktree) else None
+        members = staff.local_snapshot()
+        found = (waits_on.state(reference, repo=repo, snapshot=members, read_run=plan_history.read_run_events)
+                 if repo is not None else waits_on.NotFound())
+        if isinstance(found, waits_on.OnMain):
             return AfterWork()
-        if item_refs.LIST_ITEM.fullmatch(reference.upper()):
-            identities = frozenset({reference.upper()})
+        if repo is not None and isinstance(found, waits_on.NotOnMain):
+            message = waits_on.git(repo, "show", "-s", "--format=%B", found.commit).stdout
+            identities = item_refs.named_work_items((message,), message.splitlines()[:1])
         else:
-            repo = self.owner.worktree.path if isinstance(self.owner.worktree, staff.PresentWorktree) else None
-            members = staff.local_snapshot()
-            found = (waits_on.state(reference, repo=repo, snapshot=members, read_run=plan_history.read_run_events)
-                     if repo is not None else waits_on.NotFound())
-            if isinstance(found, waits_on.OnMain):
-                return AfterWork()
-            if repo is not None and isinstance(found, waits_on.NotOnMain):
-                message = waits_on.git(repo, "show", "-s", "--format=%B", found.commit).stdout
-                identities = item_refs.named_work_items((message,), message.splitlines()[:1])
-            else:
-                identities = _phase_items(reference, members)
-        items = [list_records.load(self.route.keeper, identity) for identity in identities
-                 if self._exists(int(identity[1:]))]
-        if not items:
-            return AfterWork(words=f"After {reference}")
-        return AfterWork(tuple(sorted(item.number for item in items if not the_list.before_done(item))))
+            identities = _phase_items(reference, members)
+    items = [list_records.load(keeper, identity) for identity in identities
+             if _exists(keeper, int(identity[1:]))]
+    if not items:
+        return AfterWork(words=f"After {reference}")
+    return AfterWork(tuple(sorted(item.number for item in items if not the_list.before_done(item))))
 
 
 def _pending(row: QueueRow) -> bool:

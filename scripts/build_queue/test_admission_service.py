@@ -10818,7 +10818,7 @@ class RoomAndSlotTests(unittest.TestCase):
 
     def test_a_held_head_keeps_one_cause_in_the_wait_line_view_and_client(self) -> None:
         for hold, client_reason in (
-            ("pressure", "memory pressure"),
+            ("pressure", "memory pressure on natedev"),
             ("spacing", "another step just started; the queue waits a few seconds between starts"),
             ("memory", "memory on natedev"),
             ("expired", "estimate expired"),
@@ -13951,7 +13951,7 @@ class ServiceTests(unittest.TestCase):
                             self.assertIn("this build is the queue head", output.getvalue())
                         else:
                             self.assertEqual(waits[-1].snapshot.head_need, 0)
-                            self.assertIn("reason: behind ordinary: nextest, which waits for memory pressure",
+                            self.assertIn("reason: behind ordinary: nextest, which waits for memory pressure on natedev",
                                           output.getvalue().split("; "))
                             self.assertNotIn("this build is the queue head", output.getvalue())
                 fixture.free((20 if owner_name == "continuation" else 60) * GIB)

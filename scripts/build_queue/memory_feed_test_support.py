@@ -77,6 +77,7 @@ FIXTURE_GUEST_START_LIMIT = execution_transport.MAC_LINUX_TRANSFER_ALLOWANCE_SEC
 
 
 FIXTURE_GUEST_CPU_NOT_REPORTED = CpuNotReported()
+DEFAULT_GATE_WAIT = admission_records.NeedsMemory()
 
 
 UNIT_LABELS_FOR = unit_labels.unit_labels_for
@@ -331,11 +332,12 @@ class MemoryFeedFixture(unittest.TestCase):
 
     def placement_wait_page(self, folder: str,
                             candidates: tuple[placement.CandidateEligibility, ...], *,
+                            reason: admission_records.WaitingStepReason = DEFAULT_GATE_WAIT,
                             selection: placement.GateTargets | None = None,
                             remote: tuple[str, ...] = ()) -> memory_feed.MemoryPage:
         base = captured_reading()
         waiter = GatePlacementWaiter(8100, "gate-session", "fixture gate", "gate", folder,
-            base.explanation.now - 30, admission_records.GIB, admission_records.NeedsMemory(),
+            base.explanation.now - 30, admission_records.GIB, reason,
             job=StepJob("gate"), placement_candidates=candidates, gate_targets=selection, placement_targets=remote)
         with mock.patch.object(queue_snapshot, "read_view_snapshot", return_value=fixture_published_view(replace(base, view=replace(base.view, waiting=(waiter,))))):
             return memory_feed.reading()
@@ -1127,11 +1129,17 @@ process.stdout.write(JSON.stringify({
               mock.patch.object(build_targets, "step_policy", return_value=policy)):
             return memory_feed.reading()
 
-    def mac_wait_during_local_pressure_page(self) -> memory_feed.MemoryPage:
+    def mac_wait_during_local_pressure_page(self, *, token_first: bool = False) -> memory_feed.MemoryPage:
         from scripts.build_queue.placement_test_support import PlacementFixture, local_candidate, placement_request, publish_candidate
         from scripts.mac_test import eligibility
 
         with PlacementFixture() as fixture:
+            if token_first:
+                first = fixture.request(since=fixture.clock.now() - 5)
+                grant = only_admitted(fixture.server.handle_request(first))
+                fixture.allow_next_start()
+                _ = fixture.server.handle_request(wire.TokenWaitRequest("token-wait", grant.reservation))
+                _ = fixture.server.handle_request(replace(first, episode="token-wait-reconnect"))
             fixture.hold_starts()
             step = placement_request(fixture)
             _ = publish_candidate(fixture, step, placement.TemporaryExclusion("busy"))

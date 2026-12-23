@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import tempfile
+import time
 import unittest
 from dataclasses import replace
+from types import FrameType
 from unittest.mock import patch
 
 from scripts.lib import conf
@@ -14,6 +17,22 @@ from scripts.production.list_records import ItemChange, ItemMark, ItemState, Ite
 from scripts.production.test_step_events import FIRST, WORKING, WRITING
 from scripts.production.test_workflow import repository_text, with_words
 from scripts.production.workflow_scan import Finding, FindingKind, findings, scan
+
+
+def wrapped_timeout() -> list_records.ListError:
+    error = list_records.ListError("The record store wraps a file error.")
+    error.__context__ = TimeoutError("caller")
+    return error
+
+
+def caller_alarm(signum: int, frame: FrameType | None) -> None:
+    del signum, frame
+    raise TimeoutError("caller")
+
+
+def slow_load(keeper: str, identity: str) -> None:
+    del keeper, identity
+    time.sleep(5)
 
 
 class WorkflowScanTests(unittest.TestCase):
@@ -95,6 +114,19 @@ class WorkflowScanTests(unittest.TestCase):
         paths.insert(1, store.path("L99999"))
         with patch("scripts.production.workflow_scan.source_paths", return_value=paths):
             self.assertEqual(scan(keeper), expected)
+        for fault in (TimeoutError("caller"), wrapped_timeout()):
+            with patch.object(list_records, "load", side_effect=fault), self.assertRaisesRegex(TimeoutError, "caller"):
+                _ = scan(keeper)
+        alarm = signal.signal(signal.SIGALRM, caller_alarm)
+        try:
+            _ = signal.setitimer(signal.ITIMER_REAL, 0.2)
+            with (patch.object(list_records, "load", side_effect=slow_load),
+                  self.assertRaisesRegex(TimeoutError, "caller")):
+                _ = scan(keeper)
+            self.assertIs(signal.getsignal(signal.SIGALRM), caller_alarm)
+        finally:
+            _ = signal.setitimer(signal.ITIMER_REAL, 0)
+            _ = signal.signal(signal.SIGALRM, alarm)
         with patch.object(list_records, "load", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 _ = scan(keeper)

@@ -298,7 +298,8 @@ class ScalerReader(Protocol):
              pin: GatePin = NO_PIN) -> ScalerEligibility: ...
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
-                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]: ...
+                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                 run: placement.SpendingRun = placement.SpendingRun.GATE) -> Future[ScalerEligibility]: ...
 
     def close(self) -> None: ...
 
@@ -315,7 +316,8 @@ class InProcessScalerReader:
         return answer
 
     def spending(self, bindings: tuple[gate_dispatch.GateDispatchBinding, ...], now: int, wake: Callable[[], None],
-                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT) -> Future[ScalerEligibility]:
+                 daily_limit: DailyLimitScope = COUNTED_IN_DAILY_LIMIT,
+                 run: placement.SpendingRun = placement.SpendingRun.GATE) -> Future[ScalerEligibility]:
         """Give the answer at once, so the pass that asks uses it and no wake is necessary."""
         from scripts.build_queue.scaler_reading import aws_gate_spending, start_limit_notice_delivery
 
@@ -323,7 +325,7 @@ class InProcessScalerReader:
 
         answer: Future[ScalerEligibility] = Future()
         started = time.monotonic()
-        eligibility = aws_gate_spending(bindings, now, daily_limit=daily_limit)
+        eligibility = aws_gate_spending(bindings, now, daily_limit=daily_limit, run=run)
         start_limit_notice_delivery(eligibility, now + (time.monotonic() - started))
         answer.set_result(eligibility)
         return answer
@@ -3470,9 +3472,9 @@ class AdmissionServer:
         self.host_observations: dict[placement.HostEvidenceKey, placement.HostEvidence] = {}
         self.scaler_readings: dict[tuple[str, SuiteMode, type[DailyLimitScope], GatePin], ScalerReading] = {}
         self.scaler_reader: ScalerReader = scaler_reader if scaler_reader is not None else InProcessScalerReader()
-        # The newest finished AWS spending check, and the check that runs, for each daily limit scope.
-        self.aws_spending: dict[type[DailyLimitScope], SpendingAnswer] = {}
-        self.aws_spending_check: dict[type[DailyLimitScope], SpendingAnswer] = {}
+        # The newest finished AWS spending check, and the check that runs, for each daily limit scope and kind of run.
+        self.aws_spending: dict[tuple[type[DailyLimitScope], placement.SpendingRun], SpendingAnswer] = {}
+        self.aws_spending_check: dict[tuple[type[DailyLimitScope], placement.SpendingRun], SpendingAnswer] = {}
         self.host_requests: dict[placement.HostEvidenceKey, wire.PlacementRequest] = {}
         self.placement_host_keys: dict[tuple[str, placement.PlacementDestination], placement.HostEvidenceKey] = {}
         self.settlement_host_keys: dict[str, placement.HostEvidenceKey] = {}
@@ -5042,7 +5044,8 @@ class AdmissionServer:
         if identity.gate_targets is not None:
             row["gate_targets"] = identity.gate_targets
         if isinstance(identity.run_kind, placement.MergeTestRun):
-            row["run_kind"] = identity.run_kind
+            # The request keeps the Merge first order. The row needs only its group.
+            row["run_kind"] = placement.MERGE_TEST_RUN
         if isinstance(request, ServiceEstimatedAdmission):
             row["ci_runner"] = request.runner
             if isinstance(request.job_start, records.JobStart):
@@ -6486,6 +6489,23 @@ class AdmissionServer:
         self.places[key] = place
         if isinstance(place.lost_launch_at, float):
             self.lost_move_ids.add(place.move_id)
+        kind = request.identity.run_kind
+        if (isinstance(kind, placement.MergeTestRun) and isinstance(kind.first, placement.MergeFirst)
+                and (previous is None or previous.episode != request.episode)):
+            self._record_first_place(place.move_id, row, kind.first)
+
+    def _record_first_place(self, step_key: str, row: records.Waiter, order: placement.MergeFirst) -> None:
+        """Record one approved move to place 1 for a new step of a Merge first run. The next pass applies it (List 408)."""
+        action = approved_moves.PersonAction(
+            uuid.uuid4().hex, approved_moves.MoveRun(step_key, 0, approved_moves.WordsApproval(), 1),
+            row.get("unit", ""), order.session, "", self.clock.now(), order.words)
+        try:
+            approved_moves.save_action(self.state_dir, action)
+        except OSError as error:
+            # The step keeps its usual place among the merge tests.
+            print(f"memory admission: cannot record the Merge first place: {error}", file=sys.stderr, flush=True)
+            return
+        self.pass_stale = True
 
     def _pin_lost_run(self, request: wire.PlacementRequest, consumed_at: float) -> None:
         """Insert the existing move ID in the head chain by its first lost authorization."""
@@ -8433,9 +8453,25 @@ done
         if saved is None:
             return placement.RetryAt(0)
         retry = saved.retry
+        report = saved.terminal_report
+        if (isinstance(report, placement.TerminalAttemptReport)
+                and isinstance(report.outcome, (placement.AttemptDeclined, placement.PrelaunchRefused))
+                and placement.spending_refusal(destination, report.outcome.reason)):
+            reason = report.outcome.reason
+            if isinstance(request.constraints.selection, placement.PinnedHost):
+                return placement.DoNotRetry(reason)
+            # A saved final refusal uses the original report time after a reload.
+            if isinstance(retry, placement.DoNotRetry) and retry.reason == reason:
+                kind = report.outcome.decline_kind if isinstance(report.outcome, placement.PrelaunchRefused) else "temporary"
+                retry = placement.retry_decision(destination, reason, report.received_at, self._decline_wait_seconds(), kind)
+            if isinstance(retry, placement.RetryAt):
+                if self.clock.now() < retry.deadline:
+                    return placement.TemporaryExclusion(reason)
+                spending = self._aws_gate_spending(COUNTED_IN_DAILY_LIMIT, run=placement.SpendingRun.HANA)
+                if not isinstance(spending, placement.AllowedHost):
+                    return spending or placement.TemporaryExclusion(reason)
         if destination.target == "cargo-aws":
             return retry
-        report = saved.terminal_report
         # A guest retry after settlement can reuse the current availability reading.
         if (isinstance(retry, placement.RetryAt)
                 and (destination.provider == "scaler" or guest)
@@ -8997,13 +9033,15 @@ done
         except OSError:
             store.note_error(f"mac grant record: {path}")
 
-    def _aws_gate_spending(self, daily_limit: DailyLimitScope
+    def _aws_gate_spending(self, daily_limit: DailyLimitScope, *,
+                           run: placement.SpendingRun = placement.SpendingRun.GATE
                            ) -> placement.AllowedHost | placement.TemporaryExclusion | None:
         """Give the spending answer for the current AWS grants, or None while the check for them runs.
 
         The check runs off the loop thread. An answer applies only to the grants that it read, so a new grant makes
         the next AWS gate wait for a new answer. A new check starts after each waiting pass.
         A run outside the daily limit gets the answer of its own scope.
+        A Hana step that a limit refused asks again after each decline wait, and all such steps share the answer.
         """
         try:
             bindings = tuple(sorted((self._aws_gate_binding(self.assignments[key].assignment)
@@ -9013,18 +9051,22 @@ done
         except (OSError, ValueError, KeyError, TypeError, ArithmeticError) as error:
             return placement.TemporaryExclusion(f"AWS spending evidence is unavailable. {error}")
         now = self.clock.now()
-        scope = type(daily_limit)
+        scope = type(daily_limit), run
         check = self.aws_spending_check.get(scope)
         if check is not None and check.eligibility.done():
             self.aws_spending[scope] = check
             del self.aws_spending_check[scope]
         answer = self.aws_spending.get(scope)
+        if (run is placement.SpendingRun.HANA and answer is not None
+                and now - answer.started_at < self._decline_wait_seconds()
+                and isinstance(refused := answer.eligibility.result(), placement.TemporaryExclusion)):
+            return refused
         if answer is not None and answer.bindings != bindings:
             answer = None
         if scope not in self.aws_spending_check and (
                 answer is None or now - answer.started_at >= self._waiting_pass_interval()):
             check = SpendingAnswer(bindings, now,
-                                   self.scaler_reader.spending(bindings, int(now), self._wake_loop, daily_limit))
+                                   self.scaler_reader.spending(bindings, int(now), self._wake_loop, daily_limit, run))
             if check.eligibility.done():
                 self.aws_spending[scope] = answer = check
             else:
@@ -9249,7 +9291,7 @@ done
                                   or _waits_for_mac_berth(candidate.eligibility.reason)))
                     and not waits_for_hana_gpu_region(candidate)
                     and isinstance(placement.retry_decision(candidate.destination, candidate.eligibility.reason, self.clock.now(),
-                                                            self._decline_wait_seconds()),
+                                                            self._decline_wait_seconds(), pinned_host=True),
                         placement.DoNotRetry) for candidate in selected):
                 reason = "; ".join(candidate.eligibility.reason for candidate in selected
                     if isinstance(candidate.eligibility, (placement.FixedExclusion, placement.TemporaryExclusion)))
@@ -10640,7 +10682,9 @@ done
         if assignment.destination.provider == "scaler" and request is not None:
             pin = (request.constraints.aws_only if request.identity.gate_targets is not None
                    else command_pin(request.constraints.command))
-        return placement.retry_decision(assignment.destination, reason, received_at, wait, kind, gate_pin=pin)
+        pinned_host = request is not None and isinstance(request.constraints.selection, placement.PinnedHost)
+        return placement.retry_decision(assignment.destination, reason, received_at, wait, kind, gate_pin=pin,
+                                        pinned_host=pinned_host)
 
     def _close_for_report(self, saved: records.SavedPlacementAssignment, report: placement.TerminalAttemptReport, *,
                           persist_change: bool = True) -> None:
@@ -10939,8 +10983,8 @@ done
                 retained = request.claim if isinstance(request.claim, placement.ProviderClaimReference) else saved.provider
                 refused = replace(saved, terminal_report=terminal, provider=retained,
                                   refusal_settings=request.refusal_settings)
-                retry = placement.retry_decision(assignment.destination, request.reason, terminal.received_at,
-                                                 self._decline_wait_seconds())
+                retry = self._retry_declined_placement(assignment, request.reason, terminal.received_at,
+                                                        self._decline_wait_seconds(), "temporary")
                 if assignment.destination.provider == "scaler":
                     refused = replace(refused, retry=retry)
                     self.assignments[key] = refused

@@ -1521,6 +1521,93 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         self.assertEqual(errors.getvalue(), "send.py: oldname is now newname; send to newname\n")
         self.assertEqual(self.relayed, [])
 
+    def renamed_rows(self, *names: str) -> staff.StaffSnapshot:
+        """Give each former name one staff row; the current names are newname0, newname1 and so on."""
+        self.staff_rows = {f"row-{index}": staff.StaffRow(
+            staff.StaffId(f"row-{index}"), "producer", f"newname{index}", staff.StaffRoot(),
+            current_session=staff.StaffId(f"session-{index}"), former_names=(name,)) for index, name in enumerate(names)}
+        return staff.snapshot()
+
+    def test_a_former_name_gives_the_new_name_without_a_roster(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
+        start = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
+        report = self.enterContext(mock.patch.object(failed_lookup, "report"))
+        membership = self.renamed_rows("oldname")
+        here = self.enterContext(mock.patch.object(roster, "roster"))
+        peer = self.enterContext(mock.patch.object(roster, "peer_roster"))
+        for once in ([], ["--key", "notice", "--once"]):
+            errors = io.StringIO()
+            with self.subTest(once=once), redirect_stderr(errors):
+                result = send.send(send.parse(["--to", "oldname", "--from", "session:test", "--text", "Report.", *once]))
+                self.assertEqual((result.outcome, result.detail.removeprefix(send.BEFORE_ACCEPTANCE)),
+                                 ("refused", "oldname is now newname0; send to newname0"))
+                self.assertIn("send.py: oldname is now newname0; send to newname0\n", errors.getvalue())
+            self.assertEqual(self.relayed, [])
+            self.assertFalse((self.root / "undelivered-messages").exists())
+            self.assertEqual(list((self.root / "queue").glob("*.jsonl")), [])
+        here.assert_not_called()
+        for problems in ([], ["cannot read the worker root"]):
+            with self.subTest(problems=problems), redirect_stderr(io.StringIO()):
+                with self.assertRaises(send.RecipientNameMissing) as missing:
+                    _ = send.resolve_recipient("oldname", send.LocalThenPeer(), roster.Roster([], problems), membership=membership)
+                self.assertEqual(missing.exception.reason, "oldname is now newname0; send to newname0")
+        peer.assert_not_called()
+        start.assert_not_called()
+        report.assert_not_called()
+
+    def test_a_live_session_here_wins_over_a_former_name(self) -> None:
+        _ = self.enterContext(mock.patch.object(staff, "require_duty_holder", return_value=self.staff_rows["id-1"]))
+        _ = self.enterContext(mock.patch.object(review_hold, "start_kept_delivery"))
+        self.session("unowned", "oldname")
+        _ = self.renamed_rows("oldname")
+        entry = roster.RosterEntry("machine", "claude", "freestanding", "", "running",
+            roster.Messageable("session:unowned"), "/work", roster.NoShowrunner(), roster.NoDirector(),
+            roster.NotAWorker(), session=roster.ClaudeSession("unowned"),
+            registry_name=roster.RegistryName("oldname"))
+        with mock.patch.object(roster, "roster", return_value=roster.Roster([entry], [])):
+            result = send.send(send.parse(["--to", "oldname", "--from", "session:test", "--text", "Report."]))
+        self.assertEqual(result.outcome, "sent", result.detail)
+        self.assertEqual([message.to for message in self.relayed], [f"uds:{self.root / 'unowned.sock'}"])
+
+    def test_other_missing_names_keep_their_result_when_the_peer_is_down(self) -> None:
+        membership = self.renamed_rows("twice", "twice", "oldname")
+        down = roster.Roster([], [roster.PeerNotReachedProblem("mac: not reached: fixture")])
+        for target in ("twice", "never-a-name"):
+            with (self.subTest(target=target), redirect_stderr(io.StringIO()) as errors,
+                  mock.patch.object(roster, "peer_roster", return_value=down)):
+                route = send.resolve_recipient(target, send.LocalThenPeer(), roster.Roster([], []), membership=membership)
+                self.assertEqual(route, send.RecipientLookupFailed(f"recipient lookup failed for {target!r}"))
+                with self.assertRaises(SystemExit) as stopped:
+                    _ = send.resolve_recipient(target, send.LocalThenPeer(), roster.Roster([], ["cannot read"]),
+                                               membership=membership)
+                self.assertNotIsInstance(stopped.exception, send.RecipientNameMissing)
+                self.assertNotIn("is now", errors.getvalue())
+        self.assertEqual(send.resolve_recipient("oldname", send.NamedMachine("mac"), roster.Roster([], []), membership=membership),
+                         send.RemoteDelivery("mac", "oldname"))
+
+    def test_a_kept_message_for_a_former_name_stays_for_a_retry(self) -> None:
+        membership = self.renamed_rows("oldname")
+        before = replace(membership, rows=(replace(membership.rows[0], name="oldname", former_names=()),))
+        down = roster.Roster([], [roster.PeerNotReachedProblem("mac: not reached: fixture")])
+        kept = send.Message("oldname", "session:test", "Report.", "Report.", "kept-key")
+        with self.assertRaises(ValueError):
+            send.enqueue(kept, "busy", send.now(), recipient=send.StableRecipient("oldname"), membership=membership)
+        # A save before the rename uses the staff ID, so the rename does not change its recipient.
+        send.enqueue(kept, "busy", send.now(), recipient=send.StableRecipient("staff:row-0"), kept_after_busy=True,
+                     membership=before)
+        queue = send.queue_path("staff:row-0")
+        entry, = send.read_queue(queue)
+        for label, peer in (("complete", roster.Roster([], [])), ("peer down", down)):
+            options = send.parse(["--to", "oldname", "--from", "session:test", "--text", "Report."])._replace(kept_entry=entry)
+            with (self.subTest(label=label), redirect_stderr(io.StringIO()),
+                  mock.patch.object(roster, "roster", return_value=roster.Roster([], [])),
+                  mock.patch.object(roster, "peer_roster", return_value=peer)):
+                result = send.send(options)
+            self.assertIsInstance(result, send.KeptLookupMiss)
+            self.assertEqual((result.outcome, result.detail), ("retry", "oldname is now newname0; send to newname0"))
+            self.assertEqual([row["text"] for row in send.read_queue(queue)], ["Report."])
+        self.assertEqual(self.relayed, [])
+
     def test_skip_closed_returns_exit_code_without_delivery_or_failure_notice(self) -> None:
         for status in ("closed", "stopped; pane w1:p1"):
             output = io.StringIO()
