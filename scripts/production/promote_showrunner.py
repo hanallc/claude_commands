@@ -531,9 +531,9 @@ def _main(args: argparse.Namespace, parent_source: add_showrunner.StaffParent, r
         if profile.settings.kind != family.lower():
             other = "Claude" if family == "Codex" else "Codex"
             refusal = f"A {family} unit cannot resume with a {other} showrunner profile."
-            if profile.key != "showrunner.model":
-                raise Refusal(f"{refusal} Run agents promote {unit_name} NEW_NAME.")
             member = f"{promotion.parent.name}/{promotion.unit}"
+            if profile.key != "showrunner.model":
+                raise Refusal(f"{refusal} Run agents promote {member} NEW_NAME.")
             current = models_registry.resolve_owned_profile(
                 models_registry.resolve_profile_owner("unit", member, record),
                 models_registry.LaunchModelConfiguration(*models_registry.preview_snapshot()),

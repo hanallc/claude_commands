@@ -633,7 +633,7 @@ class PromoteShowrunnerTests(unittest.TestCase):
     def test_agents_promotion_refuses_a_different_backend_before_stop(self) -> None:
         promotion = promote_showrunner.checked("demo", "child", self.child_doc, parent_name="parent")
         codex = promote_showrunner.BoundCodexDirector("demo", SESSION, PID, self.root / "workers")
-        leftover = "Run agents promote demo NEW_NAME."
+        leftover = "Run agents promote parent/demo NEW_NAME."
         for native, roles, reason in (
             (codex, {"showrunner.child": "claude:opus:high"},
              f"A Codex unit cannot resume with a Claude showrunner profile. {leftover}"),
@@ -952,6 +952,8 @@ class PromoteShowrunnerTests(unittest.TestCase):
                 code, _out, err = self.agents("promote", unit, "child", "--doc", str(self.child_doc))
                 self.assertEqual(code, 2)
                 self.assertIn(cause, err)
+        with self.assertRaisesRegex(Refusal, "^ghost has no staff row under parent$"):
+            _ = promote_showrunner.checked("ghost", "child", self.child_doc, parent_name="parent")
 
     def test_default_document_reads_valid_markdown_with_any_name(self) -> None:
         self.child_doc.unlink()

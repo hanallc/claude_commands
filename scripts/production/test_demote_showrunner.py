@@ -27,7 +27,7 @@ from scripts.lib.git_test_support import fixture_git_environment
 from scripts.lib.shell_test_support import fixture_zsh_environment
 from scripts.lint.memory_test_support import write_private_build_roots
 from scripts.production import add_unit, demote_showrunner as demote, production_lifecycle, promote_showrunner, session_staff, showrunners, staff, transfer_unit, unit_config, unit_effort, unit_lookup, update_registration
-from scripts.production.production_doc import Production, read_production
+from scripts.production.production_doc import Production, Refusal, read_production
 from scripts.production.production_names import MERGE_CHECKOUT_FIELD
 from scripts.production.staff_test_support import StaffTestCase, create_staff_launch_claude_account, fixture_member, fixture_session
 from scripts.agents import pane_record, remote, shutdown, stop_resume
@@ -125,7 +125,6 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.events = []
         _ = cast(object, self.enterContext(mock.patch.dict(os.environ, {"SHOWRUNNER_STATE_DIR": str(self.root / "state"),
             "NOTIFIER_STATE_DIR": str(self.root / "notifier"), **fixture_zsh_environment()})))
-        _ = self.enterContext(mock.patch.object(showrunners, "own_name", return_value=""))
         _ = self.enterContext(mock.patch.object(herdr, "reboot_lock_path", return_value=self.root / "reboot.lock"))
         _ = self.enterContext(mock.patch.object(update_registration, "local_machine", side_effect=lambda: remote.local_machine()))
         self.observed = self.enterContext(mock.patch.object(unit_lookup, "observed_session_labels", side_effect=self.session_labels))
@@ -508,6 +507,9 @@ class DemoteShowrunnerTests(StaffTestCase):
         self.assertEqual(code, 2)
         self.assertIn("has no parent showrunner", errors)
         self.assert_no_actions(before)
+        parent = read_production(self.parent.name, record=staff.snapshot())
+        with self.assertRaisesRegex(Refusal, f"^{self.child.name} is not attached to {self.parent.name}$"):
+            _ = demote.checked(parent, self.child.name, self.plan, staff.snapshot(), unit_config.NoAppPort())
 
     def test_refuses_a_dirty_child_worktree(self) -> None:
         write_text_atomic(self.child_tree / "dirty.md", "unfinished\n")
