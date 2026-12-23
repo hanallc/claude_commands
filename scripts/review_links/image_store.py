@@ -724,6 +724,7 @@ class AnswerInspection:
 class AnswerRetryScan:
     saved_ids: frozenset[str]
     retry_keys: dict[str, tuple[str, ...]]
+    complete: bool
 
 
 @lru_cache(maxsize=2048)
@@ -743,11 +744,13 @@ class AnswerMaintenance:
         for identity in self.inspected.keys() - identities:
             del self.inspected[identity]
         retry_keys: dict[str, tuple[str, ...]] = {}
+        complete = True
         for identity in sorted(identities):
             if stopping():
+                complete = False
                 break
             try:
-                self._inspect(directory, identity)
+                complete = self._inspect(directory, identity) and complete
                 inspection = self.inspected[identity]
                 if isinstance(inspection.retry_keys, tuple):
                     retry_keys[identity] = inspection.retry_keys
@@ -755,9 +758,11 @@ class AnswerMaintenance:
                 continue
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links Mockups answer for {identity}: {error}", file=sys.stderr)
-        return AnswerRetryScan(identities, retry_keys)
+                complete = False
+        return AnswerRetryScan(identities, retry_keys, complete)
 
-    def _inspect(self, directory: Path, identity: str) -> None:
+    def _inspect(self, directory: Path, identity: str) -> bool:
+        """Return False when the page files still need a repair."""
         source = _answers_path(directory, identity)
         revision = _answer_file_revision(source)
         previous = self.inspected.get(identity)
@@ -765,12 +770,12 @@ class AnswerMaintenance:
             del self.inspected[identity]
             previous = None
         if previous is not None and previous.retry_keys is InvalidAnswerRevision.INVALID:
-            return
+            return True
 
         repair_index = not _feedback_index_valid(directory, identity)
         repair_replacement = not _replacement_data_valid(directory, identity, revision)
         if previous is not None and not repair_index and not repair_replacement:
-            return
+            return True
         try:
             saved = read_answers(directory, identity)
         except (ValueError, RecursionError) as error:
@@ -787,6 +792,8 @@ class AnswerMaintenance:
                 self._repair(directory, saved, revision, repair_index, repair_replacement)
             except (OSError, ValueError, RecursionError) as error:
                 print(f"review-links Mockups index for {identity}: {error}", file=sys.stderr)
+                return False
+        return True
 
     @staticmethod
     def _repair(directory: Path, saved: ImageAnswers, revision: AnswerFileRevision,

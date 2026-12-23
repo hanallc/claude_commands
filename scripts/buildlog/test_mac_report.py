@@ -590,7 +590,7 @@ class MacReportTests(unittest.TestCase):
 
         for args in (["--hours", "0"], ["--hours", "nan"], ["--hours", "-1"], ["--hours"], ["--day", "today"]):
             with self.subTest(args=args):
-                with patch.object(index, "update", side_effect=AssertionError("invalid range must not read index")):
+                with patch.object(index, "refresh", side_effect=AssertionError("invalid range must not read index")):
                     with patch("builtins.print") as printed:
                         self.assertEqual(cli.main(["mac-report", *args]), 2)
                 self.assertIn("N must be a positive number", str(printed.call_args))

@@ -8652,6 +8652,10 @@ class DetachedRunEnd(Protocol):
     def run_execution_blocker(self, run: Path, *, admission_lock_held: bool = False) -> unit_runs.RunExecutionState: ...
 
 
+class LostRunRecovery(Protocol):
+    def recover_lost_runs(self, run: Path) -> None: ...
+
+
 def _run_execution_blocker(session_dir: Path, state: dict[str, object], record: staff.StaffSnapshot, owner: staff.StaffRow,
                            *, admission_lock_held: bool = False,
                            ) -> unit_runs.RunExecutionState:
@@ -8813,13 +8817,18 @@ def _open_run_record() -> staff.StaffSnapshot:
 
 def _recover_run_ends(args: argparse.Namespace) -> None:
     root = pass_recorder.arg_string(args, "root")
+    rows = () if root else _open_run_record().rows
     runs = (unit_runs.run_folders(root) if root else list(dict.fromkeys(
-        row.run.path for row in _open_run_record().rows if isinstance(row.run, staff.OpenRun))))
+        row.run.path for row in rows if isinstance(row.run, staff.OpenRun))))
     for run in runs:
         try:
             _ = end_run(run, RetryRunEnd.RECOVER)
         except (OSError, ValueError, recorder_state.OldRecorderState, staff.StaffRefused, staff.StaffNotFound) as error:
             print(f"{run}: run end recovery failed. {error}", file=sys.stderr)
+    detached = cast(LostRunRecovery, cast(object, import_module("scripts.agents.detached_runs")))
+    # A session with no open run keeps its detached runs in its staff folder.
+    for run in dict.fromkeys([*runs, *(unit_runs.staff_run_folder(row.id) for row in rows)]):
+        detached.recover_lost_runs(run)
 
 
 def _finding_lenses(event: dict[str, object]) -> set[str]:

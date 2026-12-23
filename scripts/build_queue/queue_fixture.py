@@ -15,7 +15,6 @@ import tempfile
 from unittest import mock
 from typing import TYPE_CHECKING, cast
 
-from scripts.build_queue import snapshot_codec as codec
 from scripts.buildlog import store
 from scripts.lint import memory_admit as gate
 from scripts.lib.atomic_file import atomic_sample
@@ -138,7 +137,7 @@ def queue_read_fixture(view: admission_records.QueueView, policy: admission_reco
         row: admission_records.RankedWaiter = {
             "pid": step.pid, "start_time": str(step.pid), "need": step.need, "since": step.since,
             "session_id": step.session_id, "session_name": step.session_name,
-            "step": step.step, "folder": step.folder, "order": admission_records.NormalOrder(),
+            "step": step.step, "folder": step.folder,
             "unit": step.unit, "build_run": step.run,
         }
         if isinstance(step.reason, admission_records.TokenWaitingWaiter):
@@ -177,7 +176,7 @@ def head_reading(*, since: float = HEAD_NOW - 600, now: float = HEAD_NOW,
     row = cast(admission_records.RankedWaiter, cast(object, {"pid": step.pid, "start_time": "123", "need": step.need,
                             "since": since, "session_id": step.session_id,
                             "session_name": step.session_name, "step": step.step,
-                            "folder": step.folder, "order": admission_records.NormalOrder(), **(fields or {})}))
+                            "folder": step.folder, **(fields or {})}))
     return replace(reading, ordered=[(Path("123-123.waiting"), row)])
 
 
@@ -194,14 +193,14 @@ def fixture_queue_inputs(directory: Path, processes: dict[int, gate.ProcessIdent
             rows.append((path, gate.read_waiter(path)))
         except (OSError, ValueError, TypeError):
             continue
-    ordered, priority = gate.resolve_queue_order(directory, rows)
+    ordered = gate.resolve_queue_order(rows)
     reservations = [(row, gate.reservation_memory(path, row, datetime.fromtimestamp(now, UTC),
                      processes, Path(os.environ["BUILDLOG_PROC"]), policy))
                     for path, row in sorted(gate.reservation_rows(directory), key=lambda item: item[0])]
     readings = gate.QueueSnapshotReadings(processes, {}, host=host,
         pressure=gate.read_pressure(host if isinstance(host, admission_records.HostMemory) else admission_records.HostMemory(0, admission_records.UnknownHostTotal()), policy=policy), spacing=admission_records.ReadyToStart(),
         compilers=gate.sccache_memory(), policy=policy)
-    return gate.build_queue_inputs(ordered, reservations, readings, now, priority)
+    return gate.build_queue_inputs(ordered, reservations, readings, now)
 
 
 def fixture_queue_read(directory: Path, processes: dict[int, gate.ProcessIdentity], now: float) -> admission_records.QueueRead:
@@ -234,7 +233,7 @@ class QueueFixture(ExitStack):
         write_memory_config(config)
         self.enter_context(mock.patch.dict(os.environ, {"CONF_DIR": str(config.parent)}))
         self.labels: dict[str, UnitLabels] = {}
-        _ = self.enter_context(mock.patch.object(gate, "priority_labels", return_value=self.labels))
+        _ = self.enter_context(mock.patch.object(gate, "session_units", return_value=self.labels))
         _ = self.enter_context(mock.patch.object(roster, "roster",
             side_effect=AssertionError("a queue fixture must not read the live roster")))
         self.paths: list[Path] = []
@@ -250,14 +249,10 @@ class QueueFixture(ExitStack):
             row: dict[str, object] = {"pid": pid, "start_time": str(pid), "need": int(need * admission_records.GIB),
                 "since": since, "session_id": session_id, "session_name": session,
                 "step": step, "folder": folder}
-            if position <= 2:
-                row.update(priority_since=NOW - 12)
             self.paths.append(self.write_waiter(row))
         self.labels["id-widget"] = UnitLabels("widget-enhancements-title", "tool-based-ui", "widget")
         self.labels["id-widget-director"] = UnitLabels("widget", "tool-based-ui", "widget")
         self.write_running(used=int(5.1 * admission_records.GIB), need=int(11.1 * admission_records.GIB))
-        self.write_json(self.directory / "queue_priority.json", {"unit": "cables", "why": "captured priority",
-            "set_at": NOW - 12, "set_by": "user", "transition": codec.snapshot_value(admission_records.SettledPriority())})
 
     @staticmethod
     def write_json(path: Path, row: dict[str, object]) -> None:

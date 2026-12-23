@@ -52,7 +52,7 @@ from scripts.review_links.setting_controls_test_support import MODEL_CONFIG_FIXT
 from scripts.production.staff_test_support import fixture_member
 from scripts.review_links import (
     console_tune, page_frame, review_link, studio_cache, accounts_page, accounts_ready, change_page, console, image_store, images,
-    list_page, refusal_answer_index, review_actions, review_page, save_receipts, send_hold, serve, settings_page, studio_page,
+    list_page, profile_move_runs, refusal_answer_index, review_actions, review_page, review_save_bug, save_receipts, send_hold, serve, settings_page, studio_page,
 )
 from scripts.lib import atomic_file, conf, file_lock, models_registry, scratch, tune, user_zone
 from scripts.lib.test_hang_guard import LauncherHangGuard, TEST_HANG_GUARD_SECS
@@ -786,15 +786,14 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
         routes = role_map.RoleMap(role_map.StoredGroupSelections(units="claude1"), "codex2",
                                   test=role_map.TestAccounts(claude="claude1", codex="codex2"))
         entered, release = threading.Event(), threading.Event()
-        hold = 0.0
+        switches = 0
 
         def switch(*args: object, **kwargs: object) -> stop_resume.ProfileSwitchPending:
             del args, kwargs
-            nonlocal hold
-            started = time.monotonic()
+            nonlocal switches
+            switches += 1
             entered.set()
             self.assertTrue(release.wait(TEST_HANG_GUARD_SECS))
-            hold = time.monotonic() - started
             return stop_resume.ProfileSwitchPending("The fixture destination has not started.")
 
         with (patch.object(accounts, "read_authoritative_role_map", return_value=routes),
@@ -804,24 +803,68 @@ class ReviewLinksServerTests(ReviewLinksServerFixture):
                                      "MODELS_LAUNCH_CONFIGURATION": "", "MODELS_CONFIG_PUBLISH": "0"})):
             submission = self.accounts_move_preview(
                 {"group": "units", "member": director.id}, {"profile": "codex:astra:xhigh"})
-            with (ThreadPoolExecutor(max_workers=1) as requests,
-                  patch.object(accounts, "preview_move", side_effect=AssertionError("Submit prepared a second preview."))):
-                started = time.monotonic()
-                future = requests.submit(self.accounts_move_post, submission)
+            moving = {"scope": submission["scope"], "target": submission["target"], "request_id": submission["request_id"],
+                      "state": "moving", "reason": ""}
+            with patch.object(accounts, "preview_move", side_effect=AssertionError("Submit prepared a second preview.")):
                 try:
+                    self.assertEqual(self.accounts_move_start(submission), (202, moving))
                     self.assertTrue(entered.wait(TEST_HANG_GUARD_SECS))
-                    self.assertFalse(future.done())
-                    page_started = time.monotonic()
+                    # A second press for the row starts no second move.
+                    self.assertEqual(self.accounts_move_start({**submission, "request_id": uuid4().hex}), (202, moving))
                     self.assertEqual(self.request("/console/").status, 200)
-                    page_elapsed = time.monotonic() - page_started
-                    self.assertFalse(future.done())
+                    self.assertEqual(self.accounts_move_data(self.port)["moves"], [moving])
                 finally:
                     release.set()
-                status, pending = future.result(timeout=TEST_HANG_GUARD_SECS)
-                elapsed = time.monotonic() - started
+                run = self.server.profile_moves.find(str(submission["request_id"]))
+                assert run is not None
+                status, pending = run.reply.result(timeout=TEST_HANG_GUARD_SECS)
             self.assertEqual((status, pending["state"]), (200, "pending"), pending)
-            print(f"Accounts family switch fixture held the request for {elapsed:.3f} s. The switch held it for {hold:.3f} s. "
-                  + f"The other page answered in {page_elapsed:.3f} s.")
+            self.assertEqual(switches, 1)
+            self.assertEqual(self.accounts_move_data(self.port)["moves"], [
+                {**moving, "state": "ended"}])
+
+    def test_accounts_move_reports_a_fault_and_no_refusal(self) -> None:
+        from scripts.herdr.herdr_types import HerdrFailure
+
+        _ = self.enterContext(patch.object(serve, "tailscale_ip", return_value="127.0.0.1"))
+        fields = {"action": "submit", "request_id": "fixture-move", "preview_id": "preview-1",
+                  "scope": {"profile_key": "reviewer.i1716-fixture"}, "target": {"remove_override": True}}
+        for error, status, reports in ((ValueError("The preview is stale."), 409, 0),
+                                       (HerdrFailure("The fixture pane failed."), 503, 1)):
+            with (self.subTest(error=error), patch.object(console, "accounts_move", side_effect=error),
+                  patch.object(review_save_bug, "save_failed") as report):
+                self.assertEqual(self.accounts_move_post(fields)[0], status)
+                self.assertEqual(report.call_count, reports)
+                [move] = self.server.profile_moves.entries()
+                self.assertEqual((move["state"], move["reason"]), ("failed", str(error)))
+        saved: dict[str, object] = {"state": "saved", "members": [{"operation_id": "fixture", "state": "saved"}]}
+        with (patch.object(console, "accounts_move", return_value=saved),
+              patch.object(review_save_bug, "save_succeeded") as clear):
+            self.assertEqual(self.accounts_move_post(fields), (200, saved))
+            clear.assert_called_once_with(review_save_bug.SavePage.ACCOUNTS)
+
+    def test_a_changed_row_drops_its_failed_move(self) -> None:
+        runs = profile_move_runs.ProfileMoveRuns()
+
+        def run_now(name: str, work: Callable[[], None]) -> bool:
+            del name
+            work()
+            return True
+
+        refused = profile_move_runs.MoveReply(409, {"state": "refused", "reason": "The preview is stale."})
+        for scope, group in (({"group": "units", "member": "unit-1"}, "units"), ({"role": "unit"}, "units"),
+                             ({"role": "worker"}, "workers"), ({"profile_key": "unit-1"}, "designer")):
+            with self.subTest(scope=scope):
+                row: dict[str, object] = {"id": "unit-1", "name": "fixture", "role": "unit", "group": group,
+                                          "profile": "claude:opus:high", "account": "claude1", "override": False}
+                _ = runs.start(scope, {"account": "claude2"}, group + json.dumps(scope), lambda: refused, run_now)
+                [entry] = [entry for entry in runs.entries() if entry["scope"] == scope]
+                # A live member of the role comes, changes and goes. The failure stays.
+                live = {**row, "id": "live-1", "live": True}
+                for others in ([], [live], [{**live, "account": "claude3"}], []):
+                    self.assertEqual(runs.current([entry], [row, *others], []), [entry])
+                self.assertEqual(runs.current([entry], [{**row, "account": "claude2"}], []), [])
+                self.assertNotIn(scope, [entry["scope"] for entry in runs.entries()])
 
     @unittest.skipUnless(shutil.which("google-chrome"), "Chrome is required for the Accounts browser test.")
     def test_served_accounts_form_submits_a_named_profile(self) -> None:
@@ -2338,7 +2381,7 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             # The operator and token checks ran when the hold started. The replay from this server does not repeat them.
             operator.return_value = False
             with patch.object(self.server, "new_item_token", "token-of-a-later-start"):
-                status, hold, answer = self.held_http("GET", f"{send_hold.HOLD_PATH}/{fields['hold']}")
+                status, hold, answer = self.held_result(f"{send_hold.HOLD_PATH}/{fields['hold']}")
             self.assertEqual((status, hold, answer), (200, "", {"result": result}))
             stop.assert_called_once_with(reference, handle, "Use the next slot.", 0, stored=True)
             # A replay without a valid proof is refused.
@@ -2653,8 +2696,14 @@ dispatchEvent(new MessageEvent('message',{source:parent,origin:location.origin,d
             ):
                 with self.subTest(page=page, field=field, value=value):
                     form = urlencode({"page": page, "key": field, "value": value, "token": token})
-                    status, body = self.post(console_tune.PAGE_PATH, form, origin=origin)
+                    request = send_hold.new_hold_id()
+                    status, body = self.post(console_tune.PAGE_PATH, form, origin=origin,
+                                             headers={send_hold.REQUEST_HEADER: request})
                     self.assertEqual((status, json.loads(body)), (400, {"reason": reason, "live_value": live}))
+                    # The reply leaves before the save closes. An open save makes the next one a held save.
+                    closed = self.server.send_holds.result(request, wait=TEST_HANG_GUARD_SECS)
+                    assert isinstance(closed, send_hold.HeldResponse), closed
+                    self.assertEqual(closed.status, 400)
             publish.assert_not_called()
             # A save that waits for an earlier save of the setting answers with the result of its repeat.
             holds = self.server.send_holds
@@ -3838,9 +3887,8 @@ class ServerAddressHealthTests(unittest.TestCase):
         close = serve.ReviewLinksServer.server_close
 
         def hold_repair(index: refusal_answer_index.RefusalAnswerIndexMaintenance, *,
-                        stopping: Callable[[], bool] = lambda: False) -> None:
-            if release.wait(TEST_HANG_GUARD_SECS):
-                maintain(index, stopping=stopping)
+                        stopping: Callable[[], bool] = lambda: False) -> bool:
+            return release.wait(TEST_HANG_GUARD_SECS) and maintain(index, stopping=stopping)
 
         def close_with_pending_repair(server: serve.ReviewLinksServer) -> None:
             worker = server.refusal_index_recovery

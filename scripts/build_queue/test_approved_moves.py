@@ -101,6 +101,26 @@ class ApprovedMoveServiceTests(unittest.TestCase):
             self.assertEqual([(move.from_place, move.to_place) for move in fixture.server.moves.moves.values()],
                              [(4, 3), (1, 2)])
 
+    def test_the_tests_of_a_merge_first_order_go_to_place_1_of_the_merge_tests_one_time(self) -> None:
+        with AdmissionFixture() as fixture:
+            fixture.free(0)
+            fixture.hold_starts()
+            order = placement.MergeFirst("nate: merge this first", "work")
+            standard = self.waiting(fixture, "other", 40).owner.pid
+            merge = self.waiting(fixture, "merge", 30, placement.MERGE_TEST_RUN).owner.pid
+            ordered = self.waiting(fixture, "merge", 10, placement.MergeTestRun(order))
+            _ = fixture.run_pass()
+            self.assertEqual(fixture.queue_pids(), [ordered.owner.pid, merge, standard])
+            _ = fixture.server.handle_request(ordered)
+            _ = fixture.run_pass()
+            actions = [action for _, action in approved_moves.pending_actions(fixture.state_dir, 0)]
+            self.assertEqual([(action.words, action.actor, action.unit) for action in actions],
+                             [(order.words, order.session, "merge")])
+            row = next(waiting.row for waiting in fixture.server.waiters.values() if waiting.row["pid"] == ordered.owner.pid)
+            self.assertEqual(actions[0].action, approved_moves.MoveRun(
+                row.get("move_id", ""), 0, approved_moves.WordsApproval(), 1))
+            self.assertEqual(row.get("run_kind"), placement.MERGE_TEST_RUN)
+
     def test_a_move_saved_during_a_restart_uses_the_place_numbers_of_the_waiting_runs(self) -> None:
         with AdmissionFixture() as fixture:
             fixture.free(0)

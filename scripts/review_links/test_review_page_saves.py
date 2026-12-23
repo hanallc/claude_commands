@@ -1167,7 +1167,7 @@ window.fetch=async(url,options)=>{
 })();
 </script>"""
         page = markup.replace('</body>', probe+'</body>').encode()
-        self.assertEqual(self.probe_results(self.run_single_origin_probe, page), [[]])
+        self.assertEqual(self.firefox_probe_results(page), [[]])
 
     @unittest.skipUnless(shutil.which('firefox'), 'Firefox is required for browser checks')
     def test_browser_saved_card_keeps_its_place_when_sorted_by_state(self) -> None:
@@ -2352,7 +2352,7 @@ window.fetch=async()=>({headers:new Headers(),ok:true,text:async()=>MARKUP});
     def test_review_uses_the_shared_status_with_the_real_loader(self) -> None:
         _ = self.question()
         _ = self.investigation()
-        assert_status_states(self, browser_markup(self.root), 15, run_probe=self.run_single_origin_probe)
+        assert_status_states(self, browser_markup(self.root), 15, run_probe=self.run_browser_probe)
 
 
 if __name__ == '__main__':

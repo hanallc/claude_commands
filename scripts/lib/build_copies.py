@@ -1267,6 +1267,10 @@ def _temporary_folders(root: Path) -> Iterator[Path]:
 
 def unused_build_folders(root: Path) -> list[UnusedBuildFolder]:
     """List unused numbered copies, gone units, and ownerless temporary folders."""
+    from scripts.lib import scratch
+
+    # One walk now lets each of the many folders below skip the search for its own Git objects.
+    _ = scratch.temporary_repositories()
     borrowers = _borrower_index()
     current = _current_unit_names()
     found: list[UnusedBuildFolder] = []

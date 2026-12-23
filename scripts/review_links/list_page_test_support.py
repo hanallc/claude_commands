@@ -26,6 +26,7 @@ from uuid import uuid4
 from scripts.production import list_destination
 from scripts.production import list_records
 from scripts.console_text.test_support import accepting_console_text
+from scripts.message import review_hold, send
 from scripts.agents.remote import local_machine
 from scripts.lib import atomic_file, conf, file_lock
 from scripts.lib.test_hang_guard import TEST_HANG_GUARD_SECS
@@ -2450,6 +2451,7 @@ window.fixtureRefreshList=async()=>{
             "XDG_STATE_HOME": str(self.root / "xdg-state"),
             "USER_ZONE": "America/New_York", "REVIEW_LINKS_ROOT": str(self.root / "reviews")})
         _ = cast(object, self.enterContext(patch.dict(os.environ, environment, clear=True)))
+        _ = self.enterContext(patch.object(send, "STATE", review_hold.message_state_directory()))
         _ = (self.root / "staff.json").write_text(json.dumps({"schema": 1, "rows": [
             row.to_json() for row in (MORTY, DWIGHT, OWNER, OTHER)]}))
         _ = self.enterContext(patch.object(the_list, "now", return_value=NOW))
@@ -3221,6 +3223,7 @@ const initialCards=new Map();
 let replies=0,results=0;
 let finishPost,finishWordsStatus,losePost,lostHold,failPostBody,refreshMarkup,readback,deliveryPending,pageReads=0;
 let closedRowsMarkup=''' + json.dumps(closed_rows) + ''' ?? undefined,closedRowReads=0;
+let closedReviewsMarkup,closedReviewReads=0;
 function studioFixtureMarkup(node){
  node.querySelector('meta[data-studio-detail-complete]')?.remove();
  return node.outerHTML+''' + json.dumps(complete_studio_detail('')) + ''';
@@ -3233,6 +3236,11 @@ window.fetch=withDeliveredSeenResponse(async(path,options={})=>{
    closedRowReads++;
    if(closedRowsMarkup===undefined) throw new Error('Fixture closed rows refused');
    return {ok:true,text:async()=>closedRowsMarkup};
+  }
+  if(query.has('closed-reviews')){
+   closedReviewReads++;
+   if(closedReviewsMarkup===undefined) throw new Error('Fixture closed reviews refused');
+   return {ok:true,text:async()=>closedReviewsMarkup};
   }
   if(query.get('detail')==='1'){
    const key=query.get('item');

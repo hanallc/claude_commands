@@ -139,6 +139,7 @@ A missing marker or a pending repair makes the refusal count partial.
 Background repair retries pending work and checks for restored records and stale or missing entries.
 
 A pending answer restored while the server runs appears after the next background repair pass.
+A file change in the Review store starts this pass at the next five-second check.
 
 ### Unreadable refusal questions
 
