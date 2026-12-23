@@ -304,7 +304,10 @@ class HoldEnforcerTests(unittest.TestCase):
             status()
             return original_wait(holder, proc_root, sleep=advance, clock=lambda: self.now)
 
+        # Publish the hold after tick 11000 and before PID 50 starts at tick 12000.
         with mock.patch.object(hold_enforcer, "wait_for_kept_runs", side_effect=wait), \
+             mock.patch.object(time, "clock_gettime_ns", return_value=115_000_000_000), \
+             mock.patch.object(os, "sysconf", return_value=100), \
              mock.patch.object(hold_enforcer, "admission_state", return_value=self.run_state()), \
              mock.patch.object(hold_enforcer, "start"), \
              mock.patch.object(hold_enforcer, "stop_waiting_run") as stop, \

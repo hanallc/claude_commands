@@ -1163,6 +1163,36 @@ class ListPageTests(ListPageFixture):
                 self.assertIn(list_page.REVIEW_UNAVAILABLE, summary)
                 self.assertNotIn("Reviews done", summary)
 
+    def test_a_removed_proposal_counts_as_done(self) -> None:
+        removed = f"proposal/{self.root / 'removed proposal.md'}"
+        unknown = f"proposal/{self.root / 'no folder' / 'proposal.md'}"
+        item = self.add("Linked work")
+        closed = replace(item, state=list_records.ItemState.CLOSED)
+        for record, keys, expected in ((item, (removed,), "Reviews done — decide: close, keep or park"),
+                                       (closed, (removed,), "Reviews done"),
+                                       (closed, (removed, unknown), list_page.REVIEW_UNAVAILABLE)):
+            with self.subTest(expected=expected):
+                self.assertEqual(list_page.review_summary(replace(record, reviews=keys), {}, NOW), expected)
+
+    def test_closed_rows_wait_for_the_status_of_their_reviews(self) -> None:
+        root = self.root / "reviews"
+        expected: dict[str, tuple[str, str]] = {}
+        for key, status in ((f"proposal/{self.root / 'removed proposal.md'}", "Reviews done"),
+                            ("sdlc/C1", list_page.REVIEW_UNAVAILABLE)):
+            item = self.add("Closed work")
+            _ = the_list.link(MORTY.id, item.id, (key,), source="morty")
+            _ = the_list.close(MORTY.id, item.id, "The work is complete.", source="morty")
+            expected[f"{MORTY.id}/{item.id}"] = (list_page.review_version(list_records.load(MORTY.id, item.id)), status)
+        rows = list_page.render_closed_rows(root).decode()
+        updates = list_page.render_closed_review_updates(root, staff.snapshot())
+        self.assertEqual(rows.count("Checking linked reviews…"), len(expected))
+        self.assertNotIn(f">{list_page.REVIEW_UNAVAILABLE}<", rows)
+        for key, (version, status) in expected.items():
+            with self.subTest(status=status):
+                self.assertIn(f'data-closed-review-version="{version}"', rows)
+                self.assertIn(f'<template data-list-review-key="{key}" data-list-review-version="{version}">'
+                              + f'<span data-list-review-summary>{status}</span></template>', updates)
+
     def test_linked_change_card_uses_the_last_row_for_its_key(self) -> None:
         item, _, status = self.linked_change_records()
         key = 'sdlc/C1'

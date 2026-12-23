@@ -1109,9 +1109,11 @@ CLI status reads can still inspect the live sessions and footers.
 The Accounts page reads the saved observations at each refresh.
 `page_refresh_seconds` in `config/review_links.conf` sets the refresh to 15 seconds.
 A session gives `unknown` when the available evidence lacks a full model ID or a known effort.
-A paused or exited session has no live screen and gives `unknown`.
+A session with a saved exit in its staff row and no process gives `exited`.
+A session with no process and no saved exit gives `unknown`. A paused session with no process also gives `unknown`.
 The Models table uses local role counts, model counts, and session names.
-The Models table puts the remainder of each role count in the `unknown` row.
+The Models table counts these exits in the `exited` row. The row shows only when it has a count.
+It puts the remainder of each role count in the `unknown` row. These two rows stay after the models in a sort by model or effort.
 Hover over a positive count or focus it to see the session names in order.
 The tooltip uses the staff name or the Claude registry name.
 If neither name is available, the tooltip uses the first eight characters of the session ID.
@@ -1849,8 +1851,7 @@ The preview binds the member IDs, registry revision, and destination.
 Accounts stores the original request and result in `profile-move-requests` beside the move journal.
 A second listener can read the publication record to recover the request.
 The `profile_publication.peer_timeout_seconds` setting limits that read to five seconds by default.
-**Save** checks the same request if the move or schedule result is unavailable.
-After an immediate family switch, the next pilot form waits for fresh data and shows the current profile.
+If the result of a schedule is unavailable, **Save** checks the same request.
 Move results stay pending until the controller can verify the destination or record a final result.
 **Resume** finishes publication when the receipt is on the local host and names the same registry.
 **Resume** uses the action in the staged pin and starts the member with the new profile after publication.

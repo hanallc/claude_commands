@@ -644,11 +644,6 @@ class StudioNoticeDelivery(ListFeedbackDelivery):
     alert_status: change_page.DeliveryStatus = field(compare=False, repr=False)
 
 
-@dataclass(frozen=True)
-class UnappliedDelivery(ListFeedbackDelivery):
-    """Tell the producer about an action that was not applied. The server repeats it until the producer has it."""
-
-
 def sent_question_action(item: review_items.ReviewItem, record: update_registration.QuestionRecord,
                          scope: update_registration.QuestionScope, action: change_page.QuestionOutcome, words: str,
                          status: change_page.DeliveryStatus, *, verify_revision: Callable[[], object] | None = None,

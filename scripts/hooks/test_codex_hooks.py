@@ -1013,7 +1013,7 @@ raise SystemExit(subprocess.run(["/bin/sh", "-c", "exec " + sys.argv[1]],
             owner = os.getpid()
             argv = ["codex", "--no-daemon"]
             fake_unit_host.write(system, [fake_unit_host.HostedUnit("default", pane, {})])
-            shell = 991001
+            shell = fake_unit_host.FIRST_SHELL
             marks = {key: system[key] for key in ("HERDR_PANE_ID", "HERDR_SESSION")}
             marks["CODEX_HOME"] = str(self.codex_home)
             fake_unit_host.process(system, owner, shell, argv, marks, started="12345")
