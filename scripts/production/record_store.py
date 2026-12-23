@@ -204,7 +204,8 @@ def _registered_folders(path: Path, *, review_scan: bool = False) -> tuple[Path,
 
 def review_folders(owner: staff.StaffId, kind: str) -> tuple[Path, ...]:
     """Read this owner's recorded native folders."""
-    return tuple(path for path in _registered_folders(_folder_registry(owner, kind)) if in_record_scope(path))
+    registry = view_store_path(_folder_registry(owner, kind))
+    return tuple(view_store_path(path) for path in _registered_folders(registry) if in_record_scope(path))
 
 
 PROPOSALS_FIELD = "Proposals"
@@ -848,7 +849,7 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
     """Return current and former store roots. Use stored_paths to include their archives."""
     configured_roots = tuple(current)
     roots = list(configured_roots)
-    registry = _folder_registry(owner, kind)
+    registry = view_store_path(_folder_registry(owner, kind))
     if sources is not None:
         sources.append(registry)
     try:
@@ -910,7 +911,7 @@ def known_folders(kind: RecordKind, owner: staff.StaffId, current: Iterable[Path
             with review_scan_input(path, enabled=review_scan):
                 target = path.resolve()
                 if scope is None or target.is_relative_to(scope):
-                    resolved[target] = None
+                    resolved[view_store_path(target)] = None
         except (OSError, RuntimeError):
             if strict or review_scan:
                 raise
@@ -937,7 +938,8 @@ def _strict_paths(folder: Path, *, recursive: bool) -> Iterator[Path]:
 
 
 def archive_folders(folders: Iterable[Path]) -> tuple[Path, ...]:
-    return tuple(dict.fromkeys(archive for folder in folders for archive in (folder / "archive", folder.parent / "archive")))
+    return tuple(dict.fromkeys(archive for folder in folders
+                               for archive in (folder / "archive", live_list_folder(folder.parent) / "archive")))
 
 
 def stored_paths(folders: Iterable[Path], *, strict: bool = False,
@@ -1216,9 +1218,94 @@ def shared_record_headers() -> Generator[None]:
             _save_headers(cache.entries)
 
 
+class LiveList(StrEnum):
+    CURRENT = "live"
+
+
+class ListView(NamedTuple):
+    backup: Path | LiveList = LiveList.CURRENT
+    # A server can miss the entire stop between two reads.
+    released: Path | LiveList = LiveList.CURRENT
+
+
+_list_views: dict[object, Callable[[], ListView]] = {}
+
+
+def show_lists_from(view: Callable[[], ListView]) -> Callable[[], None]:
+    """Install the page reader until its server closes."""
+    owner = object()
+    _list_views[owner] = view
+
+    def remove() -> None:
+        _ = _list_views.pop(owner, None)
+
+    return remove
+
+
+def list_view() -> ListView:
+    memo = _folder_memo.get()
+    if memo is not None:
+        return memo.view
+    return current_list_view()
+
+
+def page_view_installed() -> bool:
+    return bool(_list_views)
+
+
+def current_list_view() -> ListView:
+    """Read the state even when a render already selected its folders."""
+    return next(reversed(_list_views.values()), ListView)()
+
+
+def stable_list_read[T](read: Callable[[], T]) -> T:
+    """Discard a result or error if the stop changed the view during the read."""
+    while True:
+        view = current_list_view()
+        token = _folder_memo.set(_FolderMemo(state_root(), view, {}, {}))
+        try:
+            result = read()
+        except Exception:
+            if view == current_list_view():
+                raise
+        else:
+            if view == current_list_view():
+                return result
+        finally:
+            _folder_memo.reset(token)
+
+
+def list_root() -> Path:
+    backup = list_view().backup
+    if isinstance(backup, Path):
+        return backup
+    memo = _folder_memo.get()
+    return state_root() if memo is None else memo.root
+
+
+def view_store_path(path: Path) -> Path:
+    """Map native Review folders to the copy. External document folders stay in place."""
+    backup = list_view().backup
+    if isinstance(backup, Path) and path.is_relative_to(root := state_root()):
+        parts = path.relative_to(root).parts
+        if parts and (parts[0] in ("review-folders", "review-later.json", "review-reply-proofs") or
+                      len(parts) > 1 and parts[1] in ("questions", "investigations", "proposals")):
+            return backup.joinpath(*parts)
+    return path
+
+
+def live_list_folder(folder: Path) -> Path:
+    """Keep indexes and locks beside the live records."""
+    backup = list_view().backup
+    if isinstance(backup, Path) and folder.is_relative_to(backup):
+        return state_root() / folder.relative_to(backup)
+    return folder
+
+
 @dataclass(frozen=True)
 class _FolderMemo:
     root: Path
+    view: ListView
     folders: dict[tuple[str, str], Path]
     identities: dict[Path, Path]
 
@@ -1232,7 +1319,7 @@ def shared_record_folders() -> Generator[None]:
 
     The Studio page asks for List folders about 4,300 times in each render. A staff move shows on the next render.
     """
-    token = _folder_memo.set(_FolderMemo(state_root(), {}, {}))
+    token = _folder_memo.set(_FolderMemo(state_root(), list_view(), {}, {}))
     try:
         yield
     finally:
@@ -1468,7 +1555,7 @@ def store_owners(kind: RecordKind, members: staff.StaffSnapshot | None = None, *
                  review_scan: bool = False, sources: list[Path] | None = None
                  ) -> dict[staff.StaffId, staff.StaffRow | None]:
     """Find staff and former staff with local stores."""
-    root = state_root()
+    root = list_root()
     owners: dict[staff.StaffId, staff.StaffRow | None] = {}
     if members is not None:
         owners.update((row.id, row) for row in members.rows
@@ -1769,7 +1856,12 @@ class NumberedRecords:
             return saved
         if not self.owner or Path(self.owner).name != self.owner or self.owner in (".", ".."):
             raise self.error_type("invalid owner staff id")
-        folder = (state_root() if memo is None else memo.root) / self.owner / self.collection
+        root = state_root() if memo is None else memo.root
+        folder = root / self.owner / self.collection
+        if self.collection == "list" and isinstance(backup := list_view().backup, Path):
+            physical = folder_identity(folder)
+            base = folder_identity(root)
+            folder = backup / (physical.relative_to(base) if physical.is_relative_to(base) else folder.relative_to(root))
         if memo is not None:
             memo.folders[(self.owner, self.collection)] = folder
         return folder
@@ -1798,10 +1890,10 @@ class NumberedRecords:
             yield
 
     def lock_path(self) -> Path:
-        return self.folder() / ".lock"
+        return live_list_folder(self.folder()) / ".lock"
 
     def counter_path(self) -> Path:
-        return self.folder() / ".next-number"
+        return live_list_folder(self.folder()) / ".next-number"
 
     def require_list_keeper(self) -> None:
         keeper = list_keeper_row(conf.read_or_repository("console"), staff.snapshot(), self.error_type)
@@ -1883,7 +1975,7 @@ class NumberedRecords:
         write_text_atomic(self.counter_path(), f"{number + 1}\n", new_file_mode=0o600)
 
     def _allocation_only_counter(self) -> Path:
-        return self.folder() / ".list-allocation-only"
+        return live_list_folder(self.folder()) / ".list-allocation-only"
 
     def has_allocation_only_sequence(self) -> bool:
         sequence = self._saved_next_number(self.counter_path())
@@ -1969,7 +2061,8 @@ class NumberedRecords:
         if push:
             header += "\n" + "\n".join(issues.question_push_fields(fields["question_registration"], fields["state"]))
         write_text = create_record_text if new_record else write_text_atomic
-        write_text(self.path(identity) if path is None else path, f"---\n{header}\n---\n\n{body}")
+        target = self.path(identity) if path is None else path
+        write_text(live_list_folder(target) if self.collection == "list" else target, f"---\n{header}\n---\n\n{body}")
 
     def records[T](self, load: Callable[[str], T], *, sources: list[Path] | None = None,
                    states: tuple[str, ...] = ()) -> list[T]:

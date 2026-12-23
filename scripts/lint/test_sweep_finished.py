@@ -12,6 +12,7 @@ import pwd
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -140,6 +141,43 @@ class FinishedFolderTests(unittest.TestCase):
         with build_folders.folder_removal_lease(path, create=True):
             pass
         return source, path
+
+    def test_a_stop_signal_ends_a_folder_walk_and_the_later_steps(self) -> None:
+        """List 2901: the sweep was killed 90 s after its stop signal, while it walked folders or sent notices."""
+        _, path = self.old_output()
+        copy = output(self.build, "1")
+        parts = path / "parts"
+        for name in ("a", "b"):
+            (parts / name).mkdir(parents=True)
+            _ = (parts / name / "output").write_text(CANARY)
+        mount_id = removal_guard.mount_id
+        walked: list[int] = []
+
+        def signaled(descriptor: int) -> str:
+            walked.append(descriptor)
+            signal.raise_signal(signal.SIGTERM)
+            return mount_id(descriptor)
+
+        def walk(*_args: object, **_options: object) -> tuple[int, int]:
+            with (mock.patch.object(removal_guard, "mount_id", side_effect=signaled),
+                  self.assertRaisesRegex(removal_guard.WalkStopped, "a stop signal")):
+                _ = removal_guard.survey(parts)
+            return 0, 0
+
+        def judged(*_args: object, on_assess: Callable[[Path], None], **_options: object,
+                   ) -> finished_output.FinishedBuildFolders:
+            on_assess(copy)
+            return finished_output.FinishedBuildFolders(numbered_copies=(finished_output.FinishedNumberedCopy(copy),))
+
+        with (mock.patch.object(finished_output, "finished_build_folders", side_effect=judged),
+              mock.patch.object(sweep, "sweep_leftover_parts", side_effect=walk),
+              mock.patch.object(finished_output, "assess_finished_numbered_copy") as assess):
+            printed = self.sweep()
+        self.assertEqual(len(walked), 1)
+        assess.assert_not_called()
+        self.assertTrue((parts / "a/output").is_file())
+        self.assertRegex(printed, r"(?m)^sweep steps: ")
+        self.assertIn("sweep notices stopped: a stop signal\n", printed)
 
     def finished_output_for_removal(self) -> Path:
         (self.worktrees / "proof/unit").mkdir(parents=True)
@@ -908,7 +946,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         _ = write_config_fixture(self.config, "".join(settings))
         text = io.StringIO()
         # A fixed process scan: on a busy machine a thread in exit can make the live scan unreadable.
-        scan = checkout_safety.ProcessDirectoriesRead((self.base,))
+        scan = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.base),))
         with (mock.patch.object(checkout_safety, "linux_process_directories", return_value=scan),
               mock.patch.object(checkout_safety, "mac_process_directories", return_value=scan),
               private_mac_process_reads(),
@@ -1102,7 +1140,7 @@ class FinishedWorktreeTests(unittest.TestCase):
         _ = staff_file.write_text(staff_file.read_text().replace(str(unit / "home"), str(alias / "landed")))
         _ = write_config_fixture(self.config, "".join((
             f"roots.workspace={self.workspace}\nmain_checkout.proof={self.source}\n", "removal.mode=remove\n")))
-        scan = checkout_safety.ProcessDirectoriesRead((self.base,))
+        scan = checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.base),))
         with (mock.patch.object(checkout_safety, "linux_process_directories", return_value=scan),
               mock.patch.object(checkout_safety, "mac_process_directories", return_value=scan),
               mock.patch.object(sweep, "send_sweep_keep"), redirect_stdout(io.StringIO()) as printed):
@@ -1140,7 +1178,7 @@ class FinishedNumberedCopyTests(unittest.TestCase):
             _ = self.enterContext(mock.patch.object(
                 tmp_sweep, "removal_process_paths", return_value=tmp_sweep.ProcessUsesKnown([])))
             _ = self.enterContext(mock.patch.object(checkout_safety, "process_directories",
-                                                    return_value=checkout_safety.ProcessDirectoriesRead((self.root,))))
+                                                    return_value=checkout_safety.ProcessDirectoriesRead((checkout_safety.ProcessDirectory(42, self.root),))))
         _ = self.enterContext(private_mac_process_reads())
         self.source = self.root / "proof"
         self.source.mkdir()

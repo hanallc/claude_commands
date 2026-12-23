@@ -1208,13 +1208,40 @@ Filtered restarts leave unselected owners and workers unchanged.
 A live worker without account evidence prints `NAME: left alone; account unknown` once.
 Without `--all`, ACCOUNT filters saved rows by their last session's account.
 An unknown ACCOUNT prints one error and returns status 2 before any stop.
-`--dry-run` lists only selected rows and changes nothing.
+`--dry-run` lists selected rows and reports missing targets. It changes nothing.
 Without ACCOUNT, the existing selection and role accounts apply.
 
-`--only ID[,ID...]` also limits `--all`; ACCOUNT and `--only` must both match.
+`--only ID[,ID...]` also limits `--all`. A live session must match both ACCOUNT and `--only`.
+`--all --only` accepts staff IDs and current session IDs. A name does not select a session.
+The count includes unknown IDs, names and stopped sessions. Each gets one line with the reason, even in a dry run.
+The report gives `agents restart --only ID` for a stopped local session with a launch folder and no hold.
+If the worktree no longer exists, the report gives the reason and omits the command.
+For an exit hold or a pause hold, the report names the hold.
+For a remote session, it names the computer. For an unreadable state, it gives the reason.
+The parent resolves session IDs to staff IDs before it waits for upkeep.
+If upkeep changes the session ID, the command still selects the same staff row.
+The child uses the selected IDs and the reasons from the parent.
+The child does not include sessions that ACCOUNT excludes.
+If a named stop refuses to select a target, it sends no signal. Restart checks the conversation once.
+If Claude or Codex still runs with a process ID, the report keeps the refusal reason.
+The session does not count as back. Its selected workers restart.
+If the stop selected a target, restart first checks its PID and start time.
+If the process still runs, the report keeps the stop reason. The session does not count as back.
+The selected workers of a live director can restart even if the command cannot read the director's launch details.
+After the target exits, restart checks the conversation once.
+A stopped conversation goes through the normal start.
+After the target exits, a live Claude conversation with a process counts as back.
+A new Codex client cannot prove that the thread stopped.
+The report says `Could not confirm the restart` if a Codex thread still runs after the target exits or if evidence is missing.
+The command keeps the saved entry and returns a nonzero status in these cases.
+Plain `--all` counts a session that still runs after a failed stop as back.
 `--only` without `--all` starts a stopped session and restarts no live one.
-For a live session that is not a worker, the report says that the command did not restart it.
+For a session that already ran at the start, except a worker, the report says that the command did not restart it.
 The report then gives the `--all --only` command and does not count that session as back.
+A stopped session that starts before or during the retry counts as back.
+The retry checks the session under the staff row lock before it removes the saved entry.
+The restart process returns 0 when all selected sessions return.
+It returns a nonzero status for an incomplete named restart. A dry run can return 0 with missing IDs.
 An `--only` run observes only the requested rows as restart candidates.
 It judges workers only for selected worker rows and their parents.
 It retains incomplete evidence and anomaly lines for a selected worker.
@@ -1222,7 +1249,8 @@ It skips the scan for live sessions without staff rows.
 The shared pane read still supplies complete identity evidence.
 A run without `--only` keeps the existing observations.
 If a stop includes the caller, restart continues in a detached process before the first stop.
-The caller prints the restart log path and returns.
+The caller prints the restart log path and returns 0 when the child claims the log.
+The child writes the final report and returns the restart status.
 Other restarts run in the caller's process.
 A stop checks the current conversation before it sends a signal.
 A failed row does not stop other rows.
@@ -1232,7 +1260,8 @@ A successful retry prints only `<name>: down; started`.
 If the row becomes live before the retry launches it, the retry prints only `<name>: unchanged`.
 A second failure prints `<name>: down: <reason>` on stdout and keeps the row pending.
 An error without text uses its type name as the reason.
-A live or unknown conversation keeps the existing anomaly line and gets no retry.
+A live or unknown conversation gets no retry.
+The report keeps the error unless `--only` confirms that a stopped session now runs.
 Trust-write failures and row-lock refusals keep their existing behavior without a retry.
 An unreadable native identity in a retained pane excludes that pane from placement candidates.
 It does not abort another row's launch.
@@ -1263,8 +1292,8 @@ If log setup fails, the first line gives the path and the rest of the report sti
 If the command needs to detach, the report gives the repair for the log error.
 For an unknown log error, Nate sends the error to the top-level showrunner.
 The report counts confirmed sessions out of the total, including workers.
-Restart counts sessions that resumed and sessions that already run.
-`--only` without `--all` does not count a live session that is not a worker.
+Restart counts resumed sessions as back.
+A restart without `--only` also counts sessions that already run as back.
 Dry runs show the count and list sessions without making changes.
 Each unresolved session gets one line with its name, the reason, and who does the next step.
 A worker line also names its owner.

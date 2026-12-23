@@ -5167,9 +5167,11 @@ class StopResumeTests(unittest.TestCase):
                   patch.object(herdr, "read_conversation", return_value=herdr.LiveConversation(kind, (123,)))):
                 self.kill.reset_mock()
                 self.clock.elapsed = 0
-                result = stop_resume.stop(identity)
+                targets: list[staff.SessionProcessGeneration] = []
+                result = stop_resume.stop(identity, on_target=targets.append)
                 self.assertIsInstance(result, stop_resume.StopFailed)
                 self.assertEqual(self.kill.call_args_list, [call(123, signal.SIGTERM), call(123, signal.SIGKILL)])
+                self.assertEqual(targets, [staff.SessionProcessGeneration(123, "generation-1")])
 
     def test_stop_refuses_launch_evidence_even_when_a_caller_says_live(self) -> None:
         identity = self.entry["session_id"]
