@@ -319,9 +319,7 @@ def _claude_switch_launch(row: staff.StaffRow, role: registry_rows.RoleKind, rec
     if role == "producer":
         return environment, producer_arguments(row.name, settings, configuration, mode=mode)
     environment["ENABLE_TOOL_SEARCH"] = "true"
-    names = (code_mode.launch_form(mode, row.name, remote_control=False)
-             if isinstance(mode, staff.CodeMode) else ["--remote-control", row.name, "--name", row.name])
-    return environment, [*names, "--model", settings.model,
+    return environment, [*code_mode.launch_form(mode, row.name, remote_control=True), "--model", settings.model,
                          *(["--effort", settings.effort] if settings.effort else []),
                          *models_registry.compact_window_arguments(role, member=row, record=record, configuration=configuration),
                          "--settings", '{"disableAgentView": true}']
@@ -1695,10 +1693,8 @@ def producer_arguments(name: str, settings: models_registry.LaunchSettings,
     if settings.kind == "codex":
         arguments = member_launch.codex_command(settings=settings, operation="start").arguments
     else:
-        naming = (code_mode.launch_form(mode, name, remote_control=True) if isinstance(mode, staff.CodeMode)
-                  else ["--name", name, "--remote-control", name])
         effort = ["--effort", settings.effort] if settings.effort else []
-        arguments = [*naming,
+        arguments = [*code_mode.launch_form(mode, name, remote_control=True),
                      "--model", settings.model, *effort,
                      *models_registry.compact_window_arguments("producer", instance=name, configuration=configuration),
                      "--settings", '{"disableAgentView": true}']
@@ -1753,10 +1749,8 @@ def session_launch(identity: str, name: str) -> tuple[Literal["claude", "codex"]
         if transcript_paths(directory / "projects", f"*/{identity}.jsonl"):
             owner = staff.initial_snapshot().by_member_reference(identity)
             mode = code_mode.resume_mode(owner, identity, {}, directory)
-            naming = (code_mode.launch_form(mode, name, remote_control=False) if isinstance(mode, staff.CodeMode)
-                      else ["--name", name])
             return "claude", code_mode.launch_environment(mode, named_account_environment(directory)), [
-                "--resume", identity, *naming]
+                "--resume", identity, *code_mode.launch_form(mode, name, remote_control=False)]
     for directory in codex_transcript_homes():
         if transcript_paths(directory / "sessions", f"**/rollout-*{identity}.jsonl"):
             command = member_launch.codex_command(operation="resume", identity=identity, codex_home=directory)
@@ -2103,7 +2097,7 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         elif isinstance(pending, code_mode.PendingDirectorOpening) and original is None:
             kind = "claude"
             environment = code_mode.launch_environment(row.code_mode, {})
-            arguments = code_mode.launch_form(row.code_mode, row.name, remote_control=False)
+            arguments = code_mode.launch_form(row.code_mode, row.name, remote_control=True)
         else:
             kind, environment, arguments = (_saved_launch(original, str(row.current_session), row.name, record=record,
                                                             configuration=configuration)
@@ -2193,14 +2187,14 @@ def start_row(row: staff.StaffRow, record: staff.StaffSnapshot, client: herdr.He
         if isinstance(switch, code_mode.CodeModeSwitch):
             if kind != "claude":
                 raise ValueError(f"{row.name}: the Code Mode takeover requires Claude")
-            arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(row.code_mode, row.name, remote_control=False)]
+            arguments = [*code_mode.fresh_arguments(arguments), *code_mode.launch_form(row.code_mode, row.name, remote_control=True)]
             source_pane_proof = stop_resume.takeover_source_pane(publication)
             opening = stop_resume.code_mode_opening(row, record, Path(folder), selected_home, switch, source_pane=source_pane_proof)
         elif isinstance(pending, code_mode.PendingDirectorOpening):
             saved_transcript = transcript_paths(pending.home / "projects", f"*/{pending.session}.jsonl")
             selector = "--resume" if saved_transcript else "--session-id"
             arguments = [selector, pending.session, *code_mode.fresh_arguments(arguments),
-                         *code_mode.launch_form(row.code_mode, row.name, remote_control=False)]
+                         *code_mode.launch_form(row.code_mode, row.name, remote_control=True)]
             opening = NO_RESTART_MESSAGE
         elif isinstance(opening, PausedRestartNotice):
             opening = opening.for_backend(kind)

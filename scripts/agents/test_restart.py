@@ -1233,7 +1233,7 @@ class SessionLaunchTests(RestartTestCase):
                     kind, environment, arguments = restart.session_launch(identity, "current-name")
                 self.assertEqual(kind, "claude")
                 self.assertEqual(environment, {"CLAUDE_CONFIG_DIR": "/account"})
-                self.assertEqual(arguments, ["--resume", identity, "--name", "current-name"])
+                self.assertEqual(arguments, ["--resume", identity, "-n", "current-name"])
                 self.assertEqual(output.getvalue(), "")
 
     def test_restart_reads_a_codex_transcript_without_a_pane_launch_record(self) -> None:
@@ -2197,7 +2197,7 @@ class RestartTests(RestartTestCase):
                member_launch.LAUNCH_WITHOUT_STAFF) -> herdr.AgentLaunched:
         _ = reported_unknown, codex, client, configured
         row = next(row for row in self.rows if row.name == agent)
-        expected = ["--resume", str(row.current_session), "--name", row.name]
+        expected = ["--resume", str(row.current_session), "-n" if row.kind == "producer" else "--name", row.name]
         if row.kind == "producer":
             expected.extend(("--remote-control", row.name, "--model", "opus", "--effort", "max",
                              "--settings", '{"disableAgentView": true}'))
@@ -7089,8 +7089,8 @@ runpy.run_module('scripts.agents.restart', run_name='__main__', alter_sys=True)
                 return self.launch(name, destination, prepared, kind, arguments, opening, timeout,
                                    agent=agent, reported_unknown=reported_unknown, codex=codex, client=client)
             self.assertEqual(kind, "claude")
-            self.assertEqual(arguments[:4], ["--resume", marked.current_session, "-n", marked.name])
-            self.assertNotIn("--remote-control", arguments)
+            self.assertEqual(arguments[:6], ["--resume", marked.current_session, "-n", marked.name,
+                                             "--remote-control", marked.name])
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             settings = cast(dict[str, object], json.loads((home / ".claude.json").read_text()))
             self.assertTrue(all(settings.get(key) is True for key in code_mode.START_SCREEN_KEYS))
@@ -7769,7 +7769,7 @@ class LiveProfileSwitchTests(RestartTestCase):
                 back = self.launch(on_codex, "claude")
                 enabled = isinstance(expected, staff.CodeMode)
                 self.assertEqual(back.environment.get(code_mode.CODE_MODE_ENV), "1" if enabled else None)
-                self.assertEqual("--remote-control" in back.arguments, not enabled)
+                self.assertEqual(back.arguments[back.arguments.index("--remote-control") + 1], row.name)
 
     def test_a_stopped_session_uses_its_saved_launch_for_code_mode(self) -> None:
         row = self.member("unit")
@@ -7892,7 +7892,7 @@ class CodeModeTakeoverTests(RestartTestCase):
         self.assertEqual((kind, agent, agent_name), ("claude", row.current_session, row.name))
         self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
         self.assertNotIn("--resume", arguments)
-        self.assertNotIn("--remote-control", arguments)
+        self.assertEqual(arguments[arguments.index("--remote-control") + 1], row.name)
         self.assertEqual(arguments[arguments.index("-n") + 1], row.name)
         self.assertIn(f"/showrunner:produce {self.document} resume", opening.text)
         self.assertIn(f"Take over session {row.current_session}.", opening.text)
@@ -8078,6 +8078,7 @@ class CodeModeTakeoverTests(RestartTestCase):
             self.assertEqual(kind, "claude")
             self.assertEqual(prepared.env[code_mode.CODE_MODE_ENV], "1")
             self.assertEqual(arguments[arguments.index("--resume") + 1], self.takeover_session)
+            self.assertEqual(arguments[arguments.index("--remote-control") + 1], row.name)
             self.assertIsInstance(opening, herdr.NoOpeningPrompt)
             launched = True
             return herdr.AgentLaunched("w1:p9", herdr.PromptSubmissionNotRequired())

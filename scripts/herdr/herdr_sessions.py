@@ -245,7 +245,7 @@ def _launch(verb: str, arguments: list[str]) -> int:
                 publication = pane_record.publication_for_session(owner.current_session, record=record)
                 source = stop_resume.takeover_source_pane(publication)
                 opening = stop_resume.code_mode_opening(owner, record, folder, config_dir, switch, source_pane=source)
-                claude_arguments.extend(code_mode.launch_form(owner.code_mode, name, remote_control=False))
+                claude_arguments.extend(code_mode.launch_form(owner.code_mode, name, remote_control=True))
                 destination = herdr.NewTab(herdr.row_workspace(owner, record, name), name)
                 launched = herdr.launch_prepared_agent(shared, destination, prepared, "claude", claude_arguments,
                     opening, 90_000, agent=owner.current_session, agent_name=name, configured=configured)
@@ -260,7 +260,8 @@ def _launch(verb: str, arguments: list[str]) -> int:
                 pending.confirm()
             else:
                 identity = owner.current_session if owner is not None and isinstance(owner.code_mode, staff.CodeMode) else options.session_id
-                claude_arguments.extend(["--resume", identity, "-n", name])
+                mode = owner.code_mode if owner is not None else staff.NoCodeMode()
+                claude_arguments.extend(["--resume", identity, *code_mode.launch_form(mode, name, remote_control=False)])
                 launched = herdr.launch_prepared_agent(shared, herdr.NewTab(name, name), prepared,
                     kind="claude", agent=name, agent_arguments=claude_arguments, opening=opening, timeout_ms=90_000,
                     configured=configured)

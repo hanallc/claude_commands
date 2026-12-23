@@ -8870,7 +8870,7 @@ class StopResumeTests(unittest.TestCase):
         command = self._typed(cast(tuple[str, ...], self.start.call_args.args))
         self.assertIn(f"{code_mode.CODE_MODE_ENV}=1", command)
         self.assertEqual(command[command.index("-n") + 1], "alpha")
-        self.assertNotIn("--remote-control", command)
+        self.assertEqual(command[command.index("--remote-control") + 1], "alpha")
         self.assertEqual(json.loads(settings.read_text(encoding="utf-8")),
                          {**original, "codeModeCaveatsAcceptedV1": True,
                           "codeModeAutoModeCaveatAcceptedV1": True})

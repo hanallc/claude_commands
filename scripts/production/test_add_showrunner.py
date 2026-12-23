@@ -834,9 +834,24 @@ class AddShowrunnerTests(AddShowrunnerFixture):
         started, = self.claude_arguments()
         self.assertEqual(UUID(started[1]).version, 4)
         self.assertEqual(started, ["--session-id", started[1], "--model", "opus", "--effort", "high",
-            "--remote-control", "kid", "-n", "kid", "--settings", '{"disableAgentView": true}'])
+            "-n", "kid", "--remote-control", "kid", "--settings", '{"disableAgentView": true}'])
         self.assertEqual([row for row in calls if row[2:4] == ["agent", "prompt"]], [[
             "--session", "agents", "agent", "prompt", "w1:p1", f"/showrunner:produce {self.doc('kid')}"]])
+
+    def test_the_showrunner_setting_starts_a_new_session_in_code_mode(self) -> None:
+        registry = write_registry(self.root / "director-models.conf", {
+            "roles": {"showrunner": "claude:opus:high, codex:gpt-test:medium"}, "code_mode": {"showrunner": "true"},
+        })
+        self.env.update({"MODELS_CONFIG_FILE": str(registry), "MODELS_LAUNCH_CONFIGURATION": ""})
+        self.starts("cfc4564d-fed3-5803-9a4c-e3119733bb53", registers="kid")
+        result = self.run_command("kid", subprocess_cli=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        started, = self.claude_arguments()
+        self.assertEqual(started[started.index("--remote-control") + 1], "kid")
+        self.assertIn("CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1", self.opened())
+        with patch.dict(os.environ, self.env):
+            row = next(row for row in staff.find(kind="showrunner") if row.name == "kid")
+        self.assertEqual(row.code_mode, staff.CodeMode())
 
     def test_resume_refuses_an_unreadable_registry(self) -> None:
         _ = self.doc("kid")
