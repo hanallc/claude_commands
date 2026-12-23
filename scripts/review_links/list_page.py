@@ -7727,7 +7727,7 @@ function queueTagSave(key,action,tag,{undo=false,query=''}={}){
  });
  return queue.tail;
 }
-async function readTagResult(response){
+async function readTagResult(response,receipt=false){
  let result=await response.json();
  if(response.status===202 && result.reason) return {held:result.reason};
  if(response.headers?.get('X-Send-Hold')==='held'){
@@ -7735,6 +7735,7 @@ async function readTagResult(response){
   result=await response.json();
  }
  if(!response.ok) throw new Error(result.reason || 'HTTP '+response.status);
+ if(receipt && result.state==='saved' && result.tags===undefined) return result;
  if(!Array.isArray(result.tags) || !result.tags.every(tag=>typeof tag==='string'))
   throw new Error('The response has no saved tags.');
  return result;
@@ -7743,33 +7744,35 @@ async function saveListTag(key,edit,draft,undo){
  const [keeper,id]=key.split('/');
  const {action,words,query}=edit;
  const fields=tagRequest(key,keeper,id);
- let request='',result,saved=false;
+ let request='',result,saved=false,message;
  try{
   const signed=fields instanceof Promise ? await fields : fields;
   const {token}=signed;
   request=action==='remove-tag' ? freshListRequest(signed.request) : signed.request;
   const body=new URLSearchParams({action,words,until:'',keeper,id,request,token});
   const headers={'X-Undo-Request':heldFetch.newId()};
-  result=await readTagResult(await fetch(location.pathname,{method:'POST',body,headers,signal:listRequestSignal()}));
+  result=await readTagResult(await fetch(location.pathname,{method:'POST',body,headers,signal:listRequestSignal()}),true);
   if(result.held){
    if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,result.held);
    return true;
   }
   saved=true;
  }catch(error){
-  let message=error.message;
-  if(request){
-   const query=new URLSearchParams({'item-state':id,keeper});
-   if(action==='remove-tag'){
-    query.set('tag-removal-request',request);
-    query.set('tag-removal',words);
-   }
-   try{
-    result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
-   }catch{
-    message+=' The current tags could not be read.';
-   }
+  message=error.message;
+ }
+ if(request && !result?.tags){
+  const query=new URLSearchParams({'item-state':id,keeper});
+  if(action==='remove-tag'){
+   query.set('tag-removal-request',request);
+   query.set('tag-removal',words);
   }
+  try{
+   result=await readTagResult(await fetch(location.pathname+'?'+query,{cache:'no-store',signal:listRequestSignal()}));
+  }catch{
+   if(!saved) message+=' The current tags could not be read.';
+  }
+ }
+ if(!saved){
   if(tagSaves.get(key).edits.at(-1)===edit) tagErrors.set(key,message);
   if(query && tagDrafts.get(key)===draft && !result?.tags.includes(normalizeListTag(words)))
    tagDrafts.set(key,{text:query});

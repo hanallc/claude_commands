@@ -1572,12 +1572,20 @@ class ReviewSaveAttempts:
 
     def link_direct(self, attempt: str, key: str, *, first: bool, list_read: bool = False) -> None:
         """Use one receipt for all browser attempts of this direct request."""
+        def remember(identity: str, receipt: HeldReviewSave | ReviewAttemptHoldReference |
+                     Literal[ReviewSaveAttemptState.PENDING]) -> None:
+            try:
+                self._persist_pending(identity, receipt)
+            except OSError as error:
+                self._unwritten[identity] = receipt
+                print(f"review-links Review save receipt: {error}", file=sys.stderr)
+
         with self._lock:
             if self._read(attempt) is not ReviewSaveAdmission.UNRECORDED:
                 return
-            if first and self._read(key) is ReviewSaveAdmission.UNRECORDED:
-                self._persist_pending(key, HeldReviewSave(key, attempt) if list_read else ReviewSaveAttemptState.PENDING)
-            self._persist_pending(attempt, ReviewAttemptHoldReference(key))
+            if self._read(key) is ReviewSaveAdmission.UNRECORDED:
+                remember(key, HeldReviewSave(key, attempt) if list_read or not first else ReviewSaveAttemptState.PENDING)
+            remember(attempt, ReviewAttemptHoldReference(key))
 
     def reservation(self, attempt: str) -> ReservedResponseSave | Literal[ReviewSaveAdmission.UNRECORDED]:
         with self._lock:
@@ -6585,6 +6593,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     # Older forms have no Undo ID. Keep their identity across a restart.
                     request = hashlib.sha256(self.review_save_attempt().encode() + body).hexdigest()[:24]
             holds = server.send_holds
+            list_or_go = route.path in (*LIST_ACTION_PATHS, go_ledger.GO_PATH, go_ledger.GO_NO_PATH)
             with ExitStack() as work:
                 try:
                     with server.list_store_access(wait=True), holds.admission_lock:
@@ -6603,11 +6612,13 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                                                                    token_checked=token is not None, identity=original_body))
                         if isinstance(direct, send_hold.DirectSave):
                             direct.repeats_failure = bool(request)
-                            direct.follow_hold = bool(request) and route.path in (
-                                *LIST_ACTION_PATHS, go_ledger.GO_PATH, go_ledger.GO_NO_PATH)
+                            direct.follow_hold = bool(request) and list_or_go
                         if request and (list_read or route.path in CARD_SAVE_PATHS) and (attempt := self.review_save_attempt()):
-                            server.review_attempts.link_direct(attempt, key, first=isinstance(direct, send_hold.DirectSave),
-                                                               list_read=list_read)
+                            try:
+                                server.review_attempts.link_direct(attempt, key, first=isinstance(direct, send_hold.DirectSave),
+                                                                   list_read=list_read)
+                            except OSError as error:
+                                print(f"review-links direct save {key}: {error}", file=sys.stderr)
                 except OSError:
                     self.json_response(503, {"code": send_hold.StoreError.code, "reason": "The server could not record the hold."})
                     return
@@ -6616,9 +6627,12 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
                     try:
                         apply()
                     except Exception as error:
-                        if not direct.follow_hold or direct.reply_started:
+                        if not (direct.follow_hold or list_or_go and direct.reply_started):
                             raise
                         print(f"review-links direct save {direct.hold}: {error}", file=sys.stderr)
+                        if direct.reply_started:
+                            self.close_connection = True
+                            return
                     finally:
                         self.direct_save = None
                     if not direct.follow_hold or direct.reply_started:
@@ -6713,8 +6727,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
 
     def saved_reply(self, held: send_hold.HeldFields, *, stopped: bool = False) -> None:
         server = cast(ReviewLinksServer, self.server)
-        page_limit = conf.read("review_links").whole("page_request_timeout_seconds")
-        result = server.send_holds.result(held["hold"], wait=send_hold.result_wait(page_limit))
+        result = server.send_holds.result(held["hold"], wait=send_hold.result_wait())
         if isinstance(result, send_hold.HeldResponse):
             if result.location:
                 self.redirect(result.location)
@@ -6911,8 +6924,7 @@ class ReviewLinksHandler(SimpleHTTPRequestHandler):
             self.json_response(403, {"reason": refusal or "Read the send from the console page."})
             return
         preview = self.headers.get(send_hold.REQUEST_HEADER) == hold_id
-        page_limit = conf.read("review_links").whole("page_request_timeout_seconds")
-        wait = 0.25 if preview else send_hold.result_wait(page_limit)
+        wait = 0.25 if preview else send_hold.result_wait()
         result: send_hold.HeldResponse | send_hold.HoldState = send_hold.HoldState.MISSING
         if send_hold.valid_hold_id(hold_id):
             hold_id = server.send_holds.canonical_hold_id(hold_id)

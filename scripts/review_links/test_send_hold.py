@@ -140,6 +140,27 @@ class HoldsTests(unittest.TestCase):
         _ = holds.hold("/review", {}, b"words", 0, request_id=request)
         self.assertEqual(holds.result(request, wait=5), OK)
 
+    def test_a_failed_direct_claim_leaves_the_timer_active(self) -> None:
+        class FailedClaim(Holds):
+            failed: bool = False
+
+            @override
+            def _write(self, hold_id: str, saved: send_hold.HoldFile) -> None:
+                if saved["state"] == "applying" and not self.failed:
+                    self.failed = True
+                    raise OSError("The claim failed.")
+                super()._write(hold_id, saved)
+
+        replays = Replays()
+        holds = FailedClaim(self.folder, replays)
+        key = send_hold.new_hold_id()
+        with contextlib.redirect_stderr(io.StringIO()) as errors:
+            with holds.direct("/review", {}, b"words", key) as result:
+                self.assertEqual(result, {"hold": key, "seconds": 0})
+        self.assertIn("The claim failed.", errors.getvalue())
+        self.assertEqual(holds.result(key, wait=5), OK)
+        self.assertEqual(replays.sent, [("/review", {}, b"words")])
+
     def test_a_failed_result_write_keeps_the_result_in_memory_and_the_request_on_disk(self) -> None:
         class FullDisk(Holds):
             @override

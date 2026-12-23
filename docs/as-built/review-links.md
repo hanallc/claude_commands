@@ -2504,6 +2504,7 @@ Select Undo before the notice fades to add the tag again.
 The same signed List action path uses `the_list.add_tag` and `the_list.remove_tag` to save the record header.
 The List sends tag edits for one item in order and shows the pending count.
 Backspace uses the tag order after the pending edits.
+If a receipt confirms the save but omits the tags, the List reads the current tags without a save error.
 If a save fails, the List reads the item's current tags.
 If the add fails, the open item editor restores the query and its suggestions if the user has made no newer edit.
 The editor shows a save error only for the latest edit.
@@ -5228,6 +5229,7 @@ The page sets the countdown start time to the time it shows the toast. A busy pa
 If the reply gives zero Undo time, the browser reads the result at once and allows for any remaining grace in the deadline.
 The result reads and retry delays share the request timeout from the page or dialog settings.
 A result read waits at most half of `page_request_timeout_seconds` (and at most 25 s) on the server, then answers `X-Send-Hold: pending`.
+If the server cannot read the page timeout, it waits up to 0.25 s for the result.
 Each pending answer gives the next read a new timeout.
 A delivery that takes longer than the request timeout still returns its result, and the page clears the sent words (List 924).
 The server stores the request immediately. It waits for the Undo time to end before it applies the action.

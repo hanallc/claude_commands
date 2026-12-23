@@ -231,11 +231,16 @@ def result_keep_seconds() -> int:
     return settings.whole("save.result_keep_days") * 86400
 
 
-def result_wait(page_limit_seconds: float) -> float:
+def result_wait(page_limit_seconds: float | None = None) -> float:
     """Return how long a result read waits for a pending send.
 
     The answer comes before the page time limit ends, so the page knows that the send is still running.
     """
+    if page_limit_seconds is None:
+        try:
+            page_limit_seconds = conf.read("review_links").whole("page_request_timeout_seconds")
+        except (conf.Unusable, OSError):
+            return 0.25
     return min(RESULT_WAIT_SECONDS, page_limit_seconds / 2)
 
 
@@ -444,10 +449,12 @@ class Holds:
                 try:
                     self._write(key, applying)
                 except OSError as error:
-                    raise StoreError(str(error)) from error
-                self._timers.pop(key).cancel()
-                self._active[key] = applying
-                self._releasing.add(key)
+                    print(f"review-links direct save {key}: {error}", file=sys.stderr)
+                    claimed = False
+                else:
+                    self._timers.pop(key).cancel()
+                    self._active[key] = applying
+                    self._releasing.add(key)
         if not claimed:
             yield held
             return
