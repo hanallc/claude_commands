@@ -93,8 +93,7 @@ class ListPageTests(ListPageFixture):
         target = self.add('Check the original title')
         source = self.add('Check the linked item')
         _ = the_list.update(MORTY.id, source.id, {'related_to': (target.number,)}, source='morty')
-        with (patch.object(change_page, 'send_to_staff', return_value=change_page.DeliveryConfirmed()),
-              self.studio_linked_changes_fixture(target)):
+        with self.studio_linked_changes_fixture(target):
             self.check_studio_linked_changes(r"""
  await openRow(row(2));
  await openLinked(2);
@@ -165,14 +164,14 @@ class ListPageTests(ListPageFixture):
             self.check_studio_linked_changes(r"""
  const overlay=()=>dialog.querySelector('[data-list-item]');
  const read=()=>overlay()?.querySelector('[data-feedback-form] [value="read"]');
- const notice=()=>overlay()?.querySelector('[data-feedback-form] [data-send-status]');
+ const kept=()=>overlay()?.querySelector('.unapplied-save')?.textContent ?? '';
  read().focus();read().click();
- await ready(()=>notice()?.textContent.includes('A new answer arrived'),'the stale read refusal');
+ await ready(()=>kept().includes('A new answer arrived'),'the reason of the kept read');
  check(dialog.open && overlay().dataset.state==='Answered','The first press leaves the Question open.');
  await ready(()=>overlay()?.querySelector('[data-change-exchange]')?.textContent.includes('The window stays open.'),
              'the new answer in the same dialog');
- check(notice().textContent.includes('A new answer arrived'),
-       'The refreshed dialog keeps the refusal message.');
+ check(kept().includes('Your Mark read at') && kept().includes('A new answer arrived'),
+       'The refreshed dialog keeps the reason.');
  check(document.activeElement===read(),'Focus returns to Mark read.');
  read().click();
  await ready(()=>!dialog.open,'the closed Question');
@@ -184,8 +183,7 @@ class ListPageTests(ListPageFixture):
         target = self.add("Check the change form")
         source = self.add("Check the linked item")
         _ = the_list.update(MORTY.id, source.id, {"related_to": (target.number,)}, source="morty")
-        with (patch.object(change_page, 'send_to_staff', return_value=change_page.DeliveryConfirmed()),
-              self.studio_linked_changes_fixture(target) as (_, _page, _status, _deliveries)):
+        with self.studio_linked_changes_fixture(target) as (_, _page, _status, _deliveries):
             self.ask_first_linked_change_question()
             self.check_studio_linked_changes(r"""
  row(1).querySelector('.list-toggle').click();
@@ -2621,13 +2619,13 @@ class ListPageTests(ListPageFixture):
                 self.studio_review_check(r"""
  const detail=()=>recordDetails(row(ITEM_NUMBER));
  const read=()=>detail().querySelector('[value="read"]');
- const notice=()=>detail().querySelector('[data-send-status]');
  const show=()=>detail().querySelector('[data-studio-question-update] button');
  read().click();
- await until(()=>notice()?.textContent.includes('The question changed. Read it, then press Mark read again.'));
- await until(show);
- show().click();
- check(!read()?.disabled && !show(),'Show enables the refreshed Mark read button.');
+ await until(()=>detail().querySelector('.unapplied-save')?.textContent.includes(
+  'The question changed. Read it, then press Mark read again.'));
+ await until(()=>row(ITEM_NUMBER).textContent.includes('Check the narrow layout'));
+ check(row(ITEM_NUMBER).dataset.state==='Answered','The refused read keeps the Question open.');
+ check(!read()?.disabled && !show(),'The item shows the update and enables Mark read.');
 """.replace("ITEM_NUMBER", str(item.number)))
                 _ = the_list.park(MORTY.id, item.id, NOW + timedelta(days=1), source=MORTY.name)
                 self.studio_review_check(r"""
@@ -2694,10 +2692,10 @@ class ListPageTests(ListPageFixture):
  const read=()=>detail().querySelector('[value="read"]');
  const show=()=>detail().querySelector('[data-studio-question-update] button');
  read().click();
- await until(show);
+ await until(()=>detail()?.querySelector('.unapplied-save')?.textContent.includes('A new answer arrived'));
  check(item().dataset.state==='Closed','The refused read keeps the Closed state.');
- show().click();
- check(detail().textContent.includes('It fits a tablet.') && !read()?.disabled,'Show refreshes the Closed read form.');
+ check(detail().textContent.includes('It fits a tablet.') && !read()?.disabled && !show(),
+  'The item shows the new answer and enables Mark read.');
  read().click();
  await until(()=>item()?.dataset.unreadAnswer==='false');
 """.replace("ITEM_NUMBER", str(row.number)))

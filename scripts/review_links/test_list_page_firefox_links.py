@@ -933,7 +933,6 @@ document.addEventListener('DOMContentLoaded',async()=>{
                       patch.object(serve, "tailscale_ip", return_value="127.0.0.1"),
                       patch.object(change_page, "recover_pending"), patch.object(list_page, "recover_pending"),
                       patch.object(change_page, "deliver"), patch.object(change_review, "_commit"),
-                      patch.object(change_page, "send_to_staff", return_value=change_page.DeliveryConfirmed()),
                       patch.object(change_page, "feature_review_id", return_value=""),
                       patch.object(change_review, "lists_directory", return_value=self.root),
                       patch.object(staff, "snapshot", return_value=members),
